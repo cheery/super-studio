@@ -58,10 +58,8 @@ def build_starter_graph() -> ProvenanceGraph:
     g = ProvenanceGraph()
     bpm = g.create_node("decimal", {"value": Decimal("120"), "unit": "bpm"}, node_id="bpm", name="Tempo (BPM)", label="Tempo (BPM)")
     key = g.create_node("text", {"value": "C# major", "language": "", "role": "key"}, node_id="key", name="Song Key", label="Song Key")
-    seed = g.create_node("decimal", {"value": Decimal("42"), "unit": "seed"}, node_id="seed_default", name="", label="Default Seed")
     g.bind_tag("project.bpm", bpm.id)
     g.bind_tag("project.key", key.id)
-    g.bind_tag("project.seed", seed.id)
 
     g.create_node(
         "phrase",
@@ -602,24 +600,60 @@ class StudioApp:
         with self._lock:
             phrase_id = str(body["phrase_id"])
             voice_id = str(body["voice_id"])
-            ex = self.runner.render_realization(
-                self.graph,
-                phrase_id,
-                voice_id,
-                bpm_node_id=body.get("bpm_node_id"),
-                key_node_id=body.get("key_node_id"),
-                song_map_id=body.get("song_map_id"),
-                lyrics_node_id=body.get("lyrics_node_id"),
-                seed_node_id=body.get("seed_node_id"),
-                prefix_realization_id=body.get("prefix_realization_id"),
-                section_name=str(body.get("section_name", "")),
-                seed=int(body.get("seed", 42)),
-                params=body.get("params"),
-                engine_id=body.get("engine_id"),
-                sample_rate=int(body.get("sample_rate", 48000)),
-                name=str(body.get("name", "")),
-                label=str(body.get("label", "")),
-            )
+            seed_val = int(body.get("seed", 42))
+            seed_node_id = body.get("seed_node_id")
+            created_seed_id: str | None = None
+
+            # BUG-011 fix: each realization gets its OWN private unnamed `Decimal` seed node by default
+            # (reusing an existing private seed node for the exact same phrase+voice+seed for cache hits!)
+            if seed_node_id is None:
+                for n in self.graph.nodes(kind="realization"):
+                    if not n.is_derived or n.origin is None or not hasattr(n.origin, "inputs"):
+                        continue
+                    inps = n.origin.inputs
+                    if inps.get("phrase") == (phrase_id,) and inps.get("voice") == (voice_id,) and "seed" in inps:
+                        cand_sid = inps["seed"][0]
+                        cand_s = self.graph.get(cand_sid)
+                        if (
+                            cand_s.kind == "decimal"
+                            and int(cand_s.as_decimal()) == seed_val
+                            and len(self.graph.downstream(cand_sid, recursive=False)) <= 1
+                        ):
+                            seed_node_id = cand_sid
+                            break
+                if seed_node_id is None:
+                    s_node = self.graph.create_node(
+                        "decimal",
+                        {"value": Decimal(str(seed_val)), "unit": "seed"},
+                        name="",
+                        label=f"Seed ({seed_val})",
+                    )
+                    seed_node_id = s_node.id
+                    created_seed_id = s_node.id
+
+            try:
+                ex = self.runner.render_realization(
+                    self.graph,
+                    phrase_id,
+                    voice_id,
+                    bpm_node_id=body.get("bpm_node_id"),
+                    key_node_id=body.get("key_node_id"),
+                    song_map_id=body.get("song_map_id"),
+                    lyrics_node_id=body.get("lyrics_node_id"),
+                    seed_node_id=seed_node_id,
+                    prefix_realization_id=body.get("prefix_realization_id"),
+                    section_name=str(body.get("section_name", "")),
+                    seed=seed_val,
+                    params=body.get("params"),
+                    engine_id=body.get("engine_id"),
+                    sample_rate=int(body.get("sample_rate", 48000)),
+                    name=str(body.get("name", "")),
+                    label=str(body.get("label", "")),
+                )
+            except Exception:
+                if created_seed_id and created_seed_id in self.graph and not self.graph.downstream(created_seed_id, recursive=False):
+                    self.graph.delete_node(created_seed_id)
+                raise
             # Optionally auto-assign freshly rendered audio to a mix channel if requested
             channel_id = body.get("assign_channel_id")
             if channel_id and channel_id in self.graph:

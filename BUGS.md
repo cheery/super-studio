@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-011: Changing Seed in Composer mutated a single shared `#project.seed` node, turning every realization in the project `STALE`
+- **Status:** fixed (2026-12-19)
+- **Symptom:** Changing the Seed number in Composer to reroll one vocal or instrument take invalidated every other rendered realization in the entire project.
+- **Root cause:** `build_starter_graph()` bound one global `#project.seed` node, `runRender()` passed that shared `seed_node_id` to every realization, and `#composerSeed` edited it globally. Removed `#project.seed` from `build_starter_graph()`, updated `StudioApp.command_render()` to allocate a private unnamed `Decimal` seed node per realization (reusing a take's own private seed node on identical repeats so `cache_hit` still works), decoupled Composer's `#composerSeed` + `🎲` reroll for fresh takes, and added a per-take `Seed` + `🎲` + `🏷` control directly in `#renderResultBar` so rerolling one clip marks ONLY that clip `↻ STALE`.
+- **Verification:** Added `test_bug011_per_realization_private_seed_isolation` in `tests/test_studio_ui_api.py` (`74 passed`), `node --check ui/static/app.js` OK, `tools/gate.py` 7/7 green.
+
 ### BUG-010: Default instrument LoRA `stage2_turbo_super` (2B Turbo, CFG=1.0) hallucinates notes on sparse phrases and shifts piano down an octave (`38.8%` exact pitch vs. `94.7%` on `stage2_xl_super`)
 - **Status:** fixed (2026-12-19)
 - **Symptom:** Rendering new/sparse piano phrases (`Phrase 3`, `Phrase 4` in `/tmp/super-studio-demo4`) produced wrong notes and hallucinated piano chords across 6 seconds of trailing silence (`oct_fold=0.302`, `within_1_semitone=0.0`), while even `Evening Piano Motif` scored only `within_1_semitone=0.388` (`median_cents_err=1195c`).

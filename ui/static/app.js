@@ -1096,12 +1096,43 @@
     const metricsTxt = m.oct_fold !== undefined
       ? `pitch ${Math.round((m.within_1_semitone || 0) * 100)}% · oct_fold ${Math.round(m.oct_fold * 100)}% · chroma ${Math.round((m.chroma_cosine || 0) * 100)}%`
       : `${latest.payload.duration_sec}s`;
+    const takeSeedId = latest.origin?.inputs?.seed?.[0] || null;
+    const takeSeedNode = takeSeedId ? getNode(takeSeedId) : null;
+    const takeSeedVal = takeSeedNode ? takeSeedNode.payload.value : (latest.origin?.params?.seed ?? 42);
+    const seedIsShared = takeSeedNode && (takeSeedNode.downstream || []).length > 1;
+    const seedCtrlHtml = takeSeedNode && takeSeedNode.is_editable && !seedIsShared
+      ? `<label class="muted" style="display:inline-flex;align-items:center;gap:4px" title="Private seed for ONLY this take — edit &amp; click ↻ STALE to reroll in-place">
+           Seed <input type="number" id="takeSeedInput" value="${takeSeedVal}" style="width:64px" />
+         </label>
+         <button class="btn btn-sm" id="btnTakeRollSeed" title="Reroll this take's private seed only">🎲</button>
+         <button class="icon-btn ${takeSeedNode.is_named ? "named" : ""}" id="btnTakeNameSeed" title="Name &amp; share this take's seed">🏷</button>`
+      : `<span class="badge badge-muted" title="Seed used for this take">seed ${takeSeedVal}</span>`;
     bar.innerHTML = `
       ${staleTag}
       <strong>${latest.label || latest.id}</strong>
+      ${seedCtrlHtml}
       <span class="muted">${m.engine_id || ""} · ${m.model_ref || ""} · ${metricsTxt}</span>
       ${latest.audio_url ? `<audio controls src="${latest.audio_url}"></audio>` : ""}
     `;
+    if (takeSeedNode && takeSeedNode.is_editable && !seedIsShared) {
+      document.getElementById("takeSeedInput")?.addEventListener("change", (e) => {
+        const p = structuredClone(takeSeedNode.payload);
+        p.value = String(Math.round(Number(e.target.value || 42)));
+        scheduleNodeSave(takeSeedNode.id, p, 80);
+      });
+      document.getElementById("btnTakeRollSeed")?.addEventListener("click", () => {
+        const nextSeed = Math.floor(1 + Math.random() * 99999);
+        const inp = document.getElementById("takeSeedInput");
+        if (inp) inp.value = String(nextSeed);
+        const p = structuredClone(takeSeedNode.payload);
+        p.value = String(nextSeed);
+        scheduleNodeSave(takeSeedNode.id, p, 60);
+        showToast(`Take seed set to ${nextSeed} — click ↻ STALE to reroll ONLY this clip!`);
+      });
+      document.getElementById("btnTakeNameSeed")?.addEventListener("click", () => {
+        promptRenameNode(takeSeedNode.id, "Mikä tämä Seed-solmu on?");
+      });
+    }
   }
 
   function scalePitchClassesFromKey(keyStr) {
@@ -3103,8 +3134,7 @@
     const phrase = getNode(state.selectedPhraseId);
     const voice = getNode(state.selectedVoiceId);
     if (!phrase || !voice) return;
-    const seedNode = getTagNode("project.seed");
-    const seed = seedNode ? Number(seedNode.payload.value) : Number(document.getElementById("composerSeed").value || 42);
+    const seed = Math.round(Number(document.getElementById("composerSeed").value || 42));
     const aceBtn = document.getElementById("btnRenderAceStep");
     const guideBtn = document.getElementById("btnPreviewGuide");
     if (aceBtn) aceBtn.disabled = true;
@@ -3116,7 +3146,6 @@
         phrase_id: phrase.id,
         voice_id: voice.id,
         seed,
-        seed_node_id: seedNode?.id || null,
         engine_id: engineId,
       });
       applyServerState(res.state);
@@ -3334,17 +3363,11 @@
       showToast(`Thawed editable phrase: ${res.node.id}`);
     });
 
-    document.getElementById("composerSeed").addEventListener("change", (e) => {
-      const seedNode = getTagNode("project.seed");
-      if (seedNode && seedNode.is_editable) {
-        const p = structuredClone(seedNode.payload);
-        p.value = String(e.target.value);
-        scheduleNodeSave(seedNode.id, p, 80);
-      }
-    });
-    document.getElementById("btnNameSeed").addEventListener("click", () => {
-      const seedNode = getTagNode("project.seed");
-      if (seedNode) promptRenameNode(seedNode.id, "Mikä tämä Seed-solmu on?");
+    document.getElementById("btnRollSeed").addEventListener("click", () => {
+      const nextSeed = Math.floor(1 + Math.random() * 99999);
+      const inp = document.getElementById("composerSeed");
+      if (inp) inp.value = String(nextSeed);
+      showToast(`Next render seed: ${nextSeed} (existing takes stay FRESH)`);
     });
 
     document.getElementById("btnPlayMelody").addEventListener("click", toggleComposerMelody);

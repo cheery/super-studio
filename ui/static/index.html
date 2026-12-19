@@ -60,10 +60,10 @@
           <label>Voice
             <select id="composerVoiceSelect"></select>
           </label>
-          <label>Seed
-            <input type="number" id="composerSeed" value="42" style="width:64px" />
+          <label title="Seed for the next new render (does NOT invalidate other takes)">Seed
+            <input type="number" id="composerSeed" value="42" style="width:68px" />
           </label>
-          <button class="btn btn-sm" id="btnNameSeed" title="Name & share this Seed node ('Mikä tämä on?')">🏷</button>
+          <button class="btn btn-sm" id="btnRollSeed" title="Roll a random seed for a fresh take">🎲</button>
           <button class="btn btn-sm btn-primary" id="btnPlayMelody" title="Play edited melody live (Space)">▶ Play Melody (Space)</button>
           <button class="btn btn-sm" id="btnPreviewGuide" title="Save instant <50ms dry guide realization to DAG">⚡ Preview Guide</button>
           <button class="btn btn-sm btn-accent" id="btnRenderAceStep" title="Render with ACE-Step Stage 5 / Turbo">✦ Render ACE-Step</button>

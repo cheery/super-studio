@@ -480,6 +480,62 @@ def test_bug005_and_bug006_bpm_guard_active_only_refresh_and_prune(live_server) 
     assert any(n["id"] == used_id for n in pruned["state"]["nodes"])
 
 
+def test_bug011_per_realization_private_seed_isolation(live_server) -> None:
+    """BUG-011 regression: each realization gets its own private seed node so rerolling one take never stales others."""
+    base_url, _app = live_server
+
+    # Render two different takes with the same initial seed=42
+    status, r_piano = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_piano", "voice_id": "voice_piano", "seed": 42, "engine_id": "guide_synth"},
+    )
+    assert status == 200
+    status, r_vocal = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_vocal", "voice_id": "voice_vocal", "seed": 42, "engine_id": "guide_synth"},
+    )
+    assert status == 200
+
+    piano_id = r_piano["node"]["id"]
+    vocal_id = r_vocal["node"]["id"]
+    piano_seed_id = r_piano["node"]["origin"]["inputs"]["seed"][0]
+    vocal_seed_id = r_vocal["node"]["origin"]["inputs"]["seed"][0]
+    assert piano_seed_id != vocal_seed_id
+
+    # Repeat identical piano render -> still idempotent cache hit!
+    status, r_piano_2 = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_piano", "voice_id": "voice_piano", "seed": 42, "engine_id": "guide_synth"},
+    )
+    assert status == 200
+    assert r_piano_2["cache_hit"] is True
+    assert r_piano_2["node"]["id"] == piano_id
+
+    # Change ONLY vocal's private seed from 42 -> 999 -> ONLY vocal becomes STALE, piano stays FRESH!
+    status, upd = _http_json(
+        base_url,
+        "PUT",
+        f"/api/nodes/{vocal_seed_id}",
+        {"payload": {"value": "999", "unit": "seed"}},
+    )
+    assert status == 200
+    assert vocal_id in upd["state"]["stale_nodes"]
+    assert piano_id not in upd["state"]["stale_nodes"]
+
+    # Recompute ONLY vocal in-place -> fresh again, no extra duplicate node created!
+    status, rec = _http_json(base_url, "POST", f"/api/nodes/{vocal_id}/recompute", {})
+    assert status == 200
+    assert rec["refreshed_ids"] == [vocal_id]
+    assert rec["state"]["stale_nodes"] == []
+
+
+
 
 
 
