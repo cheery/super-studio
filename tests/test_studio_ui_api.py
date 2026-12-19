@@ -391,5 +391,43 @@ def test_pos06_phase2_rename_create_channel_apply_fx_and_bounce_mix(live_server)
     assert status == 200
     assert r_vox["node"]["id"] in lyr_upd["state"]["stale_nodes"]
 
+    # 6) Create a new Super-Instrument Voice -> gets private caption text node -> editing caption marks renders stale!
+    status, v_res = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/create-voice",
+        {
+            "name": "Solo Cello (Turbo)",
+            "role": "instrument",
+            "engine_id": "guide_synth",
+            "model_ref": "stage2_turbo_super",
+            "caption": "warm dry solo cello",
+        },
+    )
+    assert status == 201
+    cap_id = v_res["node"]["payload"]["caption_node_id"]
+    cap_node = next(n for n in v_res["state"]["nodes"] if n["id"] == cap_id)
+    assert cap_node["is_named"] is False
+    assert cap_node["payload"]["value"] == "warm dry solo cello"
+
+    _, r_cello = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_piano", "voice_id": v_res["node"]["id"], "engine_id": "guide_synth"},
+    )
+    # Naming the caption never causes staleness; editing caption text marks cello render stale!
+    _, cap_named = _http_json(base_url, "PATCH", f"/api/nodes/{cap_id}/name", {"name": "Cello Description"})
+    assert cap_named["node"]["is_named"] is True
+    assert r_cello["node"]["id"] not in cap_named["state"]["stale_nodes"]
+    _, cap_edited = _http_json(
+        base_url,
+        "PUT",
+        f"/api/nodes/{cap_id}",
+        {"payload": {"value": "dark expressive baroque solo cello", "language": "en", "role": "caption"}},
+    )
+    assert r_cello["node"]["id"] in cap_edited["state"]["stale_nodes"]
+
+
 
 

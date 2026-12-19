@@ -16,9 +16,10 @@
 
     <nav class="lens-switcher" aria-label="Studio Lenses">
       <button class="lens-btn active" data-lens="composer">1 · Composer &amp; Lyrics</button>
-      <button class="lens-btn" data-lens="tracks">2 · Tracks &amp; Arrangement</button>
-      <button class="lens-btn" data-lens="graph">3 · Provenance Graph</button>
+      <button class="lens-btn" data-lens="voices">2 · Instruments &amp; Voices</button>
+      <button class="lens-btn" data-lens="tracks">3 · Tracks &amp; Arrangement</button>
       <button class="lens-btn" data-lens="mixer">4 · Mixer &amp; FX</button>
+      <button class="lens-btn" data-lens="graph">5 · Provenance Graph</button>
     </nav>
 
     <div class="topbar-controls">
@@ -106,7 +107,40 @@
       </div>
     </section>
 
-    <!-- ==================== LENS 2: TRACKS & ARRANGEMENT ==================== -->
+    <!-- ==================== LENS 2: SUPER-INSTRUMENT CONFIGS (VOICES) ==================== -->
+    <section class="lens-panel" id="lens-voices">
+      <div class="subbar">
+        <div class="subbar-group">
+          <button class="btn btn-sm btn-primary" id="btnNewInstrumentVoice">+ New Instrument</button>
+          <button class="btn btn-sm btn-accent" id="btnNewVocalVoice">+ New Vocal</button>
+        </div>
+        <div class="subbar-group">
+          <span class="muted">Configure Super-Instrument caption nodes, runnable engine/LoRA adapters &amp; inference defaults.</span>
+        </div>
+      </div>
+
+      <div class="voices-grid">
+        <aside class="voices-list-card">
+          <div class="card-head">
+            <span>Super-Instruments</span>
+            <span class="muted" id="voicesCountBadge">0</span>
+          </div>
+          <div class="clip-list" id="voicesList"></div>
+        </aside>
+
+        <div class="voice-editor-card" id="voiceEditorCard">
+          <div class="card-head">
+            <span id="voiceEditorTitle">Instrument Configuration</span>
+            <span class="badge" id="voiceEditorRoleBadge">—</span>
+          </div>
+          <div class="voice-editor-body" id="voiceEditorBody">
+            <p class="muted">Select an instrument or vocal configuration on the left.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== LENS 3: TRACKS & ARRANGEMENT ==================== -->
     <section class="lens-panel" id="lens-tracks">
       <div class="subbar">
         <div class="subbar-group">

@@ -121,29 +121,43 @@ def build_starter_graph() -> ProvenanceGraph:
         name="Hiljainen Huone (Vocal)",
         label="Hiljainen Huone (Vocal)",
     )
+    cap_piano = g.create_node(
+        "text",
+        {"value": "warm intimate felt piano, soft hammers, dry studio close mic", "language": "en", "role": "caption"},
+        name="",
+        label="Felt Piano Caption",
+    )
     g.create_node(
         "voice",
         {
             "name": "Felt Piano (Turbo)",
             "role": "instrument",
-            "caption": "warm intimate felt piano, soft hammers, dry studio close mic",
+            "caption": "",
+            "caption_node_id": cap_piano.id,
             "engine_id": "acestep",
             "model_ref": "stage2_turbo_super",
-            "default_params": {"steps": 8, "guidance_scale": 1.0, "decoder_scale": 1.0},
+            "default_params": {"steps": 8, "guidance_scale": 1.0, "decoder_scale": 1.0, "use_adg": False, "shift": 3.0},
         },
         node_id="voice_piano",
         name="Felt Piano (Turbo)",
         label="Felt Piano (Turbo)",
+    )
+    cap_vocal = g.create_node(
+        "text",
+        {"value": "clear wistful Finnish female indie vocal, intimate close mic, dry studio", "language": "en", "role": "caption"},
+        name="",
+        label="Finnish Vocal Caption",
     )
     g.create_node(
         "voice",
         {
             "name": "Finnish Indie Vocal (Stage 5 XL)",
             "role": "vocal",
-            "caption": "clear wistful Finnish female indie vocal, intimate close mic, dry studio",
+            "caption": "",
+            "caption_node_id": cap_vocal.id,
             "engine_id": "acestep",
             "model_ref": "stage5_fi_vocal_xl",
-            "default_params": {"steps": 32, "guidance_scale": 2.6, "decoder_scale": 0.82, "lyric_lora_scale": 1.0},
+            "default_params": {"steps": 32, "guidance_scale": 2.6, "decoder_scale": 0.82, "lyric_lora_scale": 1.0, "use_adg": True, "shift": 3.0},
         },
         node_id="voice_vocal",
         name="Finnish Indie Vocal (Stage 5 XL)",
@@ -512,6 +526,51 @@ class StudioApp:
                 "state": self.get_state(),
             }
 
+    def command_create_voice(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Create a new Super-Instrument `voice` node paired with its private `text` caption node."""
+        with self._lock:
+            role = str(body.get("role", "instrument")).strip().lower()
+            if role not in ("vocal", "instrument"):
+                role = "instrument"
+            v_name = str(body.get("name", "New Vocal" if role == "vocal" else "New Instrument")).strip()
+            engine_id = str(body.get("engine_id", "acestep")).strip() or "acestep"
+            avail = list_available_adapters()
+            default_ref = "stage5_fi_vocal_xl" if role == "vocal" else "stage2_turbo_super"
+            model_ref = str(body.get("model_ref", default_ref)).strip()
+            rec_params = dict(avail[model_ref].spec.recommended_params) if model_ref in avail else (
+                {"steps": 32, "guidance_scale": 2.6, "decoder_scale": 0.82, "lyric_lora_scale": 1.0, "use_adg": True, "shift": 3.0}
+                if role == "vocal"
+                else {"steps": 8, "guidance_scale": 1.0, "decoder_scale": 1.0, "use_adg": False, "shift": 3.0}
+            )
+            default_caption = (
+                "clear expressive Finnish vocal, intimate dry close mic"
+                if role == "vocal"
+                else "clean dry solo acoustic instrument, studio close mic"
+            )
+            cap_text = str(body.get("caption", default_caption))
+            cap_node = self.graph.create_node(
+                "text",
+                {"value": cap_text, "language": "en", "role": "caption"},
+                name="",
+                label=f"{v_name} Caption",
+            )
+            voice = self.graph.create_node(
+                "voice",
+                {
+                    "name": v_name,
+                    "role": role,
+                    "caption": "",
+                    "caption_node_id": cap_node.id,
+                    "engine_id": engine_id,
+                    "model_ref": model_ref,
+                    "default_params": rec_params,
+                },
+                name=v_name,
+                label=v_name,
+            )
+            self._save()
+            return {"node": self._serialize_node(voice), "state": self.get_state()}
+
     def command_create_channel(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Create a new `mix_channel` with private unnamed `gain`, `pan`, and `fx_chain` nodes & attach to a board."""
         with self._lock:
@@ -768,6 +827,9 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                     return
                 if path == "/api/commands/bounce-track":
                     self._send_json(HTTPStatus.OK, app.command_bounce_track(body))
+                    return
+                if path == "/api/commands/create-voice":
+                    self._send_json(HTTPStatus.CREATED, app.command_create_voice(body))
                     return
                 if path == "/api/commands/create-channel":
                     self._send_json(HTTPStatus.CREATED, app.command_create_channel(body))

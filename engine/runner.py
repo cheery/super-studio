@@ -163,6 +163,29 @@ class StudioRunner:
 
         return (bpm_val if bpm_val is not None else 120.0), (key_val or "C major"), extra_inputs
 
+    @staticmethod
+    def _resolve_voice_caption(graph: ProvenanceGraph, voice: Node) -> str:
+        cap_nid = voice.payload.get("caption_node_id")
+        if cap_nid:
+            cap_node = graph.get(str(cap_nid))
+            if cap_node.kind != "text":
+                raise TypeError(f"caption_node_id must point to a `text` node, got `{cap_node.kind}`")
+            return cap_node.as_text()
+        return str(voice.payload.get("caption", ""))
+
+    def _resolve_timbre_ref_path(self, graph: ProvenanceGraph, voice: Node) -> Path | None:
+        ref_nid = voice.payload.get("timbre_ref_node_id")
+        if ref_nid:
+            ref_node = graph.get(str(ref_nid))
+            if ref_node.kind == "realization":
+                sha = str(ref_node.payload.get("audio_sha256", ""))
+                if sha and self.blob_store.has(sha):
+                    return self.blob_store.path_for(sha)
+        timbre_sha = voice.payload.get("timbre_ref_sha")
+        if timbre_sha and self.blob_store.has(timbre_sha):
+            return self.blob_store.path_for(timbre_sha)
+        return None
+
     def render_realization(
         self,
         graph: ProvenanceGraph,
@@ -250,10 +273,8 @@ class StudioRunner:
                     warnings=(),
                 )
 
-        ref_path: Path | None = None
-        timbre_sha = voice.payload.get("timbre_ref_sha")
-        if timbre_sha and self.blob_store.has(timbre_sha):
-            ref_path = self.blob_store.path_for(timbre_sha)
+        ref_path = self._resolve_timbre_ref_path(graph, voice)
+        caption = self._resolve_voice_caption(graph, voice)
 
         req = RenderRequest(
             phrase_notes=tuple(phrase.payload["notes"]),
@@ -262,7 +283,7 @@ class StudioRunner:
             key=key,
             voice_name=str(voice.payload["name"]),
             voice_role=voice_role,
-            caption=str(voice.payload.get("caption", "")),
+            caption=caption,
             model_ref=str(voice.payload.get("model_ref", "")),
             lyrics_text=lyrics_text,
             language=str(phrase.payload.get("language", "fi")),
@@ -928,10 +949,7 @@ class StudioRunner:
                     f"Cannot recompute vocal realization `{node_id}`: upstream phrase/lyrics are empty."
                 )
 
-            ref_path: Path | None = None
-            timbre_sha = voice.payload.get("timbre_ref_sha")
-            if timbre_sha and self.blob_store.has(timbre_sha):
-                ref_path = self.blob_store.path_for(timbre_sha)
+            ref_path = self._resolve_timbre_ref_path(graph, voice)
             prefix_path: Path | None = None
             if prefix_id is not None:
                 pref_node = graph.get(prefix_id)
@@ -949,7 +967,7 @@ class StudioRunner:
                 key=key,
                 voice_name=str(voice.payload["name"]),
                 voice_role=voice_role,
-                caption=str(voice.payload.get("caption", "")),
+                caption=self._resolve_voice_caption(graph, voice),
                 model_ref=str(voice.payload.get("model_ref", "")),
                 lyrics_text=lyrics_text,
                 language=str(phrase.payload.get("language", "fi")),

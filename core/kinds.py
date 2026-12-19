@@ -168,6 +168,9 @@ def _normalize_voice(payload: Any) -> dict[str, Any]:
     }
     if d.get("timbre_ref_sha") is not None:
         out["timbre_ref_sha"] = _require_str("voice", "timbre_ref_sha", d["timbre_ref_sha"], allow_empty=True)
+    for ref_key in ("caption_node_id", "timbre_ref_node_id"):
+        if d.get(ref_key) is not None and str(d[ref_key]).strip():
+            out[ref_key] = _require_str("voice", ref_key, d[ref_key], allow_empty=False)
     return out
 
 
@@ -401,6 +404,9 @@ def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ..
 
     if kind == "phrase":
         _add(payload.get("lyrics_node_id"))
+    elif kind == "voice":
+        _add(payload.get("caption_node_id"))
+        _add(payload.get("timbre_ref_node_id"))
     elif kind == "fx_chain":
         for mod in payload.get("modules") or ():
             if isinstance(mod, dict):

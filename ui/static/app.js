@@ -715,6 +715,16 @@
 
   // ==================== LENS 1: COMPOSER & LYRICS ====================
 
+  function resolveVoiceCaptionText(voice) {
+    if (!voice) return "";
+    const nid = voice.payload?.caption_node_id;
+    if (nid) {
+      const capNode = getNode(nid);
+      if (capNode && capNode.kind === "text") return capNode.payload.value || "";
+    }
+    return voice.payload?.caption || "";
+  }
+
   function resolvePhraseLyricsText(phrase) {
     if (!phrase) return "";
     const nid = phrase.payload?.lyrics_node_id;
@@ -773,9 +783,9 @@
     const voice = getNode(state.selectedVoiceId);
     const vBox = document.getElementById("activeVoiceSummary");
     if (voice) {
-      vBox.innerHTML = `<strong>${voice.payload.name}</strong> <span class="badge">${voice.payload.role}</span><br/>
-        <span class="muted">Model:</span> <code>${voice.payload.model_ref || "auto"}</code><br/>
-        <span class="muted">${voice.payload.caption || ""}</span>`;
+      vBox.innerHTML = `<strong>${voice.name || voice.payload.name}</strong> <span class="badge">${voice.payload.role}</span><br/>
+        <span class="muted">Config:</span> <code>${voice.payload.engine_id} · ${voice.payload.model_ref || "auto"}</code><br/>
+        <span class="muted">${resolveVoiceCaptionText(voice)}</span>`;
     }
     drawPianoRoll();
     renderLatestRealizationBar();
@@ -1044,7 +1054,298 @@
     });
   }
 
-  // ==================== LENS 2: TRACKS & ARRANGEMENT ====================
+  // ==================== LENS 2: SUPER-INSTRUMENT CONFIGS (VOICES) ====================
+
+  function renderVoicesLens() {
+    const voices = nodesByKind("voice");
+    const adapters = state.data?.adapters || {};
+    const engines = state.data?.engines || ["acestep", "guide_synth"];
+    const reals = nodesByKind("realization");
+    const phrases = nodesByKind("phrase");
+
+    document.getElementById("voicesCountBadge").textContent = String(voices.length);
+    const listEl = document.getElementById("voicesList");
+    listEl.innerHTML = "";
+
+    for (const v of voices) {
+      const item = document.createElement("div");
+      item.className = `voice-item ${v.id === state.selectedVoiceId ? "selected" : ""}`;
+      const cap = resolveVoiceCaptionText(v);
+      item.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <strong>${v.name || v.payload.name}</strong>
+          <span class="badge ${v.payload.role === "vocal" ? "badge-derived" : "badge-ok"}">${v.payload.role}</span>
+        </div>
+        <div class="muted" style="font-size:11px"><code>${v.payload.engine_id}</code> · <code>${v.payload.model_ref || "auto"}</code></div>
+        <div class="muted" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${cap || "(no caption)"}</div>
+      `;
+      item.addEventListener("click", async () => {
+        await flushAllPendingSaves();
+        state.selectedVoiceId = v.id;
+        renderVoicesLens();
+      });
+      listEl.appendChild(item);
+    }
+
+    const v = getNode(state.selectedVoiceId);
+    const titleEl = document.getElementById("voiceEditorTitle");
+    const roleBadge = document.getElementById("voiceEditorRoleBadge");
+    const bodyEl = document.getElementById("voiceEditorBody");
+    if (!v) {
+      titleEl.textContent = "Instrument Configuration";
+      roleBadge.textContent = "—";
+      bodyEl.innerHTML = `<p class="muted">Create or select a Super-Instrument on the left.</p>`;
+      return;
+    }
+
+    const p = v.payload;
+    const capNode = p.caption_node_id ? getNode(p.caption_node_id) : null;
+    const capText = resolveVoiceCaptionText(v);
+    const namedCaptions = namedNodesByKind("text").filter((t) => (t.payload.role || "") !== "key");
+    const knownAdapters = Object.keys(adapters);
+    const curModelRef = p.model_ref || "";
+    const adapterOpts = [
+      `<option value="">(Auto default by role)</option>`,
+      ...knownAdapters.map((k) => {
+        const info = adapters[k];
+        return `<option value="${k}" ${k === curModelRef ? "selected" : ""}>${k} (${info.role} · ${info.base_model}${info.has_lyric_encoder_lora ? " · Dual-LoRA" : ""})</option>`;
+      }),
+      ...(curModelRef && !knownAdapters.includes(curModelRef) ? [`<option value="${curModelRef}" selected>${curModelRef} (custom)</option>`] : []),
+    ].join("");
+
+    const dp = p.default_params || {};
+    titleEl.textContent = `${v.name || p.name} (${v.id})`;
+    roleBadge.textContent = p.role;
+    roleBadge.className = p.role === "vocal" ? "badge badge-derived" : "badge badge-ok";
+
+    bodyEl.innerHTML = `
+      <div class="insp-section">
+        <h4>Identity &amp; Runnable Configuration</h4>
+        <div class="voice-form-grid">
+          <div class="voice-field">
+            <label>Name ("Mikä tämä soitin on?")</label>
+            <input type="text" id="vEditName" value="${(v.name || p.name || "").replace(/"/g, "&quot;")}" />
+          </div>
+          <div class="voice-field">
+            <label>Role</label>
+            <select id="vEditRole">
+              <option value="instrument" ${p.role === "instrument" ? "selected" : ""}>Instrument (Dry Solo)</option>
+              <option value="vocal" ${p.role === "vocal" ? "selected" : ""}>Vocal (Singing / Speech)</option>
+            </select>
+          </div>
+          <div class="voice-field">
+            <label>Runnable Engine</label>
+            <select id="vEditEngine">
+              ${engines.map((e) => `<option value="${e}" ${e === p.engine_id ? "selected" : ""}>${e}</option>`).join("")}
+            </select>
+          </div>
+          <div class="voice-field">
+            <label>Model / LoRA Adapter</label>
+            <select id="vEditAdapter">${adapterOpts}</select>
+          </div>
+          <div class="voice-field">
+            <label>Custom HF / Local Model Ref</label>
+            <input type="text" id="vEditModelCustom" value="${curModelRef.replace(/"/g, "&quot;")}" placeholder="stage5_fi_vocal_xl or hf:henrituhola/..." />
+          </div>
+          <div class="voice-field">
+            <label>Timbre Reference AudioClip (Optional)</label>
+            <select id="vEditTimbreRef">
+              <option value="">(None — caption only)</option>
+              ${reals.map((r) => `<option value="${r.id}" ${r.id === p.timbre_ref_node_id ? "selected" : ""}>${r.label || r.id} (${r.payload.duration_sec}s)</option>`).join("")}
+            </select>
+          </div>
+        </div>
+        <div class="insp-actions" style="margin-top:8px">
+          <button class="btn btn-sm" id="btnApplyAdapterDefaults">↻ Apply Adapter Recommended Defaults</button>
+          <button class="btn btn-sm btn-danger" id="btnDeleteVoice">🗑 Delete Instrument</button>
+        </div>
+      </div>
+
+      <div class="insp-section">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+          <h4 style="margin:0">Descriptive Caption Text Node</h4>
+          <div class="subbar-group">
+            <span class="badge ${capNode?.is_named ? "badge-ok" : "badge-muted"}">${capNode?.is_named ? `🏷 ${capNode.name} (Shared)` : "Private Text Node"}</span>
+            <button class="btn btn-sm" id="btnNameVoiceCaption" title="Name & share this caption text node">🏷 Name / Share Caption</button>
+            <select id="vSharedCaptionPicker" title="Link to an existing named Text node">
+              <option value="">Shared caption…</option>
+              ${namedCaptions.map((t) => `<option value="${t.id}" ${t.id === p.caption_node_id ? "selected" : ""}>🏷 ${t.name}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+        <textarea id="vEditCaption" rows="3" style="width:100%" placeholder="Describe timbre, microphone, articulation, vocal style...">${capText}</textarea>
+      </div>
+
+      <div class="insp-section">
+        <h4>Inference Parameters</h4>
+        <div class="voice-form-grid">
+          <div class="voice-field"><label>Steps</label><input type="number" id="vpSteps" min="1" max="100" step="1" value="${dp.steps ?? (p.role === "vocal" ? 32 : 8)}" /></div>
+          <div class="voice-field"><label>Guidance Scale (CFG)</label><input type="number" id="vpCfg" min="0.5" max="12" step="0.1" value="${dp.guidance_scale ?? (p.role === "vocal" ? 2.6 : 1.0)}" /></div>
+          <div class="voice-field"><label>Decoder LoRA Scale</label><input type="number" id="vpDecScale" min="0" max="2" step="0.02" value="${dp.decoder_scale ?? (p.role === "vocal" ? 0.82 : 1.0)}" /></div>
+          <div class="voice-field"><label>Lyric Encoder LoRA Scale</label><input type="number" id="vpLyrScale" min="0" max="2" step="0.05" value="${dp.lyric_lora_scale ?? 1.0}" /></div>
+          <div class="voice-field"><label>Shift</label><input type="number" id="vpShift" min="0.5" max="6" step="0.5" value="${dp.shift ?? 3.0}" /></div>
+          <div class="voice-field"><label>ADG Guidance</label>
+            <select id="vpAdg">
+              <option value="true" ${dp.use_adg !== false ? "selected" : ""}>Enabled (XL / Base)</option>
+              <option value="false" ${dp.use_adg === false ? "selected" : ""}>Disabled (Turbo)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="insp-section">
+        <h4>Quick Test Audition</h4>
+        <div class="subbar-group">
+          <label>Test Phrase
+            <select id="vTestPhraseSel">
+              ${phrases.map((ph) => `<option value="${ph.id}" ${ph.id === state.selectedPhraseId ? "selected" : ""}>${ph.payload.name}</option>`).join("")}
+            </select>
+          </label>
+          <button class="btn btn-sm" id="vBtnTestGuide">⚡ Test Guide</button>
+          <button class="btn btn-sm btn-accent" id="vBtnTestAceStep">✦ Test Render (ACE-Step)</button>
+        </div>
+        <div id="vTestResultBar" style="margin-top:8px"></div>
+      </div>
+    `;
+
+    const saveVoice = (delayMs = 120) => {
+      scheduleNodeSave(v.id, v.payload, delayMs);
+    };
+
+    document.getElementById("vEditName").addEventListener("change", async (e) => {
+      const val = e.target.value.trim();
+      if (!val) return;
+      v.payload.name = val;
+      await api("PUT", `/api/nodes/${encodeURIComponent(v.id)}`, { payload: v.payload, label: val });
+      const ren = await api("PATCH", `/api/nodes/${encodeURIComponent(v.id)}/name`, { name: val });
+      applyServerState(ren.state);
+    });
+    document.getElementById("vEditRole").addEventListener("change", (e) => {
+      v.payload.role = e.target.value;
+      saveVoice(60);
+      renderVoicesLens();
+    });
+    document.getElementById("vEditEngine").addEventListener("change", (e) => {
+      v.payload.engine_id = e.target.value;
+      saveVoice(60);
+    });
+    document.getElementById("vEditAdapter").addEventListener("change", (e) => {
+      v.payload.model_ref = e.target.value;
+      document.getElementById("vEditModelCustom").value = e.target.value;
+      const ad = adapters[e.target.value];
+      if (ad?.recommended_params) {
+        v.payload.default_params = structuredClone(ad.recommended_params);
+        v.payload.role = ad.role || v.payload.role;
+      }
+      saveVoice(60);
+      renderVoicesLens();
+    });
+    document.getElementById("vEditModelCustom").addEventListener("change", (e) => {
+      v.payload.model_ref = e.target.value.trim();
+      saveVoice(80);
+    });
+    document.getElementById("vEditTimbreRef").addEventListener("change", (e) => {
+      v.payload.timbre_ref_node_id = e.target.value || undefined;
+      saveVoice(60);
+    });
+    document.getElementById("btnApplyAdapterDefaults").addEventListener("click", () => {
+      const ad = adapters[v.payload.model_ref];
+      if (!ad?.recommended_params) {
+        showToast("No registry defaults found for this model ref.");
+        return;
+      }
+      v.payload.default_params = structuredClone(ad.recommended_params);
+      saveVoice(60);
+      renderVoicesLens();
+      showToast(`Applied recommended defaults for ${v.payload.model_ref}`);
+    });
+    document.getElementById("btnDeleteVoice").addEventListener("click", async () => {
+      await deleteSelectedGraphNode(v);
+      renderVoicesLens();
+    });
+
+    document.getElementById("vEditCaption").addEventListener("input", (e) => {
+      if (capNode && capNode.is_editable) {
+        capNode.payload.value = e.target.value;
+        scheduleNodeSave(capNode.id, capNode.payload, 200);
+      } else {
+        v.payload.caption = e.target.value;
+        saveVoice(200);
+      }
+    });
+    document.getElementById("btnNameVoiceCaption").addEventListener("click", async () => {
+      await flushAllPendingSaves();
+      let cid = v.payload.caption_node_id;
+      if (!cid || !getNode(cid)) {
+        const created = await api("POST", "/api/nodes", {
+          kind: "text",
+          name: "",
+          label: `${v.payload.name} Caption`,
+          payload: { value: v.payload.caption || "", language: "en", role: "caption" },
+        });
+        cid = created.node.id;
+        const pCopy = structuredClone(v.payload);
+        pCopy.caption_node_id = cid;
+        pCopy.caption = "";
+        const upd = await api("PUT", `/api/nodes/${encodeURIComponent(v.id)}`, { payload: pCopy });
+        applyServerState(upd.state);
+      }
+      await promptRenameNode(cid, "Mikä tämä kuvaus-tekstisolmu on?");
+    });
+    document.getElementById("vSharedCaptionPicker").addEventListener("change", async (e) => {
+      const cid = e.target.value;
+      if (!cid) return;
+      await flushAllPendingSaves();
+      const pCopy = structuredClone(v.payload);
+      pCopy.caption_node_id = cid;
+      pCopy.caption = "";
+      const upd = await api("PUT", `/api/nodes/${encodeURIComponent(v.id)}`, { payload: pCopy });
+      applyServerState(upd.state);
+    });
+
+    const syncParams = () => {
+      v.payload.default_params = {
+        ...(v.payload.default_params || {}),
+        steps: Number(document.getElementById("vpSteps").value || 8),
+        guidance_scale: Number(document.getElementById("vpCfg").value || 1.0),
+        decoder_scale: Number(document.getElementById("vpDecScale").value || 1.0),
+        lyric_lora_scale: Number(document.getElementById("vpLyrScale").value || 1.0),
+        shift: Number(document.getElementById("vpShift").value || 3.0),
+        use_adg: document.getElementById("vpAdg").value === "true",
+      };
+      saveVoice(140);
+    };
+    ["vpSteps", "vpCfg", "vpDecScale", "vpLyrScale", "vpShift", "vpAdg"].forEach((id) => {
+      document.getElementById(id).addEventListener("change", syncParams);
+    });
+
+    const runVoiceTest = async (engId) => {
+      await flushAllPendingSaves();
+      const phId = document.getElementById("vTestPhraseSel").value;
+      const resBar = document.getElementById("vTestResultBar");
+      resBar.innerHTML = `<span class="badge badge-warn">⏳ Rendering test with ${engId}…</span>`;
+      try {
+        const res = await api("POST", "/api/commands/render", {
+          phrase_id: phId,
+          voice_id: v.id,
+          engine_id: engId,
+          seed: 42,
+        });
+        applyServerState(res.state);
+        const bar2 = document.getElementById("vTestResultBar");
+        if (bar2) {
+          bar2.innerHTML = `<span class="badge badge-ok">Rendered ${res.node.id}</span> <audio controls src="${res.audio_url}" style="height:28px;vertical-align:middle"></audio>`;
+        }
+      } catch (err) {
+        const bar2 = document.getElementById("vTestResultBar");
+        if (bar2) bar2.innerHTML = `<span class="badge badge-err">${err.message}</span>`;
+      }
+    };
+    document.getElementById("vBtnTestGuide").addEventListener("click", () => runVoiceTest("guide_synth"));
+    document.getElementById("vBtnTestAceStep").addEventListener("click", () => runVoiceTest("acestep"));
+  }
+
+  // ==================== LENS 3: TRACKS & ARRANGEMENT ====================
 
   function addClipToTrack(trackId, realizationId, startBeat) {
     const tr = getNode(trackId);
@@ -2119,6 +2420,7 @@
     if (!state.data) return;
     renderTopbar();
     if (state.activeLens === "composer") renderComposerControls();
+    if (state.activeLens === "voices") renderVoicesLens();
     if (state.activeLens === "tracks") renderTracksLens();
     if (state.activeLens === "graph") renderProvenanceGraph();
     if (state.activeLens === "mixer") renderMixer();
@@ -2353,6 +2655,33 @@
     document.getElementById("btnPreviewGuide").addEventListener("click", () => runRender("guide_synth"));
     document.getElementById("btnRenderAceStep").addEventListener("click", () => runRender("acestep"));
 
+    document.getElementById("btnNewInstrumentVoice").addEventListener("click", async () => {
+      await flushAllPendingSaves();
+      const n = nodesByKind("voice").length + 1;
+      const res = await api("POST", "/api/commands/create-voice", {
+        name: `Instrument ${n}`,
+        role: "instrument",
+        engine_id: "acestep",
+        model_ref: "stage2_turbo_super",
+      });
+      state.selectedVoiceId = res.node.id;
+      applyServerState(res.state);
+      showToast(`Created instrument: ${res.node.name}`);
+    });
+    document.getElementById("btnNewVocalVoice").addEventListener("click", async () => {
+      await flushAllPendingSaves();
+      const n = nodesByKind("voice").length + 1;
+      const res = await api("POST", "/api/commands/create-voice", {
+        name: `Finnish Vocal ${n}`,
+        role: "vocal",
+        engine_id: "acestep",
+        model_ref: "stage5_fi_vocal_xl",
+      });
+      state.selectedVoiceId = res.node.id;
+      applyServerState(res.state);
+      showToast(`Created vocal: ${res.node.name}`);
+    });
+
     document.getElementById("btnNewTrack").addEventListener("click", async () => {
       await flushAllPendingSaves();
       const n = nodesByKind("track").length + 1;
@@ -2546,9 +2875,10 @@
           return;
         }
         if (e.key === "1") switchLens("composer");
-        if (e.key === "2") switchLens("tracks");
-        if (e.key === "3") switchLens("graph");
+        if (e.key === "2") switchLens("voices");
+        if (e.key === "3") switchLens("tracks");
         if (e.key === "4") switchLens("mixer");
+        if (e.key === "5") switchLens("graph");
       }
     });
 

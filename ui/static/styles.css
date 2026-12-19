@@ -152,7 +152,31 @@ select, input[type="text"], input[type="number"], textarea {
   background: var(--surface-2); border: 1px solid var(--border); font-size: 12px;
 }
 
-/* ==================== LENS 2: TRACKS & ARRANGEMENT ==================== */
+/* ==================== LENS 2: SUPER-INSTRUMENTS (VOICES) ==================== */
+.voices-grid {
+  flex: 1; display: grid; grid-template-columns: 300px 1fr; gap: 12px;
+  padding: 12px; overflow: hidden;
+}
+.voices-list-card, .voice-editor-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.voice-item {
+  padding: 9px 10px; border-radius: 8px; background: var(--surface-2); border: 2px solid var(--border);
+  cursor: pointer; display: flex; flex-direction: column; gap: 4px;
+}
+.voice-item:hover { border-color: var(--accent-bright); }
+.voice-item.selected { border-color: var(--cyan); background: #162033; }
+.voice-editor-body {
+  padding: 14px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 12px;
+}
+.voice-form-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px;
+}
+.voice-field { display: flex; flex-direction: column; gap: 4px; }
+.voice-field label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 700; }
+
+/* ==================== LENS 3: TRACKS & ARRANGEMENT ==================== */
 .tracks-grid {
   flex: 1; display: grid; grid-template-columns: 290px 1fr; gap: 12px;
   padding: 12px; overflow: hidden;
