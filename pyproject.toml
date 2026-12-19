@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "super-studio"
+version = "0.1.0"
+description = "Provenance-First AI Music Studio & Super-Instrument 2.0 Engine"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+audio = ["soundfile", "scipy"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+include = ["core*", "engine*", "ui*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

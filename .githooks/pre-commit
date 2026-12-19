@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+python3 "$REPO_ROOT/tools/gate.py" --root "$REPO_ROOT"
