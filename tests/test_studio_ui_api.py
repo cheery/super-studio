@@ -1,0 +1,233 @@
+"""Offline HTTP API & static asset tests for Super Studio 3-Lens UI (Spec 004)."""
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ui.server import create_http_server
+
+
+def _http_json(base_url: str, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+@pytest.fixture()
+def live_server(tmp_path: Path):
+    server, app = create_http_server(tmp_path / "proj", host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}", app
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+# ---------------------------------------------------------------------------
+# POS-01: Starter Session + Static Assets + Auto-Save + Undo/Redo
+# ---------------------------------------------------------------------------
+
+
+def test_pos01_starter_session_static_assets_autosave_and_undo(live_server) -> None:
+    base_url, app = live_server
+
+    # Static assets serve cleanly
+    with urllib.request.urlopen(f"{base_url}/", timeout=5) as resp:
+        html = resp.read().decode("utf-8")
+        assert resp.status == 200
+        assert "Super Studio" in html
+    with urllib.request.urlopen(f"{base_url}/static/app.js", timeout=5) as resp:
+        assert resp.status == 200
+
+    status, st = _http_json(base_url, "GET", "/api/state")
+    assert status == 200
+    assert st["tags"]["project.bpm"] == "bpm"
+    assert st["tags"]["project.key"] == "key"
+    assert st["tags"]["project.master"] == "mix_master"
+    assert (app.project_dir / "studio.json").is_file()
+
+    # Update BPM node -> auto-saves, can_undo flips True, undo restores 120
+    status, upd = _http_json(base_url, "PUT", "/api/nodes/bpm", {"payload": {"value": "126", "unit": "bpm"}})
+    assert status == 200
+    assert upd["node"]["payload"]["value"] == "126"
+    assert upd["state"]["can_undo"] is True
+
+    status, und = _http_json(base_url, "POST", "/api/undo", {})
+    assert status == 200
+    assert und["changed"] is True
+    bpm_after = next(n for n in und["state"]["nodes"] if n["id"] == "bpm")
+    assert bpm_after["payload"]["value"] == "120"
+
+
+# ---------------------------------------------------------------------------
+# POS-02: Detect Key -> Derived Tag + Render Guide + WAV Serving + Cache Hit
+# ---------------------------------------------------------------------------
+
+
+def test_pos02_detect_key_render_guide_wav_and_cache_hit(live_server) -> None:
+    base_url, _app = live_server
+
+    status, dk = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/detect-key",
+        {"phrase_id": "phrase_piano", "bind_project_key": True},
+    )
+    assert status == 200
+    assert dk["key"] == "C# major"
+    assert dk["state"]["tags"]["project.key"] == dk["key_node_id"]
+
+    # Render instant Guide Synth preview
+    status, r1 = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {
+            "phrase_id": "phrase_piano",
+            "voice_id": "voice_piano",
+            "seed": 42,
+            "engine_id": "guide_synth",
+            "assign_channel_id": "ch_piano",
+        },
+    )
+    assert status == 200
+    assert r1["cache_hit"] is False
+    assert r1["audio_url"].startswith("/api/audio/")
+
+    # Serve real WAV bytes (with RIFF header and Range request support)
+    with urllib.request.urlopen(f"{base_url}{r1['audio_url']}", timeout=5) as resp:
+        wav_bytes = resp.read()
+        assert resp.status == 200
+        assert wav_bytes[:4] == b"RIFF"
+
+    range_req = urllib.request.Request(f"{base_url}{r1['audio_url']}", headers={"Range": "bytes=0-15"})
+    with urllib.request.urlopen(range_req, timeout=5) as resp:
+        assert resp.status == 206
+        assert len(resp.read()) == 16
+
+    # Second identical render -> idempotent cache hit!
+    status, r2 = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {
+            "phrase_id": "phrase_piano",
+            "voice_id": "voice_piano",
+            "seed": 42,
+            "engine_id": "guide_synth",
+        },
+    )
+    assert status == 200
+    assert r2["cache_hit"] is True
+    assert r2["node"]["id"] == r1["node"]["id"]
+
+
+# ---------------------------------------------------------------------------
+# POS-03: Immutability 409 + Thaw + Edit + Detach Origin + Metadata No-Stale
+# ---------------------------------------------------------------------------
+
+
+def test_pos03_immutability_409_thaw_detach_and_metadata_no_stale(live_server) -> None:
+    base_url, _app = live_server
+
+    # Produce a derived key node and a derived realization
+    _, dk = _http_json(base_url, "POST", "/api/commands/detect-key", {"phrase_id": "phrase_piano"})
+    derived_key_id = dk["key_node_id"]
+    _, r1 = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_piano", "voice_id": "voice_piano", "engine_id": "guide_synth"},
+    )
+    real_id = r1["node"]["id"]
+
+    # Direct PUT on immutable derived node -> 409 IMMUTABLE_NODE
+    status, err = _http_json(base_url, "PUT", f"/api/nodes/{derived_key_id}", {"payload": "D minor"})
+    assert status == 409
+    assert err["code"] == "IMMUTABLE_NODE"
+    assert err["hint"] == "thaw"
+
+    # Thaw -> Edit -> Detach Origin
+    status, thawed = _http_json(base_url, "POST", f"/api/nodes/{derived_key_id}/thaw", {})
+    assert status == 201
+    copy_id = thawed["node"]["id"]
+    assert thawed["node"]["is_thawed"] is True
+
+    status, edited = _http_json(base_url, "PUT", f"/api/nodes/{copy_id}", {"payload": "A# minor"})
+    assert status == 200
+    assert edited["node"]["payload"]["value"] == "A# minor"
+
+    status, detached = _http_json(base_url, "POST", f"/api/nodes/{copy_id}/detach-thaw", {})
+    assert status == 200
+    assert detached["node"]["origin"] is None
+    assert detached["node"]["is_thawed"] is False
+
+    # PATCH metadata (x, y) on upstream phrase NEVER causes downstream realization staleness!
+    status, meta = _http_json(base_url, "PATCH", "/api/nodes/phrase_piano/metadata", {"x": 320, "y": 140})
+    assert status == 200
+    assert meta["node"]["metadata"]["x"] == 320
+    _, st = _http_json(base_url, "GET", "/api/state")
+    real_node = next(n for n in st["nodes"] if n["id"] == real_id)
+    assert real_node["is_stale"] is False
+
+
+# ---------------------------------------------------------------------------
+# POS-04: Live Finnish Analyzer Endpoint
+# ---------------------------------------------------------------------------
+
+
+def test_pos04_finnish_analyzer_endpoint(live_server) -> None:
+    base_url, _app = live_server
+    status, rep = _http_json(
+        base_url,
+        "POST",
+        "/api/analyze/finnish",
+        {
+            "lyrics_text": "[Chorus]\nKatkarapukonsertto",
+            "notes": [{"pitch": 61, "dur_beats": 1}, {"pitch": 63, "dur_beats": 1}],
+        },
+    )
+    assert status == 200
+    assert rep["status"] == "overflow_warning"
+    assert rep["syllable_count"] == 7
+    assert rep["ipa"] == "kɑtkɑrɑpukonsertːo"
+    assert rep["warnings"]
+
+
+# ---------------------------------------------------------------------------
+# NEG-01 & NEG-02: Vocal Empty Lyrics 400 & Dangling Tag 404
+# ---------------------------------------------------------------------------
+
+
+def test_neg01_and_neg02_error_contracts(live_server) -> None:
+    base_url, _app = live_server
+
+    # NEG-01: Vocal voice on empty-lyrics phrase -> 400 EMPTY_LYRICS
+    status, err = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_piano", "voice_id": "voice_vocal", "engine_id": "guide_synth"},
+    )
+    assert status == 400
+    assert err["code"] == "EMPTY_LYRICS"
+
+    # NEG-02: Dangling tag -> 404 MISSING_NODE
+    status, err = _http_json(base_url, "POST", "/api/tags", {"tag": "project.bpm", "node_id": "nonexistent"})
+    assert status == 404
+    assert err["code"] == "MISSING_NODE"

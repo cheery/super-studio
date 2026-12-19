@@ -4,16 +4,11 @@
 
 ## Now (WIP Limit: 1)
 
-### WRK-004: 3-Lens Studio UI Prototype (`ui/` — Composer Canvas, Provenance Graph, Mixer + Bottom FX Rack)
-- **Because:** A giant tracklist dominates composing and hides recipes; separating the Composer/Lyrics canvas, interactive Provenance Graph, and Mixer (clean Channel Strips + horizontal WebAudio/DSP FX Rack) directly solves DAW 1.0's UX failures.
-- **Spec:** `specs/004-studio-ui-and-mixer-fx.md` *(to write before coding)*
-- **Postcondition:** Browser UI runs over `core/` + `StudioRunner` with zero-loss debounced auto-save, Undo/Redo, Named DAG Tag bindings (`project.bpm`, `project.key`), 1-click recipe inspection/forking/thawing, and live WebAudio Channel Strip (`HPF/EQ -> Comp -> Room` + master LUFS).
-
-## Next (Ordered Next-Generation Roadmap)
-
 ### WRK-005: [Modal — Month 2] Finnish Forced Alignment + Stage 5 Distillation Dataset
 - **Because:** Training a lightweight ~80M SVS model requires phoneme-level timestamps and clean Finnish singing pairs; we already hold 6,920 high-bandwidth Finnish clips + 48 kHz GTSinger on Modal volume `daw-instrument-vol`.
 - **Postcondition:** Modular Modal scripts (`engine/training/`) align `/vol/finnish_vocal_hq` to IPA + F0 and optionally generate 500–1,500 CER<2% / `oct_fold`>0.90 distilled 48 kHz Finnish singing clips on `daw-instrument-vol`.
+
+## Next (Ordered Next-Generation Roadmap)
 
 ### WRK-006: [Modal — Month 2] Lightweight Finnish Flow-Matching SVS (~50–100M) + Zero-Shot SVC
 - **Because:** ACE-Step 4B XL takes 15–25 s/clip and still guesses syllable alignment implicitly; a dedicated ~80M IPA+F0 SVS + ~100M SVC renders deterministic Finnish singing in ~0.5–2 s with consistent artist timbre across a full album.
@@ -24,6 +19,11 @@
 - **Postcondition:** Single-instrument stem engine renders piano/bass/strings/guitar in `< 3 s` with chroma fidelity `> 0.90` and fits concurrently in memory alongside SVS.
 
 ## Done
+
+### WRK-004: 3-Lens Studio UI Prototype (`ui/` — Composer Canvas, Provenance Graph, Mixer + Bottom FX Rack)
+- **Because:** A giant tracklist dominates composing and hides recipes; separating the Composer/Lyrics canvas, interactive Provenance Graph, and Mixer (clean Channel Strips + horizontal WebAudio/DSP FX Rack) directly solves DAW 1.0's UX failures.
+- **Spec:** `specs/004-studio-ui-and-mixer-fx.md`
+- **Postcondition:** Zero-dependency stdlib HTTP server (`ui/server.py`, `python3 -m ui`) + 3-lens web frontend (`ui/static/{index.html,styles.css,app.js}`) with zero-loss debounced auto-save, Undo/Redo, interactive piano roll + live Finnish syllable/IPA guard, draggable Provenance Graph with `Thaw`/`Detach`/`Fork`/`Bind Tag`, and live WebAudio horizontal FX Rack (`HPF -> EQ3 -> Comp -> Room`); verified via `node --check`, `52 passed`, and `tools/gate.py` green.
 
 ### WRK-003: Engine Protocol, Named DAG Tags & ACE-Step Stage 5 / 2B Turbo Bridge
 - **Because:** Before Modal budget refreshes for SVS 2.0 training (~1 month), `super-studio` needed Named DAG Tags (`project.bpm`, `project.key`), a swappable `AudioEngine` protocol, and a clean bridge to `henrituhola/super-studio-loras` enforcing traps T01/T03/T04/T06.

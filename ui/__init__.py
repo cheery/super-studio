@@ -1,4 +1,4 @@
-"""3-Lens Studio UI package (Composer/Lyrics Canvas, Provenance Graph, Mixer + Bottom FX Rack)."""
-from __future__ import annotations
+"""Super Studio 3-Lens Web UI & zero-dependency local HTTP API (`ui/`)."""
+from .server import StudioApp, create_http_server, run_server
 
-__all__: list[str] = []
+__all__ = ["StudioApp", "create_http_server", "run_server"]

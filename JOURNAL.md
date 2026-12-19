@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-19 — Session 005: Ship `WRK-004` 3-Lens Studio UI, Stdlib HTTP API & WebAudio FX Rack (`ui/`)
+
+### Decisions
+
+- **DEC-008**: Build `ui/` on Python stdlib `ThreadingHTTPServer` + zero-build vanilla ES6 & live WebAudio DSP rather than pulling FastAPI/Node/React bundler toolchains.
+  - **Why:** Runs immediately on any local Python 3.10+ interpreter (`python3 -m ui --port 8787`), boots in `< 30 ms`, keeps the entire 3-lens studio (`Composer`, `Provenance Graph`, `Mixer + Horizontal FX Rack`) transparent and easy to iterate on, and enables fast real-HTTP offline tests without external packages.
+  - **Rejected:** FastAPI + Vite/React SPA (missing `fastapi` in `.venv`, adds build latency and dependency drift before real studio UX feedback is gathered).
+  - **Reversibility:** High (clean JSON REST API contract in `specs/004-studio-ui-and-mixer-fx.md` allows swapping either frontend or ASGI server independently).
+
+### Kaizen
+
+- **Learned:** Completing `WRK-001` through `WRK-004` in sequential `WIP = 1` spec-first slices produced a complete, playable local studio (52 offline tests in ~3 s, 12.9 ms pre-commit gate) with zero external web dependencies before spending a single euro on Month-2 Modal training.
+- **Mistakes & mechanism:** Checking for `fastapi` upfront before writing `ui/server.py` avoided a broken import dependency and led to a cleaner zero-dependency stdlib server verified end-to-end over real HTTP sockets (`tests/test_studio_ui_api.py`).
+- **Next:** Human interactive browser + ear-check session (`python3 -m ui --port 8787`) to test real composing ergonomics and live ACE-Step XPU renders; when Modal budget refreshes in January, begin `WRK-005` (Finnish forced alignment + Stage 5 distillation dataset on `daw-instrument-vol`).
+
 ## 2026-12-19 — Session 004: Ship `WRK-003` Named DAG Tags, `AudioEngine` Protocol & ACE-Step Bridge
 
 ### Decisions

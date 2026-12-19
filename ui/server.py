@@ -1,0 +1,654 @@
+"""Zero-dependency HTTP API & `StudioApp` controller for Super Studio (`ui/server.py`).
+
+Runs on Python stdlib `ThreadingHTTPServer` (`python3 -m ui --port 8787`),
+backing the 3-Lens Studio UI (Composer & Lyrics, Provenance Graph, Mixer + FX Rack)
+directly over `core.ProvenanceGraph`, `engine.AudioBlobStore`, and `engine.StudioRunner`.
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import re
+import threading
+import urllib.parse
+from decimal import Decimal
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Mapping
+
+from core import (
+    CycleError,
+    DuplicateNodeError,
+    EmptyLyricsError,
+    ImmutableNodeError,
+    InvalidThawError,
+    MissingNodeError,
+    Node,
+    PayloadValidationError,
+    ProvenanceGraph,
+    UnknownNodeKindError,
+)
+from engine.acestep_bridge import AceStepEngine
+from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
+from engine.protocol import AudioEngine, GuideSynthEngine
+from engine.registry import list_available_adapters
+from engine.runner import StudioRunner
+from engine.store import AudioBlobStore
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_SHA_WAV_RE = re.compile(r"^/api/audio/([0-9a-f]{64})\.wav$")
+
+
+def default_channel_fx() -> list[dict[str, Any]]:
+    """Standard horizontal FX Rack signal chain (`HPF -> 3-Band EQ -> Comp -> Room`)."""
+    return [
+        {"type": "hpf", "enabled": True, "freq_hz": 80},
+        {"type": "eq3", "enabled": True, "low_db": 0, "mid_db": 0, "high_db": 0},
+        {"type": "comp", "enabled": False, "threshold_db": -18, "ratio": 3, "attack_ms": 12, "release_ms": 140},
+        {"type": "room", "enabled": False, "wet": 0.18, "decay_sec": 1.4},
+    ]
+
+
+def build_starter_graph() -> ProvenanceGraph:
+    """Create a clean, playable starter Provenance DAG (C# major evening indie sketch)."""
+    g = ProvenanceGraph()
+    bpm = g.create_node("decimal", {"value": Decimal("120"), "unit": "bpm"}, node_id="bpm", label="Tempo (BPM)")
+    key = g.create_node("text", {"value": "C# major", "language": "", "role": "key"}, node_id="key", label="Song Key")
+    g.bind_tag("project.bpm", bpm.id)
+    g.bind_tag("project.key", key.id)
+
+    g.create_node(
+        "phrase",
+        {
+            "name": "Evening Piano Motif",
+            "length_bars": 4,
+            "notes": [
+                {"start_beat": 0, "dur_beats": 1, "pitch": 68, "velocity": 92},
+                {"start_beat": 1, "dur_beats": 1, "pitch": 66, "velocity": 88},
+                {"start_beat": 2, "dur_beats": 1, "pitch": 65, "velocity": 90},
+                {"start_beat": 3, "dur_beats": 1, "pitch": 68, "velocity": 94},
+                {"start_beat": 4, "dur_beats": 1, "pitch": 61, "velocity": 96},
+                {"start_beat": 5, "dur_beats": 1, "pitch": 63, "velocity": 90},
+                {"start_beat": 6, "dur_beats": 2, "pitch": 65, "velocity": 92},
+                {"start_beat": 8, "dur_beats": 1, "pitch": 66, "velocity": 90},
+                {"start_beat": 9, "dur_beats": 1, "pitch": 65, "velocity": 88},
+                {"start_beat": 10, "dur_beats": 1, "pitch": 63, "velocity": 86},
+                {"start_beat": 11, "dur_beats": 1, "pitch": 66, "velocity": 92},
+                {"start_beat": 12, "dur_beats": 1, "pitch": 60, "velocity": 88},
+                {"start_beat": 13, "dur_beats": 1, "pitch": 61, "velocity": 94},
+                {"start_beat": 14, "dur_beats": 2, "pitch": 63, "velocity": 90},
+            ],
+            "lyrics_text": "",
+            "language": "fi",
+        },
+        node_id="phrase_piano",
+        label="Evening Piano Motif",
+    )
+    g.create_node(
+        "phrase",
+        {
+            "name": "Hiljainen Huone (Vocal)",
+            "length_bars": 4,
+            "notes": [
+                {"start_beat": 0, "dur_beats": 1, "pitch": 68, "velocity": 96, "syllable": "Hil"},
+                {"start_beat": 1, "dur_beats": 1, "pitch": 66, "velocity": 94, "syllable": "jai"},
+                {"start_beat": 2, "dur_beats": 2, "pitch": 65, "velocity": 96, "syllable": "nen"},
+                {"start_beat": 4, "dur_beats": 2, "pitch": 61, "velocity": 98, "syllable": "huo"},
+                {"start_beat": 6, "dur_beats": 2, "pitch": 63, "velocity": 92, "syllable": "ne"},
+                {"start_beat": 8, "dur_beats": 1, "pitch": 66, "velocity": 94, "syllable": "il"},
+                {"start_beat": 9, "dur_beats": 1, "pitch": 65, "velocity": 92, "syllable": "ta"},
+                {"start_beat": 10, "dur_beats": 2, "pitch": 63, "velocity": 94, "syllable": "kuu"},
+                {"start_beat": 12, "dur_beats": 2, "pitch": 61, "velocity": 96, "syllable": "le"},
+                {"start_beat": 14, "dur_beats": 2, "pitch": 65, "velocity": 92, "syllable": "e"},
+            ],
+            "lyrics_text": "[Chorus]\nHiljainen huone, ilta kuulee",
+            "language": "fi",
+        },
+        node_id="phrase_vocal",
+        label="Hiljainen Huone (Vocal)",
+    )
+    g.create_node(
+        "voice",
+        {
+            "name": "Felt Piano (Turbo)",
+            "role": "instrument",
+            "caption": "warm intimate felt piano, soft hammers, dry studio close mic",
+            "engine_id": "acestep",
+            "model_ref": "stage2_turbo_super",
+            "default_params": {"steps": 8, "guidance_scale": 1.0, "decoder_scale": 1.0},
+        },
+        node_id="voice_piano",
+        label="Felt Piano (Turbo)",
+    )
+    g.create_node(
+        "voice",
+        {
+            "name": "Finnish Indie Vocal (Stage 5 XL)",
+            "role": "vocal",
+            "caption": "clear wistful Finnish female indie vocal, intimate close mic, dry studio",
+            "engine_id": "acestep",
+            "model_ref": "stage5_fi_vocal_xl",
+            "default_params": {"steps": 32, "guidance_scale": 2.6, "decoder_scale": 0.82, "lyric_lora_scale": 1.0},
+        },
+        node_id="voice_vocal",
+        label="Finnish Indie Vocal (Stage 5 XL)",
+    )
+
+    ch_piano = g.create_node(
+        "mix_channel",
+        {
+            "name": "Piano",
+            "gain_db": Decimal("-1.5"),
+            "pan": Decimal("-0.15"),
+            "mute": False,
+            "solo": False,
+            "fx": default_channel_fx(),
+            "sends": {},
+            "placements": [],
+        },
+        node_id="ch_piano",
+        label="Mix: Piano",
+    )
+    ch_vocal = g.create_node(
+        "mix_channel",
+        {
+            "name": "Lead Vocal",
+            "gain_db": Decimal("0"),
+            "pan": Decimal("0"),
+            "mute": False,
+            "solo": False,
+            "fx": [
+                {"type": "hpf", "enabled": True, "freq_hz": 100},
+                {"type": "eq3", "enabled": True, "low_db": -1, "mid_db": 1.5, "high_db": 2},
+                {"type": "comp", "enabled": True, "threshold_db": -16, "ratio": 3.5, "attack_ms": 10, "release_ms": 120},
+                {"type": "room", "enabled": True, "wet": 0.22, "decay_sec": 1.6},
+            ],
+            "sends": {},
+            "placements": [],
+        },
+        node_id="ch_vocal",
+        label="Mix: Lead Vocal",
+    )
+    master = g.create_node(
+        "mix_chain",
+        {
+            "name": "Master Bus",
+            "master_gain_db": Decimal("0"),
+            "target_lufs": Decimal("-14"),
+            "channel_ids": [ch_piano.id, ch_vocal.id],
+            "master_fx": [],
+        },
+        node_id="mix_master",
+        label="Master Bus",
+    )
+    g.bind_tag("project.master", master.id)
+    # Clear starter undo history so first user action is clean
+    g._undo_stack.clear()
+    g._redo_stack.clear()
+    return g
+
+
+class StudioApp:
+    """Thread-safe controller backing the Super Studio HTTP API and auto-saving to disk."""
+
+    def __init__(
+        self,
+        project_dir: Path | str,
+        *,
+        engines: Mapping[str, AudioEngine] | None = None,
+    ) -> None:
+        self.project_dir = Path(project_dir).expanduser().resolve()
+        self.project_dir.mkdir(parents=True, exist_ok=True)
+        self.graph_path = self.project_dir / "studio.json"
+        self.blob_store = AudioBlobStore(self.project_dir / "audio")
+
+        eng_map: dict[str, AudioEngine] = {"guide_synth": GuideSynthEngine(), "acestep": AceStepEngine()}
+        if engines:
+            eng_map.update(engines)
+        self.runner = StudioRunner(self.blob_store, engines=eng_map)
+        self._lock = threading.RLock()
+
+        if self.graph_path.is_file():
+            self.graph = ProvenanceGraph.load_json(self.graph_path)
+        else:
+            self.graph = build_starter_graph()
+            self.graph.save_json(self.graph_path)
+
+    def _save(self) -> None:
+        self.graph.save_json(self.graph_path)
+
+    def _serialize_node(self, node: Node) -> dict[str, Any]:
+        d = node.to_dict()
+        d["is_derived"] = node.is_derived
+        d["is_immutable"] = node.is_immutable
+        d["is_editable"] = node.is_editable
+        d["is_thawed"] = node.is_thawed
+        d["is_stale"] = self.graph.is_stale(node.id)
+        d["thaw_source_changed"] = self.graph.is_thaw_source_changed(node.id)
+        d["tags"] = list(self.graph.tags_for_node(node.id))
+        d["upstream"] = list(self.graph.upstream(node.id, recursive=False))
+        d["downstream"] = list(self.graph.downstream(node.id, recursive=False))
+        if node.kind == "realization":
+            sha = str(node.payload.get("audio_sha256", ""))
+            d["audio_url"] = f"/api/audio/{sha}.wav" if self.blob_store.has(sha) else None
+        return d
+
+    def get_state(self) -> dict[str, Any]:
+        with self._lock:
+            adapters = {
+                name: {
+                    "role": ad.spec.role,
+                    "base_model": ad.spec.base_model,
+                    "has_lyric_encoder_lora": ad.has_lyric_encoder_lora,
+                    "recommended_params": ad.spec.recommended_params,
+                }
+                for name, ad in list_available_adapters().items()
+            }
+            return {
+                "project_dir": str(self.project_dir),
+                "can_undo": self.graph.can_undo,
+                "can_redo": self.graph.can_redo,
+                "tags": self.graph.list_tags(),
+                "stale_nodes": list(self.graph.stale_nodes()),
+                "kinds": list(self.graph.registry.list_kinds()),
+                "engines": sorted(self.runner._engines.keys()),
+                "adapters": adapters,
+                "nodes": [self._serialize_node(n) for n in self.graph.nodes()],
+            }
+
+    def create_node(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            node = self.graph.create_node(
+                str(body["kind"]),
+                body["payload"],
+                node_id=body.get("node_id"),
+                label=str(body.get("label", "")),
+                metadata=body.get("metadata"),
+            )
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
+    def update_node(self, node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            node = self.graph.update_node(
+                node_id,
+                body["payload"],
+                label=body.get("label"),
+            )
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
+    def update_metadata(self, node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            existing = self.graph.get(node_id)
+            merged = dict(existing.metadata)
+            merged.update(body.get("metadata") if "metadata" in body else body)
+            node = self.graph.set_metadata(node_id, merged)
+            self._save()
+            return {"node": self._serialize_node(node)}
+
+    def thaw_node(self, node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            node = self.graph.thaw(node_id, new_node_id=body.get("new_node_id"), label=body.get("label"))
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
+    def detach_thaw(self, node_id: str) -> dict[str, Any]:
+        with self._lock:
+            node = self.graph.detach_thaw_origin(node_id)
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
+    def bind_tag(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            node = self.graph.bind_tag(str(body["tag"]), str(body["node_id"]))
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
+    def unbind_tag(self, tag_name: str) -> dict[str, Any]:
+        with self._lock:
+            removed = self.graph.unbind_tag(tag_name)
+            if removed:
+                self._save()
+            return {"removed": removed, "state": self.get_state()}
+
+    def undo(self) -> dict[str, Any]:
+        with self._lock:
+            changed = self.graph.undo()
+            if changed:
+                self._save()
+            return {"changed": changed, "state": self.get_state()}
+
+    def redo(self) -> dict[str, Any]:
+        with self._lock:
+            changed = self.graph.redo()
+            if changed:
+                self._save()
+            return {"changed": changed, "state": self.get_state()}
+
+    def analyze_finnish(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        lyrics = str(body.get("lyrics_text", ""))
+        notes = list(body.get("notes") or [])
+        report = align_lyrics_to_notes(lyrics, notes)
+        return {
+            "status": report.status,
+            "syllables": syllabify_text(lyrics),
+            "ipa": text_to_ipa(lyrics),
+            "syllable_count": report.syllable_count,
+            "note_count": report.note_count,
+            "ratio": report.ratio,
+            "pairs": [
+                {
+                    "note_index": p.note_index,
+                    "syllable": p.syllable,
+                    "ipa": p.ipa,
+                    "is_melisma_extension": p.is_melisma_extension,
+                }
+                for p in report.pairs
+            ],
+            "overflow_syllables": list(report.overflow_syllables),
+            "warnings": list(report.warnings),
+        }
+
+    def command_detect_key(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            phrase_id = str(body["phrase_id"])
+            bind_key = bool(body.get("bind_project_key", True))
+            derived = self.runner.detect_and_derive_key(self.graph, phrase_id, bind_project_key=bind_key)
+            self._save()
+            return {
+                "key": derived["key"].as_text(),
+                "key_node_id": derived["key"].id,
+                "in_scale_ratio": str(derived["in_scale_ratio"].as_decimal()),
+                "state": self.get_state(),
+            }
+
+    def command_render(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            phrase_id = str(body["phrase_id"])
+            voice_id = str(body["voice_id"])
+            ex = self.runner.render_realization(
+                self.graph,
+                phrase_id,
+                voice_id,
+                bpm_node_id=body.get("bpm_node_id"),
+                key_node_id=body.get("key_node_id"),
+                song_map_id=body.get("song_map_id"),
+                lyrics_node_id=body.get("lyrics_node_id"),
+                prefix_realization_id=body.get("prefix_realization_id"),
+                section_name=str(body.get("section_name", "")),
+                seed=int(body.get("seed", 42)),
+                params=body.get("params"),
+                engine_id=body.get("engine_id"),
+                sample_rate=int(body.get("sample_rate", 48000)),
+                label=str(body.get("label", "")),
+            )
+            # Optionally auto-assign freshly rendered audio to a mix channel if requested
+            channel_id = body.get("assign_channel_id")
+            if channel_id and channel_id in self.graph:
+                ch = self.graph.get(str(channel_id))
+                if ch.kind == "mix_channel" and ch.is_editable:
+                    cp = ch.payload_copy()
+                    cp["placements"] = [{"realization_id": ex.node.id, "start_bar": 0}]
+                    self.graph.update_node(ch.id, cp)
+            self._save()
+            return {
+                "node": self._serialize_node(ex.node),
+                "audio_url": f"/api/audio/{ex.node.payload['audio_sha256']}.wav",
+                "cache_hit": ex.cache_hit,
+                "warnings": list(ex.warnings),
+                "state": self.get_state(),
+            }
+
+    def command_fork_render(self, node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Fork an existing derived realization with a new Voice (1-click model upgrade / A/B)."""
+        with self._lock:
+            src = self.graph.get(node_id)
+            if not src.is_derived or src.origin is None:
+                raise ValueError(f"Node `{node_id}` is not a derived realization")
+            assert hasattr(src.origin, "inputs")
+            inputs = src.origin.inputs
+            phrase_id = str(body.get("phrase_id") or inputs["phrase"][0])
+            voice_id = str(body.get("voice_id") or inputs["voice"][0])
+            lyrics_id = body.get("lyrics_node_id") or (inputs["lyrics"][0] if "lyrics" in inputs else None)
+            seed = int(body.get("seed", src.origin.params.get("seed", 42)))
+            engine_id = body.get("engine_id")
+            return self.command_render(
+                {
+                    "phrase_id": phrase_id,
+                    "voice_id": voice_id,
+                    "lyrics_node_id": lyrics_id,
+                    "section_name": str(body.get("section_name", src.payload.get("section_name", ""))),
+                    "seed": seed,
+                    "engine_id": engine_id,
+                    "params": body.get("params"),
+                    "label": body.get("label", ""),
+                }
+            )
+
+
+def _error_response(exc: Exception) -> tuple[int, dict[str, Any]]:
+    if isinstance(exc, ImmutableNodeError):
+        return HTTPStatus.CONFLICT, {"error": str(exc), "code": "IMMUTABLE_NODE", "hint": "thaw"}
+    if isinstance(exc, EmptyLyricsError):
+        return HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "EMPTY_LYRICS"}
+    if isinstance(exc, (MissingNodeError, FileNotFoundError, KeyError)):
+        return HTTPStatus.NOT_FOUND, {"error": str(exc), "code": "MISSING_NODE"}
+    if isinstance(exc, (CycleError, InvalidThawError, DuplicateNodeError)):
+        return HTTPStatus.CONFLICT, {"error": str(exc), "code": type(exc).__name__.upper()}
+    if isinstance(exc, (PayloadValidationError, UnknownNodeKindError, ValueError, TypeError, json.JSONDecodeError)):
+        return HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "BAD_REQUEST"}
+    return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}", "code": "INTERNAL_ERROR"}
+
+
+def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
+    class StudioHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status: int, payload: Any) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(int(status))
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON request body must be an object")
+            return data
+
+        def _serve_static(self, rel_path: str) -> None:
+            clean = rel_path.lstrip("/") or "index.html"
+            target = (_STATIC_DIR / clean).resolve()
+            if not str(target).startswith(str(_STATIC_DIR.resolve())) or not target.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Static asset not found"})
+                return
+            mime, _ = mimetypes.guess_type(str(target))
+            data = target.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime or "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _serve_audio(self, sha: str) -> None:
+            path = app.blob_store.path_for(sha)
+            if not path.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Audio blob {sha} not found"})
+                return
+            data = path.read_bytes()
+            total = len(data)
+            range_hdr = self.headers.get("Range")
+            if range_hdr and range_hdr.startswith("bytes="):
+                spec = range_hdr[6:].split(",")[0].strip()
+                start_s, end_s = spec.split("-", 1)
+                start = int(start_s) if start_s else 0
+                end = int(end_s) if end_s else total - 1
+                end = min(end, total - 1)
+                chunk = data[start : end + 1]
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(total))
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                if path == "/api/state":
+                    self._send_json(HTTPStatus.OK, app.get_state())
+                    return
+                m_wav = _SHA_WAV_RE.match(path)
+                if m_wav:
+                    self._serve_audio(m_wav.group(1))
+                    return
+                if path in ("/", "/index.html"):
+                    self._serve_static("index.html")
+                    return
+                if path.startswith("/static/"):
+                    self._serve_static(path[len("/static/") :])
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
+            except Exception as exc:  # noqa: BLE001
+                code, err = _error_response(exc)
+                self._send_json(code, err)
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json()
+                if path == "/api/nodes":
+                    self._send_json(HTTPStatus.CREATED, app.create_node(body))
+                    return
+                if path == "/api/tags":
+                    self._send_json(HTTPStatus.OK, app.bind_tag(body))
+                    return
+                if path == "/api/undo":
+                    self._send_json(HTTPStatus.OK, app.undo())
+                    return
+                if path == "/api/redo":
+                    self._send_json(HTTPStatus.OK, app.redo())
+                    return
+                if path == "/api/analyze/finnish":
+                    self._send_json(HTTPStatus.OK, app.analyze_finnish(body))
+                    return
+                if path == "/api/commands/detect-key":
+                    self._send_json(HTTPStatus.OK, app.command_detect_key(body))
+                    return
+                if path == "/api/commands/render":
+                    self._send_json(HTTPStatus.OK, app.command_render(body))
+                    return
+
+                m_thaw = re.match(r"^/api/nodes/([^/]+)/thaw$", path)
+                if m_thaw:
+                    nid = urllib.parse.unquote(m_thaw.group(1))
+                    self._send_json(HTTPStatus.CREATED, app.thaw_node(nid, body))
+                    return
+                m_det = re.match(r"^/api/nodes/([^/]+)/detach-thaw$", path)
+                if m_det:
+                    nid = urllib.parse.unquote(m_det.group(1))
+                    self._send_json(HTTPStatus.OK, app.detach_thaw(nid))
+                    return
+                m_fork = re.match(r"^/api/nodes/([^/]+)/fork$", path)
+                if m_fork:
+                    nid = urllib.parse.unquote(m_fork.group(1))
+                    self._send_json(HTTPStatus.OK, app.command_fork_render(nid, body))
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
+            except Exception as exc:  # noqa: BLE001
+                code, err = _error_response(exc)
+                self._send_json(code, err)
+
+        def do_PUT(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json()
+                m_node = re.match(r"^/api/nodes/([^/]+)$", path)
+                if m_node:
+                    nid = urllib.parse.unquote(m_node.group(1))
+                    self._send_json(HTTPStatus.OK, app.update_node(nid, body))
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
+            except Exception as exc:  # noqa: BLE001
+                code, err = _error_response(exc)
+                self._send_json(code, err)
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json()
+                m_meta = re.match(r"^/api/nodes/([^/]+)/metadata$", path)
+                if m_meta:
+                    nid = urllib.parse.unquote(m_meta.group(1))
+                    self._send_json(HTTPStatus.OK, app.update_metadata(nid, body))
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
+            except Exception as exc:  # noqa: BLE001
+                code, err = _error_response(exc)
+                self._send_json(code, err)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                m_tag = re.match(r"^/api/tags/(.+)$", path)
+                if m_tag:
+                    tag = urllib.parse.unquote(m_tag.group(1))
+                    self._send_json(HTTPStatus.OK, app.unbind_tag(tag))
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
+            except Exception as exc:  # noqa: BLE001
+                code, err = _error_response(exc)
+                self._send_json(code, err)
+
+    return StudioHandler
+
+
+def create_http_server(
+    project_dir: Path | str,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    engines: Mapping[str, AudioEngine] | None = None,
+) -> tuple[ThreadingHTTPServer, StudioApp]:
+    app = StudioApp(project_dir, engines=engines)
+    server = ThreadingHTTPServer((host, port), make_handler(app))
+    return server, app
+
+
+def run_server(project_dir: Path | str, *, host: str = "127.0.0.1", port: int = 8787) -> None:
+    server, app = create_http_server(project_dir, host=host, port=port)
+    print(f"Super Studio running at http://{host}:{port}  (project: {app.project_dir})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down Super Studio...", flush=True)
+    finally:
+        server.server_close()

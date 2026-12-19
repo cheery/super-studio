@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Super Studio — Provenance-First AI Music Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <strong>Super Studio</strong>
+      <span class="badge badge-muted" id="saveStatus">Saved</span>
+    </div>
+
+    <nav class="lens-switcher" aria-label="Studio Lenses">
+      <button class="lens-btn active" data-lens="composer">1 · Composer &amp; Lyrics</button>
+      <button class="lens-btn" data-lens="graph">2 · Provenance Graph</button>
+      <button class="lens-btn" data-lens="mixer">3 · Mixer &amp; FX</button>
+    </nav>
+
+    <div class="topbar-controls">
+      <label class="tag-chip" title="Bound to DAG tag #project.bpm">
+        <span class="tag-name">#bpm</span>
+        <input type="number" id="tagBpmInput" min="30" max="260" step="1" value="120" />
+      </label>
+      <div class="tag-chip" title="Bound to DAG tag #project.key">
+        <span class="tag-name">#key</span>
+        <span id="tagKeyValue">C# major</span>
+      </div>
+      <div class="transport-group">
+        <button class="btn btn-primary" id="btnPlayMix">▶ Play Mix</button>
+        <button class="btn" id="btnStopMix">■ Stop</button>
+      </div>
+      <div class="undo-group">
+        <button class="btn" id="btnUndo" title="Undo (Ctrl+Z)">↶ Undo</button>
+        <button class="btn" id="btnRedo" title="Redo (Ctrl+Shift+Z)">↷ Redo</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- ==================== LENS 1: COMPOSER & LYRICS ==================== -->
+    <section class="lens-panel active" id="lens-composer">
+      <div class="subbar">
+        <div class="subbar-group">
+          <label>Phrase
+            <select id="composerPhraseSelect"></select>
+          </label>
+          <button class="btn btn-sm" id="btnNewPhrase">+ Phrase</button>
+          <button class="btn btn-sm" id="btnDetectKey" title="Detect key from melody and bind #project.key">Detect Key → #key</button>
+          <span class="badge badge-warn hidden" id="composerImmutableBanner">
+            Immutable Derived · <button class="link-btn" id="btnComposerThaw">Thaw Editable Copy</button>
+          </span>
+        </div>
+        <div class="subbar-group">
+          <label>Voice
+            <select id="composerVoiceSelect"></select>
+          </label>
+          <label>Seed
+            <input type="number" id="composerSeed" value="42" style="width:68px" />
+          </label>
+          <button class="btn btn-sm" id="btnPreviewGuide" title="Instant <50ms dry guide render">⚡ Preview Guide</button>
+          <button class="btn btn-sm btn-accent" id="btnRenderAceStep" title="Render with ACE-Step Stage 5 / Turbo">✦ Render ACE-Step</button>
+        </div>
+      </div>
+
+      <div class="composer-grid">
+        <div class="pianoroll-card">
+          <div class="card-head">
+            <span>Piano Roll <small class="muted">(click empty to add · drag to move · drag right edge to resize · right-click to delete)</small></span>
+            <span id="phraseMetaInfo" class="muted"></span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="pianoRollCanvas" width="960" height="420"></canvas>
+          </div>
+          <div class="render-result-bar" id="renderResultBar">
+            <span class="muted">No realization selected yet — click <strong>Preview Guide</strong> or <strong>Render ACE-Step</strong>.</span>
+          </div>
+        </div>
+
+        <aside class="lyrics-dock">
+          <div class="card-head">
+            <span>Finnish Lyrics &amp; Syllable Guard</span>
+            <span class="badge" id="alignBadge">–</span>
+          </div>
+          <textarea id="composerLyrics" rows="6" placeholder="[Chorus]&#10;Kirjoita suomenkieliset lyriikat tähän..."></textarea>
+          <div class="align-warnings hidden" id="alignWarnings"></div>
+          <div class="ipa-box">
+            <div class="ipa-label">Syllables (<span id="sylCount">0</span>) / Notes (<span id="noteCount">0</span>)</div>
+            <div class="syllable-chips" id="syllableChips"></div>
+            <div class="ipa-label" style="margin-top:10px">Finnish IPA G2P</div>
+            <code class="ipa-preview" id="ipaPreview">—</code>
+          </div>
+          <div class="voice-card" id="activeVoiceSummary"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ==================== LENS 2: PROVENANCE GRAPH ==================== -->
+    <section class="lens-panel" id="lens-graph">
+      <div class="subbar">
+        <div class="subbar-group">
+          <span class="muted">Create Node:</span>
+          <button class="btn btn-sm" data-create-kind="text">+ Text</button>
+          <button class="btn btn-sm" data-create-kind="decimal">+ Decimal</button>
+          <button class="btn btn-sm" data-create-kind="voice">+ Voice</button>
+          <button class="btn btn-sm" data-create-kind="phrase">+ Phrase</button>
+        </div>
+        <div class="subbar-group legend">
+          <span class="dot dot-source"></span> Source
+          <span class="dot dot-derived"></span> Derived (Immutable)
+          <span class="dot dot-thawed"></span> Thawed Copy
+          <span class="dot dot-stale"></span> Stale
+        </div>
+      </div>
+
+      <div class="graph-split">
+        <div class="dag-stage" id="dagStage">
+          <svg class="dag-edges" id="dagEdgesSvg"></svg>
+          <div class="dag-nodes" id="dagNodesLayer"></div>
+        </div>
+
+        <aside class="inspector" id="nodeInspector">
+          <div class="card-head">
+            <span id="inspectorTitle">Node Inspector</span>
+            <span class="badge" id="inspectorKindBadge">—</span>
+          </div>
+          <div class="inspector-body" id="inspectorBody">
+            <p class="muted">Click any node in the Provenance Graph to inspect its recipe, tags, hashes, or thaw/fork it.</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ==================== LENS 3: MIXER & BOTTOM FX RACK ==================== -->
+    <section class="lens-panel" id="lens-mixer">
+      <div class="subbar">
+        <div class="subbar-group">
+          <span>Mixer Console &amp; WebAudio DSP</span>
+          <button class="btn btn-sm" id="btnAddChannel">+ Mix Channel</button>
+        </div>
+        <div class="subbar-group">
+          <span class="muted" id="mixerStatus">Select a channel strip to edit its horizontal FX rack below.</span>
+        </div>
+      </div>
+
+      <div class="mixer-layout">
+        <div class="channel-strips" id="channelStrips"></div>
+
+        <div class="fx-rack" id="fxRack">
+          <div class="fx-rack-head">
+            <strong id="fxRackTitle">Channel FX Rack</strong>
+            <span class="muted">Signal flow: HPF → 3-Band EQ → Compressor → Room</span>
+          </div>
+          <div class="fx-modules" id="fxModules"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
