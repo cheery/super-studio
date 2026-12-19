@@ -5,8 +5,10 @@ Usage:
   1. Build/refresh local model pack at ~/super-studio-loras:
        python3 tools/publish_loras.py --src ~/daw/loras --out ~/super-studio-loras
   2. Upload to Hugging Face Hub (after `hf auth login` or setting HF_TOKEN):
-       python3 tools/publish_loras.py --out ~/super-studio-loras --upload <username>/super-studio-loras
-       python3 tools/publish_loras.py --out ~/super-studio-loras --upload <username>/super-studio-loras --private
+       cd ~/super-studio-loras && hf upload henrituhola/super-studio-loras .
+     or via this script:
+       python3 tools/publish_loras.py --out ~/super-studio-loras --upload henrituhola/super-studio-loras
+       python3 tools/publish_loras.py --out ~/super-studio-loras --upload henrituhola/super-studio-loras --private
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 LICENSE_ID = "cc-by-nc-sa-4.0"
+DEFAULT_HF_REPO = "henrituhola/super-studio-loras"
 
 PACK_CATALOG: dict[str, dict[str, Any]] = {
     "stage5_fi_vocal_xl": {
@@ -119,7 +122,6 @@ def build_model_card(registry: dict[str, Any]) -> str:
     table = "\n".join(rows)
     return f"""---
 license: {LICENSE_ID}
-license_name: Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
 base_model:
   - ACE-Step/Ace-Step1.5
 language:
@@ -162,8 +164,8 @@ from engine.registry import resolve_adapter
 from engine.lora_utils import load_super_lora
 
 # Auto-resolves locally (`~/super-studio-loras`) or downloads lazily from Hugging Face Hub:
-voc = resolve_adapter("hf:<owner>/super-studio-loras:stage5_fi_vocal_xl")
-inst = resolve_adapter("hf:<owner>/super-studio-loras:stage2_turbo_super")
+voc = resolve_adapter("hf:{DEFAULT_HF_REPO}:stage5_fi_vocal_xl")
+inst = resolve_adapter("hf:{DEFAULT_HF_REPO}:stage2_turbo_super")
 
 # Load both decoder + companion lyric_encoder_lora onto an AceStepHandler (`dit`):
 load_super_lora(
@@ -176,7 +178,7 @@ load_super_lora(
 
 Or configure an environment variable so bare names (`"stage5_fi_vocal_xl"`) resolve automatically:
 ```bash
-export SUPER_STUDIO_HF_REPO="<owner>/super-studio-loras"
+export SUPER_STUDIO_HF_REPO="{DEFAULT_HF_REPO}"
 # or for fully offline local usage:
 export SUPER_STUDIO_LORA_DIR="$HOME/super-studio-loras"
 ```

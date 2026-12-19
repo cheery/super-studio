@@ -25,6 +25,8 @@ from typing import Any
 
 from .lora_utils import has_lyric_encoder_lora
 
+DEFAULT_HF_REPO = "henrituhola/super-studio-loras"
+
 
 @dataclass(frozen=True)
 class AdapterSpec:
@@ -250,8 +252,10 @@ def resolve_adapter(
                 has_lyric_encoder_lora=has_lyric_encoder_lora(cand),
             )
 
-    # 4. Fallback to configured Hugging Face model pack repo
-    fallback_repo = (hf_repo or os.environ.get("SUPER_STUDIO_HF_REPO", "")).strip()
+    # 4. Fallback to configured Hugging Face model pack repo (defaults to DEFAULT_HF_REPO)
+    fallback_repo = (
+        hf_repo if hf_repo is not None else os.environ.get("SUPER_STUDIO_HF_REPO", DEFAULT_HF_REPO)
+    ).strip()
     if fallback_repo and allow_download:
         return _download_from_hf(fallback_repo, ref_str)
 

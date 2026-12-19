@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from engine.registry import (
+    DEFAULT_HF_REPO,
     list_available_adapters,
     load_registry,
     parse_hf_ref,
@@ -93,11 +94,18 @@ def test_hf_resolution_uses_snapshot_download_when_not_local(tmp_path: Path, mon
     empty_local.mkdir()
 
     res = resolve_adapter(
-        "hf:kaikukone/super-studio-loras:stage5_fi_vocal_xl",
+        "hf:henrituhola/super-studio-loras:stage5_fi_vocal_xl",
         search_roots=[empty_local],
         allow_download=True,
     )
     assert res.source == "huggingface"
     assert res.has_lyric_encoder_lora is True
-    assert calls and calls[0]["repo_id"] == "kaikukone/super-studio-loras"
+    assert calls and calls[0]["repo_id"] == "henrituhola/super-studio-loras"
     assert "stage5_fi_vocal_xl/*" in calls[0]["allow_patterns"]
+
+    # Bare adapter name falls back to DEFAULT_HF_REPO when not present locally
+    monkeypatch.delenv("SUPER_STUDIO_HF_REPO", raising=False)
+    calls.clear()
+    res_default = resolve_adapter("stage2_turbo_super", search_roots=[empty_local], allow_download=True)
+    assert res_default.source == "huggingface"
+    assert calls and calls[0]["repo_id"] == DEFAULT_HF_REPO
