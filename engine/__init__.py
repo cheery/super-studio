@@ -30,6 +30,13 @@ from .lora_utils import (
     unload_lyric_encoder_lora,
     unload_super_lora,
 )
+from .registry import (
+    AdapterSpec,
+    ResolvedAdapter,
+    list_available_adapters,
+    load_registry,
+    resolve_adapter,
+)
 
 SUPER_INSTRUMENT_INSTRUCTION = (
     "Generate the solo instrument or vocal track following the exact melody, timing, "
@@ -37,8 +44,10 @@ SUPER_INSTRUMENT_INSTRUCTION = (
 )
 
 __all__ = [
+    "AdapterSpec",
     "GuideNote",
     "LYRIC_ENCODER_LORA_SUBDIR",
+    "ResolvedAdapter",
     "SUPER_INSTRUMENT_INSTRUCTION",
     "bridge_f0_rms_gaps",
     "compute_finnish_cer",
@@ -47,7 +56,9 @@ __all__ = [
     "f0_rms_to_quantized_notes",
     "get_lyric_encoder_lora_dir",
     "has_lyric_encoder_lora",
+    "list_available_adapters",
     "load_lyric_encoder_lora",
+    "load_registry",
     "load_super_lora",
     "measure_chroma_fidelity",
     "measure_pitch_fidelity",
@@ -58,6 +69,7 @@ __all__ = [
     "render_f0_rms_to_guide",
     "render_midi_file_to_guide",
     "render_notes_to_guide",
+    "resolve_adapter",
     "set_lyric_encoder_lora_scale",
     "unload_lyric_encoder_lora",
     "unload_super_lora",

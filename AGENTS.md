@@ -11,9 +11,9 @@
 - `specs/` — Pre-code contracts for shared seams with worked examples.
 - `docs/gates.md` — Mechanical gates paired with declared blind spots.
 - `core/` — Pure Python Provenance-First DAG (`SongMap`, `Phrase`, `Voice`, `Realization`, `MixChain`).
-- `engine/` — Super-Instrument 2.0 audio engine (guide synth, eval, Dual-LoRA, SVS/SVC, `training/` Modal collectors).
+- `engine/` — Super-Instrument 2.0 audio engine (guide synth, eval, Dual-LoRA, `registry.py`, `training/`).
 - `ui/` — 3-lens studio UI (Composer/Lyrics, Provenance Graph, Mixer + Bottom FX Rack).
-- `tools/gate.py` — Sub-second structural & boundary gate wired to `.githooks/pre-commit`.
+- `tools/gate.py` — Sub-second structural & boundary gate wired to `.githooks/pre-commit` (+ `tools/publish_loras.py`).
 
 ## Commands
 
