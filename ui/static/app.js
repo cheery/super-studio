@@ -8,10 +8,13 @@
     selectedPhraseId: null,
     selectedVoiceId: null,
     selectedTrackId: null,
+    selectedLaneId: null,
     selectedClipRef: null, // { trackId, clipId }
+    selectedAutoRef: null, // { trackId, autoId }
     selectedBoardId: null,
     selectedNodeId: null,
     selectedChannelId: null,
+    lastArrangementRender: null, // { nodeId, audioUrl, label, warnings, unmapped }
     showUnnamedNodes: false,
     lastAlignment: null,
     pendingSaves: new Map(), // nodeId -> { timer, payload }
@@ -528,6 +531,31 @@
       return decoded;
     }
 
+    _flattenClipsForPlay(trackNode, offsetBeat = 0, gainOffset = 0, visiting = new Set()) {
+      if (!trackNode || visiting.has(trackNode.id)) return [];
+      visiting.add(trackNode.id);
+      const out = [];
+      for (const clip of trackNode.payload.clips || []) {
+        const srcId = clip.source_node_id || clip.realization_id;
+        const src = getNode(srcId);
+        if (!src) continue;
+        const startBeat = offsetBeat + Number(clip.start_beat || 0);
+        const g = gainOffset + Number(clip.gain_db || 0);
+        if (src.kind === "realization") {
+          out.push({
+            realization_id: src.id,
+            start_beat: startBeat,
+            gain_db: g,
+            trim_start_sec: Number(clip.trim_start_sec || 0),
+            trim_end_sec: clip.trim_end_sec != null ? Number(clip.trim_end_sec) : null,
+          });
+        } else if (src.kind === "track") {
+          out.push(...this._flattenClipsForPlay(src, startBeat, g, new Set(visiting)));
+        }
+      }
+      return out;
+    }
+
     async playTracks(trackNodes) {
       this.stop();
       const tracks = (trackNodes || []).filter(Boolean);
@@ -542,7 +570,7 @@
 
       const jobs = [];
       for (const tr of tracks) {
-        for (const clip of tr.payload.clips || []) {
+        for (const clip of this._flattenClipsForPlay(tr)) {
           const rNode = getNode(clip.realization_id);
           if (!rNode || !rNode.audio_url) continue;
           try {
@@ -680,7 +708,8 @@
       state.selectedVoiceId = voices[0]?.id || null;
     }
     if (!state.selectedTrackId || !getNode(state.selectedTrackId)) {
-      state.selectedTrackId = tracks[0]?.id || null;
+      const activeTr = tracks.find((t) => t.metadata?.active) || tracks[0];
+      state.selectedTrackId = activeTr?.id || null;
     }
     if (!state.selectedBoardId || !getNode(state.selectedBoardId)) {
       const masterBoard = getTagNode("project.master");
@@ -1384,56 +1413,172 @@
     document.getElementById("vBtnTestAceStep").addEventListener("click", () => runVoiceTest("acestep"));
   }
 
-  // ==================== LENS 3: TRACKS & ARRANGEMENT ====================
+  // ==================== LENS 3: TRACKS & ARRANGEMENT (FREE LANES + ROUTING + AUTOMATION) ====================
 
-  function addClipToTrack(trackId, realizationId, startBeat) {
+  function buildAutoPresetPoints(shape, durBeats) {
+    const d = Math.max(0.5, Number(durBeats || 4));
+    const templates = {
+      fade_in: [[0, -18], [1, 0]],
+      fade_out: [[0, 0], [1, -18]],
+      boost: [[0, 0], [0.5, 3], [1, 0]],
+      dip: [[0, 0], [0.5, -6], [1, 0]],
+      pan_lr: [[0, -0.8], [1, 0.8]],
+      pan_rl: [[0, 0.8], [1, -0.8]],
+    };
+    const tpl = templates[shape] || templates.fade_in;
+    return tpl.map(([frac, val]) => ({ beat: Number((frac * d).toFixed(3)), value: val, interp: "linear" }));
+  }
+
+  function ensureTrackLanes(tr) {
+    if (!Array.isArray(tr.payload.lanes) || tr.payload.lanes.length === 0) {
+      tr.payload.lanes = [{ lane_id: "lane_1", label: "Lane 1", default_channel: "master" }];
+    }
+    if (!Array.isArray(tr.payload.automations)) {
+      tr.payload.automations = [];
+    }
+    return tr.payload.lanes;
+  }
+
+  function estimateSourceDurationBeats(sourceNode, bpm, seen = new Set()) {
+    if (!sourceNode || seen.has(sourceNode.id)) return 4;
+    if (sourceNode.kind === "realization") {
+      return Math.max(0.5, Number(sourceNode.payload.duration_sec || 2) * (bpm / 60));
+    }
+    if (sourceNode.kind === "track") {
+      seen.add(sourceNode.id);
+      let maxB = Math.max(4, Number(sourceNode.payload.length_bars || 4) * 4);
+      for (const c of sourceNode.payload.clips || []) {
+        const sub = getNode(c.source_node_id || c.realization_id);
+        maxB = Math.max(maxB, Number(c.start_beat || 0) + estimateSourceDurationBeats(sub, bpm, new Set(seen)));
+      }
+      return maxB;
+    }
+    return 4;
+  }
+
+  function addSourceToTrack(trackId, sourceId, startBeat, laneId = null) {
     const tr = getNode(trackId);
-    const real = getNode(realizationId);
-    if (!tr || tr.is_immutable || !real) return;
+    const src = getNode(sourceId);
+    if (!tr || tr.is_immutable || !src) return;
+    if (src.id === tr.id) {
+      showToast("Cannot nest a track inside itself!");
+      return;
+    }
+    const lanes = ensureTrackLanes(tr);
+    const targetLane = lanes.find((l) => l.lane_id === (laneId || state.selectedLaneId)) || lanes[0];
     const beat = Math.max(0, Math.round(Number(startBeat || 0) * 2) / 2);
     const clipId = `clip_${Date.now().toString(36)}_${Math.floor(Math.random() * 999)}`;
-    tr.payload.clips.push({
+    const defaultCh = targetLane?.default_channel || (src.kind === "track" ? "" : "master");
+    const entry = {
       clip_id: clipId,
-      realization_id: real.id,
+      source_node_id: src.id,
+      lane_id: targetLane.lane_id,
+      channel: src.kind === "track" ? "" : defaultCh,
       start_beat: String(beat),
       gain_db: "0",
       trim_start_sec: "0",
-      label: real.label || real.id,
-    });
+      label: src.name || src.label || src.payload.name || src.id,
+    };
+    if (src.kind === "realization") entry.realization_id = src.id;
+    tr.payload.clips.push(entry);
+
     const bpmNode = getTagNode("project.bpm");
-    const bpm = bpmNode ? Number(bpmNode.payload.value) : 120;
-    const endBars = Math.ceil((beat + Number(real.payload.duration_sec || 2) * (bpm / 60)) / 4);
+    const bpm = bpmNode ? Math.max(30, Number(bpmNode.payload.value)) : 120;
+    const endBars = Math.ceil((beat + estimateSourceDurationBeats(src, bpm)) / 4);
     if (endBars > Number(tr.payload.length_bars || 8)) {
       tr.payload.length_bars = String(endBars);
     }
     state.selectedTrackId = tr.id;
+    state.selectedLaneId = targetLane.lane_id;
     state.selectedClipRef = { trackId: tr.id, clipId };
+    state.selectedAutoRef = null;
     renderTracksLens();
     scheduleNodeSave(tr.id, tr.payload, 80);
-    showToast(`Glued ${real.label || real.id} onto ${tr.payload.name} at beat ${beat}`);
+    showToast(`Placed ${entry.label}${entry.channel ? ` → ${entry.channel}` : " (nested stems)"} at beat ${beat}`);
+  }
+
+  function renderCurveSvg(points, param, durBeats = 4) {
+    if (!Array.isArray(points) || points.length === 0) return "";
+    const minV = param === "pan" ? -1 : -24;
+    const maxV = param === "pan" ? 1 : 6;
+    const span = Math.max(0.5, Number(durBeats || 4));
+    const coords = points.map((pt) => {
+      const b = Number(pt.beat ?? pt.t ?? 0);
+      const v = Number(pt.value ?? pt.v ?? 0);
+      const x = Math.max(0, Math.min(100, (b / span) * 100));
+      const normY = (v - minV) / Math.max(1e-6, maxV - minV);
+      const y = Math.max(4, Math.min(96, (1 - normY) * 100));
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    return `<svg class="placed-auto-svg" viewBox="0 0 100 100" preserveAspectRatio="none"><polyline points="${coords.join(" ")}" fill="none" stroke="#fbbf24" stroke-width="3" vector-effect="non-scaling-stroke" /></svg>`;
+  }
+
+  function renderArrangementResultBar() {
+    const bar = document.getElementById("arrangementResultBar");
+    if (!bar) return;
+    const last = state.lastArrangementRender;
+    if (!last) {
+      bar.innerHTML = `<span class="muted">Click <strong>✦ Render Track × Mixer</strong> to render this Track through the selected Mixer console.</span>`;
+      return;
+    }
+    const warnHtml = last.unmapped?.length
+      ? `<span class="badge badge-warn" title="${last.warnings.join("\n")}">⚠ Unmapped: ${last.unmapped.join(", ")} (passed to Master)</span>`
+      : `<span class="badge badge-ok">All channels mapped</span>`;
+    bar.innerHTML = `
+      <strong>${last.label}</strong>
+      ${warnHtml}
+      <audio controls src="${last.audioUrl}" style="height:28px"></audio>
+    `;
   }
 
   function renderTracksLens() {
     const tracks = nodesByKind("track");
     const reals = nodesByKind("realization");
+    const boards = nodesByKind("mix_board");
     const bpmNode = getTagNode("project.bpm");
     const bpm = bpmNode ? Math.max(30, Number(bpmNode.payload.value)) : 120;
     const bw = state.tracksView.beatWidth;
 
-    document.getElementById("clipPaletteCount").textContent = String(reals.length);
-    document.getElementById("tracksBpmBadge").textContent = `${bpm} BPM · ${tracks.length} track(s)`;
+    const trSel = document.getElementById("tracksActiveSelect");
+    if (trSel) {
+      trSel.innerHTML = tracks
+        .map((t) => `<option value="${t.id}" ${t.id === state.selectedTrackId ? "selected" : ""}>${t.name || t.payload.name}${t.metadata?.active ? " ●" : ""}</option>`)
+        .join("");
+    }
+    const mixSel = document.getElementById("tracksMixerSelect");
+    if (mixSel) {
+      mixSel.innerHTML = [
+        ...boards.map((b) => `<option value="${b.id}" ${b.id === state.selectedBoardId ? "selected" : ""}>${b.name || b.payload.name}${b.tags?.includes("project.master") ? " (#master)" : ""}</option>`),
+        `<option value="">(Dry / No Mixer)</option>`,
+      ].join("");
+    }
 
-    // 1) Left Clip Palette
+    const activeTr = getNode(state.selectedTrackId) || tracks[0] || null;
+    const activeBtn = document.getElementById("btnToggleTrackActive");
+    if (activeBtn && activeTr) {
+      const isAct = activeTr.is_in_use || Boolean(activeTr.metadata?.active);
+      activeBtn.textContent = isAct ? "● Active" : "○ Unused";
+      activeBtn.className = `badge ${isAct ? "badge-ok" : "badge-muted"}`;
+    }
+
+    document.getElementById("clipPaletteCount").textContent = String(reals.length + Math.max(0, tracks.length - 1));
+    document.getElementById("tracksBpmBadge").textContent = activeTr
+      ? `${bpm} BPM · ${activeTr.payload.name} · ${(activeTr.payload.clips || []).length} clip(s) · ${(activeTr.payload.automations || []).length} auto`
+      : `${bpm} BPM`;
+
+    // 1) Left Palette: Audio Clips + Reusable Nested Tracks
     const pal = document.getElementById("clipPaletteList");
-    if (reals.length === 0) {
-      pal.innerHTML = `<div class="muted" style="padding:8px">No audio clips yet.<br/>Render a phrase in <strong>1 · Composer &amp; Lyrics</strong> (⚡ Preview Guide or ✦ Render ACE-Step), then paste or drag clips onto tracks here!</div>`;
+    pal.innerHTML = "";
+    const otherTracks = tracks.filter((t) => t.id !== activeTr?.id);
+
+    if (reals.length === 0 && otherTracks.length === 0) {
+      pal.innerHTML = `<div class="muted" style="padding:8px">No audio clips yet.<br/>Render a phrase in <strong>1 · Composer &amp; Lyrics</strong>, then drag clips onto lanes here!</div>`;
     } else {
-      pal.innerHTML = "";
       for (const r of reals) {
         const card = document.createElement("div");
         card.className = "palette-clip";
         card.draggable = true;
-        const isBounce = r.origin?.command === "track.bounce";
+        const isBounce = ["track.bounce", "mix.bounce", "arrangement.render"].includes(r.origin?.command);
         card.innerHTML = `
           <div class="palette-clip-head">
             <span>${r.label || r.id}</span>
@@ -1442,7 +1587,7 @@
           <div class="muted" style="font-size:11px">${r.origin?.command || "realization"} · ${r.id}</div>
           <div class="palette-clip-actions">
             <button class="btn btn-sm" data-act="audition">▶</button>
-            <button class="btn btn-sm btn-primary" data-act="paste">+ Glue to Track</button>
+            <button class="btn btn-sm btn-primary" data-act="paste">+ Glue to Lane</button>
           </div>
         `;
         card.addEventListener("dragstart", (e) => {
@@ -1452,31 +1597,67 @@
           if (r.audio_url) trackPlayer.playSingleUrl(r.audio_url);
         });
         card.querySelector('[data-act="paste"]').addEventListener("click", () => {
-          const targetTrack = state.selectedTrackId || tracks[0]?.id;
-          if (!targetTrack) {
-            showToast("Create a track first (+ New Track)");
-            return;
-          }
+          if (!activeTr) return;
           const beat = Number(document.getElementById("clipPasteBeat").value || 0);
-          addClipToTrack(targetTrack, r.id, beat);
+          addSourceToTrack(activeTr.id, r.id, beat, state.selectedLaneId);
         });
         pal.appendChild(card);
       }
+
+      if (otherTracks.length > 0) {
+        const secTitle = document.createElement("div");
+        secTitle.className = "palette-section-title";
+        secTitle.textContent = `Reusable Tracks (${otherTracks.length})`;
+        pal.appendChild(secTitle);
+        for (const ot of otherTracks) {
+          const card = document.createElement("div");
+          card.className = "palette-clip";
+          card.draggable = true;
+          card.innerHTML = `
+            <div class="palette-clip-head">
+              <span>◫ ${ot.name || ot.payload.name}</span>
+              <span class="badge badge-derived">${(ot.payload.clips || []).length} clips</span>
+            </div>
+            <div class="muted" style="font-size:11px">Nested track (keeps per-clip → routes)</div>
+            <div class="palette-clip-actions">
+              <button class="btn btn-sm btn-primary" data-act="nest">+ Nest Track</button>
+            </div>
+          `;
+          card.addEventListener("dragstart", (e) => {
+            e.dataTransfer.setData("text/plain", ot.id);
+          });
+          card.querySelector('[data-act="nest"]').addEventListener("click", () => {
+            if (!activeTr) return;
+            const beat = Number(document.getElementById("clipPasteBeat").value || 0);
+            addSourceToTrack(activeTr.id, ot.id, beat, state.selectedLaneId);
+          });
+          pal.appendChild(card);
+        }
+      }
     }
 
-    // 2) Horizontal Multi-Track Timeline
-    let maxBars = 12;
-    for (const tr of tracks) {
-      maxBars = Math.max(maxBars, Number(tr.payload.length_bars || 8));
-      for (const c of tr.payload.clips || []) {
-        const r = getNode(c.realization_id);
-        const durBeats = r ? Number(r.payload.duration_sec || 2) * (bpm / 60) : 4;
-        maxBars = Math.max(maxBars, Math.ceil((Number(c.start_beat || 0) + durBeats) / 4) + 2);
-      }
+    // 2) Active Track Free Visual Lanes Timeline
+    const canvas = document.getElementById("tracksTimelineCanvas");
+    if (!activeTr) {
+      canvas.innerHTML = `<div class="muted" style="padding:20px">Create a Track (+ Track) to start arranging.</div>`;
+      return;
+    }
+    const lanes = ensureTrackLanes(activeTr);
+    if (!state.selectedLaneId || !lanes.some((l) => l.lane_id === state.selectedLaneId)) {
+      state.selectedLaneId = lanes[0].lane_id;
+    }
+
+    let maxBars = Math.max(12, Number(activeTr.payload.length_bars || 8));
+    for (const c of activeTr.payload.clips || []) {
+      const sNode = getNode(c.source_node_id || c.realization_id);
+      const durBeats = estimateSourceDurationBeats(sNode, bpm);
+      maxBars = Math.max(maxBars, Math.ceil((Number(c.start_beat || 0) + durBeats) / 4) + 2);
+    }
+    for (const a of activeTr.payload.automations || []) {
+      maxBars = Math.max(maxBars, Math.ceil((Number(a.start_beat || 0) + Number(a.duration_beats || 4)) / 4) + 2);
     }
     const totalBeats = maxBars * 4;
     const lanePx = totalBeats * bw;
-    const canvas = document.getElementById("tracksTimelineCanvas");
     canvas.style.width = `${state.tracksView.headerWidth + lanePx}px`;
 
     let rulerBarsHtml = "";
@@ -1485,48 +1666,50 @@
     }
     canvas.innerHTML = `
       <div class="timeline-ruler">
-        <div class="timeline-ruler-gutter">Track</div>
+        <div class="timeline-ruler-gutter">Visual Lane</div>
         <div class="timeline-ruler-bars" style="width:${lanePx}px">${rulerBarsHtml}</div>
       </div>
       <div class="timeline-playhead hidden" id="tracksPlayheadLine"></div>
     `;
 
-    for (const tr of tracks) {
+    const defaultLaneId = lanes[0].lane_id;
+    for (const laneObj of lanes) {
       const row = document.createElement("div");
-      row.className = `track-row ${tr.id === state.selectedTrackId ? "selected" : ""}`;
+      row.className = `track-row ${laneObj.lane_id === state.selectedLaneId ? "selected" : ""}`;
 
       const hdr = document.createElement("div");
       hdr.className = "track-header";
-      const isActiveTrack = tr.is_in_use || Boolean(tr.metadata?.active);
       hdr.innerHTML = `
         <div class="track-header-top">
-          <span>${tr.payload.name}</span>
-          <button class="badge ${isActiveTrack ? "badge-ok" : "badge-muted"}" data-act="toggle-active" title="Active tracks are included in Refresh Active Stale" style="cursor:pointer">${isActiveTrack ? "● Active" : "○ Unused"}</button>
+          <span>${laneObj.label || laneObj.lane_id}</span>
+          ${lanes.length > 1 ? `<button class="icon-btn" data-act="rm-lane" title="Remove lane">×</button>` : ""}
         </div>
-        <div class="track-header-btns">
-          <button class="btn btn-sm btn-primary" data-act="play" title="Play this track">▶</button>
-          <button class="btn btn-sm btn-accent" data-act="bounce" title="Bounce track to audio clip">✦ Bounce</button>
-          <span class="muted" style="font-size:11px;margin-left:auto">${(tr.payload.clips || []).length} clip(s)</span>
+        <div class="strip-key-row" title="Default → channel for new clips dropped on this visual lane">
+          <span class="muted">→</span>
+          <input type="text" class="strip-key-input lane-def-ch" value="${(laneObj.default_channel || "").replace(/"/g, "&quot;")}" placeholder="master" />
         </div>
       `;
       hdr.addEventListener("click", (e) => {
-        if (e.target.tagName === "BUTTON") return;
-        state.selectedTrackId = tr.id;
+        if (["INPUT", "BUTTON"].includes(e.target.tagName)) return;
+        state.selectedLaneId = laneObj.lane_id;
         renderTracksLens();
       });
-      hdr.querySelector('[data-act="toggle-active"]').addEventListener("click", async () => {
-        const nextActive = !Boolean(tr.metadata?.active);
-        await api("PATCH", `/api/nodes/${encodeURIComponent(tr.id)}/metadata`, { active: nextActive });
-        await refreshState();
+      hdr.querySelector(".lane-def-ch").addEventListener("change", (e) => {
+        laneObj.default_channel = e.target.value.trim().toLowerCase().replace(/\s+/g, "_");
+        scheduleNodeSave(activeTr.id, activeTr.payload, 80);
       });
-      hdr.querySelector('[data-act="play"]').addEventListener("click", () => {
-        state.selectedTrackId = tr.id;
+      hdr.querySelector('[data-act="rm-lane"]')?.addEventListener("click", () => {
+        const fallback = lanes.find((l) => l.lane_id !== laneObj.lane_id)?.lane_id || "lane_1";
+        for (const c of activeTr.payload.clips || []) {
+          if (c.lane_id === laneObj.lane_id) c.lane_id = fallback;
+        }
+        for (const a of activeTr.payload.automations || []) {
+          if (a.lane_id === laneObj.lane_id) a.lane_id = fallback;
+        }
+        activeTr.payload.lanes = lanes.filter((l) => l.lane_id !== laneObj.lane_id);
+        state.selectedLaneId = fallback;
         renderTracksLens();
-        trackPlayer.playTracks([tr]);
-      });
-      hdr.querySelector('[data-act="bounce"]').addEventListener("click", () => {
-        state.selectedTrackId = tr.id;
-        bounceSelectedTrack(tr.id);
+        scheduleNodeSave(activeTr.id, activeTr.payload, 80);
       });
 
       const lane = document.createElement("div");
@@ -1540,50 +1723,70 @@
       lane.addEventListener("drop", (e) => {
         e.preventDefault();
         lane.classList.remove("drag-over");
-        const realId = e.dataTransfer.getData("text/plain");
-        if (!realId) return;
+        const srcId = e.dataTransfer.getData("text/plain");
+        if (!srcId) return;
         const rect = lane.getBoundingClientRect();
         const dropBeat = Math.max(0, Math.round(((e.clientX - rect.left) / bw) * 2) / 2);
-        addClipToTrack(tr.id, realId, dropBeat);
+        addSourceToTrack(activeTr.id, srcId, dropBeat, laneObj.lane_id);
       });
 
-      for (const clip of tr.payload.clips || []) {
-        const rNode = getNode(clip.realization_id);
-        const rawDurSec = rNode ? Number(rNode.payload.duration_sec || 2) : 2;
-        const leadSec = rNode ? Number(rNode.payload.lead_in_sec || 0) : 0;
-        const tailSec = rNode ? Number(rNode.payload.tail_sec || 0) : 0;
-        const t0 = Number(clip.trim_start_sec || 0);
-        const t1 = clip.trim_end_sec != null ? Number(clip.trim_end_sec) : rawDurSec;
-        const effDurSec = Math.max(0.2, t1 - t0);
-        const effLeadSec = Math.max(0, leadSec - t0);
-        const widthPx = Math.max(30, effDurSec * (bpm / 60) * bw);
-        const leadPx = Math.min(widthPx * 0.45, effLeadSec * (bpm / 60) * bw);
-        const tailPx = Math.min(widthPx * 0.45, tailSec * (bpm / 60) * bw);
-        const leftPx = Math.max(0, Number(clip.start_beat || 0) * bw - leadPx);
+      // Placed Clips (AudioClips or Nested Tracks) belonging to this visual lane
+      const laneClips = (activeTr.payload.clips || []).filter((c) => {
+        const cid = c.lane_id && lanes.some((l) => l.lane_id === c.lane_id) ? c.lane_id : defaultLaneId;
+        return cid === laneObj.lane_id;
+      });
+      for (const clip of laneClips) {
+        const srcId = clip.source_node_id || clip.realization_id;
+        const sNode = getNode(srcId);
+        const isNested = sNode?.kind === "track";
+        let widthPx = 64;
+        let leadPx = 0;
+        let tailPx = 0;
+        let leftPx = Math.max(0, Number(clip.start_beat || 0) * bw);
+        let metaTxt = `Beat ${clip.start_beat}`;
+
+        if (isNested) {
+          const durBeats = estimateSourceDurationBeats(sNode, bpm);
+          widthPx = Math.max(48, durBeats * bw);
+          metaTxt = `◫ Nested Track · Beat ${clip.start_beat} · ${(sNode.payload.clips || []).length} clips`;
+        } else {
+          const rawDurSec = sNode ? Number(sNode.payload.duration_sec || 2) : 2;
+          const leadSec = sNode ? Number(sNode.payload.lead_in_sec || 0) : 0;
+          const tailSec = sNode ? Number(sNode.payload.tail_sec || 0) : 0;
+          const t0 = Number(clip.trim_start_sec || 0);
+          const t1 = clip.trim_end_sec != null ? Number(clip.trim_end_sec) : rawDurSec;
+          const effDurSec = Math.max(0.2, t1 - t0);
+          const effLeadSec = Math.max(0, leadSec - t0);
+          widthPx = Math.max(36, effDurSec * (bpm / 60) * bw);
+          leadPx = Math.min(widthPx * 0.45, effLeadSec * (bpm / 60) * bw);
+          tailPx = Math.min(widthPx * 0.45, tailSec * (bpm / 60) * bw);
+          leftPx = Math.max(0, Number(clip.start_beat || 0) * bw - leadPx);
+          metaTxt = `Beat ${clip.start_beat} · ${effDurSec.toFixed(1)}s · ${Number(clip.gain_db || 0).toFixed(1)} dB`;
+        }
 
         const block = document.createElement("div");
-        const isSel = state.selectedClipRef?.trackId === tr.id && state.selectedClipRef?.clipId === clip.clip_id;
-        const isBounce = rNode?.origin?.command === "track.bounce" || rNode?.origin?.command === "mix.bounce";
-        block.className = `placed-clip ${isBounce ? "bounced" : ""} ${rNode?.is_stale ? "stale" : ""} ${isSel ? "selected" : ""}`;
+        const isSel = state.selectedClipRef?.trackId === activeTr.id && state.selectedClipRef?.clipId === clip.clip_id;
+        const isBounce = !isNested && ["track.bounce", "mix.bounce", "arrangement.render"].includes(sNode?.origin?.command);
+        block.className = `placed-clip ${isNested ? "nested-track" : ""} ${isBounce ? "bounced" : ""} ${sNode?.is_stale ? "stale" : ""} ${isSel ? "selected" : ""}`;
         block.style.left = `${leftPx}px`;
         block.style.width = `${widthPx}px`;
-        const extraMeta = [
-          effLeadSec > 0 ? `+${effLeadSec.toFixed(1)}s pre` : "",
-          tailSec > 0 ? `+${tailSec.toFixed(1)}s tail` : "",
-        ].filter(Boolean).join(" · ");
+        const routePill = clip.channel
+          ? `<span class="clip-route-pill">→ ${clip.channel}</span>`
+          : (isNested ? `<span class="clip-route-pill">→ stems</span>` : `<span class="clip-route-pill">→ master</span>`);
         block.innerHTML = `
-          ${leadPx > 2 ? `<div class="clip-lead-zone" style="width:${leadPx}px" title="Lead-in (etuhäntä): ${effLeadSec.toFixed(2)}s"></div>` : ""}
-          ${tailPx > 2 ? `<div class="clip-tail-zone" style="width:${tailPx}px" title="Tail (häntä): ${tailSec.toFixed(2)}s"></div>` : ""}
-          <div class="placed-clip-title">${clip.label || rNode?.label || clip.realization_id}</div>
-          <div class="placed-clip-meta">Beat ${clip.start_beat} · ${effDurSec.toFixed(1)}s · ${Number(clip.gain_db || 0).toFixed(1)} dB${extraMeta ? ` · ${extraMeta}` : ""}</div>
+          ${leadPx > 2 ? `<div class="clip-lead-zone" style="width:${leadPx}px"></div>` : ""}
+          ${tailPx > 2 ? `<div class="clip-tail-zone" style="width:${tailPx}px"></div>` : ""}
+          <div class="placed-clip-title">${clip.label || sNode?.name || sNode?.label || srcId}${routePill}</div>
+          <div class="placed-clip-meta">${metaTxt}</div>
         `;
         block.addEventListener("mousedown", (e) => {
           if (e.button !== 0) return;
           e.stopPropagation();
-          state.selectedTrackId = tr.id;
-          state.selectedClipRef = { trackId: tr.id, clipId: clip.clip_id };
+          state.selectedLaneId = laneObj.lane_id;
+          state.selectedClipRef = { trackId: activeTr.id, clipId: clip.clip_id };
+          state.selectedAutoRef = null;
           state.dragClip = {
-            trackId: tr.id,
+            trackId: activeTr.id,
             clipId: clip.clip_id,
             el: block,
             startX: e.clientX,
@@ -1591,10 +1794,42 @@
             moved: false,
           };
           renderClipInspectorBar();
-          document.querySelectorAll(".placed-clip").forEach((b) => b.classList.remove("selected"));
+          document.querySelectorAll(".placed-clip, .placed-auto").forEach((b) => b.classList.remove("selected"));
           block.classList.add("selected");
         });
         lane.appendChild(block);
+      }
+
+      // Placed Automation Curves belonging to this visual lane
+      const laneAutos = (activeTr.payload.automations || []).filter((a) => {
+        const aid = a.lane_id && lanes.some((l) => l.lane_id === a.lane_id) ? a.lane_id : defaultLaneId;
+        return aid === laneObj.lane_id;
+      });
+      for (const auto of laneAutos) {
+        const cNode = getNode(auto.curve_node_id);
+        const pts = cNode?.payload?.points || [];
+        const leftPx = Math.max(0, Number(auto.start_beat || 0) * bw);
+        const widthPx = Math.max(40, Number(auto.duration_beats || 4) * bw);
+        const isSel = state.selectedAutoRef?.trackId === activeTr.id && state.selectedAutoRef?.autoId === auto.auto_id;
+        const aEl = document.createElement("div");
+        aEl.className = `placed-auto ${isSel ? "selected" : ""}`;
+        aEl.style.left = `${leftPx}px`;
+        aEl.style.width = `${widthPx}px`;
+        aEl.innerHTML = `
+          ${renderCurveSvg(pts, auto.param, auto.duration_beats)}
+          <div class="placed-auto-label">📈 ${auto.channel}.${auto.param}${cNode?.is_named ? ` · 🏷 ${cNode.name}` : ""}</div>
+          <div class="placed-auto-label" style="opacity:0.8;font-weight:500">Beat ${auto.start_beat}–${Number(auto.start_beat) + Number(auto.duration_beats)}</div>
+        `;
+        aEl.addEventListener("click", (e) => {
+          e.stopPropagation();
+          state.selectedLaneId = laneObj.lane_id;
+          state.selectedAutoRef = { trackId: activeTr.id, autoId: auto.auto_id };
+          state.selectedClipRef = null;
+          renderClipInspectorBar();
+          document.querySelectorAll(".placed-clip, .placed-auto").forEach((b) => b.classList.remove("selected"));
+          aEl.classList.add("selected");
+        });
+        lane.appendChild(aEl);
       }
 
       row.appendChild(hdr);
@@ -1604,24 +1839,108 @@
 
     updateTracksPlayheadDom();
     renderClipInspectorBar();
+    renderArrangementResultBar();
   }
 
   function renderClipInspectorBar() {
     const bar = document.getElementById("clipInspectorBar");
     if (!bar) return;
+
+    // Case A: Automation curve selected
+    if (state.selectedAutoRef) {
+      const tr = getNode(state.selectedAutoRef.trackId);
+      const auto = tr ? (tr.payload.automations || []).find((a) => a.auto_id === state.selectedAutoRef.autoId) : null;
+      if (tr && auto) {
+        const cNode = getNode(auto.curve_node_id);
+        const lanes = ensureTrackLanes(tr);
+        bar.innerHTML = `
+          <strong>📈 ${auto.channel}.${auto.param}</strong>
+          <label>→ Channel <input type="text" id="autoEditCh" value="${auto.channel}" style="width:86px" /></label>
+          <label>Param
+            <select id="autoEditParam">
+              <option value="gain_db" ${auto.param === "gain_db" ? "selected" : ""}>gain_db</option>
+              <option value="pan" ${auto.param === "pan" ? "selected" : ""}>pan</option>
+            </select>
+          </label>
+          <label>Beat <input type="number" id="autoEditBeat" step="0.5" min="0" value="${auto.start_beat}" style="width:62px" /></label>
+          <label>Len <input type="number" id="autoEditDur" step="0.5" min="0.5" value="${auto.duration_beats}" style="width:62px" /></label>
+          <label>Lane
+            <select id="autoEditLane">${lanes.map((l) => `<option value="${l.lane_id}" ${l.lane_id === auto.lane_id ? "selected" : ""}>${l.label || l.lane_id}</option>`).join("")}</select>
+          </label>
+          ${cNode ? `<button class="btn btn-sm" id="btnNameAutoCurve">🏷 ${cNode.is_named ? cNode.name : "Name Curve"}</button>` : ""}
+          <button class="btn btn-sm btn-danger" id="btnRemoveAuto">🗑 Remove</button>
+        `;
+        const saveAuto = () => {
+          scheduleNodeSave(tr.id, tr.payload, 80);
+          renderTracksLens();
+        };
+        document.getElementById("autoEditCh").addEventListener("change", (e) => {
+          auto.channel = e.target.value.trim().toLowerCase().replace(/\s+/g, "_") || "master";
+          saveAuto();
+        });
+        document.getElementById("autoEditParam").addEventListener("change", (e) => {
+          auto.param = e.target.value;
+          saveAuto();
+        });
+        document.getElementById("autoEditBeat").addEventListener("change", (e) => {
+          auto.start_beat = String(Math.max(0, Number(e.target.value || 0)));
+          saveAuto();
+        });
+        document.getElementById("autoEditDur").addEventListener("change", (e) => {
+          auto.duration_beats = String(Math.max(0.5, Number(e.target.value || 1)));
+          saveAuto();
+        });
+        document.getElementById("autoEditLane").addEventListener("change", (e) => {
+          auto.lane_id = e.target.value;
+          saveAuto();
+        });
+        document.getElementById("btnNameAutoCurve")?.addEventListener("click", () => {
+          promptRenameNode(auto.curve_node_id, "Mikä tämä automaatiokäyrä on?");
+        });
+        document.getElementById("btnRemoveAuto").addEventListener("click", () => {
+          tr.payload.automations = (tr.payload.automations || []).filter((a) => a.auto_id !== auto.auto_id);
+          state.selectedAutoRef = null;
+          renderTracksLens();
+          scheduleNodeSave(tr.id, tr.payload, 80);
+        });
+        return;
+      }
+    }
+
+    // Case B: Placed clip / nested track selected
     const ref = state.selectedClipRef;
     const tr = ref ? getNode(ref.trackId) : null;
     const clip = tr ? (tr.payload.clips || []).find((c) => c.clip_id === ref.clipId) : null;
     if (!tr || !clip) {
-      bar.innerHTML = `<span class="muted">Select a placed clip to adjust start beat, gain, or remove it — or bounce a track into a reusable audio clip.</span>`;
+      bar.innerHTML = `<span class="muted">Select a placed clip or automation curve to edit its → channel route, beat, or gain.</span>`;
       return;
     }
+    const lanes = ensureTrackLanes(tr);
+    const boardKeys = (state.data?.board_channels?.[state.selectedBoardId] || []);
+    const datalistOpts = ["master", ...boardKeys].map((k) => `<option value="${k}"></option>`).join("");
     bar.innerHTML = `
-      <strong>${clip.label || clip.realization_id}</strong>
-      <label>Start Beat <input type="number" id="clipEditBeat" step="0.5" min="0" value="${clip.start_beat}" style="width:68px" /></label>
-      <label>Gain dB <input type="number" id="clipEditGain" step="0.5" min="-24" max="12" value="${clip.gain_db}" style="width:68px" /></label>
-      <button class="btn btn-sm btn-danger" id="btnRemovePlacedClip">🗑 Remove Clip</button>
+      <strong>${clip.label || clip.source_node_id || clip.realization_id}</strong>
+      <label>→ Channel
+        <input type="text" id="clipEditChannel" list="mixerChannelKeyList" value="${clip.channel || ""}" placeholder="(nested / master)" style="width:96px" />
+        <datalist id="mixerChannelKeyList">${datalistOpts}</datalist>
+      </label>
+      <label>Lane
+        <select id="clipEditLane">${lanes.map((l) => `<option value="${l.lane_id}" ${l.lane_id === clip.lane_id ? "selected" : ""}>${l.label || l.lane_id}</option>`).join("")}</select>
+      </label>
+      <label>Beat <input type="number" id="clipEditBeat" step="0.5" min="0" value="${clip.start_beat}" style="width:62px" /></label>
+      <label>Gain dB <input type="number" id="clipEditGain" step="0.5" min="-24" max="12" value="${clip.gain_db}" style="width:62px" /></label>
+      <button class="btn btn-sm btn-danger" id="btnRemovePlacedClip">🗑 Remove</button>
     `;
+    document.getElementById("clipEditChannel").addEventListener("change", (e) => {
+      clip.channel = e.target.value.trim().toLowerCase().replace(/\s+/g, "_");
+      renderTracksLens();
+      scheduleNodeSave(tr.id, tr.payload, 80);
+    });
+    document.getElementById("clipEditLane").addEventListener("change", (e) => {
+      clip.lane_id = e.target.value;
+      renderTracksLens();
+      scheduleNodeSave(tr.id, tr.payload, 80);
+    });
     document.getElementById("clipEditBeat").addEventListener("change", (e) => {
       clip.start_beat = String(Math.max(0, Number(e.target.value || 0)));
       renderTracksLens();
@@ -1638,6 +1957,36 @@
       renderTracksLens();
       scheduleNodeSave(tr.id, tr.payload, 80);
     });
+  }
+
+  async function renderTrackAgainstMixer(trackId = null, mixerId = undefined) {
+    await flushAllPendingSaves();
+    const tid = trackId || state.selectedTrackId;
+    const mid = mixerId !== undefined ? mixerId : state.selectedBoardId;
+    if (!tid) {
+      showToast("Select a Track first.");
+      return;
+    }
+    showToast("Rendering Track × Mixer (routing, FX, Sends & automation)…", 4500);
+    try {
+      const res = await api("POST", "/api/commands/render-arrangement", {
+        track_id: tid,
+        mixer_id: mid || null,
+      });
+      state.lastArrangementRender = {
+        nodeId: res.node.id,
+        audioUrl: res.audio_url,
+        label: res.node.label || res.node.id,
+        warnings: res.warnings || [],
+        unmapped: res.unmapped_channels || [],
+      };
+      applyServerState(res.state);
+      const hitTxt = res.cache_hit ? " (cache hit!)" : "";
+      const warnTxt = res.unmapped_channels?.length ? ` · ⚠ unmapped: ${res.unmapped_channels.join(", ")}` : "";
+      showToast(`Rendered ${res.node.label || res.node.id}${hitTxt}${warnTxt}`, 4500);
+    } catch (err) {
+      showToast(`Render Track × Mixer failed: ${err.message}`, 5000);
+    }
   }
 
   function setupTrackClipDragEvents() {
@@ -1797,7 +2146,8 @@
         n.kind === "phrase" ? `${n.payload.notes.length} notes · ${n.payload.length_bars} bars` :
         n.kind === "voice" ? `${n.payload.role} · ${n.payload.model_ref || "auto"}` :
         n.kind === "fx_chain" ? `${(n.payload.modules || []).length} FX module(s)` :
-        n.kind === "track" ? `${(n.payload.clips || []).length} clip(s) · ${n.payload.length_bars} bars` :
+        n.kind === "curve" ? `${(n.payload.points || []).length} pts · ${n.payload.interpolation || "linear"} ${n.payload.unit || ""}` :
+        n.kind === "track" ? `${(n.payload.clips || []).length} clip(s) · ${(n.payload.automations || []).length} auto` :
         n.kind === "mix_board" ? `${(n.payload.channel_ids || []).length} channel(s)` :
         n.kind === "realization" ? `${n.payload.duration_sec}s · ${n.origin?.command || ""}` :
         n.payload.name || n.id;
@@ -2184,14 +2534,61 @@
 
   function renderMixer() {
     const boards = nodesByKind("mix_board");
+    const tracks = nodesByKind("track");
     const boardSel = document.getElementById("mixerBoardSelect");
     if (boardSel) {
       boardSel.innerHTML = boards
         .map((b) => `<option value="${b.id}" ${b.id === state.selectedBoardId ? "selected" : ""}>${b.name || b.payload.name}${b.tags?.includes("project.master") ? " (#master)" : ""}</option>`)
         .join("");
     }
+    const mixTrSel = document.getElementById("mixerTrackSelect");
+    if (mixTrSel) {
+      mixTrSel.innerHTML = tracks
+        .map((t) => `<option value="${t.id}" ${t.id === state.selectedTrackId ? "selected" : ""}>${t.name || t.payload.name}</option>`)
+        .join("");
+    }
 
     const activeBoard = getNode(state.selectedBoardId) || boards[0] || null;
+    const activeTr = getNode(state.selectedTrackId) || tracks[0] || null;
+    const routedCounts = (activeTr && state.data?.track_routing?.[activeTr.id]) || {};
+    const boardKeys = new Set((activeBoard && state.data?.board_channels?.[activeBoard.id]) || []);
+
+    // Unmapped channels banner (1-click "+ Add <key> Strip"!)
+    const unmappedBar = document.getElementById("unmappedChannelsBar");
+    if (unmappedBar) {
+      const unmappedKeys = Object.keys(routedCounts).filter((k) => k !== "master" && !boardKeys.has(k));
+      if (unmappedKeys.length > 0 && activeBoard) {
+        unmappedBar.classList.remove("hidden");
+        unmappedBar.innerHTML = `
+          <strong>⚠ Unmapped channels in "${activeTr.name || activeTr.payload.name}":</strong>
+          ${unmappedKeys.map((k) => `<span class="unmapped-chip"><code>→ ${k}</code> (${routedCounts[k]} clip${routedCounts[k] > 1 ? "s" : ""}) <button class="btn btn-sm btn-primary" data-add-unmapped="${k}">+ Add Strip</button></span>`).join("")}
+        `;
+        unmappedBar.querySelectorAll("[data-add-unmapped]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const key = btn.dataset.addUnmapped;
+            const title = key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+            const res = await api("POST", "/api/commands/create-channel", {
+              board_id: activeBoard.id,
+              name: title,
+              channel_key: key,
+            });
+            state.selectedChannelId = res.node.id;
+            applyServerState(res.state);
+            showToast(`Added Mixer strip "${title}" (→ ${key})`);
+          });
+        });
+      } else {
+        unmappedBar.classList.add("hidden");
+        unmappedBar.innerHTML = "";
+      }
+    }
+
+    // Show latest Track × Mixer audio player in Mixer subbar too
+    const bounceBar = document.getElementById("mixBounceResultBar");
+    if (bounceBar && state.lastArrangementRender) {
+      bounceBar.innerHTML = `<span class="badge badge-ok">${state.lastArrangementRender.label}</span> <audio controls src="${state.lastArrangementRender.audioUrl}" style="height:28px"></audio>`;
+    }
+
     const container = document.getElementById("channelStrips");
     const allAudioSources = [...nodesByKind("realization"), ...nodesByKind("track"), ...boards];
     const allSendTargets = [...nodesByKind("mix_channel"), ...boards];
@@ -2209,6 +2606,8 @@
       const gainNode = p.gain_node_id ? getNode(p.gain_node_id) : null;
       const panNode = p.pan_node_id ? getNode(p.pan_node_id) : null;
       const activeSrcId = p.source_node_id || p.placements?.[0]?.realization_id || "";
+      const chKey = p.channel_key || (p.name || "").toLowerCase().replace(/\s+/g, "_");
+      const clipHits = routedCounts[chKey] || 0;
 
       const strip = document.createElement("div");
       strip.className = `strip ${ch.id === state.selectedChannelId ? "selected" : ""} ${isSubBoard ? "master" : ""}`;
@@ -2218,10 +2617,18 @@
           <span class="muted" style="font-size:11px">${gainVal.toFixed(1)} dB</span>
         </div>
         ${isSubBoard ? `<div class="muted" style="font-size:11px">Submix MixBoard (${(p.channel_ids || []).length} ch)</div>` : `
-          <select class="strip-take-sel" title="Route any Clip, Track, or MixBoard into this channel">
-            <option value="">(No source / Receive Sends only)</option>
-            ${allAudioSources.filter((s) => s.id !== ch.id && s.id !== activeBoard?.id).map((s) => `<option value="${s.id}" ${s.id === activeSrcId ? "selected" : ""}>[${s.kind}] ${s.name || s.label || s.payload.name || s.id}${s.is_stale ? " [STALE]" : ""}</option>`).join("")}
-          </select>
+          <div class="strip-key-row" title="Track clips with → ${chKey} route automatically into this strip">
+            <span class="muted">→</span>
+            <input type="text" class="strip-key-input strip-ch-key" value="${chKey.replace(/"/g, "&quot;")}" />
+            <span class="badge ${clipHits > 0 ? "badge-ok" : "badge-muted"}" style="font-size:10px">${clipHits > 0 ? `${clipHits} clip${clipHits > 1 ? "s" : ""}` : "ready"}</span>
+          </div>
+          <details class="strip-override" ${activeSrcId ? "open" : ""}>
+            <summary>Direct source${activeSrcId ? " (set)" : " (none)"}</summary>
+            <select class="strip-take-sel" title="Optional direct source override">
+              <option value="">(Routed from Track / Sends)</option>
+              ${allAudioSources.filter((s) => s.id !== ch.id && s.id !== activeBoard?.id).map((s) => `<option value="${s.id}" ${s.id === activeSrcId ? "selected" : ""}>[${s.kind}] ${s.name || s.label || s.payload.name || s.id}${s.is_stale ? " [STALE]" : ""}</option>`).join("")}
+            </select>
+          </details>
         `}
         <div class="meter-fader-row">
           <div class="meter-bar"><div class="meter-fill" data-meter-id="${ch.id}"></div></div>
@@ -2245,9 +2652,15 @@
       `;
 
       strip.addEventListener("click", (e) => {
-        if (["SELECT", "INPUT", "BUTTON"].includes(e.target.tagName)) return;
+        if (["SELECT", "INPUT", "BUTTON", "SUMMARY"].includes(e.target.tagName)) return;
         state.selectedChannelId = ch.id;
         renderMixer();
+      });
+      strip.querySelector(".strip-ch-key")?.addEventListener("change", (e) => {
+        const clean = e.target.value.trim().toLowerCase().replace(/\s+/g, "_");
+        if (!clean) return;
+        ch.payload.channel_key = clean;
+        scheduleNodeSave(ch.id, ch.payload, 80);
       });
       strip.querySelector(".strip-take-sel")?.addEventListener("change", (e) => {
         const sid = e.target.value;
@@ -2777,27 +3190,92 @@
       showToast(`Created vocal: ${res.node.name}`);
     });
 
+    document.getElementById("tracksActiveSelect").addEventListener("change", async (e) => {
+      await flushAllPendingSaves();
+      state.selectedTrackId = e.target.value;
+      state.selectedLaneId = null;
+      state.selectedClipRef = null;
+      state.selectedAutoRef = null;
+      renderTracksLens();
+    });
+    document.getElementById("btnToggleTrackActive").addEventListener("click", async () => {
+      const tr = getNode(state.selectedTrackId);
+      if (!tr) return;
+      await api("PATCH", `/api/nodes/${encodeURIComponent(tr.id)}/metadata`, { active: !Boolean(tr.metadata?.active) });
+      await refreshState();
+    });
     document.getElementById("btnNewTrack").addEventListener("click", async () => {
       await flushAllPendingSaves();
       const n = nodesByKind("track").length + 1;
+      const tName = window.prompt("New Track name (e.g. Chorus, Verse A, Main Song):", `Track ${n}`);
+      if (!tName) return;
       const res = await api("POST", "/api/nodes", {
         kind: "track",
-        label: `Track ${n}`,
-        payload: { name: `Track ${n}`, length_bars: 8, clips: [] },
+        name: tName.trim(),
+        label: `Track: ${tName.trim()}`,
+        payload: {
+          name: tName.trim(),
+          length_bars: 8,
+          lanes: [{ lane_id: "lane_1", label: "Lane 1", default_channel: "piano" }],
+          clips: [],
+          automations: [],
+        },
       });
       state.selectedTrackId = res.node.id;
+      state.selectedLaneId = "lane_1";
       applyServerState(res.state);
-      showToast(`Created ${res.node.label}`);
+      showToast(`Created ${tName.trim()}`);
+    });
+    document.getElementById("btnAddTrackLane").addEventListener("click", () => {
+      const tr = getNode(state.selectedTrackId);
+      if (!tr || tr.is_immutable) return;
+      const lanes = ensureTrackLanes(tr);
+      const idx = lanes.length + 1;
+      const lid = `lane_${Date.now().toString(36)}_${idx}`;
+      lanes.push({ lane_id: lid, label: `Lane ${idx}`, default_channel: "master" });
+      state.selectedLaneId = lid;
+      renderTracksLens();
+      scheduleNodeSave(tr.id, tr.payload, 80);
     });
     document.getElementById("btnPlaySelectedTrack").addEventListener("click", () => {
       if (trackPlayer.playing) trackPlayer.stop();
       else trackPlayer.playTracks([getNode(state.selectedTrackId)]);
     });
-    document.getElementById("btnPlayAllTracks").addEventListener("click", () => {
-      trackPlayer.playTracks(nodesByKind("track"));
-    });
     document.getElementById("btnStopTracks").addEventListener("click", () => trackPlayer.stop());
+    document.getElementById("tracksMixerSelect").addEventListener("change", (e) => {
+      if (e.target.value) state.selectedBoardId = e.target.value;
+    });
+    document.getElementById("btnRenderArrangement").addEventListener("click", () => {
+      const mid = document.getElementById("tracksMixerSelect").value || null;
+      renderTrackAgainstMixer(state.selectedTrackId, mid);
+    });
     document.getElementById("btnBounceTrack").addEventListener("click", () => bounceSelectedTrack());
+    document.getElementById("btnAddAutomation").addEventListener("click", async () => {
+      await flushAllPendingSaves();
+      const tr = getNode(state.selectedTrackId);
+      if (!tr) return;
+      const channel = (document.getElementById("autoNewChannel").value || "master").trim().toLowerCase().replace(/\s+/g, "_");
+      const param = document.getElementById("autoNewParam").value || "gain_db";
+      const startBeat = Number(document.getElementById("autoNewBeat").value || 0);
+      const durBeats = Math.max(0.5, Number(document.getElementById("autoNewDur").value || 4));
+      const shape = document.getElementById("autoNewShape").value || "fade_in";
+      const points = buildAutoPresetPoints(shape, durBeats);
+      try {
+        const res = await api("POST", "/api/commands/add-automation", {
+          track_id: tr.id,
+          channel,
+          param,
+          start_beat: startBeat,
+          duration_beats: durBeats,
+          points,
+          lane_id: state.selectedLaneId,
+        });
+        applyServerState(res.state);
+        showToast(`Added ${channel}.${param} automation (beat ${startBeat}–${startBeat + durBeats})`);
+      } catch (err) {
+        showToast(err.message, 5500);
+      }
+    });
 
     document.getElementById("btnRefreshAllStale").addEventListener("click", refreshAllStaleNodes);
     document.getElementById("btnPruneUnused").addEventListener("click", pruneUnusedTakes);
@@ -2815,7 +3293,8 @@
           decimal: { name: "Parameter", label: "Parameter", payload: { value: "0.82", unit: "scale" } },
           voice: { name: "Solo Strings (Turbo)", label: "New Voice", payload: { name: "Solo Strings (Turbo)", role: "instrument", caption: "solo expressive cello", engine_id: "acestep", model_ref: "stage2_turbo_super", default_params: {} } },
           phrase: { name: "New Idea", label: "New Phrase", payload: { name: "New Idea", length_bars: 4, notes: [], lyrics_text: "", language: "fi" } },
-          track: { name: "Arrangement Track", label: "New Track", payload: { name: "Arrangement Track", length_bars: 8, clips: [] } },
+          track: { name: "Arrangement Track", label: "New Track", payload: { name: "Arrangement Track", length_bars: 8, lanes: [{ lane_id: "lane_1", label: "Lane 1", default_channel: "master" }], clips: [], automations: [] } },
+          curve: { name: "Automation Curve", label: "Automation Curve", payload: { points: [{ beat: 0, value: -12 }, { beat: 4, value: 0 }], target_param: "gain_db", unit: "dB" } },
           fx_chain: { name: "Shared FX Chain", label: "Shared FX Chain", payload: { modules: [{ type: "hpf", enabled: true, freq_hz: 90 }, { type: "room", enabled: true, wet: 0.25, decay_sec: 1.5 }], preset: "" } },
           mix_board: { name: "Submix Board", label: "Submix Board", payload: { name: "Submix Board", channel_ids: [], sends: [] } },
         };
@@ -2830,6 +3309,13 @@
     document.getElementById("mixerBoardSelect").addEventListener("change", (e) => {
       state.selectedBoardId = e.target.value;
       renderMixer();
+    });
+    document.getElementById("mixerTrackSelect").addEventListener("change", (e) => {
+      state.selectedTrackId = e.target.value;
+      renderMixer();
+    });
+    document.getElementById("btnMixerRenderArrangement").addEventListener("click", () => {
+      renderTrackAgainstMixer(state.selectedTrackId, state.selectedBoardId);
     });
     document.getElementById("btnNewBoard").addEventListener("click", async () => {
       const n = nodesByKind("mix_board").length + 1;

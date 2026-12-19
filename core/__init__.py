@@ -11,6 +11,7 @@ from .errors import (
     InvalidThawError,
     MissingNodeError,
     NodeInUseError,
+    OverlappingAutomationError,
     PayloadValidationError,
     UnknownNodeKindError,
 )
@@ -41,6 +42,7 @@ __all__ = [
     "NodeInUseError",
     "NodeKindRegistry",
     "Origin",
+    "OverlappingAutomationError",
     "PayloadValidationError",
     "ProvenanceGraph",
     "SCHEMA_VERSION",

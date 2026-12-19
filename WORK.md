@@ -20,6 +20,11 @@
 
 ## Done
 
+### WRK-010: Decoupled Track-Against-Mixer Rendering, Nested Tracks & Non-Overlapping Automation Curves
+- **Because:** Stress-testing `/tmp/super-studio-demo2` showed that bouncing a Track and then manually wiring it into a MixChannel dropdown created duplicate parallel lists and friction; Track (Time/Arrangement) and Mixer (Stage/Sound Design) needed to be decoupled cleanly via `render(Track, Mixer) → AudioClip`.
+- **Spec:** `specs/007-track-against-mixer.md`
+- **Postcondition:** `core/` adds `curve` node kind, `OverlappingAutomationError`, multi-lane `track` (`lanes`, `clips` supporting nested `track`s + logical `channel` routing, `automations` with strict single-track non-overlap validation), and `mix_channel.channel_key`; `engine/` adds per-sample `evaluate_automation_samples()` + `render_track_against_mixer()` (`command="arrangement.render"`, unmapped channel passthrough warning, outer-overrides-inner nested automation, transitive stale recompute); `ui/` adds `/api/commands/render-arrangement`, atomic `/api/commands/add-automation`, free visual lanes + nested track & automation SVG timeline in Lens 3, and decluttered `channel_key` strips + 1-click `+ Add Strip` unmapped banner in Lens 4 (`71 passed`, `node --check` OK, `tools/gate.py` + `--self-test` green).
+
 ### WRK-009: Unified Named/Unnamed Nodes, Lead-In/Tail AudioClips, Modular Sidechain FX & Recursive MixBoard UI
 - **Because:** Making every parameter (`volume`, `pan`, `send_level`, `seed`), `fx_chain`, `track`, and `mix_board` a live DAG node required clean unnamed/private visibility scoping (`name` = documentation, never `id`), lead-in/tail audio clip geometry, multi-input FX (sidechain compression), and dynamic channel-targeted Sends.
 - **Spec:** `specs/006-unified-nodes-clips-and-mixer.md`

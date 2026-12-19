@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-19 — Session 009: Ship `WRK-010` Decoupled Track-Against-Mixer (`render(Track, Mixer) → AudioClip`), Nested Tracks & Validated Automation Curves
+
+### Decisions
+
+- **DEC-013**: Decouple **Time/Arrangement (`Track`)** completely from **Sound-Design/Stage (`Mixer` / `MixBoard`)** and combine them via `render_track_against_mixer(track, mixer) → AudioClip` (`command="arrangement.render"`), with free visual lanes on `Track`, logical `→ channel` routing per clip, reusable nested multi-stem `Track`s, and strict single-track non-overlapping `curve` automation validation (`OverlappingAutomationError`).
+  - **Why:** Eliminates the duplicate "Track list + Mixer Channel dropdown" clumsiness discovered during `/tmp/super-studio-demo2` dogfooding, lets one reusable multi-stem section (like `"Chorus"`) be nested across a full song and rendered against multiple Mixers (`Dry Stage` vs. `Wet Room Stage`) without re-gluing clips, and catches accidental conflicting automation curves immediately at write time while cleanly letting outer Tracks override inner nested Tracks.
+  - **Rejected:** Merging `Track` and `MixChannel` into one hybrid object (locks every arrangement section to one sound-design state and kills A/B mixing) or allowing silent "last-curve-wins" overlap within a single Track (hides user mistakes).
+  - **Reversibility:** High (`mix_channel` still retains optional direct `source_node_id` override and `track.bounce` remains available alongside `arrangement.render`).
+
+### Kaizen
+
+- **Learned:** Graduating worked examples directly into `tests/test_track_against_mixer.py` immediately caught a schema field mismatch (`curve.points` using `beat`/`value` vs. `t`/`v`) before it ever reached the browser, verifying real RMS gain attenuation (`rms_start > rms_end_fade * 4.0`) and transitive stale recompute on curve edits (`71 passed in 7.40s`).
+- **Mistakes & mechanism:** Initial `curve` presets used normalized `t`/`v` keys while `_normalize_curve()` expected beat-domain `beat`/`value` keys -> unified on beat-domain `{beat, value, interp}` across `core/kinds.py`, `ui/server.py`, and `ui/static/app.js` (with `t`/`v` fallback) and verified via `test_pos02_automation_fade_out_touching_boundaries_and_stale_recompute`.
+- **Next:** Interactive dogfooding of the decoupled 5-lens studio (`Main Arrangement` free lanes, nested `"Chorus"` track, automation curves + overlap guard, 1-click `+ Add Strip` unmapped channels, `Render Track × Mixer`); in January, begin `WRK-005` on Modal (`daw-instrument-vol`).
+
 ## 2026-12-19 — Session 008: Ship Spec 006 Phase 2 UI + Multi-Input Sidechain FX (`WRK-009`)
 
 ### Decisions

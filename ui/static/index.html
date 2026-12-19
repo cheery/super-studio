@@ -160,41 +160,85 @@
     <section class="lens-panel" id="lens-tracks">
       <div class="subbar">
         <div class="subbar-group">
-          <button class="btn btn-sm" id="btnNewTrack">+ New Track</button>
-          <button class="btn btn-sm btn-primary" id="btnPlaySelectedTrack" title="Play selected track live (Space)">▶ Play Track (Space)</button>
-          <button class="btn btn-sm" id="btnPlayAllTracks" title="Play all tracks together">▶ Play All Tracks</button>
+          <label>Track
+            <select id="tracksActiveSelect"></select>
+          </label>
+          <button class="badge badge-ok" id="btnToggleTrackActive" style="cursor:pointer" title="Active tracks are included in Refresh Active Stale">● Active</button>
+          <button class="btn btn-sm" id="btnNewTrack">+ Track</button>
+          <button class="btn btn-sm" id="btnAddTrackLane">+ Lane</button>
+          <button class="btn btn-sm btn-primary" id="btnPlaySelectedTrack" title="Play active track live (Space)">▶ Play (Space)</button>
           <button class="btn btn-sm" id="btnStopTracks">■ Stop</button>
         </div>
         <div class="subbar-group">
-          <button class="btn btn-sm btn-accent" id="btnBounceTrack" title="Bounce selected track into a lossless Realization audio clip">✦ Bounce Selected Track → Clip</button>
+          <label>Mixer
+            <select id="tracksMixerSelect"></select>
+          </label>
+          <button class="btn btn-sm btn-accent" id="btnRenderArrangement" title="Render active Track against selected Mixer (preserving routing, FX, Sends &amp; automation)">✦ Render Track × Mixer</button>
+          <button class="btn btn-sm" id="btnBounceTrack" title="Quick dry bounce without Mixer">Bounce Dry</button>
         </div>
       </div>
 
       <div class="tracks-grid">
         <aside class="clip-palette">
           <div class="card-head">
-            <span>Audio Clips</span>
+            <span>Clips &amp; Nested Tracks</span>
             <span class="muted" id="clipPaletteCount">0</span>
           </div>
           <div class="palette-controls">
-            <label>Paste at beat
-              <input type="number" id="clipPasteBeat" value="0" min="0" step="1" style="width:62px" />
+            <label>At beat
+              <input type="number" id="clipPasteBeat" value="0" min="0" step="0.5" style="width:58px" />
             </label>
-            <small class="muted">or drag clip onto any track</small>
+            <small class="muted">drag onto any lane</small>
           </div>
           <div class="clip-list" id="clipPaletteList"></div>
+
+          <div class="auto-creator-box">
+            <div class="card-head" style="padding:6px 8px">
+              <span>+ Automation Curve</span>
+              <span class="badge badge-muted">Validated</span>
+            </div>
+            <div class="auto-creator-form">
+              <div class="auto-form-row">
+                <label>Ch <input type="text" id="autoNewChannel" value="piano" placeholder="piano / master" style="width:82px" /></label>
+                <label>Param
+                  <select id="autoNewParam">
+                    <option value="gain_db">gain_db</option>
+                    <option value="pan">pan</option>
+                  </select>
+                </label>
+              </div>
+              <div class="auto-form-row">
+                <label>Beat <input type="number" id="autoNewBeat" value="0" min="0" step="0.5" style="width:52px" /></label>
+                <label>Len <input type="number" id="autoNewDur" value="4" min="0.5" step="0.5" style="width:52px" /></label>
+              </div>
+              <div class="auto-form-row">
+                <select id="autoNewShape" style="flex:1">
+                  <option value="fade_in">Fade In (-18 → 0 dB)</option>
+                  <option value="fade_out">Fade Out (0 → -18 dB)</option>
+                  <option value="boost">Boost (0 → +3 → 0 dB)</option>
+                  <option value="dip">Duck / Dip (0 → -6 → 0 dB)</option>
+                  <option value="pan_lr">Pan Sweep (L -0.8 → R +0.8)</option>
+                  <option value="pan_rl">Pan Sweep (R +0.8 → L -0.8)</option>
+                </select>
+                <button class="btn btn-sm btn-primary" id="btnAddAutomation">+ Add</button>
+              </div>
+            </div>
+          </div>
         </aside>
 
         <div class="tracks-timeline-card">
           <div class="card-head">
-            <span id="tracksTimelineTitle">Track Arrangement Timeline <small class="muted">(drag clips to move · drop from left · Space to play track)</small></span>
+            <span id="tracksTimelineTitle">Free Visual Lanes <small class="muted">(lanes organize visually · each clip carries its own → channel route)</small></span>
             <span id="tracksBpmBadge" class="muted"></span>
           </div>
           <div class="timeline-scroll" id="tracksTimelineScroll">
             <div class="timeline-canvas" id="tracksTimelineCanvas"></div>
           </div>
           <div class="clip-inspector-bar" id="clipInspectorBar">
-            <span class="muted">Select a placed clip to adjust start beat, gain, or remove it — or bounce a track into a reusable audio clip.</span>
+            <span class="muted">Select a placed clip or automation curve to edit its → channel route, beat, or gain.</span>
+          </div>
+          <div class="render-result-bar" id="arrangementResultBar">
+            <span class="muted">Click <strong>✦ Render Track × Mixer</strong> to render this Track through the selected Mixer console.</span>
           </div>
         </div>
       </div>
@@ -210,6 +254,7 @@
           <button class="btn btn-sm" data-create-kind="voice">+ Voice</button>
           <button class="btn btn-sm" data-create-kind="phrase">+ Phrase</button>
           <button class="btn btn-sm" data-create-kind="track">+ Track</button>
+          <button class="btn btn-sm" data-create-kind="curve">+ Curve</button>
           <button class="btn btn-sm" data-create-kind="fx_chain">+ FX Chain</button>
           <button class="btn btn-sm" data-create-kind="mix_board">+ MixBoard</button>
           <button class="btn btn-sm btn-accent" id="btnRefreshAllStale" title="Recompute only ACTIVE stale nodes (in #project.master or active tracks)">↻ Refresh Active Stale (0)</button>
@@ -253,12 +298,18 @@
           </label>
           <button class="btn btn-sm" id="btnNewBoard">+ MixBoard</button>
           <button class="btn btn-sm" id="btnAddChannel">+ Channel</button>
-          <button class="btn btn-sm btn-accent" id="btnBounceMix" title="Bounce active MixBoard (including submixes, Sends & FX) to 48 kHz WAV clip">✦ Bounce Mix → Clip</button>
+          <label>Track
+            <select id="mixerTrackSelect"></select>
+          </label>
+          <button class="btn btn-sm btn-accent" id="btnMixerRenderArrangement" title="Render selected Track against this MixBoard (channel routing, FX, Sends &amp; automation)">✦ Render Track × Mixer</button>
+          <button class="btn btn-sm" id="btnBounceMix" title="Bounce direct MixBoard sources only">Bounce Direct</button>
         </div>
         <div class="subbar-group" id="mixBounceResultBar">
-          <span class="muted" id="mixerStatus">Select any strip (or Master) to edit its modular FX rack below.</span>
+          <span class="muted" id="mixerStatus">Pure Stage Mixer — channels receive audio by channel_key from any Track.</span>
         </div>
       </div>
+
+      <div class="unmapped-bar hidden" id="unmappedChannelsBar"></div>
 
       <div class="mixer-layout">
         <div class="channel-strips" id="channelStrips"></div>

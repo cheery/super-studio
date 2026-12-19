@@ -8,14 +8,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from core import Derivation, EmptyLyricsError, Node, ProvenanceGraph
 
 from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
-from .mixer_dsp import apply_gain_and_pan, process_fx_chain
+from .mixer_dsp import apply_gain_and_pan, evaluate_automation_samples, process_fx_chain
 from .protocol import AudioEngine, GuideSynthEngine, RenderRequest
 from .store import AudioBlobStore
 
@@ -327,6 +327,319 @@ class StudioRunner:
             label=label or f"{voice.payload['name']} ({section_name or phrase.payload['name']})",
         )
         return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=res.warnings)
+
+    # ------------------------------------------------------------------
+    # Track Flattening & Decoupled Track-Against-Mixer Rendering (`Spec 007`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _norm_ch_key(name: str) -> str:
+        cleaned = "".join(ch if ch.isalnum() else "_" for ch in name.strip().lower())
+        parts = [p for p in cleaned.split("_") if p]
+        return "_".join(parts) or "main"
+
+    def flatten_track(
+        self,
+        graph: ProvenanceGraph,
+        track_id: str,
+        *,
+        beat_offset: float = 0.0,
+        gain_offset_db: float = 0.0,
+        channel_override: str = "",
+        visiting: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Recursively flatten a `track` (and any nested `track`s) into routed clip & automation events.
+
+        Outer-track automation events appear AFTER inner-track ones so outer curves override inner curves.
+        """
+        seen = set(visiting or ())
+        if track_id in seen:
+            raise ValueError(f"Cycle detected while flattening track `{track_id}`")
+        seen.add(track_id)
+
+        tr = graph.get(track_id)
+        if tr.kind != "track":
+            raise TypeError(f"Expected `track` node, got `{tr.kind}` ({track_id})")
+
+        clips_out: list[dict[str, Any]] = []
+        inner_autos: list[dict[str, Any]] = []
+
+        for clip in tr.payload.get("clips") or ():
+            src_id = str(clip.get("source_node_id") or clip.get("realization_id"))
+            src = graph.get(src_id)
+            abs_beat = beat_offset + float(Decimal(clip["start_beat"]))
+            eff_gain = gain_offset_db + float(Decimal(clip.get("gain_db", "0")))
+            clip_ch = channel_override or str(clip.get("channel") or "").strip()
+
+            if src.kind == "track":
+                sub_clips, sub_autos = self.flatten_track(
+                    graph,
+                    src.id,
+                    beat_offset=abs_beat,
+                    gain_offset_db=eff_gain,
+                    channel_override=clip_ch,
+                    visiting=seen,
+                )
+                clips_out.extend(sub_clips)
+                inner_autos.extend(sub_autos)
+            elif src.kind == "realization":
+                clips_out.append(
+                    {
+                        "realization_id": src.id,
+                        "channel": self._norm_ch_key(clip_ch) if clip_ch else self._norm_ch_key(tr.payload["name"]),
+                        "start_beat": abs_beat,
+                        "gain_db": eff_gain,
+                        "trim_start_sec": float(Decimal(clip.get("trim_start_sec", "0"))),
+                        "trim_end_sec": float(Decimal(clip["trim_end_sec"])) if clip.get("trim_end_sec") is not None else None,
+                    }
+                )
+            else:
+                raise TypeError(
+                    f"Track clip `{clip.get('clip_id')}` references `{src_id}` of kind `{src.kind}`, "
+                    "expected `realization` or nested `track`."
+                )
+
+        own_autos: list[dict[str, Any]] = []
+        for auto in tr.payload.get("automations") or ():
+            c_node = graph.get(str(auto["curve_node_id"]))
+            if c_node.kind != "curve":
+                raise TypeError(f"Automation `{auto['auto_id']}` references `{c_node.id}` of kind `{c_node.kind}`, expected `curve`")
+            ch_key = self._norm_ch_key(channel_override or str(auto.get("channel") or "master"))
+            own_autos.append(
+                {
+                    "channel": ch_key,
+                    "param": str(auto.get("param", "gain_db")).strip().lower(),
+                    "start_beat": beat_offset + float(Decimal(auto["start_beat"])),
+                    "duration_beats": float(Decimal(auto["duration_beats"])),
+                    "points": list(c_node.payload.get("points") or ()),
+                }
+            )
+        return clips_out, inner_autos + own_autos
+
+    def _sum_clip_events(
+        self,
+        graph: ProvenanceGraph,
+        events: Sequence[Mapping[str, Any]],
+        *,
+        bpm: float,
+        sample_rate: int,
+    ) -> tuple[np.ndarray, float, float]:
+        """Sum a list of flat clip events into a single aligned `(stereo_f32, lead_in_sec, tail_sec)` buffer."""
+        sec_per_beat = 60.0 / max(1.0, float(bpm))
+        prepared: list[tuple[float, float, float, np.ndarray]] = []
+        for ev in events:
+            r_node = graph.get(str(ev["realization_id"]))
+            audio, _ = self.blob_store.get_audio(str(r_node.payload["audio_sha256"]), target_sr=sample_rate)
+            clip_lead_in = float(Decimal(r_node.payload.get("lead_in_sec", "0")))
+            clip_tail = float(Decimal(r_node.payload.get("tail_sec", "0")))
+            trim_start_s = float(ev.get("trim_start_sec", 0.0))
+            trim_start = int(round(trim_start_s * sample_rate))
+            trim_end = int(round(float(ev["trim_end_sec"]) * sample_rate)) if ev.get("trim_end_sec") is not None else len(audio)
+            seg = audio[max(0, trim_start) : min(len(audio), max(trim_start, trim_end))].astype(np.float64, copy=True)
+            if len(seg) == 0:
+                continue
+            gain_db = float(ev.get("gain_db", 0.0))
+            if abs(gain_db) > 1e-6:
+                seg *= 10.0 ** (gain_db / 20.0)
+            fade_n = min(int(round(0.005 * sample_rate)), len(seg) // 4)
+            if fade_n > 1:
+                ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float64)[:, None]
+                seg[:fade_n] *= ramp
+                seg[-fade_n:] *= ramp[::-1]
+
+            eff_lead_in = max(0.0, clip_lead_in - trim_start_s)
+            downbeat_sec = float(ev["start_beat"]) * sec_per_beat
+            audio_start_sec = downbeat_sec - eff_lead_in
+            seg_dur_sec = float(len(seg)) / float(sample_rate)
+            audio_end_sec = audio_start_sec + seg_dur_sec
+            core_end_sec = max(downbeat_sec, audio_end_sec - clip_tail)
+            prepared.append((audio_start_sec, core_end_sec, audio_end_sec, seg))
+
+        if not prepared:
+            return np.zeros((max(1, int(0.25 * sample_rate)), 2), dtype=np.float32), 0.0, 0.0
+
+        min_audio_start = min(p[0] for p in prepared)
+        lead_in_sec = round(max(0.0, -min_audio_start), 4)
+        max_core_end = max(p[1] for p in prepared)
+        max_audio_end = max(p[2] for p in prepared)
+        tail_sec = round(max(0.0, max_audio_end - max_core_end), 4)
+
+        total_samples = max(1, int(round((max_audio_end + lead_in_sec) * sample_rate)))
+        mix = np.zeros((total_samples, 2), dtype=np.float64)
+        for audio_start_sec, _core_end, _audio_end, seg in prepared:
+            idx0 = max(0, int(round((audio_start_sec + lead_in_sec) * sample_rate)))
+            end_idx = min(total_samples, idx0 + len(seg))
+            if end_idx > idx0:
+                mix[idx0:end_idx] += seg[: end_idx - idx0]
+        return mix.astype(np.float32), lead_in_sec, tail_sec
+
+    def _synthesize_arrangement(
+        self,
+        graph: ProvenanceGraph,
+        track_id: str,
+        mixer_id: str | None,
+        *,
+        bpm: float,
+        sample_rate: int,
+    ) -> tuple[np.ndarray, float, float, tuple[str, ...], tuple[str, ...]]:
+        """Render `track_id` against `mixer_id`, returning `(audio, lead_in, tail, unmapped_channels, warnings)`."""
+        clip_events, auto_events = self.flatten_track(graph, track_id)
+        if not clip_events:
+            raise ValueError(f"Track `{track_id}` has no clips to render.")
+
+        # Build per-channel routed buffers from Track
+        by_ch: dict[str, list[dict[str, Any]]] = {}
+        for ev in clip_events:
+            by_ch.setdefault(ev["channel"], []).append(ev)
+
+        routed_buffers: dict[str, tuple[np.ndarray, float, float]] = {}
+        for ch_key, evs in by_ch.items():
+            routed_buffers[ch_key] = self._sum_clip_events(graph, evs, bpm=bpm, sample_rate=sample_rate)
+
+        # Group automation curves by `(channel_key, param)`
+        auto_by_target: dict[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] = {}
+        for a in auto_events:
+            auto_by_target.setdefault((a["channel"], a["param"]), []).append(
+                (a["start_beat"], a["duration_beats"], a["points"])
+            )
+
+        if mixer_id is None:
+            # Flat sum without a Mixer (still honors per-channel gain/pan automation!)
+            items: list[tuple[np.ndarray, float, float]] = []
+            for ch_key, (buf, lead, tail) in routed_buffers.items():
+                gain_segs = auto_by_target.get((ch_key, "gain_db"), [])
+                pan_segs = auto_by_target.get((ch_key, "pan"), [])
+                g = (
+                    evaluate_automation_samples(gain_segs, num_samples=len(buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=0.0)
+                    if gain_segs
+                    else 0.0
+                )
+                pn = (
+                    evaluate_automation_samples(pan_segs, num_samples=len(buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=0.0)
+                    if pan_segs
+                    else 0.0
+                )
+                items.append((apply_gain_and_pan(buf, g, pn), lead, tail))
+            audio, lead, tail = self._mix_aligned_buffers(items, sample_rate)
+            return audio, lead, tail, (), ()
+
+        consumed_keys: set[str] = set()
+        audio, lead, tail = self._synthesize_mix_node(
+            graph,
+            mixer_id,
+            bpm=bpm,
+            sample_rate=sample_rate,
+            send_inbox={},
+            visiting=set(),
+            routed_buffers=routed_buffers,
+            auto_by_target=auto_by_target,
+            consumed_keys=consumed_keys,
+            is_root_board=True,
+        )
+
+        # Pass any unmapped Track channels cleanly through to Master at 0 dB + emit warning (TM-3)
+        unmapped = tuple(sorted(k for k in routed_buffers if k not in consumed_keys))
+        warnings: list[str] = []
+        if unmapped:
+            extra_items: list[tuple[np.ndarray, float, float]] = [(audio, lead, tail)]
+            for uk in unmapped:
+                u_buf, u_lead, u_tail = routed_buffers[uk]
+                g_segs = auto_by_target.get((uk, "gain_db"), [])
+                p_segs = auto_by_target.get((uk, "pan"), [])
+                g = (
+                    evaluate_automation_samples(g_segs, num_samples=len(u_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=u_lead, default_value=0.0)
+                    if g_segs
+                    else 0.0
+                )
+                pn = (
+                    evaluate_automation_samples(p_segs, num_samples=len(u_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=u_lead, default_value=0.0)
+                    if p_segs
+                    else 0.0
+                )
+                extra_items.append((apply_gain_and_pan(u_buf, g, pn), u_lead, u_tail))
+                warnings.append(
+                    f"Unmapped track channel `{uk}` passed through to Master at 0 dB (add a `{uk}` strip in Mixer for FX/Sends)."
+                )
+            audio, lead, tail = self._mix_aligned_buffers(extra_items, sample_rate)
+
+        peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+        if peak > 0.98:
+            audio = (audio.astype(np.float64) * (0.98 / peak)).astype(np.float32)
+        return audio, lead, tail, unmapped, tuple(warnings)
+
+    def render_track_against_mixer(
+        self,
+        graph: ProvenanceGraph,
+        track_id: str,
+        mixer_id: str | None = None,
+        *,
+        bpm_node_id: str | None = None,
+        sample_rate: int = 48000,
+        node_id: str | None = None,
+        name: str = "",
+        label: str = "",
+    ) -> RenderExecution:
+        """Render a `track` (with nested tracks & automation curves) against a `mix_board` into an immutable `AudioClip`."""
+        track = graph.get(track_id)
+        if track.kind != "track":
+            raise TypeError(f"Expected `track` node, got `{track.kind}` ({track_id})")
+        mixer_node = graph.get(mixer_id) if mixer_id is not None else None
+        if mixer_node is not None and mixer_node.kind != "mix_board":
+            raise TypeError(f"Expected `mix_board` node, got `{mixer_node.kind}` ({mixer_id})")
+
+        bpm, _key, ctx_inputs = self._resolve_bpm_and_key(
+            graph, bpm_node_id=bpm_node_id, key_node_id=None, song_map_id=None
+        )
+        inputs: dict[str, str] = {"track": track.id}
+        if mixer_node is not None:
+            inputs["mixer"] = mixer_node.id
+        if "bpm" in ctx_inputs:
+            inputs["bpm"] = ctx_inputs["bpm"]
+
+        command = "arrangement.render"
+        recipe_params = {"sample_rate": int(sample_rate)}
+        cached = graph.find_derived(command, inputs, output_key="audio", params=recipe_params)
+        if cached is not None and self.blob_store.has(cached.payload["audio_sha256"]):
+            warns = tuple(str(w) for w in (cached.payload.get("metrics", {}).get("warnings") or ()))
+            return RenderExecution(
+                node=cached,
+                audio_path=self.blob_store.path_for(cached.payload["audio_sha256"]),
+                cache_hit=True,
+                warnings=warns,
+            )
+
+        audio, lead_in_sec, tail_sec, unmapped, warnings = self._synthesize_arrangement(
+            graph, track.id, mixer_node.id if mixer_node else None, bpm=bpm, sample_rate=int(sample_rate)
+        )
+        sha, audio_path = self.blob_store.put_audio(audio, int(sample_rate))
+        dur_sec = round(float(len(audio)) / float(sample_rate), 4)
+        mixer_label = mixer_node.payload["name"] if mixer_node else "Dry"
+        payload = {
+            "audio_sha256": sha,
+            "sample_rate": int(sample_rate),
+            "duration_sec": Decimal(str(dur_sec)),
+            "lead_in_sec": Decimal(str(lead_in_sec)),
+            "tail_sec": Decimal(str(min(max(0.0, dur_sec - lead_in_sec), tail_sec))),
+            "section_name": f"{track.payload['name']} × {mixer_label}",
+            "metrics": {
+                "engine_id": "arrangement_render",
+                "model_ref": mixer_label,
+                "unmapped_channels": list(unmapped),
+                "warnings": list(warnings),
+            },
+        }
+        node = graph.derive(
+            command,
+            inputs=inputs,
+            kind="realization",
+            payload=payload,
+            output_key="audio",
+            params=recipe_params,
+            node_id=node_id,
+            name=name,
+            label=label or f"{track.payload['name']} × {mixer_label}",
+        )
+        return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=warnings)
 
     # ------------------------------------------------------------------
     # Track Arrangement Bounce (Lossless 48 kHz Stereo Summing -> Realization)
@@ -647,6 +960,10 @@ class StudioRunner:
         sample_rate: int,
         send_inbox: dict[str, list[tuple[np.ndarray, float, float]]],
         visiting: set[str],
+        routed_buffers: Mapping[str, tuple[np.ndarray, float, float]] | None = None,
+        auto_by_target: Mapping[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] | None = None,
+        consumed_keys: set[str] | None = None,
+        is_root_board: bool = False,
     ) -> tuple[np.ndarray, float, float]:
         """Recursively render a `mix_board`, `mix_channel`, `track`, or `realization` into aligned stereo audio."""
         if node_id in visiting:
@@ -662,17 +979,32 @@ class StudioRunner:
             return arr, lead, tail
 
         visiting.add(node_id)
+        autos = auto_by_target or {}
         try:
             if node.kind == "mix_channel":
                 p = node.payload
+                ch_key = self._norm_ch_key(str(p.get("channel_key") or p.get("name", "")))
                 inputs_to_sum: list[tuple[np.ndarray, float, float]] = []
+                # Track-against-Mixer routed audio arrives here by channel_key!
+                if routed_buffers is not None and ch_key in routed_buffers:
+                    inputs_to_sum.append(routed_buffers[ch_key])
+                    if consumed_keys is not None:
+                        consumed_keys.add(ch_key)
                 src_id = p.get("source_node_id")
                 if not src_id and p.get("placements"):
                     src_id = p["placements"][0].get("realization_id")
                 if src_id:
                     inputs_to_sum.append(
                         self._synthesize_mix_node(
-                            graph, str(src_id), bpm=bpm, sample_rate=sample_rate, send_inbox=send_inbox, visiting=visiting
+                            graph,
+                            str(src_id),
+                            bpm=bpm,
+                            sample_rate=sample_rate,
+                            send_inbox=send_inbox,
+                            visiting=visiting,
+                            routed_buffers=routed_buffers,
+                            auto_by_target=auto_by_target,
+                            consumed_keys=consumed_keys,
                         )
                     )
                 if node_id in send_inbox:
@@ -686,9 +1018,21 @@ class StudioRunner:
                 )
                 tail = round(tail + added_tail, 4)
 
-                gain_db = self._resolve_decimal_param(graph, p, "gain_node_id", "gain_db", 0.0)
-                pan = self._resolve_decimal_param(graph, p, "pan_node_id", "pan", 0.0)
-                out_buf = apply_gain_and_pan(proc_buf, gain_db, pan)
+                base_gain = self._resolve_decimal_param(graph, p, "gain_node_id", "gain_db", 0.0)
+                base_pan = self._resolve_decimal_param(graph, p, "pan_node_id", "pan", 0.0)
+                g_segs = autos.get((ch_key, "gain_db"), [])
+                p_segs = autos.get((ch_key, "pan"), [])
+                gain_param: float | np.ndarray = (
+                    evaluate_automation_samples(g_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_gain)
+                    if g_segs
+                    else base_gain
+                )
+                pan_param: float | np.ndarray = (
+                    evaluate_automation_samples(p_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_pan)
+                    if p_segs
+                    else base_pan
+                )
+                out_buf = apply_gain_and_pan(proc_buf, gain_param, pan_param)
 
                 # Dispatch dynamic channel-targeted Sends!
                 sends = p.get("sends")
@@ -704,13 +1048,11 @@ class StudioRunner:
 
             if node.kind == "mix_board":
                 p = node.payload
+                board_key = "master" if is_root_board else self._norm_ch_key(str(p.get("name", "")))
                 child_ids = list(p.get("channel_ids") or ())
                 child_nodes = [graph.get(cid) for cid in child_ids]
                 any_solo = any(bool(cn.payload.get("solo", False)) for cn in child_nodes)
 
-                # Evaluate senders BEFORE send receivers by ordering channels so target channels collect inbox first!
-                # In our DAG, if A sends to B, A depends on B in `_direct_structural_refs`; so we evaluate
-                # channels that are NOT send targets before channels that ARE send targets!
                 send_targets: set[str] = set()
                 for cn in child_nodes:
                     sends = cn.payload.get("sends")
@@ -730,7 +1072,15 @@ class StudioRunner:
                     if muted and cn.id not in send_targets:
                         continue
                     c_buf, c_lead, c_tail = self._synthesize_mix_node(
-                        graph, cn.id, bpm=bpm, sample_rate=sample_rate, send_inbox=send_inbox, visiting=visiting
+                        graph,
+                        cn.id,
+                        bpm=bpm,
+                        sample_rate=sample_rate,
+                        send_inbox=send_inbox,
+                        visiting=visiting,
+                        routed_buffers=routed_buffers,
+                        auto_by_target=auto_by_target,
+                        consumed_keys=consumed_keys,
                     )
                     if not muted:
                         summed_items.append((c_buf, c_lead, c_tail))
@@ -742,9 +1092,21 @@ class StudioRunner:
                     raw_buf, sample_rate, modules, extend_tail=True, sidechain_buffers=sc_bufs
                 )
                 tail = round(tail + added_tail, 4)
-                gain_db = self._resolve_decimal_param(graph, p, "gain_node_id", "gain_db", 0.0)
-                pan = self._resolve_decimal_param(graph, p, "pan_node_id", "pan", 0.0)
-                out_buf = apply_gain_and_pan(proc_buf, gain_db, pan)
+                base_gain = self._resolve_decimal_param(graph, p, "gain_node_id", "gain_db", 0.0)
+                base_pan = self._resolve_decimal_param(graph, p, "pan_node_id", "pan", 0.0)
+                g_segs = autos.get((board_key, "gain_db"), [])
+                p_segs = autos.get((board_key, "pan"), [])
+                gain_param = (
+                    evaluate_automation_samples(g_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_gain)
+                    if g_segs
+                    else base_gain
+                )
+                pan_param = (
+                    evaluate_automation_samples(p_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_pan)
+                    if p_segs
+                    else base_pan
+                )
+                out_buf = apply_gain_and_pan(proc_buf, gain_param, pan_param)
 
                 sends = p.get("sends")
                 if isinstance(sends, list):
@@ -851,6 +1213,35 @@ class StudioRunner:
                 graph.recompute_stale(node_id, {"value": Decimal(str(est.in_scale_ratio)), "unit": "ratio"})
                 return True, ()
             raise ValueError(f"Unknown output_key `{orig.output_key}` for command `{orig.command}`")
+
+        if orig.command == "arrangement.render":
+            track = graph.get(orig.inputs["track"][0])
+            mixer_id = orig.inputs["mixer"][0] if "mixer" in orig.inputs else None
+            bpm_id = orig.inputs["bpm"][0] if "bpm" in orig.inputs else None
+            bpm, _key, _ = self._resolve_bpm_and_key(graph, bpm_node_id=bpm_id, key_node_id=None, song_map_id=None)
+            sample_rate = int(orig.params.get("sample_rate", 48000))
+            audio, lead_in_sec, tail_sec, unmapped, warnings = self._synthesize_arrangement(
+                graph, track.id, mixer_id, bpm=bpm, sample_rate=sample_rate
+            )
+            sha, _ = self.blob_store.put_audio(audio, sample_rate)
+            dur_sec = round(float(len(audio)) / float(sample_rate), 4)
+            mixer_label = graph.get(mixer_id).payload["name"] if mixer_id else "Dry"
+            payload = {
+                "audio_sha256": sha,
+                "sample_rate": sample_rate,
+                "duration_sec": Decimal(str(dur_sec)),
+                "lead_in_sec": Decimal(str(lead_in_sec)),
+                "tail_sec": Decimal(str(min(max(0.0, dur_sec - lead_in_sec), tail_sec))),
+                "section_name": f"{track.payload['name']} × {mixer_label}",
+                "metrics": {
+                    "engine_id": "arrangement_render",
+                    "model_ref": mixer_label,
+                    "unmapped_channels": list(unmapped),
+                    "warnings": list(warnings),
+                },
+            }
+            graph.recompute_stale(node_id, payload)
+            return True, warnings
 
         if orig.command == "track.bounce":
             track = graph.get(orig.inputs["track"][0])
@@ -1040,9 +1431,9 @@ class StudioRunner:
             in_use.add(r)
             in_use.update(graph.upstream(r, recursive=True, include_structural=True))
         # Mark tracks wired into any channel of #project.master (already covered by upstream!)
-        # and mark any `track.bounce` of an active track as in-use too
+        # and mark any `track.bounce` / `arrangement.render` of an active track as in-use too
         for n in graph.nodes(kind="realization"):
-            if isinstance(n.origin, Derivation) and n.origin.command == "track.bounce":
+            if isinstance(n.origin, Derivation) and n.origin.command in ("track.bounce", "arrangement.render"):
                 tr_ids = n.origin.inputs.get("track", ())
                 if any(tid in in_use for tid in tr_ids):
                     in_use.add(n.id)

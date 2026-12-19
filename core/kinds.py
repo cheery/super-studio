@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable
 
-from .errors import PayloadValidationError, UnknownNodeKindError
+from .errors import OverlappingAutomationError, PayloadValidationError, UnknownNodeKindError
 from .hashing import canonical_decimal_str, normalize_json_value
 
 NormalizerFn = Callable[[Any], dict[str, Any]]
@@ -280,12 +280,59 @@ def _normalize_realization(payload: Any) -> dict[str, Any]:
     }
 
 
+def _slug_channel_key(text: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() else "_" for ch in text.strip().lower())
+    parts = [p for p in cleaned.split("_") if p]
+    return "_".join(parts) or "main"
+
+
+def _normalize_curve(payload: Any) -> dict[str, Any]:
+    """Normalize an automation curve node (`points: [{beat, value, interp}]`)."""
+    d = _require_dict("curve", payload)
+    raw_points = d.get("points")
+    if not isinstance(raw_points, list) or not raw_points:
+        raise PayloadValidationError("`curve.points` must be a non-empty list of {beat, value} dicts")
+    points: list[dict[str, Any]] = []
+    for idx, pt in enumerate(raw_points):
+        if not isinstance(pt, dict):
+            raise PayloadValidationError(f"`curve.points[{idx}]` must be a dict")
+        beat = canonical_decimal_str(pt.get("beat", pt.get("t", 0)))
+        if Decimal(beat) < 0:
+            raise PayloadValidationError(f"`curve.points[{idx}].beat` must be >= 0, got {beat}")
+        val = canonical_decimal_str(pt.get("value", pt.get("v", 0)))
+        interp = str(pt.get("interp", d.get("interpolation", "linear"))).strip().lower()
+        if interp not in ("linear", "step"):
+            raise PayloadValidationError(f"`curve.points[{idx}].interp` must be 'linear' or 'step', got {interp!r}")
+        points.append({"beat": beat, "value": val, "interp": interp})
+    points.sort(key=lambda p: Decimal(p["beat"]))
+    return {
+        "target_param": _require_str("curve", "target_param", d.get("target_param", "gain_db"), allow_empty=True),
+        "unit": _require_str("curve", "unit", d.get("unit", ""), allow_empty=True),
+        "points": points,
+    }
+
+
 def _normalize_track(payload: Any) -> dict[str, Any]:
     d = _require_dict("track", payload)
     name = _require_str("track", "name", d.get("name", ""), allow_empty=False)
     length_bars = canonical_decimal_str(d.get("length_bars", 8))
     if Decimal(length_bars) <= 0:
         raise PayloadValidationError(f"`track.length_bars` must be > 0, got {length_bars}")
+
+    raw_lanes = d.get("lanes", [])
+    if not isinstance(raw_lanes, list):
+        raise PayloadValidationError("`track.lanes` must be a list")
+    lanes: list[dict[str, Any]] = []
+    lane_defaults: dict[str, str] = {}
+    for idx, ln in enumerate(raw_lanes):
+        if not isinstance(ln, dict):
+            raise PayloadValidationError(f"`track.lanes[{idx}]` must be a dict")
+        lid = _require_str("track", f"lanes[{idx}].lane_id", ln.get("lane_id", f"lane_{idx + 1}"), allow_empty=False)
+        lbl = _require_str("track", f"lanes[{idx}].label", ln.get("label", f"Lane {idx + 1}"), allow_empty=True)
+        def_ch = _require_str("track", f"lanes[{idx}].default_channel", ln.get("default_channel", ""), allow_empty=True).strip()
+        lane_defaults[lid] = def_ch
+        lanes.append({"lane_id": lid, "label": lbl, "default_channel": def_ch})
+
     raw_clips = d.get("clips", [])
     if not isinstance(raw_clips, list):
         raise PayloadValidationError("`track.clips` must be a list")
@@ -294,8 +341,11 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
         if not isinstance(clip, dict):
             raise PayloadValidationError(f"`track.clips[{idx}]` must be a dict")
         clip_id = _require_str("track", f"clips[{idx}].clip_id", clip.get("clip_id", f"clip_{idx + 1}"), allow_empty=False)
-        real_id = _require_str(
-            "track", f"clips[{idx}].realization_id", clip.get("realization_id", ""), allow_empty=False
+        src_id = _require_str(
+            "track",
+            f"clips[{idx}].source_node_id",
+            clip.get("source_node_id") or clip.get("realization_id", ""),
+            allow_empty=False,
         )
         start_beat = canonical_decimal_str(clip.get("start_beat", 0))
         if Decimal(start_beat) < 0:
@@ -304,9 +354,14 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
         trim_start = canonical_decimal_str(clip.get("trim_start_sec", 0))
         if Decimal(trim_start) < 0:
             raise PayloadValidationError(f"`track.clips[{idx}].trim_start_sec` must be >= 0, got {trim_start}")
+        lane_id = _require_str("track", f"clips[{idx}].lane_id", clip.get("lane_id", lanes[0]["lane_id"] if lanes else "lane_1"), allow_empty=True)
+        channel = _require_str("track", f"clips[{idx}].channel", clip.get("channel", lane_defaults.get(lane_id, "")), allow_empty=True).strip()
         entry: dict[str, Any] = {
             "clip_id": clip_id,
-            "realization_id": real_id,
+            "source_node_id": src_id,
+            "realization_id": src_id,  # backward-compatible alias
+            "lane_id": lane_id,
+            "channel": channel,
             "start_beat": start_beat,
             "gain_db": gain_db,
             "trim_start_sec": trim_start,
@@ -320,11 +375,62 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
                 )
             entry["trim_end_sec"] = trim_end
         clips.append(entry)
-    return {
+
+    # Automation curves with strict non-overlapping validation per `(channel, param)` (TM-1)
+    raw_autos = d.get("automations", [])
+    if not isinstance(raw_autos, list):
+        raise PayloadValidationError("`track.automations` must be a list")
+    automations: list[dict[str, Any]] = []
+    intervals_by_target: dict[tuple[str, str], list[tuple[Decimal, Decimal, str]]] = {}
+    for idx, auto in enumerate(raw_autos):
+        if not isinstance(auto, dict):
+            raise PayloadValidationError(f"`track.automations[{idx}]` must be a dict")
+        auto_id = _require_str("track", f"automations[{idx}].auto_id", auto.get("auto_id", f"auto_{idx + 1}"), allow_empty=False)
+        curve_id = _require_str("track", f"automations[{idx}].curve_node_id", auto.get("curve_node_id", ""), allow_empty=False)
+        lane_id = _require_str("track", f"automations[{idx}].lane_id", auto.get("lane_id", lanes[0]["lane_id"] if lanes else "lane_1"), allow_empty=True)
+        channel = _require_str("track", f"automations[{idx}].channel", auto.get("channel", lane_defaults.get(lane_id, "master")), allow_empty=False).strip()
+        param = _require_str("track", f"automations[{idx}].param", auto.get("param", "gain_db"), allow_empty=False).strip()
+        start_beat = canonical_decimal_str(auto.get("start_beat", 0))
+        dur_beats = canonical_decimal_str(auto.get("duration_beats", 4))
+        s_dec, d_dec = Decimal(start_beat), Decimal(dur_beats)
+        if s_dec < 0:
+            raise PayloadValidationError(f"`track.automations[{idx}].start_beat` must be >= 0")
+        if d_dec <= 0:
+            raise PayloadValidationError(f"`track.automations[{idx}].duration_beats` must be > 0")
+        e_dec = s_dec + d_dec
+
+        target_key = (channel.lower(), param.lower())
+        for prev_s, prev_e, prev_id in intervals_by_target.get(target_key, ()):
+            if s_dec < prev_e and prev_s < e_dec:
+                raise OverlappingAutomationError(
+                    f"Overlapping automation curves on `{channel}.{param}`: `{auto_id}` [{s_dec}, {e_dec}) "
+                    f"conflicts with `{prev_id}` [{prev_s}, {prev_e})."
+                )
+        intervals_by_target.setdefault(target_key, []).append((s_dec, e_dec, auto_id))
+
+        automations.append(
+            {
+                "auto_id": auto_id,
+                "curve_node_id": curve_id,
+                "lane_id": lane_id,
+                "channel": channel,
+                "param": param,
+                "start_beat": start_beat,
+                "duration_beats": dur_beats,
+                "label": _require_str("track", f"automations[{idx}].label", auto.get("label", ""), allow_empty=True),
+            }
+        )
+
+    out: dict[str, Any] = {
         "name": name,
         "length_bars": length_bars,
         "clips": clips,
     }
+    if lanes:
+        out["lanes"] = lanes
+    if automations:
+        out["automations"] = automations
+    return out
 
 
 def _normalize_mix_channel(payload: Any) -> dict[str, Any]:
@@ -347,6 +453,7 @@ def _normalize_mix_channel(payload: Any) -> dict[str, Any]:
         raise PayloadValidationError("`mix_channel.placements` must be a list of dicts")
     out: dict[str, Any] = {
         "name": name,
+        "channel_key": _slug_channel_key(str(d.get("channel_key") or name)),
         "gain_db": gain_db,
         "pan": pan,
         "mute": mute,
@@ -418,7 +525,10 @@ def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ..
     elif kind == "track":
         for clip in payload.get("clips") or ():
             if isinstance(clip, dict):
-                _add(clip.get("realization_id"))
+                _add(clip.get("source_node_id") or clip.get("realization_id"))
+        for auto in payload.get("automations") or ():
+            if isinstance(auto, dict):
+                _add(auto.get("curve_node_id"))
     elif kind == "mix_channel":
         for key in ("source_node_id", "gain_node_id", "pan_node_id", "fx_chain_node_id"):
             _add(payload.get(key))
@@ -500,6 +610,7 @@ def default_kind_registry() -> NodeKindRegistry:
     reg = NodeKindRegistry()
     reg.register(KindSpec("text", _normalize_text, "Reusable text value (lyrics, prompt, caption, title)"))
     reg.register(KindSpec("decimal", _normalize_decimal, "Exact canonical Decimal parameter (BPM, gain, scale)"))
+    reg.register(KindSpec("curve", _normalize_curve, "Time-domain automation curve (beat -> value)"))
     reg.register(KindSpec("song_map", _normalize_song_map, "Tempo, key, time signature, and ordered song sections"))
     reg.register(KindSpec("phrase", _normalize_phrase, "Reusable melody notes + syllable-aligned lyrics"))
     reg.register(KindSpec("voice", _normalize_voice, "Reusable vocal or instrument synthesis profile"))

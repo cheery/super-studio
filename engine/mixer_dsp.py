@@ -354,14 +354,67 @@ def process_fx_chain(
     return arr.astype(np.float32), added_tail_sec
 
 
-def apply_gain_and_pan(audio: np.ndarray, gain_db: float, pan: float) -> np.ndarray:
-    """Apply gain (dB) and equal-power stereo panning (`pan` in [-1, 1])."""
+def evaluate_automation_samples(
+    segments: Sequence[tuple[float, float, Sequence[Mapping[str, Any]]]],
+    *,
+    num_samples: int,
+    sample_rate: int,
+    bpm: float,
+    lead_in_sec: float,
+    default_value: float,
+) -> np.ndarray:
+    """Evaluate ordered `(start_beat, duration_beats, points)` automation curves per sample.
+
+    Later segments override earlier ones (outer-track precedence over nested inner tracks).
+    """
+    out = np.full(num_samples, float(default_value), dtype=np.float64)
+    if not segments or num_samples <= 0:
+        return out
+    beats_per_sec = float(bpm) / 60.0
+    beats = (np.arange(num_samples, dtype=np.float64) / float(sample_rate) - float(lead_in_sec)) * beats_per_sec
+
+    for s_beat, d_beat, points in segments:
+        if not points or d_beat <= 0:
+            continue
+        mask = (beats >= s_beat) & (beats < s_beat + d_beat)
+        if not np.any(mask):
+            continue
+        rel = beats[mask] - s_beat
+        pts = sorted(
+            ((float(p["beat"]), float(p["value"]), str(p.get("interp", "linear")).lower()) for p in points),
+            key=lambda x: x[0],
+        )
+        seg_vals = np.full(len(rel), pts[0][1], dtype=np.float64)
+        for i in range(len(pts) - 1):
+            b0, v0, interp0 = pts[i]
+            b1, v1, _ = pts[i + 1]
+            sub = (rel >= b0) & (rel <= b1)
+            if not np.any(sub):
+                continue
+            if interp0 == "step" or b1 <= b0 + 1e-9:
+                seg_vals[sub] = v0
+            else:
+                frac = (rel[sub] - b0) / (b1 - b0)
+                seg_vals[sub] = v0 + frac * (v1 - v0)
+        after = rel > pts[-1][0]
+        if np.any(after):
+            seg_vals[after] = pts[-1][1]
+        out[mask] = seg_vals
+    return out
+
+
+def apply_gain_and_pan(
+    audio: np.ndarray,
+    gain_db: float | np.ndarray,
+    pan: float | np.ndarray,
+) -> np.ndarray:
+    """Apply scalar or per-sample automated gain (dB) and equal-power stereo panning (`pan` in [-1, 1])."""
     arr = ensure_stereo_f32(audio).astype(np.float64)
-    g = 10.0 ** (float(gain_db) / 20.0)
-    p = max(-1.0, min(1.0, float(pan)))
+    g = np.power(10.0, np.asarray(gain_db, dtype=np.float64) / 20.0)
+    p = np.clip(np.asarray(pan, dtype=np.float64), -1.0, 1.0)
     angle = (p + 1.0) * (math.pi / 4.0)
-    left_g = g * math.cos(angle) * math.sqrt(2.0)
-    right_g = g * math.sin(angle) * math.sqrt(2.0)
+    left_g = g * np.cos(angle) * math.sqrt(2.0)
+    right_g = g * np.sin(angle) * math.sqrt(2.0)
     out = np.empty_like(arr)
     out[:, 0] = arr[:, 0] * left_g
     out[:, 1] = arr[:, 1] * right_g

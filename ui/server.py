@@ -26,6 +26,7 @@ from core import (
     MissingNodeError,
     Node,
     NodeInUseError,
+    OverlappingAutomationError,
     PayloadValidationError,
     ProvenanceGraph,
     UnknownNodeKindError,
@@ -166,14 +167,44 @@ def build_starter_graph() -> ProvenanceGraph:
 
     g.create_node(
         "track",
-        {"name": "Piano Track", "length_bars": 8, "clips": []},
+        {
+            "name": "Main Arrangement",
+            "length_bars": 8,
+            "lanes": [
+                {"lane_id": "lane_piano", "label": "Piano", "default_channel": "piano"},
+                {"lane_id": "lane_vocal", "label": "Lead Vocal", "default_channel": "lead_vocal"},
+                {"lane_id": "lane_auto", "label": "Automation", "default_channel": "master"},
+            ],
+            "clips": [],
+            "automations": [],
+        },
+        node_id="track_song",
+        name="Main Arrangement",
+        label="Track: Main Arrangement",
+        metadata={"active": True},
+    )
+    g.create_node(
+        "track",
+        {
+            "name": "Piano Track",
+            "length_bars": 8,
+            "lanes": [{"lane_id": "lane_piano", "label": "Piano", "default_channel": "piano"}],
+            "clips": [],
+            "automations": [],
+        },
         node_id="track_piano",
         name="Piano Track",
         label="Track: Piano",
     )
     g.create_node(
         "track",
-        {"name": "Lead Vocal Track", "length_bars": 8, "clips": []},
+        {
+            "name": "Lead Vocal Track",
+            "length_bars": 8,
+            "lanes": [{"lane_id": "lane_vocal", "label": "Lead Vocal", "default_channel": "lead_vocal"}],
+            "clips": [],
+            "automations": [],
+        },
         node_id="track_vocal",
         name="Lead Vocal Track",
         label="Track: Lead Vocal",
@@ -192,6 +223,7 @@ def build_starter_graph() -> ProvenanceGraph:
         "mix_channel",
         {
             "name": "Studio Room",
+            "channel_key": "studio_room",
             "gain_node_id": room_gain.id,
             "pan_node_id": room_pan.id,
             "fx_chain_node_id": fx_room.id,
@@ -210,6 +242,7 @@ def build_starter_graph() -> ProvenanceGraph:
         "mix_channel",
         {
             "name": "Piano",
+            "channel_key": "piano",
             "gain_db": Decimal("-1.5"),
             "pan": Decimal("-0.15"),
             "gain_node_id": p_gain.id,
@@ -231,6 +264,7 @@ def build_starter_graph() -> ProvenanceGraph:
         "mix_channel",
         {
             "name": "Lead Vocal",
+            "channel_key": "lead_vocal",
             "gain_db": Decimal("0"),
             "pan": Decimal("0"),
             "gain_node_id": v_gain.id,
@@ -335,6 +369,37 @@ class StudioApp:
                 n.id for n in all_nodes if n.kind == "realization" and n.is_derived and n.id not in in_use_ids and not n.is_named
             ]
             named_count = sum(1 for n in all_nodes if n.is_named)
+            track_routing: dict[str, dict[str, int]] = {}
+            for tr in self.graph.nodes(kind="track"):
+                counts: dict[str, int] = {}
+                try:
+                    flat_clips, _flat_autos = self.runner.flatten_track(self.graph, tr.id)
+                    for ev in flat_clips:
+                        ck = str(ev["channel"])
+                        counts[ck] = counts.get(ck, 0) + 1
+                except Exception:
+                    pass
+                track_routing[tr.id] = counts
+
+            board_channels: dict[str, list[str]] = {}
+            for bd in self.graph.nodes(kind="mix_board"):
+                keys: set[str] = set()
+                stack = list(bd.payload.get("channel_ids") or ())
+                seen_ids: set[str] = set()
+                while stack:
+                    cid = str(stack.pop())
+                    if cid in seen_ids or cid not in self.graph:
+                        continue
+                    seen_ids.add(cid)
+                    cn = self.graph.get(cid)
+                    if cn.kind == "mix_channel":
+                        ck = str(cn.payload.get("channel_key") or "").strip().lower()
+                        if ck:
+                            keys.add(ck)
+                    elif cn.kind == "mix_board":
+                        stack.extend(cn.payload.get("channel_ids") or ())
+                board_channels[bd.id] = sorted(keys)
+
             return {
                 "project_dir": str(self.project_dir),
                 "can_undo": self.graph.can_undo,
@@ -347,6 +412,8 @@ class StudioApp:
                 "engines": sorted(self.runner._engines.keys()),
                 "adapters": adapters,
                 "fx_presets": FX_ROLE_PRESETS,
+                "track_routing": track_routing,
+                "board_channels": board_channels,
                 "named_count": named_count,
                 "unnamed_count": len(all_nodes) - named_count,
                 "nodes": [self._serialize_node(n, in_use_ids=in_use_ids) for n in all_nodes],
@@ -616,20 +683,24 @@ class StudioApp:
         """Create a new `mix_channel` with private unnamed `gain`, `pan`, and `fx_chain` nodes & attach to a board."""
         with self._lock:
             ch_name = str(body.get("name", "Channel")).strip() or "Channel"
+            ch_key = str(body.get("channel_key", "")).strip()
             preset = str(body.get("preset", "")).strip()
             modules = FX_ROLE_PRESETS.get(preset, []) if preset else []
             g_node = self.graph.create_node("decimal", {"value": Decimal("0"), "unit": "dB"}, name="")
             p_node = self.graph.create_node("decimal", {"value": Decimal("0"), "unit": "pan"}, name="")
             fx_node = self.graph.create_node("fx_chain", {"modules": modules, "preset": preset}, name="")
+            ch_payload: dict[str, Any] = {
+                "name": ch_name,
+                "gain_node_id": g_node.id,
+                "pan_node_id": p_node.id,
+                "fx_chain_node_id": fx_node.id,
+                "sends": [],
+            }
+            if ch_key:
+                ch_payload["channel_key"] = ch_key
             ch = self.graph.create_node(
                 "mix_channel",
-                {
-                    "name": ch_name,
-                    "gain_node_id": g_node.id,
-                    "pan_node_id": p_node.id,
-                    "fx_chain_node_id": fx_node.id,
-                    "sends": [],
-                },
+                ch_payload,
                 name=ch_name,
                 label=f"Mix: {ch_name}",
             )
@@ -676,6 +747,85 @@ class StudioApp:
                 "node": self._serialize_node(ex.node),
                 "audio_url": f"/api/audio/{ex.node.payload['audio_sha256']}.wav",
                 "cache_hit": ex.cache_hit,
+                "state": self.get_state(),
+            }
+
+    def command_render_arrangement(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Render a `track` against a `mix_board` (`render(Track, Mixer) -> AudioClip`, Spec 007)."""
+        with self._lock:
+            track_id = str(body["track_id"])
+            mixer_id = body.get("mixer_id")
+            if mixer_id is None:
+                master_node = self.graph.get_tag_node("project.master")
+                mixer_id = master_node.id if master_node is not None and master_node.kind == "mix_board" else None
+            ex = self.runner.render_track_against_mixer(
+                self.graph,
+                track_id,
+                str(mixer_id) if mixer_id else None,
+                bpm_node_id=body.get("bpm_node_id"),
+                sample_rate=int(body.get("sample_rate", 48000)),
+                name=str(body.get("name", "")),
+                label=str(body.get("label", "")),
+            )
+            self._save()
+            metrics = ex.node.payload.get("metrics") or {}
+            return {
+                "node": self._serialize_node(ex.node),
+                "audio_url": f"/api/audio/{ex.node.payload['audio_sha256']}.wav",
+                "cache_hit": ex.cache_hit,
+                "warnings": list(ex.warnings),
+                "unmapped_channels": list(metrics.get("unmapped_channels") or ()),
+                "state": self.get_state(),
+            }
+
+    def command_add_automation(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Create a private `curve` node and attach it to a `track` (validating non-overlap atomically)."""
+        with self._lock:
+            track_id = str(body["track_id"])
+            tr = self.graph.get(track_id)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({track_id})")
+            param = str(body.get("param", "gain_db")).strip() or "gain_db"
+            channel = str(body.get("channel", "master")).strip() or "master"
+            unit = "dB" if param == "gain_db" else ("pan" if param == "pan" else str(body.get("unit", "")))
+            dur_beats = Decimal(str(body.get("duration_beats", 4)))
+            raw_points = body.get("points") or [{"beat": 0, "value": -12}, {"beat": dur_beats, "value": 0}]
+            interpolation = str(body.get("interpolation", "linear"))
+            curve_name = str(body.get("name", "")).strip()
+            curve_label = str(body.get("label", "")).strip() or f"{channel}.{param}"
+
+            curve_node = self.graph.create_node(
+                "curve",
+                {"points": raw_points, "target_param": param, "interpolation": interpolation, "unit": unit},
+                name=curve_name,
+                label=curve_label,
+            )
+            try:
+                tp = tr.payload_copy()
+                autos = list(tp.get("automations") or [])
+                autos.append(
+                    {
+                        "auto_id": str(body.get("auto_id") or f"auto_{len(autos) + 1}_{curve_node.id[-4:]}"),
+                        "curve_node_id": curve_node.id,
+                        "lane_id": str(body.get("lane_id") or (tp["lanes"][-1]["lane_id"] if tp.get("lanes") else "lane_1")),
+                        "channel": channel,
+                        "param": param,
+                        "start_beat": body.get("start_beat", 0),
+                        "duration_beats": body.get("duration_beats", 4),
+                        "label": curve_label,
+                    }
+                )
+                tp["automations"] = autos
+                updated = self.graph.update_node(track_id, tp)
+            except Exception:
+                # Roll back orphan private curve if track overlap validation rejected it!
+                if curve_node.id in self.graph:
+                    self.graph.delete_node(curve_node.id)
+                raise
+            self._save()
+            return {
+                "curve": self._serialize_node(curve_node),
+                "track": self._serialize_node(updated),
                 "state": self.get_state(),
             }
 
@@ -735,6 +885,8 @@ class StudioApp:
 def _error_response(exc: Exception) -> tuple[int, dict[str, Any]]:
     if isinstance(exc, ImmutableNodeError):
         return HTTPStatus.CONFLICT, {"error": str(exc), "code": "IMMUTABLE_NODE", "hint": "thaw"}
+    if isinstance(exc, OverlappingAutomationError):
+        return HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "OVERLAPPING_AUTOMATION"}
     if isinstance(exc, EmptyLyricsError):
         return HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "EMPTY_LYRICS"}
     if isinstance(exc, (MissingNodeError, FileNotFoundError, KeyError)):
@@ -868,6 +1020,12 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                     return
                 if path == "/api/commands/bounce-track":
                     self._send_json(HTTPStatus.OK, app.command_bounce_track(body))
+                    return
+                if path == "/api/commands/render-arrangement":
+                    self._send_json(HTTPStatus.OK, app.command_render_arrangement(body))
+                    return
+                if path == "/api/commands/add-automation":
+                    self._send_json(HTTPStatus.CREATED, app.command_add_automation(body))
                     return
                 if path == "/api/commands/create-voice":
                     self._send_json(HTTPStatus.CREATED, app.command_create_voice(body))

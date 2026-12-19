@@ -43,3 +43,7 @@ class PayloadValidationError(CoreError):
 
 class EmptyLyricsError(PayloadValidationError):
     """Raised when deriving a vocal realization without canonical lyrics."""
+
+
+class OverlappingAutomationError(PayloadValidationError):
+    """Raised when two automation curves on the same track overlap for the same `(channel, param)`."""
