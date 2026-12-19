@@ -1962,6 +1962,7 @@
 
       const lane = document.createElement("div");
       lane.className = "track-lane";
+      lane.dataset.laneId = laneObj.lane_id;
       lane.style.width = `${lanePx}px`;
       lane.addEventListener("dragover", (e) => {
         e.preventDefault();
@@ -2030,16 +2031,23 @@
         `;
         block.addEventListener("mousedown", (e) => {
           if (e.button !== 0 || e.target.closest("[data-refresh-stale]")) return;
+          e.preventDefault();
           e.stopPropagation();
           state.selectedLaneId = laneObj.lane_id;
           state.selectedClipRef = { trackId: activeTr.id, clipId: clip.clip_id };
           state.selectedAutoRef = null;
           state.dragClip = {
+            kind: "clip",
             trackId: activeTr.id,
-            clipId: clip.clip_id,
+            itemId: clip.clip_id,
             el: block,
             startX: e.clientX,
+            startY: e.clientY,
             origBeat: Number(clip.start_beat || 0),
+            origLaneId: laneObj.lane_id,
+            curBeat: Number(clip.start_beat || 0),
+            curLaneId: laneObj.lane_id,
+            leadPx,
             moved: false,
           };
           renderClipInspectorBar();
@@ -2069,11 +2077,27 @@
           <div class="placed-auto-label">📈 ${auto.channel}.${auto.param}${cNode?.is_named ? ` · 🏷 ${cNode.name}` : ""}</div>
           <div class="placed-auto-label" style="opacity:0.8;font-weight:500">Beat ${auto.start_beat}–${Number(auto.start_beat) + Number(auto.duration_beats)}</div>
         `;
-        aEl.addEventListener("click", (e) => {
+        aEl.addEventListener("mousedown", (e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
           e.stopPropagation();
           state.selectedLaneId = laneObj.lane_id;
           state.selectedAutoRef = { trackId: activeTr.id, autoId: auto.auto_id };
           state.selectedClipRef = null;
+          state.dragClip = {
+            kind: "auto",
+            trackId: activeTr.id,
+            itemId: auto.auto_id,
+            el: aEl,
+            startX: e.clientX,
+            startY: e.clientY,
+            origBeat: Number(auto.start_beat || 0),
+            origLaneId: laneObj.lane_id,
+            curBeat: Number(auto.start_beat || 0),
+            curLaneId: laneObj.lane_id,
+            leadPx: 0,
+            moved: false,
+          };
           renderClipInspectorBar();
           document.querySelectorAll(".placed-clip, .placed-auto").forEach((b) => b.classList.remove("selected"));
           aEl.classList.add("selected");
@@ -2242,25 +2266,52 @@
     window.addEventListener("mousemove", (e) => {
       const dc = state.dragClip;
       if (!dc) return;
+      e.preventDefault();
       const bw = state.tracksView.beatWidth;
       const dx = e.clientX - dc.startX;
-      if (Math.abs(dx) > 2) dc.moved = true;
+      const dy = e.clientY - dc.startY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 4) dc.moved = true;
+
       const newBeat = Math.max(0, Math.round((dc.origBeat + dx / bw) * 2) / 2);
       dc.curBeat = newBeat;
-      dc.el.style.left = `${newBeat * bw}px`;
+      dc.el.style.left = `${Math.max(0, newBeat * bw - (dc.leadPx || 0))}px`;
+
+      // Detect target visual lane vertically and move the dragged element live across rows!
+      const laneEls = document.querySelectorAll("#tracksTimelineCanvas .track-lane[data-lane-id]");
+      let targetLaneEl = null;
+      for (const lEl of laneEls) {
+        const rect = lEl.getBoundingClientRect();
+        if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          targetLaneEl = lEl;
+          break;
+        }
+      }
+      laneEls.forEach((lEl) => lEl.classList.toggle("drag-over", lEl === targetLaneEl && targetLaneEl.dataset.laneId !== dc.origLaneId));
+      if (targetLaneEl && targetLaneEl.dataset.laneId && targetLaneEl.dataset.laneId !== dc.curLaneId) {
+        dc.curLaneId = targetLaneEl.dataset.laneId;
+        targetLaneEl.appendChild(dc.el);
+      }
     });
 
     window.addEventListener("mouseup", () => {
       const dc = state.dragClip;
       if (!dc) return;
       state.dragClip = null;
-      if (dc.moved && dc.curBeat !== undefined) {
+      document.querySelectorAll("#tracksTimelineCanvas .track-lane.drag-over").forEach((lEl) => lEl.classList.remove("drag-over"));
+      if (dc.moved) {
         const tr = getNode(dc.trackId);
-        const clip = tr?.payload?.clips?.find((c) => c.clip_id === dc.clipId);
-        if (tr && clip) {
-          clip.start_beat = String(dc.curBeat);
+        if (!tr) return;
+        const list = dc.kind === "auto" ? (tr.payload.automations || []) : (tr.payload.clips || []);
+        const idKey = dc.kind === "auto" ? "auto_id" : "clip_id";
+        const item = list.find((x) => x[idKey] === dc.itemId);
+        if (item) {
+          item.start_beat = String(dc.curBeat);
+          if (dc.curLaneId) {
+            item.lane_id = dc.curLaneId;
+            state.selectedLaneId = dc.curLaneId;
+          }
           renderTracksLens();
-          scheduleNodeSave(tr.id, tr.payload, 100);
+          scheduleNodeSave(tr.id, tr.payload, 80);
         }
       }
     });
