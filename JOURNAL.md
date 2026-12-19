@@ -11,6 +11,11 @@
   - **Rejected:** Replacing the linear FX rack with a mandatory node-wire patchbay for every simple EQ/compressor (re-introduces spaghetti friction for everyday mixing).
   - **Reversibility:** High (`inputs` dict on FX modules generalizes cleanly to arbitrary named extra inputs).
 
+- **DEC-012**: Keep future **mono & multichannel (`5.1` / Ambisonics)** support zero-cost in the UI via progressive disclosure: treat `channel_layout` (default `"stereo"`) as optional metadata on `AudioClip`/`MixBoard`, let panner controls adapt strictly to the active `MixBoard`'s layout (hidden for `"mono"`, 1D `Decimal` Pan for `"stereo"`, 2D/3D spatial node only if a multichannel board is ever created), and avoid hardcoding `C == 2` inside new DSP routines.
+  - **Why:** Preserves a clean stereo-first UI today without locking out authentic mono vocal/bass clips or future spatial/surround rendering.
+  - **Rejected:** Building multichannel routing controls into the UI before any hardware/need exists (pure UI bloat) or hardcoding stereo-only assumptions into `core/` schemas.
+  - **Reversibility:** High (purely additive optional metadata; no multichannel code implemented prematurely).
+
 ### Kaizen
 
 - **Learned:** Hiding unnamed (`name == ""`) private parameter/FX nodes by default in the Provenance Graph (with a `Show hidden (N)` toggle) while offering 1-click `🏷` inline naming (`"Mikä tämä on?"`) directly on Volume, Pan, Send, Seed, and FX Rack controls gives the full power of fine-grained reactive nodes with zero visual clutter.
