@@ -367,3 +367,44 @@ def test_bug001_regression_voice_float_default_params_through_runner(tmp_path: P
     healed = ProvenanceGraph.from_dict(raw)
     assert healed.get("v_s5").payload["default_params"]["guidance_scale"] == pytest.approx(2.6)
 
+
+def test_bug007_exact_lora_training_instruction_and_starter_caption(tmp_path: Path) -> None:
+    """BUG-007 regression: AceStepEngine MUST send the exact training SUPER_INSTRUMENT_INSTRUCTION."""
+    from engine import SUPER_INSTRUMENT_INSTRUCTION
+    from ui.server import build_starter_graph
+
+    expected_train_instr = (
+        "Perform ONLY the single target instrument or voice following the exact pitch and timing of the control guide:"
+    )
+    assert SUPER_INSTRUMENT_INSTRUCTION == expected_train_instr
+
+    pack = tmp_path / "super-studio-loras"
+    _make_fake_lora_pack(pack)
+    captured: list[dict] = []
+
+    def fake_exec(job: dict) -> dict:
+        captured.append(job)
+        shutil.copy2(job["guide_audio_path"], job["output_path"])
+        return {"ok": True, "output_path": job["output_path"], "warm_hit": False, "gen_sec": 0.1, "device": "xpu"}
+
+    acestep = AceStepEngine(search_roots=[pack], allow_download=False, executor=fake_exec)
+    req = RenderRequest(
+        phrase_notes=({"start_beat": 0, "dur_beats": 4, "pitch": 73, "velocity": 96},),
+        length_bars=2.0,
+        bpm=120.0,
+        key="C# major",
+        voice_name="Piano",
+        voice_role="instrument",
+        caption="solo acoustic grand piano, rich natural piano tone, clean studio recording, single instrument only",
+        model_ref="stage2_turbo_super",
+    )
+    acestep.render(req)
+    assert captured[-1]["instruction"] == expected_train_instr
+
+    starter = build_starter_graph()
+    vp = starter.get("voice_piano")
+    cap = starter.get(vp.payload["caption_node_id"]).as_text()
+    assert "solo acoustic grand piano" in cap
+    assert "single instrument only" in cap
+
+

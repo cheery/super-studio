@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-19 — Session 010: Fix `BUG-007`, `BUG-008`, `BUG-009` (Exact LoRA Training Prompt, Pure Stage Mixer & Live WebAudio Automation Playback)
+
+### Decisions
+
+- **DEC-014**: Unify Lens 3 (`Play (Space)`) and Topbar (`Play Mix`) onto a single live **`WebAudioMixer.playTrackAgainstMixer(trackNode, boardNode)`** engine that routes flattened Track clips (and nested Tracks) through live `channel_key` strips, Sends, FX, and `AudioParam.setValueCurveAtTime` automation curves, and completely remove legacy `"Direct source"` overrides from Mixer strips.
+  - **Why:** Users expect to hear `gain_db`/`pan` automation curves and Mixer FX immediately on `Space` without waiting for an offline render, and leaving legacy `"Direct source"` dropdowns on Mixer strips caused silent playback failures and double-routing confusion.
+  - **Rejected:** Keeping separate `TrackAudioPlayer` (raw clips, no automation) and `WebAudioMixer` (`source_node_id` only) engines (caused divergent sound between live preview and offline `Render Track × Mixer`).
+  - **Reversibility:** High (backend `mix_channel.source_node_id` remains supported in `core/` and `engine/` for API callers while UI stays cleanly Track-against-Mixer).
+
+### Kaizen
+
+- **Learned:** Never launch a second local ACE-Step XPU diagnostic subprocess while the user's Super Studio server already holds the warm worker in 28 GB Intel Arc VRAM (`T06` applies across processes, not just threads!). Always inspect saved `studio.json` + code first. Also: LoRA conditioning strings like `SUPER_INSTRUMENT_INSTRUCTION` must be single-sourced and verified by a unit test so paraphrasing can never silently drift from training data.
+- **Mistakes & mechanism:** Two paraphrased copies of `SUPER_INSTRUMENT_INSTRUCTION` drifted from `~/daw`'s exact training string (`BUG-007`), and `Direct source` + split WebAudio players broke live Track-against-Mixer playback (`BUG-008`/`BUG-009`) -> unified `SUPER_INSTRUMENT_INSTRUCTION` in `engine/__init__.py` with regression test `test_bug007_exact_lora_training_instruction_and_starter_caption`, removed `Direct source`, and wired live WebAudio automation scheduling (`73 passed`, `node --check` OK, `tools/gate.py` 7/7).
+- **Next:** User restarts Super Studio server and ear-checks piano rendering (`stage2_turbo_super` / `stage2_xl_super`) + live `Fade In` automation playback in `/tmp/super-studio-demo3` (or fresh demo4); in January, begin `WRK-005` on Modal (`daw-instrument-vol`).
+
 ## 2026-12-19 — Session 009: Ship `WRK-010` Decoupled Track-Against-Mixer (`render(Track, Mixer) → AudioClip`), Nested Tracks & Validated Automation Curves
 
 ### Decisions

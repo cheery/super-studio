@@ -124,9 +124,13 @@ def build_starter_graph() -> ProvenanceGraph:
     )
     cap_piano = g.create_node(
         "text",
-        {"value": "warm intimate felt piano, soft hammers, dry studio close mic", "language": "en", "role": "caption"},
+        {
+            "value": "solo acoustic grand piano, rich natural piano tone, clean studio recording, single instrument only",
+            "language": "en",
+            "role": "caption",
+        },
         name="",
-        label="Felt Piano Caption",
+        label="Acoustic Piano Caption",
     )
     g.create_node(
         "voice",

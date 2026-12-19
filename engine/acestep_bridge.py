@@ -23,17 +23,13 @@ from typing import Any, Callable
 
 import numpy as np
 
+from . import SUPER_INSTRUMENT_INSTRUCTION
 from .audio_io import ensure_stereo_f32, read_audio_file, write_audio_file
 from .eval import measure_chroma_fidelity, measure_pitch_fidelity
 from .finnish import align_lyrics_to_notes
 from .guide_synth import render_notes_to_guide
 from .protocol import RenderRequest, RenderResult, phrase_notes_to_guide_notes
 from .registry import ResolvedAdapter, resolve_adapter
-
-SUPER_INSTRUMENT_INSTRUCTION = (
-    "Follow the exact melody, pitch contour, rhythm, and timing of the guide audio "
-    "to render a clean, dry solo performance matching the caption and lyrics."
-)
 
 _DEFAULT_VOCAL_ADAPTER = "stage5_fi_vocal_xl"
 _DEFAULT_INSTRUMENT_ADAPTER = "stage2_turbo_super"

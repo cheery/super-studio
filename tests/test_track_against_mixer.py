@@ -422,3 +422,14 @@ def test_http_api_render_arrangement_and_atomic_automation_overlap(tmp_path: Pat
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_bug008_and_bug009_clean_mixer_and_live_automation_playback() -> None:
+    """BUG-008 & BUG-009 regression: Mixer strips have zero Direct source override; live playback evaluates automation curves."""
+    app_js = Path("/home/henri/super-studio/ui/static/app.js").read_text(encoding="utf-8")
+    assert "Direct source" not in app_js
+    assert "assign_channel_id:" not in app_js
+    assert "playTrackAgainstMixer" in app_js
+    assert "buildAutomationCurveArray" in app_js
+    assert "setValueCurveAtTime" in app_js
+

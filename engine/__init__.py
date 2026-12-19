@@ -39,8 +39,7 @@ from .registry import (
 )
 
 SUPER_INSTRUMENT_INSTRUCTION = (
-    "Generate the solo instrument or vocal track following the exact melody, timing, "
-    "and dynamics of the input control audio in the style described by the caption:"
+    "Perform ONLY the single target instrument or voice following the exact pitch and timing of the control guide:"
 )
 
 __all__ = [

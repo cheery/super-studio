@@ -8,6 +8,24 @@
 
 ## Fixed
 
+### BUG-007: `AceStepEngine` sent paraphrased `SUPER_INSTRUMENT_INSTRUCTION` instead of exact LoRA training prompt, degrading piano pitch tracking
+- **Status:** fixed (2026-12-19)
+- **Symptom:** Rendering a new piano phrase (`Phrase 3` in `/tmp/super-studio-demo3`) via `stage2_turbo_super` yielded poor pitch tracking (`oct_fold=0.517`, `within_1_semitone=0.068`).
+- **Root cause:** Both `engine/acestep_bridge.py` and `engine/__init__.py` had paraphrased `SUPER_INSTRUMENT_INSTRUCTION` instead of the exact training prompt (`"Perform ONLY the single target instrument or voice following the exact pitch and timing of the control guide:"`) used across all `stage2_turbo_super`/`stage2_xl_super`/`stage5_fi_vocal_xl` LoRAs, and starter `voice_piano` used a non-training caption lacking `"solo acoustic grand piano ... single instrument only"`. Unified `SUPER_INSTRUMENT_INSTRUCTION` in `engine/__init__.py` (imported by `engine/acestep_bridge.py`) and aligned starter `voice_piano`'s caption with the exact `piano_ac` training prompt.
+- **Verification:** Added `test_bug007_exact_lora_training_instruction_and_starter_caption` in `tests/test_engine_bridge.py` (`73 passed`), `tools/gate.py` 7/7 green.
+
+### BUG-008: Mixer strips exposed `Direct source` override and Composer auto-assigned channel sources, breaking Track-against-Mixer playback
+- **Status:** fixed (2026-12-19)
+- **Symptom:** Mixer strips still displayed a `Direct source` dropdown that allowed selecting non-audio nodes (`track`/`mix_board`), stopping live mix playback, while Composer auto-populated `source_node_id` on `ch_piano`/`ch_vocal` and topbar `Play Mix` ignored active Track routing.
+- **Root cause:** `renderMixer()` still rendered `<details class="strip-override">`, `runRender()` passed `assign_channel_id`, and `WebAudioMixer.playAllChannels()` only read `ch.payload.source_node_id`. Removed `Direct source` from Mixer strips and `assign_channel_id` from Composer, and rewrote `WebAudioMixer` around `playTrackAgainstMixer(trackNode, boardNode)` so topbar `Play Mix` routes the active Track's clips (and nested Tracks) through matching `channel_key` Mixer strips, live FX, and dynamic Sends.
+- **Verification:** Added `test_bug008_and_bug009_clean_mixer_and_live_automation_playback` in `tests/test_track_against_mixer.py` (`73 passed`), `node --check ui/static/app.js` OK, `tools/gate.py` 7/7 green.
+
+### BUG-009: Track automation curves (`gain_db`/`pan`) were silent during live playback until offline `Render Track × Mixer`
+- **Status:** fixed (2026-12-19)
+- **Symptom:** Adding a `Fade In` (`gain_db`) automation curve on a Track produced no audible change during `Play (Space)` in Lens 3; user had to trigger offline `Render Track × Mixer` to hear it.
+- **Root cause:** `TrackAudioPlayer.playTracks()` sent raw AudioBuffers directly to `ctx.destination`, ignoring `track.payload.automations` and Mixer routing. Unified Lens 3 `Play (Space)` and topbar `Play Mix` onto `WebAudioMixer.playTrackAgainstMixer()`, which flattens clips + nested/outer automations (`flattenTrackForPlayback`), computes dense per-channel and master automation curves (`buildAutomationCurveArray`), schedules them live via `AudioParam.setValueCurveAtTime` on dedicated `autoGain`/`autoPan` nodes (preserving live fader/pan interactivity), and drives both the Timeline playhead and Mixer level meters.
+- **Verification:** `test_bug008_and_bug009_clean_mixer_and_live_automation_playback` (`73 passed`), `node --check ui/static/app.js` OK, `tools/gate.py` 7/7 green.
+
 ### BUG-003: Typing in `Instruments & Voices` caption field kicks focus out every ~200 ms
 - **Status:** fixed (2026-12-19)
 - **Symptom:** Typing into `#vEditCaption` lost cursor/focus on every debounced autosave.

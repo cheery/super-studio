@@ -178,28 +178,154 @@
 
   // ==================== WEBAUDIO MIXER & HORIZONTAL FX RACK ====================
 
+  // ==================== UNIFIED LIVE TRACK × MIXER WEBAUDIO ENGINE ====================
+
+  function normChannelKey(text) {
+    return String(text || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "master";
+  }
+
+  function flattenTrackForPlayback(trackNode, offsetBeat = 0, gainOffset = 0, channelOverride = "", visiting = new Set()) {
+    if (!trackNode || visiting.has(trackNode.id)) return { clips: [], automations: [] };
+    const nextVis = new Set(visiting);
+    nextVis.add(trackNode.id);
+    const clips = [];
+    const innerAutos = [];
+
+    for (const clip of trackNode.payload.clips || []) {
+      const srcId = clip.source_node_id || clip.realization_id;
+      const src = getNode(srcId);
+      if (!src) continue;
+      const absBeat = offsetBeat + Number(clip.start_beat || 0);
+      const effGain = gainOffset + Number(clip.gain_db || 0);
+      const clipCh = channelOverride || String(clip.channel || "").trim();
+
+      if (src.kind === "track") {
+        const sub = flattenTrackForPlayback(src, absBeat, effGain, clipCh, nextVis);
+        clips.push(...sub.clips);
+        innerAutos.push(...sub.automations);
+      } else if (src.kind === "realization") {
+        clips.push({
+          realization_id: src.id,
+          channel: normChannelKey(clipCh || trackNode.payload.name || "master"),
+          start_beat: absBeat,
+          gain_db: effGain,
+          trim_start_sec: Number(clip.trim_start_sec || 0),
+          trim_end_sec: clip.trim_end_sec != null ? Number(clip.trim_end_sec) : null,
+        });
+      }
+    }
+
+    const ownAutos = [];
+    for (const auto of trackNode.payload.automations || []) {
+      const cNode = getNode(auto.curve_node_id);
+      if (!cNode || cNode.kind !== "curve") continue;
+      ownAutos.push({
+        channel: normChannelKey(channelOverride || auto.channel || "master"),
+        param: String(auto.param || "gain_db").trim().toLowerCase(),
+        start_beat: offsetBeat + Number(auto.start_beat || 0),
+        duration_beats: Number(auto.duration_beats || 4),
+        points: cNode.payload.points || [],
+      });
+    }
+    return { clips, automations: [...innerAutos, ...ownAutos] };
+  }
+
+  function buildAutomationCurveArray(segments, totalSec, bpm, defaultValue, transformFn, stepsPerSec = 40) {
+    const n = Math.max(2, Math.ceil(Math.max(0.1, totalSec) * stepsPerSec) + 1);
+    const raw = new Float64Array(n);
+    raw.fill(Number(defaultValue));
+    const beatsPerSec = Math.max(30, Number(bpm || 120)) / 60;
+
+    for (const seg of segments || []) {
+      const sBeat = Number(seg.start_beat || 0);
+      const dBeat = Number(seg.duration_beats || 0);
+      if (!seg.points?.length || dBeat <= 0) continue;
+      const pts = seg.points
+        .map((p) => ({
+          b: Number(p.beat ?? p.t ?? 0),
+          v: Number(p.value ?? p.v ?? 0),
+          interp: String(p.interp || "linear").toLowerCase(),
+        }))
+        .sort((a, b) => a.b - b.b);
+
+      for (let i = 0; i < n; i++) {
+        const beat = (i / (n - 1)) * totalSec * beatsPerSec;
+        if (beat < sBeat || beat >= sBeat + dBeat) continue;
+        const rel = beat - sBeat;
+        let val = pts[0].v;
+        if (rel >= pts[pts.length - 1].b) {
+          val = pts[pts.length - 1].v;
+        } else {
+          for (let j = 0; j < pts.length - 1; j++) {
+            const p0 = pts[j];
+            const p1 = pts[j + 1];
+            if (rel >= p0.b && rel <= p1.b) {
+              if (p0.interp === "step" || p1.b <= p0.b + 1e-9) {
+                val = p0.v;
+              } else {
+                const frac = (rel - p0.b) / (p1.b - p0.b);
+                val = p0.v + frac * (p1.v - p0.v);
+              }
+              break;
+            }
+          }
+        }
+        raw[i] = val;
+      }
+    }
+
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) out[i] = transformFn(raw[i]);
+    return out;
+  }
+
   class WebAudioMixer {
     constructor() {
       this.ctx = null;
       this.playing = false;
-      this.activeNodes = new Map(); // channelId -> { source, hpf, low, mid, high, comp, dry, wet, panner, gain, analyser }
+      this.activeNodes = new Map(); // channelNodeId -> { input, hpf, low, mid, high, comp, dry, wet, conv, panner, autoPan, autoGain, gain, analyser, sends }
+      this.activeSources = [];
+      this.bufferCache = new Map(); // audio_url -> AudioBuffer
+      this.masterInput = null;
+      this.masterAutoPan = null;
+      this.masterAutoGain = null;
       this.masterGain = null;
       this.masterAnalyser = null;
-      this.impulseBuffer = null;
       this.meterRaf = null;
+      this.stopTimer = null;
     }
 
     ensureContext() {
       if (!this.ctx) {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         this.ctx = new AudioCtx();
+        this.masterInput = this.ctx.createGain();
+        this.masterAutoPan = this.ctx.createStereoPanner();
+        this.masterAutoGain = this.ctx.createGain();
         this.masterGain = this.ctx.createGain();
         this.masterAnalyser = this.ctx.createAnalyser();
         this.masterAnalyser.fftSize = 256;
+        this.masterInput.connect(this.masterAutoPan);
+        this.masterAutoPan.connect(this.masterAutoGain);
+        this.masterAutoGain.connect(this.masterGain);
         this.masterGain.connect(this.masterAnalyser);
         this.masterAnalyser.connect(this.ctx.destination);
       }
       if (this.ctx.state === "suspended") this.ctx.resume();
+    }
+
+    async loadBuffer(audioUrl) {
+      this.ensureContext();
+      if (this.bufferCache.has(audioUrl)) return this.bufferCache.get(audioUrl);
+      const resp = await fetch(audioUrl);
+      const arr = await resp.arrayBuffer();
+      const decoded = await this.ctx.decodeAudioData(arr);
+      this.bufferCache.set(audioUrl, decoded);
+      return decoded;
     }
 
     buildRoomImpulse(decaySec = 1.4) {
@@ -220,82 +346,240 @@
       return Math.pow(10, Number(db || 0) / 20);
     }
 
-    async playAllChannels() {
-      this.stop();
-      this.ensureContext();
-      const channels = nodesByKind("mix_channel");
-      const anySolo = channels.some((c) => c.payload.solo);
-      const decoded = [];
-
-      for (const ch of channels) {
-        const srcId = ch.payload.source_node_id || ch.payload.placements?.[0]?.realization_id;
-        if (!srcId) continue;
-        const rNode = getNode(srcId);
-        if (!rNode || !rNode.audio_url) continue;
-        try {
-          const resp = await fetch(rNode.audio_url);
-          const buf = await resp.arrayBuffer();
-          const audioBuf = await this.ctx.decodeAudioData(buf);
-          decoded.push({ ch, audioBuf });
-        } catch (err) {
-          console.warn("Failed to decode channel audio", ch.id, err);
-        }
+    _collectBoardChannels(boardNode, out = [], seen = new Set()) {
+      if (!boardNode || seen.has(boardNode.id)) return out;
+      seen.add(boardNode.id);
+      for (const cid of boardNode.payload.channel_ids || []) {
+        const cn = getNode(cid);
+        if (!cn) continue;
+        if (cn.kind === "mix_channel") out.push(cn);
+        else if (cn.kind === "mix_board") this._collectBoardChannels(cn, out, seen);
       }
+      return out;
+    }
 
-      if (decoded.length === 0) {
-        showToast("No rendered audio assigned to mixer channels yet — render a phrase first!");
+    _buildStripChain(chKey, chNode) {
+      const input = this.ctx.createGain();
+      const hpf = this.ctx.createBiquadFilter();
+      hpf.type = "highpass";
+      hpf.frequency.value = 10;
+      const low = this.ctx.createBiquadFilter();
+      low.type = "lowshelf";
+      low.frequency.value = 180;
+      const mid = this.ctx.createBiquadFilter();
+      mid.type = "peaking";
+      mid.frequency.value = 1200;
+      mid.Q.value = 1.0;
+      const high = this.ctx.createBiquadFilter();
+      high.type = "highshelf";
+      high.frequency.value = 5500;
+      const comp = this.ctx.createDynamicsCompressor();
+      const dry = this.ctx.createGain();
+      const wet = this.ctx.createGain();
+      wet.gain.value = 0;
+      const conv = this.ctx.createConvolver();
+      conv.buffer = this.buildRoomImpulse(1.6);
+      const panner = this.ctx.createStereoPanner();
+      const autoPan = this.ctx.createStereoPanner();
+      const autoGain = this.ctx.createGain();
+      const gain = this.ctx.createGain();
+      const analyser = this.ctx.createAnalyser();
+      analyser.fftSize = 256;
+
+      input.connect(hpf);
+      hpf.connect(low);
+      low.connect(mid);
+      mid.connect(high);
+      high.connect(comp);
+      comp.connect(dry);
+      comp.connect(conv);
+      conv.connect(wet);
+      dry.connect(panner);
+      wet.connect(panner);
+      panner.connect(autoPan);
+      autoPan.connect(autoGain);
+      autoGain.connect(gain);
+      gain.connect(analyser);
+      analyser.connect(this.masterInput);
+
+      return { chKey, chNode, input, hpf, low, mid, high, comp, dry, wet, conv, panner, autoPan, autoGain, gain, analyser, sends: [] };
+    }
+
+    async playTrackAgainstMixer(trackNode, boardNode = null) {
+      this.stop();
+      if (!trackNode) {
+        showToast("Select a Track first!");
+        return;
+      }
+      this.ensureContext();
+      const bpmNode = getTagNode("project.bpm");
+      const bpm = bpmNode ? Math.max(30, Number(bpmNode.payload.value)) : 120;
+      const secPerBeat = 60 / bpm;
+
+      const { clips, automations } = flattenTrackForPlayback(trackNode);
+      if (clips.length === 0) {
+        showToast(`"${trackNode.name || trackNode.payload.name}" has no audio clips yet — glue a clip in 3 · Tracks!`);
         return;
       }
 
-      const startAt = this.ctx.currentTime + 0.05;
-      for (const { ch, audioBuf } of decoded) {
-        const src = this.ctx.createBufferSource();
-        src.buffer = audioBuf;
+      // Decode all clips first
+      const jobs = [];
+      for (const clip of clips) {
+        const rNode = getNode(clip.realization_id);
+        if (!rNode || !rNode.audio_url) continue;
+        try {
+          const buf = await this.loadBuffer(rNode.audio_url);
+          jobs.push({ clip, buf });
+        } catch (err) {
+          console.warn("Failed to decode clip", clip.realization_id, err);
+        }
+      }
+      if (jobs.length === 0) {
+        showToast("No playable audio buffers found on this track.");
+        return;
+      }
 
-        const hpf = this.ctx.createBiquadFilter();
-        hpf.type = "highpass";
-        const low = this.ctx.createBiquadFilter();
-        low.type = "lowshelf";
-        low.frequency.value = 180;
-        const mid = this.ctx.createBiquadFilter();
-        mid.type = "peaking";
-        mid.frequency.value = 1200;
-        mid.Q.value = 1.0;
-        const high = this.ctx.createBiquadFilter();
-        high.type = "highshelf";
-        high.frequency.value = 5500;
-        const comp = this.ctx.createDynamicsCompressor();
-        const dry = this.ctx.createGain();
-        const wet = this.ctx.createGain();
-        const conv = this.ctx.createConvolver();
-        conv.buffer = this.buildRoomImpulse(1.5);
-        const panner = this.ctx.createStereoPanner();
-        const gain = this.ctx.createGain();
-        const analyser = this.ctx.createAnalyser();
-        analyser.fftSize = 256;
+      // Build channel strips from active MixBoard (if selected), plus passthrough strips for unmapped channels
+      const boardChannels = boardNode ? this._collectBoardChannels(boardNode) : [];
+      const anySolo = boardChannels.some((c) => c.payload.solo);
+      const chainByKey = new Map();
+      const chainById = new Map();
 
-        src.connect(hpf);
-        hpf.connect(low);
-        low.connect(mid);
-        mid.connect(high);
-        high.connect(comp);
-        comp.connect(dry);
-        comp.connect(conv);
-        conv.connect(wet);
-        dry.connect(panner);
-        wet.connect(panner);
-        panner.connect(gain);
-        gain.connect(analyser);
-        analyser.connect(this.masterGain);
-
-        this.activeNodes.set(ch.id, { src, hpf, low, mid, high, comp, dry, wet, conv, panner, gain, analyser });
+      for (const ch of boardChannels) {
+        const chKey = normChannelKey(ch.payload.channel_key || ch.payload.name);
+        const chain = this._buildStripChain(chKey, ch);
+        this.activeNodes.set(ch.id, chain);
+        chainById.set(ch.id, chain);
+        if (!chainByKey.has(chKey)) chainByKey.set(chKey, chain);
         this.applyChannelParams(ch, anySolo);
-        src.start(startAt);
+      }
+
+      // Wire dynamic Sends between channels on the MixBoard (e.g. Piano -> Studio Room)
+      for (const ch of boardChannels) {
+        const srcChain = chainById.get(ch.id);
+        if (!srcChain) continue;
+        for (const s of ch.payload.sends || []) {
+          const tgtChain = chainById.get(s.target_channel_id);
+          if (!tgtChain || tgtChain === srcChain) continue;
+          const lvlNode = s.level_node_id ? getNode(s.level_node_id) : null;
+          const lvl = lvlNode ? Number(lvlNode.payload.value) : Number(s.level ?? 0);
+          const sGain = this.ctx.createGain();
+          sGain.gain.value = Math.max(0, lvl);
+          (s.pre_fader ? srcChain.comp : srcChain.gain).connect(sGain);
+          sGain.connect(tgtChain.input);
+          srcChain.sends.push({ sendCfg: s, gainNode: sGain });
+        }
+      }
+
+      // Ensure every routed clip channel has a strip (passthrough to Master at 0 dB if unmapped or Dry mode)
+      for (const { clip } of jobs) {
+        if (!chainByKey.has(clip.channel)) {
+          const dryChain = this._buildStripChain(clip.channel, null);
+          this.activeNodes.set(`__dry_${clip.channel}`, dryChain);
+          chainByKey.set(clip.channel, dryChain);
+        }
+      }
+
+      const startAt = this.ctx.currentTime + 0.05;
+      let maxEndSec = 0;
+      for (const { clip, buf } of jobs) {
+        const chain = chainByKey.get(clip.channel);
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        const clipGain = this.ctx.createGain();
+        clipGain.gain.value = this.dbToGain(clip.gain_db);
+        src.connect(clipGain);
+        clipGain.connect(chain.input);
+
+        const offsetSec = Math.max(0, Number(clip.trim_start_sec || 0));
+        const trimEnd = clip.trim_end_sec != null ? Number(clip.trim_end_sec) : buf.duration;
+        const durSec = Math.max(0.05, Math.min(buf.duration - offsetSec, trimEnd - offsetSec));
+        const when = startAt + Number(clip.start_beat || 0) * secPerBeat;
+        src.start(when, offsetSec, durSec);
+        this.activeSources.push(src);
+        maxEndSec = Math.max(maxEndSec, Number(clip.start_beat || 0) * secPerBeat + durSec);
+      }
+
+      // Extend playback window slightly if reverb/automation extends past last clip
+      const totalAutoSec = Math.max(maxEndSec, 0.25);
+
+      // Group automation segments by `(channel, param)` and schedule LIVE WebAudio curves!
+      const autoMap = new Map();
+      for (const a of automations) {
+        const k = `${a.channel}::${a.param}`;
+        if (!autoMap.has(k)) autoMap.set(k, []);
+        autoMap.get(k).push(a);
+      }
+
+      // Reset master automation params cleanly
+      this.masterAutoGain.gain.cancelScheduledValues(startAt);
+      this.masterAutoGain.gain.setValueAtTime(1.0, startAt);
+      this.masterAutoPan.pan.cancelScheduledValues(startAt);
+      this.masterAutoPan.pan.setValueAtTime(0.0, startAt);
+
+      const mBaseGain = boardNode ? resolveChannelParam(boardNode, "gain_node_id", "gain_db", 0) : 0;
+      this.masterGain.gain.setTargetAtTime(this.dbToGain(mBaseGain), this.ctx.currentTime, 0.01);
+
+      const mGainSegs = autoMap.get("master::gain_db");
+      if (mGainSegs?.length) {
+        const curve = buildAutomationCurveArray(mGainSegs, totalAutoSec, bpm, mBaseGain, (db) => this.dbToGain(db - mBaseGain));
+        this.masterAutoGain.gain.setValueCurveAtTime(curve, startAt, totalAutoSec);
+      }
+      const mPanSegs = autoMap.get("master::pan");
+      if (mPanSegs?.length) {
+        const curve = buildAutomationCurveArray(mPanSegs, totalAutoSec, bpm, 0, (pv) => Math.max(-1, Math.min(1, pv)));
+        this.masterAutoPan.pan.setValueCurveAtTime(curve, startAt, totalAutoSec);
+      }
+
+      for (const [chKey, chain] of chainByKey.entries()) {
+        const baseGain = chain.chNode ? resolveChannelParam(chain.chNode, "gain_node_id", "gain_db", 0) : 0;
+        const basePan = chain.chNode ? resolveChannelParam(chain.chNode, "pan_node_id", "pan", 0) : 0;
+        const gSegs = autoMap.get(`${chKey}::gain_db`);
+        if (gSegs?.length) {
+          const curve = buildAutomationCurveArray(gSegs, totalAutoSec, bpm, baseGain, (db) => this.dbToGain(db - baseGain));
+          chain.autoGain.gain.setValueCurveAtTime(curve, startAt, totalAutoSec);
+        }
+        const pSegs = autoMap.get(`${chKey}::pan`);
+        if (pSegs?.length) {
+          const curve = buildAutomationCurveArray(pSegs, totalAutoSec, bpm, basePan, (pv) => Math.max(-1, Math.min(1, pv - basePan)));
+          chain.autoPan.pan.setValueCurveAtTime(curve, startAt, totalAutoSec);
+        }
       }
 
       this.playing = true;
-      this.startMeters();
-      showToast(`Playing ${decoded.length} channel(s) through live WebAudio FX`);
+      updateTrackPlayButton();
+
+      const hasReverb = boardChannels.some((c) => resolveChannelFxModules(c).some((m) => m.type === "room" && m.enabled));
+      const stopAfterSec = maxEndSec + (hasReverb ? 1.4 : 0.15);
+      this.startMetersAndPlayhead(startAt, secPerBeat, stopAfterSec);
+      this.stopTimer = setTimeout(() => this.stop(), Math.ceil((stopAfterSec + 0.08) * 1000));
+
+      const autoTxt = automations.length ? ` + ${automations.length} live automation` : "";
+      const mixTxt = boardNode ? ` × ${boardNode.name || boardNode.payload.name}` : " (Dry)";
+      showToast(`▶ Playing ${trackNode.name || trackNode.payload.name}${mixTxt}${autoTxt}`);
+    }
+
+    async playAllChannels() {
+      const tr = getNode(state.selectedTrackId) || nodesByKind("track")[0] || null;
+      const bd = getNode(state.selectedBoardId) || getTagNode("project.master") || nodesByKind("mix_board")[0] || null;
+      return this.playTrackAgainstMixer(tr, bd);
+    }
+
+    async playSingleUrl(audioUrl) {
+      this.stop();
+      try {
+        const buf = await this.loadBuffer(audioUrl);
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.ctx.destination);
+        src.start();
+        this.activeSources.push(src);
+        this.playing = true;
+        updateTrackPlayButton();
+        this.stopTimer = setTimeout(() => this.stop(), Math.ceil((buf.duration + 0.1) * 1000));
+      } catch (err) {
+        showToast(`Playback error: ${err.message}`);
+      }
     }
 
     applyChannelParams(ch, anySolo) {
@@ -325,8 +609,15 @@
 
       const roomCfg = fxByType.room || { enabled: false, wet: 0.18 };
       const wetVal = roomCfg.enabled ? Math.max(0, Math.min(1, Number(roomCfg.wet ?? 0.18))) : 0;
-      chain.dry.gain.setTargetAtTime(1 - wetVal * 0.4, this.ctx.currentTime, 0.015);
+      chain.dry.gain.setTargetAtTime(wetVal >= 0.99 ? 0 : (1 - wetVal * 0.4), this.ctx.currentTime, 0.015);
       chain.wet.gain.setTargetAtTime(wetVal, this.ctx.currentTime, 0.015);
+
+      for (const sEntry of chain.sends || []) {
+        const s = sEntry.sendCfg;
+        const lvlNode = s.level_node_id ? getNode(s.level_node_id) : null;
+        const lvl = lvlNode ? Number(lvlNode.payload.value) : Number(s.level ?? 0);
+        sEntry.gainNode.gain.setTargetAtTime(Math.max(0, lvl), this.ctx.currentTime, 0.015);
+      }
     }
 
     syncAllLiveParams() {
@@ -334,18 +625,28 @@
       const channels = nodesByKind("mix_channel");
       const anySolo = channels.some((c) => c.payload.solo);
       for (const ch of channels) this.applyChannelParams(ch, anySolo);
-      const master = getTagNode("project.master");
-      if (master && this.masterGain && this.ctx) {
-        this.masterGain.gain.setTargetAtTime(this.dbToGain(master.payload.master_gain_db), this.ctx.currentTime, 0.015);
+      const board = getNode(state.selectedBoardId) || getTagNode("project.master");
+      if (board && this.masterGain && this.ctx) {
+        const mGain = resolveChannelParam(board, "gain_node_id", "gain_db", 0);
+        this.masterGain.gain.setTargetAtTime(this.dbToGain(mGain), this.ctx.currentTime, 0.015);
       }
     }
 
-    startMeters() {
+    startMetersAndPlayhead(startAt, secPerBeat, stopAfterSec) {
       cancelAnimationFrame(this.meterRaf);
       const buf = new Uint8Array(128);
       const tick = () => {
         if (!this.playing) return;
+        const elapsed = this.ctx.currentTime - startAt;
+        if (elapsed >= stopAfterSec) {
+          this.stop();
+          return;
+        }
+        state.tracksView.playheadBeat = Math.max(0, elapsed / secPerBeat);
+        updateTracksPlayheadDom();
+
         for (const [chId, chain] of this.activeNodes.entries()) {
+          if (chId.startsWith("__")) continue;
           chain.analyser.getByteTimeDomainData(buf);
           let peak = 0;
           for (let i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs((buf[i] - 128) / 128));
@@ -366,16 +667,32 @@
 
     stop() {
       cancelAnimationFrame(this.meterRaf);
+      clearTimeout(this.stopTimer);
+      for (const s of this.activeSources) {
+        try { s.stop(); } catch (_) {}
+      }
+      this.activeSources = [];
       for (const chain of this.activeNodes.values()) {
-        try { chain.src.stop(); } catch (_) {}
+        try { chain.analyser.disconnect(); } catch (_) {}
       }
       this.activeNodes.clear();
+      if (this.ctx && this.masterAutoGain && this.masterAutoPan) {
+        const now = this.ctx.currentTime;
+        this.masterAutoGain.gain.cancelScheduledValues(now);
+        this.masterAutoGain.gain.setValueAtTime(1.0, now);
+        this.masterAutoPan.pan.cancelScheduledValues(now);
+        this.masterAutoPan.pan.setValueAtTime(0.0, now);
+      }
       this.playing = false;
+      state.tracksView.playheadBeat = null;
+      updateTrackPlayButton();
+      updateTracksPlayheadDom();
       document.querySelectorAll(".meter-fill").forEach((el) => { el.style.height = "0%"; });
     }
   }
 
   const audioMixer = new WebAudioMixer();
+  const trackPlayer = audioMixer;
 
   // ==================== INSTANT COMPOSER MELODY PLAYER (SPACEBAR) ====================
 
@@ -502,164 +819,11 @@
 
   const melodyPlayer = new PhraseSynthPlayer();
 
-  // ==================== LIVE TRACK MULTI-CLIP PLAYER (SPACEBAR IN TRACKS LENS) ====================
-
-  class TrackAudioPlayer {
-    constructor() {
-      this.ctx = null;
-      this.playing = false;
-      this.sources = [];
-      this.bufferCache = new Map(); // audio_url -> AudioBuffer
-      this.rafId = null;
-      this.stopTimer = null;
-    }
-
-    ensureContext() {
-      if (!this.ctx) {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        this.ctx = new AudioCtx();
-      }
-      if (this.ctx.state === "suspended") this.ctx.resume();
-    }
-
-    async loadBuffer(audioUrl) {
-      if (this.bufferCache.has(audioUrl)) return this.bufferCache.get(audioUrl);
-      const resp = await fetch(audioUrl);
-      const arr = await resp.arrayBuffer();
-      const decoded = await this.ctx.decodeAudioData(arr);
-      this.bufferCache.set(audioUrl, decoded);
-      return decoded;
-    }
-
-    _flattenClipsForPlay(trackNode, offsetBeat = 0, gainOffset = 0, visiting = new Set()) {
-      if (!trackNode || visiting.has(trackNode.id)) return [];
-      visiting.add(trackNode.id);
-      const out = [];
-      for (const clip of trackNode.payload.clips || []) {
-        const srcId = clip.source_node_id || clip.realization_id;
-        const src = getNode(srcId);
-        if (!src) continue;
-        const startBeat = offsetBeat + Number(clip.start_beat || 0);
-        const g = gainOffset + Number(clip.gain_db || 0);
-        if (src.kind === "realization") {
-          out.push({
-            realization_id: src.id,
-            start_beat: startBeat,
-            gain_db: g,
-            trim_start_sec: Number(clip.trim_start_sec || 0),
-            trim_end_sec: clip.trim_end_sec != null ? Number(clip.trim_end_sec) : null,
-          });
-        } else if (src.kind === "track") {
-          out.push(...this._flattenClipsForPlay(src, startBeat, g, new Set(visiting)));
-        }
-      }
-      return out;
-    }
-
-    async playTracks(trackNodes) {
-      this.stop();
-      const tracks = (trackNodes || []).filter(Boolean);
-      if (!tracks.length) {
-        showToast("No track selected.");
-        return;
-      }
-      this.ensureContext();
-      const bpmNode = getTagNode("project.bpm");
-      const bpm = bpmNode ? Math.max(30, Number(bpmNode.payload.value)) : 120;
-      const secPerBeat = 60 / bpm;
-
-      const jobs = [];
-      for (const tr of tracks) {
-        for (const clip of this._flattenClipsForPlay(tr)) {
-          const rNode = getNode(clip.realization_id);
-          if (!rNode || !rNode.audio_url) continue;
-          try {
-            const buf = await this.loadBuffer(rNode.audio_url);
-            jobs.push({ clip, buf });
-          } catch (err) {
-            console.warn("Could not decode clip", clip.realization_id, err);
-          }
-        }
-      }
-      if (!jobs.length) {
-        showToast("Track has no audio clips yet — paste or drag a clip from the left palette!");
-        return;
-      }
-
-      const startAt = this.ctx.currentTime + 0.04;
-      let maxEndSec = 0;
-      for (const { clip, buf } of jobs) {
-        const src = this.ctx.createBufferSource();
-        src.buffer = buf;
-        const gain = this.ctx.createGain();
-        gain.gain.value = Math.pow(10, Number(clip.gain_db || 0) / 20);
-        src.connect(gain);
-        gain.connect(this.ctx.destination);
-
-        const offsetSec = Math.max(0, Number(clip.trim_start_sec || 0));
-        const trimEnd = clip.trim_end_sec != null ? Number(clip.trim_end_sec) : buf.duration;
-        const durSec = Math.max(0.05, Math.min(buf.duration - offsetSec, trimEnd - offsetSec));
-        const when = startAt + Number(clip.start_beat || 0) * secPerBeat;
-        src.start(when, offsetSec, durSec);
-        this.sources.push(src);
-        maxEndSec = Math.max(maxEndSec, Number(clip.start_beat || 0) * secPerBeat + durSec);
-      }
-
-      this.playing = true;
-      updateTrackPlayButton();
-
-      const tick = () => {
-        if (!this.playing) return;
-        const elapsed = this.ctx.currentTime - startAt;
-        if (elapsed >= maxEndSec) {
-          this.stop();
-          return;
-        }
-        state.tracksView.playheadBeat = Math.max(0, elapsed / secPerBeat);
-        updateTracksPlayheadDom();
-        this.rafId = requestAnimationFrame(tick);
-      };
-      this.rafId = requestAnimationFrame(tick);
-      this.stopTimer = setTimeout(() => this.stop(), Math.ceil((maxEndSec + 0.15) * 1000));
-    }
-
-    async playSingleUrl(audioUrl) {
-      this.stop();
-      this.ensureContext();
-      try {
-        const buf = await this.loadBuffer(audioUrl);
-        const src = this.ctx.createBufferSource();
-        src.buffer = buf;
-        src.connect(this.ctx.destination);
-        src.start();
-        this.sources.push(src);
-        this.playing = true;
-        this.stopTimer = setTimeout(() => this.stop(), Math.ceil((buf.duration + 0.1) * 1000));
-      } catch (err) {
-        showToast(`Playback error: ${err.message}`);
-      }
-    }
-
-    stop() {
-      cancelAnimationFrame(this.rafId);
-      clearTimeout(this.stopTimer);
-      for (const s of this.sources) {
-        try { s.stop(); } catch (_) {}
-      }
-      this.sources = [];
-      this.playing = false;
-      state.tracksView.playheadBeat = null;
-      updateTrackPlayButton();
-      updateTracksPlayheadDom();
-    }
-  }
-
-  const trackPlayer = new TrackAudioPlayer();
-
   function updateTrackPlayButton() {
     const btn = document.getElementById("btnPlaySelectedTrack");
-    if (!btn) return;
-    btn.textContent = trackPlayer.playing ? "■ Stop Track (Space)" : "▶ Play Track (Space)";
+    if (btn) btn.textContent = audioMixer.playing ? "■ Stop (Space)" : "▶ Play (Space)";
+    const mixBtn = document.getElementById("btnPlayMix");
+    if (mixBtn) mixBtn.textContent = audioMixer.playing ? "■ Playing…" : "▶ Play Mix";
   }
 
   function updateTracksPlayheadDom() {
@@ -2590,7 +2754,6 @@
     }
 
     const container = document.getElementById("channelStrips");
-    const allAudioSources = [...nodesByKind("realization"), ...nodesByKind("track"), ...boards];
     const allSendTargets = [...nodesByKind("mix_channel"), ...boards];
     const namedDecimals = namedNodesByKind("decimal");
 
@@ -2605,7 +2768,6 @@
       const panVal = resolveChannelParam(ch, "pan_node_id", "pan", 0);
       const gainNode = p.gain_node_id ? getNode(p.gain_node_id) : null;
       const panNode = p.pan_node_id ? getNode(p.pan_node_id) : null;
-      const activeSrcId = p.source_node_id || p.placements?.[0]?.realization_id || "";
       const chKey = p.channel_key || (p.name || "").toLowerCase().replace(/\s+/g, "_");
       const clipHits = routedCounts[chKey] || 0;
 
@@ -2622,13 +2784,6 @@
             <input type="text" class="strip-key-input strip-ch-key" value="${chKey.replace(/"/g, "&quot;")}" />
             <span class="badge ${clipHits > 0 ? "badge-ok" : "badge-muted"}" style="font-size:10px">${clipHits > 0 ? `${clipHits} clip${clipHits > 1 ? "s" : ""}` : "ready"}</span>
           </div>
-          <details class="strip-override" ${activeSrcId ? "open" : ""}>
-            <summary>Direct source${activeSrcId ? " (set)" : " (none)"}</summary>
-            <select class="strip-take-sel" title="Optional direct source override">
-              <option value="">(Routed from Track / Sends)</option>
-              ${allAudioSources.filter((s) => s.id !== ch.id && s.id !== activeBoard?.id).map((s) => `<option value="${s.id}" ${s.id === activeSrcId ? "selected" : ""}>[${s.kind}] ${s.name || s.label || s.payload.name || s.id}${s.is_stale ? " [STALE]" : ""}</option>`).join("")}
-            </select>
-          </details>
         `}
         <div class="meter-fader-row">
           <div class="meter-bar"><div class="meter-fill" data-meter-id="${ch.id}"></div></div>
@@ -2660,12 +2815,6 @@
         const clean = e.target.value.trim().toLowerCase().replace(/\s+/g, "_");
         if (!clean) return;
         ch.payload.channel_key = clean;
-        scheduleNodeSave(ch.id, ch.payload, 80);
-      });
-      strip.querySelector(".strip-take-sel")?.addEventListener("change", (e) => {
-        const sid = e.target.value;
-        ch.payload.source_node_id = sid || undefined;
-        ch.payload.placements = sid && getNode(sid)?.kind === "realization" ? [{ realization_id: sid, start_bar: 0 }] : [];
         scheduleNodeSave(ch.id, ch.payload, 80);
       });
       strip.querySelector(".v-fader").addEventListener("input", (e) => {
@@ -2913,9 +3062,6 @@
     if (!phrase || !voice) return;
     const seedNode = getTagNode("project.seed");
     const seed = seedNode ? Number(seedNode.payload.value) : Number(document.getElementById("composerSeed").value || 42);
-    const matchingChannel = nodesByKind("mix_channel").find(
-      (c) => (voice.payload.role === "vocal") === c.payload.name.toLowerCase().includes("vocal")
-    );
     const aceBtn = document.getElementById("btnRenderAceStep");
     const guideBtn = document.getElementById("btnPreviewGuide");
     if (aceBtn) aceBtn.disabled = true;
@@ -2929,7 +3075,6 @@
         seed,
         seed_node_id: seedNode?.id || null,
         engine_id: engineId,
-        assign_channel_id: matchingChannel?.id || null,
       });
       applyServerState(res.state);
       const hitTxt = res.cache_hit ? " (idempotent cache hit!)" : "";
@@ -3238,10 +3383,14 @@
       scheduleNodeSave(tr.id, tr.payload, 80);
     });
     document.getElementById("btnPlaySelectedTrack").addEventListener("click", () => {
-      if (trackPlayer.playing) trackPlayer.stop();
-      else trackPlayer.playTracks([getNode(state.selectedTrackId)]);
+      if (audioMixer.playing) {
+        audioMixer.stop();
+      } else {
+        const mid = document.getElementById("tracksMixerSelect")?.value || "";
+        audioMixer.playTrackAgainstMixer(getNode(state.selectedTrackId), mid ? getNode(mid) : null);
+      }
     });
-    document.getElementById("btnStopTracks").addEventListener("click", () => trackPlayer.stop());
+    document.getElementById("btnStopTracks").addEventListener("click", () => audioMixer.stop());
     document.getElementById("tracksMixerSelect").addEventListener("change", (e) => {
       if (e.target.value) state.selectedBoardId = e.target.value;
     });
@@ -3340,22 +3489,6 @@
       state.selectedChannelId = res.node.id;
       applyServerState(res.state);
     });
-    document.getElementById("btnBounceMix").addEventListener("click", async () => {
-      await flushAllPendingSaves();
-      if (!state.selectedBoardId) return;
-      showToast("Bouncing MixBoard (submixes + Sends + FX) to 48 kHz WAV…");
-      try {
-        const res = await api("POST", "/api/commands/bounce-mix", { board_id: state.selectedBoardId });
-        applyServerState(res.state);
-        const bar = document.getElementById("mixBounceResultBar");
-        if (bar) {
-          bar.innerHTML = `<span class="badge badge-ok">Bounced${res.cache_hit ? " (cached)" : ""}</span> <audio controls src="${res.audio_url}" style="height:28px"></audio>`;
-        }
-        showToast(`Bounced mix: ${res.node.label || res.node.id}`);
-      } catch (err) {
-        showToast(`Bounce failed: ${err.message}`, 4500);
-      }
-    });
     document.getElementById("btnNameFxChain").addEventListener("click", () => {
       const ch = getNode(state.selectedChannelId);
       if (ch?.payload?.fx_chain_node_id) {
@@ -3410,10 +3543,16 @@
     document.getElementById("btnRenderFxClip").addEventListener("click", async () => {
       await flushAllPendingSaves();
       const ch = getNode(state.selectedChannelId);
-      const srcId = ch?.payload?.source_node_id || ch?.payload?.placements?.[0]?.realization_id;
       const fxId = ch?.payload?.fx_chain_node_id;
+      let srcId = ch?.payload?.source_node_id || ch?.payload?.placements?.[0]?.realization_id;
+      if (!srcId && ch?.kind === "mix_channel") {
+        const tr = getNode(state.selectedTrackId);
+        const chKey = normChannelKey(ch.payload.channel_key || ch.payload.name);
+        const hit = tr ? flattenTrackForPlayback(tr).clips.find((c) => c.channel === chKey) : null;
+        if (hit) srcId = hit.realization_id;
+      }
       if (!srcId || !fxId) {
-        showToast("Assign a rendered AudioClip source to this channel first!");
+        showToast("Route an AudioClip to this channel on the active Track first!");
         return;
       }
       showToast("Rendering FX chain onto AudioClip (preserving lead-in & reverb tail)…");
@@ -3442,8 +3581,12 @@
           if (state.activeLens === "composer") {
             toggleComposerMelody();
           } else if (state.activeLens === "tracks") {
-            if (trackPlayer.playing) trackPlayer.stop();
-            else trackPlayer.playTracks([getNode(state.selectedTrackId)]);
+            if (audioMixer.playing) {
+              audioMixer.stop();
+            } else {
+              const mid = document.getElementById("tracksMixerSelect")?.value || "";
+              audioMixer.playTrackAgainstMixer(getNode(state.selectedTrackId), mid ? getNode(mid) : null);
+            }
           } else {
             if (audioMixer.playing) audioMixer.stop();
             else audioMixer.playAllChannels();
