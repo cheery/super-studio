@@ -134,13 +134,16 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
         notes.append(entry)
     lyrics_text = _require_str("phrase", "lyrics_text", d.get("lyrics_text", ""), allow_empty=True)
     language = _require_str("phrase", "language", d.get("language", "fi"), allow_empty=True)
-    return {
+    out: dict[str, Any] = {
         "name": name,
         "length_bars": length_bars,
         "notes": notes,
         "lyrics_text": lyrics_text,
         "language": language,
     }
+    if d.get("lyrics_node_id") is not None and str(d["lyrics_node_id"]).strip():
+        out["lyrics_node_id"] = _require_str("phrase", "lyrics_node_id", d["lyrics_node_id"], allow_empty=False)
+    return out
 
 
 def _normalize_voice(payload: Any) -> dict[str, Any]:
@@ -396,7 +399,9 @@ def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ..
         if isinstance(val, str) and val.strip() and val not in refs:
             refs.append(val)
 
-    if kind == "fx_chain":
+    if kind == "phrase":
+        _add(payload.get("lyrics_node_id"))
+    elif kind == "fx_chain":
         for mod in payload.get("modules") or ():
             if isinstance(mod, dict):
                 _add(mod.get("sidechain_node_id"))

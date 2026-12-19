@@ -90,6 +90,12 @@ def build_starter_graph() -> ProvenanceGraph:
         name="Evening Piano Motif",
         label="Evening Piano Motif",
     )
+    vocal_lyrics = g.create_node(
+        "text",
+        {"value": "[Chorus]\nHiljainen huone, ilta kuulee", "language": "fi", "role": "lyrics"},
+        name="",
+        label="Vocal Lyrics",
+    )
     g.create_node(
         "phrase",
         {
@@ -107,7 +113,8 @@ def build_starter_graph() -> ProvenanceGraph:
                 {"start_beat": 12, "dur_beats": 2, "pitch": 61, "velocity": 96, "syllable": "le"},
                 {"start_beat": 14, "dur_beats": 2, "pitch": 65, "velocity": 92, "syllable": "e"},
             ],
-            "lyrics_text": "[Chorus]\nHiljainen huone, ilta kuulee",
+            "lyrics_text": "",
+            "lyrics_node_id": vocal_lyrics.id,
             "language": "fi",
         },
         node_id="phrase_vocal",

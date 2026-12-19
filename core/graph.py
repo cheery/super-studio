@@ -555,6 +555,11 @@ class ProvenanceGraph:
 
         for slot, node in upstream_nodes:
             if node.kind == "phrase":
+                lyr_nid = node.payload.get("lyrics_node_id")
+                if lyr_nid and str(lyr_nid) in self._nodes:
+                    lyr_node = self._nodes[str(lyr_nid)]
+                    if lyr_node.kind == "text" and str(lyr_node.payload.get("value", "")).strip():
+                        return
                 if str(node.payload.get("lyrics_text", "")).strip():
                     return
                 if any(str(n.get("syllable", "")).strip() for n in node.payload.get("notes", [])):

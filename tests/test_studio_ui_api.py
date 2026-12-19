@@ -367,4 +367,29 @@ def test_pos06_phase2_rename_create_channel_apply_fx_and_bounce_mix(live_server)
     with urllib.request.urlopen(f"{base_url}{mix_b['audio_url']}", timeout=5) as resp:
         assert resp.read(4) == b"RIFF"
 
+    # 5) Starter `phrase_vocal` uses an unnamed linked `text` lyrics node -> naming it makes it shareable & editing marks vocal render stale!
+    vox_phrase = next(n for n in mix_b["state"]["nodes"] if n["id"] == "phrase_vocal")
+    lyr_id = vox_phrase["payload"]["lyrics_node_id"]
+    status, r_vox = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_vocal", "voice_id": "voice_vocal", "engine_id": "guide_synth"},
+    )
+    assert status == 200
+    status, lyr_named = _http_json(base_url, "PATCH", f"/api/nodes/{lyr_id}/name", {"name": "Kertosäe 1"})
+    assert status == 200
+    assert lyr_named["node"]["is_named"] is True
+    assert r_vox["node"]["id"] not in lyr_named["state"]["stale_nodes"]
+    # Editing the named lyrics text node marks the vocal realization stale automatically!
+    status, lyr_upd = _http_json(
+        base_url,
+        "PUT",
+        f"/api/nodes/{lyr_id}",
+        {"payload": {"value": "[Chorus]\nHiljainen yö, tähti syttyy", "language": "fi", "role": "lyrics"}},
+    )
+    assert status == 200
+    assert r_vox["node"]["id"] in lyr_upd["state"]["stale_nodes"]
+
+
 

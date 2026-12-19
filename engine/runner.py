@@ -114,8 +114,9 @@ class StudioRunner:
         phrase: Node,
         lyrics_node_id: str | None,
     ) -> str:
-        if lyrics_node_id is not None:
-            lyr_node = graph.get(lyrics_node_id)
+        resolved_lyr_id = lyrics_node_id or phrase.payload.get("lyrics_node_id")
+        if resolved_lyr_id is not None:
+            lyr_node = graph.get(str(resolved_lyr_id))
             if lyr_node.kind != "text":
                 raise TypeError(f"lyrics_node_id must point to a `text` node, got `{lyr_node.kind}`")
             txt = lyr_node.as_text().strip()

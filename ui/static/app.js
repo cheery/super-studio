@@ -715,6 +715,16 @@
 
   // ==================== LENS 1: COMPOSER & LYRICS ====================
 
+  function resolvePhraseLyricsText(phrase) {
+    if (!phrase) return "";
+    const nid = phrase.payload?.lyrics_node_id;
+    if (nid) {
+      const lyrNode = getNode(nid);
+      if (lyrNode && lyrNode.kind === "text") return lyrNode.payload.value || "";
+    }
+    return phrase.payload?.lyrics_text || "";
+  }
+
   function renderComposerControls() {
     const phraseSel = document.getElementById("composerPhraseSelect");
     const phrases = nodesByKind("phrase");
@@ -733,9 +743,27 @@
     const lyrEl = document.getElementById("composerLyrics");
     if (phrase) {
       immBanner.classList.toggle("hidden", !phrase.is_immutable);
-      lyrEl.disabled = phrase.is_immutable;
+      const lyrNode = phrase.payload.lyrics_node_id ? getNode(phrase.payload.lyrics_node_id) : null;
+      const lyrText = resolvePhraseLyricsText(phrase);
+      lyrEl.disabled = phrase.is_immutable || (lyrNode ? lyrNode.is_immutable : false);
       if (document.activeElement !== lyrEl) {
-        lyrEl.value = phrase.payload.lyrics_text || "";
+        lyrEl.value = lyrText;
+      }
+      const lyrBadge = document.getElementById("lyricsScopeBadge");
+      if (lyrBadge) {
+        if (lyrNode && lyrNode.is_named) {
+          lyrBadge.textContent = `🏷 ${lyrNode.name}`;
+          lyrBadge.className = "badge badge-ok";
+        } else {
+          lyrBadge.textContent = "Private";
+          lyrBadge.className = "badge badge-muted";
+        }
+      }
+      const lyrPicker = document.getElementById("lyricsSharedPicker");
+      if (lyrPicker) {
+        const namedTexts = namedNodesByKind("text").filter((t) => (t.payload.role || "") !== "key");
+        lyrPicker.innerHTML = `<option value="">Shared lyrics…</option>` +
+          namedTexts.map((t) => `<option value="${t.id}" ${t.id === phrase.payload.lyrics_node_id ? "selected" : ""}>🏷 ${t.name}</option>`).join("");
       }
       document.getElementById("phraseMetaInfo").textContent =
         `${phrase.payload.length_bars} bars · ${phrase.payload.notes.length} notes · ${phrase.id}`;
@@ -757,8 +785,9 @@
   async function updateFinnishAlignment(phrase) {
     const token = ++alignReqCounter;
     try {
+      const lyrText = resolvePhraseLyricsText(phrase);
       const rep = await api("POST", "/api/analyze/finnish", {
-        lyrics_text: phrase.payload.lyrics_text || "",
+        lyrics_text: lyrText,
         notes: phrase.payload.notes || [],
       });
       if (token !== alignReqCounter) return;
@@ -786,7 +815,7 @@
         .join("");
 
       const warnEl = document.getElementById("alignWarnings");
-      if (rep.warnings && rep.warnings.length && (phrase.payload.lyrics_text || "").trim()) {
+      if (rep.warnings && rep.warnings.length && resolvePhraseLyricsText(phrase).trim()) {
         warnEl.textContent = rep.warnings.join(" ");
         warnEl.classList.remove("hidden");
       } else {
@@ -2219,18 +2248,68 @@
     document.getElementById("composerLyrics").addEventListener("input", (e) => {
       const phrase = getNode(state.selectedPhraseId);
       if (!phrase || phrase.is_immutable) return;
-      phrase.payload.lyrics_text = e.target.value;
-      updateFinnishAlignment(phrase);
-      scheduleNodeSave(phrase.id, phrase.payload, 220);
+      const lyrNode = phrase.payload.lyrics_node_id ? getNode(phrase.payload.lyrics_node_id) : null;
+      if (lyrNode && lyrNode.is_editable) {
+        lyrNode.payload.value = e.target.value;
+        updateFinnishAlignment(phrase);
+        scheduleNodeSave(lyrNode.id, lyrNode.payload, 220);
+      } else {
+        phrase.payload.lyrics_text = e.target.value;
+        updateFinnishAlignment(phrase);
+        scheduleNodeSave(phrase.id, phrase.payload, 220);
+      }
+    });
+
+    document.getElementById("btnNameLyrics").addEventListener("click", async () => {
+      await flushAllPendingSaves();
+      const phrase = getNode(state.selectedPhraseId);
+      if (!phrase) return;
+      let lyrId = phrase.payload.lyrics_node_id;
+      if (!lyrId || !getNode(lyrId)) {
+        // Lazily promote inline lyrics_text into a `text` node attached to this phrase
+        const created = await api("POST", "/api/nodes", {
+          kind: "text",
+          name: "",
+          label: `${phrase.payload.name} Lyrics`,
+          payload: { value: phrase.payload.lyrics_text || "", language: phrase.payload.language || "fi", role: "lyrics" },
+        });
+        lyrId = created.node.id;
+        const p = structuredClone(phrase.payload);
+        p.lyrics_node_id = lyrId;
+        p.lyrics_text = "";
+        const upd = await api("PUT", `/api/nodes/${encodeURIComponent(phrase.id)}`, { payload: p });
+        applyServerState(upd.state);
+      }
+      await promptRenameNode(lyrId, "Mikä tämä sanoitus on? (esim. Kertosäe 1)");
+    });
+
+    document.getElementById("lyricsSharedPicker").addEventListener("change", async (e) => {
+      const lyrId = e.target.value;
+      const phrase = getNode(state.selectedPhraseId);
+      if (!lyrId || !phrase || phrase.is_immutable) return;
+      await flushAllPendingSaves();
+      const p = structuredClone(phrase.payload);
+      p.lyrics_node_id = lyrId;
+      p.lyrics_text = "";
+      const upd = await api("PUT", `/api/nodes/${encodeURIComponent(phrase.id)}`, { payload: p });
+      applyServerState(upd.state);
+      showToast(`Linked phrase to shared lyrics: ${getNode(lyrId)?.name || lyrId}`);
     });
 
     document.getElementById("btnNewPhrase").addEventListener("click", async () => {
       await flushAllPendingSaves();
       const n = nodesByKind("phrase").length + 1;
+      const lyr = await api("POST", "/api/nodes", {
+        kind: "text",
+        name: "",
+        label: `Phrase ${n} Lyrics`,
+        payload: { value: "", language: "fi", role: "lyrics" },
+      });
       const res = await api("POST", "/api/nodes", {
         kind: "phrase",
+        name: `Phrase ${n}`,
         label: `Phrase ${n}`,
-        payload: { name: `Phrase ${n}`, length_bars: 4, notes: [], lyrics_text: "", language: "fi" },
+        payload: { name: `Phrase ${n}`, length_bars: 4, notes: [], lyrics_text: "", lyrics_node_id: lyr.node.id, language: "fi" },
       });
       state.selectedPhraseId = res.node.id;
       applyServerState(res.state);

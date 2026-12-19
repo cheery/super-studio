@@ -88,6 +88,11 @@
             <span>Finnish Lyrics &amp; Syllable Guard</span>
             <span class="badge" id="alignBadge">–</span>
           </div>
+          <div class="palette-controls" style="gap:6px;flex-wrap:wrap">
+            <span class="badge badge-muted" id="lyricsScopeBadge">Private</span>
+            <button class="btn btn-sm" id="btnNameLyrics" title="Name & share these lyrics ('Mikä tämä sanoitus on?')">🏷 Name / Share</button>
+            <select id="lyricsSharedPicker" title="Link phrase to a shared named lyrics node" style="flex:1;min-width:110px"></select>
+          </div>
           <textarea id="composerLyrics" rows="6" placeholder="[Chorus]&#10;Kirjoita suomenkieliset lyriikat tähän..."></textarea>
           <div class="align-warnings hidden" id="alignWarnings"></div>
           <div class="ipa-box">
