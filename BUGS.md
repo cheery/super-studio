@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-012: Dragging a fader, pan, send, or FX slider drops grip mid-drag after ~140 ms
+- **Status:** fixed (2026-12-19)
+- **Symptom:** Holding and dragging any slider/fader (`<input type="range">`) in Mixer or FX Rack spontaneously releases the drag after ~140 ms.
+- **Root cause:** `flushNodeSave()` returned from the debounced `140 ms` autosave and called `renderAll({ preserveFocus: true })`, which skipped rebuilding `#voiceEditorBody` and `#nodeInspector` but STILL called `renderMixer()` (and `renderTracksLens()` / `renderComposerControls()`), wiping `innerHTML` and destroying the `<input type="range">` element right under the active mouse drag. Fixed by tracking `state.isDraggingControl` across `pointerdown`/`mousedown` on any `<input type="range">` (and checking `editingInMixer` / `editingInTracks` inside `renderAll({ preserveFocus: true })`), deferring DOM re-renders until `pointerup`/`mouseup`/`pointercancel`.
+- **Verification:** `node --check ui/static/app.js` OK, `pytest -q tests` (`74 passed`), and `tools/gate.py` 7/7 green.
+
 ### BUG-011: Changing Seed in Composer mutated a single shared `#project.seed` node, turning every realization in the project `STALE`
 - **Status:** fixed (2026-12-19)
 - **Symptom:** Changing the Seed number in Composer to reroll one vocal or instrument take invalidated every other rendered realization in the entire project.

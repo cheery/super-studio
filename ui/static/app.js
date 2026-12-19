@@ -19,6 +19,8 @@
     showUnnamedNodes: false,
     lastAlignment: null,
     pendingSaves: new Map(), // nodeId -> { timer, payload }
+    isDraggingControl: false,
+    deferredRenderAfterDrag: false,
     dragGraph: null,
     dragClip: null,
     tracksView: {
@@ -2945,7 +2947,7 @@
           <input class="v-fader" id="masterFader" type="range" min="-18" max="6" step="0.5" value="${mGain}" />
         </div>
         <div class="strip-param-row" style="justify-content:center">
-          <span>${mGain.toFixed(1)} dB</span>
+          <span id="masterGainDbLabel">${mGain.toFixed(1)} dB</span>
           ${mGainNode ? `<button class="icon-btn ${mGainNode.is_named ? "named" : ""}" data-name-node="${mGainNode.id}" title="Name/share board gain">🏷</button>` : ""}
         </div>
         ${buildStripSendsHtml(activeBoard, allSendTargets)}
@@ -2956,6 +2958,8 @@
         renderMixer();
       });
       mStrip.querySelector("#masterFader").addEventListener("input", (e) => {
+        const lbl = mStrip.querySelector("#masterGainDbLabel");
+        if (lbl) lbl.textContent = `${Number(e.target.value).toFixed(1)} dB`;
         updateDecimalNodeOrField(activeBoard, "gain_node_id", "gain_db", e.target.value);
         audioMixer.syncAllLiveParams();
       });
@@ -3110,15 +3114,24 @@
   function renderAll(opts = {}) {
     if (!state.data) return;
     renderTopbar();
+    // BUG-012 fix: never destroy DOM sliders/faders/knobs while the user is actively dragging a control!
+    if (opts.preserveFocus && state.isDraggingControl) {
+      state.deferredRenderAfterDrag = true;
+      return;
+    }
     const activeEl = document.activeElement;
-    const editingInVoices = opts.preserveFocus && activeEl && document.getElementById("voiceEditorBody")?.contains(activeEl);
-    const editingInInspector = opts.preserveFocus && activeEl && document.getElementById("nodeInspector")?.contains(activeEl);
+    const isInteractiveFocus = activeEl && ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName);
+    const editingInVoices = opts.preserveFocus && isInteractiveFocus && document.getElementById("voiceEditorBody")?.contains(activeEl);
+    const editingInInspector = opts.preserveFocus && isInteractiveFocus && document.getElementById("nodeInspector")?.contains(activeEl);
+    const editingInMixer = opts.preserveFocus && isInteractiveFocus && document.getElementById("lens-mixer")?.contains(activeEl);
+    const editingInTracks = opts.preserveFocus && isInteractiveFocus && document.getElementById("lens-tracks")?.contains(activeEl);
+    const editingInComposer = opts.preserveFocus && isInteractiveFocus && document.getElementById("lens-composer")?.contains(activeEl);
 
-    if (state.activeLens === "composer") renderComposerControls();
+    if (state.activeLens === "composer" && !editingInComposer) renderComposerControls();
     if (state.activeLens === "voices" && !editingInVoices) renderVoicesLens();
-    if (state.activeLens === "tracks") renderTracksLens();
+    if (state.activeLens === "tracks" && !editingInTracks) renderTracksLens();
     if (state.activeLens === "graph" && !editingInInspector) renderProvenanceGraph();
-    if (state.activeLens === "mixer") renderMixer();
+    if (state.activeLens === "mixer" && !editingInMixer) renderMixer();
   }
 
   async function switchLens(lens) {
@@ -3684,6 +3697,31 @@
         if (e.key === "5") switchLens("graph");
       }
     });
+
+    // BUG-012 fix: track active slider/fader drags globally so debounced autosaves never destroy the control mid-drag
+    const beginControlDrag = (e) => {
+      if (e.target?.tagName === "INPUT" && e.target.type === "range") {
+        state.isDraggingControl = true;
+      }
+    };
+    const endControlDrag = () => {
+      if (!state.isDraggingControl) return;
+      state.isDraggingControl = false;
+      if (state.deferredRenderAfterDrag) {
+        state.deferredRenderAfterDrag = false;
+        // Wait for any trailing debounced save to finish before syncing DOM cleanly
+        setTimeout(() => {
+          if (!state.isDraggingControl && state.pendingSaves.size === 0) {
+            renderAll({ preserveFocus: true });
+          }
+        }, 180);
+      }
+    };
+    document.addEventListener("pointerdown", beginControlDrag, true);
+    document.addEventListener("mousedown", beginControlDrag, true);
+    window.addEventListener("pointerup", endControlDrag);
+    window.addEventListener("mouseup", endControlDrag);
+    window.addEventListener("pointercancel", endControlDrag);
 
     // Global 1-click handler for EVERY clickable `↻ STALE` badge across all lenses
     document.addEventListener("click", (e) => {
