@@ -103,3 +103,51 @@ def test_dual_lora_detection_and_non_compounding_scale(tmp_path: Path) -> None:
     assert unload_lyric_encoder_lora(dit) is True
     assert isinstance(dit.model.encoder.lyric_encoder, FakeBase)
     assert unload_lyric_encoder_lora(dit) is False
+
+
+def test_training_dataset_finnish_discovery_and_epoch_ratio(tmp_path: Path) -> None:
+    from engine.training.dataset import (
+        build_stage5_vocal_epoch_indices,
+        classify_slakh_program,
+        discover_stage5_finnish_vocal_pairs,
+        instrument_family,
+    )
+
+    fi_root = tmp_path / "finnish_vocal_hq"
+    fi_root.mkdir()
+    lines = []
+    idx = 0
+    for src, sr, n_spks in (("common_voice", 48000, 5), ("eurospeech", 24000, 5), ("css10", 22050, 1)):
+        for spk_i in range(n_spks):
+            for u_i in range(8 if n_spks == 1 else 6):
+                idx += 1
+                wav_p = fi_root / f"{src}_{spk_i}_{u_i}.wav"
+                wav_p.write_bytes(b"RIFF")
+                lines.append(
+                    json.dumps(
+                        {
+                            "id": f"{src}_{idx}",
+                            "wav_path": str(wav_p),
+                            "text": f"Yöhön lentää pieni lintu testi {idx}",
+                            "duration_sec": 5.5,
+                            "sample_rate": sr,
+                            "rolloff95_hz": 7200.0,
+                            "speaker_id": f"{src}_spk_{spk_i}",
+                            "gender": "male" if (spk_i % 2 == 0) else "female",
+                            "source": src,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+    (fi_root / "manifest.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    tr, va = discover_stage5_finnish_vocal_pairs(fi_root, max_train_pairs=40, seed=42)
+    assert len(tr) > 25 and len(va) >= 1
+    assert all(instrument_family(p.instrument_code) == "finnish_vocal" for p in tr + va)
+
+    codes = [p.instrument_code for p in tr] + ["voc_en"] * 12 + ["voc_de"] * 12
+    ep = build_stage5_vocal_epoch_indices(codes, epoch_size=100, fi_ratio=0.68, seed=7)
+    assert len(ep) == 100
+    assert sum(1 for i in ep if instrument_family(codes[i]) == "finnish_vocal") == 68
+    assert classify_slakh_program(0, is_drum=False) is not None
+    assert classify_slakh_program(0, is_drum=True) is None
