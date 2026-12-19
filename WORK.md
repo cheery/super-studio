@@ -4,16 +4,12 @@
 
 ## Now (WIP Limit: 1)
 
-### WRK-002: Finnish Syllabifier, IPA G2P & Auto Key-Detector (`engine/finnish.py`)
-- **Because:** `piano.daw` failed silently because 28 Finnish syllables were crammed onto 16 notes and project key stayed `C` on a `C#` melody; both Stage 5 and future SVS need deterministic Finnish syllabification, IPA phonemes, and key detection from MIDI notes.
-- **Spec:** `specs/002-finnish-g2p-key.md` *(to write before coding)*
-- **Postcondition:** Deterministic rule-based Finnish syllabifier + IPA G2P (preserving vowel/geminate length & `ä/ö/y`) + Krumhansl/pitch-class key detector passing worked examples (including `piano.daw` → `C# major` and *Katkarapukonsertto* tongue-twisters).
+### WRK-003: Engine Protocol + ACE-Step Stage 5 / 2B Turbo Bridge (`engine/acestep_bridge.py`)
+- **Because:** Before Modal budget refreshes for SVS 2.0 training (~1 month), `super-studio` must already render real music immediately using our existing local `~/super-studio-loras` (`henrituhola/super-studio-loras`) weights via a clean engine interface, and connect cleanly to DAG nodes (including named DAG tags like `project.bpm` / `project.key`).
+- **Spec:** `specs/003-engine-protocol-and-dag-tags.md` *(to write before coding)*
+- **Postcondition:** `Realization` nodes render cleanly through a pluggable `AudioEngine` protocol with smart defaults (`[Chorus]` for singing, 32 steps, `decoder_scale=0.82`, `lyric_lora_scale=1.0`, instrument LoRA for non-vocals), pre-render Finnish syllable/key checks, and exact DAG provenance capture.
 
 ## Next (Ordered Next-Generation Roadmap)
-
-### WRK-003: Engine Protocol + ACE-Step Stage 5 / 2B Turbo Bridge (`engine/acestep_bridge.py`)
-- **Because:** Before Modal budget refreshes for SVS 2.0 training (~1 month), `super-studio` must already render real music immediately using our existing local `~/daw/loras/stage5_fi_vocal_xl` and `stage2_turbo_super` weights via a clean engine interface.
-- **Postcondition:** `Realization` nodes render cleanly through a pluggable `AudioEngine` protocol with smart defaults (`[Chorus]` for singing, 32 steps, `decoder_scale=0.82`, `lyric_lora_scale=1.0`, instrument LoRA for non-vocals) and exact provenance capture.
 
 ### WRK-004: 3-Lens Studio UI Prototype (`ui/` — Composer Canvas, Provenance Graph, Mixer + Bottom FX Rack)
 - **Because:** A giant tracklist dominates composing and hides recipes; separating the Composer/Lyrics canvas, interactive Provenance Graph, and Mixer (clean Channel Strips + horizontal WebAudio/DSP FX Rack) directly solves DAW 1.0's UX failures.
@@ -33,6 +29,11 @@
 - **Postcondition:** Single-instrument stem engine renders piano/bass/strings/guitar in `< 3 s` with chroma fidelity `> 0.90` and fits concurrently in memory alongside SVS.
 
 ## Done
+
+### WRK-002: Finnish Syllabifier, IPA G2P & Auto Key-Detector (`engine/finnish.py`)
+- **Because:** `piano.daw` failed silently because 28 Finnish syllables were crammed onto 16 notes and project key stayed `C` on a `C#` melody; both Stage 5 and future SVS need deterministic Finnish syllabification, IPA phonemes, and key detection from MIDI notes.
+- **Spec:** `specs/002-finnish-g2p-key.md`
+- **Postcondition:** Pure-stdlib `engine/finnish.py` implements Finnish syllabification (long vowels, closing vs. initial-only opening diphthongs, hiatus, hyphens/apostrophes), IPA G2P (`ä/ö/y`, length `ː`, geminates, `ng/nk` velar assimilation), syllable-to-note overflow guard, and duration-weighted Krumhansl-Schmuckler key detection (`piano.daw` → `C# major`, `in_scale_ratio=1.0`; `42 passed in 0.12s`, `tools/gate.py` green).
 
 ### WRK-001: Implement pure Python Provenance-First Extensible DAG in `core/`
 - **Because:** In `~/daw` v1, forcing every musical idea into `Track -> Clip -> Take` with bolt-on read-only provenance caused silent note loss, hidden lyrics (`piano.daw`), and required ad-hoc Python scripts to upgrade songs to Stage 5.

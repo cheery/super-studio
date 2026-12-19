@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-19 — Session 003: Ship `WRK-002` Finnish Syllabifier, IPA G2P & Key Detector (`engine/finnish.py`)
+
+### Decisions
+
+- **DEC-006**: Keep `engine/finnish.py` pure Python stdlib (rule-based Finnish phonology + duration-weighted Krumhansl-Schmuckler key profiles) rather than pulling heavy external G2P binaries (`espeak-ng` / `phonemizer`).
+  - **Why:** Finnish orthography-to-phoneme rules are ~99% regular (long vowels, geminates, initial-only `ie/uo/yö` opening diphthongs, `ng -> ŋː`, `nk -> ŋk`, `v -> ʋ`), so pure stdlib runs in `< 1 ms` with zero OS/system binary fragility across both local Arc XPU studio and Modal training containers.
+  - **Rejected:** Requiring `espeak-ng` C libraries in `engine/` (brittle cross-platform install, loses syllable-aligned velar assimilation, and breaks sub-second offline tests).
+  - **Reversibility:** High (an optional compound-word lexicon or neural aligner in `WRK-005` can layer on top without changing function signatures).
+
+### Kaizen
+
+- **Learned:** Separating Finnish opening diphthongs (`ie, uo, yö`, valid only in the initial syllable) from closing diphthongs (`ai..öy`) accurately splits both `yö-hön`/`huo-ne` and non-initial hiatus forms like `pil-vi-en` and `kuo-ri-äy-ri-äi-nen` in one pass. On the real 30-note `piano.daw` melody, duration-weighted Krumhansl-Kessler + diatonic coverage cleanly picks `C# major` (`in_scale_ratio = 1.0`).
+- **Mistakes & mechanism:** Initial manual syllable count in `test_pos04` miscounted 25 syllables as 27; letting `pytest` verify the exact syllabified output caught it immediately (`42 passed in 0.12s`).
+- **Next:** Draft `specs/003-engine-protocol-and-dag-tags.md` incorporating the founder's **Named DAG Tags** idea (e.g. `project.bpm -> node_id`, `project.key -> node_id` so the DAG itself defines all project settings) and implement `WRK-003` (`AudioEngine` protocol + ACE-Step Stage 5 / 2B Turbo bridge).
+
 ## 2026-12-19 — Session 002: Ship `WRK-001` Extensible Immutable-Derivation & Thaw DAG (`core/`)
 
 ### Decisions
