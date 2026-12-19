@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import Any, Callable
 
 from .errors import PayloadValidationError, UnknownNodeKindError
-from .hashing import canonical_decimal_str, canonicalize_value
+from .hashing import canonical_decimal_str, normalize_json_value
 
 NormalizerFn = Callable[[Any], dict[str, Any]]
 
@@ -161,7 +161,7 @@ def _normalize_voice(payload: Any) -> dict[str, Any]:
         "caption": caption,
         "engine_id": engine_id,
         "model_ref": model_ref,
-        "default_params": canonicalize_value(default_params),
+        "default_params": normalize_json_value(default_params),
     }
     if d.get("timbre_ref_sha") is not None:
         out["timbre_ref_sha"] = _require_str("voice", "timbre_ref_sha", d["timbre_ref_sha"], allow_empty=True)
@@ -186,7 +186,7 @@ def _normalize_realization(payload: Any) -> dict[str, Any]:
         "sample_rate": sample_rate,
         "duration_sec": duration_sec,
         "section_name": section_name,
-        "metrics": canonicalize_value(metrics),
+        "metrics": normalize_json_value(metrics),
     }
 
 
@@ -220,9 +220,9 @@ def _normalize_mix_channel(payload: Any) -> dict[str, Any]:
         "pan": pan,
         "mute": mute,
         "solo": solo,
-        "fx": canonicalize_value(fx),
+        "fx": normalize_json_value(fx),
         "sends": sends,
-        "placements": canonicalize_value(placements),
+        "placements": normalize_json_value(placements),
     }
 
 
@@ -242,7 +242,7 @@ def _normalize_mix_chain(payload: Any) -> dict[str, Any]:
         "master_gain_db": master_gain_db,
         "target_lufs": target_lufs,
         "channel_ids": list(channel_ids),
-        "master_fx": canonicalize_value(master_fx),
+        "master_fx": normalize_json_value(master_fx),
     }
 
 

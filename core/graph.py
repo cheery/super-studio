@@ -25,7 +25,7 @@ from .errors import (
     InvalidThawError,
     MissingNodeError,
 )
-from .hashing import canonicalize_value
+from .hashing import normalize_json_value
 from .kinds import NodeKindRegistry, default_kind_registry
 from .models import (
     Derivation,
@@ -148,7 +148,7 @@ class ProvenanceGraph:
         """Look up an existing idempotent derived node matching `(command, inputs, output_key, params)`."""
         norm_inputs = normalize_inputs(inputs)
         resolved_hashes = self._resolve_input_hashes(norm_inputs)
-        norm_params = canonicalize_value(dict(params or {}))
+        norm_params = normalize_json_value(dict(params or {}))
         rec_hash = compute_recipe_hash(command, resolved_hashes, output_key, norm_params)
         return self._find_idempotent_match(command, norm_inputs, output_key, rec_hash)
 
@@ -425,7 +425,7 @@ class ProvenanceGraph:
             self._assert_no_cycle(node_id.strip(), all_upstream)
 
         resolved_hashes = self._resolve_input_hashes(norm_inputs)
-        norm_params = canonicalize_value(dict(params or {}))
+        norm_params = normalize_json_value(dict(params or {}))
         norm_payload = self._registry.validate_and_normalize(kind, payload)
         self._validate_vocal_lyrics_contract(kind, norm_inputs)
 
@@ -489,7 +489,7 @@ class ProvenanceGraph:
             self._assert_no_cycle(explicit_id.strip(), all_upstream)
 
         resolved_hashes = self._resolve_input_hashes(norm_inputs)
-        norm_params = canonicalize_value(dict(params or {}))
+        norm_params = normalize_json_value(dict(params or {}))
         inv_hash = compute_invocation_hash(command, resolved_hashes, norm_params)
 
         # Phase 1: Validate every output before mutating anything

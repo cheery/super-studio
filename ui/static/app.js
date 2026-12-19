@@ -19,10 +19,12 @@
       beatWidth: 52,
       keyWidth: 46,
       selectedNoteIdx: -1,
+      playheadBeat: null,
       dragMode: null, // "move" | "resize"
       dragNoteIdx: -1,
       dragStartX: 0,
       dragStartY: 0,
+      lastAuditionPitch: null,
       origNote: null,
     },
   };
@@ -319,6 +321,148 @@
 
   const audioMixer = new WebAudioMixer();
 
+  // ==================== INSTANT COMPOSER MELODY PLAYER (SPACEBAR) ====================
+
+  class PhraseSynthPlayer {
+    constructor() {
+      this.ctx = null;
+      this.playing = false;
+      this.activeOscs = [];
+      this.rafId = null;
+      this.stopTimer = null;
+    }
+
+    ensureContext() {
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        this.ctx = new AudioCtx();
+      }
+      if (this.ctx.state === "suspended") this.ctx.resume();
+    }
+
+    midiToHz(pitch) {
+      return 440 * Math.pow(2, (Number(pitch) - 69) / 12);
+    }
+
+    scheduleNote(pitch, startAt, durSec, velocity = 96) {
+      const freq = this.midiToHz(pitch);
+      const gainLevel = Math.max(0.05, Math.min(1, Number(velocity) / 127)) * 0.22;
+      const env = this.ctx.createGain();
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(Math.min(6000, freq * 5.5), startAt);
+
+      const atk = Math.min(0.018, durSec * 0.2);
+      const rel = Math.min(0.09, durSec * 0.35);
+      const endAt = startAt + Math.max(0.05, durSec);
+
+      env.gain.setValueAtTime(0.0001, startAt);
+      env.gain.linearRampToValueAtTime(gainLevel, startAt + atk);
+      env.gain.setValueAtTime(gainLevel * 0.85, Math.max(startAt + atk, endAt - rel));
+      env.gain.exponentialRampToValueAtTime(0.0001, endAt + 0.04);
+
+      filter.connect(env);
+      env.connect(this.ctx.destination);
+
+      const harmonics = [
+        [1, 1.0],
+        [2, 0.38],
+        [3, 0.16],
+      ];
+      for (const [mult, weight] of harmonics) {
+        const osc = this.ctx.createOscillator();
+        const hGain = this.ctx.createGain();
+        osc.type = mult === 1 ? "triangle" : "sine";
+        osc.frequency.setValueAtTime(freq * mult, startAt);
+        hGain.gain.setValueAtTime(weight * 0.65, startAt);
+        osc.connect(hGain);
+        hGain.connect(filter);
+        osc.start(startAt);
+        osc.stop(endAt + 0.06);
+        this.activeOscs.push(osc);
+      }
+    }
+
+    previewNote(pitch, durSec = 0.2) {
+      try {
+        this.ensureContext();
+        this.scheduleNote(pitch, this.ctx.currentTime + 0.005, durSec, 92);
+      } catch (_) {}
+    }
+
+    playPhrase(phrase, bpm) {
+      this.stop();
+      if (!phrase) return;
+      const notes = phrase.payload.notes || [];
+      if (notes.length === 0) {
+        showToast("Phrase has no notes yet — click on the piano roll to add notes!");
+        return;
+      }
+      this.ensureContext();
+      const safeBpm = Math.max(30, Number(bpm || 120));
+      const secPerBeat = 60 / safeBpm;
+      const startAt = this.ctx.currentTime + 0.03;
+
+      let maxBeat = Math.max(4, Number(phrase.payload.length_bars || 4) * 4);
+      for (const n of notes) {
+        const sb = Number(n.start_beat);
+        const db = Math.max(0.1, Number(n.dur_beats));
+        maxBeat = Math.max(maxBeat, sb + db);
+        this.scheduleNote(n.pitch, startAt + sb * secPerBeat, db * secPerBeat, n.velocity ?? 96);
+      }
+
+      this.playing = true;
+      updateMelodyPlayButton();
+
+      const totalSec = maxBeat * secPerBeat;
+      const tick = () => {
+        if (!this.playing) return;
+        const elapsed = this.ctx.currentTime - startAt;
+        if (elapsed >= totalSec) {
+          this.stop();
+          return;
+        }
+        state.pianoRoll.playheadBeat = Math.max(0, elapsed / secPerBeat);
+        drawPianoRoll();
+        this.rafId = requestAnimationFrame(tick);
+      };
+      this.rafId = requestAnimationFrame(tick);
+      this.stopTimer = setTimeout(() => this.stop(), Math.ceil((totalSec + 0.15) * 1000));
+    }
+
+    stop() {
+      cancelAnimationFrame(this.rafId);
+      clearTimeout(this.stopTimer);
+      for (const osc of this.activeOscs) {
+        try { osc.stop(); } catch (_) {}
+      }
+      this.activeOscs = [];
+      this.playing = false;
+      state.pianoRoll.playheadBeat = null;
+      updateMelodyPlayButton();
+      drawPianoRoll();
+    }
+  }
+
+  const melodyPlayer = new PhraseSynthPlayer();
+
+  function updateMelodyPlayButton() {
+    const btn = document.getElementById("btnPlayMelody");
+    if (!btn) return;
+    btn.textContent = melodyPlayer.playing ? "■ Stop Melody (Space)" : "▶ Play Melody (Space)";
+  }
+
+  function toggleComposerMelody() {
+    if (melodyPlayer.playing) {
+      melodyPlayer.stop();
+      return;
+    }
+    const phrase = getNode(state.selectedPhraseId);
+    const bpmNode = getTagNode("project.bpm");
+    const bpm = bpmNode ? Number(bpmNode.payload.value) : 120;
+    melodyPlayer.playPhrase(phrase, bpm);
+  }
+
   // ==================== STATE SYNC & TOPBAR ====================
 
   function applyServerState(newState) {
@@ -541,6 +685,18 @@
         ctx.fillText(syl, x + 4, y + 11);
       }
     });
+
+    // Draw live Spacebar melody playhead
+    if (pr.playheadBeat !== null && pr.playheadBeat >= 0) {
+      const px = pr.keyWidth + pr.playheadBeat * pr.beatWidth;
+      ctx.strokeStyle = "#22d3ee";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(px, 0);
+      ctx.lineTo(px, canvas.height);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
   }
 
   function setupPianoRollEvents() {
@@ -602,12 +758,13 @@
         return;
       }
 
-      // Click empty lane -> add 1-beat note quantized to 0.5 beat
+      // Click empty lane -> add 1-beat note quantized to 0.5 beat + audition pitch
       const beat = Math.max(0, Math.floor(((mx - pr.keyWidth) / pr.beatWidth) * 2) / 2);
       const pitch = Math.max(pr.minPitch, Math.min(pr.maxPitch, pr.maxPitch - Math.floor((my - 24) / pr.rowHeight)));
       phrase.payload.notes.push({ start_beat: String(beat), dur_beats: "1", pitch, velocity: 96 });
       phrase.payload.notes.sort((a, b) => Number(a.start_beat) - Number(b.start_beat));
       pr.selectedNoteIdx = phrase.payload.notes.findIndex((n) => Number(n.start_beat) === beat && n.pitch === pitch);
+      melodyPlayer.previewNote(pitch, 0.22);
       drawPianoRoll();
       updateFinnishAlignment(phrase);
       scheduleNodeSave(phrase.id, phrase.payload);
@@ -628,8 +785,12 @@
         note.dur_beats = String(Math.max(0.5, Number(pr.origNote.dur_beats) + dBeats));
       } else {
         const dPitch = -Math.round((my - pr.dragStartY) / pr.rowHeight);
+        const newPitch = Math.max(pr.minPitch, Math.min(pr.maxPitch, Number(pr.origNote.pitch) + dPitch));
+        if (newPitch !== note.pitch) {
+          melodyPlayer.previewNote(newPitch, 0.16);
+        }
         note.start_beat = String(Math.max(0, Number(pr.origNote.start_beat) + dBeats));
-        note.pitch = Math.max(pr.minPitch, Math.min(pr.maxPitch, Number(pr.origNote.pitch) + dPitch));
+        note.pitch = newPitch;
       }
       drawPianoRoll();
     });
@@ -1131,7 +1292,12 @@
     const matchingChannel = nodesByKind("mix_channel").find(
       (c) => (voice.payload.role === "vocal") === c.payload.name.toLowerCase().includes("vocal")
     );
-    showToast(engineId === "guide_synth" ? "Rendering instant guide preview…" : "Rendering with ACE-Step (may take 10–30s on XPU)…", 5000);
+    const aceBtn = document.getElementById("btnRenderAceStep");
+    const guideBtn = document.getElementById("btnPreviewGuide");
+    if (aceBtn) aceBtn.disabled = true;
+    if (guideBtn) guideBtn.disabled = true;
+    if (engineId === "acestep" && aceBtn) aceBtn.textContent = "⏳ Rendering ACE-Step…";
+    showToast(engineId === "guide_synth" ? "Rendering instant guide preview…" : "Rendering with ACE-Step (cold load ~25s, warm ~5–15s on XPU)…", 6000);
     try {
       const res = await api("POST", "/api/commands/render", {
         phrase_id: phrase.id,
@@ -1145,7 +1311,15 @@
       const warnTxt = res.warnings?.length ? ` · ⚠ ${res.warnings[0]}` : "";
       showToast(`Rendered ${res.node.id}${hitTxt}${warnTxt}`, 4000);
     } catch (err) {
-      showToast(err.message, 4500);
+      const bar = document.getElementById("renderResultBar");
+      if (bar) bar.innerHTML = `<span class="badge badge-err">Render failed</span> <span>${err.message}</span>`;
+      showToast(`Render error: ${err.message}`, 6000);
+    } finally {
+      if (aceBtn) {
+        aceBtn.disabled = false;
+        aceBtn.textContent = "✦ Render ACE-Step";
+      }
+      if (guideBtn) guideBtn.disabled = false;
     }
   }
 
@@ -1226,6 +1400,7 @@
       showToast(`Thawed editable phrase: ${res.node.id}`);
     });
 
+    document.getElementById("btnPlayMelody").addEventListener("click", toggleComposerMelody);
     document.getElementById("btnPreviewGuide").addEventListener("click", () => runRender("guide_synth"));
     document.getElementById("btnRenderAceStep").addEventListener("click", () => runRender("acestep"));
 
@@ -1272,12 +1447,23 @@
     });
 
     window.addEventListener("keydown", (e) => {
+      const inEditableField = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+        if (inEditableField) return;
         e.preventDefault();
         if (e.shiftKey) document.getElementById("btnRedo").click();
         else document.getElementById("btnUndo").click();
-      } else if (!["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+      } else if (!inEditableField) {
+        if (e.code === "Space") {
+          e.preventDefault();
+          if (state.activeLens === "composer") {
+            toggleComposerMelody();
+          } else {
+            if (audioMixer.playing) audioMixer.stop();
+            else audioMixer.playAllChannels();
+          }
+          return;
+        }
         if (e.key === "1") switchLens("composer");
         if (e.key === "2") switchLens("graph");
         if (e.key === "3") switchLens("mixer");

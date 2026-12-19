@@ -51,6 +51,41 @@ def canonical_decimal_str(value: Decimal | int | float | str) -> str:
     return format(d, "f")
 
 
+def normalize_json_value(value: Any) -> Any:
+    """Recursively normalize arbitrary payload/param data into clean, JSON-native Python values.
+
+    Preserves native ints/floats/strings/booleans/lists/dicts for ergonomics (never leaking
+    internal hashing tags like `{"__type__": "decimal"}` into stored payloads), rejects
+    non-finite floats/Decimals, and automatically unwraps any legacy tagged decimal dicts.
+    """
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise PayloadValidationError(f"Non-finite float is not allowed: {value!r}")
+        return float(canonical_decimal_str(value))
+    if isinstance(value, Decimal):
+        s = canonical_decimal_str(value)
+        return float(s) if "." in s else int(s)
+    if isinstance(value, (list, tuple)):
+        return [normalize_json_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        items = [normalize_json_value(item) for item in value]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+    if isinstance(value, dict):
+        # Self-heal any legacy serialized `{"__type__": "decimal", "value": "..."}` dicts
+        if set(value.keys()) == {"__type__", "value"} and value.get("__type__") == "decimal":
+            s = canonical_decimal_str(value["value"])
+            return float(s) if "." in s else int(s)
+        out: dict[str, Any] = {}
+        for k in sorted(value.keys()):
+            if not isinstance(k, str):
+                raise PayloadValidationError(f"Dictionary keys must be strings, got {type(k).__name__}")
+            out[k] = normalize_json_value(value[k])
+        return out
+    raise PayloadValidationError(f"Unsupported value type in JSON payload: {type(value).__name__}")
+
+
 def canonicalize_value(value: Any) -> Any:
     """Recursively convert Python values into deterministic JSON-serializable structures."""
     if value is None or isinstance(value, (bool, int, str)):

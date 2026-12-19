@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Mapping, Sequence
 
-from .hashing import canonicalize_value, sha256_hex
+from .hashing import canonicalize_value, normalize_json_value, sha256_hex
 
 
 def normalize_inputs(inputs: Mapping[str, str | Sequence[str]]) -> dict[str, tuple[str, ...]]:
@@ -100,7 +100,7 @@ class Derivation:
             command=str(data["command"]),
             inputs=normalize_inputs(data.get("inputs") or {}),
             output_key=str(data.get("output_key", "out")),
-            params=canonicalize_value(dict(data.get("params") or {})),
+            params=normalize_json_value(dict(data.get("params") or {})),
             recipe_hash=str(data["recipe_hash"]),
             invocation_hash=str(data["invocation_hash"]),
         )

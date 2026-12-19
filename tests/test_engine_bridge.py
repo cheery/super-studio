@@ -312,3 +312,58 @@ def test_neg02_empty_vocal_lyrics_rejected_before_engine_call(tmp_path: Path) ->
     with pytest.raises(EmptyLyricsError):
         runner.render_realization(g, p.id, v.id)
     assert engine.calls == 0
+
+
+# ---------------------------------------------------------------------------
+# BUG-001 Regression: Voice float `default_params` + legacy tagged decimal self-healing
+# ---------------------------------------------------------------------------
+
+
+def test_bug001_regression_voice_float_default_params_through_runner(tmp_path: Path) -> None:
+    pack = tmp_path / "super-studio-loras"
+    _make_fake_lora_pack(pack)
+
+    def fake_executor(job: dict) -> dict:
+        shutil.copy2(job["guide_audio_path"], job["output_path"])
+        return {"ok": True, "output_path": job["output_path"], "warm_hit": False, "gen_sec": 0.1, "device": "xpu"}
+
+    g = ProvenanceGraph()
+    store = AudioBlobStore(tmp_path / "audio")
+    acestep = AceStepEngine(search_roots=[pack], allow_download=False, executor=fake_executor)
+    runner = StudioRunner(store, engines={"acestep": acestep})
+
+    p = g.create_node(
+        "phrase",
+        {
+            "name": "vox",
+            "length_bars": 2,
+            "notes": [{"start_beat": 0, "dur_beats": 1, "pitch": 61, "velocity": 96}],
+            "lyrics_text": "Hiljainen",
+        },
+        node_id="p_vox",
+    )
+    v = g.create_node(
+        "voice",
+        {
+            "name": "Stage 5 XL",
+            "role": "vocal",
+            "caption": "clear Finnish vocal",
+            "engine_id": "acestep",
+            "model_ref": "stage5_fi_vocal_xl",
+            "default_params": {"steps": 32, "guidance_scale": 2.6, "decoder_scale": 0.82, "lyric_lora_scale": 1.0},
+        },
+        node_id="v_s5",
+    )
+    # Stored default_params must remain native JSON numbers (never leaked `{"__type__": "decimal"}`)
+    assert isinstance(v.payload["default_params"]["guidance_scale"], float)
+    ex = runner.render_realization(g, p.id, v.id, seed=42)
+    assert ex.node.is_derived is True
+
+    # Self-heal legacy serialized studio.json containing `{"__type__": "decimal", "value": "2.6"}`
+    raw = g.to_dict()
+    for node_dict in raw["nodes"]:
+        if node_dict["id"] == "v_s5":
+            node_dict["payload"]["default_params"]["guidance_scale"] = {"__type__": "decimal", "value": "2.6"}
+    healed = ProvenanceGraph.from_dict(raw)
+    assert healed.get("v_s5").payload["default_params"]["guidance_scale"] == pytest.approx(2.6)
+
