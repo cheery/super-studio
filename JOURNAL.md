@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-19 — Session 006: Ship `WRK-008` Track Arrangement Nodes, Lossless Bounce & Dedicated Tracks Lens (4-Lens Studio)
+
+### Decisions
+
+- **DEC-009**: Model `track` as a first-class editable node kind in the Provenance DAG (holding beat-domain references to `Realization` clips) with its own dedicated **`2 · Tracks & Arrangement`** lens and lossless `track.bounce` derivation into immutable `Realization` nodes.
+  - **Why:** Keeps `1 · Composer & Lyrics` completely free of tracklist clutter while giving arrangement a dedicated timeline where any audio clip can be glued at any beat (and reused multiple times), played live with Spacebar just like a clip, and bounced into a provenance-tracked `Realization` that participates in transitive `stale` propagation, `Refresh All Stale`, Mixer strips, and nested submix tracks.
+  - **Rejected:** Merging a multi-track timeline back into the Composer canvas (re-creates DAW 1.0's tracklist clutter) or storing tracks outside the DAG (breaks unified provenance and Undo/Redo).
+  - **Reversibility:** High (`track` is a registered `NodeKind` in `core/kinds.py` and `track.bounce` is a standard `StudioRunner` derivation).
+
+### Kaizen
+
+- **Learned:** Real user testing immediately exposed two high-leverage ergonomics & correctness wins: `BUG-001` (internal `{"__type__": "decimal"}` hash tags leaking into stored `default_params`/`fx` dicts — fixed cleanly via `normalize_json_value()` + live XPU verification in 11.3 s) and `BUG-002` (zero-latency Spacebar melody preview + playhead + pitch audition). Adding node deletion, topological single/all stale recompute, and the dedicated Tracks lens completed the end-to-end creative loop (`Phrase → Clip → Track → Bounce → Mix`).
+- **Mistakes & mechanism:** Adding a real `StudioRunner → AceStepEngine` float `default_params` regression test (`test_bug001_regression_voice_float_default_params_through_runner`) plus a live Intel Arc XPU smoke run prevents payload-type mismatches from slipping past unit mocks again.
+- **Next:** Continue interactive UX polishing as needed without locking into production project migrations; when Modal budget refreshes in January, begin `WRK-005` (Finnish forced alignment + Stage 5 distillation dataset on `daw-instrument-vol`).
+
 ## 2026-12-19 — Session 005: Ship `WRK-004` 3-Lens Studio UI, Stdlib HTTP API & WebAudio FX Rack (`ui/`)
 
 ### Decisions

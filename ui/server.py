@@ -136,6 +136,19 @@ def build_starter_graph() -> ProvenanceGraph:
         label="Finnish Indie Vocal (Stage 5 XL)",
     )
 
+    g.create_node(
+        "track",
+        {"name": "Piano Track", "length_bars": 8, "clips": []},
+        node_id="track_piano",
+        label="Track: Piano",
+    )
+    g.create_node(
+        "track",
+        {"name": "Lead Vocal Track", "length_bars": 8, "clips": []},
+        node_id="track_vocal",
+        label="Track: Lead Vocal",
+    )
+
     ch_piano = g.create_node(
         "mix_channel",
         {
@@ -431,6 +444,32 @@ class StudioApp:
                 "state": self.get_state(),
             }
 
+    def command_bounce_track(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            track_id = str(body["track_id"])
+            ex = self.runner.bounce_track(
+                self.graph,
+                track_id,
+                bpm_node_id=body.get("bpm_node_id"),
+                song_map_id=body.get("song_map_id"),
+                sample_rate=int(body.get("sample_rate", 48000)),
+                label=str(body.get("label", "")),
+            )
+            channel_id = body.get("assign_channel_id")
+            if channel_id and channel_id in self.graph:
+                ch = self.graph.get(str(channel_id))
+                if ch.kind == "mix_channel" and ch.is_editable:
+                    cp = ch.payload_copy()
+                    cp["placements"] = [{"realization_id": ex.node.id, "start_bar": 0}]
+                    self.graph.update_node(ch.id, cp)
+            self._save()
+            return {
+                "node": self._serialize_node(ex.node),
+                "audio_url": f"/api/audio/{ex.node.payload['audio_sha256']}.wav",
+                "cache_hit": ex.cache_hit,
+                "state": self.get_state(),
+            }
+
     def command_fork_render(self, node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         """Fork an existing derived realization with a new Voice (1-click model upgrade / A/B)."""
         with self._lock:
@@ -591,6 +630,9 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                     return
                 if path == "/api/commands/render":
                     self._send_json(HTTPStatus.OK, app.command_render(body))
+                    return
+                if path == "/api/commands/bounce-track":
+                    self._send_json(HTTPStatus.OK, app.command_bounce_track(body))
                     return
                 if path == "/api/commands/recompute-all":
                     self._send_json(HTTPStatus.OK, app.recompute_all_stale())

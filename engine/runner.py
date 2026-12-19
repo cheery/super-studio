@@ -10,6 +10,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping
 
+import numpy as np
+
 from core import Derivation, EmptyLyricsError, Node, ProvenanceGraph
 
 from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
@@ -287,6 +289,152 @@ class StudioRunner:
         return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=res.warnings)
 
     # ------------------------------------------------------------------
+    # Track Arrangement Bounce (Lossless 48 kHz Stereo Summing -> Realization)
+    # ------------------------------------------------------------------
+
+    def _synthesize_track_audio(
+        self,
+        graph: ProvenanceGraph,
+        track: Node,
+        *,
+        bpm: float,
+        sample_rate: int,
+    ) -> tuple[np.ndarray, float, tuple[str, ...]]:
+        clips = list(track.payload.get("clips") or [])
+        if not clips:
+            raise ValueError(f"Track `{track.id}` has no clips to bounce.")
+
+        sec_per_beat = 60.0 / max(1.0, float(bpm))
+        placed: list[tuple[int, np.ndarray]] = []
+        unique_real_ids: list[str] = []
+        seen_real: set[str] = set()
+        total_samples = 0
+
+        for clip in clips:
+            rid = str(clip["realization_id"])
+            r_node = graph.get(rid)
+            if r_node.kind != "realization":
+                raise TypeError(f"Track clip `{clip['clip_id']}` references `{rid}` of kind `{r_node.kind}`, expected `realization`")
+            if rid not in seen_real:
+                seen_real.add(rid)
+                unique_real_ids.append(rid)
+
+            audio, _ = self.blob_store.get_audio(str(r_node.payload["audio_sha256"]), target_sr=sample_rate)
+            trim_start = int(round(float(Decimal(clip.get("trim_start_sec", "0"))) * sample_rate))
+            trim_end = (
+                int(round(float(Decimal(clip["trim_end_sec"])) * sample_rate))
+                if clip.get("trim_end_sec") is not None
+                else len(audio)
+            )
+            seg = audio[max(0, trim_start) : min(len(audio), max(trim_start, trim_end))].astype(np.float64, copy=True)
+            if len(seg) == 0:
+                continue
+
+            gain_db = float(Decimal(clip.get("gain_db", "0")))
+            if abs(gain_db) > 1e-6:
+                seg *= 10.0 ** (gain_db / 20.0)
+
+            # Soft 5 ms anti-click edge fade
+            fade_n = min(int(round(0.005 * sample_rate)), len(seg) // 4)
+            if fade_n > 1:
+                ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float64)[:, None]
+                seg[:fade_n] *= ramp
+                seg[-fade_n:] *= ramp[::-1]
+
+            start_sample = int(round(float(Decimal(clip["start_beat"])) * sec_per_beat * sample_rate))
+            placed.append((start_sample, seg))
+            total_samples = max(total_samples, start_sample + len(seg))
+
+        if total_samples == 0:
+            raise ValueError(f"Track `{track.id}` clips produced zero audio samples after trimming.")
+
+        mix = np.zeros((total_samples, 2), dtype=np.float64)
+        for start_sample, seg in placed:
+            mix[start_sample : start_sample + len(seg)] += seg
+
+        peak = float(np.max(np.abs(mix))) if len(mix) else 0.0
+        if peak > 0.98:
+            mix *= 0.98 / peak
+
+        dur_sec = round(float(len(mix)) / float(sample_rate), 4)
+        return mix.astype(np.float32), dur_sec, tuple(unique_real_ids)
+
+    def bounce_track(
+        self,
+        graph: ProvenanceGraph,
+        track_id: str,
+        *,
+        bpm_node_id: str | None = None,
+        song_map_id: str | None = None,
+        sample_rate: int = 48000,
+        node_id: str | None = None,
+        label: str = "",
+    ) -> RenderExecution:
+        """Bounce a `track` node into an immutable derived `realization` (with pre-bounce idempotency)."""
+        track = graph.get(track_id)
+        if track.kind != "track":
+            raise TypeError(f"Expected `track` node, got `{track.kind}` ({track_id})")
+        clips = list(track.payload.get("clips") or [])
+        if not clips:
+            raise ValueError(f"Track `{track.id}` has no clips to bounce.")
+
+        bpm, _key, ctx_inputs = self._resolve_bpm_and_key(
+            graph, bpm_node_id=bpm_node_id, key_node_id=None, song_map_id=song_map_id
+        )
+        # Keep only timing-relevant context (`bpm` / `song_map`) plus unique clip realization IDs
+        inputs: dict[str, str | list[str]] = {"track": track.id}
+        if "bpm" in ctx_inputs:
+            inputs["bpm"] = ctx_inputs["bpm"]
+        if "song_map" in ctx_inputs:
+            inputs["song_map"] = ctx_inputs["song_map"]
+        unique_clip_ids: list[str] = []
+        for clip in clips:
+            rid = str(clip["realization_id"])
+            graph.get(rid)
+            if rid not in unique_clip_ids:
+                unique_clip_ids.append(rid)
+        inputs["clips"] = unique_clip_ids
+
+        command = "track.bounce"
+        recipe_params = {"sample_rate": int(sample_rate)}
+
+        cached = graph.find_derived(command, inputs, output_key="audio", params=recipe_params)
+        if cached is not None:
+            sha = cached.payload["audio_sha256"]
+            if self.blob_store.has(sha):
+                return RenderExecution(
+                    node=cached,
+                    audio_path=self.blob_store.path_for(sha),
+                    cache_hit=True,
+                    warnings=(),
+                )
+
+        audio, dur_sec, _ = self._synthesize_track_audio(graph, track, bpm=bpm, sample_rate=int(sample_rate))
+        sha, audio_path = self.blob_store.put_audio(audio, int(sample_rate))
+        real_payload = {
+            "audio_sha256": sha,
+            "sample_rate": int(sample_rate),
+            "duration_sec": Decimal(str(dur_sec)),
+            "section_name": track.payload["name"],
+            "metrics": {
+                "engine_id": "track_bounce",
+                "model_ref": "lossless_summing",
+                "clip_count": len(clips),
+            },
+        }
+        node = graph.derive(
+            command,
+            inputs=inputs,
+            kind="realization",
+            payload=real_payload,
+            output_key="audio",
+            params=recipe_params,
+            node_id=node_id,
+            label=label or f"Bounce: {track.payload['name']}",
+        )
+        return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=())
+
+    # ------------------------------------------------------------------
     # Refresh / Recompute Stale Derived Nodes (Single or All in Topo Order)
     # ------------------------------------------------------------------
 
@@ -309,6 +457,28 @@ class StudioRunner:
                 graph.recompute_stale(node_id, {"value": Decimal(str(est.in_scale_ratio)), "unit": "ratio"})
                 return True, ()
             raise ValueError(f"Unknown output_key `{orig.output_key}` for command `{orig.command}`")
+
+        if orig.command == "track.bounce":
+            track = graph.get(orig.inputs["track"][0])
+            bpm_id = orig.inputs["bpm"][0] if "bpm" in orig.inputs else None
+            sm_id = orig.inputs["song_map"][0] if "song_map" in orig.inputs else None
+            bpm, _key, _ = self._resolve_bpm_and_key(graph, bpm_node_id=bpm_id, key_node_id=None, song_map_id=sm_id)
+            sample_rate = int(orig.params.get("sample_rate", 48000))
+            audio, dur_sec, _ = self._synthesize_track_audio(graph, track, bpm=bpm, sample_rate=sample_rate)
+            sha, _ = self.blob_store.put_audio(audio, sample_rate)
+            payload = {
+                "audio_sha256": sha,
+                "sample_rate": sample_rate,
+                "duration_sec": Decimal(str(dur_sec)),
+                "section_name": track.payload["name"],
+                "metrics": {
+                    "engine_id": "track_bounce",
+                    "model_ref": "lossless_summing",
+                    "clip_count": len(track.payload.get("clips") or []),
+                },
+            }
+            graph.recompute_stale(node_id, payload)
+            return True, ()
 
         if orig.command.startswith("audio.render."):
             engine_id = orig.command[len("audio.render.") :]

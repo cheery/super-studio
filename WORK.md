@@ -20,6 +20,11 @@
 
 ## Done
 
+### WRK-008: Track Arrangement Nodes, Lossless Track Bounce & Dedicated Tracks Lens
+- **Because:** Composing individual clips needed a clean way to create tracks, glue/position rendered audio clips at arbitrary beats, play a track just like an audio clip, and bounce arrangements without turning the Composer back into a cluttered DAW 1.0 tracklist.
+- **Spec:** `specs/005-tracks-and-arrangement-lens.md`
+- **Postcondition:** `core/kinds.py` registers `"track"`; `engine/runner.py` implements lossless 48 kHz `bounce_track()` with pre-bounce idempotency + transitive `recompute_all_stale()` support; `ui/` adds `POST /api/commands/bounce-track` and dedicated **`2 · Tracks & Arrangement`** lens (drag/drop & paste clips, horizontal drag reposition, live Spacebar multi-clip WebAudio playback + playhead, 1-click Bounce); verified via `tests/test_tracks.py` + `node --check` + `tools/gate.py`.
+
 ### WRK-004: 3-Lens Studio UI Prototype (`ui/` — Composer Canvas, Provenance Graph, Mixer + Bottom FX Rack)
 - **Because:** A giant tracklist dominates composing and hides recipes; separating the Composer/Lyrics canvas, interactive Provenance Graph, and Mixer (clean Channel Strips + horizontal WebAudio/DSP FX Rack) directly solves DAW 1.0's UX failures.
 - **Spec:** `specs/004-studio-ui-and-mixer-fx.md`

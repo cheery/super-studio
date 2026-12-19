@@ -7,11 +7,19 @@
     activeLens: "composer",
     selectedPhraseId: null,
     selectedVoiceId: null,
+    selectedTrackId: null,
+    selectedClipRef: null, // { trackId, clipId }
     selectedNodeId: null,
     selectedChannelId: null,
     lastAlignment: null,
     pendingSaves: new Map(), // nodeId -> { timer, payload }
     dragGraph: null,
+    dragClip: null,
+    tracksView: {
+      beatWidth: 36,
+      headerWidth: 185,
+      playheadBeat: null,
+    },
     pianoRoll: {
       minPitch: 48,
       maxPitch: 84,
@@ -446,6 +454,153 @@
 
   const melodyPlayer = new PhraseSynthPlayer();
 
+  // ==================== LIVE TRACK MULTI-CLIP PLAYER (SPACEBAR IN TRACKS LENS) ====================
+
+  class TrackAudioPlayer {
+    constructor() {
+      this.ctx = null;
+      this.playing = false;
+      this.sources = [];
+      this.bufferCache = new Map(); // audio_url -> AudioBuffer
+      this.rafId = null;
+      this.stopTimer = null;
+    }
+
+    ensureContext() {
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        this.ctx = new AudioCtx();
+      }
+      if (this.ctx.state === "suspended") this.ctx.resume();
+    }
+
+    async loadBuffer(audioUrl) {
+      if (this.bufferCache.has(audioUrl)) return this.bufferCache.get(audioUrl);
+      const resp = await fetch(audioUrl);
+      const arr = await resp.arrayBuffer();
+      const decoded = await this.ctx.decodeAudioData(arr);
+      this.bufferCache.set(audioUrl, decoded);
+      return decoded;
+    }
+
+    async playTracks(trackNodes) {
+      this.stop();
+      const tracks = (trackNodes || []).filter(Boolean);
+      if (!tracks.length) {
+        showToast("No track selected.");
+        return;
+      }
+      this.ensureContext();
+      const bpmNode = getTagNode("project.bpm");
+      const bpm = bpmNode ? Math.max(30, Number(bpmNode.payload.value)) : 120;
+      const secPerBeat = 60 / bpm;
+
+      const jobs = [];
+      for (const tr of tracks) {
+        for (const clip of tr.payload.clips || []) {
+          const rNode = getNode(clip.realization_id);
+          if (!rNode || !rNode.audio_url) continue;
+          try {
+            const buf = await this.loadBuffer(rNode.audio_url);
+            jobs.push({ clip, buf });
+          } catch (err) {
+            console.warn("Could not decode clip", clip.realization_id, err);
+          }
+        }
+      }
+      if (!jobs.length) {
+        showToast("Track has no audio clips yet — paste or drag a clip from the left palette!");
+        return;
+      }
+
+      const startAt = this.ctx.currentTime + 0.04;
+      let maxEndSec = 0;
+      for (const { clip, buf } of jobs) {
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        const gain = this.ctx.createGain();
+        gain.gain.value = Math.pow(10, Number(clip.gain_db || 0) / 20);
+        src.connect(gain);
+        gain.connect(this.ctx.destination);
+
+        const offsetSec = Math.max(0, Number(clip.trim_start_sec || 0));
+        const trimEnd = clip.trim_end_sec != null ? Number(clip.trim_end_sec) : buf.duration;
+        const durSec = Math.max(0.05, Math.min(buf.duration - offsetSec, trimEnd - offsetSec));
+        const when = startAt + Number(clip.start_beat || 0) * secPerBeat;
+        src.start(when, offsetSec, durSec);
+        this.sources.push(src);
+        maxEndSec = Math.max(maxEndSec, Number(clip.start_beat || 0) * secPerBeat + durSec);
+      }
+
+      this.playing = true;
+      updateTrackPlayButton();
+
+      const tick = () => {
+        if (!this.playing) return;
+        const elapsed = this.ctx.currentTime - startAt;
+        if (elapsed >= maxEndSec) {
+          this.stop();
+          return;
+        }
+        state.tracksView.playheadBeat = Math.max(0, elapsed / secPerBeat);
+        updateTracksPlayheadDom();
+        this.rafId = requestAnimationFrame(tick);
+      };
+      this.rafId = requestAnimationFrame(tick);
+      this.stopTimer = setTimeout(() => this.stop(), Math.ceil((maxEndSec + 0.15) * 1000));
+    }
+
+    async playSingleUrl(audioUrl) {
+      this.stop();
+      this.ensureContext();
+      try {
+        const buf = await this.loadBuffer(audioUrl);
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.ctx.destination);
+        src.start();
+        this.sources.push(src);
+        this.playing = true;
+        this.stopTimer = setTimeout(() => this.stop(), Math.ceil((buf.duration + 0.1) * 1000));
+      } catch (err) {
+        showToast(`Playback error: ${err.message}`);
+      }
+    }
+
+    stop() {
+      cancelAnimationFrame(this.rafId);
+      clearTimeout(this.stopTimer);
+      for (const s of this.sources) {
+        try { s.stop(); } catch (_) {}
+      }
+      this.sources = [];
+      this.playing = false;
+      state.tracksView.playheadBeat = null;
+      updateTrackPlayButton();
+      updateTracksPlayheadDom();
+    }
+  }
+
+  const trackPlayer = new TrackAudioPlayer();
+
+  function updateTrackPlayButton() {
+    const btn = document.getElementById("btnPlaySelectedTrack");
+    if (!btn) return;
+    btn.textContent = trackPlayer.playing ? "■ Stop Track (Space)" : "▶ Play Track (Space)";
+  }
+
+  function updateTracksPlayheadDom() {
+    const el = document.getElementById("tracksPlayheadLine");
+    if (!el) return;
+    const pb = state.tracksView.playheadBeat;
+    if (pb === null) {
+      el.classList.add("hidden");
+      return;
+    }
+    el.classList.remove("hidden");
+    el.style.left = `${state.tracksView.headerWidth + pb * state.tracksView.beatWidth}px`;
+  }
+
   function updateMelodyPlayButton() {
     const btn = document.getElementById("btnPlayMelody");
     if (!btn) return;
@@ -469,6 +624,7 @@
     state.data = newState;
     const phrases = nodesByKind("phrase");
     const voices = nodesByKind("voice");
+    const tracks = nodesByKind("track");
     const channels = nodesByKind("mix_channel");
 
     if (!state.selectedPhraseId || !getNode(state.selectedPhraseId)) {
@@ -476,6 +632,9 @@
     }
     if (!state.selectedVoiceId || !getNode(state.selectedVoiceId)) {
       state.selectedVoiceId = voices[0]?.id || null;
+    }
+    if (!state.selectedTrackId || !getNode(state.selectedTrackId)) {
+      state.selectedTrackId = tracks[0]?.id || null;
     }
     if (!state.selectedChannelId || !getNode(state.selectedChannelId)) {
       state.selectedChannelId = channels[0]?.id || null;
@@ -808,7 +967,288 @@
     });
   }
 
-  // ==================== LENS 2: PROVENANCE GRAPH ====================
+  // ==================== LENS 2: TRACKS & ARRANGEMENT ====================
+
+  function addClipToTrack(trackId, realizationId, startBeat) {
+    const tr = getNode(trackId);
+    const real = getNode(realizationId);
+    if (!tr || tr.is_immutable || !real) return;
+    const beat = Math.max(0, Math.round(Number(startBeat || 0) * 2) / 2);
+    const clipId = `clip_${Date.now().toString(36)}_${Math.floor(Math.random() * 999)}`;
+    tr.payload.clips.push({
+      clip_id: clipId,
+      realization_id: real.id,
+      start_beat: String(beat),
+      gain_db: "0",
+      trim_start_sec: "0",
+      label: real.label || real.id,
+    });
+    const bpmNode = getTagNode("project.bpm");
+    const bpm = bpmNode ? Number(bpmNode.payload.value) : 120;
+    const endBars = Math.ceil((beat + Number(real.payload.duration_sec || 2) * (bpm / 60)) / 4);
+    if (endBars > Number(tr.payload.length_bars || 8)) {
+      tr.payload.length_bars = String(endBars);
+    }
+    state.selectedTrackId = tr.id;
+    state.selectedClipRef = { trackId: tr.id, clipId };
+    renderTracksLens();
+    scheduleNodeSave(tr.id, tr.payload, 80);
+    showToast(`Glued ${real.label || real.id} onto ${tr.payload.name} at beat ${beat}`);
+  }
+
+  function renderTracksLens() {
+    const tracks = nodesByKind("track");
+    const reals = nodesByKind("realization");
+    const bpmNode = getTagNode("project.bpm");
+    const bpm = bpmNode ? Math.max(30, Number(bpmNode.payload.value)) : 120;
+    const bw = state.tracksView.beatWidth;
+
+    document.getElementById("clipPaletteCount").textContent = String(reals.length);
+    document.getElementById("tracksBpmBadge").textContent = `${bpm} BPM · ${tracks.length} track(s)`;
+
+    // 1) Left Clip Palette
+    const pal = document.getElementById("clipPaletteList");
+    if (reals.length === 0) {
+      pal.innerHTML = `<div class="muted" style="padding:8px">No audio clips yet.<br/>Render a phrase in <strong>1 · Composer &amp; Lyrics</strong> (⚡ Preview Guide or ✦ Render ACE-Step), then paste or drag clips onto tracks here!</div>`;
+    } else {
+      pal.innerHTML = "";
+      for (const r of reals) {
+        const card = document.createElement("div");
+        card.className = "palette-clip";
+        card.draggable = true;
+        const isBounce = r.origin?.command === "track.bounce";
+        card.innerHTML = `
+          <div class="palette-clip-head">
+            <span>${r.label || r.id}</span>
+            <span class="badge ${r.is_stale ? "badge-err" : (isBounce ? "badge-ok" : "badge-derived")}">${r.is_stale ? "STALE" : `${r.payload.duration_sec}s`}</span>
+          </div>
+          <div class="muted" style="font-size:11px">${r.origin?.command || "realization"} · ${r.id}</div>
+          <div class="palette-clip-actions">
+            <button class="btn btn-sm" data-act="audition">▶</button>
+            <button class="btn btn-sm btn-primary" data-act="paste">+ Glue to Track</button>
+          </div>
+        `;
+        card.addEventListener("dragstart", (e) => {
+          e.dataTransfer.setData("text/plain", r.id);
+        });
+        card.querySelector('[data-act="audition"]').addEventListener("click", () => {
+          if (r.audio_url) trackPlayer.playSingleUrl(r.audio_url);
+        });
+        card.querySelector('[data-act="paste"]').addEventListener("click", () => {
+          const targetTrack = state.selectedTrackId || tracks[0]?.id;
+          if (!targetTrack) {
+            showToast("Create a track first (+ New Track)");
+            return;
+          }
+          const beat = Number(document.getElementById("clipPasteBeat").value || 0);
+          addClipToTrack(targetTrack, r.id, beat);
+        });
+        pal.appendChild(card);
+      }
+    }
+
+    // 2) Horizontal Multi-Track Timeline
+    let maxBars = 12;
+    for (const tr of tracks) {
+      maxBars = Math.max(maxBars, Number(tr.payload.length_bars || 8));
+      for (const c of tr.payload.clips || []) {
+        const r = getNode(c.realization_id);
+        const durBeats = r ? Number(r.payload.duration_sec || 2) * (bpm / 60) : 4;
+        maxBars = Math.max(maxBars, Math.ceil((Number(c.start_beat || 0) + durBeats) / 4) + 2);
+      }
+    }
+    const totalBeats = maxBars * 4;
+    const lanePx = totalBeats * bw;
+    const canvas = document.getElementById("tracksTimelineCanvas");
+    canvas.style.width = `${state.tracksView.headerWidth + lanePx}px`;
+
+    let rulerBarsHtml = "";
+    for (let bar = 0; bar < maxBars; bar++) {
+      rulerBarsHtml += `<div class="ruler-bar-mark" style="left:${bar * 4 * bw}px">Bar ${bar + 1}</div>`;
+    }
+    canvas.innerHTML = `
+      <div class="timeline-ruler">
+        <div class="timeline-ruler-gutter">Track</div>
+        <div class="timeline-ruler-bars" style="width:${lanePx}px">${rulerBarsHtml}</div>
+      </div>
+      <div class="timeline-playhead hidden" id="tracksPlayheadLine"></div>
+    `;
+
+    for (const tr of tracks) {
+      const row = document.createElement("div");
+      row.className = `track-row ${tr.id === state.selectedTrackId ? "selected" : ""}`;
+
+      const hdr = document.createElement("div");
+      hdr.className = "track-header";
+      hdr.innerHTML = `
+        <div class="track-header-top">
+          <span>${tr.payload.name}</span>
+          <span class="muted" style="font-size:11px">${(tr.payload.clips || []).length} clip(s)</span>
+        </div>
+        <div class="track-header-btns">
+          <button class="btn btn-sm btn-primary" data-act="play" title="Play this track">▶</button>
+          <button class="btn btn-sm btn-accent" data-act="bounce" title="Bounce track to audio clip">✦ Bounce</button>
+        </div>
+      `;
+      hdr.addEventListener("click", (e) => {
+        if (e.target.tagName === "BUTTON") return;
+        state.selectedTrackId = tr.id;
+        renderTracksLens();
+      });
+      hdr.querySelector('[data-act="play"]').addEventListener("click", () => {
+        state.selectedTrackId = tr.id;
+        renderTracksLens();
+        trackPlayer.playTracks([tr]);
+      });
+      hdr.querySelector('[data-act="bounce"]').addEventListener("click", () => {
+        state.selectedTrackId = tr.id;
+        bounceSelectedTrack(tr.id);
+      });
+
+      const lane = document.createElement("div");
+      lane.className = "track-lane";
+      lane.style.width = `${lanePx}px`;
+      lane.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        lane.classList.add("drag-over");
+      });
+      lane.addEventListener("dragleave", () => lane.classList.remove("drag-over"));
+      lane.addEventListener("drop", (e) => {
+        e.preventDefault();
+        lane.classList.remove("drag-over");
+        const realId = e.dataTransfer.getData("text/plain");
+        if (!realId) return;
+        const rect = lane.getBoundingClientRect();
+        const dropBeat = Math.max(0, Math.round(((e.clientX - rect.left) / bw) * 2) / 2);
+        addClipToTrack(tr.id, realId, dropBeat);
+      });
+
+      for (const clip of tr.payload.clips || []) {
+        const rNode = getNode(clip.realization_id);
+        const rawDurSec = rNode ? Number(rNode.payload.duration_sec || 2) : 2;
+        const t0 = Number(clip.trim_start_sec || 0);
+        const t1 = clip.trim_end_sec != null ? Number(clip.trim_end_sec) : rawDurSec;
+        const effDurSec = Math.max(0.2, t1 - t0);
+        const widthPx = Math.max(30, effDurSec * (bpm / 60) * bw);
+        const leftPx = Number(clip.start_beat || 0) * bw;
+
+        const block = document.createElement("div");
+        const isSel = state.selectedClipRef?.trackId === tr.id && state.selectedClipRef?.clipId === clip.clip_id;
+        const isBounce = rNode?.origin?.command === "track.bounce";
+        block.className = `placed-clip ${isBounce ? "bounced" : ""} ${rNode?.is_stale ? "stale" : ""} ${isSel ? "selected" : ""}`;
+        block.style.left = `${leftPx}px`;
+        block.style.width = `${widthPx}px`;
+        block.innerHTML = `
+          <div class="placed-clip-title">${clip.label || rNode?.label || clip.realization_id}</div>
+          <div class="placed-clip-meta">Beat ${clip.start_beat} · ${effDurSec.toFixed(1)}s · ${Number(clip.gain_db || 0).toFixed(1)} dB</div>
+        `;
+        block.addEventListener("mousedown", (e) => {
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          state.selectedTrackId = tr.id;
+          state.selectedClipRef = { trackId: tr.id, clipId: clip.clip_id };
+          state.dragClip = {
+            trackId: tr.id,
+            clipId: clip.clip_id,
+            el: block,
+            startX: e.clientX,
+            origBeat: Number(clip.start_beat || 0),
+            moved: false,
+          };
+          renderClipInspectorBar();
+          document.querySelectorAll(".placed-clip").forEach((b) => b.classList.remove("selected"));
+          block.classList.add("selected");
+        });
+        lane.appendChild(block);
+      }
+
+      row.appendChild(hdr);
+      row.appendChild(lane);
+      canvas.appendChild(row);
+    }
+
+    updateTracksPlayheadDom();
+    renderClipInspectorBar();
+  }
+
+  function renderClipInspectorBar() {
+    const bar = document.getElementById("clipInspectorBar");
+    if (!bar) return;
+    const ref = state.selectedClipRef;
+    const tr = ref ? getNode(ref.trackId) : null;
+    const clip = tr ? (tr.payload.clips || []).find((c) => c.clip_id === ref.clipId) : null;
+    if (!tr || !clip) {
+      bar.innerHTML = `<span class="muted">Select a placed clip to adjust start beat, gain, or remove it — or bounce a track into a reusable audio clip.</span>`;
+      return;
+    }
+    bar.innerHTML = `
+      <strong>${clip.label || clip.realization_id}</strong>
+      <label>Start Beat <input type="number" id="clipEditBeat" step="0.5" min="0" value="${clip.start_beat}" style="width:68px" /></label>
+      <label>Gain dB <input type="number" id="clipEditGain" step="0.5" min="-24" max="12" value="${clip.gain_db}" style="width:68px" /></label>
+      <button class="btn btn-sm btn-danger" id="btnRemovePlacedClip">🗑 Remove Clip</button>
+    `;
+    document.getElementById("clipEditBeat").addEventListener("change", (e) => {
+      clip.start_beat = String(Math.max(0, Number(e.target.value || 0)));
+      renderTracksLens();
+      scheduleNodeSave(tr.id, tr.payload, 80);
+    });
+    document.getElementById("clipEditGain").addEventListener("change", (e) => {
+      clip.gain_db = String(Number(e.target.value || 0));
+      renderTracksLens();
+      scheduleNodeSave(tr.id, tr.payload, 80);
+    });
+    document.getElementById("btnRemovePlacedClip").addEventListener("click", () => {
+      tr.payload.clips = tr.payload.clips.filter((c) => c.clip_id !== clip.clip_id);
+      state.selectedClipRef = null;
+      renderTracksLens();
+      scheduleNodeSave(tr.id, tr.payload, 80);
+    });
+  }
+
+  function setupTrackClipDragEvents() {
+    window.addEventListener("mousemove", (e) => {
+      const dc = state.dragClip;
+      if (!dc) return;
+      const bw = state.tracksView.beatWidth;
+      const dx = e.clientX - dc.startX;
+      if (Math.abs(dx) > 2) dc.moved = true;
+      const newBeat = Math.max(0, Math.round((dc.origBeat + dx / bw) * 2) / 2);
+      dc.curBeat = newBeat;
+      dc.el.style.left = `${newBeat * bw}px`;
+    });
+
+    window.addEventListener("mouseup", () => {
+      const dc = state.dragClip;
+      if (!dc) return;
+      state.dragClip = null;
+      if (dc.moved && dc.curBeat !== undefined) {
+        const tr = getNode(dc.trackId);
+        const clip = tr?.payload?.clips?.find((c) => c.clip_id === dc.clipId);
+        if (tr && clip) {
+          clip.start_beat = String(dc.curBeat);
+          renderTracksLens();
+          scheduleNodeSave(tr.id, tr.payload, 100);
+        }
+      }
+    });
+  }
+
+  async function bounceSelectedTrack(explicitTrackId = null) {
+    await flushAllPendingSaves();
+    const tid = explicitTrackId || state.selectedTrackId;
+    if (!tid) return;
+    showToast("Bouncing track to 48 kHz WAV clip…");
+    try {
+      const res = await api("POST", "/api/commands/bounce-track", { track_id: tid });
+      applyServerState(res.state);
+      const hitTxt = res.cache_hit ? " (idempotent cache hit!)" : "";
+      showToast(`Bounced ${res.node.label || res.node.id}${hitTxt} — now available in Clips, Graph & Mixer!`, 4000);
+    } catch (err) {
+      showToast(`Bounce failed: ${err.message}`, 4500);
+    }
+  }
+
+  // ==================== LENS 3: PROVENANCE GRAPH ====================
 
   function computeNodePositions(nodes) {
     const byId = new Map(nodes.map((n) => [n.id, n]));
@@ -820,7 +1260,8 @@
       const n = byId.get(id);
       if (!n) return 0;
       let d = 0;
-      if (n.kind === "mix_channel") d = 3;
+      if (n.kind === "track") d = 2;
+      else if (n.kind === "mix_channel") d = 3;
       else if (n.kind === "mix_chain") d = 4;
       else if (n.upstream && n.upstream.length) {
         d = 1 + Math.max(...n.upstream.map((u) => getDepth(u, seen)));
@@ -907,6 +1348,7 @@
         n.kind === "text" ? `"${n.payload.value}"` :
         n.kind === "phrase" ? `${n.payload.notes.length} notes · ${n.payload.length_bars} bars` :
         n.kind === "voice" ? `${n.payload.role} · ${n.payload.model_ref || "auto"}` :
+        n.kind === "track" ? `${(n.payload.clips || []).length} clip(s) · ${n.payload.length_bars} bars` :
         n.kind === "realization" ? `${n.payload.duration_sec}s · ${n.origin?.command || ""}` :
         n.payload.name || n.id;
 
@@ -1303,6 +1745,7 @@
     if (!state.data) return;
     renderTopbar();
     if (state.activeLens === "composer") renderComposerControls();
+    if (state.activeLens === "tracks") renderTracksLens();
     if (state.activeLens === "graph") renderProvenanceGraph();
     if (state.activeLens === "mixer") renderMixer();
   }
@@ -1471,6 +1914,28 @@
     document.getElementById("btnPreviewGuide").addEventListener("click", () => runRender("guide_synth"));
     document.getElementById("btnRenderAceStep").addEventListener("click", () => runRender("acestep"));
 
+    document.getElementById("btnNewTrack").addEventListener("click", async () => {
+      await flushAllPendingSaves();
+      const n = nodesByKind("track").length + 1;
+      const res = await api("POST", "/api/nodes", {
+        kind: "track",
+        label: `Track ${n}`,
+        payload: { name: `Track ${n}`, length_bars: 8, clips: [] },
+      });
+      state.selectedTrackId = res.node.id;
+      applyServerState(res.state);
+      showToast(`Created ${res.node.label}`);
+    });
+    document.getElementById("btnPlaySelectedTrack").addEventListener("click", () => {
+      if (trackPlayer.playing) trackPlayer.stop();
+      else trackPlayer.playTracks([getNode(state.selectedTrackId)]);
+    });
+    document.getElementById("btnPlayAllTracks").addEventListener("click", () => {
+      trackPlayer.playTracks(nodesByKind("track"));
+    });
+    document.getElementById("btnStopTracks").addEventListener("click", () => trackPlayer.stop());
+    document.getElementById("btnBounceTrack").addEventListener("click", () => bounceSelectedTrack());
+
     document.getElementById("btnRefreshAllStale").addEventListener("click", refreshAllStaleNodes);
 
     document.querySelectorAll("[data-create-kind]").forEach((btn) => {
@@ -1481,6 +1946,7 @@
           decimal: { label: "Parameter", payload: { value: "0.82", unit: "scale" } },
           voice: { label: "New Voice", payload: { name: "Solo Strings (Turbo)", role: "instrument", caption: "solo expressive cello", engine_id: "acestep", model_ref: "stage2_turbo_super", default_params: {} } },
           phrase: { label: "New Phrase", payload: { name: "New Idea", length_bars: 4, notes: [], lyrics_text: "", language: "fi" } },
+          track: { label: "New Track", payload: { name: "Arrangement Track", length_bars: 8, clips: [] } },
         };
         const d = defaults[kind];
         const res = await api("POST", "/api/nodes", { kind, label: d.label, payload: d.payload });
@@ -1527,6 +1993,9 @@
           e.preventDefault();
           if (state.activeLens === "composer") {
             toggleComposerMelody();
+          } else if (state.activeLens === "tracks") {
+            if (trackPlayer.playing) trackPlayer.stop();
+            else trackPlayer.playTracks([getNode(state.selectedTrackId)]);
           } else {
             if (audioMixer.playing) audioMixer.stop();
             else audioMixer.playAllChannels();
@@ -1540,12 +2009,14 @@
           return;
         }
         if (e.key === "1") switchLens("composer");
-        if (e.key === "2") switchLens("graph");
-        if (e.key === "3") switchLens("mixer");
+        if (e.key === "2") switchLens("tracks");
+        if (e.key === "3") switchLens("graph");
+        if (e.key === "4") switchLens("mixer");
       }
     });
 
     setupPianoRollEvents();
+    setupTrackClipDragEvents();
     setupGraphDragEvents();
   }
 

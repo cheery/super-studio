@@ -16,8 +16,9 @@
 
     <nav class="lens-switcher" aria-label="Studio Lenses">
       <button class="lens-btn active" data-lens="composer">1 · Composer &amp; Lyrics</button>
-      <button class="lens-btn" data-lens="graph">2 · Provenance Graph</button>
-      <button class="lens-btn" data-lens="mixer">3 · Mixer &amp; FX</button>
+      <button class="lens-btn" data-lens="tracks">2 · Tracks &amp; Arrangement</button>
+      <button class="lens-btn" data-lens="graph">3 · Provenance Graph</button>
+      <button class="lens-btn" data-lens="mixer">4 · Mixer &amp; FX</button>
     </nav>
 
     <div class="topbar-controls">
@@ -99,7 +100,51 @@
       </div>
     </section>
 
-    <!-- ==================== LENS 2: PROVENANCE GRAPH ==================== -->
+    <!-- ==================== LENS 2: TRACKS & ARRANGEMENT ==================== -->
+    <section class="lens-panel" id="lens-tracks">
+      <div class="subbar">
+        <div class="subbar-group">
+          <button class="btn btn-sm" id="btnNewTrack">+ New Track</button>
+          <button class="btn btn-sm btn-primary" id="btnPlaySelectedTrack" title="Play selected track live (Space)">▶ Play Track (Space)</button>
+          <button class="btn btn-sm" id="btnPlayAllTracks" title="Play all tracks together">▶ Play All Tracks</button>
+          <button class="btn btn-sm" id="btnStopTracks">■ Stop</button>
+        </div>
+        <div class="subbar-group">
+          <button class="btn btn-sm btn-accent" id="btnBounceTrack" title="Bounce selected track into a lossless Realization audio clip">✦ Bounce Selected Track → Clip</button>
+        </div>
+      </div>
+
+      <div class="tracks-grid">
+        <aside class="clip-palette">
+          <div class="card-head">
+            <span>Audio Clips</span>
+            <span class="muted" id="clipPaletteCount">0</span>
+          </div>
+          <div class="palette-controls">
+            <label>Paste at beat
+              <input type="number" id="clipPasteBeat" value="0" min="0" step="1" style="width:62px" />
+            </label>
+            <small class="muted">or drag clip onto any track</small>
+          </div>
+          <div class="clip-list" id="clipPaletteList"></div>
+        </aside>
+
+        <div class="tracks-timeline-card">
+          <div class="card-head">
+            <span id="tracksTimelineTitle">Track Arrangement Timeline <small class="muted">(drag clips to move · drop from left · Space to play track)</small></span>
+            <span id="tracksBpmBadge" class="muted"></span>
+          </div>
+          <div class="timeline-scroll" id="tracksTimelineScroll">
+            <div class="timeline-canvas" id="tracksTimelineCanvas"></div>
+          </div>
+          <div class="clip-inspector-bar" id="clipInspectorBar">
+            <span class="muted">Select a placed clip to adjust start beat, gain, or remove it — or bounce a track into a reusable audio clip.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== LENS 3: PROVENANCE GRAPH ==================== -->
     <section class="lens-panel" id="lens-graph">
       <div class="subbar">
         <div class="subbar-group">
@@ -108,6 +153,7 @@
           <button class="btn btn-sm" data-create-kind="decimal">+ Decimal</button>
           <button class="btn btn-sm" data-create-kind="voice">+ Voice</button>
           <button class="btn btn-sm" data-create-kind="phrase">+ Phrase</button>
+          <button class="btn btn-sm" data-create-kind="track">+ Track</button>
           <button class="btn btn-sm btn-accent" id="btnRefreshAllStale" title="Recompute all stale derived nodes in topological order">↻ Refresh All Stale (0)</button>
         </div>
         <div class="subbar-group legend">

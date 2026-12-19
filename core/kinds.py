@@ -190,6 +190,53 @@ def _normalize_realization(payload: Any) -> dict[str, Any]:
     }
 
 
+def _normalize_track(payload: Any) -> dict[str, Any]:
+    d = _require_dict("track", payload)
+    name = _require_str("track", "name", d.get("name", ""), allow_empty=False)
+    length_bars = canonical_decimal_str(d.get("length_bars", 8))
+    if Decimal(length_bars) <= 0:
+        raise PayloadValidationError(f"`track.length_bars` must be > 0, got {length_bars}")
+    raw_clips = d.get("clips", [])
+    if not isinstance(raw_clips, list):
+        raise PayloadValidationError("`track.clips` must be a list")
+    clips: list[dict[str, Any]] = []
+    for idx, clip in enumerate(raw_clips):
+        if not isinstance(clip, dict):
+            raise PayloadValidationError(f"`track.clips[{idx}]` must be a dict")
+        clip_id = _require_str("track", f"clips[{idx}].clip_id", clip.get("clip_id", f"clip_{idx + 1}"), allow_empty=False)
+        real_id = _require_str(
+            "track", f"clips[{idx}].realization_id", clip.get("realization_id", ""), allow_empty=False
+        )
+        start_beat = canonical_decimal_str(clip.get("start_beat", 0))
+        if Decimal(start_beat) < 0:
+            raise PayloadValidationError(f"`track.clips[{idx}].start_beat` must be >= 0, got {start_beat}")
+        gain_db = canonical_decimal_str(clip.get("gain_db", 0))
+        trim_start = canonical_decimal_str(clip.get("trim_start_sec", 0))
+        if Decimal(trim_start) < 0:
+            raise PayloadValidationError(f"`track.clips[{idx}].trim_start_sec` must be >= 0, got {trim_start}")
+        entry: dict[str, Any] = {
+            "clip_id": clip_id,
+            "realization_id": real_id,
+            "start_beat": start_beat,
+            "gain_db": gain_db,
+            "trim_start_sec": trim_start,
+            "label": _require_str("track", f"clips[{idx}].label", clip.get("label", ""), allow_empty=True),
+        }
+        if clip.get("trim_end_sec") is not None:
+            trim_end = canonical_decimal_str(clip["trim_end_sec"])
+            if Decimal(trim_end) <= Decimal(trim_start):
+                raise PayloadValidationError(
+                    f"`track.clips[{idx}].trim_end_sec` ({trim_end}) must be > trim_start_sec ({trim_start})"
+                )
+            entry["trim_end_sec"] = trim_end
+        clips.append(entry)
+    return {
+        "name": name,
+        "length_bars": length_bars,
+        "clips": clips,
+    }
+
+
 def _normalize_mix_channel(payload: Any) -> dict[str, Any]:
     d = _require_dict("mix_channel", payload)
     name = _require_str("mix_channel", "name", d.get("name", ""), allow_empty=False)
@@ -285,6 +332,7 @@ def default_kind_registry() -> NodeKindRegistry:
     reg.register(KindSpec("phrase", _normalize_phrase, "Reusable melody notes + syllable-aligned lyrics"))
     reg.register(KindSpec("voice", _normalize_voice, "Reusable vocal or instrument synthesis profile"))
     reg.register(KindSpec("realization", _normalize_realization, "Derived rendered audio artifact metadata"))
+    reg.register(KindSpec("track", _normalize_track, "Timeline arrangement placing audio realizations at beat positions"))
     reg.register(KindSpec("mix_channel", _normalize_mix_channel, "Non-destructive mixer channel strip & FX chain"))
     reg.register(KindSpec("mix_chain", _normalize_mix_chain, "Master mix bus and channel ordering"))
     return reg
