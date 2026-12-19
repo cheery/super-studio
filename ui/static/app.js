@@ -9,8 +9,10 @@
     selectedVoiceId: null,
     selectedTrackId: null,
     selectedClipRef: null, // { trackId, clipId }
+    selectedBoardId: null,
     selectedNodeId: null,
     selectedChannelId: null,
+    showUnnamedNodes: false,
     lastAlignment: null,
     pendingSaves: new Map(), // nodeId -> { timer, payload }
     dragGraph: null,
@@ -111,6 +113,46 @@
     return (state.data?.nodes || []).filter((n) => n.kind === kind);
   }
 
+  function namedNodesByKind(kind) {
+    return (state.data?.nodes || []).filter((n) => n.kind === kind && n.is_named);
+  }
+
+  async function promptRenameNode(nodeId, titleHint = "Mikä tämä on?") {
+    const node = getNode(nodeId);
+    if (!node) return;
+    const entered = window.prompt(
+      `${titleHint}\n(Nimi dokumentoi solmun ja tekee siitä jaettavan; tyhjä nimi piilottaa yksityiseksi.)`,
+      node.name || ""
+    );
+    if (entered === null) return;
+    try {
+      await flushAllPendingSaves();
+      const res = await api("PATCH", `/api/nodes/${encodeURIComponent(nodeId)}/name`, { name: entered.trim() });
+      applyServerState(res.state);
+      showToast(entered.trim() ? `Named & shared: "${entered.trim()}"` : `Hidden as private unnamed node`);
+    } catch (err) {
+      showToast(err.message, 4500);
+    }
+  }
+
+  function resolveChannelParam(ch, nodeKey, fallbackKey, defVal) {
+    const nid = ch.payload?.[nodeKey];
+    if (nid) {
+      const n = getNode(nid);
+      if (n && n.kind === "decimal") return Number(n.payload.value);
+    }
+    return Number(ch.payload?.[fallbackKey] ?? defVal);
+  }
+
+  function resolveChannelFxModules(ch) {
+    const fxId = ch.payload?.fx_chain_node_id;
+    if (fxId) {
+      const fxNode = getNode(fxId);
+      if (fxNode && fxNode.kind === "fx_chain") return fxNode.payload.modules || [];
+    }
+    return ch.payload?.fx || [];
+  }
+
   function getNode(id) {
     return (state.data?.nodes || []).find((n) => n.id === id) || null;
   }
@@ -181,10 +223,9 @@
       const decoded = [];
 
       for (const ch of channels) {
-        const placements = ch.payload.placements || [];
-        const realId = placements[0]?.realization_id;
-        if (!realId) continue;
-        const rNode = getNode(realId);
+        const srcId = ch.payload.source_node_id || ch.payload.placements?.[0]?.realization_id;
+        if (!srcId) continue;
+        const rNode = getNode(srcId);
         if (!rNode || !rNode.audio_url) continue;
         try {
           const resp = await fetch(rNode.audio_url);
@@ -257,10 +298,12 @@
       if (!chain || !this.ctx) return;
       const p = ch.payload;
       const muted = p.mute || (anySolo && !p.solo);
-      chain.gain.gain.setTargetAtTime(muted ? 0 : this.dbToGain(p.gain_db), this.ctx.currentTime, 0.015);
-      chain.panner.pan.setTargetAtTime(Number(p.pan || 0), this.ctx.currentTime, 0.015);
+      const gainDb = resolveChannelParam(ch, "gain_node_id", "gain_db", 0);
+      const panVal = resolveChannelParam(ch, "pan_node_id", "pan", 0);
+      chain.gain.gain.setTargetAtTime(muted ? 0 : this.dbToGain(gainDb), this.ctx.currentTime, 0.015);
+      chain.panner.pan.setTargetAtTime(panVal, this.ctx.currentTime, 0.015);
 
-      const fxByType = Object.fromEntries((p.fx || []).map((f) => [f.type, f]));
+      const fxByType = Object.fromEntries(resolveChannelFxModules(ch).map((f) => [f.type, f]));
       const hpfCfg = fxByType.hpf || { enabled: false, freq_hz: 20 };
       chain.hpf.frequency.setTargetAtTime(hpfCfg.enabled ? Number(hpfCfg.freq_hz || 80) : 10, this.ctx.currentTime, 0.015);
 
@@ -625,6 +668,7 @@
     const phrases = nodesByKind("phrase");
     const voices = nodesByKind("voice");
     const tracks = nodesByKind("track");
+    const boards = nodesByKind("mix_board");
     const channels = nodesByKind("mix_channel");
 
     if (!state.selectedPhraseId || !getNode(state.selectedPhraseId)) {
@@ -636,8 +680,12 @@
     if (!state.selectedTrackId || !getNode(state.selectedTrackId)) {
       state.selectedTrackId = tracks[0]?.id || null;
     }
+    if (!state.selectedBoardId || !getNode(state.selectedBoardId)) {
+      const masterBoard = getTagNode("project.master");
+      state.selectedBoardId = (masterBoard?.kind === "mix_board" ? masterBoard.id : null) || boards[0]?.id || null;
+    }
     if (!state.selectedChannelId || !getNode(state.selectedChannelId)) {
-      state.selectedChannelId = channels[0]?.id || null;
+      state.selectedChannelId = channels[0]?.id || state.selectedBoardId || null;
     }
     if (state.selectedNodeId && !getNode(state.selectedNodeId)) {
       state.selectedNodeId = null;
@@ -1126,21 +1174,32 @@
       for (const clip of tr.payload.clips || []) {
         const rNode = getNode(clip.realization_id);
         const rawDurSec = rNode ? Number(rNode.payload.duration_sec || 2) : 2;
+        const leadSec = rNode ? Number(rNode.payload.lead_in_sec || 0) : 0;
+        const tailSec = rNode ? Number(rNode.payload.tail_sec || 0) : 0;
         const t0 = Number(clip.trim_start_sec || 0);
         const t1 = clip.trim_end_sec != null ? Number(clip.trim_end_sec) : rawDurSec;
         const effDurSec = Math.max(0.2, t1 - t0);
+        const effLeadSec = Math.max(0, leadSec - t0);
         const widthPx = Math.max(30, effDurSec * (bpm / 60) * bw);
-        const leftPx = Number(clip.start_beat || 0) * bw;
+        const leadPx = Math.min(widthPx * 0.45, effLeadSec * (bpm / 60) * bw);
+        const tailPx = Math.min(widthPx * 0.45, tailSec * (bpm / 60) * bw);
+        const leftPx = Math.max(0, Number(clip.start_beat || 0) * bw - leadPx);
 
         const block = document.createElement("div");
         const isSel = state.selectedClipRef?.trackId === tr.id && state.selectedClipRef?.clipId === clip.clip_id;
-        const isBounce = rNode?.origin?.command === "track.bounce";
+        const isBounce = rNode?.origin?.command === "track.bounce" || rNode?.origin?.command === "mix.bounce";
         block.className = `placed-clip ${isBounce ? "bounced" : ""} ${rNode?.is_stale ? "stale" : ""} ${isSel ? "selected" : ""}`;
         block.style.left = `${leftPx}px`;
         block.style.width = `${widthPx}px`;
+        const extraMeta = [
+          effLeadSec > 0 ? `+${effLeadSec.toFixed(1)}s pre` : "",
+          tailSec > 0 ? `+${tailSec.toFixed(1)}s tail` : "",
+        ].filter(Boolean).join(" · ");
         block.innerHTML = `
+          ${leadPx > 2 ? `<div class="clip-lead-zone" style="width:${leadPx}px" title="Lead-in (etuhäntä): ${effLeadSec.toFixed(2)}s"></div>` : ""}
+          ${tailPx > 2 ? `<div class="clip-tail-zone" style="width:${tailPx}px" title="Tail (häntä): ${tailSec.toFixed(2)}s"></div>` : ""}
           <div class="placed-clip-title">${clip.label || rNode?.label || clip.realization_id}</div>
-          <div class="placed-clip-meta">Beat ${clip.start_beat} · ${effDurSec.toFixed(1)}s · ${Number(clip.gain_db || 0).toFixed(1)} dB</div>
+          <div class="placed-clip-meta">Beat ${clip.start_beat} · ${effDurSec.toFixed(1)}s · ${Number(clip.gain_db || 0).toFixed(1)} dB${extraMeta ? ` · ${extraMeta}` : ""}</div>
         `;
         block.addEventListener("mousedown", (e) => {
           if (e.button !== 0) return;
@@ -1260,9 +1319,10 @@
       const n = byId.get(id);
       if (!n) return 0;
       let d = 0;
-      if (n.kind === "track") d = 2;
+      if (n.kind === "fx_chain") d = 2;
+      else if (n.kind === "track") d = 2;
       else if (n.kind === "mix_channel") d = 3;
-      else if (n.kind === "mix_chain") d = 4;
+      else if (n.kind === "mix_board" || n.kind === "mix_chain") d = 4;
       else if (n.upstream && n.upstream.length) {
         d = 1 + Math.max(...n.upstream.map((u) => getDepth(u, seen)));
       } else if (n.origin?.type === "thaw") {
@@ -1288,7 +1348,12 @@
   }
 
   function renderProvenanceGraph() {
-    const nodes = state.data?.nodes || [];
+    const allNodes = state.data?.nodes || [];
+    const unnamedCount = allNodes.filter((n) => !n.is_named && !n.is_derived).length;
+    const badgeEl = document.getElementById("unnamedCountBadge");
+    if (badgeEl) badgeEl.textContent = String(unnamedCount);
+    // Hide private unnamed source nodes by default (named & derived audio clips stay visible)
+    const nodes = state.showUnnamedNodes ? allNodes : allNodes.filter((n) => n.is_named || n.is_derived);
     const staleCount = (state.data?.stale_nodes || []).length;
     const refreshAllBtn = document.getElementById("btnRefreshAllStale");
     if (refreshAllBtn) {
@@ -1348,7 +1413,9 @@
         n.kind === "text" ? `"${n.payload.value}"` :
         n.kind === "phrase" ? `${n.payload.notes.length} notes · ${n.payload.length_bars} bars` :
         n.kind === "voice" ? `${n.payload.role} · ${n.payload.model_ref || "auto"}` :
+        n.kind === "fx_chain" ? `${(n.payload.modules || []).length} FX module(s)` :
         n.kind === "track" ? `${(n.payload.clips || []).length} clip(s) · ${n.payload.length_bars} bars` :
+        n.kind === "mix_board" ? `${(n.payload.channel_ids || []).length} channel(s)` :
         n.kind === "realization" ? `${n.payload.duration_sec}s · ${n.origin?.command || ""}` :
         n.payload.name || n.id;
 
@@ -1356,6 +1423,7 @@
       if (n.is_stale) badges.push(`<span class="badge badge-err">STALE</span>`);
       else if (n.is_derived) badges.push(`<span class="badge badge-derived">🔒 ${n.origin.output_key}</span>`);
       else if (n.is_thawed) badges.push(`<span class="badge badge-warn">THAWED</span>`);
+      else if (!n.is_named) badges.push(`<span class="badge badge-muted">private</span>`);
 
       const tagPills = (n.tags || []).map((t) => `<span class="badge badge-tag">#${t}</span>`).join("");
 
@@ -1364,7 +1432,7 @@
           <span class="dag-node-kind">${n.kind}</span>
           <span>${badges.join("")}</span>
         </div>
-        <div class="dag-node-title">${n.label || n.payload.name || n.id}</div>
+        <div class="dag-node-title">${n.name || n.label || n.payload.name || n.id}</div>
         <div class="dag-node-sub">${summary}</div>
         ${tagPills ? `<div class="dag-node-tags">${tagPills}</div>` : ""}
       `;
@@ -1480,8 +1548,12 @@
 
     bodyEl.innerHTML = `
       <div class="insp-section">
-        <h4>Identity &amp; Provenance</h4>
-        <div><strong>ID:</strong> <code>${node.id}</code></div>
+        <h4>Identity &amp; Documentation ("Mikä tämä on?")</h4>
+        <div><strong>ID:</strong> <code>${node.id}</code> <span class="badge ${node.is_named ? "badge-ok" : "badge-muted"}">${node.is_named ? "Named · Shared" : "Unnamed · Private"}</span></div>
+        <div style="display:flex;gap:6px;margin:6px 0">
+          <input type="text" id="inspDocName" value="${(node.name || "").replace(/"/g, "&quot;")}" placeholder="Anna nimi jakamista varten..." style="flex:1" />
+          <button class="btn btn-sm" id="inspBtnRename">Save Name</button>
+        </div>
         <div><strong>Content Hash:</strong> <span class="hash-mono">${node.content_hash.slice(0, 16)}…</span></div>
         <div style="margin-top:6px">${originHtml}</div>
         ${actions.length ? `<div class="insp-actions" style="margin-top:8px">${actions.join("")}</div>` : ""}
@@ -1505,6 +1577,16 @@
       </div>
     `;
 
+    document.getElementById("inspBtnRename")?.addEventListener("click", async () => {
+      const val = document.getElementById("inspDocName").value.trim();
+      try {
+        const res = await api("PATCH", `/api/nodes/${encodeURIComponent(node.id)}/name`, { name: val });
+        applyServerState(res.state);
+        showToast(val ? `Named "${val}" (now shareable)` : `Cleared name (now private)`);
+      } catch (err) {
+        showToast(err.message, 4500);
+      }
+    });
     document.getElementById("inspBtnRefresh")?.addEventListener("click", async () => {
       const btn = document.getElementById("inspBtnRefresh");
       if (btn) {
@@ -1573,37 +1655,204 @@
     });
   }
 
-  // ==================== LENS 3: MIXER & HORIZONTAL FX RACK ====================
+  // ==================== LENS 4: RECURSIVE MIXBOARD, DYNAMIC SENDS & MODULAR FX RACK ====================
+
+  const FX_MODULE_SPECS = {
+    hpf: { title: "High-Pass Filter", defaults: { type: "hpf", enabled: true, freq_hz: 80 }, fields: [["freq_hz", "Freq Hz", 20, 300, 5]] },
+    eq3: {
+      title: "3-Band EQ",
+      defaults: { type: "eq3", enabled: true, low_db: 0, mid_db: 0, high_db: 0 },
+      fields: [["low_db", "Low dB", -12, 12, 0.5], ["mid_db", "Mid dB", -12, 12, 0.5], ["high_db", "High dB", -12, 12, 0.5]],
+    },
+    comp: {
+      title: "Compressor",
+      defaults: { type: "comp", enabled: true, threshold_db: -18, ratio: 3, attack_ms: 12, release_ms: 140 },
+      fields: [["threshold_db", "Thresh dB", -36, 0, 1], ["ratio", "Ratio", 1, 12, 0.5], ["attack_ms", "Attack ms", 2, 80, 2]],
+    },
+    drive: { title: "Drive / Warmth", defaults: { type: "drive", enabled: true, amount: 0.25 }, fields: [["amount", "Drive", 0, 1, 0.05]] },
+    chorus: {
+      title: "Chorus / Width",
+      defaults: { type: "chorus", enabled: true, depth_ms: 6, rate_hz: 0.8, wet: 0.3 },
+      fields: [["wet", "Wet", 0, 1, 0.05], ["depth_ms", "Depth ms", 1, 16, 0.5], ["rate_hz", "Rate Hz", 0.1, 4, 0.1]],
+    },
+    delay: {
+      title: "Delay (+Tail)",
+      defaults: { type: "delay", enabled: true, time_ms: 350, feedback: 0.35, wet: 0.25 },
+      fields: [["time_ms", "Time ms", 50, 900, 10], ["feedback", "Feedback", 0, 0.8, 0.05], ["wet", "Wet", 0, 1, 0.05]],
+    },
+    room: {
+      title: "Room Reverb (+Tail)",
+      defaults: { type: "room", enabled: true, wet: 0.25, decay_sec: 1.5 },
+      fields: [["wet", "Wet", 0, 1, 0.02], ["decay_sec", "Decay s", 0.3, 4.5, 0.1]],
+    },
+    limiter: { title: "Limiter", defaults: { type: "limiter", enabled: true, ceiling_db: -1 }, fields: [["ceiling_db", "Ceiling dB", -6, 0, 0.2]] },
+  };
+
+  function updateDecimalNodeOrField(stripNode, nodeKey, fallbackKey, newVal) {
+    const nid = stripNode.payload?.[nodeKey];
+    if (nid) {
+      const decNode = getNode(nid);
+      if (decNode && decNode.is_editable) {
+        decNode.payload.value = String(newVal);
+        scheduleNodeSave(decNode.id, decNode.payload, 140);
+        return;
+      }
+    }
+    stripNode.payload[fallbackKey] = String(newVal);
+    scheduleNodeSave(stripNode.id, stripNode.payload, 140);
+  }
+
+  function buildStripSendsHtml(stripNode, allTargets) {
+    const sends = Array.isArray(stripNode.payload.sends) ? stripNode.payload.sends : [];
+    const targetOpts = allTargets
+      .filter((t) => t.id !== stripNode.id)
+      .map((t) => `<option value="${t.id}">${t.name || t.payload.name || t.id} (${t.kind === "mix_board" ? "Board" : "Ch"})</option>`)
+      .join("");
+
+    const activeHtml = sends.map((s, idx) => {
+      const lvlNode = s.level_node_id ? getNode(s.level_node_id) : null;
+      const lvlVal = lvlNode ? Number(lvlNode.payload.value) : Number(s.level ?? 0.25);
+      const tgtOpts = allTargets
+        .filter((t) => t.id !== stripNode.id)
+        .map((t) => `<option value="${t.id}" ${t.id === s.target_channel_id ? "selected" : ""}>${t.name || t.payload.name || t.id}</option>`)
+        .join("");
+      return `
+        <div class="send-slot" data-send-idx="${idx}">
+          <select class="send-target-sel">${tgtOpts}</select>
+          <input class="send-lvl-slider" type="range" min="0" max="1" step="0.02" value="${lvlVal}" title="Send level ${Math.round(lvlVal * 100)}%" />
+          ${lvlNode ? `<button class="icon-btn ${lvlNode.is_named ? "named" : ""}" data-name-node="${lvlNode.id}" title="Name/share send level">🏷</button>` : ""}
+          <button class="icon-btn send-rm-btn" title="Remove send">×</button>
+        </div>
+      `;
+    }).join("");
+
+    return `
+      <div class="sends-box">
+        <div class="sends-box-title">Sends (${sends.length})</div>
+        ${activeHtml}
+        <div class="send-slot">
+          <select class="send-add-sel" title="Add Send to any Channel or MixBoard">
+            <option value="">+ Send to channel…</option>
+            ${targetOpts}
+          </select>
+        </div>
+      </div>
+    `;
+  }
+
+  function wireStripSendEvents(stripEl, stripNode) {
+    const sends = Array.isArray(stripNode.payload.sends) ? stripNode.payload.sends : [];
+    stripEl.querySelectorAll("[data-send-idx]").forEach((row) => {
+      const idx = Number(row.dataset.sendIdx);
+      const s = sends[idx];
+      if (!s) return;
+      row.querySelector(".send-target-sel").addEventListener("change", (e) => {
+        s.target_channel_id = e.target.value;
+        scheduleNodeSave(stripNode.id, stripNode.payload, 80);
+      });
+      row.querySelector(".send-lvl-slider").addEventListener("input", (e) => {
+        const val = String(e.target.value);
+        if (s.level_node_id && getNode(s.level_node_id)) {
+          const ln = getNode(s.level_node_id);
+          ln.payload.value = val;
+          scheduleNodeSave(ln.id, ln.payload, 140);
+        } else {
+          s.level = val;
+          scheduleNodeSave(stripNode.id, stripNode.payload, 140);
+        }
+      });
+      row.querySelector(".send-rm-btn").addEventListener("click", () => {
+        stripNode.payload.sends = sends.filter((_, i) => i !== idx);
+        renderMixer();
+        scheduleNodeSave(stripNode.id, stripNode.payload, 80);
+      });
+    });
+
+    stripEl.querySelector(".send-add-sel")?.addEventListener("change", async (e) => {
+      const targetId = e.target.value;
+      if (!targetId) return;
+      await flushAllPendingSaves();
+      try {
+        const lvlRes = await api("POST", "/api/nodes", {
+          kind: "decimal",
+          name: "",
+          payload: { value: "0.25", unit: "send" },
+        });
+        const cur = getNode(stripNode.id);
+        const p = structuredClone(cur.payload);
+        const curSends = Array.isArray(p.sends) ? p.sends : [];
+        curSends.push({
+          send_id: `send_${Date.now().toString(36)}`,
+          target_channel_id: targetId,
+          level_node_id: lvlRes.node.id,
+          pre_fader: false,
+        });
+        p.sends = curSends;
+        const upd = await api("PUT", `/api/nodes/${encodeURIComponent(stripNode.id)}`, { payload: p });
+        applyServerState(upd.state);
+      } catch (err) {
+        showToast(err.message, 4500);
+        renderMixer();
+      }
+    });
+  }
 
   function renderMixer() {
+    const boards = nodesByKind("mix_board");
+    const boardSel = document.getElementById("mixerBoardSelect");
+    if (boardSel) {
+      boardSel.innerHTML = boards
+        .map((b) => `<option value="${b.id}" ${b.id === state.selectedBoardId ? "selected" : ""}>${b.name || b.payload.name}${b.tags?.includes("project.master") ? " (#master)" : ""}</option>`)
+        .join("");
+    }
+
+    const activeBoard = getNode(state.selectedBoardId) || boards[0] || null;
     const container = document.getElementById("channelStrips");
-    const channels = nodesByKind("mix_channel");
-    const reals = nodesByKind("realization");
-    const master = getTagNode("project.master");
+    const allAudioSources = [...nodesByKind("realization"), ...nodesByKind("track"), ...boards];
+    const allSendTargets = [...nodesByKind("mix_channel"), ...boards];
+    const namedDecimals = namedNodesByKind("decimal");
 
     container.innerHTML = "";
-    for (const ch of channels) {
+    const childIds = activeBoard ? (activeBoard.payload.channel_ids || []) : nodesByKind("mix_channel").map((c) => c.id);
+    const childStrips = childIds.map((id) => getNode(id)).filter(Boolean);
+
+    for (const ch of childStrips) {
       const p = ch.payload;
-      const activeRealId = p.placements?.[0]?.realization_id || "";
+      const isSubBoard = ch.kind === "mix_board";
+      const gainVal = resolveChannelParam(ch, "gain_node_id", "gain_db", 0);
+      const panVal = resolveChannelParam(ch, "pan_node_id", "pan", 0);
+      const gainNode = p.gain_node_id ? getNode(p.gain_node_id) : null;
+      const panNode = p.pan_node_id ? getNode(p.pan_node_id) : null;
+      const activeSrcId = p.source_node_id || p.placements?.[0]?.realization_id || "";
+
       const strip = document.createElement("div");
-      strip.className = `strip ${ch.id === state.selectedChannelId ? "selected" : ""}`;
+      strip.className = `strip ${ch.id === state.selectedChannelId ? "selected" : ""} ${isSubBoard ? "master" : ""}`;
       strip.innerHTML = `
         <div class="strip-title">
-          <span>${p.name}</span>
-          <span class="muted" style="font-size:11px">${Number(p.gain_db).toFixed(1)} dB</span>
+          <span>${ch.name || p.name}${isSubBoard ? " ◫" : ""}</span>
+          <span class="muted" style="font-size:11px">${gainVal.toFixed(1)} dB</span>
         </div>
-        <select class="strip-take-sel" title="Assign rendered Realization (A/B take switcher)">
-          <option value="">(No audio assigned)</option>
-          ${reals.map((r) => `<option value="${r.id}" ${r.id === activeRealId ? "selected" : ""}>${r.label || r.id}${r.is_stale ? " [STALE]" : ""}</option>`).join("")}
-        </select>
+        ${isSubBoard ? `<div class="muted" style="font-size:11px">Submix MixBoard (${(p.channel_ids || []).length} ch)</div>` : `
+          <select class="strip-take-sel" title="Route any Clip, Track, or MixBoard into this channel">
+            <option value="">(No source / Receive Sends only)</option>
+            ${allAudioSources.filter((s) => s.id !== ch.id && s.id !== activeBoard?.id).map((s) => `<option value="${s.id}" ${s.id === activeSrcId ? "selected" : ""}>[${s.kind}] ${s.name || s.label || s.payload.name || s.id}${s.is_stale ? " [STALE]" : ""}</option>`).join("")}
+          </select>
+        `}
         <div class="meter-fader-row">
           <div class="meter-bar"><div class="meter-fill" data-meter-id="${ch.id}"></div></div>
-          <input class="v-fader" type="range" min="-24" max="6" step="0.5" value="${p.gain_db}" />
+          <input class="v-fader" type="range" min="-24" max="6" step="0.5" value="${gainVal}" />
         </div>
-        <label class="fx-row"><span>Pan</span>
-          <input class="pan-slider" type="range" min="-1" max="1" step="0.05" value="${p.pan}" />
-          <span>${Number(p.pan).toFixed(2)}</span>
-        </label>
+        <div class="strip-param-row">
+          <span class="muted">Vol</span>
+          ${gainNode ? `<button class="icon-btn ${gainNode.is_named ? "named" : ""}" data-name-node="${gainNode.id}" title="${gainNode.is_named ? `Shared: ${gainNode.name}` : "Name/share Volume node"}">🏷${gainNode.is_named ? ` ${gainNode.name}` : ""}</button>` : ""}
+          ${namedDecimals.length ? `<select class="link-gain-sel" title="Link Volume to a named Decimal node"><option value="">link…</option>${namedDecimals.map((d) => `<option value="${d.id}" ${d.id === p.gain_node_id ? "selected" : ""}>${d.name} (${d.payload.value})</option>`).join("")}</select>` : ""}
+        </div>
+        <div class="strip-param-row">
+          <span class="muted">Pan</span>
+          <input class="pan-slider" type="range" min="-1" max="1" step="0.05" value="${panVal}" />
+          ${panNode ? `<button class="icon-btn ${panNode.is_named ? "named" : ""}" data-name-node="${panNode.id}" title="Name/share Pan node">🏷</button>` : ""}
+        </div>
+        ${buildStripSendsHtml(ch, allSendTargets)}
         <div class="ms-row">
           <button class="ms-btn ${p.mute ? "active-mute" : ""}" data-act="mute">M</button>
           <button class="ms-btn ${p.solo ? "active-solo" : ""}" data-act="solo">S</button>
@@ -1615,21 +1864,25 @@
         state.selectedChannelId = ch.id;
         renderMixer();
       });
-      strip.querySelector(".strip-take-sel").addEventListener("change", (e) => {
-        const rid = e.target.value;
-        ch.payload.placements = rid ? [{ realization_id: rid, start_bar: 0 }] : [];
+      strip.querySelector(".strip-take-sel")?.addEventListener("change", (e) => {
+        const sid = e.target.value;
+        ch.payload.source_node_id = sid || undefined;
+        ch.payload.placements = sid && getNode(sid)?.kind === "realization" ? [{ realization_id: sid, start_bar: 0 }] : [];
         scheduleNodeSave(ch.id, ch.payload, 80);
       });
       strip.querySelector(".v-fader").addEventListener("input", (e) => {
-        ch.payload.gain_db = String(e.target.value);
         strip.querySelector(".strip-title span.muted").textContent = `${Number(e.target.value).toFixed(1)} dB`;
+        updateDecimalNodeOrField(ch, "gain_node_id", "gain_db", e.target.value);
         audioMixer.syncAllLiveParams();
-        scheduleNodeSave(ch.id, ch.payload, 150);
+      });
+      strip.querySelector(".link-gain-sel")?.addEventListener("change", (e) => {
+        if (!e.target.value) return;
+        ch.payload.gain_node_id = e.target.value;
+        scheduleNodeSave(ch.id, ch.payload, 60);
       });
       strip.querySelector(".pan-slider").addEventListener("input", (e) => {
-        ch.payload.pan = String(e.target.value);
+        updateDecimalNodeOrField(ch, "pan_node_id", "pan", e.target.value);
         audioMixer.syncAllLiveParams();
-        scheduleNodeSave(ch.id, ch.payload, 150);
       });
       strip.querySelector('[data-act="mute"]').addEventListener("click", () => {
         ch.payload.mute = !ch.payload.mute;
@@ -1643,30 +1896,55 @@
         scheduleNodeSave(ch.id, ch.payload, 60);
         renderMixer();
       });
-
+      strip.querySelectorAll("[data-name-node]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          promptRenameNode(btn.dataset.nameNode, "Mikä tämä parametri on?");
+        });
+      });
+      wireStripSendEvents(strip, ch);
       container.appendChild(strip);
     }
 
-    if (master) {
+    // Active MixBoard Output Strip (a MixBoard IS itself a Channel!)
+    if (activeBoard) {
+      const mGain = resolveChannelParam(activeBoard, "gain_node_id", "gain_db", 0);
+      const mLufs = resolveChannelParam(activeBoard, "target_lufs_node_id", "target_lufs", -14);
+      const mGainNode = activeBoard.payload.gain_node_id ? getNode(activeBoard.payload.gain_node_id) : null;
       const mStrip = document.createElement("div");
-      mStrip.className = "strip master";
+      mStrip.className = `strip master ${activeBoard.id === state.selectedChannelId ? "selected" : ""}`;
       mStrip.innerHTML = `
         <div class="strip-title">
-          <span>Master Bus</span>
-          <span class="badge badge-tag">#master</span>
+          <span>${activeBoard.name || activeBoard.payload.name}</span>
+          <span class="badge badge-tag">${activeBoard.tags?.includes("project.master") ? "#master" : "Board"}</span>
         </div>
-        <div class="muted" style="font-size:11px">Target: ${master.payload.target_lufs} LUFS</div>
+        <div class="muted" style="font-size:11px">Target: ${mLufs} LUFS · ${(activeBoard.payload.channel_ids || []).length} ch</div>
         <div class="meter-fader-row">
           <div class="meter-bar"><div class="meter-fill" data-meter-id="__master__"></div></div>
-          <input class="v-fader" id="masterFader" type="range" min="-18" max="6" step="0.5" value="${master.payload.master_gain_db}" />
+          <input class="v-fader" id="masterFader" type="range" min="-18" max="6" step="0.5" value="${mGain}" />
         </div>
-        <div class="muted" style="text-align:center">${Number(master.payload.master_gain_db).toFixed(1)} dB</div>
+        <div class="strip-param-row" style="justify-content:center">
+          <span>${mGain.toFixed(1)} dB</span>
+          ${mGainNode ? `<button class="icon-btn ${mGainNode.is_named ? "named" : ""}" data-name-node="${mGainNode.id}" title="Name/share board gain">🏷</button>` : ""}
+        </div>
+        ${buildStripSendsHtml(activeBoard, allSendTargets)}
       `;
-      mStrip.querySelector("#masterFader").addEventListener("input", (e) => {
-        master.payload.master_gain_db = String(e.target.value);
-        audioMixer.syncAllLiveParams();
-        scheduleNodeSave(master.id, master.payload, 150);
+      mStrip.addEventListener("click", (e) => {
+        if (["SELECT", "INPUT", "BUTTON"].includes(e.target.tagName)) return;
+        state.selectedChannelId = activeBoard.id;
+        renderMixer();
       });
+      mStrip.querySelector("#masterFader").addEventListener("input", (e) => {
+        updateDecimalNodeOrField(activeBoard, "gain_node_id", "gain_db", e.target.value);
+        audioMixer.syncAllLiveParams();
+      });
+      mStrip.querySelectorAll("[data-name-node]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          promptRenameNode(btn.dataset.nameNode, "Mikä tämä parametri on?");
+        });
+      });
+      wireStripSendEvents(mStrip, activeBoard);
       container.appendChild(mStrip);
     }
 
@@ -1676,67 +1954,134 @@
   function renderFxRack() {
     const ch = getNode(state.selectedChannelId);
     const title = document.getElementById("fxRackTitle");
+    const scopeBadge = document.getElementById("fxChainScopeBadge");
+    const sharedPicker = document.getElementById("fxSharedPicker");
+    const presetPicker = document.getElementById("fxPresetPicker");
     const grid = document.getElementById("fxModules");
-    if (!ch) {
+    if (!ch || !["mix_channel", "mix_board"].includes(ch.kind)) {
       title.textContent = "Channel FX Rack";
-      grid.innerHTML = `<span class="muted">No channel selected.</span>`;
+      grid.innerHTML = `<span class="muted">Select any channel or MixBoard strip above to edit its modular FX rack.</span>`;
       return;
     }
-    title.textContent = `FX Rack — ${ch.payload.name}`;
-    const fxList = ch.payload.fx && ch.payload.fx.length ? ch.payload.fx : [
-      { type: "hpf", enabled: true, freq_hz: 80 },
-      { type: "eq3", enabled: true, low_db: 0, mid_db: 0, high_db: 0 },
-      { type: "comp", enabled: false, threshold_db: -18, ratio: 3, attack_ms: 12, release_ms: 140 },
-      { type: "room", enabled: false, wet: 0.18, decay_sec: 1.4 },
-    ];
-    ch.payload.fx = fxList;
 
-    const specs = [
-      { type: "hpf", title: "1 · High-Pass Filter", fields: [["freq_hz", "Freq (Hz)", 20, 300, 5]] },
-      { type: "eq3", title: "2 · 3-Band EQ", fields: [["low_db", "Low dB", -12, 12, 0.5], ["mid_db", "Mid dB", -12, 12, 0.5], ["high_db", "High dB", -12, 12, 0.5]] },
-      { type: "comp", title: "3 · Compressor", fields: [["threshold_db", "Thresh dB", -36, 0, 1], ["ratio", "Ratio", 1, 12, 0.5], ["attack_ms", "Attack ms", 2, 80, 2]] },
-      { type: "room", title: "4 · Room Space", fields: [["wet", "Wet Mix", 0, 0.8, 0.02], ["decay_sec", "Decay s", 0.3, 4.0, 0.1]] },
-    ];
+    const fxNode = ch.payload.fx_chain_node_id ? getNode(ch.payload.fx_chain_node_id) : null;
+    title.textContent = `FX Rack — ${ch.name || ch.payload.name}`;
+    if (scopeBadge) {
+      if (fxNode && fxNode.is_named) {
+        scopeBadge.textContent = `🏷 ${fxNode.name} (Shared)`;
+        scopeBadge.className = "badge badge-ok";
+      } else {
+        scopeBadge.textContent = fxNode ? "Private FX" : "Inline FX";
+        scopeBadge.className = "badge badge-muted";
+      }
+    }
+
+    const namedFx = namedNodesByKind("fx_chain");
+    if (sharedPicker) {
+      sharedPicker.innerHTML = `<option value="">Use Shared FX…</option>` +
+        namedFx.map((f) => `<option value="${f.id}" ${f.id === ch.payload.fx_chain_node_id ? "selected" : ""}>🏷 ${f.name} (${(f.payload.modules || []).length})</option>`).join("");
+    }
+    const presets = state.data?.fx_presets || {};
+    if (presetPicker) {
+      presetPicker.innerHTML = `<option value="">Role Preset…</option>` +
+        Object.keys(presets).map((k) => `<option value="${k}">${k.replace(/_/g, " ")}</option>`).join("");
+    }
+
+    const modules = fxNode ? (fxNode.payload.modules || []) : (ch.payload.fx || []);
+    const saveFx = (delayMs = 140) => {
+      if (fxNode) {
+        fxNode.payload.modules = modules;
+        scheduleNodeSave(fxNode.id, fxNode.payload, delayMs);
+      } else {
+        ch.payload.fx = modules;
+        scheduleNodeSave(ch.id, ch.payload, delayMs);
+      }
+      audioMixer.syncAllLiveParams();
+    };
+
+    const sidechainSources = [
+      ...nodesByKind("mix_channel"),
+      ...nodesByKind("mix_board"),
+      ...nodesByKind("track"),
+      ...nodesByKind("realization"),
+    ].filter((n) => n.id !== ch.id);
+
+    if (modules.length === 0) {
+      grid.innerHTML = `<span class="muted" style="padding:10px">Empty FX chain — pick a <strong>Role Preset</strong> or click <strong>+ Add FX…</strong> above!</span>`;
+      return;
+    }
 
     grid.innerHTML = "";
-    for (const spec of specs) {
-      let fx = fxList.find((f) => f.type === spec.type);
-      if (!fx) {
-        fx = { type: spec.type, enabled: false };
-        fxList.push(fx);
-      }
+    modules.forEach((mod, idx) => {
+      const spec = FX_MODULE_SPECS[mod.type] || { title: mod.type.toUpperCase(), fields: [] };
       const card = document.createElement("div");
-      card.className = `fx-card ${fx.enabled ? "" : "bypassed"}`;
+      card.className = `fx-card ${mod.enabled ? "" : "bypassed"}`;
+      const scHtml = mod.type === "comp" ? `
+        <label class="fx-row" title="Multi-input sidechain detector (e.g. duck piano from Lead Vocal)">
+          <span>Sidechain</span>
+          <select class="fx-sc-sel" style="flex:1;font-size:11px;padding:2px">
+            <option value="">(Self)</option>
+            ${sidechainSources.map((s) => `<option value="${s.id}" ${s.id === mod.sidechain_node_id ? "selected" : ""}>${s.name || s.label || s.payload.name || s.id}</option>`).join("")}
+          </select>
+        </label>
+      ` : "";
+
       card.innerHTML = `
         <div class="fx-card-head">
-          <span>${spec.title}</span>
-          <label><input type="checkbox" class="fx-enable" ${fx.enabled ? "checked" : ""} /> On</label>
+          <span>${idx + 1} · ${spec.title}</span>
+          <span style="display:flex;gap:3px;align-items:center">
+            <input type="checkbox" class="fx-enable" ${mod.enabled ? "checked" : ""} title="Enable / Bypass" />
+            <button class="icon-btn fx-left" ${idx === 0 ? "disabled" : ""} title="Move left">←</button>
+            <button class="icon-btn fx-right" ${idx === modules.length - 1 ? "disabled" : ""} title="Move right">→</button>
+            <button class="icon-btn fx-del" title="Remove module">×</button>
+          </span>
         </div>
+        ${scHtml}
         ${spec.fields.map(([k, lbl, min, max, step]) => `
           <label class="fx-row">
             <span>${lbl}</span>
-            <input type="range" data-key="${k}" min="${min}" max="${max}" step="${step}" value="${fx[k] ?? min}" />
-            <span class="fx-val">${fx[k] ?? min}</span>
+            <input type="range" data-key="${k}" min="${min}" max="${max}" step="${step}" value="${mod[k] ?? min}" />
+            <span class="fx-val">${mod[k] ?? min}</span>
           </label>
         `).join("")}
       `;
+
       card.querySelector(".fx-enable").addEventListener("change", (e) => {
-        fx.enabled = e.target.checked;
-        card.classList.toggle("bypassed", !fx.enabled);
-        audioMixer.syncAllLiveParams();
-        scheduleNodeSave(ch.id, ch.payload, 100);
+        mod.enabled = e.target.checked;
+        card.classList.toggle("bypassed", !mod.enabled);
+        saveFx(80);
+      });
+      card.querySelector(".fx-left")?.addEventListener("click", () => {
+        if (idx <= 0) return;
+        [modules[idx - 1], modules[idx]] = [modules[idx], modules[idx - 1]];
+        saveFx(60);
+        renderFxRack();
+      });
+      card.querySelector(".fx-right")?.addEventListener("click", () => {
+        if (idx >= modules.length - 1) return;
+        [modules[idx], modules[idx + 1]] = [modules[idx + 1], modules[idx]];
+        saveFx(60);
+        renderFxRack();
+      });
+      card.querySelector(".fx-del").addEventListener("click", () => {
+        modules.splice(idx, 1);
+        saveFx(60);
+        renderFxRack();
+      });
+      card.querySelector(".fx-sc-sel")?.addEventListener("change", (e) => {
+        mod.sidechain_node_id = e.target.value || undefined;
+        saveFx(60);
       });
       card.querySelectorAll("input[type=range]").forEach((slider) => {
         slider.addEventListener("input", (e) => {
           const k = e.target.dataset.key;
-          fx[k] = Number(e.target.value);
+          mod[k] = Number(e.target.value);
           e.target.nextElementSibling.textContent = e.target.value;
-          audioMixer.syncAllLiveParams();
-          scheduleNodeSave(ch.id, ch.payload, 150);
+          saveFx(140);
         });
       });
       grid.appendChild(card);
-    }
+    });
   }
 
   // ==================== MASTER RENDER & EVENT WIRING ====================
@@ -1763,7 +2108,8 @@
     const phrase = getNode(state.selectedPhraseId);
     const voice = getNode(state.selectedVoiceId);
     if (!phrase || !voice) return;
-    const seed = Number(document.getElementById("composerSeed").value || 42);
+    const seedNode = getTagNode("project.seed");
+    const seed = seedNode ? Number(seedNode.payload.value) : Number(document.getElementById("composerSeed").value || 42);
     const matchingChannel = nodesByKind("mix_channel").find(
       (c) => (voice.payload.role === "vocal") === c.payload.name.toLowerCase().includes("vocal")
     );
@@ -1778,6 +2124,7 @@
         phrase_id: phrase.id,
         voice_id: voice.id,
         seed,
+        seed_node_id: seedNode?.id || null,
         engine_id: engineId,
         assign_channel_id: matchingChannel?.id || null,
       });
@@ -1910,6 +2257,19 @@
       showToast(`Thawed editable phrase: ${res.node.id}`);
     });
 
+    document.getElementById("composerSeed").addEventListener("change", (e) => {
+      const seedNode = getTagNode("project.seed");
+      if (seedNode && seedNode.is_editable) {
+        const p = structuredClone(seedNode.payload);
+        p.value = String(e.target.value);
+        scheduleNodeSave(seedNode.id, p, 80);
+      }
+    });
+    document.getElementById("btnNameSeed").addEventListener("click", () => {
+      const seedNode = getTagNode("project.seed");
+      if (seedNode) promptRenameNode(seedNode.id, "Mikä tämä Seed-solmu on?");
+    });
+
     document.getElementById("btnPlayMelody").addEventListener("click", toggleComposerMelody);
     document.getElementById("btnPreviewGuide").addEventListener("click", () => runRender("guide_synth"));
     document.getElementById("btnRenderAceStep").addEventListener("click", () => runRender("acestep"));
@@ -1938,47 +2298,145 @@
 
     document.getElementById("btnRefreshAllStale").addEventListener("click", refreshAllStaleNodes);
 
+    document.getElementById("chkShowUnnamed").addEventListener("change", (e) => {
+      state.showUnnamedNodes = e.target.checked;
+      renderProvenanceGraph();
+    });
+
     document.querySelectorAll("[data-create-kind]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const kind = btn.dataset.createKind;
         const defaults = {
-          text: { label: "Lyrics / Text", payload: { value: "auto on punainen", language: "fi", role: "lyrics" } },
-          decimal: { label: "Parameter", payload: { value: "0.82", unit: "scale" } },
-          voice: { label: "New Voice", payload: { name: "Solo Strings (Turbo)", role: "instrument", caption: "solo expressive cello", engine_id: "acestep", model_ref: "stage2_turbo_super", default_params: {} } },
-          phrase: { label: "New Phrase", payload: { name: "New Idea", length_bars: 4, notes: [], lyrics_text: "", language: "fi" } },
-          track: { label: "New Track", payload: { name: "Arrangement Track", length_bars: 8, clips: [] } },
+          text: { name: "Lyrics / Text", label: "Lyrics / Text", payload: { value: "auto on punainen", language: "fi", role: "lyrics" } },
+          decimal: { name: "Parameter", label: "Parameter", payload: { value: "0.82", unit: "scale" } },
+          voice: { name: "Solo Strings (Turbo)", label: "New Voice", payload: { name: "Solo Strings (Turbo)", role: "instrument", caption: "solo expressive cello", engine_id: "acestep", model_ref: "stage2_turbo_super", default_params: {} } },
+          phrase: { name: "New Idea", label: "New Phrase", payload: { name: "New Idea", length_bars: 4, notes: [], lyrics_text: "", language: "fi" } },
+          track: { name: "Arrangement Track", label: "New Track", payload: { name: "Arrangement Track", length_bars: 8, clips: [] } },
+          fx_chain: { name: "Shared FX Chain", label: "Shared FX Chain", payload: { modules: [{ type: "hpf", enabled: true, freq_hz: 90 }, { type: "room", enabled: true, wet: 0.25, decay_sec: 1.5 }], preset: "" } },
+          mix_board: { name: "Submix Board", label: "Submix Board", payload: { name: "Submix Board", channel_ids: [], sends: [] } },
         };
         const d = defaults[kind];
-        const res = await api("POST", "/api/nodes", { kind, label: d.label, payload: d.payload });
+        const res = await api("POST", "/api/nodes", { kind, name: d.name, label: d.label, payload: d.payload });
         state.selectedNodeId = res.node.id;
         applyServerState(res.state);
         showToast(`Created ${kind} node: ${res.node.id}`);
       });
     });
 
+    document.getElementById("mixerBoardSelect").addEventListener("change", (e) => {
+      state.selectedBoardId = e.target.value;
+      renderMixer();
+    });
+    document.getElementById("btnNewBoard").addEventListener("click", async () => {
+      const n = nodesByKind("mix_board").length + 1;
+      const bName = window.prompt("New MixBoard name (e.g. Vocals Bus or Synthwave Mix B):", `MixBoard ${n}`);
+      if (!bName) return;
+      const res = await api("POST", "/api/nodes", {
+        kind: "mix_board",
+        name: bName.trim(),
+        label: bName.trim(),
+        payload: { name: bName.trim(), channel_ids: [], sends: [] },
+      });
+      state.selectedBoardId = res.node.id;
+      applyServerState(res.state);
+      showToast(`Created MixBoard: ${bName.trim()}`);
+    });
     document.getElementById("btnAddChannel").addEventListener("click", async () => {
       const idx = nodesByKind("mix_channel").length + 1;
-      const res = await api("POST", "/api/nodes", {
-        kind: "mix_channel",
-        label: `Mix: Channel ${idx}`,
-        payload: {
-          name: `Channel ${idx}`,
-          gain_db: "0",
-          pan: "0",
-          mute: false,
-          solo: false,
-          fx: [
-            { type: "hpf", enabled: true, freq_hz: 80 },
-            { type: "eq3", enabled: true, low_db: 0, mid_db: 0, high_db: 0 },
-            { type: "comp", enabled: false, threshold_db: -18, ratio: 3, attack_ms: 12, release_ms: 140 },
-            { type: "room", enabled: false, wet: 0.18, decay_sec: 1.4 },
-          ],
-          sends: {},
-          placements: [],
-        },
+      const res = await api("POST", "/api/commands/create-channel", {
+        board_id: state.selectedBoardId,
+        name: `Channel ${idx}`,
       });
       state.selectedChannelId = res.node.id;
       applyServerState(res.state);
+    });
+    document.getElementById("btnBounceMix").addEventListener("click", async () => {
+      await flushAllPendingSaves();
+      if (!state.selectedBoardId) return;
+      showToast("Bouncing MixBoard (submixes + Sends + FX) to 48 kHz WAV…");
+      try {
+        const res = await api("POST", "/api/commands/bounce-mix", { board_id: state.selectedBoardId });
+        applyServerState(res.state);
+        const bar = document.getElementById("mixBounceResultBar");
+        if (bar) {
+          bar.innerHTML = `<span class="badge badge-ok">Bounced${res.cache_hit ? " (cached)" : ""}</span> <audio controls src="${res.audio_url}" style="height:28px"></audio>`;
+        }
+        showToast(`Bounced mix: ${res.node.label || res.node.id}`);
+      } catch (err) {
+        showToast(`Bounce failed: ${err.message}`, 4500);
+      }
+    });
+    document.getElementById("btnNameFxChain").addEventListener("click", () => {
+      const ch = getNode(state.selectedChannelId);
+      if (ch?.payload?.fx_chain_node_id) {
+        promptRenameNode(ch.payload.fx_chain_node_id, "Mikä tämä FX-ketju on?");
+      } else {
+        showToast("Channel has no linked fx_chain node yet.");
+      }
+    });
+    document.getElementById("fxSharedPicker").addEventListener("change", (e) => {
+      const fxId = e.target.value;
+      const ch = getNode(state.selectedChannelId);
+      if (!fxId || !ch) return;
+      ch.payload.fx_chain_node_id = fxId;
+      scheduleNodeSave(ch.id, ch.payload, 60);
+      renderFxRack();
+    });
+    document.getElementById("fxPresetPicker").addEventListener("change", (e) => {
+      const key = e.target.value;
+      e.target.value = "";
+      const ch = getNode(state.selectedChannelId);
+      const presets = state.data?.fx_presets || {};
+      if (!key || !ch || !presets[key]) return;
+      const mods = structuredClone(presets[key]);
+      const fxNode = ch.payload.fx_chain_node_id ? getNode(ch.payload.fx_chain_node_id) : null;
+      if (fxNode) {
+        fxNode.payload.modules = mods;
+        fxNode.payload.preset = key;
+        scheduleNodeSave(fxNode.id, fxNode.payload, 60);
+      } else {
+        ch.payload.fx = mods;
+        scheduleNodeSave(ch.id, ch.payload, 60);
+      }
+      renderFxRack();
+      showToast(`Loaded preset: ${key.replace(/_/g, " ")}`);
+    });
+    document.getElementById("fxAddModulePicker").addEventListener("change", (e) => {
+      const mtype = e.target.value;
+      e.target.value = "";
+      const ch = getNode(state.selectedChannelId);
+      const spec = FX_MODULE_SPECS[mtype];
+      if (!mtype || !ch || !spec) return;
+      const fxNode = ch.payload.fx_chain_node_id ? getNode(ch.payload.fx_chain_node_id) : null;
+      if (fxNode) {
+        fxNode.payload.modules.push(structuredClone(spec.defaults));
+        scheduleNodeSave(fxNode.id, fxNode.payload, 60);
+      } else {
+        ch.payload.fx = [...(ch.payload.fx || []), structuredClone(spec.defaults)];
+        scheduleNodeSave(ch.id, ch.payload, 60);
+      }
+      renderFxRack();
+    });
+    document.getElementById("btnRenderFxClip").addEventListener("click", async () => {
+      await flushAllPendingSaves();
+      const ch = getNode(state.selectedChannelId);
+      const srcId = ch?.payload?.source_node_id || ch?.payload?.placements?.[0]?.realization_id;
+      const fxId = ch?.payload?.fx_chain_node_id;
+      if (!srcId || !fxId) {
+        showToast("Assign a rendered AudioClip source to this channel first!");
+        return;
+      }
+      showToast("Rendering FX chain onto AudioClip (preserving lead-in & reverb tail)…");
+      try {
+        const res = await api("POST", "/api/commands/apply-fx", {
+          source_realization_id: srcId,
+          fx_chain_id: fxId,
+        });
+        applyServerState(res.state);
+        showToast(`Rendered FX clip: ${res.node.id} (+${res.node.payload.tail_sec}s tail)`);
+      } catch (err) {
+        showToast(`FX render failed: ${err.message}`, 4500);
+      }
     });
 
     window.addEventListener("keydown", (e) => {

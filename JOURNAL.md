@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-19 — Session 008: Ship Spec 006 Phase 2 UI + Multi-Input Sidechain FX (`WRK-009`)
+
+### Decisions
+
+- **DEC-011**: Support multi-input FX modules (e.g., `comp` with optional `sidechain_node_id` / general `inputs` dict) directly inside `fx_chain` structural refs, and model future multi-output FX (crossover/mid-side splitters) via existing `Derivation.output_key` (`derive_many`) rather than inventing a second graph engine.
+  - **Why:** Keeps the 95% linear channel strip effortless to use while letting any FX module pull auxiliary signals (like vocal/kick sidechain ducking) with full `CycleError` protection and transitive `stale` propagation, and reuses `derive_many(output_key=...)` natively whenever an FX command emits multiple audio outputs.
+  - **Rejected:** Replacing the linear FX rack with a mandatory node-wire patchbay for every simple EQ/compressor (re-introduces spaghetti friction for everyday mixing).
+  - **Reversibility:** High (`inputs` dict on FX modules generalizes cleanly to arbitrary named extra inputs).
+
+### Kaizen
+
+- **Learned:** Hiding unnamed (`name == ""`) private parameter/FX nodes by default in the Provenance Graph (with a `Show hidden (N)` toggle) while offering 1-click `🏷` inline naming (`"Mikä tämä on?"`) directly on Volume, Pan, Send, Seed, and FX Rack controls gives the full power of fine-grained reactive nodes with zero visual clutter.
+- **Mistakes & mechanism:** Verified both DSP math (real sidechain ducking energy reduction `rms_first < 0.65 * rms_second` + reverb tail energy) and full HTTP API round-trips (`64 passed in 5.74s`, `node --check` OK, `gate.py` 7/7 in `17.7 ms`).
+- **Next:** Interactive browser testing of the 4-lens studio (`MixBoard` submixes, dynamic `+ Send` slots, modular `+ Add FX` + Sidechain, `Render FX` reverb tails, `Bounce Mix`); in January, begin `WRK-005` on Modal (`daw-instrument-vol`).
+
 ## 2026-12-19 — Session 007: Ship Spec 006 Phase 1 (`core/` Named/Unnamed Scope + `AudioClip` Lead-In/Tail + `fx.apply` DSP + Recursive `MixBoard`)
 
 ### Decisions

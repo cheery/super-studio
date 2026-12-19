@@ -311,3 +311,60 @@ def test_pos05_graph_delete_and_topological_recompute_single_and_all(live_server
     assert undone["state"]["tags"]["project.key"] == key_id
     assert any(n["id"] == real_id for n in undone["state"]["nodes"])
 
+
+# ---------------------------------------------------------------------------
+# POS-06: Phase 2 API — Rename ("Mikä tämä on?"), Create Channel, Apply FX & Bounce MixBoard
+# ---------------------------------------------------------------------------
+
+
+def test_pos06_phase2_rename_create_channel_apply_fx_and_bounce_mix(live_server) -> None:
+    base_url, _app = live_server
+
+    status, st = _http_json(base_url, "GET", "/api/state")
+    assert status == 200
+    assert "finnish_vocal" in st["fx_presets"]
+    assert st["unnamed_count"] >= 1
+
+    # 1) Create a new channel attached to `mix_master` (gets private unnamed gain/pan/fx_chain)
+    status, ch_res = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/create-channel",
+        {"board_id": "mix_master", "name": "Bass", "preset": "bass"},
+    )
+    assert status == 201
+    fx_id = ch_res["node"]["payload"]["fx_chain_node_id"]
+    fx_node = next(n for n in ch_res["state"]["nodes"] if n["id"] == fx_id)
+    assert fx_node["is_named"] is False
+
+    # 2) Rename private fx_chain -> becomes Named · Shared!
+    status, ren = _http_json(base_url, "PATCH", f"/api/nodes/{fx_id}/name", {"name": "Warm Bass FX"})
+    assert status == 200
+    assert ren["node"]["is_named"] is True
+    assert ren["node"]["name"] == "Warm Bass FX"
+
+    # 3) Render guide clip -> apply shared Room FX -> verify reverb tail > 1.0s!
+    _, r1 = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_piano", "voice_id": "voice_piano", "engine_id": "guide_synth", "assign_channel_id": "ch_piano"},
+    )
+    clip_id = r1["node"]["id"]
+    room_fx_id = next(n["id"] for n in r1["state"]["nodes"] if n["kind"] == "fx_chain" and n["name"] == "Studio Room FX")
+    status, fx_clip = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/apply-fx",
+        {"source_realization_id": clip_id, "fx_chain_id": room_fx_id},
+    )
+    assert status == 200
+    assert float(fx_clip["node"]["payload"]["tail_sec"]) >= 1.2
+
+    # 4) Bounce entire `mix_master` MixBoard -> serves valid RIFF WAV!
+    status, mix_b = _http_json(base_url, "POST", "/api/commands/bounce-mix", {"board_id": "mix_master"})
+    assert status == 200
+    with urllib.request.urlopen(f"{base_url}{mix_b['audio_url']}", timeout=5) as resp:
+        assert resp.read(4) == b"RIFF"
+
+

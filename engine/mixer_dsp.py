@@ -132,17 +132,33 @@ def _biquad_peaking(audio: np.ndarray, sr: int, freq_hz: float, gain_db: float, 
 
 
 def _apply_compressor(
-    audio: np.ndarray, sr: int, threshold_db: float, ratio: float, attack_ms: float, release_ms: float
+    audio: np.ndarray,
+    sr: int,
+    threshold_db: float,
+    ratio: float,
+    attack_ms: float,
+    release_ms: float,
+    *,
+    sidechain_audio: np.ndarray | None = None,
 ) -> np.ndarray:
     ratio = max(1.0, float(ratio))
     if ratio <= 1.01:
         return audio
-    # Block-level smooth envelope (1 ms hops) for speed and zero zipper noise
+    # Block-level smooth envelope (1 ms hops) for speed and zero zipper noise.
+    # When `sidechain_audio` is provided, compute gain reduction from the sidechain detector!
     hop = max(1, int(round(0.001 * sr)))
     n = len(audio)
-    mono_abs = np.max(np.abs(audio), axis=1)
+    if sidechain_audio is not None and len(sidechain_audio) > 0:
+        sc = ensure_stereo_f32(sidechain_audio).astype(np.float64)
+        if len(sc) < n:
+            sc = np.pad(sc, ((0, n - len(sc)), (0, 0)))
+        else:
+            sc = sc[:n]
+        detector = np.max(np.abs(sc), axis=1)
+    else:
+        detector = np.max(np.abs(audio), axis=1)
     n_blocks = max(1, (n + hop - 1) // hop)
-    padded = np.pad(mono_abs, (0, n_blocks * hop - n))
+    padded = np.pad(detector, (0, n_blocks * hop - n))
     block_peak = padded.reshape(n_blocks, hop).max(axis=1)
 
     atk_coeff = math.exp(-1.0 / max(0.5, float(attack_ms)))
@@ -269,11 +285,13 @@ def process_fx_chain(
     modules: Sequence[Mapping[str, Any]],
     *,
     extend_tail: bool = True,
+    sidechain_buffers: Mapping[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, float]:
     """Process stereo `audio` through an ordered list of FX modules.
 
-    When `extend_tail=True`, automatically zero-pads the input by `estimate_fx_added_tail_sec(modules)`
-    before applying time-based effects so reverb/delay tails ring out cleanly without truncation.
+    Supports multi-input FX modules (e.g., `comp` with `sidechain_node_id` looked up in
+    `sidechain_buffers`). When `extend_tail=True`, automatically zero-pads the input by
+    `estimate_fx_added_tail_sec(modules)` before applying time-based effects.
     Returns `(processed_float32_stereo, added_tail_sec)`.
     """
     arr = ensure_stereo_f32(audio).astype(np.float64)
@@ -282,6 +300,7 @@ def process_fx_chain(
         pad_n = int(round(added_tail_sec * sample_rate))
         arr = np.concatenate([arr, np.zeros((pad_n, 2), dtype=np.float64)], axis=0)
 
+    sc_map = sidechain_buffers or {}
     for mod in modules:
         if not mod.get("enabled", True):
             continue
@@ -293,6 +312,8 @@ def process_fx_chain(
             arr = _biquad_peaking(arr, sample_rate, 1200.0, float(mod.get("mid_db", 0.0)), q=1.0)
             arr = _biquad_shelf(arr, sample_rate, 5500.0, float(mod.get("high_db", 0.0)), high=True)
         elif mtype == "comp":
+            sc_id = str(mod.get("sidechain_node_id") or "")
+            sc_buf = sc_map.get(sc_id) if sc_id else None
             arr = _apply_compressor(
                 arr,
                 sample_rate,
@@ -300,6 +321,7 @@ def process_fx_chain(
                 ratio=float(mod.get("ratio", 3.0)),
                 attack_ms=float(mod.get("attack_ms", 12.0)),
                 release_ms=float(mod.get("release_ms", 140.0)),
+                sidechain_audio=sc_buf,
             )
         elif mtype == "drive":
             arr = _apply_drive(arr, float(mod.get("amount", 0.25)))

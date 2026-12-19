@@ -270,3 +270,51 @@ def test_neg01_and_neg02_mixboard_cycles_and_shared_hide_rejected() -> None:
     g.create_node("mix_channel", {"name": "U2", "fx_chain_node_id": fx.id})
     with pytest.raises(NodeInUseError):
         g.rename_node(fx.id, "")
+
+
+# ---------------------------------------------------------------------------
+# POS-05: Multi-Input Sidechain Compressor Ducks Target & Propagates Stale
+# ---------------------------------------------------------------------------
+
+
+def test_pos05_sidechain_compressor_ducks_pad_and_propagates_stale(tmp_path: Path) -> None:
+    g = ProvenanceGraph()
+    store = AudioBlobStore(tmp_path / "audio")
+    runner = StudioRunner(store)
+    sr = 48000
+
+    # Steady 1.0s pad tone
+    pad_sha, _ = store.put_audio(_make_tone(sr, 1.0, freq_hz=220.0, amp=0.35), sr)
+    pad_clip = g.create_node("realization", {"audio_sha256": pad_sha, "sample_rate": sr, "duration_sec": Decimal("1.0")}, name="Pad")
+
+    # Sidechain trigger: loud in first 0.5s, silent in second 0.5s
+    sc_arr = np.zeros((sr, 2), dtype=np.float32)
+    sc_arr[: sr // 2] = _make_tone(sr, 0.5, freq_hz=80.0, amp=0.9)
+    sc_sha, _ = store.put_audio(sc_arr, sr)
+    kick_clip = g.create_node("realization", {"audio_sha256": sc_sha, "sample_rate": sr, "duration_sec": Decimal("1.0")}, name="Kick")
+
+    sc_fx = g.create_node(
+        "fx_chain",
+        {
+            "modules": [
+                {
+                    "type": "comp",
+                    "enabled": True,
+                    "threshold_db": -24.0,
+                    "ratio": 10.0,
+                    "attack_ms": 5.0,
+                    "release_ms": 40.0,
+                    "sidechain_node_id": kick_clip.id,
+                }
+            ]
+        },
+        name="Sidechain Duck",
+    )
+
+    res = runner.apply_fx_chain(g, pad_clip.id, sc_fx.id)
+    ducked, _ = store.get_audio(res.node.payload["audio_sha256"])
+    # First half (while loud kick plays) must be strongly ducked compared to second half (silent kick)!
+    rms_first = float(np.sqrt(np.mean(ducked[int(0.05 * sr) : int(0.45 * sr)] ** 2)))
+    rms_second = float(np.sqrt(np.mean(ducked[int(0.60 * sr) : int(0.95 * sr)] ** 2)))
+    assert rms_first < rms_second * 0.65
+

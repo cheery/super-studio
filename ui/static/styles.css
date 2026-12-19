@@ -227,8 +227,18 @@ select, input[type="text"], input[type="number"], textarea {
 .placed-clip.bounced { background: linear-gradient(135deg, #0f766e, #059669); border-color: #6ee7b7; }
 .placed-clip.stale { border-color: var(--crimson); box-shadow: 0 0 0 1px var(--crimson); }
 .placed-clip.selected { outline: 2px solid var(--cyan); outline-offset: 1px; }
-.placed-clip-title { font-weight: 700; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.placed-clip-meta { font-size: 10px; opacity: 0.85; white-space: nowrap; }
+.placed-clip-title { font-weight: 700; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; position: relative; z-index: 2; }
+.placed-clip-meta { font-size: 10px; opacity: 0.85; white-space: nowrap; position: relative; z-index: 2; }
+.clip-lead-zone {
+  position: absolute; top: 0; bottom: 0; left: 0;
+  background: repeating-linear-gradient(45deg, rgba(245, 158, 11, 0.35), rgba(245, 158, 11, 0.35) 5px, rgba(245, 158, 11, 0.12) 5px, rgba(245, 158, 11, 0.12) 10px);
+  border-right: 1px dashed #fbbf24; pointer-events: none; z-index: 1;
+}
+.clip-tail-zone {
+  position: absolute; top: 0; bottom: 0; right: 0;
+  background: linear-gradient(to right, rgba(16, 185, 129, 0.12), rgba(34, 211, 238, 0.28));
+  border-left: 1px dashed #67e8f9; pointer-events: none; z-index: 1;
+}
 
 .timeline-playhead {
   position: absolute; top: 0; bottom: 0; width: 2px; background: var(--cyan);
@@ -287,10 +297,26 @@ select, input[type="text"], input[type="number"], textarea {
   flex: 1; display: flex; gap: 12px; overflow-x: auto; padding-bottom: 4px;
 }
 .strip {
-  width: 170px; min-width: 170px; background: var(--surface); border: 2px solid var(--border);
-  border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; gap: 8px;
-  cursor: pointer;
+  width: 215px; min-width: 215px; background: var(--surface); border: 2px solid var(--border);
+  border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; gap: 7px;
+  cursor: pointer; overflow-y: auto;
 }
+.strip-param-row { display: flex; align-items: center; gap: 4px; font-size: 11px; }
+.strip-param-row select, .strip-param-row input { flex: 1; min-width: 0; }
+.sends-box {
+  background: #0e131f; border: 1px solid var(--border); border-radius: 7px; padding: 6px;
+  display: flex; flex-direction: column; gap: 5px;
+}
+.sends-box-title { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }
+.send-slot { display: flex; align-items: center; gap: 4px; font-size: 11px; }
+.send-slot select { flex: 1; min-width: 0; font-size: 11px; padding: 2px 4px; }
+.send-slot input[type="range"] { width: 52px; }
+.icon-btn {
+  background: transparent; border: 1px solid var(--border); color: var(--muted);
+  border-radius: 5px; padding: 1px 5px; cursor: pointer; font-size: 11px; line-height: 1.3;
+}
+.icon-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+.icon-btn.named { border-color: var(--cyan); color: var(--cyan); background: #083344; }
 .strip.selected { border-color: var(--cyan); }
 .strip.master { background: #171528; border-color: var(--accent); }
 .strip-title { font-weight: 700; font-size: 13px; display: flex; justify-content: space-between; align-items: center; }
@@ -307,11 +333,11 @@ select, input[type="text"], input[type="number"], textarea {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 10px 12px;
 }
-.fx-rack-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-.fx-modules { display: grid; grid-template-columns: repeat(4, minmax(180px, 1fr)); gap: 10px; overflow-x: auto; }
+.fx-rack-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; flex-wrap: wrap; gap: 8px; }
+.fx-modules { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px; }
 .fx-card {
-  background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px;
-  display: flex; flex-direction: column; gap: 6px;
+  min-width: 210px; width: 210px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px;
+  display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
 }
 .fx-card.bypassed { opacity: 0.55; }
 .fx-card-head { display: flex; justify-content: space-between; align-items: center; font-weight: 700; }

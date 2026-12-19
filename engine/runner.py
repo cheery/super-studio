@@ -508,7 +508,10 @@ class StudioRunner:
             )
 
         raw_audio, sr = self.blob_store.get_audio(str(src.payload["audio_sha256"]), target_sr=int(sample_rate))
-        processed, added_tail = process_fx_chain(raw_audio, sr, fx_node.payload.get("modules") or (), extend_tail=True)
+        bpm, _key, _ = self._resolve_bpm_and_key(graph, bpm_node_id=None, key_node_id=None, song_map_id=None)
+        modules = list(fx_node.payload.get("modules") or ())
+        sc_bufs = self._resolve_sidechain_buffers(graph, modules, bpm=bpm, sample_rate=sr, visiting=set())
+        processed, added_tail = process_fx_chain(raw_audio, sr, modules, extend_tail=True, sidechain_buffers=sc_bufs)
         sha, audio_path = self.blob_store.put_audio(processed, sr)
 
         src_lead = float(Decimal(src.payload.get("lead_in_sec", "0")))
@@ -559,6 +562,27 @@ class StudioRunner:
                 raise TypeError(f"FX node `{fx_id}` must be `fx_chain`, got `{fx_node.kind}`")
             return list(fx_node.payload.get("modules") or ())
         return list(payload.get("fx") or ())
+
+    def _resolve_sidechain_buffers(
+        self,
+        graph: ProvenanceGraph,
+        modules: Sequence[Mapping[str, Any]],
+        *,
+        bpm: float,
+        sample_rate: int,
+        visiting: set[str],
+    ) -> dict[str, np.ndarray]:
+        out: dict[str, np.ndarray] = {}
+        for mod in modules:
+            if not mod.get("enabled", True):
+                continue
+            sc_id = str(mod.get("sidechain_node_id") or "").strip()
+            if sc_id and sc_id not in out and sc_id in graph and sc_id not in visiting:
+                sc_arr, _lead, _tail = self._synthesize_mix_node(
+                    graph, sc_id, bpm=bpm, sample_rate=sample_rate, send_inbox={}, visiting=set(visiting)
+                )
+                out[sc_id] = sc_arr
+        return out
 
     @staticmethod
     def _mix_aligned_buffers(
@@ -628,7 +652,10 @@ class StudioRunner:
 
                 raw_buf, lead, tail = self._mix_aligned_buffers(inputs_to_sum, sample_rate)
                 modules = self._resolve_fx_modules(graph, p)
-                proc_buf, added_tail = process_fx_chain(raw_buf, sample_rate, modules, extend_tail=True)
+                sc_bufs = self._resolve_sidechain_buffers(graph, modules, bpm=bpm, sample_rate=sample_rate, visiting=visiting)
+                proc_buf, added_tail = process_fx_chain(
+                    raw_buf, sample_rate, modules, extend_tail=True, sidechain_buffers=sc_bufs
+                )
                 tail = round(tail + added_tail, 4)
 
                 gain_db = self._resolve_decimal_param(graph, p, "gain_node_id", "gain_db", 0.0)
@@ -682,7 +709,10 @@ class StudioRunner:
 
                 raw_buf, lead, tail = self._mix_aligned_buffers(summed_items, sample_rate)
                 modules = self._resolve_fx_modules(graph, p)
-                proc_buf, added_tail = process_fx_chain(raw_buf, sample_rate, modules, extend_tail=True)
+                sc_bufs = self._resolve_sidechain_buffers(graph, modules, bpm=bpm, sample_rate=sample_rate, visiting=visiting)
+                proc_buf, added_tail = process_fx_chain(
+                    raw_buf, sample_rate, modules, extend_tail=True, sidechain_buffers=sc_bufs
+                )
                 tail = round(tail + added_tail, 4)
                 gain_db = self._resolve_decimal_param(graph, p, "gain_node_id", "gain_db", 0.0)
                 pan = self._resolve_decimal_param(graph, p, "pan_node_id", "pan", 0.0)
@@ -825,7 +855,10 @@ class StudioRunner:
             fx_node = graph.get(orig.inputs["fx_chain"][0])
             sample_rate = int(orig.params.get("sample_rate", 48000))
             raw_audio, sr = self.blob_store.get_audio(str(src.payload["audio_sha256"]), target_sr=sample_rate)
-            processed, added_tail = process_fx_chain(raw_audio, sr, fx_node.payload.get("modules") or (), extend_tail=True)
+            bpm, _key, _ = self._resolve_bpm_and_key(graph, bpm_node_id=None, key_node_id=None, song_map_id=None)
+            modules = list(fx_node.payload.get("modules") or ())
+            sc_bufs = self._resolve_sidechain_buffers(graph, modules, bpm=bpm, sample_rate=sr, visiting=set())
+            processed, added_tail = process_fx_chain(raw_audio, sr, modules, extend_tail=True, sidechain_buffers=sc_bufs)
             sha, _ = self.blob_store.put_audio(processed, sr)
             src_lead = float(Decimal(src.payload.get("lead_in_sec", "0")))
             src_tail = float(Decimal(src.payload.get("tail_sec", "0")))

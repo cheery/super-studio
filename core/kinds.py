@@ -396,7 +396,15 @@ def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ..
         if isinstance(val, str) and val.strip() and val not in refs:
             refs.append(val)
 
-    if kind == "track":
+    if kind == "fx_chain":
+        for mod in payload.get("modules") or ():
+            if isinstance(mod, dict):
+                _add(mod.get("sidechain_node_id"))
+                extra_in = mod.get("inputs")
+                if isinstance(extra_in, dict):
+                    for v in extra_in.values():
+                        _add(v)
+    elif kind == "track":
         for clip in payload.get("clips") or ():
             if isinstance(clip, dict):
                 _add(clip.get("realization_id"))

@@ -32,6 +32,7 @@ from core import (
 )
 from engine.acestep_bridge import AceStepEngine
 from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
+from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.protocol import AudioEngine, GuideSynthEngine
 from engine.registry import list_available_adapters
 from engine.runner import StudioRunner
@@ -54,10 +55,12 @@ def default_channel_fx() -> list[dict[str, Any]]:
 def build_starter_graph() -> ProvenanceGraph:
     """Create a clean, playable starter Provenance DAG (C# major evening indie sketch)."""
     g = ProvenanceGraph()
-    bpm = g.create_node("decimal", {"value": Decimal("120"), "unit": "bpm"}, node_id="bpm", label="Tempo (BPM)")
-    key = g.create_node("text", {"value": "C# major", "language": "", "role": "key"}, node_id="key", label="Song Key")
+    bpm = g.create_node("decimal", {"value": Decimal("120"), "unit": "bpm"}, node_id="bpm", name="Tempo (BPM)", label="Tempo (BPM)")
+    key = g.create_node("text", {"value": "C# major", "language": "", "role": "key"}, node_id="key", name="Song Key", label="Song Key")
+    seed = g.create_node("decimal", {"value": Decimal("42"), "unit": "seed"}, node_id="seed_default", name="", label="Default Seed")
     g.bind_tag("project.bpm", bpm.id)
     g.bind_tag("project.key", key.id)
+    g.bind_tag("project.seed", seed.id)
 
     g.create_node(
         "phrase",
@@ -84,6 +87,7 @@ def build_starter_graph() -> ProvenanceGraph:
             "language": "fi",
         },
         node_id="phrase_piano",
+        name="Evening Piano Motif",
         label="Evening Piano Motif",
     )
     g.create_node(
@@ -107,6 +111,7 @@ def build_starter_graph() -> ProvenanceGraph:
             "language": "fi",
         },
         node_id="phrase_vocal",
+        name="Hiljainen Huone (Vocal)",
         label="Hiljainen Huone (Vocal)",
     )
     g.create_node(
@@ -120,6 +125,7 @@ def build_starter_graph() -> ProvenanceGraph:
             "default_params": {"steps": 8, "guidance_scale": 1.0, "decoder_scale": 1.0},
         },
         node_id="voice_piano",
+        name="Felt Piano (Turbo)",
         label="Felt Piano (Turbo)",
     )
     g.create_node(
@@ -133,6 +139,7 @@ def build_starter_graph() -> ProvenanceGraph:
             "default_params": {"steps": 32, "guidance_scale": 2.6, "decoder_scale": 0.82, "lyric_lora_scale": 1.0},
         },
         node_id="voice_vocal",
+        name="Finnish Indie Vocal (Stage 5 XL)",
         label="Finnish Indie Vocal (Stage 5 XL)",
     )
 
@@ -140,61 +147,98 @@ def build_starter_graph() -> ProvenanceGraph:
         "track",
         {"name": "Piano Track", "length_bars": 8, "clips": []},
         node_id="track_piano",
+        name="Piano Track",
         label="Track: Piano",
     )
     g.create_node(
         "track",
         {"name": "Lead Vocal Track", "length_bars": 8, "clips": []},
         node_id="track_vocal",
+        name="Lead Vocal Track",
         label="Track: Lead Vocal",
     )
 
+    # Shared Room Send channel (named!) + private unnamed parameter & FX nodes for Piano & Vocal
+    fx_room = g.create_node(
+        "fx_chain",
+        {"modules": FX_ROLE_PRESETS["studio_room_send"], "preset": "studio_room_send"},
+        name="Studio Room FX",
+        label="Studio Room FX",
+    )
+    room_gain = g.create_node("decimal", {"value": Decimal("-2"), "unit": "dB"}, name="")
+    room_pan = g.create_node("decimal", {"value": Decimal("0"), "unit": "pan"}, name="")
+    ch_room = g.create_node(
+        "mix_channel",
+        {
+            "name": "Studio Room",
+            "gain_node_id": room_gain.id,
+            "pan_node_id": room_pan.id,
+            "fx_chain_node_id": fx_room.id,
+            "sends": [],
+        },
+        node_id="ch_room",
+        name="Studio Room (Send)",
+        label="Studio Room",
+    )
+
+    p_gain = g.create_node("decimal", {"value": Decimal("-1.5"), "unit": "dB"}, name="")
+    p_pan = g.create_node("decimal", {"value": Decimal("-0.15"), "unit": "pan"}, name="")
+    p_fx = g.create_node("fx_chain", {"modules": FX_ROLE_PRESETS["warm_piano"], "preset": "warm_piano"}, name="")
+    p_send = g.create_node("decimal", {"value": Decimal("0.15"), "unit": "send"}, name="")
     ch_piano = g.create_node(
         "mix_channel",
         {
             "name": "Piano",
             "gain_db": Decimal("-1.5"),
             "pan": Decimal("-0.15"),
-            "mute": False,
-            "solo": False,
-            "fx": default_channel_fx(),
-            "sends": {},
+            "gain_node_id": p_gain.id,
+            "pan_node_id": p_pan.id,
+            "fx_chain_node_id": p_fx.id,
+            "sends": [{"send_id": "s_room", "target_channel_id": ch_room.id, "level_node_id": p_send.id}],
             "placements": [],
         },
         node_id="ch_piano",
+        name="Mix: Piano",
         label="Mix: Piano",
     )
+
+    v_gain = g.create_node("decimal", {"value": Decimal("0"), "unit": "dB"}, name="")
+    v_pan = g.create_node("decimal", {"value": Decimal("0"), "unit": "pan"}, name="")
+    v_fx = g.create_node("fx_chain", {"modules": FX_ROLE_PRESETS["finnish_vocal"], "preset": "finnish_vocal"}, name="Suomen Laulu FX", label="Suomen Laulu FX")
+    v_send = g.create_node("decimal", {"value": Decimal("0.22"), "unit": "send"}, name="")
     ch_vocal = g.create_node(
         "mix_channel",
         {
             "name": "Lead Vocal",
             "gain_db": Decimal("0"),
             "pan": Decimal("0"),
-            "mute": False,
-            "solo": False,
-            "fx": [
-                {"type": "hpf", "enabled": True, "freq_hz": 100},
-                {"type": "eq3", "enabled": True, "low_db": -1, "mid_db": 1.5, "high_db": 2},
-                {"type": "comp", "enabled": True, "threshold_db": -16, "ratio": 3.5, "attack_ms": 10, "release_ms": 120},
-                {"type": "room", "enabled": True, "wet": 0.22, "decay_sec": 1.6},
-            ],
-            "sends": {},
+            "gain_node_id": v_gain.id,
+            "pan_node_id": v_pan.id,
+            "fx_chain_node_id": v_fx.id,
+            "sends": [{"send_id": "s_room", "target_channel_id": ch_room.id, "level_node_id": v_send.id}],
             "placements": [],
         },
         node_id="ch_vocal",
+        name="Mix: Lead Vocal",
         label="Mix: Lead Vocal",
     )
+
+    m_gain = g.create_node("decimal", {"value": Decimal("0"), "unit": "dB"}, name="")
+    m_lufs = g.create_node("decimal", {"value": Decimal("-14"), "unit": "LUFS"}, name="")
+    m_fx = g.create_node("fx_chain", {"modules": FX_ROLE_PRESETS["master"], "preset": "master"}, name="Master Bus FX", label="Master Bus FX")
     master = g.create_node(
-        "mix_chain",
+        "mix_board",
         {
-            "name": "Master Bus",
-            "master_gain_db": Decimal("0"),
-            "target_lufs": Decimal("-14"),
-            "channel_ids": [ch_piano.id, ch_vocal.id],
-            "master_fx": [],
+            "name": "Master Mix",
+            "channel_ids": [ch_piano.id, ch_vocal.id, ch_room.id],
+            "gain_node_id": m_gain.id,
+            "target_lufs_node_id": m_lufs.id,
+            "fx_chain_node_id": m_fx.id,
+            "sends": [],
         },
         node_id="mix_master",
-        label="Master Bus",
+        name="Master Mix",
+        label="Master Mix",
     )
     g.bind_tag("project.master", master.id)
     # Clear starter undo history so first user action is clean
@@ -234,6 +278,7 @@ class StudioApp:
 
     def _serialize_node(self, node: Node) -> dict[str, Any]:
         d = node.to_dict()
+        d["is_named"] = node.is_named
         d["is_derived"] = node.is_derived
         d["is_immutable"] = node.is_immutable
         d["is_editable"] = node.is_editable
@@ -241,6 +286,7 @@ class StudioApp:
         d["is_stale"] = self.graph.is_stale(node.id)
         d["thaw_source_changed"] = self.graph.is_thaw_source_changed(node.id)
         d["tags"] = list(self.graph.tags_for_node(node.id))
+        d["owner_ids"] = list(self.graph.owner_ids(node.id))
         d["upstream"] = list(self.graph.upstream(node.id, recursive=False))
         d["downstream"] = list(self.graph.downstream(node.id, recursive=False))
         if node.kind == "realization":
@@ -259,6 +305,8 @@ class StudioApp:
                 }
                 for name, ad in list_available_adapters().items()
             }
+            all_nodes = self.graph.nodes()
+            named_count = sum(1 for n in all_nodes if n.is_named)
             return {
                 "project_dir": str(self.project_dir),
                 "can_undo": self.graph.can_undo,
@@ -268,7 +316,10 @@ class StudioApp:
                 "kinds": list(self.graph.registry.list_kinds()),
                 "engines": sorted(self.runner._engines.keys()),
                 "adapters": adapters,
-                "nodes": [self._serialize_node(n) for n in self.graph.nodes()],
+                "fx_presets": FX_ROLE_PRESETS,
+                "named_count": named_count,
+                "unnamed_count": len(all_nodes) - named_count,
+                "nodes": [self._serialize_node(n) for n in all_nodes],
             }
 
     def create_node(self, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -277,9 +328,16 @@ class StudioApp:
                 str(body["kind"]),
                 body["payload"],
                 node_id=body.get("node_id"),
+                name=str(body.get("name", "")),
                 label=str(body.get("label", "")),
                 metadata=body.get("metadata"),
             )
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
+    def rename_node(self, node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            node = self.graph.rename_node(node_id, str(body.get("name", "")))
             self._save()
             return {"node": self._serialize_node(node), "state": self.get_state()}
 
@@ -419,12 +477,14 @@ class StudioApp:
                 key_node_id=body.get("key_node_id"),
                 song_map_id=body.get("song_map_id"),
                 lyrics_node_id=body.get("lyrics_node_id"),
+                seed_node_id=body.get("seed_node_id"),
                 prefix_realization_id=body.get("prefix_realization_id"),
                 section_name=str(body.get("section_name", "")),
                 seed=int(body.get("seed", 42)),
                 params=body.get("params"),
                 engine_id=body.get("engine_id"),
                 sample_rate=int(body.get("sample_rate", 48000)),
+                name=str(body.get("name", "")),
                 label=str(body.get("label", "")),
             )
             # Optionally auto-assign freshly rendered audio to a mix channel if requested
@@ -433,6 +493,7 @@ class StudioApp:
                 ch = self.graph.get(str(channel_id))
                 if ch.kind == "mix_channel" and ch.is_editable:
                     cp = ch.payload_copy()
+                    cp["source_node_id"] = ex.node.id
                     cp["placements"] = [{"realization_id": ex.node.id, "start_bar": 0}]
                     self.graph.update_node(ch.id, cp)
             self._save()
@@ -441,6 +502,73 @@ class StudioApp:
                 "audio_url": f"/api/audio/{ex.node.payload['audio_sha256']}.wav",
                 "cache_hit": ex.cache_hit,
                 "warnings": list(ex.warnings),
+                "state": self.get_state(),
+            }
+
+    def command_create_channel(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Create a new `mix_channel` with private unnamed `gain`, `pan`, and `fx_chain` nodes & attach to a board."""
+        with self._lock:
+            ch_name = str(body.get("name", "Channel")).strip() or "Channel"
+            preset = str(body.get("preset", "")).strip()
+            modules = FX_ROLE_PRESETS.get(preset, []) if preset else []
+            g_node = self.graph.create_node("decimal", {"value": Decimal("0"), "unit": "dB"}, name="")
+            p_node = self.graph.create_node("decimal", {"value": Decimal("0"), "unit": "pan"}, name="")
+            fx_node = self.graph.create_node("fx_chain", {"modules": modules, "preset": preset}, name="")
+            ch = self.graph.create_node(
+                "mix_channel",
+                {
+                    "name": ch_name,
+                    "gain_node_id": g_node.id,
+                    "pan_node_id": p_node.id,
+                    "fx_chain_node_id": fx_node.id,
+                    "sends": [],
+                },
+                name=ch_name,
+                label=f"Mix: {ch_name}",
+            )
+            board_id = body.get("board_id")
+            if board_id and str(board_id) in self.graph:
+                board = self.graph.get(str(board_id))
+                if board.kind == "mix_board" and board.is_editable:
+                    bp = board.payload_copy()
+                    bp["channel_ids"] = [*bp.get("channel_ids", []), ch.id]
+                    self.graph.update_node(board.id, bp)
+            self._save()
+            return {"node": self._serialize_node(ch), "state": self.get_state()}
+
+    def command_apply_fx(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            ex = self.runner.apply_fx_chain(
+                self.graph,
+                str(body["source_realization_id"]),
+                str(body["fx_chain_id"]),
+                sample_rate=int(body.get("sample_rate", 48000)),
+                name=str(body.get("name", "")),
+                label=str(body.get("label", "")),
+            )
+            self._save()
+            return {
+                "node": self._serialize_node(ex.node),
+                "audio_url": f"/api/audio/{ex.node.payload['audio_sha256']}.wav",
+                "cache_hit": ex.cache_hit,
+                "state": self.get_state(),
+            }
+
+    def command_bounce_mix(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            ex = self.runner.bounce_mix_board(
+                self.graph,
+                str(body["board_id"]),
+                bpm_node_id=body.get("bpm_node_id"),
+                sample_rate=int(body.get("sample_rate", 48000)),
+                name=str(body.get("name", "")),
+                label=str(body.get("label", "")),
+            )
+            self._save()
+            return {
+                "node": self._serialize_node(ex.node),
+                "audio_url": f"/api/audio/{ex.node.payload['audio_sha256']}.wav",
+                "cache_hit": ex.cache_hit,
                 "state": self.get_state(),
             }
 
@@ -634,6 +762,15 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/commands/bounce-track":
                     self._send_json(HTTPStatus.OK, app.command_bounce_track(body))
                     return
+                if path == "/api/commands/create-channel":
+                    self._send_json(HTTPStatus.CREATED, app.command_create_channel(body))
+                    return
+                if path == "/api/commands/apply-fx":
+                    self._send_json(HTTPStatus.OK, app.command_apply_fx(body))
+                    return
+                if path == "/api/commands/bounce-mix":
+                    self._send_json(HTTPStatus.OK, app.command_bounce_mix(body))
+                    return
                 if path == "/api/commands/recompute-all":
                     self._send_json(HTTPStatus.OK, app.recompute_all_stale())
                     return
@@ -689,6 +826,11 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                 if m_meta:
                     nid = urllib.parse.unquote(m_meta.group(1))
                     self._send_json(HTTPStatus.OK, app.update_metadata(nid, body))
+                    return
+                m_name = re.match(r"^/api/nodes/([^/]+)/name$", path)
+                if m_name:
+                    nid = urllib.parse.unquote(m_name.group(1))
+                    self._send_json(HTTPStatus.OK, app.rename_node(nid, body))
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
             except Exception as exc:  # noqa: BLE001

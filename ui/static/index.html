@@ -60,8 +60,9 @@
             <select id="composerVoiceSelect"></select>
           </label>
           <label>Seed
-            <input type="number" id="composerSeed" value="42" style="width:68px" />
+            <input type="number" id="composerSeed" value="42" style="width:64px" />
           </label>
+          <button class="btn btn-sm" id="btnNameSeed" title="Name & share this Seed node ('Mikä tämä on?')">🏷</button>
           <button class="btn btn-sm btn-primary" id="btnPlayMelody" title="Play edited melody live (Space)">▶ Play Melody (Space)</button>
           <button class="btn btn-sm" id="btnPreviewGuide" title="Save instant <50ms dry guide realization to DAG">⚡ Preview Guide</button>
           <button class="btn btn-sm btn-accent" id="btnRenderAceStep" title="Render with ACE-Step Stage 5 / Turbo">✦ Render ACE-Step</button>
@@ -154,9 +155,14 @@
           <button class="btn btn-sm" data-create-kind="voice">+ Voice</button>
           <button class="btn btn-sm" data-create-kind="phrase">+ Phrase</button>
           <button class="btn btn-sm" data-create-kind="track">+ Track</button>
+          <button class="btn btn-sm" data-create-kind="fx_chain">+ FX Chain</button>
+          <button class="btn btn-sm" data-create-kind="mix_board">+ MixBoard</button>
           <button class="btn btn-sm btn-accent" id="btnRefreshAllStale" title="Recompute all stale derived nodes in topological order">↻ Refresh All Stale (0)</button>
         </div>
         <div class="subbar-group legend">
+          <label title="Unnamed private parameter/FX nodes are hidden by default">
+            <input type="checkbox" id="chkShowUnnamed" /> Show hidden (<span id="unnamedCountBadge">0</span>)
+          </label>
           <span class="dot dot-source"></span> Source
           <span class="dot dot-derived"></span> Derived (Immutable)
           <span class="dot dot-thawed"></span> Thawed Copy
@@ -182,15 +188,19 @@
       </div>
     </section>
 
-    <!-- ==================== LENS 3: MIXER & BOTTOM FX RACK ==================== -->
+    <!-- ==================== LENS 4: MIXER & BOTTOM FX RACK ==================== -->
     <section class="lens-panel" id="lens-mixer">
       <div class="subbar">
         <div class="subbar-group">
-          <span>Mixer Console &amp; WebAudio DSP</span>
-          <button class="btn btn-sm" id="btnAddChannel">+ Mix Channel</button>
+          <label>MixBoard
+            <select id="mixerBoardSelect"></select>
+          </label>
+          <button class="btn btn-sm" id="btnNewBoard">+ MixBoard</button>
+          <button class="btn btn-sm" id="btnAddChannel">+ Channel</button>
+          <button class="btn btn-sm btn-accent" id="btnBounceMix" title="Bounce active MixBoard (including submixes, Sends & FX) to 48 kHz WAV clip">✦ Bounce Mix → Clip</button>
         </div>
-        <div class="subbar-group">
-          <span class="muted" id="mixerStatus">Select a channel strip to edit its horizontal FX rack below.</span>
+        <div class="subbar-group" id="mixBounceResultBar">
+          <span class="muted" id="mixerStatus">Select any strip (or Master) to edit its modular FX rack below.</span>
         </div>
       </div>
 
@@ -199,8 +209,27 @@
 
         <div class="fx-rack" id="fxRack">
           <div class="fx-rack-head">
-            <strong id="fxRackTitle">Channel FX Rack</strong>
-            <span class="muted">Signal flow: HPF → 3-Band EQ → Compressor → Room</span>
+            <div class="subbar-group">
+              <strong id="fxRackTitle">Channel FX Rack</strong>
+              <span class="badge" id="fxChainScopeBadge">Private</span>
+              <button class="btn btn-sm" id="btnNameFxChain" title="Name & share this FX chain ('Mikä tämä on?')">🏷 Name / Share FX</button>
+              <select id="fxSharedPicker" title="Link channel to a shared named FX chain"></select>
+            </div>
+            <div class="subbar-group">
+              <select id="fxPresetPicker" title="Load a musical role preset"></select>
+              <select id="fxAddModulePicker" title="Add an FX module to the chain">
+                <option value="">+ Add FX…</option>
+                <option value="hpf">HPF (High-Pass)</option>
+                <option value="eq3">3-Band EQ</option>
+                <option value="comp">Compressor (Sidechain)</option>
+                <option value="drive">Drive / Warmth</option>
+                <option value="chorus">Chorus / Width</option>
+                <option value="delay">Delay (Echo + Tail)</option>
+                <option value="room">Room Reverb (+ Tail)</option>
+                <option value="limiter">Limiter (-1 dBFS)</option>
+              </select>
+              <button class="btn btn-sm btn-primary" id="btnRenderFxClip" title="Render this FX chain onto the channel's AudioClip (preserves lead-in & reverb tail)">✦ Render FX → Clip</button>
+            </div>
           </div>
           <div class="fx-modules" id="fxModules"></div>
         </div>

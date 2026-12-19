@@ -20,6 +20,11 @@
 
 ## Done
 
+### WRK-009: Unified Named/Unnamed Nodes, Lead-In/Tail AudioClips, Modular Sidechain FX & Recursive MixBoard UI
+- **Because:** Making every parameter (`volume`, `pan`, `send_level`, `seed`), `fx_chain`, `track`, and `mix_board` a live DAG node required clean unnamed/private visibility scoping (`name` = documentation, never `id`), lead-in/tail audio clip geometry, multi-input FX (sidechain compression), and dynamic channel-targeted Sends.
+- **Spec:** `specs/006-unified-nodes-clips-and-mixer.md`
+- **Postcondition:** Full stack shipped (`core/` named/unnamed scope + private auto-GC + structural-ref cycles & `effective_content_hash`, `engine/mixer_dsp.py` 8-module FX + sidechain + `lead_in_sec`/`tail_sec` + recursive `mix_board` bounce, `ui/` MixBoard switcher, auto-growing `+ Send` slots, modular `+ Add FX` + Presets + Sidechain picker + `✦ Render FX` + inline `🏷` naming + hidden private nodes by default); `64 passed`, `node --check` OK, `tools/gate.py` + `--self-test` green.
+
 ### WRK-008: Track Arrangement Nodes, Lossless Track Bounce & Dedicated Tracks Lens
 - **Because:** Composing individual clips needed a clean way to create tracks, glue/position rendered audio clips at arbitrary beats, play a track just like an audio clip, and bounce arrangements without turning the Composer back into a cluttered DAW 1.0 tracklist.
 - **Spec:** `specs/005-tracks-and-arrangement-lens.md`
