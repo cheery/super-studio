@@ -1,0 +1,290 @@
+"""Extensible `NodeKindRegistry` and built-in Studio node kinds (`core/kinds.py`).
+
+Built-in kinds include primitives (`text`, `decimal`) and studio domain kinds
+(`song_map`, `phrase`, `voice`, `realization`, `mix_channel`, `mix_chain`).
+Additional kinds can be registered at runtime without modifying the DAG engine.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Callable
+
+from .errors import PayloadValidationError, UnknownNodeKindError
+from .hashing import canonical_decimal_str, canonicalize_value
+
+NormalizerFn = Callable[[Any], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class KindSpec:
+    """Declarative registration for a node kind."""
+
+    name: str
+    normalizer: NormalizerFn
+    description: str = ""
+
+
+def _require_dict(kind: str, payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise PayloadValidationError(f"Kind `{kind}` expects a dict payload, got {type(payload).__name__}")
+    return payload
+
+
+def _require_str(kind: str, field: str, value: Any, *, allow_empty: bool = True) -> str:
+    if not isinstance(value, str):
+        raise PayloadValidationError(f"`{kind}.{field}` must be a string, got {type(value).__name__}")
+    if not allow_empty and not value.strip():
+        raise PayloadValidationError(f"`{kind}.{field}` must not be empty")
+    return value
+
+
+def _normalize_text(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, str):
+        return {"value": payload, "language": "", "role": ""}
+    d = _require_dict("text", payload)
+    if "value" not in d:
+        raise PayloadValidationError("`text` payload requires `value`")
+    value = _require_str("text", "value", d["value"], allow_empty=True)
+    language = _require_str("text", "language", d.get("language", ""), allow_empty=True)
+    role = _require_str("text", "role", d.get("role", ""), allow_empty=True)
+    return {"value": value, "language": language, "role": role}
+
+
+def _normalize_decimal(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, (Decimal, int, float, str)) and not isinstance(payload, bool):
+        return {"value": canonical_decimal_str(payload), "unit": ""}
+    d = _require_dict("decimal", payload)
+    if "value" not in d:
+        raise PayloadValidationError("`decimal` payload requires `value`")
+    val_str = canonical_decimal_str(d["value"])
+    unit = _require_str("decimal", "unit", d.get("unit", ""), allow_empty=True)
+    return {"value": val_str, "unit": unit}
+
+
+def _normalize_song_map(payload: Any) -> dict[str, Any]:
+    d = _require_dict("song_map", payload)
+    bpm = canonical_decimal_str(d.get("bpm", 120))
+    if Decimal(bpm) <= 0:
+        raise PayloadValidationError(f"`song_map.bpm` must be > 0, got {bpm}")
+    key = _require_str("song_map", "key", d.get("key", "C major"), allow_empty=False)
+    time_sig = _require_str("song_map", "time_sig", d.get("time_sig", "4/4"), allow_empty=False)
+    raw_sections = d.get("sections", [])
+    if not isinstance(raw_sections, list):
+        raise PayloadValidationError("`song_map.sections` must be a list")
+    sections: list[dict[str, Any]] = []
+    for idx, sec in enumerate(raw_sections):
+        if not isinstance(sec, dict):
+            raise PayloadValidationError(f"`song_map.sections[{idx}]` must be a dict")
+        name = _require_str("song_map", f"sections[{idx}].name", sec.get("name", ""), allow_empty=False)
+        start_bar = canonical_decimal_str(sec.get("start_bar", 0))
+        end_bar = canonical_decimal_str(sec.get("end_bar", 4))
+        if Decimal(end_bar) <= Decimal(start_bar):
+            raise PayloadValidationError(
+                f"`song_map.sections[{idx}]` end_bar ({end_bar}) must be > start_bar ({start_bar})"
+            )
+        chords = sec.get("chords", [])
+        if not isinstance(chords, list) or not all(isinstance(c, str) for c in chords):
+            raise PayloadValidationError(f"`song_map.sections[{idx}].chords` must be a list of strings")
+        sections.append(
+            {
+                "name": name,
+                "start_bar": start_bar,
+                "end_bar": end_bar,
+                "chords": list(chords),
+            }
+        )
+    return {"bpm": bpm, "key": key, "time_sig": time_sig, "sections": sections}
+
+
+def _normalize_phrase(payload: Any) -> dict[str, Any]:
+    d = _require_dict("phrase", payload)
+    name = _require_str("phrase", "name", d.get("name", ""), allow_empty=False)
+    length_bars = canonical_decimal_str(d.get("length_bars", 4))
+    if Decimal(length_bars) <= 0:
+        raise PayloadValidationError(f"`phrase.length_bars` must be > 0, got {length_bars}")
+    raw_notes = d.get("notes", [])
+    if not isinstance(raw_notes, list):
+        raise PayloadValidationError("`phrase.notes` must be a list")
+    notes: list[dict[str, Any]] = []
+    for idx, note in enumerate(raw_notes):
+        if not isinstance(note, dict):
+            raise PayloadValidationError(f"`phrase.notes[{idx}]` must be a dict")
+        start_beat = canonical_decimal_str(note.get("start_beat", 0))
+        dur_beats = canonical_decimal_str(note.get("dur_beats", 1))
+        if Decimal(start_beat) < 0:
+            raise PayloadValidationError(f"`phrase.notes[{idx}].start_beat` must be >= 0")
+        if Decimal(dur_beats) <= 0:
+            raise PayloadValidationError(f"`phrase.notes[{idx}].dur_beats` must be > 0")
+        pitch = note.get("pitch")
+        if isinstance(pitch, bool) or not isinstance(pitch, int) or not (0 <= pitch <= 127):
+            raise PayloadValidationError(f"`phrase.notes[{idx}].pitch` must be int in [0, 127], got {pitch!r}")
+        velocity = note.get("velocity", 96)
+        if isinstance(velocity, bool) or not isinstance(velocity, int) or not (1 <= velocity <= 127):
+            raise PayloadValidationError(f"`phrase.notes[{idx}].velocity` must be int in [1, 127], got {velocity!r}")
+        entry: dict[str, Any] = {
+            "start_beat": start_beat,
+            "dur_beats": dur_beats,
+            "pitch": pitch,
+            "velocity": velocity,
+        }
+        if "syllable" in note and note["syllable"] is not None:
+            entry["syllable"] = _require_str("phrase", f"notes[{idx}].syllable", note["syllable"], allow_empty=True)
+        notes.append(entry)
+    lyrics_text = _require_str("phrase", "lyrics_text", d.get("lyrics_text", ""), allow_empty=True)
+    language = _require_str("phrase", "language", d.get("language", "fi"), allow_empty=True)
+    return {
+        "name": name,
+        "length_bars": length_bars,
+        "notes": notes,
+        "lyrics_text": lyrics_text,
+        "language": language,
+    }
+
+
+def _normalize_voice(payload: Any) -> dict[str, Any]:
+    d = _require_dict("voice", payload)
+    name = _require_str("voice", "name", d.get("name", ""), allow_empty=False)
+    role = d.get("role", d.get("kind", "instrument"))
+    if role not in ("vocal", "instrument"):
+        raise PayloadValidationError(f"`voice.role` must be 'vocal' or 'instrument', got {role!r}")
+    caption = _require_str("voice", "caption", d.get("caption", ""), allow_empty=True)
+    engine_id = _require_str("voice", "engine_id", d.get("engine_id", "acestep"), allow_empty=False)
+    model_ref = _require_str("voice", "model_ref", d.get("model_ref", ""), allow_empty=True)
+    default_params = d.get("default_params", {})
+    if not isinstance(default_params, dict):
+        raise PayloadValidationError("`voice.default_params` must be a dict")
+    out: dict[str, Any] = {
+        "name": name,
+        "role": role,
+        "caption": caption,
+        "engine_id": engine_id,
+        "model_ref": model_ref,
+        "default_params": canonicalize_value(default_params),
+    }
+    if d.get("timbre_ref_sha") is not None:
+        out["timbre_ref_sha"] = _require_str("voice", "timbre_ref_sha", d["timbre_ref_sha"], allow_empty=True)
+    return out
+
+
+def _normalize_realization(payload: Any) -> dict[str, Any]:
+    d = _require_dict("realization", payload)
+    audio_sha256 = _require_str("realization", "audio_sha256", d.get("audio_sha256", ""), allow_empty=False)
+    sample_rate = d.get("sample_rate", 48000)
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+        raise PayloadValidationError(f"`realization.sample_rate` must be positive int, got {sample_rate!r}")
+    duration_sec = canonical_decimal_str(d.get("duration_sec", 0))
+    if Decimal(duration_sec) < 0:
+        raise PayloadValidationError(f"`realization.duration_sec` must be >= 0, got {duration_sec}")
+    section_name = _require_str("realization", "section_name", d.get("section_name", ""), allow_empty=True)
+    metrics = d.get("metrics", {})
+    if not isinstance(metrics, dict):
+        raise PayloadValidationError("`realization.metrics` must be a dict")
+    return {
+        "audio_sha256": audio_sha256,
+        "sample_rate": sample_rate,
+        "duration_sec": duration_sec,
+        "section_name": section_name,
+        "metrics": canonicalize_value(metrics),
+    }
+
+
+def _normalize_mix_channel(payload: Any) -> dict[str, Any]:
+    d = _require_dict("mix_channel", payload)
+    name = _require_str("mix_channel", "name", d.get("name", ""), allow_empty=False)
+    gain_db = canonical_decimal_str(d.get("gain_db", 0))
+    pan = canonical_decimal_str(d.get("pan", 0))
+    if not (Decimal("-1") <= Decimal(pan) <= Decimal("1")):
+        raise PayloadValidationError(f"`mix_channel.pan` must be in [-1, 1], got {pan}")
+    mute = d.get("mute", False)
+    solo = d.get("solo", False)
+    if not isinstance(mute, bool) or not isinstance(solo, bool):
+        raise PayloadValidationError("`mix_channel.mute` and `solo` must be booleans")
+    fx = d.get("fx", [])
+    if not isinstance(fx, list) or not all(isinstance(x, dict) for x in fx):
+        raise PayloadValidationError("`mix_channel.fx` must be a list of dicts")
+    raw_sends = d.get("sends", {})
+    if not isinstance(raw_sends, dict):
+        raise PayloadValidationError("`mix_channel.sends` must be a dict")
+    sends = {
+        _require_str("mix_channel", "sends key", k, allow_empty=False): canonical_decimal_str(v)
+        for k, v in raw_sends.items()
+    }
+    placements = d.get("placements", [])
+    if not isinstance(placements, list) or not all(isinstance(p, dict) for p in placements):
+        raise PayloadValidationError("`mix_channel.placements` must be a list of dicts")
+    return {
+        "name": name,
+        "gain_db": gain_db,
+        "pan": pan,
+        "mute": mute,
+        "solo": solo,
+        "fx": canonicalize_value(fx),
+        "sends": sends,
+        "placements": canonicalize_value(placements),
+    }
+
+
+def _normalize_mix_chain(payload: Any) -> dict[str, Any]:
+    d = _require_dict("mix_chain", payload)
+    name = _require_str("mix_chain", "name", d.get("name", "Master"), allow_empty=False)
+    master_gain_db = canonical_decimal_str(d.get("master_gain_db", 0))
+    target_lufs = canonical_decimal_str(d.get("target_lufs", -14))
+    channel_ids = d.get("channel_ids", [])
+    if not isinstance(channel_ids, list) or not all(isinstance(c, str) for c in channel_ids):
+        raise PayloadValidationError("`mix_chain.channel_ids` must be a list of node ID strings")
+    master_fx = d.get("master_fx", [])
+    if not isinstance(master_fx, list) or not all(isinstance(x, dict) for x in master_fx):
+        raise PayloadValidationError("`mix_chain.master_fx` must be a list of dicts")
+    return {
+        "name": name,
+        "master_gain_db": master_gain_db,
+        "target_lufs": target_lufs,
+        "channel_ids": list(channel_ids),
+        "master_fx": canonicalize_value(master_fx),
+    }
+
+
+class NodeKindRegistry:
+    """Extensible registry mapping node kind names to schema normalizers/validators."""
+
+    def __init__(self) -> None:
+        self._specs: dict[str, KindSpec] = {}
+
+    def register(self, spec: KindSpec, *, overwrite: bool = False) -> None:
+        name = spec.name.strip()
+        if not name:
+            raise ValueError("Node kind name must not be empty")
+        if name in self._specs and not overwrite:
+            raise ValueError(f"Node kind `{name}` is already registered")
+        self._specs[name] = spec
+
+    def has(self, kind: str) -> bool:
+        return kind in self._specs
+
+    def list_kinds(self) -> tuple[str, ...]:
+        return tuple(sorted(self._specs.keys()))
+
+    def validate_and_normalize(self, kind: str, payload: Any) -> dict[str, Any]:
+        spec = self._specs.get(kind)
+        if spec is None:
+            raise UnknownNodeKindError(f"Unknown node kind `{kind}` (registered: {', '.join(self.list_kinds())})")
+        normalized = spec.normalizer(payload)
+        if not isinstance(normalized, dict):
+            raise PayloadValidationError(f"Normalizer for `{kind}` must return a dict")
+        return deepcopy(normalized)
+
+
+def default_kind_registry() -> NodeKindRegistry:
+    """Create a fresh registry preloaded with Super Studio's built-in primitive and domain kinds."""
+    reg = NodeKindRegistry()
+    reg.register(KindSpec("text", _normalize_text, "Reusable text value (lyrics, prompt, caption, title)"))
+    reg.register(KindSpec("decimal", _normalize_decimal, "Exact canonical Decimal parameter (BPM, gain, scale)"))
+    reg.register(KindSpec("song_map", _normalize_song_map, "Tempo, key, time signature, and ordered song sections"))
+    reg.register(KindSpec("phrase", _normalize_phrase, "Reusable melody notes + syllable-aligned lyrics"))
+    reg.register(KindSpec("voice", _normalize_voice, "Reusable vocal or instrument synthesis profile"))
+    reg.register(KindSpec("realization", _normalize_realization, "Derived rendered audio artifact metadata"))
+    reg.register(KindSpec("mix_channel", _normalize_mix_channel, "Non-destructive mixer channel strip & FX chain"))
+    reg.register(KindSpec("mix_chain", _normalize_mix_chain, "Master mix bus and channel ordering"))
+    return reg

@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-19 — Session 002: Ship `WRK-001` Extensible Immutable-Derivation & Thaw DAG (`core/`)
+
+### Decisions
+
+- **DEC-005**: Generalize `core/` into an extensible `NodeKindRegistry` (including primitive `text` and canonical `decimal` nodes) with strictly immutable multi-output `Derivation(command, inputs, output_key, params)`, idempotent derivation via `recipe_hash`, and explicit `thaw()` editable copies carrying a detachable `ThawOrigin`.
+  - **Why:** Allowing primitives (`text`, `decimal`) and future custom node kinds to participate directly in the DAG eliminates schema churn, multi-output `output_key` supports commands that yield multiple artifacts at once, immutability keeps provenance truthful and idempotent, and `thaw()` + `detach_thaw_origin()` gives a safe, explicit workflow for hand-editing AI-generated notes or lyrics.
+  - **Rejected:** Hardcoding only 5 mutable domain classes (`SongMap`, `Phrase`, `Voice`, `Realization`, `MixChain`), which would allow silent in-place corruption of derived artifacts and block future node types.
+  - **Reversibility:** Medium (core graph contract; clean JSON `schema_version = "super-studio-dag-v1"` and extensible kind registry minimize future migrations).
+
+### Kaizen
+
+- **Learned:** Making `Decimal` canonicalization strip trailing zeros without scientific notation (`120.00 -> "120"`, `0.8200 -> "0.82"`) and keeping UI `metadata` outside `content_hash` eliminates false staleness triggers while preserving exact arbitrary-precision hashing. Transitive `is_stale()` propagation is essential for multi-hop pipelines (`text -> syllables -> audio`).
+- **Mistakes & mechanism:** Caught Hugging Face YAML frontmatter rejecting `license_name` with spaces when `license: cc-by-nc-sa-4.0` is already a built-in SPDX tag -> removed `license_name` in `tools/publish_loras.py` and `~/super-studio-loras/README.md`, and wired `DEFAULT_HF_REPO = "henrituhola/super-studio-loras"` into `engine/registry.py`.
+- **Next:** Draft `specs/002-finnish-g2p-key.md` and execute `WRK-002` (Finnish syllabifier, IPA G2P & Krumhansl key detector in `engine/finnish.py`).
+
 ## 2026-12-19 — Session 001: Found `super-studio` (Lean Level 2) & Port Proven `engine/` Core
 
 ### Decisions

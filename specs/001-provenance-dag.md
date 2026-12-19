@@ -1,5 +1,5 @@
-# Spec 001: Provenance-First DAG (`core/`)
-- **Status:** draft (awaiting founder review before `WRK-001` implementation)
+# Spec 001: Provenance-First Extensible DAG (`core/`)
+- **Status:** approved (refined with founder feedback on 2026-12-19)
 
 ## Problem & Scope
 
@@ -8,41 +8,67 @@ In `~/daw` v1, every musical sketch had to live inside a rigid `Track -> Clip ->
 - Lyrics buried only inside `take.provenance.params` while `track.symbolic.lyrics` stayed empty;
 - Manual Python scripts needed just to upgrade existing songs to Stage 5 or reuse an 8-bar motif across Intro/Verse/Outro.
 
-**Scope of `core/`:** A pure-Python, zero-ML, deterministic **Provenance-First Directed Acyclic Graph (DAG)** with content-addressed hashing, automatic `stale` invalidation, immutable history snapshots (Undo/Redo), and clean JSON persistence.
+**Scope of `core/`:** A pure-Python, zero-ML, deterministic, **extensible Provenance-First Directed Acyclic Graph (DAG)** with:
+- an extensible `NodeKindRegistry` (from primitive `text` and `decimal` nodes up to `song_map`, `phrase`, `voice`, `realization`, `mix_channel`, `mix_chain`, and future custom kinds);
+- generalized multi-output provenance (`Derivation(command, inputs, output_key, params)`);
+- strictly **immutable** derived nodes + **idempotent** derivation;
+- explicit **`thaw()`** editable copies carrying a removable `ThawOrigin` lineage link;
+- content-addressed SHA-256 hashing, transitive `stale` propagation, Undo/Redo, and atomic JSON persistence.
 
 **Explicit Non-Goals:** Audio DSP/playback, GPU inference, HTTP serving, or backward compatibility with `~/daw` v1 `project.json`.
 
-## Invariants & Worked Examples
+## Core Model & Invariants
 
-### Node Types (Single Source of Truth)
-1. **`SongMap`**: `id`, `bpm`, `key`, `time_sig`, ordered `sections` (`name`, `start_bar`, `end_bar`, `chords`).
-2. **`Phrase`**: Reusable musical idea (`id`, `name`, `length_bars`, `notes`: `[{start_beat, dur_beats, pitch, velocity, syllable?}]`, `lyrics_text`, `language`). Not bound to a single track!
-3. **`Voice`**: Reusable instrument/vocal profile (`id`, `name`, `kind`: `"vocal" | "instrument"`, `caption`, `engine_id`, `model_ref`, `default_params`, optional `timbre_ref_sha`).
-4. **`Realization`**: Derived audio artifact node referencing upstream IDs (`phrase_id`, `song_map_id`, `section_name`, `voice_id`, `context_realization_ids`, `seed`, `params`) + recorded `recipe_hash` and `audio_sha256`.
-5. **`MixChannel` & `MixChain`**: Non-destructive mixer recipe (`gain_db`, `pan`, `mute`, `solo`, ordered `fx`: `[HPF, EQ, Comp, Space]`, `sends`) referencing one or more placed `Realization` instances on the arrangement timeline.
+### 1. Extensible Node Kinds (`NodeKindRegistry`)
+Every node has `(id, kind, payload, content_hash, origin, label, metadata)`. New kinds can be registered at runtime without changing the DAG engine. Built-in kinds:
+1. **`text`**: `{"value": str, "language"?: str, "role"?: str}` — reusable lyrics, captions, prompts, or names.
+2. **`decimal`**: `{"value": canonical Decimal string, "unit"?: str}` — exact arbitrary-precision numeric parameter (BPM, gain_db, guidance_scale, swing) with zero float hash drift.
+3. **`song_map`**: `bpm` (Decimal), `key`, `time_sig`, ordered `sections` (`name`, `start_bar`, `end_bar`, `chords`).
+4. **`phrase`**: Reusable musical idea (`name`, `length_bars`, `notes`: `[{start_beat, dur_beats, pitch, velocity, syllable?}]`, `lyrics_text`, `language`). Not bound to a single track.
+5. **`voice`**: Reusable instrument/vocal profile (`name`, `role`: `"vocal" | "instrument"`, `caption`, `engine_id`, `model_ref`, `default_params`, optional `timbre_ref_sha`).
+6. **`realization`**: Derived audio artifact payload (`audio_sha256`, `sample_rate`, `duration_sec`, optional `section_name`, `metrics`).
+7. **`mix_channel`**: Non-destructive channel recipe (`name`, `gain_db`, `pan`, `mute`, `solo`, ordered `fx`, `sends`, `placements`).
+8. **`mix_chain`**: Master bus recipe (`name`, `master_gain_db`, `target_lufs`, `channel_ids`, `master_fx`).
 
-### Core Invariants
-- **INV-1 (Acyclicity):** Adding an edge that creates a cycle in the provenance graph MUST raise `CycleError` and leave graph state unchanged.
-- **INV-2 (Deterministic Recipe Hash):** `compute_recipe_hash(realization)` depends strictly on the canonical JSON of its upstream `Phrase`, `Section`/`SongMap`, `Voice`, `context` hashes, `seed`, and `params`. Identical inputs always yield the identical SHA-256 hex digest.
-- **INV-3 (Automatic Stale Propagation):** Mutating any upstream `Phrase`, `Voice`, or `SongMap` section immediately flips `is_stale(realization) == True` for every dependent `Realization` without mutating historical `audio_sha256` blobs.
-- **INV-4 (Atomic Persistence & Undo/Redo):** Every graph mutation creates a reversible history step; `undo()` restores the exact prior node hashes and clears/restores `stale` status identically.
-- **INV-5 (Canonical Lyrics):** Vocal `Realization` nodes MUST read lyrics from their referenced `Phrase` (or an explicit forked child `Phrase`) — never as unlinked orphan strings hidden only inside render params.
-- **INV-6 (Headless Purity):** `core/` imports ONLY Python stdlib (enforced mechanically by `G06-core-boundary`).
+### 2. Three Node Origin / Mutability States
+- **Source node (`origin=None`, editable):** Human-authored node. Directly editable via `update_node()`.
+- **Derived node (`origin=Derivation(command, inputs, output_key, params, recipe_hash, invocation_hash)`, immutable):** Produced by a command over upstream nodes.
+  - `inputs`: named slots mapping `slot_name -> tuple[node_id, ...]`.
+  - `output_key`: discriminator (default `"out"`) distinguishing multiple sibling nodes produced by a single command invocation (e.g. `"melody"` vs. `"chords"`, or `"vocals"` vs. `"bass"`). Siblings share `invocation_hash` and differ by `output_key` / `recipe_hash`.
+  - **Strictly immutable:** direct `update_node()` raises `ImmutableNodeError`.
+- **Thawed copy (`origin=ThawOrigin(source_node_id, source_content_hash, source_recipe_hash)`, editable):** Created via `thaw(node_id)` to obtain an editable copy of an immutable derived node (e.g. generated notes or lyrics) while preserving soft provenance back to its source. Its `ThawOrigin` can be removed at any time via `detach_thaw_origin(node_id)` (converting it into an independent Source node).
 
-### Worked Examples (Graduate Directly into `tests/test_provenance_dag.py`)
+### 3. Core Invariants
+- **INV-1 (Acyclicity):** Any dependency edge creation that introduces a cycle MUST raise `CycleError` and leave graph state unchanged.
+- **INV-2 (Deterministic Hashing & Idempotency):** `content_hash` depends strictly on `(kind, canonical_payload)` (with canonical `Decimal` normalization, excluding UI `metadata`). `recipe_hash` depends strictly on `(command, resolved_upstream_content_hashes, output_key, params)`. Calling `derive()` or `derive_many()` again with the identical recipe is **idempotent** (returns the existing derived node(s) without duplicating nodes or history).
+- **INV-3 (Transitive Stale Propagation):** Mutating an upstream editable node (`phrase`, `text`, `decimal`, `voice`, `song_map`, etc.) immediately flips `is_stale(derived) == True` for every direct **and transitive** dependent derived node without mutating historical payloads or `audio_sha256` blobs.
+- **INV-4 (Immutability + Thaw Workflow):** Direct `update_node()` on a derived node raises `ImmutableNodeError`. Calling `thaw(derived_id)` creates an editable copy with a removable `ThawOrigin`; calling `detach_thaw_origin(thawed_id)` clears `origin` cleanly (and is rejected on non-thawed nodes with `InvalidThawError`).
+- **INV-5 (Atomic Persistence & Undo/Redo):** Every mutating operation creates a reversible history step; `undo()` / `redo()` restore exact prior node hashes, origins, and `stale` states. JSON persistence uses atomic file replacement (`os.replace`).
+- **INV-6 (Canonical Vocal Lyrics):** Deriving a `realization` whose upstream `voice` has `role == "vocal"` requires non-empty lyrics either on the referenced `phrase` (`lyrics_text` or note `syllable`s) OR on an upstream `text` node in `inputs["lyrics"]` — otherwise raises `EmptyLyricsError`.
+- **INV-7 (Headless Purity):** `core/` imports ONLY Python stdlib (enforced mechanically by `G06-core-boundary`).
 
-- **POS-01 (Motif Reuse + Stale Propagation):**
-  Create `Phrase("piano_motif", 8 bars, 30 notes)` -> place in `Intro` and `Outro` -> attach `Realization("r_intro")` and `Realization("r_outro")` both referencing `piano_motif` + `Voice("felt_piano")`. Initially both `is_stale == False`. Edit 1 note in `piano_motif` -> **both** `r_intro` and `r_outro` become `is_stale == True` immediately, while unrelated `Realization("r_bass")` remains `is_stale == False`.
-- **POS-02 (1-Click Model Upgrade / Fork):**
-  Clone `Voice("fi_singer_stage5")` -> `Voice("fi_singer_svs2")` and call `fork_realization("r_chorus", voice_id="fi_singer_svs2")` -> creates a new sibling `Realization` pointing to the exact same `Phrase` (notes + lyrics) and `Section`, preserving the original take for instant A/B comparison.
-- **POS-03 (Undo Restores Exact Clean State):**
-  After POS-01's note edit makes `r_intro` stale, calling `graph.undo()` restores `piano_motif`'s original content hash and `is_stale("r_intro") == False`.
+### 4. Worked Examples (Graduate Directly into `tests/test_provenance_dag.py`)
+
+- **POS-01 (Motif Reuse + Transitive Stale Propagation + Primitive Nodes):**
+  Create `Decimal("120.00")` BPM node + `Text("auto on punainen")` lyrics node + `Phrase("piano_motif", 8 bars)` -> derive `Realization("r_intro")` and `Realization("r_outro")` referencing `piano_motif` + `Voice("felt_piano")`, plus a downstream derived node `Realization("r_master")` depending on `r_intro`. Edit 1 note in `piano_motif` -> `r_intro`, `r_outro`, AND transitive `r_master` all become `is_stale == True`, while unrelated `r_bass` stays `False`. Editing `Decimal("120.00")` to `Decimal("120")` produces the identical canonical `content_hash` (no false staleness!).
+- **POS-02 (Multi-Output Idempotent Derivation):**
+  Call `derive_many("compose.idea", inputs={"prompt": prompt_id}, outputs={"melody": ("phrase", ...), "bpm": ("decimal", "128"), "title": ("text", "Yö")})` -> creates 3 immutable derived nodes sharing `invocation_hash` and distinguished by `output_key`. Calling `derive_many` again with identical inputs/params is idempotent and returns the exact same 3 node IDs without adding duplicate nodes or history steps.
+- **POS-03 (Immutability + Thaw + Edit + Detach Origin):**
+  Take the derived `"melody"` node from POS-02 -> direct `update_node` raises `ImmutableNodeError`. Call `thaw(melody.id)` -> creates editable copy with `ThawOrigin(source_node_id=melody.id)` -> `update_node(copy.id, ...)` succeeds while `melody` stays unchanged. Call `detach_thaw_origin(copy.id)` -> `origin` becomes `None` (standalone editable source node).
+- **POS-04 (1-Click Model Upgrade / Fork):**
+  Clone `Voice("fi_singer_stage5")` -> `Voice("fi_singer_svs2")` and call `fork_derivation("r_chorus", input_overrides={"voice": svs2_id}, payload=...)` -> creates a new immutable sibling `Realization` pointing to the exact same `Phrase` (notes + lyrics) and `SongMap`, preserving the original take for instant A/B comparison.
+- **POS-05 (Undo/Redo + Atomic JSON Round-Trip):**
+  After editing `piano_motif` makes `r_intro` stale, `graph.undo()` restores `piano_motif`'s original hash and `is_stale("r_intro") == False`; `graph.redo()` reapplies it. `save_json()` + `load_json()` preserves all `Decimal` values, `Derivation`s, `ThawOrigin`s, and `stale` states identically.
+- **POS-06 (Runtime Extensibility):**
+  Register a brand-new custom kind `"chord_chart"` on `NodeKindRegistry` and derive/thaw/persist nodes of that kind without modifying `core/`.
 - **NEG-01 (Cycle Rejection):**
-  Attempting to make `Realization("A")` depend on `Realization("B")` when `B` already depends on `A` raises `CycleError` and leaves both nodes unmodified.
+  Attempting to wire a dependency cycle (`A -> B -> A` or self-loop `A -> A`) raises `CycleError` and leaves the graph unmodified.
 - **NEG-02 (Missing Upstream Reference):**
-  Creating a `Realization` referencing a nonexistent `phrase_id` or `voice_id` raises `MissingNodeError`.
+  Deriving a node referencing a nonexistent upstream node ID raises `MissingNodeError`.
 - **NEG-03 (Orphan Vocal Lyrics Rejected):**
-  Creating a `Realization` for a `Voice(kind="vocal")` whose referenced `Phrase` has empty `lyrics_text` AND no note syllables raises `EmptyLyricsError` (preventing `piano.daw`-style hidden-lyric bugs).
+  Deriving a `realization` for a `Voice(role="vocal")` whose referenced `phrase` has empty `lyrics_text` AND no note syllables (and no non-empty upstream `text` node in `inputs["lyrics"]`) raises `EmptyLyricsError`.
+- **NEG-04 (Direct Mutation of Derived Node & Invalid Detach Rejected):**
+  Calling `update_node()` on a derived node raises `ImmutableNodeError`. Calling `detach_thaw_origin()` on a derived or plain source node raises `InvalidThawError`.
 
 ## Blind Spots
 

@@ -4,17 +4,12 @@
 
 ## Now (WIP Limit: 1)
 
-### WRK-001: Implement pure Python Provenance-First DAG in `core/`
-- **Because:** In `~/daw` v1, forcing every musical idea into `Track -> Clip -> Take` with bolt-on read-only provenance caused silent note loss, hidden lyrics (`piano.daw`), and required ad-hoc Python scripts to upgrade songs to Stage 5.
-- **Spec:** `specs/001-provenance-dag.md`
-- **Postcondition:** `core/` implements immutable auto-saved `SongMap`, `Phrase` (with syllable-linked lyrics), `Voice`, `Realization`, `MixChain`, deterministic `content_hash`, automatic `stale` propagation, and Undo/Redo; all `POS-*` and `NEG-*` worked examples from `specs/001-provenance-dag.md` pass offline in `pytest` (`< 1 s`), and `G06-core-boundary` stays green.
-
-## Next (Ordered Next-Generation Roadmap)
-
 ### WRK-002: Finnish Syllabifier, IPA G2P & Auto Key-Detector (`engine/finnish.py`)
 - **Because:** `piano.daw` failed silently because 28 Finnish syllables were crammed onto 16 notes and project key stayed `C` on a `C#` melody; both Stage 5 and future SVS need deterministic Finnish syllabification, IPA phonemes, and key detection from MIDI notes.
 - **Spec:** `specs/002-finnish-g2p-key.md` *(to write before coding)*
 - **Postcondition:** Deterministic rule-based Finnish syllabifier + IPA G2P (preserving vowel/geminate length & `ä/ö/y`) + Krumhansl/pitch-class key detector passing worked examples (including `piano.daw` → `C# major` and *Katkarapukonsertto* tongue-twisters).
+
+## Next (Ordered Next-Generation Roadmap)
 
 ### WRK-003: Engine Protocol + ACE-Step Stage 5 / 2B Turbo Bridge (`engine/acestep_bridge.py`)
 - **Because:** Before Modal budget refreshes for SVS 2.0 training (~1 month), `super-studio` must already render real music immediately using our existing local `~/daw/loras/stage5_fi_vocal_xl` and `stage2_turbo_super` weights via a clean engine interface.
@@ -38,6 +33,11 @@
 - **Postcondition:** Single-instrument stem engine renders piano/bass/strings/guitar in `< 3 s` with chroma fidelity `> 0.90` and fits concurrently in memory alongside SVS.
 
 ## Done
+
+### WRK-001: Implement pure Python Provenance-First Extensible DAG in `core/`
+- **Because:** In `~/daw` v1, forcing every musical idea into `Track -> Clip -> Take` with bolt-on read-only provenance caused silent note loss, hidden lyrics (`piano.daw`), and required ad-hoc Python scripts to upgrade songs to Stage 5.
+- **Spec:** `specs/001-provenance-dag.md`
+- **Postcondition:** `core/` implements extensible `NodeKindRegistry` (including `text`, `decimal`, `song_map`, `phrase`, `voice`, `realization`, `mix_channel`, `mix_chain`), immutable multi-output `Derivation` with idempotent `derive()`/`derive_many()`, explicit `thaw()` + detachable `ThawOrigin`, transitive `stale` propagation, Undo/Redo, and atomic JSON persistence (`17 passed in 0.13s`, `tools/gate.py` + `--self-test` green).
 
 ### WRK-000: Initialize `super-studio` with Lean Level 2 scaffold & proven `engine/` ports
 - **Because:** Starting `super-studio` cleanly from `~/daw` v1 lessons without carrying `Track -> Clip -> Take` technical debt or a 4,100-line training monolith.

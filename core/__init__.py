@@ -1,8 +1,54 @@
-"""Pure-Python Provenance-First DAG core for Super Studio.
+"""Pure-Python Provenance-First Extensible DAG (`core/`).
 
-Boundary invariant (enforced by `tools/gate.py` G06-core-boundary):
-This package MUST NEVER import `ui`, `torch`, `torchaudio`, `acestep`, `peft`, or `daw_core`.
+Zero third-party, UI, or GPU/ML imports (enforced by `tools/gate.py` `G06-core-boundary`).
 """
-from __future__ import annotations
+from .errors import (
+    CoreError,
+    CycleError,
+    DuplicateNodeError,
+    EmptyLyricsError,
+    ImmutableNodeError,
+    InvalidThawError,
+    MissingNodeError,
+    PayloadValidationError,
+    UnknownNodeKindError,
+)
+from .graph import ProvenanceGraph, SCHEMA_VERSION
+from .hashing import canonical_decimal_str, canonical_json, sha256_hex
+from .kinds import KindSpec, NodeKindRegistry, default_kind_registry
+from .models import (
+    Derivation,
+    Node,
+    Origin,
+    ThawOrigin,
+    compute_content_hash,
+    compute_invocation_hash,
+    compute_recipe_hash,
+)
 
-__all__: list[str] = []
+__all__ = [
+    "CoreError",
+    "CycleError",
+    "Derivation",
+    "DuplicateNodeError",
+    "EmptyLyricsError",
+    "ImmutableNodeError",
+    "InvalidThawError",
+    "KindSpec",
+    "MissingNodeError",
+    "Node",
+    "NodeKindRegistry",
+    "Origin",
+    "PayloadValidationError",
+    "ProvenanceGraph",
+    "SCHEMA_VERSION",
+    "ThawOrigin",
+    "UnknownNodeKindError",
+    "canonical_decimal_str",
+    "canonical_json",
+    "compute_content_hash",
+    "compute_invocation_hash",
+    "compute_recipe_hash",
+    "default_kind_registry",
+    "sha256_hex",
+]
