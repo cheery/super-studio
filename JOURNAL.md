@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-19 — Session 007: Ship Spec 006 Phase 1 (`core/` Named/Unnamed Scope + `AudioClip` Lead-In/Tail + `fx.apply` DSP + Recursive `MixBoard`)
+
+### Decisions
+
+- **DEC-010**: Unify the studio around (1) `Node.name` as pure documentation & visibility/sharing scope (`name == ""` = hidden private node with automatic orphan GC on owner delete; `name != ""` = visible shareable node, never the node's ID), (2) `AudioClip` lead-in ("etuhäntä") & tail ("häntä") geometry preserved through `fx.apply` and `track.bounce`, and (3) recursive `mix_board` (which IS itself a Channel) with unlimited dynamic channel-targeted Sends and `effective_content_hash()` staleness propagation across structural refs.
+  - **Why:** Allows every parameter (`volume`, `pan`, `send_level`, `seed`, `bpm`) and modular `fx_chain` to be a first-class DAG node without visual graph explosion, eliminates artificial "Aux vs. Bus vs. Submix vs. Mixer" type splits, preserves natural pickup fills and reverb/delay tails across clip boundaries, and catches feedback loops mechanically via `CycleError`.
+  - **Rejected:** Hardcoded mixer channel parameters and separate Aux/Bus classes (prevents sharing FX chains or gain nodes and duplicates routing logic).
+  - **Reversibility:** High (all new node kinds `fx_chain`, `mix_board` and `realization` `lead_in_sec`/`tail_sec` fields are strictly additive and backward-compatible).
+
+### Kaizen
+
+- **Learned:** Computing `effective_content_hash(node_id)` recursively over structural refs (`mix_board -> mix_channel -> unnamed Decimal gain_node`) and walking structural refs in `topological_order()` + `is_stale()` makes nested submixes and private parameter nodes trigger exact transitive staleness and topologically-ordered `recompute_all_stale()` with zero special cases.
+- **Mistakes & mechanism:** Explicitly distinguishing `Node.name` (documentation/sharing, excluded from `content_hash`) from `Node.id` (immutable reference) prevents renaming a parameter from spuriously invalidating rendered audio (`test_pos01_named_unnamed_scope_zero_stale_rename_and_private_gc`, `62 passed`).
+- **Next:** Build Spec 006 Phase 2 in `ui/`: wire the new REST endpoints (`rename`, `fx.apply`, `mix.bounce`), hide unnamed nodes by default in the Graph/Outliner (with *"Show hidden"* toggle), add inline *"Mikä tämä on? / Jaa"* naming on parameters/FX chains, dynamic auto-growing `+ Send` slots targeting any channel, and visual lead-in/tail shading on Clips in Tracks.
+
 ## 2026-12-19 — Session 006: Ship `WRK-008` Track Arrangement Nodes, Lossless Bounce & Dedicated Tracks Lens (4-Lens Studio)
 
 ### Decisions

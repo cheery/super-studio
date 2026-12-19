@@ -26,8 +26,8 @@ from .errors import (
     MissingNodeError,
     NodeInUseError,
 )
-from .hashing import normalize_json_value
-from .kinds import NodeKindRegistry, default_kind_registry
+from .hashing import normalize_json_value, sha256_hex
+from .kinds import NodeKindRegistry, default_kind_registry, extract_structural_refs
 from .models import (
     Derivation,
     Node,
@@ -91,6 +91,54 @@ class ProvenanceGraph:
         if kind is None:
             return tuple(self._nodes.values())
         return tuple(n for n in self._nodes.values() if n.kind == kind)
+
+    def named_nodes(self, *, kind: str | None = None) -> tuple[Node, ...]:
+        """Return only user-named (documented, visible & shareable) nodes."""
+        return tuple(n for n in self.nodes(kind=kind) if n.is_named)
+
+    def unnamed_nodes(self, *, kind: str | None = None) -> tuple[Node, ...]:
+        """Return unnamed (private/local) nodes hidden from shared pickers by default."""
+        return tuple(n for n in self.nodes(kind=kind) if not n.is_named)
+
+    def owner_ids(self, node_id: str) -> tuple[str, ...]:
+        """Return all node IDs referencing `node_id` via Derivation inputs or structural refs."""
+        self.get(node_id)
+        owners: list[str] = []
+        for n in self._nodes.values():
+            if n.id == node_id:
+                continue
+            if node_id in self._direct_dependency_ids(n):
+                owners.append(n.id)
+        return tuple(owners)
+
+    def rename_node(self, node_id: str, new_name: str) -> Node:
+        """Set or clear a node's documentation `name` (never changing `id` or `content_hash`).
+
+        Clearing `name` to `""` makes a node private/unnamed, which is rejected with
+        `NodeInUseError` if multiple owners currently share it.
+        """
+        existing = self.get(node_id)
+        cleaned = new_name.strip()
+        if cleaned == existing.name:
+            return existing
+        if not cleaned and len(self.owner_ids(node_id)) > 1:
+            raise NodeInUseError(
+                f"Cannot clear name on shared node `{node_id}` (`{existing.name}`): "
+                f"referenced by {len(self.owner_ids(node_id))} owners."
+            )
+        renamed = Node(
+            id=existing.id,
+            kind=existing.kind,
+            payload=deepcopy(existing.payload),
+            content_hash=existing.content_hash,
+            origin=existing.origin,
+            name=cleaned,
+            label=existing.label,
+            metadata=deepcopy(existing.metadata),
+        )
+        self._push_undo()
+        self._nodes[node_id] = renamed
+        return renamed
 
     # ------------------------------------------------------------------
     # Named DAG Tags (semantic pointers like `project.bpm`, `project.key`)
@@ -162,10 +210,54 @@ class ProvenanceGraph:
             return node.origin.input_node_ids()
         return ()
 
-    def upstream(self, node_id: str, *, recursive: bool = True) -> tuple[str, ...]:
+    def _direct_structural_refs(self, node: Node) -> tuple[str, ...]:
+        """Return existing node IDs referenced structurally by an editable node's payload."""
+        return tuple(ref for ref in extract_structural_refs(node.kind, node.payload) if ref in self._nodes)
+
+    def _direct_dependency_ids(self, node: Node) -> tuple[str, ...]:
+        """Union of Derivation inputs and structural references (used for cycles, hashing, and GC)."""
+        seen: set[str] = set()
+        out: list[str] = []
+        for nid in (*self._direct_upstream_ids(node), *self._direct_structural_refs(node)):
+            if nid not in seen:
+                seen.add(nid)
+                out.append(nid)
+        return tuple(out)
+
+    def effective_content_hash(self, node_id: str) -> str:
+        """Hash of `node_id` including transitive content hashes of any structural references.
+
+        For plain leaf nodes (`decimal`, `text`, `phrase`, `voice`, `fx_chain`), equals `node.content_hash`.
+        For composite editable nodes (`mix_channel`, `mix_board`, `track`), incorporates referenced
+        parameter/FX/submix hashes so editing a private `Decimal` or shared `fx_chain` automatically
+        propagates `stale` to every downstream bounce!
+        """
+        memo: dict[str, str] = {}
+
+        def _compute(nid: str, stack: set[str]) -> str:
+            if nid in memo:
+                return memo[nid]
+            node = self.get(nid)
+            refs = self._direct_structural_refs(node)
+            if not refs:
+                memo[nid] = node.content_hash
+                return node.content_hash
+            if nid in stack:
+                raise CycleError(f"Cycle detected while computing effective hash for `{nid}`")
+            stack.add(nid)
+            ref_hashes = [(r, _compute(r, stack)) for r in refs]
+            stack.remove(nid)
+            h = sha256_hex({"content_hash": node.content_hash, "refs": ref_hashes})
+            memo[nid] = h
+            return h
+
+        return _compute(node_id, set())
+
+    def upstream(self, node_id: str, *, recursive: bool = True, include_structural: bool = False) -> tuple[str, ...]:
         """Return upstream dependency IDs of `node_id` (excluding `node_id` itself)."""
         start = self.get(node_id)
-        direct = self._direct_upstream_ids(start)
+        edge_fn = self._direct_dependency_ids if include_structural else self._direct_upstream_ids
+        direct = edge_fn(start)
         if not recursive:
             return direct
         visited: set[str] = set()
@@ -179,7 +271,7 @@ class ProvenanceGraph:
             ordered.append(cur)
             cur_node = self._nodes.get(cur)
             if cur_node is not None:
-                for parent in reversed(self._direct_upstream_ids(cur_node)):
+                for parent in reversed(edge_fn(cur_node)):
                     if parent not in visited:
                         stack.append(parent)
         return tuple(ordered)
@@ -224,10 +316,10 @@ class ProvenanceGraph:
             visited.add(cur)
             cur_node = self._nodes.get(cur)
             if cur_node is not None:
-                stack.extend(self._direct_upstream_ids(cur_node))
+                stack.extend(self._direct_dependency_ids(cur_node))
 
     def validate_acyclic(self) -> None:
-        """Verify the entire graph is acyclic (3-color DFS), raising `CycleError` if not."""
+        """Verify the entire graph is acyclic across Derivations and structural refs (3-color DFS)."""
         color: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
 
         def dfs(nid: str) -> None:
@@ -241,6 +333,12 @@ class ProvenanceGraph:
                     raise CycleError(f"Cycle detected involving `{nid}` -> `{up}`")
                 if state == 0:
                     dfs(up)
+            for ref in self._direct_structural_refs(node):
+                state = color.get(ref, 0)
+                if state == 1:
+                    raise CycleError(f"Cycle detected involving structural ref `{nid}` -> `{ref}`")
+                if state == 0:
+                    dfs(ref)
             color[nid] = 2
 
         for nid in self._nodes:
@@ -257,6 +355,7 @@ class ProvenanceGraph:
         payload: Any,
         *,
         node_id: str | None = None,
+        name: str = "",
         label: str = "",
         metadata: Mapping[str, Any] | None = None,
     ) -> Node:
@@ -267,12 +366,16 @@ class ProvenanceGraph:
             raise ValueError("node_id must not be empty")
         if nid in self._nodes:
             raise DuplicateNodeError(f"Node `{nid}` already exists")
+        refs = [r for r in extract_structural_refs(kind, norm_payload) if r in self._nodes or r == nid]
+        if refs:
+            self._assert_no_cycle(nid, refs)
         node = Node(
             id=nid,
             kind=kind,
             payload=norm_payload,
             content_hash=compute_content_hash(kind, norm_payload),
             origin=None,
+            name=name.strip(),
             label=label,
             metadata=deepcopy(dict(metadata or {})),
         )
@@ -285,11 +388,13 @@ class ProvenanceGraph:
         node_id: str,
         payload: Any,
         *,
+        name: str | None = None,
         label: str | None = None,
     ) -> Node:
         """Update an editable (source or thawed) node.
 
         Raises `ImmutableNodeError` if `node_id` is a derived node.
+        Raises `CycleError` if new structural refs introduce a cycle (e.g. `Board A -> Board B -> Board A`).
         Returns the existing node without pushing an undo step if canonical content is unchanged.
         """
         existing = self.get(node_id)
@@ -298,9 +403,13 @@ class ProvenanceGraph:
                 f"Derived node `{node_id}` is immutable; call `thaw({node_id!r})` to create an editable copy."
             )
         norm_payload = self._registry.validate_and_normalize(existing.kind, payload)
+        refs = [r for r in extract_structural_refs(existing.kind, norm_payload) if r in self._nodes or r == node_id]
+        if refs:
+            self._assert_no_cycle(node_id, refs)
         new_hash = compute_content_hash(existing.kind, norm_payload)
+        new_name = existing.name if name is None else name.strip()
         new_label = existing.label if label is None else label
-        if new_hash == existing.content_hash and new_label == existing.label:
+        if new_hash == existing.content_hash and new_name == existing.name and new_label == existing.label:
             return existing
 
         updated = Node(
@@ -309,6 +418,7 @@ class ProvenanceGraph:
             payload=norm_payload,
             content_hash=new_hash,
             origin=existing.origin,
+            name=new_name,
             label=new_label,
             metadata=deepcopy(existing.metadata),
         )
@@ -328,6 +438,7 @@ class ProvenanceGraph:
             payload=deepcopy(existing.payload),
             content_hash=existing.content_hash,
             origin=existing.origin,
+            name=existing.name,
             label=existing.label,
             metadata=new_meta,
         )
@@ -339,7 +450,9 @@ class ProvenanceGraph:
         """Delete `node_id` (and optionally all transitive downstream derived dependents) as one undoable step.
 
         Raises `NodeInUseError` if downstream derived nodes depend on `node_id` and `cascade=False`.
-        Automatically unbinds any Named DAG Tags pointing to deleted nodes so tags stay valid.
+        Automatically unbinds any Named DAG Tags pointing to deleted nodes AND garbage-collects any
+        **unnamed** (`is_named == False`) private nodes that become orphaned by the deletion (while
+        preserving all named shared nodes).
         Returns the tuple of deleted node IDs.
         """
         self.get(node_id)
@@ -349,17 +462,47 @@ class ProvenanceGraph:
                 f"Cannot delete node `{node_id}`: {len(deps)} downstream node(s) depend on it "
                 f"({', '.join(deps[:5])}). Pass cascade=True to delete them together."
             )
-        to_delete = (node_id, *deps)
-        del_set = set(to_delete)
+        to_delete: list[str] = [node_id, *deps]
+        del_set: set[str] = set(to_delete)
+
+        # Collect unnamed private nodes that were structurally referenced by deleted nodes and now have 0 owners
+        tagged_targets = {target for target in self._tags.values() if target not in del_set}
+        candidates: list[str] = []
+        for nid in to_delete:
+            n = self._nodes.get(nid)
+            if n is not None:
+                candidates.extend(self._direct_structural_refs(n))
+
+        changed = True
+        while changed:
+            changed = False
+            for cand in list(candidates):
+                if cand in del_set or cand not in self._nodes:
+                    continue
+                c_node = self._nodes[cand]
+                if c_node.is_named or cand in tagged_targets:
+                    continue
+                # Check if any surviving node still depends on `cand`
+                still_used = any(
+                    cand in self._direct_dependency_ids(other)
+                    for oid, other in self._nodes.items()
+                    if oid not in del_set and oid != cand
+                )
+                if not still_used:
+                    del_set.add(cand)
+                    to_delete.append(cand)
+                    candidates.extend(self._direct_structural_refs(c_node))
+                    changed = True
+
         self._push_undo()
         for nid in to_delete:
             self._nodes.pop(nid, None)
         for tag in [t for t, target in self._tags.items() if target in del_set]:
             del self._tags[tag]
-        return to_delete
+        return tuple(to_delete)
 
     def topological_order(self, node_ids: Sequence[str] | None = None) -> tuple[str, ...]:
-        """Return `node_ids` (or all nodes) ordered upstream-before-downstream."""
+        """Return `node_ids` (or all nodes) ordered upstream-before-downstream across derivations & structural refs."""
         subset = set(self._nodes.keys()) if node_ids is None else {self.get(nid).id for nid in node_ids}
         visited: set[str] = set()
         order: list[str] = []
@@ -369,10 +512,11 @@ class ProvenanceGraph:
                 return
             visited.add(nid)
             node = self._nodes[nid]
-            for up in self._direct_upstream_ids(node):
-                if up in subset and up not in visited:
+            for up in self._direct_dependency_ids(node):
+                if up not in visited and up in self._nodes:
                     dfs(up)
-            order.append(nid)
+            if nid in subset:
+                order.append(nid)
 
         for nid in list(self._nodes.keys()):
             if nid in subset and nid not in visited:
@@ -390,7 +534,7 @@ class ProvenanceGraph:
             for nid in ids:
                 if nid not in self._nodes:
                     raise MissingNodeError(f"Input slot `{slot}` references missing node `{nid}`")
-                hashes.append(self._nodes[nid].content_hash)
+                hashes.append(self.effective_content_hash(nid))
             resolved[slot] = hashes
         return resolved
 
@@ -455,6 +599,7 @@ class ProvenanceGraph:
         output_key: str = "out",
         params: Mapping[str, Any] | None = None,
         node_id: str | None = None,
+        name: str = "",
         label: str = "",
         metadata: Mapping[str, Any] | None = None,
     ) -> Node:
@@ -500,6 +645,7 @@ class ProvenanceGraph:
                 recipe_hash=rec_hash,
                 invocation_hash=inv_hash,
             ),
+            name=name.strip(),
             label=label,
             metadata=deepcopy(dict(metadata or {})),
         )
@@ -674,6 +820,7 @@ class ProvenanceGraph:
                 recipe_hash=new_rec,
                 invocation_hash=new_inv,
             ),
+            name=existing.name,
             label=existing.label,
             metadata=deepcopy(existing.metadata),
         )
@@ -690,6 +837,7 @@ class ProvenanceGraph:
         source_node_id: str,
         *,
         new_node_id: str | None = None,
+        name: str = "",
         label: str | None = None,
     ) -> Node:
         """Create an editable copy of an immutable derived (or any) node with a detachable `ThawOrigin`."""
@@ -710,6 +858,7 @@ class ProvenanceGraph:
             payload=deepcopy(src.payload),
             content_hash=src.content_hash,
             origin=thaw_origin,
+            name=name.strip(),
             label=(f"{src.label} (editable)" if src.label else "") if label is None else label,
             metadata=deepcopy(src.metadata),
         )
@@ -730,6 +879,7 @@ class ProvenanceGraph:
             payload=deepcopy(node.payload),
             content_hash=node.content_hash,
             origin=None,
+            name=node.name,
             label=node.label,
             metadata=deepcopy(node.metadata),
         )
@@ -765,28 +915,36 @@ class ProvenanceGraph:
 
     def is_stale(self, node_id: str) -> bool:
         """Return True iff `node_id` is derived and its direct or transitive upstream inputs changed."""
+        node = self.get(node_id)
+        if not isinstance(node.origin, Derivation):
+            return False
         memo: dict[str, bool] = {}
 
-        def _check(nid: str) -> bool:
+        def _has_stale(nid: str) -> bool:
             if nid in memo:
                 return memo[nid]
-            node = self.get(nid)
-            if not isinstance(node.origin, Derivation):
-                memo[nid] = False
-                return False
-            for up_id in node.origin.input_node_ids():
-                if up_id not in self._nodes:
+            cur = self._nodes.get(nid)
+            if cur is None:
+                memo[nid] = True
+                return True
+            if isinstance(cur.origin, Derivation):
+                for up_id in cur.origin.input_node_ids():
+                    if up_id not in self._nodes or _has_stale(up_id):
+                        memo[nid] = True
+                        return True
+                expected = self.compute_current_recipe_hash(nid)
+                stale = expected != cur.origin.recipe_hash
+                memo[nid] = stale
+                return stale
+            # Editable node: check whether any structurally referenced derived node is stale
+            for ref_id in self._direct_structural_refs(cur):
+                if _has_stale(ref_id):
                     memo[nid] = True
                     return True
-                if _check(up_id):
-                    memo[nid] = True
-                    return True
-            expected = self.compute_current_recipe_hash(nid)
-            stale = expected != node.origin.recipe_hash
-            memo[nid] = stale
-            return stale
+            memo[nid] = False
+            return False
 
-        return _check(node_id)
+        return _has_stale(node_id)
 
     def stale_nodes(self) -> tuple[str, ...]:
         """Return IDs of all currently stale derived nodes."""
@@ -844,6 +1002,7 @@ class ProvenanceGraph:
                 payload=norm_payload,
                 content_hash=expected_hash,
                 origin=node.origin,
+                name=node.name,
                 label=node.label,
                 metadata=deepcopy(node.metadata),
             )

@@ -168,6 +168,72 @@ def _normalize_voice(payload: Any) -> dict[str, Any]:
     return out
 
 
+_VALID_FX_TYPES = frozenset({"hpf", "eq3", "comp", "drive", "chorus", "delay", "room", "limiter"})
+
+
+def _normalize_fx_modules(raw_modules: Any, *, field_name: str = "fx_chain.modules") -> list[dict[str, Any]]:
+    if not isinstance(raw_modules, list):
+        raise PayloadValidationError(f"`{field_name}` must be a list")
+    out: list[dict[str, Any]] = []
+    for idx, mod in enumerate(raw_modules):
+        if not isinstance(mod, dict):
+            raise PayloadValidationError(f"`{field_name}[{idx}]` must be a dict")
+        mtype = str(mod.get("type", "")).strip().lower()
+        if mtype not in _VALID_FX_TYPES:
+            raise PayloadValidationError(
+                f"`{field_name}[{idx}].type` must be one of {sorted(_VALID_FX_TYPES)}, got {mtype!r}"
+            )
+        norm = normalize_json_value(mod)
+        norm["type"] = mtype
+        norm["enabled"] = bool(mod.get("enabled", True))
+        out.append(norm)
+    return out
+
+
+def _normalize_fx_chain(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, list):
+        return {"modules": _normalize_fx_modules(payload), "preset": ""}
+    d = _require_dict("fx_chain", payload)
+    modules = _normalize_fx_modules(d.get("modules", []))
+    preset = _require_str("fx_chain", "preset", d.get("preset", ""), allow_empty=True)
+    return {"modules": modules, "preset": preset}
+
+
+def _normalize_sends_field(raw_sends: Any, *, kind_name: str) -> list[dict[str, Any]] | dict[str, str]:
+    """Accept either dynamic channel-target send list or legacy `{bus: level}` dict."""
+    if isinstance(raw_sends, dict):
+        return {
+            _require_str(kind_name, "sends key", k, allow_empty=False): canonical_decimal_str(v)
+            for k, v in raw_sends.items()
+        }
+    if not isinstance(raw_sends, list):
+        raise PayloadValidationError(f"`{kind_name}.sends` must be a list of send specs or a dict")
+    sends: list[dict[str, Any]] = []
+    for idx, s in enumerate(raw_sends):
+        if not isinstance(s, dict):
+            raise PayloadValidationError(f"`{kind_name}.sends[{idx}]` must be a dict")
+        send_id = _require_str(kind_name, f"sends[{idx}].send_id", s.get("send_id", f"send_{idx + 1}"), allow_empty=False)
+        target_ch = _require_str(
+            kind_name, f"sends[{idx}].target_channel_id", s.get("target_channel_id", ""), allow_empty=False
+        )
+        entry: dict[str, Any] = {
+            "send_id": send_id,
+            "target_channel_id": target_ch,
+            "pre_fader": bool(s.get("pre_fader", False)),
+        }
+        if s.get("level_node_id") is not None:
+            entry["level_node_id"] = _require_str(
+                kind_name, f"sends[{idx}].level_node_id", s["level_node_id"], allow_empty=False
+            )
+        if s.get("level") is not None or "level_node_id" not in entry:
+            lvl = canonical_decimal_str(s.get("level", 0))
+            if Decimal(lvl) < 0:
+                raise PayloadValidationError(f"`{kind_name}.sends[{idx}].level` must be >= 0, got {lvl}")
+            entry["level"] = lvl
+        sends.append(entry)
+    return sends
+
+
 def _normalize_realization(payload: Any) -> dict[str, Any]:
     d = _require_dict("realization", payload)
     audio_sha256 = _require_str("realization", "audio_sha256", d.get("audio_sha256", ""), allow_empty=False)
@@ -177,6 +243,21 @@ def _normalize_realization(payload: Any) -> dict[str, Any]:
     duration_sec = canonical_decimal_str(d.get("duration_sec", 0))
     if Decimal(duration_sec) < 0:
         raise PayloadValidationError(f"`realization.duration_sec` must be >= 0, got {duration_sec}")
+    lead_in_sec = canonical_decimal_str(d.get("lead_in_sec", 0))
+    tail_sec = canonical_decimal_str(d.get("tail_sec", 0))
+    if Decimal(lead_in_sec) < 0 or Decimal(tail_sec) < 0:
+        raise PayloadValidationError("`realization.lead_in_sec` and `tail_sec` must be >= 0")
+    if Decimal(duration_sec) > 0 and (Decimal(lead_in_sec) + Decimal(tail_sec)) > (Decimal(duration_sec) + Decimal("0.001")):
+        raise PayloadValidationError(
+            f"`realization` lead_in_sec ({lead_in_sec}) + tail_sec ({tail_sec}) exceeds duration_sec ({duration_sec})"
+        )
+    if d.get("core_duration_sec") is not None:
+        core_dur_sec = canonical_decimal_str(d["core_duration_sec"])
+        if Decimal(core_dur_sec) < 0:
+            raise PayloadValidationError(f"`realization.core_duration_sec` must be >= 0, got {core_dur_sec}")
+    else:
+        core_calc = max(Decimal("0"), Decimal(duration_sec) - Decimal(lead_in_sec) - Decimal(tail_sec))
+        core_dur_sec = canonical_decimal_str(core_calc)
     section_name = _require_str("realization", "section_name", d.get("section_name", ""), allow_empty=True)
     metrics = d.get("metrics", {})
     if not isinstance(metrics, dict):
@@ -185,6 +266,9 @@ def _normalize_realization(payload: Any) -> dict[str, Any]:
         "audio_sha256": audio_sha256,
         "sample_rate": sample_rate,
         "duration_sec": duration_sec,
+        "lead_in_sec": lead_in_sec,
+        "core_duration_sec": core_dur_sec,
+        "tail_sec": tail_sec,
         "section_name": section_name,
         "metrics": normalize_json_value(metrics),
     }
@@ -251,17 +335,11 @@ def _normalize_mix_channel(payload: Any) -> dict[str, Any]:
     fx = d.get("fx", [])
     if not isinstance(fx, list) or not all(isinstance(x, dict) for x in fx):
         raise PayloadValidationError("`mix_channel.fx` must be a list of dicts")
-    raw_sends = d.get("sends", {})
-    if not isinstance(raw_sends, dict):
-        raise PayloadValidationError("`mix_channel.sends` must be a dict")
-    sends = {
-        _require_str("mix_channel", "sends key", k, allow_empty=False): canonical_decimal_str(v)
-        for k, v in raw_sends.items()
-    }
+    sends = _normalize_sends_field(d.get("sends", []), kind_name="mix_channel")
     placements = d.get("placements", [])
     if not isinstance(placements, list) or not all(isinstance(p, dict) for p in placements):
         raise PayloadValidationError("`mix_channel.placements` must be a list of dicts")
-    return {
+    out: dict[str, Any] = {
         "name": name,
         "gain_db": gain_db,
         "pan": pan,
@@ -271,6 +349,81 @@ def _normalize_mix_channel(payload: Any) -> dict[str, Any]:
         "sends": sends,
         "placements": normalize_json_value(placements),
     }
+    for ref_key in ("source_node_id", "gain_node_id", "pan_node_id", "fx_chain_node_id"):
+        if d.get(ref_key) is not None and str(d[ref_key]).strip():
+            out[ref_key] = _require_str("mix_channel", ref_key, d[ref_key], allow_empty=False)
+    return out
+
+
+def _normalize_mix_board(payload: Any) -> dict[str, Any]:
+    """Composite channel node: sums a list of child channels/boards and IS itself a Channel."""
+    d = _require_dict("mix_board", payload)
+    name = _require_str("mix_board", "name", d.get("name", "Mixer"), allow_empty=False)
+    channel_ids = d.get("channel_ids", [])
+    if not isinstance(channel_ids, list) or not all(isinstance(c, str) and c.strip() for c in channel_ids):
+        raise PayloadValidationError("`mix_board.channel_ids` must be a list of non-empty node ID strings")
+    gain_db = canonical_decimal_str(d.get("gain_db", 0))
+    pan = canonical_decimal_str(d.get("pan", 0))
+    if not (Decimal("-1") <= Decimal(pan) <= Decimal("1")):
+        raise PayloadValidationError(f"`mix_board.pan` must be in [-1, 1], got {pan}")
+    mute = d.get("mute", False)
+    solo = d.get("solo", False)
+    if not isinstance(mute, bool) or not isinstance(solo, bool):
+        raise PayloadValidationError("`mix_board.mute` and `solo` must be booleans")
+    target_lufs = canonical_decimal_str(d.get("target_lufs", -14))
+    sends = _normalize_sends_field(d.get("sends", []), kind_name="mix_board")
+    out: dict[str, Any] = {
+        "name": name,
+        "channel_ids": list(channel_ids),
+        "gain_db": gain_db,
+        "pan": pan,
+        "mute": mute,
+        "solo": solo,
+        "target_lufs": target_lufs,
+        "sends": sends,
+    }
+    for ref_key in ("gain_node_id", "pan_node_id", "target_lufs_node_id", "fx_chain_node_id"):
+        if d.get(ref_key) is not None and str(d[ref_key]).strip():
+            out[ref_key] = _require_str("mix_board", ref_key, d[ref_key], allow_empty=False)
+    return out
+
+
+def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ...]:
+    """Return ordered unique node IDs structurally referenced by an editable node's payload."""
+    refs: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str) and val.strip() and val not in refs:
+            refs.append(val)
+
+    if kind == "track":
+        for clip in payload.get("clips") or ():
+            if isinstance(clip, dict):
+                _add(clip.get("realization_id"))
+    elif kind == "mix_channel":
+        for key in ("source_node_id", "gain_node_id", "pan_node_id", "fx_chain_node_id"):
+            _add(payload.get(key))
+        sends = payload.get("sends")
+        if isinstance(sends, list):
+            for s in sends:
+                if isinstance(s, dict):
+                    _add(s.get("target_channel_id"))
+                    _add(s.get("level_node_id"))
+    elif kind == "mix_board":
+        for cid in payload.get("channel_ids") or ():
+            _add(cid)
+        for key in ("gain_node_id", "pan_node_id", "target_lufs_node_id", "fx_chain_node_id"):
+            _add(payload.get(key))
+        sends = payload.get("sends")
+        if isinstance(sends, list):
+            for s in sends:
+                if isinstance(s, dict):
+                    _add(s.get("target_channel_id"))
+                    _add(s.get("level_node_id"))
+    elif kind == "mix_chain":
+        for cid in payload.get("channel_ids") or ():
+            _add(cid)
+    return tuple(refs)
 
 
 def _normalize_mix_chain(payload: Any) -> dict[str, Any]:
@@ -331,8 +484,10 @@ def default_kind_registry() -> NodeKindRegistry:
     reg.register(KindSpec("song_map", _normalize_song_map, "Tempo, key, time signature, and ordered song sections"))
     reg.register(KindSpec("phrase", _normalize_phrase, "Reusable melody notes + syllable-aligned lyrics"))
     reg.register(KindSpec("voice", _normalize_voice, "Reusable vocal or instrument synthesis profile"))
-    reg.register(KindSpec("realization", _normalize_realization, "Derived rendered audio artifact metadata"))
+    reg.register(KindSpec("realization", _normalize_realization, "Derived rendered audio clip with lead-in & tail"))
+    reg.register(KindSpec("fx_chain", _normalize_fx_chain, "Modular ordered audio FX processing chain"))
     reg.register(KindSpec("track", _normalize_track, "Timeline arrangement placing audio realizations at beat positions"))
-    reg.register(KindSpec("mix_channel", _normalize_mix_channel, "Non-destructive mixer channel strip & FX chain"))
-    reg.register(KindSpec("mix_chain", _normalize_mix_chain, "Master mix bus and channel ordering"))
+    reg.register(KindSpec("mix_channel", _normalize_mix_channel, "Channel strip referencing audio, FX, params & sends"))
+    reg.register(KindSpec("mix_board", _normalize_mix_board, "Composite mixer channel summing child channels & submixes"))
+    reg.register(KindSpec("mix_chain", _normalize_mix_chain, "Legacy master mix bus and channel ordering"))
     return reg

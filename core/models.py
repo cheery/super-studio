@@ -143,8 +143,14 @@ class Node:
     payload: dict[str, Any]
     content_hash: str
     origin: Origin = None
+    name: str = ""
     label: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_named(self) -> bool:
+        """True iff the user gave this node a documentation name (making it visible & shareable)."""
+        return bool(self.name.strip())
 
     @property
     def is_derived(self) -> bool:
@@ -185,6 +191,7 @@ class Node:
             "payload": deepcopy(self.payload),
             "content_hash": self.content_hash,
             "origin": self.origin.to_dict() if self.origin is not None else None,
+            "name": self.name,
             "label": self.label,
             "metadata": deepcopy(self.metadata),
         }
@@ -207,6 +214,7 @@ class Node:
             payload=deepcopy(dict(data["payload"])),
             content_hash=str(data["content_hash"]),
             origin=origin,
+            name=str(data.get("name", "")),
             label=str(data.get("label", "")),
             metadata=deepcopy(dict(data.get("metadata") or {})),
         )

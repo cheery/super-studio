@@ -15,6 +15,7 @@ import numpy as np
 from core import Derivation, EmptyLyricsError, Node, ProvenanceGraph
 
 from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
+from .mixer_dsp import apply_gain_and_pan, process_fx_chain
 from .protocol import AudioEngine, GuideSynthEngine, RenderRequest
 from .store import AudioBlobStore
 
@@ -171,6 +172,7 @@ class StudioRunner:
         key_node_id: str | None = None,
         song_map_id: str | None = None,
         lyrics_node_id: str | None = None,
+        seed_node_id: str | None = None,
         prefix_realization_id: str | None = None,
         section_name: str = "",
         seed: int = 42,
@@ -178,6 +180,7 @@ class StudioRunner:
         engine_id: str | None = None,
         sample_rate: int = 48000,
         node_id: str | None = None,
+        name: str = "",
         label: str = "",
     ) -> RenderExecution:
         """Render (or idempotently reuse) an immutable `Realization` node in `graph`."""
@@ -196,6 +199,13 @@ class StudioRunner:
         inputs: dict[str, str] = {"phrase": phrase.id, "voice": voice.id, **ctx_inputs}
         if lyrics_node_id is not None:
             inputs["lyrics"] = graph.get(lyrics_node_id).id
+        resolved_seed = int(seed)
+        if seed_node_id is not None:
+            s_node = graph.get(seed_node_id)
+            if s_node.kind != "decimal":
+                raise TypeError(f"seed_node_id must point to a `decimal` node, got `{s_node.kind}`")
+            inputs["seed"] = s_node.id
+            resolved_seed = int(s_node.as_decimal())
         prefix_path: Path | None = None
         if prefix_realization_id is not None:
             pref_node = graph.get(prefix_realization_id)
@@ -219,12 +229,13 @@ class StudioRunner:
         merged_params = dict(voice.payload.get("default_params") or {})
         if params:
             merged_params.update(params)
-        recipe_params = {
-            "seed": int(seed),
+        recipe_params: dict[str, Any] = {
             "section_name": section_name,
             "sample_rate": int(sample_rate),
             "params": merged_params,
         }
+        if seed_node_id is None:
+            recipe_params["seed"] = resolved_seed
 
         # ENG-2: Pre-GPU idempotent cache hit!
         cached = graph.find_derived(command, inputs, output_key="audio", params=recipe_params)
@@ -255,7 +266,7 @@ class StudioRunner:
             lyrics_text=lyrics_text,
             language=str(phrase.payload.get("language", "fi")),
             section_name=section_name,
-            seed=int(seed),
+            seed=resolved_seed,
             sample_rate=int(sample_rate),
             params=merged_params,
             reference_audio_path=ref_path,
@@ -284,6 +295,7 @@ class StudioRunner:
             output_key="audio",
             params=recipe_params,
             node_id=node_id,
+            name=name,
             label=label or f"{voice.payload['name']} ({section_name or phrase.payload['name']})",
         )
         return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=res.warnings)
@@ -299,16 +311,19 @@ class StudioRunner:
         *,
         bpm: float,
         sample_rate: int,
-    ) -> tuple[np.ndarray, float, tuple[str, ...]]:
+    ) -> tuple[np.ndarray, float, float, float, tuple[str, ...]]:
+        """Sum placed clips honoring each clip's `lead_in_sec` (etuhäntä) and `tail_sec` (häntä).
+
+        Returns `(stereo_f32, total_dur_sec, track_lead_in_sec, track_tail_sec, unique_real_ids)`.
+        """
         clips = list(track.payload.get("clips") or [])
         if not clips:
             raise ValueError(f"Track `{track.id}` has no clips to bounce.")
 
         sec_per_beat = 60.0 / max(1.0, float(bpm))
-        placed: list[tuple[int, np.ndarray]] = []
+        prepared: list[tuple[float, float, float, np.ndarray]] = []  # (audio_start_sec, core_end_sec, tail_end_sec, seg)
         unique_real_ids: list[str] = []
         seen_real: set[str] = set()
-        total_samples = 0
 
         for clip in clips:
             rid = str(clip["realization_id"])
@@ -320,7 +335,10 @@ class StudioRunner:
                 unique_real_ids.append(rid)
 
             audio, _ = self.blob_store.get_audio(str(r_node.payload["audio_sha256"]), target_sr=sample_rate)
-            trim_start = int(round(float(Decimal(clip.get("trim_start_sec", "0"))) * sample_rate))
+            clip_lead_in = float(Decimal(r_node.payload.get("lead_in_sec", "0")))
+            clip_tail = float(Decimal(r_node.payload.get("tail_sec", "0")))
+            trim_start_s = float(Decimal(clip.get("trim_start_sec", "0")))
+            trim_start = int(round(trim_start_s * sample_rate))
             trim_end = (
                 int(round(float(Decimal(clip["trim_end_sec"])) * sample_rate))
                 if clip.get("trim_end_sec") is not None
@@ -334,30 +352,44 @@ class StudioRunner:
             if abs(gain_db) > 1e-6:
                 seg *= 10.0 ** (gain_db / 20.0)
 
-            # Soft 5 ms anti-click edge fade
             fade_n = min(int(round(0.005 * sample_rate)), len(seg) // 4)
             if fade_n > 1:
                 ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float64)[:, None]
                 seg[:fade_n] *= ramp
                 seg[-fade_n:] *= ramp[::-1]
 
-            start_sample = int(round(float(Decimal(clip["start_beat"])) * sec_per_beat * sample_rate))
-            placed.append((start_sample, seg))
-            total_samples = max(total_samples, start_sample + len(seg))
+            # Align clip's musical downbeat (at `clip_lead_in - trim_start_s`) to `start_beat * sec_per_beat`
+            eff_lead_in = max(0.0, clip_lead_in - trim_start_s)
+            downbeat_sec = float(Decimal(clip["start_beat"])) * sec_per_beat
+            audio_start_sec = downbeat_sec - eff_lead_in
+            seg_dur_sec = float(len(seg)) / float(sample_rate)
+            audio_end_sec = audio_start_sec + seg_dur_sec
+            core_end_sec = max(downbeat_sec, audio_end_sec - clip_tail)
+            prepared.append((audio_start_sec, core_end_sec, audio_end_sec, seg))
 
-        if total_samples == 0:
+        if not prepared:
             raise ValueError(f"Track `{track.id}` clips produced zero audio samples after trimming.")
 
+        min_audio_start = min(p[0] for p in prepared)
+        track_lead_in_sec = round(max(0.0, -min_audio_start), 4)
+        max_core_end = max(p[1] for p in prepared)
+        max_audio_end = max(p[2] for p in prepared)
+        track_tail_sec = round(max(0.0, max_audio_end - max_core_end), 4)
+
+        total_samples = max(1, int(round((max_audio_end + track_lead_in_sec) * sample_rate)))
         mix = np.zeros((total_samples, 2), dtype=np.float64)
-        for start_sample, seg in placed:
-            mix[start_sample : start_sample + len(seg)] += seg
+        for audio_start_sec, _core_end, _audio_end, seg in prepared:
+            idx0 = max(0, int(round((audio_start_sec + track_lead_in_sec) * sample_rate)))
+            end_idx = min(total_samples, idx0 + len(seg))
+            if end_idx > idx0:
+                mix[idx0:end_idx] += seg[: end_idx - idx0]
 
         peak = float(np.max(np.abs(mix))) if len(mix) else 0.0
         if peak > 0.98:
             mix *= 0.98 / peak
 
         dur_sec = round(float(len(mix)) / float(sample_rate), 4)
-        return mix.astype(np.float32), dur_sec, tuple(unique_real_ids)
+        return mix.astype(np.float32), dur_sec, track_lead_in_sec, track_tail_sec, tuple(unique_real_ids)
 
     def bounce_track(
         self,
@@ -368,6 +400,7 @@ class StudioRunner:
         song_map_id: str | None = None,
         sample_rate: int = 48000,
         node_id: str | None = None,
+        name: str = "",
         label: str = "",
     ) -> RenderExecution:
         """Bounce a `track` node into an immutable derived `realization` (with pre-bounce idempotency)."""
@@ -381,7 +414,6 @@ class StudioRunner:
         bpm, _key, ctx_inputs = self._resolve_bpm_and_key(
             graph, bpm_node_id=bpm_node_id, key_node_id=None, song_map_id=song_map_id
         )
-        # Keep only timing-relevant context (`bpm` / `song_map`) plus unique clip realization IDs
         inputs: dict[str, str | list[str]] = {"track": track.id}
         if "bpm" in ctx_inputs:
             inputs["bpm"] = ctx_inputs["bpm"]
@@ -409,12 +441,16 @@ class StudioRunner:
                     warnings=(),
                 )
 
-        audio, dur_sec, _ = self._synthesize_track_audio(graph, track, bpm=bpm, sample_rate=int(sample_rate))
+        audio, dur_sec, lead_in_sec, tail_sec, _ = self._synthesize_track_audio(
+            graph, track, bpm=bpm, sample_rate=int(sample_rate)
+        )
         sha, audio_path = self.blob_store.put_audio(audio, int(sample_rate))
         real_payload = {
             "audio_sha256": sha,
             "sample_rate": int(sample_rate),
             "duration_sec": Decimal(str(dur_sec)),
+            "lead_in_sec": Decimal(str(lead_in_sec)),
+            "tail_sec": Decimal(str(tail_sec)),
             "section_name": track.payload["name"],
             "metrics": {
                 "engine_id": "track_bounce",
@@ -430,7 +466,307 @@ class StudioRunner:
             output_key="audio",
             params=recipe_params,
             node_id=node_id,
+            name=name,
             label=label or f"Bounce: {track.payload['name']}",
+        )
+        return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=())
+
+    # ------------------------------------------------------------------
+    # FX Chain Rendering (`fx.apply`) & Recursive MixBoard Bounce (`mix.bounce`)
+    # ------------------------------------------------------------------
+
+    def apply_fx_chain(
+        self,
+        graph: ProvenanceGraph,
+        source_realization_id: str,
+        fx_chain_id: str,
+        *,
+        sample_rate: int = 48000,
+        node_id: str | None = None,
+        name: str = "",
+        label: str = "",
+    ) -> RenderExecution:
+        """Render an `fx_chain` onto an `AudioClip` (`realization`), preserving `lead_in_sec` & extending `tail_sec`."""
+        src = graph.get(source_realization_id)
+        fx_node = graph.get(fx_chain_id)
+        if src.kind != "realization":
+            raise TypeError(f"Expected `realization` source, got `{src.kind}` ({source_realization_id})")
+        if fx_node.kind != "fx_chain":
+            raise TypeError(f"Expected `fx_chain` node, got `{fx_node.kind}` ({fx_chain_id})")
+
+        inputs = {"source": src.id, "fx_chain": fx_node.id}
+        command = "fx.apply"
+        recipe_params = {"sample_rate": int(sample_rate)}
+
+        cached = graph.find_derived(command, inputs, output_key="audio", params=recipe_params)
+        if cached is not None and self.blob_store.has(cached.payload["audio_sha256"]):
+            return RenderExecution(
+                node=cached,
+                audio_path=self.blob_store.path_for(cached.payload["audio_sha256"]),
+                cache_hit=True,
+                warnings=(),
+            )
+
+        raw_audio, sr = self.blob_store.get_audio(str(src.payload["audio_sha256"]), target_sr=int(sample_rate))
+        processed, added_tail = process_fx_chain(raw_audio, sr, fx_node.payload.get("modules") or (), extend_tail=True)
+        sha, audio_path = self.blob_store.put_audio(processed, sr)
+
+        src_lead = float(Decimal(src.payload.get("lead_in_sec", "0")))
+        src_tail = float(Decimal(src.payload.get("tail_sec", "0")))
+        total_dur = round(float(len(processed)) / float(sr), 4)
+        new_tail = round(src_tail + added_tail, 4)
+
+        payload = {
+            "audio_sha256": sha,
+            "sample_rate": sr,
+            "duration_sec": Decimal(str(total_dur)),
+            "lead_in_sec": Decimal(str(src_lead)),
+            "tail_sec": Decimal(str(min(total_dur - src_lead, new_tail))),
+            "section_name": src.payload.get("section_name", ""),
+            "metrics": {
+                "engine_id": "fx_dsp",
+                "model_ref": fx_node.payload.get("preset") or fx_node.name or fx_node.id,
+                "added_tail_sec": added_tail,
+            },
+        }
+        node = graph.derive(
+            command,
+            inputs=inputs,
+            kind="realization",
+            payload=payload,
+            output_key="audio",
+            params=recipe_params,
+            node_id=node_id,
+            name=name,
+            label=label or f"FX: {src.label or src.id}",
+        )
+        return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=())
+
+    def _resolve_decimal_param(self, graph: ProvenanceGraph, payload: Mapping[str, Any], node_key: str, fallback_key: str, default: float) -> float:
+        nid = payload.get(node_key)
+        if nid:
+            n = graph.get(str(nid))
+            if n.kind != "decimal":
+                raise TypeError(f"Parameter node `{nid}` must be `decimal`, got `{n.kind}`")
+            return float(n.as_decimal())
+        return float(Decimal(payload.get(fallback_key, default)))
+
+    def _resolve_fx_modules(self, graph: ProvenanceGraph, payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+        fx_id = payload.get("fx_chain_node_id")
+        if fx_id:
+            fx_node = graph.get(str(fx_id))
+            if fx_node.kind != "fx_chain":
+                raise TypeError(f"FX node `{fx_id}` must be `fx_chain`, got `{fx_node.kind}`")
+            return list(fx_node.payload.get("modules") or ())
+        return list(payload.get("fx") or ())
+
+    @staticmethod
+    def _mix_aligned_buffers(
+        items: list[tuple[np.ndarray, float, float]], sample_rate: int
+    ) -> tuple[np.ndarray, float, float]:
+        """Align and sum `(stereo_audio, lead_in_sec, tail_sec)` buffers on their musical downbeat (`t=0`)."""
+        if not items:
+            return np.zeros((max(1, int(0.25 * sample_rate)), 2), dtype=np.float32), 0.0, 0.0
+        max_lead = max(lead for _, lead, _ in items)
+        max_post = 0.0
+        max_core_end = 0.0
+        for arr, lead, tail in items:
+            dur = float(len(arr)) / float(sample_rate)
+            post = max(0.0, dur - lead)
+            max_post = max(max_post, post)
+            max_core_end = max(max_core_end, max(0.0, post - tail))
+
+        total_n = max(1, int(round((max_lead + max_post) * sample_rate)))
+        out = np.zeros((total_n, 2), dtype=np.float64)
+        for arr, lead, _tail in items:
+            offset = max(0, int(round((max_lead - lead) * sample_rate)))
+            end = min(total_n, offset + len(arr))
+            if end > offset:
+                out[offset:end] += arr[: end - offset].astype(np.float64)
+        tail_sec = round(max(0.0, max_post - max_core_end), 4)
+        return out.astype(np.float32), round(max_lead, 4), tail_sec
+
+    def _synthesize_mix_node(
+        self,
+        graph: ProvenanceGraph,
+        node_id: str,
+        *,
+        bpm: float,
+        sample_rate: int,
+        send_inbox: dict[str, list[tuple[np.ndarray, float, float]]],
+        visiting: set[str],
+    ) -> tuple[np.ndarray, float, float]:
+        """Recursively render a `mix_board`, `mix_channel`, `track`, or `realization` into aligned stereo audio."""
+        if node_id in visiting:
+            raise ValueError(f"Cycle encountered while rendering mix graph at `{node_id}`")
+        node = graph.get(node_id)
+
+        if node.kind == "realization":
+            arr, _ = self.blob_store.get_audio(str(node.payload["audio_sha256"]), target_sr=sample_rate)
+            return arr, float(Decimal(node.payload.get("lead_in_sec", "0"))), float(Decimal(node.payload.get("tail_sec", "0")))
+
+        if node.kind == "track":
+            arr, _dur, lead, tail, _ = self._synthesize_track_audio(graph, node, bpm=bpm, sample_rate=sample_rate)
+            return arr, lead, tail
+
+        visiting.add(node_id)
+        try:
+            if node.kind == "mix_channel":
+                p = node.payload
+                inputs_to_sum: list[tuple[np.ndarray, float, float]] = []
+                src_id = p.get("source_node_id")
+                if not src_id and p.get("placements"):
+                    src_id = p["placements"][0].get("realization_id")
+                if src_id:
+                    inputs_to_sum.append(
+                        self._synthesize_mix_node(
+                            graph, str(src_id), bpm=bpm, sample_rate=sample_rate, send_inbox=send_inbox, visiting=visiting
+                        )
+                    )
+                if node_id in send_inbox:
+                    inputs_to_sum.extend(send_inbox[node_id])
+
+                raw_buf, lead, tail = self._mix_aligned_buffers(inputs_to_sum, sample_rate)
+                modules = self._resolve_fx_modules(graph, p)
+                proc_buf, added_tail = process_fx_chain(raw_buf, sample_rate, modules, extend_tail=True)
+                tail = round(tail + added_tail, 4)
+
+                gain_db = self._resolve_decimal_param(graph, p, "gain_node_id", "gain_db", 0.0)
+                pan = self._resolve_decimal_param(graph, p, "pan_node_id", "pan", 0.0)
+                out_buf = apply_gain_and_pan(proc_buf, gain_db, pan)
+
+                # Dispatch dynamic channel-targeted Sends!
+                sends = p.get("sends")
+                if isinstance(sends, list):
+                    for s in sends:
+                        tgt = str(s["target_channel_id"])
+                        lvl = self._resolve_decimal_param(graph, s, "level_node_id", "level", 0.0)
+                        if lvl > 1e-4:
+                            src_sig = proc_buf if s.get("pre_fader") else out_buf
+                            send_inbox.setdefault(tgt, []).append(((src_sig.astype(np.float64) * lvl).astype(np.float32), lead, tail))
+
+                return out_buf, lead, tail
+
+            if node.kind == "mix_board":
+                p = node.payload
+                child_ids = list(p.get("channel_ids") or ())
+                child_nodes = [graph.get(cid) for cid in child_ids]
+                any_solo = any(bool(cn.payload.get("solo", False)) for cn in child_nodes)
+
+                # Evaluate senders BEFORE send receivers by ordering channels so target channels collect inbox first!
+                # In our DAG, if A sends to B, A depends on B in `_direct_structural_refs`; so we evaluate
+                # channels that are NOT send targets before channels that ARE send targets!
+                send_targets: set[str] = set()
+                for cn in child_nodes:
+                    sends = cn.payload.get("sends")
+                    if isinstance(sends, list):
+                        for s in sends:
+                            send_targets.add(str(s["target_channel_id"]))
+                ordered_children = [cn for cn in child_nodes if cn.id not in send_targets] + [
+                    cn for cn in child_nodes if cn.id in send_targets
+                ]
+
+                summed_items: list[tuple[np.ndarray, float, float]] = []
+                if node_id in send_inbox:
+                    summed_items.extend(send_inbox[node_id])
+
+                for cn in ordered_children:
+                    muted = bool(cn.payload.get("mute", False)) or (any_solo and not bool(cn.payload.get("solo", False)))
+                    if muted and cn.id not in send_targets:
+                        continue
+                    c_buf, c_lead, c_tail = self._synthesize_mix_node(
+                        graph, cn.id, bpm=bpm, sample_rate=sample_rate, send_inbox=send_inbox, visiting=visiting
+                    )
+                    if not muted:
+                        summed_items.append((c_buf, c_lead, c_tail))
+
+                raw_buf, lead, tail = self._mix_aligned_buffers(summed_items, sample_rate)
+                modules = self._resolve_fx_modules(graph, p)
+                proc_buf, added_tail = process_fx_chain(raw_buf, sample_rate, modules, extend_tail=True)
+                tail = round(tail + added_tail, 4)
+                gain_db = self._resolve_decimal_param(graph, p, "gain_node_id", "gain_db", 0.0)
+                pan = self._resolve_decimal_param(graph, p, "pan_node_id", "pan", 0.0)
+                out_buf = apply_gain_and_pan(proc_buf, gain_db, pan)
+
+                sends = p.get("sends")
+                if isinstance(sends, list):
+                    for s in sends:
+                        tgt = str(s["target_channel_id"])
+                        lvl = self._resolve_decimal_param(graph, s, "level_node_id", "level", 0.0)
+                        if lvl > 1e-4:
+                            src_sig = proc_buf if s.get("pre_fader") else out_buf
+                            send_inbox.setdefault(tgt, []).append(((src_sig.astype(np.float64) * lvl).astype(np.float32), lead, tail))
+                return out_buf, lead, tail
+
+            raise TypeError(f"Unsupported node kind `{node.kind}` inside mix graph (`{node_id}`)")
+        finally:
+            visiting.discard(node_id)
+
+    def bounce_mix_board(
+        self,
+        graph: ProvenanceGraph,
+        board_id: str,
+        *,
+        bpm_node_id: str | None = None,
+        sample_rate: int = 48000,
+        node_id: str | None = None,
+        name: str = "",
+        label: str = "",
+    ) -> RenderExecution:
+        """Render a recursive `mix_board` (with submixes, FX chains, and dynamic channel Sends) into a `Realization`."""
+        board = graph.get(board_id)
+        if board.kind != "mix_board":
+            raise TypeError(f"Expected `mix_board` node, got `{board.kind}` ({board_id})")
+        bpm, _key, ctx_inputs = self._resolve_bpm_and_key(
+            graph, bpm_node_id=bpm_node_id, key_node_id=None, song_map_id=None
+        )
+        inputs: dict[str, str] = {"board": board.id}
+        if "bpm" in ctx_inputs:
+            inputs["bpm"] = ctx_inputs["bpm"]
+
+        command = "mix.bounce"
+        recipe_params = {"sample_rate": int(sample_rate)}
+        cached = graph.find_derived(command, inputs, output_key="audio", params=recipe_params)
+        if cached is not None and self.blob_store.has(cached.payload["audio_sha256"]):
+            return RenderExecution(
+                node=cached,
+                audio_path=self.blob_store.path_for(cached.payload["audio_sha256"]),
+                cache_hit=True,
+                warnings=(),
+            )
+
+        audio, lead_in_sec, tail_sec = self._synthesize_mix_node(
+            graph, board.id, bpm=bpm, sample_rate=int(sample_rate), send_inbox={}, visiting=set()
+        )
+        peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+        if peak > 0.98:
+            audio = (audio.astype(np.float64) * (0.98 / peak)).astype(np.float32)
+
+        sha, audio_path = self.blob_store.put_audio(audio, int(sample_rate))
+        dur_sec = round(float(len(audio)) / float(sample_rate), 4)
+        payload = {
+            "audio_sha256": sha,
+            "sample_rate": int(sample_rate),
+            "duration_sec": Decimal(str(dur_sec)),
+            "lead_in_sec": Decimal(str(lead_in_sec)),
+            "tail_sec": Decimal(str(min(max(0.0, dur_sec - lead_in_sec), tail_sec))),
+            "section_name": board.payload["name"],
+            "metrics": {
+                "engine_id": "mix_board",
+                "model_ref": "recursive_dsp_mix",
+                "channel_count": len(board.payload.get("channel_ids") or ()),
+            },
+        }
+        node = graph.derive(
+            command,
+            inputs=inputs,
+            kind="realization",
+            payload=payload,
+            output_key="audio",
+            params=recipe_params,
+            node_id=node_id,
+            name=name,
+            label=label or f"Mix: {board.payload['name']}",
         )
         return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=())
 
@@ -464,17 +800,76 @@ class StudioRunner:
             sm_id = orig.inputs["song_map"][0] if "song_map" in orig.inputs else None
             bpm, _key, _ = self._resolve_bpm_and_key(graph, bpm_node_id=bpm_id, key_node_id=None, song_map_id=sm_id)
             sample_rate = int(orig.params.get("sample_rate", 48000))
-            audio, dur_sec, _ = self._synthesize_track_audio(graph, track, bpm=bpm, sample_rate=sample_rate)
+            audio, dur_sec, lead_in_sec, tail_sec, _ = self._synthesize_track_audio(
+                graph, track, bpm=bpm, sample_rate=sample_rate
+            )
             sha, _ = self.blob_store.put_audio(audio, sample_rate)
             payload = {
                 "audio_sha256": sha,
                 "sample_rate": sample_rate,
                 "duration_sec": Decimal(str(dur_sec)),
+                "lead_in_sec": Decimal(str(lead_in_sec)),
+                "tail_sec": Decimal(str(tail_sec)),
                 "section_name": track.payload["name"],
                 "metrics": {
                     "engine_id": "track_bounce",
                     "model_ref": "lossless_summing",
                     "clip_count": len(track.payload.get("clips") or []),
+                },
+            }
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "fx.apply":
+            src = graph.get(orig.inputs["source"][0])
+            fx_node = graph.get(orig.inputs["fx_chain"][0])
+            sample_rate = int(orig.params.get("sample_rate", 48000))
+            raw_audio, sr = self.blob_store.get_audio(str(src.payload["audio_sha256"]), target_sr=sample_rate)
+            processed, added_tail = process_fx_chain(raw_audio, sr, fx_node.payload.get("modules") or (), extend_tail=True)
+            sha, _ = self.blob_store.put_audio(processed, sr)
+            src_lead = float(Decimal(src.payload.get("lead_in_sec", "0")))
+            src_tail = float(Decimal(src.payload.get("tail_sec", "0")))
+            total_dur = round(float(len(processed)) / float(sr), 4)
+            payload = {
+                "audio_sha256": sha,
+                "sample_rate": sr,
+                "duration_sec": Decimal(str(total_dur)),
+                "lead_in_sec": Decimal(str(src_lead)),
+                "tail_sec": Decimal(str(min(max(0.0, total_dur - src_lead), round(src_tail + added_tail, 4)))),
+                "section_name": src.payload.get("section_name", ""),
+                "metrics": {
+                    "engine_id": "fx_dsp",
+                    "model_ref": fx_node.payload.get("preset") or fx_node.name or fx_node.id,
+                    "added_tail_sec": added_tail,
+                },
+            }
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "mix.bounce":
+            board = graph.get(orig.inputs["board"][0])
+            bpm_id = orig.inputs["bpm"][0] if "bpm" in orig.inputs else None
+            bpm, _key, _ = self._resolve_bpm_and_key(graph, bpm_node_id=bpm_id, key_node_id=None, song_map_id=None)
+            sample_rate = int(orig.params.get("sample_rate", 48000))
+            audio, lead_in_sec, tail_sec = self._synthesize_mix_node(
+                graph, board.id, bpm=bpm, sample_rate=sample_rate, send_inbox={}, visiting=set()
+            )
+            peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+            if peak > 0.98:
+                audio = (audio.astype(np.float64) * (0.98 / peak)).astype(np.float32)
+            sha, _ = self.blob_store.put_audio(audio, sample_rate)
+            dur_sec = round(float(len(audio)) / float(sample_rate), 4)
+            payload = {
+                "audio_sha256": sha,
+                "sample_rate": sample_rate,
+                "duration_sec": Decimal(str(dur_sec)),
+                "lead_in_sec": Decimal(str(lead_in_sec)),
+                "tail_sec": Decimal(str(min(max(0.0, dur_sec - lead_in_sec), tail_sec))),
+                "section_name": board.payload["name"],
+                "metrics": {
+                    "engine_id": "mix_board",
+                    "model_ref": "recursive_dsp_mix",
+                    "channel_count": len(board.payload.get("channel_ids") or ()),
                 },
             }
             graph.recompute_stale(node_id, payload)
@@ -508,7 +903,7 @@ class StudioRunner:
                 pref_node = graph.get(prefix_id)
                 prefix_path = self.blob_store.path_for(pref_node.payload["audio_sha256"])
 
-            seed = int(orig.params.get("seed", 42))
+            seed = int(graph.get(orig.inputs["seed"][0]).as_decimal()) if "seed" in orig.inputs else int(orig.params.get("seed", 42))
             section_name = str(orig.params.get("section_name", ""))
             sample_rate = int(orig.params.get("sample_rate", 48000))
             render_params = dict(orig.params.get("params") or {})
@@ -558,7 +953,7 @@ class StudioRunner:
         if not graph.is_stale(node_id):
             return RecomputeReport(refreshed_ids=(), warnings=())
 
-        stale_deps = [uid for uid in graph.upstream(node_id, recursive=True) if graph.is_stale(uid)]
+        stale_deps = [uid for uid in graph.upstream(node_id, recursive=True, include_structural=True) if graph.is_stale(uid)]
         ordered = graph.topological_order([*stale_deps, node_id])
         refreshed: list[str] = []
         warnings: list[str] = []
