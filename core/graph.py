@@ -24,6 +24,7 @@ from .errors import (
     ImmutableNodeError,
     InvalidThawError,
     MissingNodeError,
+    NodeInUseError,
 )
 from .hashing import normalize_json_value
 from .kinds import NodeKindRegistry, default_kind_registry
@@ -333,6 +334,50 @@ class ProvenanceGraph:
         self._push_undo()
         self._nodes[node_id] = updated
         return updated
+
+    def delete_node(self, node_id: str, *, cascade: bool = False) -> tuple[str, ...]:
+        """Delete `node_id` (and optionally all transitive downstream derived dependents) as one undoable step.
+
+        Raises `NodeInUseError` if downstream derived nodes depend on `node_id` and `cascade=False`.
+        Automatically unbinds any Named DAG Tags pointing to deleted nodes so tags stay valid.
+        Returns the tuple of deleted node IDs.
+        """
+        self.get(node_id)
+        deps = self.downstream(node_id, recursive=True)
+        if deps and not cascade:
+            raise NodeInUseError(
+                f"Cannot delete node `{node_id}`: {len(deps)} downstream node(s) depend on it "
+                f"({', '.join(deps[:5])}). Pass cascade=True to delete them together."
+            )
+        to_delete = (node_id, *deps)
+        del_set = set(to_delete)
+        self._push_undo()
+        for nid in to_delete:
+            self._nodes.pop(nid, None)
+        for tag in [t for t, target in self._tags.items() if target in del_set]:
+            del self._tags[tag]
+        return to_delete
+
+    def topological_order(self, node_ids: Sequence[str] | None = None) -> tuple[str, ...]:
+        """Return `node_ids` (or all nodes) ordered upstream-before-downstream."""
+        subset = set(self._nodes.keys()) if node_ids is None else {self.get(nid).id for nid in node_ids}
+        visited: set[str] = set()
+        order: list[str] = []
+
+        def dfs(nid: str) -> None:
+            if nid in visited:
+                return
+            visited.add(nid)
+            node = self._nodes[nid]
+            for up in self._direct_upstream_ids(node):
+                if up in subset and up not in visited:
+                    dfs(up)
+            order.append(nid)
+
+        for nid in list(self._nodes.keys()):
+            if nid in subset and nid not in visited:
+                dfs(nid)
+        return tuple(order)
 
     # ------------------------------------------------------------------
     # Derived (immutable, idempotent, multi-output) nodes

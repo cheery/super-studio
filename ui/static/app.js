@@ -848,6 +848,12 @@
 
   function renderProvenanceGraph() {
     const nodes = state.data?.nodes || [];
+    const staleCount = (state.data?.stale_nodes || []).length;
+    const refreshAllBtn = document.getElementById("btnRefreshAllStale");
+    if (refreshAllBtn) {
+      refreshAllBtn.textContent = `↻ Refresh All Stale (${staleCount})`;
+      refreshAllBtn.disabled = staleCount === 0;
+    }
     const layer = document.getElementById("dagNodesLayer");
     const svg = document.getElementById("dagEdgesSvg");
     const posMap = computeNodePositions(nodes);
@@ -1004,12 +1010,18 @@
     }
 
     const actions = [];
+    if (node.is_derived && node.is_stale) {
+      actions.push(`<button class="btn btn-sm btn-accent" id="inspBtnRefresh">↻ Refresh Stale Node</button>`);
+    }
     if (node.is_derived) {
       actions.push(`<button class="btn btn-sm" id="inspBtnThaw">❄ Thaw Editable Copy</button>`);
     }
     if (node.is_thawed) {
       actions.push(`<button class="btn btn-sm" id="inspBtnDetach">✂ Detach ThawOrigin</button>`);
     }
+    const downCount = (node.downstream || []).length;
+    const delLabel = downCount > 0 ? `🗑 Delete (+${downCount} downstream)` : "🗑 Delete Node";
+    actions.push(`<button class="btn btn-sm btn-danger" id="inspBtnDelete">${delLabel}</button>`);
     if (node.kind === "realization" && node.is_derived) {
       const opts = voices.map((v) => `<option value="${v.id}">${v.payload.name}</option>`).join("");
       actions.push(`
@@ -1051,6 +1063,26 @@
       </div>
     `;
 
+    document.getElementById("inspBtnRefresh")?.addEventListener("click", async () => {
+      const btn = document.getElementById("inspBtnRefresh");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "⏳ Refreshing…";
+      }
+      showToast(`Refreshing ${node.id}…`, 5000);
+      try {
+        const res = await api("POST", `/api/nodes/${encodeURIComponent(node.id)}/recompute`, {});
+        applyServerState(res.state);
+        const nRef = res.refreshed_ids?.length || 0;
+        showToast(nRef ? `Refreshed ${nRef} node(s): ${res.refreshed_ids.join(", ")}` : `${node.id} is already fresh`);
+      } catch (err) {
+        showToast(`Refresh failed: ${err.message}`, 5000);
+        renderInspector();
+      }
+    });
+    document.getElementById("inspBtnDelete")?.addEventListener("click", async () => {
+      await deleteSelectedGraphNode(node);
+    });
     document.getElementById("inspBtnThaw")?.addEventListener("click", async () => {
       const res = await api("POST", `/api/nodes/${encodeURIComponent(node.id)}/thaw`, {});
       state.selectedNodeId = res.node.id;
@@ -1323,6 +1355,41 @@
     }
   }
 
+  async function deleteSelectedGraphNode(node) {
+    if (!node) return;
+    await flushAllPendingSaves();
+    const hasDown = (node.downstream || []).length > 0;
+    const url = `/api/nodes/${encodeURIComponent(node.id)}${hasDown ? "?cascade=true" : ""}`;
+    try {
+      const res = await api("DELETE", url);
+      state.selectedNodeId = null;
+      applyServerState(res.state);
+      const count = res.deleted_ids?.length || 1;
+      showToast(`Deleted ${count} node(s) — press Ctrl+Z to undo`);
+    } catch (err) {
+      showToast(`Delete failed: ${err.message}`, 4500);
+    }
+  }
+
+  async function refreshAllStaleNodes() {
+    await flushAllPendingSaves();
+    const btn = document.getElementById("btnRefreshAllStale");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "⏳ Refreshing All…";
+    }
+    showToast("Refreshing all stale nodes in topological order…", 6000);
+    try {
+      const res = await api("POST", "/api/commands/recompute-all", {});
+      applyServerState(res.state);
+      const nRef = res.refreshed_ids?.length || 0;
+      showToast(nRef ? `Refreshed ${nRef} stale node(s)!` : "All nodes are already fresh");
+    } catch (err) {
+      showToast(`Refresh failed: ${err.message}`, 5000);
+      renderProvenanceGraph();
+    }
+  }
+
   function wireEvents() {
     document.querySelectorAll(".lens-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchLens(btn.dataset.lens));
@@ -1404,6 +1471,8 @@
     document.getElementById("btnPreviewGuide").addEventListener("click", () => runRender("guide_synth"));
     document.getElementById("btnRenderAceStep").addEventListener("click", () => runRender("acestep"));
 
+    document.getElementById("btnRefreshAllStale").addEventListener("click", refreshAllStaleNodes);
+
     document.querySelectorAll("[data-create-kind]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const kind = btn.dataset.createKind;
@@ -1462,6 +1531,12 @@
             if (audioMixer.playing) audioMixer.stop();
             else audioMixer.playAllChannels();
           }
+          return;
+        }
+        if ((e.key === "Delete" || e.key === "Backspace") && state.activeLens === "graph" && state.selectedNodeId) {
+          e.preventDefault();
+          const sel = getNode(state.selectedNodeId);
+          if (sel) deleteSelectedGraphNode(sel);
           return;
         }
         if (e.key === "1") switchLens("composer");

@@ -25,6 +25,7 @@ from core import (
     InvalidThawError,
     MissingNodeError,
     Node,
+    NodeInUseError,
     PayloadValidationError,
     ProvenanceGraph,
     UnknownNodeKindError,
@@ -294,6 +295,35 @@ class StudioApp:
             self._save()
             return {"node": self._serialize_node(node), "state": self.get_state()}
 
+    def delete_node(self, node_id: str, *, cascade: bool = False) -> dict[str, Any]:
+        with self._lock:
+            deleted = self.graph.delete_node(node_id, cascade=cascade)
+            self._save()
+            return {"deleted_ids": list(deleted), "state": self.get_state()}
+
+    def recompute_node(self, node_id: str) -> dict[str, Any]:
+        with self._lock:
+            rep = self.runner.recompute_node(self.graph, node_id)
+            if rep.refreshed_ids:
+                self._save()
+            return {
+                "node": self._serialize_node(self.graph.get(node_id)),
+                "refreshed_ids": list(rep.refreshed_ids),
+                "warnings": list(rep.warnings),
+                "state": self.get_state(),
+            }
+
+    def recompute_all_stale(self) -> dict[str, Any]:
+        with self._lock:
+            rep = self.runner.recompute_all_stale(self.graph)
+            if rep.refreshed_ids:
+                self._save()
+            return {
+                "refreshed_ids": list(rep.refreshed_ids),
+                "warnings": list(rep.warnings),
+                "state": self.get_state(),
+            }
+
     def detach_thaw(self, node_id: str) -> dict[str, Any]:
         with self._lock:
             node = self.graph.detach_thaw_origin(node_id)
@@ -435,7 +465,7 @@ def _error_response(exc: Exception) -> tuple[int, dict[str, Any]]:
         return HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "EMPTY_LYRICS"}
     if isinstance(exc, (MissingNodeError, FileNotFoundError, KeyError)):
         return HTTPStatus.NOT_FOUND, {"error": str(exc), "code": "MISSING_NODE"}
-    if isinstance(exc, (CycleError, InvalidThawError, DuplicateNodeError)):
+    if isinstance(exc, (CycleError, InvalidThawError, DuplicateNodeError, NodeInUseError)):
         return HTTPStatus.CONFLICT, {"error": str(exc), "code": type(exc).__name__.upper()}
     if isinstance(exc, (PayloadValidationError, UnknownNodeKindError, ValueError, TypeError, json.JSONDecodeError)):
         return HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "BAD_REQUEST"}
@@ -562,6 +592,15 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/commands/render":
                     self._send_json(HTTPStatus.OK, app.command_render(body))
                     return
+                if path == "/api/commands/recompute-all":
+                    self._send_json(HTTPStatus.OK, app.recompute_all_stale())
+                    return
+
+                m_recomp = re.match(r"^/api/nodes/([^/]+)/recompute$", path)
+                if m_recomp:
+                    nid = urllib.parse.unquote(m_recomp.group(1))
+                    self._send_json(HTTPStatus.OK, app.recompute_node(nid))
+                    return
 
                 m_thaw = re.match(r"^/api/nodes/([^/]+)/thaw$", path)
                 if m_thaw:
@@ -617,7 +656,15 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
         def do_DELETE(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
             try:
+                m_node = re.match(r"^/api/nodes/([^/]+)$", path)
+                if m_node:
+                    nid = urllib.parse.unquote(m_node.group(1))
+                    cascade_vals = query.get("cascade", ["false"])
+                    cascade = str(cascade_vals[0]).lower() in ("1", "true", "yes")
+                    self._send_json(HTTPStatus.OK, app.delete_node(nid, cascade=cascade))
+                    return
                 m_tag = re.match(r"^/api/tags/(.+)$", path)
                 if m_tag:
                     tag = urllib.parse.unquote(m_tag.group(1))

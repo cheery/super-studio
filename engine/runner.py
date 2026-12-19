@@ -10,7 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping
 
-from core import EmptyLyricsError, Node, ProvenanceGraph
+from core import Derivation, EmptyLyricsError, Node, ProvenanceGraph
 
 from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
 from .protocol import AudioEngine, GuideSynthEngine, RenderRequest
@@ -24,6 +24,14 @@ class RenderExecution:
     node: Node
     audio_path: Path
     cache_hit: bool
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RecomputeReport:
+    """Summary of refreshing one or more stale derived nodes in topological order."""
+
+    refreshed_ids: tuple[str, ...]
     warnings: tuple[str, ...] = ()
 
 
@@ -277,3 +285,131 @@ class StudioRunner:
             label=label or f"{voice.payload['name']} ({section_name or phrase.payload['name']})",
         )
         return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=res.warnings)
+
+    # ------------------------------------------------------------------
+    # Refresh / Recompute Stale Derived Nodes (Single or All in Topo Order)
+    # ------------------------------------------------------------------
+
+    def _recompute_single_stale(self, graph: ProvenanceGraph, node_id: str) -> tuple[bool, tuple[str, ...]]:
+        node = graph.get(node_id)
+        if not isinstance(node.origin, Derivation):
+            raise ValueError(f"Node `{node_id}` is not a derived node and cannot be recomputed")
+        if not graph.is_stale(node_id):
+            return False, ()
+
+        orig = node.origin
+        if orig.command == "finnish.detect_key":
+            phrase_id = orig.inputs["phrase"][0]
+            phrase = graph.get(phrase_id)
+            est = detect_key(phrase.payload["notes"])
+            if orig.output_key == "key":
+                graph.recompute_stale(node_id, {"value": est.key, "language": "", "role": "key"})
+                return True, ()
+            if orig.output_key == "in_scale_ratio":
+                graph.recompute_stale(node_id, {"value": Decimal(str(est.in_scale_ratio)), "unit": "ratio"})
+                return True, ()
+            raise ValueError(f"Unknown output_key `{orig.output_key}` for command `{orig.command}`")
+
+        if orig.command.startswith("audio.render."):
+            engine_id = orig.command[len("audio.render.") :]
+            engine = self.get_engine(engine_id)
+            phrase = graph.get(orig.inputs["phrase"][0])
+            voice = graph.get(orig.inputs["voice"][0])
+            bpm_id = orig.inputs["bpm"][0] if "bpm" in orig.inputs else None
+            key_id = orig.inputs["key"][0] if "key" in orig.inputs else None
+            sm_id = orig.inputs["song_map"][0] if "song_map" in orig.inputs else None
+            lyrics_id = orig.inputs["lyrics"][0] if "lyrics" in orig.inputs else None
+            prefix_id = orig.inputs["prefix"][0] if "prefix" in orig.inputs else None
+
+            bpm, key, _ = self._resolve_bpm_and_key(graph, bpm_node_id=bpm_id, key_node_id=key_id, song_map_id=sm_id)
+            lyrics_text = self._extract_canonical_lyrics(graph, phrase, lyrics_id)
+            voice_role = str(voice.payload["role"])
+            if voice_role == "vocal" and not lyrics_text:
+                raise EmptyLyricsError(
+                    f"Cannot recompute vocal realization `{node_id}`: upstream phrase/lyrics are empty."
+                )
+
+            ref_path: Path | None = None
+            timbre_sha = voice.payload.get("timbre_ref_sha")
+            if timbre_sha and self.blob_store.has(timbre_sha):
+                ref_path = self.blob_store.path_for(timbre_sha)
+            prefix_path: Path | None = None
+            if prefix_id is not None:
+                pref_node = graph.get(prefix_id)
+                prefix_path = self.blob_store.path_for(pref_node.payload["audio_sha256"])
+
+            seed = int(orig.params.get("seed", 42))
+            section_name = str(orig.params.get("section_name", ""))
+            sample_rate = int(orig.params.get("sample_rate", 48000))
+            render_params = dict(orig.params.get("params") or {})
+
+            req = RenderRequest(
+                phrase_notes=tuple(phrase.payload["notes"]),
+                length_bars=float(Decimal(phrase.payload["length_bars"])),
+                bpm=bpm,
+                key=key,
+                voice_name=str(voice.payload["name"]),
+                voice_role=voice_role,
+                caption=str(voice.payload.get("caption", "")),
+                model_ref=str(voice.payload.get("model_ref", "")),
+                lyrics_text=lyrics_text,
+                language=str(phrase.payload.get("language", "fi")),
+                section_name=section_name,
+                seed=seed,
+                sample_rate=sample_rate,
+                params=render_params,
+                reference_audio_path=ref_path,
+                prefix_audio_path=prefix_path,
+            )
+            res = engine.render(req)
+            sha, _ = self.blob_store.put_audio(res.audio, res.sample_rate)
+            payload = {
+                "audio_sha256": sha,
+                "sample_rate": res.sample_rate,
+                "duration_sec": Decimal(str(res.duration_sec)),
+                "section_name": section_name,
+                "metrics": {
+                    **res.metrics,
+                    "engine_id": res.engine_id,
+                    "model_ref": res.model_ref,
+                    "warnings": list(res.warnings),
+                },
+            }
+            graph.recompute_stale(node_id, payload)
+            return True, res.warnings
+
+        raise ValueError(f"No recompute handler registered for derived command `{orig.command}`")
+
+    def recompute_node(self, graph: ProvenanceGraph, node_id: str) -> RecomputeReport:
+        """Recompute a single stale derived node (plus any stale upstream derived prerequisites) in topological order."""
+        node = graph.get(node_id)
+        if not isinstance(node.origin, Derivation):
+            raise ValueError(f"Node `{node_id}` is not a derived node")
+        if not graph.is_stale(node_id):
+            return RecomputeReport(refreshed_ids=(), warnings=())
+
+        stale_deps = [uid for uid in graph.upstream(node_id, recursive=True) if graph.is_stale(uid)]
+        ordered = graph.topological_order([*stale_deps, node_id])
+        refreshed: list[str] = []
+        warnings: list[str] = []
+        for nid in ordered:
+            did_refresh, warns = self._recompute_single_stale(graph, nid)
+            if did_refresh:
+                refreshed.append(nid)
+                warnings.extend(warns)
+        return RecomputeReport(refreshed_ids=tuple(refreshed), warnings=tuple(warnings))
+
+    def recompute_all_stale(self, graph: ProvenanceGraph) -> RecomputeReport:
+        """Recompute every currently stale derived node in upstream-before-downstream topological order."""
+        stale = graph.stale_nodes()
+        if not stale:
+            return RecomputeReport(refreshed_ids=(), warnings=())
+        ordered = graph.topological_order(stale)
+        refreshed: list[str] = []
+        warnings: list[str] = []
+        for nid in ordered:
+            did_refresh, warns = self._recompute_single_stale(graph, nid)
+            if did_refresh:
+                refreshed.append(nid)
+                warnings.extend(warns)
+        return RecomputeReport(refreshed_ids=tuple(refreshed), warnings=tuple(warnings))

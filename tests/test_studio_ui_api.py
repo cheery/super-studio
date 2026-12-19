@@ -231,3 +231,83 @@ def test_neg01_and_neg02_error_contracts(live_server) -> None:
     status, err = _http_json(base_url, "POST", "/api/tags", {"tag": "project.bpm", "node_id": "nonexistent"})
     assert status == 404
     assert err["code"] == "MISSING_NODE"
+
+
+# ---------------------------------------------------------------------------
+# POS-05: Graph Delete (Safe 409 + Cascade + Undo) & Single/All Stale Recompute
+# ---------------------------------------------------------------------------
+
+
+def test_pos05_graph_delete_and_topological_recompute_single_and_all(live_server) -> None:
+    base_url, _app = live_server
+
+    # Derive key -> bind #project.key -> derive guide realization (2-hop DAG: phrase -> key -> realization)
+    _, dk = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/detect-key",
+        {"phrase_id": "phrase_piano", "bind_project_key": True},
+    )
+    key_id = dk["key_node_id"]
+    _, r1 = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_piano", "voice_id": "voice_piano", "seed": 42, "engine_id": "guide_synth"},
+    )
+    real_id = r1["node"]["id"]
+    orig_sha = r1["node"]["payload"]["audio_sha256"]
+
+    # Edit phrase_piano to an A minor melody -> BOTH key_id AND real_id become stale!
+    a_minor_payload = {
+        "name": "Evening Piano Motif",
+        "length_bars": 2,
+        "notes": [
+            {"start_beat": 0, "dur_beats": 2, "pitch": 57, "velocity": 96},
+            {"start_beat": 2, "dur_beats": 1, "pitch": 60, "velocity": 96},
+            {"start_beat": 3, "dur_beats": 1, "pitch": 64, "velocity": 96},
+            {"start_beat": 4, "dur_beats": 2, "pitch": 69, "velocity": 96},
+            {"start_beat": 6, "dur_beats": 2, "pitch": 57, "velocity": 96},
+        ],
+        "lyrics_text": "",
+        "language": "fi",
+    }
+    status, upd = _http_json(base_url, "PUT", "/api/nodes/phrase_piano", {"payload": a_minor_payload})
+    assert status == 200
+    assert key_id in upd["state"]["stale_nodes"]
+    assert real_id in upd["state"]["stale_nodes"]
+
+    # Single-node recompute on real_id automatically recomputes stale upstream key_id FIRST, then real_id!
+    status, rec1 = _http_json(base_url, "POST", f"/api/nodes/{real_id}/recompute", {})
+    assert status == 200
+    assert rec1["refreshed_ids"] == [key_id, real_id]
+    assert rec1["node"]["is_stale"] is False
+    assert rec1["node"]["payload"]["audio_sha256"] != orig_sha
+    key_after = next(n for n in rec1["state"]["nodes"] if n["id"] == key_id)
+    assert key_after["payload"]["value"] == "A minor"
+
+    # Change BPM -> real_id becomes stale again -> Refresh All Stale clears it!
+    _http_json(base_url, "PUT", "/api/nodes/bpm", {"payload": {"value": "132", "unit": "bpm"}})
+    status, rec_all = _http_json(base_url, "POST", "/api/commands/recompute-all", {})
+    assert status == 200
+    assert real_id in rec_all["refreshed_ids"]
+    assert rec_all["state"]["stale_nodes"] == []
+
+    # Delete upstream phrase_piano without cascade -> 409 conflict!
+    status, err = _http_json(base_url, "DELETE", "/api/nodes/phrase_piano")
+    assert status == 409
+    assert err["code"] == "NODEINUSEERROR"
+
+    # Delete with cascade=true -> deletes phrase_piano + downstream derived nodes + unbinds #project.key
+    status, deleted = _http_json(base_url, "DELETE", "/api/nodes/phrase_piano?cascade=true")
+    assert status == 200
+    assert "phrase_piano" in deleted["deleted_ids"]
+    assert real_id in deleted["deleted_ids"]
+    assert "project.key" not in deleted["state"]["tags"]
+
+    # Undo restores deleted nodes AND tag cleanly!
+    status, undone = _http_json(base_url, "POST", "/api/undo", {})
+    assert status == 200
+    assert undone["state"]["tags"]["project.key"] == key_id
+    assert any(n["id"] == real_id for n in undone["state"]["nodes"])
+

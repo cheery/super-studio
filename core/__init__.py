@@ -10,6 +10,7 @@ from .errors import (
     ImmutableNodeError,
     InvalidThawError,
     MissingNodeError,
+    NodeInUseError,
     PayloadValidationError,
     UnknownNodeKindError,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "KindSpec",
     "MissingNodeError",
     "Node",
+    "NodeInUseError",
     "NodeKindRegistry",
     "Origin",
     "PayloadValidationError",

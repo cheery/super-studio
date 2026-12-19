@@ -18,6 +18,10 @@ class DuplicateNodeError(CoreError):
     """Raised when creating a node with an ID that already exists in the graph."""
 
 
+class NodeInUseError(CoreError):
+    """Raised when deleting a node that still has downstream dependents without `cascade=True`."""
+
+
 class ImmutableNodeError(CoreError):
     """Raised when attempting to mutate an immutable derived node directly.
 
