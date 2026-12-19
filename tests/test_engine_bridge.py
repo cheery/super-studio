@@ -21,6 +21,10 @@ def _make_fake_lora_pack(pack_dir: Path) -> None:
     (s5 / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "acestep-v15-xl-base"}), encoding="utf-8")
     (s5 / "lyric_encoder_lora" / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA"}), encoding="utf-8")
 
+    xl_inst = pack_dir / "stage2_xl_super"
+    xl_inst.mkdir(parents=True)
+    (xl_inst / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "acestep-v15-xl-base"}), encoding="utf-8")
+
     turbo = pack_dir / "stage2_turbo_super"
     turbo.mkdir(parents=True)
     (turbo / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "acestep-v15-turbo"}), encoding="utf-8")
@@ -42,6 +46,19 @@ def _make_fake_lora_pack(pack_dir: Path) -> None:
                     "default_tag": "[Chorus]",
                     "spoken_decoder_scale": 0.70,
                     "spoken_guidance_scale": 2.4,
+                    "use_adg": True,
+                    "shift": 3.0,
+                },
+            },
+            "stage2_xl_super": {
+                "role": "instrument",
+                "base_model": "acestep-v15-xl-base",
+                "languages": [],
+                "has_lyric_encoder_lora": False,
+                "recommended_params": {
+                    "steps": 24,
+                    "guidance_scale": 2.0,
+                    "decoder_scale": 1.0,
                     "use_adg": True,
                     "shift": 3.0,
                 },
@@ -260,23 +277,23 @@ def test_pos03_acestep_bridge_enforces_traps_t01_t03_t04_and_metrics(tmp_path: P
     ores = acestep.render(overflow_req)
     assert ores.warnings and "Syllable overflow" in ores.warnings[0]
 
-    # 3) Instrument request -> T03 picks `stage2_turbo_super` (NEVER vocal LoRA!)
+    # 3) Instrument request -> T03 picks `stage2_xl_super` (NEVER vocal LoRA!)
     inst_req = RenderRequest(
         phrase_notes=({"start_beat": 0, "dur_beats": 1, "pitch": 61, "velocity": 96},),
         length_bars=1.0,
         bpm=120.0,
         key="C# major",
-        voice_name="felt_piano",
+        voice_name="acoustic_piano",
         voice_role="instrument",
-        caption="solo dry warm felt piano",
-        model_ref="",  # should default to stage2_turbo_super, NOT stage5_fi_vocal_xl
+        caption="solo acoustic grand piano, rich natural piano tone, clean studio recording, single instrument only",
+        model_ref="",  # should default to stage2_xl_super, NOT stage5_fi_vocal_xl
     )
     ires = acestep.render(inst_req)
-    assert ires.model_ref == "stage2_turbo_super"
+    assert ires.model_ref == "stage2_xl_super"
     ijob = captured_jobs[-1]
     assert ijob["lyrics"] == "[Instrumental]"
-    assert ijob["steps"] == 8
-    assert ijob["guidance_scale"] == pytest.approx(1.0)
+    assert ijob["steps"] == 24
+    assert ijob["guidance_scale"] == pytest.approx(2.0)
     assert ijob["lora_scale"] == pytest.approx(1.0)
 
 
@@ -403,6 +420,7 @@ def test_bug007_exact_lora_training_instruction_and_starter_caption(tmp_path: Pa
 
     starter = build_starter_graph()
     vp = starter.get("voice_piano")
+    assert vp.payload["model_ref"] == "stage2_xl_super"
     cap = starter.get(vp.payload["caption_node_id"]).as_text()
     assert "solo acoustic grand piano" in cap
     assert "single instrument only" in cap

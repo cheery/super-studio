@@ -135,17 +135,17 @@ def build_starter_graph() -> ProvenanceGraph:
     g.create_node(
         "voice",
         {
-            "name": "Felt Piano (Turbo)",
+            "name": "Acoustic Piano (Stage 2 XL)",
             "role": "instrument",
             "caption": "",
             "caption_node_id": cap_piano.id,
             "engine_id": "acestep",
-            "model_ref": "stage2_turbo_super",
-            "default_params": {"steps": 8, "guidance_scale": 1.0, "decoder_scale": 1.0, "use_adg": False, "shift": 3.0},
+            "model_ref": "stage2_xl_super",
+            "default_params": {"steps": 24, "guidance_scale": 2.0, "decoder_scale": 1.0, "use_adg": True, "shift": 3.0},
         },
         node_id="voice_piano",
-        name="Felt Piano (Turbo)",
-        label="Felt Piano (Turbo)",
+        name="Acoustic Piano (Stage 2 XL)",
+        label="Acoustic Piano (Stage 2 XL)",
     )
     cap_vocal = g.create_node(
         "text",
@@ -647,12 +647,12 @@ class StudioApp:
             v_name = str(body.get("name", "New Vocal" if role == "vocal" else "New Instrument")).strip()
             engine_id = str(body.get("engine_id", "acestep")).strip() or "acestep"
             avail = list_available_adapters()
-            default_ref = "stage5_fi_vocal_xl" if role == "vocal" else "stage2_turbo_super"
+            default_ref = "stage5_fi_vocal_xl" if role == "vocal" else "stage2_xl_super"
             model_ref = str(body.get("model_ref", default_ref)).strip()
             rec_params = dict(avail[model_ref].spec.recommended_params) if model_ref in avail else (
                 {"steps": 32, "guidance_scale": 2.6, "decoder_scale": 0.82, "lyric_lora_scale": 1.0, "use_adg": True, "shift": 3.0}
                 if role == "vocal"
-                else {"steps": 8, "guidance_scale": 1.0, "decoder_scale": 1.0, "use_adg": False, "shift": 3.0}
+                else {"steps": 24, "guidance_scale": 2.0, "decoder_scale": 1.0, "use_adg": True, "shift": 3.0}
             )
             default_caption = (
                 "clear expressive Finnish vocal, intimate dry close mic"

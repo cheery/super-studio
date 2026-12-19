@@ -1047,7 +1047,9 @@
     }
     const m = latest.payload.metrics || {};
     const staleTag = latest.is_stale ? `<span class="badge badge-err">STALE</span>` : `<span class="badge badge-ok">FRESH</span>`;
-    const metricsTxt = m.oct_fold !== undefined ? `oct_fold ${Math.round(m.oct_fold * 100)}% · chroma ${Math.round((m.chroma_cosine || 0) * 100)}%` : `${latest.payload.duration_sec}s`;
+    const metricsTxt = m.oct_fold !== undefined
+      ? `pitch ${Math.round((m.within_1_semitone || 0) * 100)}% · oct_fold ${Math.round(m.oct_fold * 100)}% · chroma ${Math.round((m.chroma_cosine || 0) * 100)}%`
+      : `${latest.payload.duration_sec}s`;
     bar.innerHTML = `
       ${staleTag}
       <strong>${latest.label || latest.id}</strong>
@@ -3315,7 +3317,7 @@
         name: `Instrument ${n}`,
         role: "instrument",
         engine_id: "acestep",
-        model_ref: "stage2_turbo_super",
+        model_ref: "stage2_xl_super",
       });
       state.selectedVoiceId = res.node.id;
       applyServerState(res.state);
@@ -3440,7 +3442,7 @@
         const defaults = {
           text: { name: "Lyrics / Text", label: "Lyrics / Text", payload: { value: "auto on punainen", language: "fi", role: "lyrics" } },
           decimal: { name: "Parameter", label: "Parameter", payload: { value: "0.82", unit: "scale" } },
-          voice: { name: "Solo Strings (Turbo)", label: "New Voice", payload: { name: "Solo Strings (Turbo)", role: "instrument", caption: "solo expressive cello", engine_id: "acestep", model_ref: "stage2_turbo_super", default_params: {} } },
+          voice: { name: "Solo Strings (XL)", label: "New Voice", payload: { name: "Solo Strings (XL)", role: "instrument", caption: "solo expressive cello, clean studio recording, single instrument only", engine_id: "acestep", model_ref: "stage2_xl_super", default_params: {} } },
           phrase: { name: "New Idea", label: "New Phrase", payload: { name: "New Idea", length_bars: 4, notes: [], lyrics_text: "", language: "fi" } },
           track: { name: "Arrangement Track", label: "New Track", payload: { name: "Arrangement Track", length_bars: 8, lanes: [{ lane_id: "lane_1", label: "Lane 1", default_channel: "master" }], clips: [], automations: [] } },
           curve: { name: "Automation Curve", label: "Automation Curve", payload: { points: [{ beat: 0, value: -12 }, { beat: 4, value: 0 }], target_param: "gain_db", unit: "dB" } },

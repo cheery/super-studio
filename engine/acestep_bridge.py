@@ -32,7 +32,7 @@ from .protocol import RenderRequest, RenderResult, phrase_notes_to_guide_notes
 from .registry import ResolvedAdapter, resolve_adapter
 
 _DEFAULT_VOCAL_ADAPTER = "stage5_fi_vocal_xl"
-_DEFAULT_INSTRUMENT_ADAPTER = "stage2_turbo_super"
+_DEFAULT_INSTRUMENT_ADAPTER = "stage2_xl_super"
 _TAG_PREFIX_RE = re.compile(r"^\s*\[[^\]]+\]")
 
 _DEFAULT_PYTHON_CANDIDATES = (

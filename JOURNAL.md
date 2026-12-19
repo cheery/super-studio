@@ -2,7 +2,7 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
-## 2026-12-19 — Session 010: Fix `BUG-007`, `BUG-008`, `BUG-009` (Exact LoRA Training Prompt, Pure Stage Mixer & Live WebAudio Automation Playback)
+## 2026-12-19 — Session 010: Fix `BUG-007`..`BUG-010` (Exact LoRA Prompt, 4B XL Instrument Default, Clean Mixer & Live WebAudio Automation)
 
 ### Decisions
 

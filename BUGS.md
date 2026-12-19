@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-010: Default instrument LoRA `stage2_turbo_super` (2B Turbo, CFG=1.0) hallucinates notes on sparse phrases and shifts piano down an octave (`38.8%` exact pitch vs. `94.7%` on `stage2_xl_super`)
+- **Status:** fixed (2026-12-19)
+- **Symptom:** Rendering new/sparse piano phrases (`Phrase 3`, `Phrase 4` in `/tmp/super-studio-demo4`) produced wrong notes and hallucinated piano chords across 6 seconds of trailing silence (`oct_fold=0.302`, `within_1_semitone=0.0`), while even `Evening Piano Motif` scored only `within_1_semitone=0.388` (`median_cents_err=1195c`).
+- **Root cause:** `super-studio` defaulted instruments to 2B `stage2_turbo_super` (8 steps, `CFG=1.0`, `use_adg=False`), whereas `~/daw` v1 defaulted instruments to 4B `stage2_xl_super` (24 steps, `CFG=2.0`, `use_adg=True`, `shift=3.0`). Without CFG, 2B Turbo hallucinates notes to fill empty bars and frequently drops an octave; additionally, switching between 2B Turbo piano and 4B XL vocals forced a full 20–60s base-model VRAM reload every time. Switched default instrument adapter to `stage2_xl_super` in `engine/acestep_bridge.py`, `ui/server.py`, and `ui/static/app.js` (keeping `stage2_turbo_super` selectable for fast rough sketches), sharing the exact same warm `acestep-v15-xl-base` checkpoint with `stage5_fi_vocal_xl`.
+- **Verification:** Live Intel Arc XPU A/B on `/tmp/super-studio-demo4`: `Evening Piano Motif` jumped from `within_1_semitone=38.8%` / `oct_fold=84.6%` (`stage2_turbo_super`) to **`within_1_semitone=94.7%` / `oct_fold=95.7%` / `median_cents_err=21c`** (`stage2_xl_super`, `7.1s` warm); `Phrase 4` jumped from `oct_fold=30.2%` + loud hallucinations in beats 4..15 to **`oct_fold=70.0%` + clean silence (`rms=0.004`) across all empty bars**; offline `pytest -q tests` (`73 passed`) + `tools/gate.py` 7/7 green.
+
 ### BUG-007: `AceStepEngine` sent paraphrased `SUPER_INSTRUMENT_INSTRUCTION` instead of exact LoRA training prompt, degrading piano pitch tracking
 - **Status:** fixed (2026-12-19)
 - **Symptom:** Rendering a new piano phrase (`Phrase 3` in `/tmp/super-studio-demo3`) via `stage2_turbo_super` yielded poor pitch tracking (`oct_fold=0.517`, `within_1_semitone=0.068`).
