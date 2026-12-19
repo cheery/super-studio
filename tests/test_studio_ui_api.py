@@ -429,5 +429,57 @@ def test_pos06_phase2_rename_create_channel_apply_fx_and_bounce_mix(live_server)
     assert r_cello["node"]["id"] in cap_edited["state"]["stale_nodes"]
 
 
+# ---------------------------------------------------------------------------
+# BUG-005 & BUG-006 Regression: BPM Guard [30..260] + Active-Only Refresh + Prune Unused
+# ---------------------------------------------------------------------------
+
+
+def test_bug005_and_bug006_bpm_guard_active_only_refresh_and_prune(live_server) -> None:
+    base_url, _app = live_server
+
+    # BUG-005: Setting #project.bpm to 10 -> 400 BAD_REQUEST (prevents 96s garbage renders!)
+    status, err = _http_json(base_url, "PUT", "/api/nodes/bpm", {"payload": {"value": "10", "unit": "bpm"}})
+    assert status == 400
+    assert "30 and 260" in err["error"]
+
+    # BUG-006: Create two takes: one assigned to ch_piano (IN USE in #project.master), one abandoned (UNUSED)
+    _, r_used = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_piano", "voice_id": "voice_piano", "seed": 1, "engine_id": "guide_synth", "assign_channel_id": "ch_piano"},
+    )
+    _, r_unused = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_piano", "voice_id": "voice_piano", "seed": 2, "engine_id": "guide_synth"},
+    )
+    used_id = r_used["node"]["id"]
+    unused_id = r_unused["node"]["id"]
+
+    # Change BPM to 128 -> BOTH become stale, but ONLY used_id is in `active_stale_nodes`!
+    status, upd = _http_json(base_url, "PUT", "/api/nodes/bpm", {"payload": {"value": "128", "unit": "bpm"}})
+    assert status == 200
+    assert used_id in upd["state"]["active_stale_nodes"]
+    assert unused_id not in upd["state"]["active_stale_nodes"]
+    assert unused_id in upd["state"]["stale_nodes"]
+
+    # Refresh with `active_only: True` refreshes ONLY used_id, leaving unused_id untouched!
+    status, rec = _http_json(base_url, "POST", "/api/commands/recompute-all", {"active_only": True})
+    assert status == 200
+    assert rec["refreshed_ids"] == [used_id]
+    assert unused_id in rec["state"]["stale_nodes"]
+    assert unused_id in rec["state"]["unused_takes"]
+
+    # Prune Unused deletes unused_id while keeping used_id intact!
+    status, pruned = _http_json(base_url, "POST", "/api/commands/prune-unused", {})
+    assert status == 200
+    assert unused_id in pruned["pruned_ids"]
+    assert used_id not in pruned["pruned_ids"]
+    assert any(n["id"] == used_id for n in pruned["state"]["nodes"])
+
+
+
 
 

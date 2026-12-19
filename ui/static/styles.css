@@ -118,8 +118,8 @@ select, input[type="text"], input[type="number"], textarea {
   display: flex; align-items: center; justify-content: space-between;
   padding: 8px 12px; border-bottom: 1px solid var(--border); font-weight: 700;
 }
-.canvas-wrap { flex: 1; overflow: auto; background: #0a0d14; position: relative; }
-#pianoRollCanvas { display: block; cursor: crosshair; }
+.canvas-wrap { flex: 1; overflow: auto; background: #0a0d14; position: relative; user-select: none; -webkit-user-select: none; }
+#pianoRollCanvas { display: block; cursor: crosshair; user-select: none; -webkit-user-select: none; touch-action: none; }
 .render-result-bar {
   padding: 8px 12px; border-top: 1px solid var(--border); background: #101522;
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 46px;

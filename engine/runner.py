@@ -161,7 +161,13 @@ class StudioRunner:
             extra_inputs["key"] = key_node.id
             key_val = key_node.as_text()
 
-        return (bpm_val if bpm_val is not None else 120.0), (key_val or "C major"), extra_inputs
+        resolved_bpm = bpm_val if bpm_val is not None else 120.0
+        if not (30.0 <= resolved_bpm <= 260.0):
+            raise ValueError(
+                f"BPM must be between 30 and 260 (got {resolved_bpm}). "
+                "Extremely low BPM values stretch short phrases into multi-minute audio."
+            )
+        return resolved_bpm, (key_val or "C major"), extra_inputs
 
     @staticmethod
     def _resolve_voice_caption(graph: ProvenanceGraph, voice: Node) -> str:
@@ -1016,9 +1022,43 @@ class StudioRunner:
                 warnings.extend(warns)
         return RecomputeReport(refreshed_ids=tuple(refreshed), warnings=tuple(warnings))
 
-    def recompute_all_stale(self, graph: ProvenanceGraph) -> RecomputeReport:
-        """Recompute every currently stale derived node in upstream-before-downstream topological order."""
-        stale = graph.stale_nodes()
+    @staticmethod
+    def compute_in_use_ids(graph: ProvenanceGraph) -> set[str]:
+        """Return node IDs actively used by `#project.master`, active tracks, or `project.*` tags."""
+        roots: list[str] = []
+        for tag, nid in graph.list_tags().items():
+            if tag.startswith("project."):
+                roots.append(nid)
+        for n in graph.nodes(kind="track"):
+            if n.metadata.get("active") is True:
+                roots.append(n.id)
+        # Also include any derived bounce whose upstream track is explicitly active
+        in_use: set[str] = set()
+        for r in roots:
+            if r not in graph:
+                continue
+            in_use.add(r)
+            in_use.update(graph.upstream(r, recursive=True, include_structural=True))
+        # Mark tracks wired into any channel of #project.master (already covered by upstream!)
+        # and mark any `track.bounce` of an active track as in-use too
+        for n in graph.nodes(kind="realization"):
+            if isinstance(n.origin, Derivation) and n.origin.command == "track.bounce":
+                tr_ids = n.origin.inputs.get("track", ())
+                if any(tid in in_use for tid in tr_ids):
+                    in_use.add(n.id)
+                    in_use.update(graph.upstream(n.id, recursive=True, include_structural=True))
+        return in_use
+
+    def recompute_all_stale(self, graph: ProvenanceGraph, *, active_only: bool = False) -> RecomputeReport:
+        """Recompute stale derived nodes in upstream-before-downstream topological order.
+
+        When `active_only=True`, only recomputes stale nodes reachable from `#project.master`,
+        `project.*` tags, or explicitly active tracks — skipping abandoned test takes!
+        """
+        stale = list(graph.stale_nodes())
+        if active_only:
+            in_use = self.compute_in_use_ids(graph)
+            stale = [nid for nid in stale if nid in in_use]
         if not stale:
             return RecomputeReport(refreshed_ids=(), warnings=())
         ordered = graph.topological_order(stale)

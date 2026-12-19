@@ -8,6 +8,30 @@
 
 ## Fixed
 
+### BUG-003: Typing in `Instruments & Voices` caption field kicks focus out every ~200 ms
+- **Status:** fixed (2026-12-19)
+- **Symptom:** Typing into `#vEditCaption` lost cursor/focus on every debounced autosave.
+- **Root cause:** `flushNodeSave()` called `applyServerState(res.state)` -> `renderAll()` -> `renderVoicesLens()`, which replaced `bodyEl.innerHTML` while the user was still focused inside `#voiceEditorBody`. Fixed by passing `{ preserveFocus: true }` from background debounced saves and skipping full innerHTML rebuilds for `#voiceEditorBody` and `#nodeInspector` whenever `document.activeElement` is inside them.
+- **Verification:** `node --check ui/static/app.js` OK, `tests/test_studio_ui_api.py` (`65 passed`), and `tools/gate.py` green.
+
+### BUG-004: Dragging notes in Composer piano roll grabs browser window selection & lacks snap/zoom/bars controls
+- **Status:** fixed (2026-12-19)
+- **Symptom:** Dragging a note triggered native browser text/page drag selection; piano roll also lacked snap resolution, zoom, bar-length editor, and in-key scale visual guidance.
+- **Root cause:** `#pianoRollCanvas` lacked `e.preventDefault()`, `dragstart` blocking, and `user-select: none; touch-action: none`. Added drag prevention + CSS guards, restored crisp white/dark keyboard auditioning, in-key `#project.key` scale row highlighting, `Bars` (`1..32`), `Snap` (`1/16..1/2`), `Zoom` slider, pitch labels inside notes, and `Delete`/`Backspace` removal of the selected note.
+- **Verification:** `node --check ui/static/app.js` OK, `tests/test_studio_ui_api.py` (`65 passed`), and `tools/gate.py` green.
+
+### BUG-005: `#project.bpm` accepts invalid tiny BPM values (e.g. `10`), causing 96–288s garbage renders
+- **Status:** fixed (2026-12-19)
+- **Symptom:** Editing BPM allowed saving `10 BPM`, turning a 4-bar phrase into a 96-second drone where ACE-Step produced low-fidelity mush (`oct_fold=0.11`).
+- **Root cause:** Neither `StudioApp.update_node()` nor `StudioRunner._resolve_bpm_and_key()` nor `#tagBpmInput` enforced a valid musical BPM range. Added `[30..260]` BPM validation on both the UI input and backend (`StudioApp` + `StudioRunner`).
+- **Verification:** Added `test_bug005_and_bug006_bpm_guard_active_only_refresh_and_prune` in `tests/test_studio_ui_api.py` confirming `PUT /api/nodes/bpm` with `10` returns HTTP `400` (`65 passed`).
+
+### BUG-006: `Refresh All Stale` blindly re-renders all unused/abandoned realizations after BPM change
+- **Status:** fixed (2026-12-19)
+- **Symptom:** Changing BPM and clicking Refresh All re-rendered 9 realizations (including 8 unreferenced old test takes) instead of only active nodes in use.
+- **Root cause:** `recompute_all_stale()` refreshed every stale node in the graph regardless of reachability from active roots. Added `StudioRunner.compute_in_use_ids(graph)` (upstream from `#project.master`, `project.*` tags, and tracks marked `active`), `active_only=True` filtering on `POST /api/commands/recompute-all`, per-track `● Active / ○ Unused` toggle badges, and 1-click `POST /api/commands/prune-unused` (`🧹 Prune Unused`) cleanup.
+- **Verification:** Added `test_bug005_and_bug006_bpm_guard_active_only_refresh_and_prune` in `tests/test_studio_ui_api.py` verifying `active_only: True` refreshes only the in-use take and `prune-unused` removes only the abandoned take (`65 passed`).
+
 ### BUG-001: Cryptic `TypeError` when clicking `Render ACE-Step` in Studio UI
 - **Status:** fixed (2026-12-19)
 - **Symptom:** Clicking `Render ACE-Step` failed with `TypeError: float() argument must be a string or a real number, not 'dict'`.

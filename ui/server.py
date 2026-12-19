@@ -297,7 +297,7 @@ class StudioApp:
     def _save(self) -> None:
         self.graph.save_json(self.graph_path)
 
-    def _serialize_node(self, node: Node) -> dict[str, Any]:
+    def _serialize_node(self, node: Node, *, in_use_ids: set[str] | None = None) -> dict[str, Any]:
         d = node.to_dict()
         d["is_named"] = node.is_named
         d["is_derived"] = node.is_derived
@@ -305,6 +305,7 @@ class StudioApp:
         d["is_editable"] = node.is_editable
         d["is_thawed"] = node.is_thawed
         d["is_stale"] = self.graph.is_stale(node.id)
+        d["is_in_use"] = (node.id in in_use_ids) if in_use_ids is not None else False
         d["thaw_source_changed"] = self.graph.is_thaw_source_changed(node.id)
         d["tags"] = list(self.graph.tags_for_node(node.id))
         d["owner_ids"] = list(self.graph.owner_ids(node.id))
@@ -327,20 +328,28 @@ class StudioApp:
                 for name, ad in list_available_adapters().items()
             }
             all_nodes = self.graph.nodes()
+            in_use_ids = self.runner.compute_in_use_ids(self.graph)
+            stale_all = list(self.graph.stale_nodes())
+            active_stale = [nid for nid in stale_all if nid in in_use_ids]
+            unused_takes = [
+                n.id for n in all_nodes if n.kind == "realization" and n.is_derived and n.id not in in_use_ids and not n.is_named
+            ]
             named_count = sum(1 for n in all_nodes if n.is_named)
             return {
                 "project_dir": str(self.project_dir),
                 "can_undo": self.graph.can_undo,
                 "can_redo": self.graph.can_redo,
                 "tags": self.graph.list_tags(),
-                "stale_nodes": list(self.graph.stale_nodes()),
+                "stale_nodes": stale_all,
+                "active_stale_nodes": active_stale,
+                "unused_takes": unused_takes,
                 "kinds": list(self.graph.registry.list_kinds()),
                 "engines": sorted(self.runner._engines.keys()),
                 "adapters": adapters,
                 "fx_presets": FX_ROLE_PRESETS,
                 "named_count": named_count,
                 "unnamed_count": len(all_nodes) - named_count,
-                "nodes": [self._serialize_node(n) for n in all_nodes],
+                "nodes": [self._serialize_node(n, in_use_ids=in_use_ids) for n in all_nodes],
             }
 
     def create_node(self, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -364,9 +373,21 @@ class StudioApp:
 
     def update_node(self, node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
+            existing = self.graph.get(node_id)
+            payload = body["payload"]
+            # BUG-005 guard: prevent absurd BPM values like 10 BPM (which create 96s+ renders)
+            bpm_tag_node = self.graph.get_tag_node("project.bpm")
+            is_bpm_node = (bpm_tag_node is not None and bpm_tag_node.id == node_id) or (
+                existing.kind == "decimal" and isinstance(payload, Mapping) and str(payload.get("unit", "")).lower() == "bpm"
+            )
+            if is_bpm_node and existing.kind == "decimal":
+                raw_val = payload["value"] if isinstance(payload, Mapping) and "value" in payload else payload
+                val_dec = Decimal(str(raw_val))
+                if not (Decimal("30") <= val_dec <= Decimal("260")):
+                    raise ValueError(f"BPM must be between 30 and 260 (got {val_dec})")
             node = self.graph.update_node(
                 node_id,
-                body["payload"],
+                payload,
                 label=body.get("label"),
             )
             self._save()
@@ -405,9 +426,10 @@ class StudioApp:
                 "state": self.get_state(),
             }
 
-    def recompute_all_stale(self) -> dict[str, Any]:
+    def recompute_all_stale(self, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
-            rep = self.runner.recompute_all_stale(self.graph)
+            active_only = bool((body or {}).get("active_only", False))
+            rep = self.runner.recompute_all_stale(self.graph, active_only=active_only)
             if rep.refreshed_ids:
                 self._save()
             return {
@@ -415,6 +437,25 @@ class StudioApp:
                 "warnings": list(rep.warnings),
                 "state": self.get_state(),
             }
+
+    def prune_unused_takes(self) -> dict[str, Any]:
+        """Delete all unnamed, unreferenced derived `realization` takes not reachable from active roots."""
+        with self._lock:
+            in_use = self.runner.compute_in_use_ids(self.graph)
+            pruned: list[str] = []
+            # Delete downstream-first so leaves go cleanly
+            candidates = [
+                n.id
+                for n in self.graph.nodes(kind="realization")
+                if n.is_derived and n.id not in in_use and not n.is_named
+            ]
+            for nid in reversed(self.graph.topological_order(candidates)):
+                if nid in self.graph and not self.graph.downstream(nid, recursive=False):
+                    self.graph.delete_node(nid)
+                    pruned.append(nid)
+            if pruned:
+                self._save()
+            return {"pruned_ids": pruned, "state": self.get_state()}
 
     def detach_thaw(self, node_id: str) -> dict[str, Any]:
         with self._lock:
@@ -841,7 +882,10 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, app.command_bounce_mix(body))
                     return
                 if path == "/api/commands/recompute-all":
-                    self._send_json(HTTPStatus.OK, app.recompute_all_stale())
+                    self._send_json(HTTPStatus.OK, app.recompute_all_stale(body))
+                    return
+                if path == "/api/commands/prune-unused":
+                    self._send_json(HTTPStatus.OK, app.prune_unused_takes())
                     return
 
                 m_recomp = re.match(r"^/api/nodes/([^/]+)/recompute$", path)

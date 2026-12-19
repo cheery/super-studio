@@ -27,6 +27,7 @@
       maxPitch: 84,
       rowHeight: 16,
       beatWidth: 52,
+      snapBeats: 0.5,
       keyWidth: 46,
       selectedNoteIdx: -1,
       playheadBeat: null,
@@ -91,7 +92,8 @@
     state.pendingSaves.delete(nodeId);
     try {
       const res = await api("PUT", `/api/nodes/${encodeURIComponent(nodeId)}`, { payload: pending.payload });
-      applyServerState(res.state);
+      // BUG-003 fix: preserve typing focus when a debounced background save returns!
+      applyServerState(res.state, { preserveFocus: true });
       setSaveStatus(`Saved · ${state.data.nodes.length} nodes`, true);
     } catch (err) {
       setSaveStatus("Save blocked", false);
@@ -663,7 +665,7 @@
 
   // ==================== STATE SYNC & TOPBAR ====================
 
-  function applyServerState(newState) {
+  function applyServerState(newState, opts = {}) {
     state.data = newState;
     const phrases = nodesByKind("phrase");
     const voices = nodesByKind("voice");
@@ -690,7 +692,7 @@
     if (state.selectedNodeId && !getNode(state.selectedNodeId)) {
       state.selectedNodeId = null;
     }
-    renderAll();
+    renderAll(opts);
     audioMixer.syncAllLiveParams();
   }
 
@@ -775,8 +777,13 @@
         lyrPicker.innerHTML = `<option value="">Shared lyrics…</option>` +
           namedTexts.map((t) => `<option value="${t.id}" ${t.id === phrase.payload.lyrics_node_id ? "selected" : ""}>🏷 ${t.name}</option>`).join("");
       }
+      const barsInput = document.getElementById("prBarsInput");
+      if (barsInput && document.activeElement !== barsInput) {
+        barsInput.value = phrase.payload.length_bars;
+        barsInput.disabled = phrase.is_immutable;
+      }
       document.getElementById("phraseMetaInfo").textContent =
-        `${phrase.payload.length_bars} bars · ${phrase.payload.notes.length} notes · ${phrase.id}`;
+        `${phrase.payload.notes.length} notes · ${phrase.id}`;
       updateFinnishAlignment(phrase);
     }
 
@@ -856,54 +863,71 @@
     `;
   }
 
+  function scalePitchClassesFromKey(keyStr) {
+    if (!keyStr) return null;
+    const m = String(keyStr).trim().match(/^([A-G][#b]?)\s*(major|minor|maj|min|m)?/i);
+    if (!m) return null;
+    const rootMap = { C: 0, "C#": 1, Db: 1, D: 2, "D#": 3, Eb: 3, E: 4, F: 5, "F#": 6, Gb: 6, G: 7, "G#": 8, Ab: 8, A: 9, "A#": 10, Bb: 10, B: 11 };
+    const root = rootMap[m[1]];
+    if (root === undefined) return null;
+    const isMinor = m[2] && m[2].toLowerCase().startsWith("min") || m[2] === "m";
+    const intervals = isMinor ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
+    return new Set(intervals.map((iv) => (root + iv) % 12));
+  }
+
   function drawPianoRoll() {
     const canvas = document.getElementById("pianoRollCanvas");
     if (!canvas) return;
     const phrase = getNode(state.selectedPhraseId);
     const pr = state.pianoRoll;
-    const bars = Math.max(2, Number(phrase?.payload?.length_bars || 4));
+    const bars = Math.max(1, Number(phrase?.payload?.length_bars || 4));
     const totalBeats = bars * 4;
     const rows = pr.maxPitch - pr.minPitch + 1;
+    const keyNode = getTagNode("project.key");
+    const scalePcs = scalePitchClassesFromKey(keyNode?.payload?.value);
 
     canvas.width = pr.keyWidth + totalBeats * pr.beatWidth + 16;
     canvas.height = rows * pr.rowHeight + 24;
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    // Draw rows & piano keys
+    // Draw rows & crisp white/black piano keys with subtle in-key scale highlighting
     for (let p = pr.maxPitch; p >= pr.minPitch; p--) {
       const row = pr.maxPitch - p;
       const y = 24 + row * pr.rowHeight;
-      ctx.fillStyle = isBlackKey(p) ? "#0e131e" : "#141a28";
+      const inScale = scalePcs ? scalePcs.has(p % 12) : !isBlackKey(p);
+      ctx.fillStyle = inScale ? "#151d2e" : "#0b0f18";
       ctx.fillRect(pr.keyWidth, y, canvas.width - pr.keyWidth, pr.rowHeight);
 
-      ctx.fillStyle = isBlackKey(p) ? "#1c2233" : "#2b354e";
+      ctx.fillStyle = isBlackKey(p) ? "#1e293b" : "#cbd5e1";
       ctx.fillRect(0, y, pr.keyWidth - 1, pr.rowHeight - 1);
-      ctx.fillStyle = p % 12 === 0 ? "#22d3ee" : "#94a3b8";
-      ctx.font = "10px ui-monospace, monospace";
-      if (p % 12 === 0 || p % 12 === 1 || p % 12 === 5 || p % 12 === 8) {
-        ctx.fillText(midiName(p), 5, y + 11);
+      ctx.fillStyle = isBlackKey(p) ? "#94a3b8" : (p % 12 === 0 ? "#020617" : "#334155");
+      ctx.font = `${p % 12 === 0 ? "700" : "500"} 10px ui-monospace, monospace`;
+      if (p % 12 === 0 || !isBlackKey(p) || (scalePcs && inScale)) {
+        ctx.fillText(midiName(p), 4, y + 11);
       }
-      ctx.strokeStyle = "#1f273b";
+      ctx.strokeStyle = p % 12 === 0 ? "#2c3b59" : "#1a2234";
       ctx.beginPath();
       ctx.moveTo(pr.keyWidth, y);
       ctx.lineTo(canvas.width, y);
       ctx.stroke();
     }
 
-    // Draw beat & bar vertical lines
-    for (let b = 0; b <= totalBeats; b++) {
+    // Draw bar, beat, and snap sub-beat vertical lines
+    const subStep = Math.max(0.25, pr.snapBeats || 0.5);
+    for (let b = 0; b <= totalBeats; b += subStep) {
       const x = pr.keyWidth + b * pr.beatWidth;
-      const isBar = b % 4 === 0;
-      ctx.strokeStyle = isBar ? "#3b4a6b" : "#1d2538";
+      const isBar = Math.abs(b % 4) < 1e-6;
+      const isBeat = Math.abs(b % 1) < 1e-6;
+      ctx.strokeStyle = isBar ? "#3b4a6b" : (isBeat ? "#222d44" : "#151c2c");
       ctx.beginPath();
-      ctx.moveTo(x, 0);
+      ctx.moveTo(x, isBar ? 0 : 24);
       ctx.lineTo(x, canvas.height);
       ctx.stroke();
       if (isBar && b < totalBeats) {
         ctx.fillStyle = "#8c9ab8";
-        ctx.font = "11px Inter, sans-serif";
-        ctx.fillText(`Bar ${b / 4 + 1}`, x + 4, 15);
+        ctx.font = "600 11px Inter, sans-serif";
+        ctx.fillText(`Bar ${Math.round(b / 4) + 1}`, x + 4, 15);
       }
     }
 
@@ -925,10 +949,11 @@
       ctx.strokeRect(x, y, w, h);
 
       const syl = n.syllable || alignedPairs[idx]?.syllable || "";
-      if (syl) {
+      const lbl = syl || (w >= 26 ? midiName(p) : "");
+      if (lbl) {
         ctx.fillStyle = "#06111c";
         ctx.font = "bold 10px Inter, sans-serif";
-        ctx.fillText(syl, x + 4, y + 11);
+        ctx.fillText(lbl, x + 4, y + 11);
       }
     });
 
@@ -979,8 +1004,12 @@
       }
     });
 
+    canvas.addEventListener("dragstart", (e) => e.preventDefault());
     canvas.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
+      // BUG-004 fix: stop browser drag/text selection from grabbing the window
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
       const phrase = getNode(state.selectedPhraseId);
       if (!phrase) return;
       if (phrase.is_immutable) {
@@ -990,7 +1019,13 @@
       const rect = canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
-      if (mx < pr.keyWidth || my < 24) return;
+      if (my < 24) return;
+      // Clicking the left piano keys auditions that pitch!
+      if (mx < pr.keyWidth) {
+        const pitch = Math.max(pr.minPitch, Math.min(pr.maxPitch, pr.maxPitch - Math.floor((my - 24) / pr.rowHeight)));
+        melodyPlayer.previewNote(pitch, 0.28);
+        return;
+      }
 
       const hit = hitNote(phrase, mx, my);
       if (hit) {
@@ -1004,10 +1039,12 @@
         return;
       }
 
-      // Click empty lane -> add 1-beat note quantized to 0.5 beat + audition pitch
-      const beat = Math.max(0, Math.floor(((mx - pr.keyWidth) / pr.beatWidth) * 2) / 2);
+      // Click empty lane -> add note quantized to active Snap resolution + audition pitch
+      const snap = Math.max(0.25, pr.snapBeats || 0.5);
+      const beat = Math.max(0, Math.floor(((mx - pr.keyWidth) / pr.beatWidth) / snap) * snap);
       const pitch = Math.max(pr.minPitch, Math.min(pr.maxPitch, pr.maxPitch - Math.floor((my - 24) / pr.rowHeight)));
-      phrase.payload.notes.push({ start_beat: String(beat), dur_beats: "1", pitch, velocity: 96 });
+      const dur = Math.max(snap, Math.min(1, snap >= 1 ? snap : 1));
+      phrase.payload.notes.push({ start_beat: String(beat), dur_beats: String(dur), pitch, velocity: 96 });
       phrase.payload.notes.sort((a, b) => Number(a.start_beat) - Number(b.start_beat));
       pr.selectedNoteIdx = phrase.payload.notes.findIndex((n) => Number(n.start_beat) === beat && n.pitch === pitch);
       melodyPlayer.previewNote(pitch, 0.22);
@@ -1018,17 +1055,19 @@
 
     window.addEventListener("mousemove", (e) => {
       if (!pr.dragMode) return;
+      e.preventDefault();
       const phrase = getNode(state.selectedPhraseId);
       if (!phrase || pr.dragNoteIdx < 0) return;
       const rect = canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
-      const dBeats = Math.round(((mx - pr.dragStartX) / pr.beatWidth) * 2) / 2;
+      const snap = Math.max(0.25, pr.snapBeats || 0.5);
+      const dBeats = Math.round(((mx - pr.dragStartX) / pr.beatWidth) / snap) * snap;
       const note = phrase.payload.notes[pr.dragNoteIdx];
       if (!note) return;
 
       if (pr.dragMode === "resize") {
-        note.dur_beats = String(Math.max(0.5, Number(pr.origNote.dur_beats) + dBeats));
+        note.dur_beats = String(Math.max(snap, Number(pr.origNote.dur_beats) + dBeats));
       } else {
         const dPitch = -Math.round((my - pr.dragStartY) / pr.rowHeight);
         const newPitch = Math.max(pr.minPitch, Math.min(pr.maxPitch, Number(pr.origNote.pitch) + dPitch));
@@ -1458,20 +1497,27 @@
 
       const hdr = document.createElement("div");
       hdr.className = "track-header";
+      const isActiveTrack = tr.is_in_use || Boolean(tr.metadata?.active);
       hdr.innerHTML = `
         <div class="track-header-top">
           <span>${tr.payload.name}</span>
-          <span class="muted" style="font-size:11px">${(tr.payload.clips || []).length} clip(s)</span>
+          <button class="badge ${isActiveTrack ? "badge-ok" : "badge-muted"}" data-act="toggle-active" title="Active tracks are included in Refresh Active Stale" style="cursor:pointer">${isActiveTrack ? "● Active" : "○ Unused"}</button>
         </div>
         <div class="track-header-btns">
           <button class="btn btn-sm btn-primary" data-act="play" title="Play this track">▶</button>
           <button class="btn btn-sm btn-accent" data-act="bounce" title="Bounce track to audio clip">✦ Bounce</button>
+          <span class="muted" style="font-size:11px;margin-left:auto">${(tr.payload.clips || []).length} clip(s)</span>
         </div>
       `;
       hdr.addEventListener("click", (e) => {
         if (e.target.tagName === "BUTTON") return;
         state.selectedTrackId = tr.id;
         renderTracksLens();
+      });
+      hdr.querySelector('[data-act="toggle-active"]').addEventListener("click", async () => {
+        const nextActive = !Boolean(tr.metadata?.active);
+        await api("PATCH", `/api/nodes/${encodeURIComponent(tr.id)}/metadata`, { active: nextActive });
+        await refreshState();
       });
       hdr.querySelector('[data-act="play"]').addEventListener("click", () => {
         state.selectedTrackId = tr.id;
@@ -1684,11 +1730,18 @@
     if (badgeEl) badgeEl.textContent = String(unnamedCount);
     // Hide private unnamed source nodes by default (named & derived audio clips stay visible)
     const nodes = state.showUnnamedNodes ? allNodes : allNodes.filter((n) => n.is_named || n.is_derived);
-    const staleCount = (state.data?.stale_nodes || []).length;
+    const activeStaleCount = (state.data?.active_stale_nodes || []).length;
+    const totalStaleCount = (state.data?.stale_nodes || []).length;
+    const unusedTakeCount = (state.data?.unused_takes || []).length;
     const refreshAllBtn = document.getElementById("btnRefreshAllStale");
     if (refreshAllBtn) {
-      refreshAllBtn.textContent = `↻ Refresh All Stale (${staleCount})`;
-      refreshAllBtn.disabled = staleCount === 0;
+      refreshAllBtn.textContent = `↻ Refresh Active Stale (${activeStaleCount}${totalStaleCount > activeStaleCount ? ` / ${totalStaleCount} tot` : ""})`;
+      refreshAllBtn.disabled = activeStaleCount === 0;
+    }
+    const pruneBtn = document.getElementById("btnPruneUnused");
+    if (pruneBtn) {
+      pruneBtn.textContent = `🧹 Prune Unused (${unusedTakeCount})`;
+      pruneBtn.disabled = unusedTakeCount === 0;
     }
     const layer = document.getElementById("dagNodesLayer");
     const svg = document.getElementById("dagEdgesSvg");
@@ -1750,7 +1803,9 @@
         n.payload.name || n.id;
 
       const badges = [];
-      if (n.is_stale) badges.push(`<span class="badge badge-err">STALE</span>`);
+      if (n.is_stale && n.is_in_use) badges.push(`<span class="badge badge-err">STALE · ACTIVE</span>`);
+      else if (n.is_stale) badges.push(`<span class="badge badge-warn">STALE · unused</span>`);
+      else if (n.is_derived && n.is_in_use) badges.push(`<span class="badge badge-ok">● IN USE</span>`);
       else if (n.is_derived) badges.push(`<span class="badge badge-derived">🔒 ${n.origin.output_key}</span>`);
       else if (n.is_thawed) badges.push(`<span class="badge badge-warn">THAWED</span>`);
       else if (!n.is_named) badges.push(`<span class="badge badge-muted">private</span>`);
@@ -2416,13 +2471,17 @@
 
   // ==================== MASTER RENDER & EVENT WIRING ====================
 
-  function renderAll() {
+  function renderAll(opts = {}) {
     if (!state.data) return;
     renderTopbar();
+    const activeEl = document.activeElement;
+    const editingInVoices = opts.preserveFocus && activeEl && document.getElementById("voiceEditorBody")?.contains(activeEl);
+    const editingInInspector = opts.preserveFocus && activeEl && document.getElementById("nodeInspector")?.contains(activeEl);
+
     if (state.activeLens === "composer") renderComposerControls();
-    if (state.activeLens === "voices") renderVoicesLens();
+    if (state.activeLens === "voices" && !editingInVoices) renderVoicesLens();
     if (state.activeLens === "tracks") renderTracksLens();
-    if (state.activeLens === "graph") renderProvenanceGraph();
+    if (state.activeLens === "graph" && !editingInInspector) renderProvenanceGraph();
     if (state.activeLens === "mixer") renderMixer();
   }
 
@@ -2497,17 +2556,29 @@
     const btn = document.getElementById("btnRefreshAllStale");
     if (btn) {
       btn.disabled = true;
-      btn.textContent = "⏳ Refreshing All…";
+      btn.textContent = "⏳ Refreshing Active…";
     }
-    showToast("Refreshing all stale nodes in topological order…", 6000);
+    showToast("Refreshing ACTIVE stale nodes in topological order (skipping unused takes)…", 6000);
     try {
-      const res = await api("POST", "/api/commands/recompute-all", {});
+      const res = await api("POST", "/api/commands/recompute-all", { active_only: true });
       applyServerState(res.state);
       const nRef = res.refreshed_ids?.length || 0;
-      showToast(nRef ? `Refreshed ${nRef} stale node(s)!` : "All nodes are already fresh");
+      showToast(nRef ? `Refreshed ${nRef} active stale node(s)!` : "No active stale nodes to refresh");
     } catch (err) {
       showToast(`Refresh failed: ${err.message}`, 5000);
       renderProvenanceGraph();
+    }
+  }
+
+  async function pruneUnusedTakes() {
+    await flushAllPendingSaves();
+    try {
+      const res = await api("POST", "/api/commands/prune-unused", {});
+      applyServerState(res.state);
+      const n = res.pruned_ids?.length || 0;
+      showToast(n ? `Pruned ${n} unused take(s) — Ctrl+Z to undo` : "No unused takes to prune");
+    } catch (err) {
+      showToast(`Prune failed: ${err.message}`, 4500);
     }
   }
 
@@ -2519,9 +2590,33 @@
     document.getElementById("tagBpmInput").addEventListener("change", async (e) => {
       const bpmNode = getTagNode("project.bpm");
       if (!bpmNode || bpmNode.is_immutable) return;
+      const raw = Number(e.target.value);
+      if (!Number.isFinite(raw) || raw < 30 || raw > 260) {
+        showToast("BPM must be between 30 and 260 (ignoring invalid value)", 4000);
+        e.target.value = bpmNode.payload.value;
+        return;
+      }
       const p = structuredClone(bpmNode.payload);
-      p.value = String(e.target.value);
+      p.value = String(raw);
       scheduleNodeSave(bpmNode.id, p, 80);
+    });
+
+    document.getElementById("prBarsInput").addEventListener("change", (e) => {
+      const phrase = getNode(state.selectedPhraseId);
+      if (!phrase || phrase.is_immutable) return;
+      const bars = Math.max(1, Math.min(32, Math.round(Number(e.target.value || 4))));
+      e.target.value = String(bars);
+      phrase.payload.length_bars = String(bars);
+      drawPianoRoll();
+      scheduleNodeSave(phrase.id, phrase.payload, 100);
+    });
+    document.getElementById("prSnapSelect").addEventListener("change", (e) => {
+      state.pianoRoll.snapBeats = Number(e.target.value || 0.5);
+      drawPianoRoll();
+    });
+    document.getElementById("prZoomSlider").addEventListener("input", (e) => {
+      state.pianoRoll.beatWidth = Number(e.target.value || 52);
+      drawPianoRoll();
     });
 
     document.getElementById("btnUndo").addEventListener("click", async () => {
@@ -2705,6 +2800,7 @@
     document.getElementById("btnBounceTrack").addEventListener("click", () => bounceSelectedTrack());
 
     document.getElementById("btnRefreshAllStale").addEventListener("click", refreshAllStaleNodes);
+    document.getElementById("btnPruneUnused").addEventListener("click", pruneUnusedTakes);
 
     document.getElementById("chkShowUnnamed").addEventListener("change", (e) => {
       state.showUnnamedNodes = e.target.checked;
@@ -2867,6 +2963,18 @@
             else audioMixer.playAllChannels();
           }
           return;
+        }
+        if ((e.key === "Delete" || e.key === "Backspace") && state.activeLens === "composer" && state.pianoRoll.selectedNoteIdx >= 0) {
+          const phrase = getNode(state.selectedPhraseId);
+          if (phrase && !phrase.is_immutable) {
+            e.preventDefault();
+            phrase.payload.notes.splice(state.pianoRoll.selectedNoteIdx, 1);
+            state.pianoRoll.selectedNoteIdx = -1;
+            drawPianoRoll();
+            updateFinnishAlignment(phrase);
+            scheduleNodeSave(phrase.id, phrase.payload, 80);
+            return;
+          }
         }
         if ((e.key === "Delete" || e.key === "Backspace") && state.activeLens === "graph" && state.selectedNodeId) {
           e.preventDefault();

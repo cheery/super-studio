@@ -72,9 +72,25 @@
 
       <div class="composer-grid">
         <div class="pianoroll-card">
-          <div class="card-head">
-            <span>Piano Roll <small class="muted">(click empty to add · drag to move · drag right edge to resize · right-click to delete)</small></span>
-            <span id="phraseMetaInfo" class="muted"></span>
+          <div class="card-head" style="gap:8px;flex-wrap:wrap">
+            <span>Piano Roll <small class="muted">(click add · drag move/resize · Del/right-click delete)</small></span>
+            <div class="subbar-group" style="font-weight:500">
+              <label>Bars
+                <input type="number" id="prBarsInput" min="1" max="32" step="1" value="4" style="width:52px" />
+              </label>
+              <label>Snap
+                <select id="prSnapSelect">
+                  <option value="0.25">1/16</option>
+                  <option value="0.5" selected>1/8</option>
+                  <option value="1">1/4</option>
+                  <option value="2">1/2</option>
+                </select>
+              </label>
+              <label>Zoom
+                <input type="range" id="prZoomSlider" min="32" max="96" step="4" value="52" style="width:72px" />
+              </label>
+              <span id="phraseMetaInfo" class="muted"></span>
+            </div>
           </div>
           <div class="canvas-wrap">
             <canvas id="pianoRollCanvas" width="960" height="420"></canvas>
@@ -196,7 +212,8 @@
           <button class="btn btn-sm" data-create-kind="track">+ Track</button>
           <button class="btn btn-sm" data-create-kind="fx_chain">+ FX Chain</button>
           <button class="btn btn-sm" data-create-kind="mix_board">+ MixBoard</button>
-          <button class="btn btn-sm btn-accent" id="btnRefreshAllStale" title="Recompute all stale derived nodes in topological order">↻ Refresh All Stale (0)</button>
+          <button class="btn btn-sm btn-accent" id="btnRefreshAllStale" title="Recompute only ACTIVE stale nodes (in #project.master or active tracks)">↻ Refresh Active Stale (0)</button>
+          <button class="btn btn-sm" id="btnPruneUnused" title="Delete unreferenced abandoned takes (Ctrl+Z undoable)">🧹 Prune Unused (0)</button>
         </div>
         <div class="subbar-group legend">
           <label title="Unnamed private parameter/FX nodes are hidden by default">
