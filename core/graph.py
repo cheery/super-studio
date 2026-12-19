@@ -46,9 +46,10 @@ class ProvenanceGraph:
     def __init__(self, registry: NodeKindRegistry | None = None) -> None:
         self._registry: NodeKindRegistry = registry if registry is not None else default_kind_registry()
         self._nodes: dict[str, Node] = {}
+        self._tags: dict[str, str] = {}
         self._counter: int = 0
-        self._undo_stack: list[tuple[dict[str, Node], int]] = []
-        self._redo_stack: list[tuple[dict[str, Node], int]] = []
+        self._undo_stack: list[tuple[dict[str, Node], dict[str, str], int]] = []
+        self._redo_stack: list[tuple[dict[str, Node], dict[str, str], int]] = []
 
     @property
     def registry(self) -> NodeKindRegistry:
@@ -76,7 +77,7 @@ class ProvenanceGraph:
                 return cand
 
     def _push_undo(self) -> None:
-        self._undo_stack.append((dict(self._nodes), self._counter))
+        self._undo_stack.append((dict(self._nodes), dict(self._tags), self._counter))
         self._redo_stack.clear()
 
     def get(self, node_id: str) -> Node:
@@ -89,6 +90,67 @@ class ProvenanceGraph:
         if kind is None:
             return tuple(self._nodes.values())
         return tuple(n for n in self._nodes.values() if n.kind == kind)
+
+    # ------------------------------------------------------------------
+    # Named DAG Tags (semantic pointers like `project.bpm`, `project.key`)
+    # ------------------------------------------------------------------
+
+    def bind_tag(self, tag_name: str, node_id: str) -> Node:
+        """Bind a named semantic tag (e.g. `project.bpm`, `project.key`) to an existing DAG node."""
+        tag = tag_name.strip()
+        if not tag:
+            raise ValueError("Tag name must not be empty")
+        target = self.get(node_id)
+        if self._tags.get(tag) == node_id:
+            return target
+        self._push_undo()
+        self._tags[tag] = node_id
+        return target
+
+    def unbind_tag(self, tag_name: str) -> bool:
+        """Remove a named tag binding (undoable). Returns True if the tag existed."""
+        tag = tag_name.strip()
+        if tag not in self._tags:
+            return False
+        self._push_undo()
+        del self._tags[tag]
+        return True
+
+    def resolve_tag(self, tag_name: str) -> Node:
+        """Return the `Node` bound to `tag_name`, raising `KeyError` if unbound."""
+        tag = tag_name.strip()
+        if tag not in self._tags:
+            raise KeyError(f"Tag `{tag}` is not bound in this graph")
+        return self.get(self._tags[tag])
+
+    def get_tag_node(self, tag_name: str) -> Node | None:
+        """Return the `Node` bound to `tag_name`, or `None` if unbound."""
+        nid = self._tags.get(tag_name.strip())
+        return self._nodes.get(nid) if nid is not None else None
+
+    def list_tags(self) -> dict[str, str]:
+        """Return a sorted `{tag_name: node_id}` copy of all tag bindings."""
+        return {k: self._tags[k] for k in sorted(self._tags.keys())}
+
+    def tags_for_node(self, node_id: str) -> tuple[str, ...]:
+        """Return all sorted tag names currently pointing to `node_id`."""
+        self.get(node_id)
+        return tuple(sorted(tag for tag, nid in self._tags.items() if nid == node_id))
+
+    def find_derived(
+        self,
+        command: str,
+        inputs: Mapping[str, str | Sequence[str]],
+        *,
+        output_key: str = "out",
+        params: Mapping[str, Any] | None = None,
+    ) -> Node | None:
+        """Look up an existing idempotent derived node matching `(command, inputs, output_key, params)`."""
+        norm_inputs = normalize_inputs(inputs)
+        resolved_hashes = self._resolve_input_hashes(norm_inputs)
+        norm_params = canonicalize_value(dict(params or {}))
+        rec_hash = compute_recipe_hash(command, resolved_hashes, output_key, norm_params)
+        return self._find_idempotent_match(command, norm_inputs, output_key, rec_hash)
 
     # ------------------------------------------------------------------
     # Graph structure & cycle validation
@@ -692,15 +754,15 @@ class ProvenanceGraph:
     def undo(self) -> bool:
         if not self._undo_stack:
             return False
-        self._redo_stack.append((dict(self._nodes), self._counter))
-        self._nodes, self._counter = self._undo_stack.pop()
+        self._redo_stack.append((dict(self._nodes), dict(self._tags), self._counter))
+        self._nodes, self._tags, self._counter = self._undo_stack.pop()
         return True
 
     def redo(self) -> bool:
         if not self._redo_stack:
             return False
-        self._undo_stack.append((dict(self._nodes), self._counter))
-        self._nodes, self._counter = self._redo_stack.pop()
+        self._undo_stack.append((dict(self._nodes), dict(self._tags), self._counter))
+        self._nodes, self._tags, self._counter = self._redo_stack.pop()
         return True
 
     # ------------------------------------------------------------------
@@ -711,6 +773,7 @@ class ProvenanceGraph:
         return {
             "schema_version": SCHEMA_VERSION,
             "counter": self._counter,
+            "tags": self.list_tags(),
             "nodes": [node.to_dict() for node in self._nodes.values()],
         }
 
@@ -740,6 +803,17 @@ class ProvenanceGraph:
                 metadata=deepcopy(node.metadata),
             )
         graph.validate_acyclic()
+        raw_tags = data.get("tags") or {}
+        if not isinstance(raw_tags, Mapping):
+            raise ValueError("Serialized `tags` must be a mapping")
+        for tag_name, target_id in raw_tags.items():
+            tag = str(tag_name).strip()
+            nid = str(target_id)
+            if not tag:
+                raise ValueError("Serialized tag name must not be empty")
+            if nid not in graph._nodes:
+                raise MissingNodeError(f"Serialized tag `{tag}` references missing node `{nid}`")
+            graph._tags[tag] = nid
         return graph
 
     def save_json(self, path: Path | str) -> Path:

@@ -4,17 +4,12 @@
 
 ## Now (WIP Limit: 1)
 
-### WRK-003: Engine Protocol + ACE-Step Stage 5 / 2B Turbo Bridge (`engine/acestep_bridge.py`)
-- **Because:** Before Modal budget refreshes for SVS 2.0 training (~1 month), `super-studio` must already render real music immediately using our existing local `~/super-studio-loras` (`henrituhola/super-studio-loras`) weights via a clean engine interface, and connect cleanly to DAG nodes (including named DAG tags like `project.bpm` / `project.key`).
-- **Spec:** `specs/003-engine-protocol-and-dag-tags.md` *(to write before coding)*
-- **Postcondition:** `Realization` nodes render cleanly through a pluggable `AudioEngine` protocol with smart defaults (`[Chorus]` for singing, 32 steps, `decoder_scale=0.82`, `lyric_lora_scale=1.0`, instrument LoRA for non-vocals), pre-render Finnish syllable/key checks, and exact DAG provenance capture.
-
-## Next (Ordered Next-Generation Roadmap)
-
 ### WRK-004: 3-Lens Studio UI Prototype (`ui/` — Composer Canvas, Provenance Graph, Mixer + Bottom FX Rack)
 - **Because:** A giant tracklist dominates composing and hides recipes; separating the Composer/Lyrics canvas, interactive Provenance Graph, and Mixer (clean Channel Strips + horizontal WebAudio/DSP FX Rack) directly solves DAW 1.0's UX failures.
-- **Spec:** `specs/003-studio-ui-and-mixer-fx.md` *(to write before coding)*
-- **Postcondition:** Browser UI runs over `core/` with zero-loss debounced auto-save, Undo/Redo, 1-click recipe inspection/forking, and live WebAudio Channel Strip (`HPF/EQ -> Comp -> Room` + master LUFS).
+- **Spec:** `specs/004-studio-ui-and-mixer-fx.md` *(to write before coding)*
+- **Postcondition:** Browser UI runs over `core/` + `StudioRunner` with zero-loss debounced auto-save, Undo/Redo, Named DAG Tag bindings (`project.bpm`, `project.key`), 1-click recipe inspection/forking/thawing, and live WebAudio Channel Strip (`HPF/EQ -> Comp -> Room` + master LUFS).
+
+## Next (Ordered Next-Generation Roadmap)
 
 ### WRK-005: [Modal — Month 2] Finnish Forced Alignment + Stage 5 Distillation Dataset
 - **Because:** Training a lightweight ~80M SVS model requires phoneme-level timestamps and clean Finnish singing pairs; we already hold 6,920 high-bandwidth Finnish clips + 48 kHz GTSinger on Modal volume `daw-instrument-vol`.
@@ -29,6 +24,11 @@
 - **Postcondition:** Single-instrument stem engine renders piano/bass/strings/guitar in `< 3 s` with chroma fidelity `> 0.90` and fits concurrently in memory alongside SVS.
 
 ## Done
+
+### WRK-003: Engine Protocol, Named DAG Tags & ACE-Step Stage 5 / 2B Turbo Bridge
+- **Because:** Before Modal budget refreshes for SVS 2.0 training (~1 month), `super-studio` needed Named DAG Tags (`project.bpm`, `project.key`), a swappable `AudioEngine` protocol, and a clean bridge to `henrituhola/super-studio-loras` enforcing traps T01/T03/T04/T06.
+- **Spec:** `specs/003-engine-protocol-and-dag-tags.md`
+- **Postcondition:** `core/graph.py` supports undoable JSON-persisted Named DAG Tags + `find_derived`; `engine/{store,protocol,acestep_worker,acestep_bridge,runner}.py` implement content-addressed WAV storage, instant `GuideSynthEngine`, Intel Arc XPU ACE-Step Dual-LoRA bridge (enforcing T01/T03/T04/T06), and `StudioRunner` with pre-GPU idempotent caching (`47 passed in 0.25s`, `tools/gate.py` + `--self-test` green).
 
 ### WRK-002: Finnish Syllabifier, IPA G2P & Auto Key-Detector (`engine/finnish.py`)
 - **Because:** `piano.daw` failed silently because 28 Finnish syllables were crammed onto 16 notes and project key stayed `C` on a `C#` melody; both Stage 5 and future SVS need deterministic Finnish syllabification, IPA phonemes, and key detection from MIDI notes.

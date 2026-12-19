@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-19 — Session 004: Ship `WRK-003` Named DAG Tags, `AudioEngine` Protocol & ACE-Step Bridge
+
+### Decisions
+
+- **DEC-007**: Make project-level configuration (e.g., `project.bpm`, `project.key`, `project.master`) **Named DAG Tags** pointing to canonical nodes (including derived nodes like `finnish.detect_key`) rather than separate project metadata fields, and wire all rendering through `StudioRunner` + pluggable `AudioEngine` protocol with pre-GPU idempotent caching.
+  - **Why:** Unifies the entire studio around one provenance model: editing the `Decimal` node tagged `project.bpm` automatically propagates `stale` to every rendered `Realization`, and `detect_key`'s output can drive `project.key` directly. Pre-GPU `find_derived()` avoids redundant 20-second renders on identical recipes, and keeping `AceStepEngine` behind `AudioEngine` lets Month 2's SVS/SVC snap in cleanly.
+  - **Rejected:** Storing `bpm`/`key` as ad-hoc mutable project header fields outside the DAG (which would break unified provenance and staleness tracking).
+  - **Reversibility:** High (tags are a clean `{tag -> node_id}` map inside `ProvenanceGraph` with full Undo/Redo and JSON persistence).
+
+### Kaizen
+
+- **Learned:** Checking `~/daw/workers/super_instrument_worker.py` before writing `engine/acestep_worker.py` ensured the Intel Arc XPU VAE VRAM patch (`get_effective_free_vram_gb` fix, 2–4 s vs 95 s) and warm `--serve` persistent worker pattern carried over cleanly without pulling any `daw_core` dependency.
+- **Mistakes & mechanism:** Traps `T01` (`[Chorus]` vocal prefix), `T03` (separate instrument vs. vocal LoRAs), `T04` (pre-render Finnish syllable overflow warning), and `T06` (single-GPU render lock) are now mechanically enforced in `engine/acestep_bridge.py` and verified by `tests/test_engine_bridge.py` (`47 passed in 0.25s`).
+- **Next:** Draft `specs/004-studio-ui-and-mixer-fx.md` and build `WRK-004` — the 3-Lens Studio UI (`ui/`): Composer/Lyrics Canvas, interactive Provenance Graph (with Named Tags & 1-click Thaw/Fork), and Mixer (clean Channel Strips + bottom horizontal WebAudio FX Rack).
+
 ## 2026-12-19 — Session 003: Ship `WRK-002` Finnish Syllabifier, IPA G2P & Key Detector (`engine/finnish.py`)
 
 ### Decisions
