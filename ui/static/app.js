@@ -15,6 +15,7 @@
     selectedNodeId: null,
     selectedChannelId: null,
     lastArrangementRender: null, // { nodeId, audioUrl, label, warnings, unmapped }
+    refreshingNodeIds: new Set(),
     showUnnamedNodes: false,
     lastAlignment: null,
     pendingSaves: new Map(), // nodeId -> { timer, payload }
@@ -1035,18 +1036,63 @@
     } catch (_) {}
   }
 
+  function staleBadgeHtml(nodeId, text = "↻ STALE", cls = "badge-err") {
+    const busy = state.refreshingNodeIds.has(nodeId);
+    const label = busy ? "⏳ Refreshing…" : text;
+    return `<button type="button" class="badge ${cls} badge-clickable" data-refresh-stale="${nodeId}" ${busy ? "disabled" : ""} title="Click to refresh ${nodeId} in-place (recomputes stale upstream too)">${label}</button>`;
+  }
+
+  async function refreshStaleNodeById(nodeId, triggerBtn = null) {
+    if (!nodeId || state.refreshingNodeIds.has(nodeId)) return;
+    await flushAllPendingSaves();
+    state.refreshingNodeIds.add(nodeId);
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "⏳ Refreshing…";
+    }
+    const targetNode = getNode(nodeId);
+    showToast(`↻ Refreshing ${targetNode?.label || nodeId} in-place…`, 6000);
+    try {
+      const res = await api("POST", `/api/nodes/${encodeURIComponent(nodeId)}/recompute`, {});
+      // If we just refreshed the latest arrangement render, keep its audio player pointed at the fresh WAV
+      if (state.lastArrangementRender && state.lastArrangementRender.nodeId === nodeId && res.node?.audio_url) {
+        state.lastArrangementRender.audioUrl = res.node.audio_url;
+      }
+      state.refreshingNodeIds.delete(nodeId);
+      applyServerState(res.state);
+      const nRef = res.refreshed_ids?.length || 0;
+      const warnTxt = res.warnings?.length ? ` · ⚠ ${res.warnings[0]}` : "";
+      showToast(
+        nRef ? `Refreshed ${res.node?.label || nodeId} in-place (${nRef} node${nRef > 1 ? "s" : ""})${warnTxt}` : `${nodeId} is already fresh`,
+        4000
+      );
+    } catch (err) {
+      state.refreshingNodeIds.delete(nodeId);
+      showToast(`Refresh failed: ${err.message}`, 5500);
+      renderAll();
+    }
+  }
+
   function renderLatestRealizationBar() {
     const bar = document.getElementById("renderResultBar");
-    const reals = nodesByKind("realization").filter(
+    const phraseReals = nodesByKind("realization").filter(
       (r) => r.origin?.type === "derivation" && (r.origin.inputs?.phrase || []).includes(state.selectedPhraseId)
     );
-    const latest = reals[reals.length - 1];
+    // Prefer the latest realization matching BOTH the selected phrase AND selected voice
+    const sameVoiceReals = phraseReals.filter(
+      (r) => (r.origin.inputs?.voice || []).includes(state.selectedVoiceId)
+    );
+    const latest = (sameVoiceReals.length ? sameVoiceReals : phraseReals)[
+      (sameVoiceReals.length ? sameVoiceReals : phraseReals).length - 1
+    ];
     if (!latest) {
       bar.innerHTML = `<span class="muted">No realization for this phrase yet — click <strong>Preview Guide</strong> or <strong>Render ACE-Step</strong>.</span>`;
       return;
     }
     const m = latest.payload.metrics || {};
-    const staleTag = latest.is_stale ? `<span class="badge badge-err">STALE</span>` : `<span class="badge badge-ok">FRESH</span>`;
+    const staleTag = latest.is_stale
+      ? staleBadgeHtml(latest.id, "↻ STALE (Click to Refresh)")
+      : `<span class="badge badge-ok">FRESH</span>`;
     const metricsTxt = m.oct_fold !== undefined
       ? `pitch ${Math.round((m.within_1_semitone || 0) * 100)}% · oct_fold ${Math.round(m.oct_fold * 100)}% · chroma ${Math.round((m.chroma_cosine || 0) * 100)}%`
       : `${latest.payload.duration_sec}s`;
@@ -1687,13 +1733,16 @@
       bar.innerHTML = `<span class="muted">Click <strong>✦ Render Track × Mixer</strong> to render this Track through the selected Mixer console.</span>`;
       return;
     }
+    const lastNode = getNode(last.nodeId);
+    const staleHtml = lastNode?.is_stale ? staleBadgeHtml(last.nodeId, "↻ STALE") : `<span class="badge badge-ok">FRESH</span>`;
     const warnHtml = last.unmapped?.length
       ? `<span class="badge badge-warn" title="${last.warnings.join("\n")}">⚠ Unmapped: ${last.unmapped.join(", ")} (passed to Master)</span>`
       : `<span class="badge badge-ok">All channels mapped</span>`;
     bar.innerHTML = `
+      ${staleHtml}
       <strong>${last.label}</strong>
       ${warnHtml}
-      <audio controls src="${last.audioUrl}" style="height:28px"></audio>
+      <audio controls src="${lastNode?.audio_url || last.audioUrl}" style="height:28px"></audio>
     `;
   }
 
@@ -1748,7 +1797,7 @@
         card.innerHTML = `
           <div class="palette-clip-head">
             <span>${r.label || r.id}</span>
-            <span class="badge ${r.is_stale ? "badge-err" : (isBounce ? "badge-ok" : "badge-derived")}">${r.is_stale ? "STALE" : `${r.payload.duration_sec}s`}</span>
+            ${r.is_stale ? staleBadgeHtml(r.id, "↻ STALE") : `<span class="badge ${isBounce ? "badge-ok" : "badge-derived"}">${r.payload.duration_sec}s</span>`}
           </div>
           <div class="muted" style="font-size:11px">${r.origin?.command || "realization"} · ${r.id}</div>
           <div class="palette-clip-actions">
@@ -1939,14 +1988,15 @@
         const routePill = clip.channel
           ? `<span class="clip-route-pill">→ ${clip.channel}</span>`
           : (isNested ? `<span class="clip-route-pill">→ stems</span>` : `<span class="clip-route-pill">→ master</span>`);
+        const stalePill = sNode?.is_stale ? ` ${staleBadgeHtml(sNode.id, "↻ STALE")}` : "";
         block.innerHTML = `
           ${leadPx > 2 ? `<div class="clip-lead-zone" style="width:${leadPx}px"></div>` : ""}
           ${tailPx > 2 ? `<div class="clip-tail-zone" style="width:${tailPx}px"></div>` : ""}
-          <div class="placed-clip-title">${clip.label || sNode?.name || sNode?.label || srcId}${routePill}</div>
+          <div class="placed-clip-title">${clip.label || sNode?.name || sNode?.label || srcId}${routePill}${stalePill}</div>
           <div class="placed-clip-meta">${metaTxt}</div>
         `;
         block.addEventListener("mousedown", (e) => {
-          if (e.button !== 0) return;
+          if (e.button !== 0 || e.target.closest("[data-refresh-stale]")) return;
           e.stopPropagation();
           state.selectedLaneId = laneObj.lane_id;
           state.selectedClipRef = { trackId: activeTr.id, clipId: clip.clip_id };
@@ -2319,8 +2369,8 @@
         n.payload.name || n.id;
 
       const badges = [];
-      if (n.is_stale && n.is_in_use) badges.push(`<span class="badge badge-err">STALE · ACTIVE</span>`);
-      else if (n.is_stale) badges.push(`<span class="badge badge-warn">STALE · unused</span>`);
+      if (n.is_stale && n.is_in_use) badges.push(staleBadgeHtml(n.id, "↻ STALE · ACTIVE", "badge-err"));
+      else if (n.is_stale) badges.push(staleBadgeHtml(n.id, "↻ STALE · unused", "badge-warn"));
       else if (n.is_derived && n.is_in_use) badges.push(`<span class="badge badge-ok">● IN USE</span>`);
       else if (n.is_derived) badges.push(`<span class="badge badge-derived">🔒 ${n.origin.output_key}</span>`);
       else if (n.is_thawed) badges.push(`<span class="badge badge-warn">THAWED</span>`);
@@ -2339,6 +2389,7 @@
       `;
 
       el.addEventListener("mousedown", (e) => {
+        if (e.target.closest("[data-refresh-stale]")) return;
         state.selectedNodeId = n.id;
         renderInspector();
         document.querySelectorAll(".dag-node").forEach((d) => d.classList.toggle("selected", d.dataset.nodeId === n.id));
@@ -2407,7 +2458,7 @@
     if (node.origin?.type === "derivation") {
       originHtml = `
         <span class="badge badge-derived">Immutable Derivation</span>
-        ${node.is_stale ? `<span class="badge badge-err">STALE</span>` : `<span class="badge badge-ok">FRESH</span>`}
+        ${node.is_stale ? staleBadgeHtml(node.id, "↻ STALE") : `<span class="badge badge-ok">FRESH</span>`}
         <div style="margin-top:6px"><strong>Command:</strong> <code>${node.origin.command}</code> · <strong>Output:</strong> <code>${node.origin.output_key}</code></div>
         <div><strong>Inputs:</strong> <code>${JSON.stringify(node.origin.inputs)}</code></div>
         <div><strong>Recipe Hash:</strong> <span class="hash-mono">${node.origin.recipe_hash.slice(0, 16)}…</span></div>
@@ -2488,22 +2539,8 @@
         showToast(err.message, 4500);
       }
     });
-    document.getElementById("inspBtnRefresh")?.addEventListener("click", async () => {
-      const btn = document.getElementById("inspBtnRefresh");
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = "⏳ Refreshing…";
-      }
-      showToast(`Refreshing ${node.id}…`, 5000);
-      try {
-        const res = await api("POST", `/api/nodes/${encodeURIComponent(node.id)}/recompute`, {});
-        applyServerState(res.state);
-        const nRef = res.refreshed_ids?.length || 0;
-        showToast(nRef ? `Refreshed ${nRef} node(s): ${res.refreshed_ids.join(", ")}` : `${node.id} is already fresh`);
-      } catch (err) {
-        showToast(`Refresh failed: ${err.message}`, 5000);
-        renderInspector();
-      }
+    document.getElementById("inspBtnRefresh")?.addEventListener("click", (e) => {
+      refreshStaleNodeById(node.id, e.currentTarget);
     });
     document.getElementById("inspBtnDelete")?.addEventListener("click", async () => {
       await deleteSelectedGraphNode(node);
@@ -2752,7 +2789,11 @@
     // Show latest Track × Mixer audio player in Mixer subbar too
     const bounceBar = document.getElementById("mixBounceResultBar");
     if (bounceBar && state.lastArrangementRender) {
-      bounceBar.innerHTML = `<span class="badge badge-ok">${state.lastArrangementRender.label}</span> <audio controls src="${state.lastArrangementRender.audioUrl}" style="height:28px"></audio>`;
+      const lastNode = getNode(state.lastArrangementRender.nodeId);
+      const stHtml = lastNode?.is_stale
+        ? staleBadgeHtml(state.lastArrangementRender.nodeId, "↻ STALE")
+        : `<span class="badge badge-ok">${state.lastArrangementRender.label}</span>`;
+      bounceBar.innerHTML = `${stHtml} <audio controls src="${lastNode?.audio_url || state.lastArrangementRender.audioUrl}" style="height:28px"></audio>`;
     }
 
     const container = document.getElementById("channelStrips");
@@ -3619,6 +3660,15 @@
         if (e.key === "4") switchLens("mixer");
         if (e.key === "5") switchLens("graph");
       }
+    });
+
+    // Global 1-click handler for EVERY clickable `↻ STALE` badge across all lenses
+    document.addEventListener("click", (e) => {
+      const staleBtn = e.target.closest?.("[data-refresh-stale]");
+      if (!staleBtn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      refreshStaleNodeById(staleBtn.dataset.refreshStale, staleBtn);
     });
 
     setupPianoRollEvents();

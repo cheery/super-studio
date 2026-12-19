@@ -86,6 +86,12 @@ html, body {
 .badge-err { background: #450a0a; border-color: var(--crimson); color: #fecaca; }
 .badge-derived { background: #1e1b4b; border-color: var(--accent); color: #c7d2fe; }
 .badge-tag { background: #083344; border-color: var(--cyan); color: #a5f3fc; }
+.badge-clickable {
+  cursor: pointer; font-family: inherit;
+  transition: transform 80ms ease, filter 100ms ease, border-color 100ms ease;
+}
+.badge-clickable:hover:not(:disabled) { filter: brightness(1.22); border-color: #fff; transform: translateY(-1px); }
+.badge-clickable:disabled { opacity: 0.65; cursor: wait; transform: none; }
 
 .muted { color: var(--muted); }
 .hidden { display: none !important; }
