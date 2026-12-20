@@ -1,6 +1,10 @@
 """Super-Instrument 2.0 Audio Engine (guide synthesis, evaluation, Dual-LoRA, SVS/SVC)."""
 from __future__ import annotations
 
+SUPER_INSTRUMENT_INSTRUCTION = (
+    "Perform ONLY the single target instrument or voice following the exact pitch and timing of the control guide:"
+)
+
 from .eval import (
     compute_finnish_cer,
     measure_chroma_fidelity,
@@ -37,13 +41,15 @@ from .registry import (
     load_registry,
     resolve_adapter,
 )
-
-SUPER_INSTRUMENT_INSTRUCTION = (
-    "Perform ONLY the single target instrument or voice following the exact pitch and timing of the control guide:"
-)
+from .stem_engine import DEFAULT_STEM_MODEL_REF, StemSynthEngine, resolve_stem_checkpoint
+from .svs_engine import DEFAULT_SVS_MODEL_REF, FinnishSVSEngine, resolve_svs_checkpoint
 
 __all__ = [
     "AdapterSpec",
+    "DEFAULT_STEM_MODEL_REF",
+    "DEFAULT_SVS_MODEL_REF",
+    "FinnishSVSEngine",
+    "StemSynthEngine",
     "GuideNote",
     "LYRIC_ENCODER_LORA_SUBDIR",
     "ResolvedAdapter",
@@ -69,6 +75,8 @@ __all__ = [
     "render_midi_file_to_guide",
     "render_notes_to_guide",
     "resolve_adapter",
+    "resolve_stem_checkpoint",
+    "resolve_svs_checkpoint",
     "set_lyric_encoder_lora_scale",
     "unload_lyric_encoder_lora",
     "unload_super_lora",

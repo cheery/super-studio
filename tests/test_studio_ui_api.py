@@ -535,6 +535,110 @@ def test_bug011_per_realization_private_seed_isolation(live_server) -> None:
     assert rec["state"]["stale_nodes"] == []
 
 
+def test_phrase_rename_zero_stale_delete_cascade_and_ui_controls(live_server) -> None:
+    """Verify zero-stale phrase rename, cascade delete + undo, and new Composer UI hooks."""
+    base_url, _app = live_server
+
+    # Verify static UI serves phrase rename/delete, collapsible renders drawer, and cross-lens selection
+    with urllib.request.urlopen(f"{base_url}/", timeout=5) as resp:
+        html = resp.read().decode("utf-8")
+        assert resp.status == 200
+        assert 'id="composerPhraseNameInput"' in html
+        assert 'id="btnDeletePhrase"' in html
+        assert 'id="phraseRendersDrawer"' in html
+        assert 'id="phraseRendersToggleBar"' in html
+        assert 'id="phraseRendersBody"' in html
+        assert 'class="phrase-renders-body hidden"' in html
+        assert 'id="pianoRollCanvas" width="960" height="420" tabindex="-1"' in html
+
+    with urllib.request.urlopen(f"{base_url}/static/app.js", timeout=5) as resp:
+        js = resp.read().decode("utf-8")
+        assert resp.status == 200
+        for sym in (
+            "selectEntity",
+            "persistSelectionState",
+            "restoreSelectionState",
+            "renderPhraseRendersDrawer",
+            "focusPianoRoll",
+            "move-lane-up",
+            "move-lane-down",
+            "lane-label-input",
+        ):
+            assert sym in js
+
+    # Render a realization for phrase_vocal, then rename phrase_vocal via PATCH /name -> ZERO stale!
+    status, r1 = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_vocal", "voice_id": "voice_vocal", "seed": 42, "engine_id": "guide_synth"},
+    )
+    assert status == 200
+    r1_id = r1["node"]["id"]
+
+    status, ren = _http_json(base_url, "PATCH", "/api/nodes/phrase_vocal/name", {"name": "Kertosäe A"})
+    assert status == 200
+    assert ren["node"]["name"] == "Kertosäe A"
+    assert r1_id not in ren["state"]["stale_nodes"]
+
+    # New render after rename picks up the renamed phrase in its label
+    status, r2 = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_vocal", "voice_id": "voice_vocal", "seed": 77, "engine_id": "guide_synth"},
+    )
+    assert status == 200
+    assert "Kertosäe A" in r2["node"]["label"]
+
+    # Cascade delete phrase_vocal -> removes phrase + both derived realizations, undo restores all
+    status, deleted = _http_json(base_url, "DELETE", "/api/nodes/phrase_vocal?cascade=true")
+    assert status == 200
+    assert "phrase_vocal" in deleted["deleted_ids"]
+    assert r1_id in deleted["deleted_ids"]
+    assert r2["node"]["id"] in deleted["deleted_ids"]
+    assert not any(n["id"] == "phrase_vocal" for n in deleted["state"]["nodes"])
+
+    status, undone = _http_json(base_url, "POST", "/api/undo", {})
+    assert status == 200
+    assert undone["changed"] is True
+    restored = next(n for n in undone["state"]["nodes"] if n["id"] == "phrase_vocal")
+    assert restored["name"] == "Kertosäe A"
+
+
+def test_mixer_channel_rename_and_atomic_delete_with_undo(live_server) -> None:
+    """Mixer channels can be renamed zero-stale and deleted atomically (detaching board + sends) with single-step Undo."""
+    base_url, _app = live_server
+
+    # 1. Rename ch_piano -> zero-stale, updates node.name
+    status, ren = _http_json(base_url, "PATCH", "/api/nodes/ch_piano/name", {"name": "Grand Piano"})
+    assert status == 200
+    assert ren["node"]["name"] == "Grand Piano"
+
+    # 2. Delete ch_room (which is inside mix_master.channel_ids AND targeted by ch_piano & ch_vocal sends!)
+    status, deleted = _http_json(base_url, "POST", "/api/commands/delete-channel", {"channel_id": "ch_room"})
+    assert status == 200
+    assert "ch_room" in deleted["deleted_ids"]
+    nodes_by_id = {n["id"]: n for n in deleted["state"]["nodes"]}
+    assert "ch_room" not in nodes_by_id
+    assert "ch_room" not in nodes_by_id["mix_master"]["payload"]["channel_ids"]
+    assert all(s["target_channel_id"] != "ch_room" for s in nodes_by_id["ch_piano"]["payload"]["sends"])
+    assert all(s["target_channel_id"] != "ch_room" for s in nodes_by_id["ch_vocal"]["payload"]["sends"])
+    # Named shared FX chain ("Studio Room FX") survives channel deletion!
+    assert any(n["kind"] == "fx_chain" and n["name"] == "Studio Room FX" for n in deleted["state"]["nodes"])
+
+    # 3. Single Ctrl+Z undo restores ch_room, mix_master.channel_ids, AND sends atomically!
+    status, undone = _http_json(base_url, "POST", "/api/undo", {})
+    assert status == 200
+    assert undone["changed"] is True
+    restored_by_id = {n["id"]: n for n in undone["state"]["nodes"]}
+    assert "ch_room" in restored_by_id
+    assert "ch_room" in restored_by_id["mix_master"]["payload"]["channel_ids"]
+    assert any(s["target_channel_id"] == "ch_room" for s in restored_by_id["ch_piano"]["payload"]["sends"])
+
+
+
+
 
 
 

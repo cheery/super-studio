@@ -7,6 +7,7 @@
     activeLens: "composer",
     selectedPhraseId: null,
     selectedVoiceId: null,
+    selectedRealizationId: null,
     selectedTrackId: null,
     selectedLaneId: null,
     selectedClipRef: null, // { trackId, clipId }
@@ -14,6 +15,8 @@
     selectedBoardId: null,
     selectedNodeId: null,
     selectedChannelId: null,
+    phraseRendersOpen: false,
+    selectionRestored: false,
     lastArrangementRender: null, // { nodeId, audioUrl, label, warnings, unmapped }
     refreshingNodeIds: new Set(),
     showUnnamedNodes: false,
@@ -29,8 +32,8 @@
       playheadBeat: null,
     },
     pianoRoll: {
-      minPitch: 48,
-      maxPitch: 84,
+      minPitch: 36,
+      maxPitch: 88,
       rowHeight: 16,
       beatWidth: 52,
       snapBeats: 0.5,
@@ -163,6 +166,214 @@
 
   function getNode(id) {
     return (state.data?.nodes || []).find((n) => n.id === id) || null;
+  }
+
+  function nodeDisplayName(n) {
+    if (!n) return "";
+    return n.name || n.label || n.payload?.name || n.id;
+  }
+
+  function phraseDisplayName(p) {
+    if (!p) return "";
+    return p.name || p.payload?.name || p.label || p.id;
+  }
+
+  function voiceDisplayName(v) {
+    if (!v) return "";
+    return v.name || v.payload?.name || v.label || v.id;
+  }
+
+  function getSelectionStorageKey(projectDir = state.data?.project_dir) {
+    return projectDir ? `superStudioSelection:${projectDir}` : "superStudioSelection:default";
+  }
+
+  function persistSelectionState() {
+    if (!state.data?.project_dir) return;
+    try {
+      sessionStorage.setItem(
+        getSelectionStorageKey(state.data.project_dir),
+        JSON.stringify({
+          activeLens: state.activeLens,
+          selectedNodeId: state.selectedNodeId,
+          selectedRealizationId: state.selectedRealizationId,
+          selectedPhraseId: state.selectedPhraseId,
+          selectedVoiceId: state.selectedVoiceId,
+          selectedTrackId: state.selectedTrackId,
+          selectedBoardId: state.selectedBoardId,
+          selectedChannelId: state.selectedChannelId,
+          phraseRendersOpen: Boolean(state.phraseRendersOpen),
+        })
+      );
+    } catch (_) {}
+  }
+
+  function restoreSelectionState(newState) {
+    try {
+      const raw = sessionStorage.getItem(getSelectionStorageKey(newState?.project_dir));
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== "object") return;
+      const validIds = new Set((newState.nodes || []).map((n) => n.id));
+      const pick = (id) => (id && validIds.has(id) ? id : null);
+      if (pick(saved.selectedPhraseId)) state.selectedPhraseId = saved.selectedPhraseId;
+      if (pick(saved.selectedVoiceId)) state.selectedVoiceId = saved.selectedVoiceId;
+      if (pick(saved.selectedRealizationId)) state.selectedRealizationId = saved.selectedRealizationId;
+      if (pick(saved.selectedTrackId)) state.selectedTrackId = saved.selectedTrackId;
+      if (pick(saved.selectedBoardId)) state.selectedBoardId = saved.selectedBoardId;
+      if (pick(saved.selectedChannelId)) state.selectedChannelId = saved.selectedChannelId;
+      if (pick(saved.selectedNodeId)) state.selectedNodeId = saved.selectedNodeId;
+      if (typeof saved.phraseRendersOpen === "boolean") state.phraseRendersOpen = saved.phraseRendersOpen;
+      if (["composer", "voices", "tracks", "mixer", "graph"].includes(saved.activeLens)) {
+        state.activeLens = saved.activeLens;
+        document.querySelectorAll(".lens-btn").forEach((b) => b.classList.toggle("active", b.dataset.lens === state.activeLens));
+        document.querySelectorAll(".lens-panel").forEach((p) => p.classList.toggle("active", p.id === `lens-${state.activeLens}`));
+      }
+    } catch (_) {}
+  }
+
+  function resolveRealizationAncestry(realNode) {
+    const out = { phraseId: null, voiceId: null, trackId: null, boardId: null, fxChainId: null };
+    let cur = realNode;
+    const seen = new Set();
+    for (let hop = 0; hop < 4 && cur && !seen.has(cur.id); hop++) {
+      seen.add(cur.id);
+      const inputs = cur.origin?.type === "derivation" ? (cur.origin.inputs || {}) : {};
+      if (!out.phraseId && inputs.phrase?.[0] && getNode(inputs.phrase[0])) out.phraseId = inputs.phrase[0];
+      if (!out.voiceId && inputs.voice?.[0] && getNode(inputs.voice[0])) out.voiceId = inputs.voice[0];
+      if (!out.trackId && inputs.track?.[0] && getNode(inputs.track[0])) out.trackId = inputs.track[0];
+      const bdId = inputs.mixer?.[0] || inputs.mix_board?.[0] || inputs.board?.[0];
+      if (!out.boardId && bdId && getNode(bdId)) out.boardId = bdId;
+      if (!out.fxChainId && inputs.fx_chain?.[0] && getNode(inputs.fx_chain[0])) out.fxChainId = inputs.fx_chain[0];
+      const prevSrc = inputs.source?.[0];
+      cur = prevSrc ? getNode(prevSrc) : null;
+    }
+    return out;
+  }
+
+  function selectEntity(nodeId, opts = {}) {
+    const node = nodeId ? getNode(nodeId) : null;
+    if (!node) return;
+    state.selectedNodeId = node.id;
+
+    if (node.kind === "realization") {
+      state.selectedRealizationId = node.id;
+      const anc = resolveRealizationAncestry(node);
+      if (anc.phraseId) state.selectedPhraseId = anc.phraseId;
+      if (anc.voiceId) state.selectedVoiceId = anc.voiceId;
+      if (anc.trackId && !opts.keepTrackSelection) state.selectedTrackId = anc.trackId;
+      if (anc.boardId) state.selectedBoardId = anc.boardId;
+
+      if (!opts.keepClipRef) {
+        const activeTr = getNode(state.selectedTrackId);
+        const matchClip = activeTr
+          ? (activeTr.payload.clips || []).find((c) => (c.source_node_id || c.realization_id) === node.id)
+          : null;
+        if (matchClip) {
+          state.selectedClipRef = { trackId: activeTr.id, clipId: matchClip.clip_id };
+          state.selectedAutoRef = null;
+          if (matchClip.lane_id) state.selectedLaneId = matchClip.lane_id;
+          const chKey = normChannelKey(matchClip.channel || "");
+          const bd = getNode(state.selectedBoardId);
+          if (bd && chKey && chKey !== "master") {
+            const matchCh = (bd.payload.channel_ids || [])
+              .map((cid) => getNode(cid))
+              .find((cn) => cn && cn.kind === "mix_channel" && normChannelKey(cn.payload.channel_key || cn.payload.name) === chKey);
+            if (matchCh) state.selectedChannelId = matchCh.id;
+          }
+        } else if (state.selectedClipRef) {
+          const prevTr = getNode(state.selectedClipRef.trackId);
+          const prevClip = prevTr ? (prevTr.payload.clips || []).find((c) => c.clip_id === state.selectedClipRef.clipId) : null;
+          if (!prevClip || (prevClip.source_node_id || prevClip.realization_id) !== node.id) {
+            state.selectedClipRef = null;
+          }
+        }
+      }
+
+      if (anc.fxChainId) {
+        const ownerCh = [...nodesByKind("mix_channel"), ...nodesByKind("mix_board")].find(
+          (c) => c.payload.fx_chain_node_id === anc.fxChainId
+        );
+        if (ownerCh) state.selectedChannelId = ownerCh.id;
+      }
+    } else if (node.kind === "phrase") {
+      state.selectedPhraseId = node.id;
+      if (state.selectedRealizationId) {
+        const curR = getNode(state.selectedRealizationId);
+        const curAnc = curR ? resolveRealizationAncestry(curR) : null;
+        if (!curAnc || curAnc.phraseId !== node.id) {
+          state.selectedRealizationId = null;
+        }
+      }
+    } else if (node.kind === "voice") {
+      state.selectedVoiceId = node.id;
+      if (state.selectedRealizationId) {
+        const curR = getNode(state.selectedRealizationId);
+        const curAnc = curR ? resolveRealizationAncestry(curR) : null;
+        if (curAnc?.voiceId && curAnc.voiceId !== node.id) {
+          state.selectedRealizationId = null;
+        }
+      }
+    } else if (node.kind === "track") {
+      if (!opts.keepTrackSelection) {
+        state.selectedTrackId = node.id;
+        state.selectedLaneId = null;
+      }
+      if (!opts.keepClipRef) {
+        state.selectedClipRef = null;
+        state.selectedAutoRef = null;
+      }
+    } else if (node.kind === "mix_board") {
+      state.selectedBoardId = node.id;
+      state.selectedChannelId = node.id;
+    } else if (node.kind === "mix_channel") {
+      state.selectedChannelId = node.id;
+      const parentBoard = nodesByKind("mix_board").find((b) => (b.payload.channel_ids || []).includes(node.id));
+      if (parentBoard) state.selectedBoardId = parentBoard.id;
+    } else if (node.kind === "fx_chain") {
+      const ownerCh = [...nodesByKind("mix_channel"), ...nodesByKind("mix_board")].find(
+        (c) => c.payload.fx_chain_node_id === node.id
+      );
+      if (ownerCh) {
+        state.selectedChannelId = ownerCh.id;
+        if (ownerCh.kind === "mix_board") state.selectedBoardId = ownerCh.id;
+        else {
+          const parentBoard = nodesByKind("mix_board").find((b) => (b.payload.channel_ids || []).includes(ownerCh.id));
+          if (parentBoard) state.selectedBoardId = parentBoard.id;
+        }
+      }
+    } else if (node.kind === "curve") {
+      if (!opts.keepClipRef) {
+        for (const tr of nodesByKind("track")) {
+          const matchAuto = (tr.payload.automations || []).find((a) => a.curve_node_id === node.id);
+          if (matchAuto) {
+            state.selectedTrackId = tr.id;
+            state.selectedAutoRef = { trackId: tr.id, autoId: matchAuto.auto_id };
+            state.selectedClipRef = null;
+            if (matchAuto.lane_id) state.selectedLaneId = matchAuto.lane_id;
+            break;
+          }
+        }
+      }
+    } else if (node.kind === "text") {
+      const ownerPhrase = nodesByKind("phrase").find((p) => p.payload.lyrics_node_id === node.id);
+      if (ownerPhrase) state.selectedPhraseId = ownerPhrase.id;
+      const ownerVoice = nodesByKind("voice").find((v) => v.payload.caption_node_id === node.id);
+      if (ownerVoice) state.selectedVoiceId = ownerVoice.id;
+    } else if (node.kind === "decimal") {
+      const ownerReal = nodesByKind("realization").find((r) => (r.origin?.inputs?.seed || []).includes(node.id));
+      if (ownerReal) {
+        state.selectedRealizationId = ownerReal.id;
+        const anc = resolveRealizationAncestry(ownerReal);
+        if (anc.phraseId) state.selectedPhraseId = anc.phraseId;
+        if (anc.voiceId) state.selectedVoiceId = anc.voiceId;
+      }
+      const ownerCh = [...nodesByKind("mix_channel"), ...nodesByKind("mix_board")].find(
+        (c) => c.payload.gain_node_id === node.id || c.payload.pan_node_id === node.id
+      );
+      if (ownerCh) state.selectedChannelId = ownerCh.id;
+    }
+
+    persistSelectionState();
   }
 
   function getTagNode(tag) {
@@ -862,6 +1073,10 @@
 
   function applyServerState(newState, opts = {}) {
     state.data = newState;
+    if (!state.selectionRestored) {
+      state.selectionRestored = true;
+      restoreSelectionState(newState);
+    }
     const phrases = nodesByKind("phrase");
     const voices = nodesByKind("voice");
     const tracks = nodesByKind("track");
@@ -873,6 +1088,9 @@
     }
     if (!state.selectedVoiceId || !getNode(state.selectedVoiceId)) {
       state.selectedVoiceId = voices[0]?.id || null;
+    }
+    if (state.selectedRealizationId && !getNode(state.selectedRealizationId)) {
+      state.selectedRealizationId = null;
     }
     if (!state.selectedTrackId || !getNode(state.selectedTrackId)) {
       const activeTr = tracks.find((t) => t.metadata?.active) || tracks[0];
@@ -888,6 +1106,20 @@
     if (state.selectedNodeId && !getNode(state.selectedNodeId)) {
       state.selectedNodeId = null;
     }
+    if (!state.selectedNodeId) {
+      state.selectedNodeId = state.selectedRealizationId || state.selectedPhraseId || state.selectedTrackId || null;
+    }
+    if (state.selectedClipRef) {
+      const tr = getNode(state.selectedClipRef.trackId);
+      const exists = tr && (tr.payload.clips || []).some((c) => c.clip_id === state.selectedClipRef.clipId);
+      if (!exists) state.selectedClipRef = null;
+    }
+    if (state.selectedAutoRef) {
+      const tr = getNode(state.selectedAutoRef.trackId);
+      const exists = tr && (tr.payload.automations || []).some((a) => a.auto_id === state.selectedAutoRef.autoId);
+      if (!exists) state.selectedAutoRef = null;
+    }
+    persistSelectionState();
     renderAll(opts);
     audioMixer.syncAllLiveParams();
   }
@@ -936,19 +1168,43 @@
   function renderComposerControls() {
     const phraseSel = document.getElementById("composerPhraseSelect");
     const phrases = nodesByKind("phrase");
-    phraseSel.innerHTML = phrases
-      .map((p) => `<option value="${p.id}" ${p.id === state.selectedPhraseId ? "selected" : ""}>${p.payload.name}${p.is_derived ? " 🔒" : ""}</option>`)
-      .join("");
+    phraseSel.innerHTML = phrases.length
+      ? phrases
+          .map((p) => `<option value="${p.id}" ${p.id === state.selectedPhraseId ? "selected" : ""}>${phraseDisplayName(p)}${p.is_derived ? " 🔒" : ""}</option>`)
+          .join("")
+      : `<option value="">(No phrases)</option>`;
+    phraseSel.disabled = phrases.length === 0;
 
     const voiceSel = document.getElementById("composerVoiceSelect");
     const voices = nodesByKind("voice");
     voiceSel.innerHTML = voices
-      .map((v) => `<option value="${v.id}" ${v.id === state.selectedVoiceId ? "selected" : ""}>${v.payload.name} (${v.payload.role})</option>`)
+      .map((v) => `<option value="${v.id}" ${v.id === state.selectedVoiceId ? "selected" : ""}>${voiceDisplayName(v)} (${v.payload.role})</option>`)
       .join("");
 
     const phrase = getNode(state.selectedPhraseId);
+    const nameInput = document.getElementById("composerPhraseNameInput");
+    const delBtn = document.getElementById("btnDeletePhrase");
+    const detectBtn = document.getElementById("btnDetectKey");
+    const playBtn = document.getElementById("btnPlayMelody");
+    const guideBtn = document.getElementById("btnPreviewGuide");
+    const aceBtn = document.getElementById("btnRenderAceStep");
     const immBanner = document.getElementById("composerImmutableBanner");
     const lyrEl = document.getElementById("composerLyrics");
+
+    if (nameInput && document.activeElement !== nameInput) {
+      nameInput.value = phrase ? phraseDisplayName(phrase) : "";
+      nameInput.disabled = !phrase;
+    }
+    if (delBtn) delBtn.disabled = !phrase;
+    if (detectBtn) detectBtn.disabled = !phrase;
+    if (playBtn) playBtn.disabled = !phrase;
+    if (guideBtn) guideBtn.disabled = !phrase;
+    if (aceBtn) {
+      aceBtn.disabled = !phrase;
+      const primEng = primaryEngineForVoice(voice);
+      aceBtn.textContent = `✦ Render ${engineDisplayLabel(primEng)}`;
+    }
+
     if (phrase) {
       immBanner.classList.toggle("hidden", !phrase.is_immutable);
       const lyrNode = phrase.payload.lyrics_node_id ? getNode(phrase.payload.lyrics_node_id) : null;
@@ -981,17 +1237,30 @@
       document.getElementById("phraseMetaInfo").textContent =
         `${phrase.payload.notes.length} notes · ${phrase.id}`;
       updateFinnishAlignment(phrase);
+    } else {
+      immBanner.classList.add("hidden");
+      lyrEl.disabled = true;
+      if (document.activeElement !== lyrEl) lyrEl.value = "";
+      document.getElementById("phraseMetaInfo").textContent = "No phrase — click + Phrase";
+      document.getElementById("alignBadge").textContent = "–";
+      document.getElementById("alignBadge").className = "badge";
+      document.getElementById("sylCount").textContent = "0";
+      document.getElementById("noteCount").textContent = "0";
+      document.getElementById("syllableChips").innerHTML = "";
+      document.getElementById("ipaPreview").textContent = "—";
+      document.getElementById("alignWarnings").classList.add("hidden");
     }
 
     const voice = getNode(state.selectedVoiceId);
     const vBox = document.getElementById("activeVoiceSummary");
     if (voice) {
-      vBox.innerHTML = `<strong>${voice.name || voice.payload.name}</strong> <span class="badge">${voice.payload.role}</span><br/>
+      vBox.innerHTML = `<strong>${voiceDisplayName(voice)}</strong> <span class="badge">${voice.payload.role}</span><br/>
         <span class="muted">Config:</span> <code>${voice.payload.engine_id} · ${voice.payload.model_ref || "auto"}</code><br/>
         <span class="muted">${resolveVoiceCaptionText(voice)}</span>`;
     }
     drawPianoRoll();
     renderLatestRealizationBar();
+    renderPhraseRendersDrawer();
   }
 
   let alignReqCounter = 0;
@@ -1075,18 +1344,30 @@
     }
   }
 
-  function renderLatestRealizationBar() {
-    const bar = document.getElementById("renderResultBar");
-    const phraseReals = nodesByKind("realization").filter(
-      (r) => r.origin?.type === "derivation" && (r.origin.inputs?.phrase || []).includes(state.selectedPhraseId)
+  function getPhraseRealizations(phraseId) {
+    if (!phraseId) return [];
+    return nodesByKind("realization").filter(
+      (r) => r.origin?.type === "derivation" && (r.origin.inputs?.phrase || []).includes(phraseId)
     );
-    // Prefer the latest realization matching BOTH the selected phrase AND selected voice
+  }
+
+  function getActivePhraseRealization(phraseId) {
+    const phraseReals = getPhraseRealizations(phraseId);
+    if (!phraseReals.length) return null;
+    if (state.selectedRealizationId) {
+      const explicit = phraseReals.find((r) => r.id === state.selectedRealizationId);
+      if (explicit) return explicit;
+    }
     const sameVoiceReals = phraseReals.filter(
       (r) => (r.origin.inputs?.voice || []).includes(state.selectedVoiceId)
     );
-    const latest = (sameVoiceReals.length ? sameVoiceReals : phraseReals)[
-      (sameVoiceReals.length ? sameVoiceReals : phraseReals).length - 1
-    ];
+    const pool = sameVoiceReals.length ? sameVoiceReals : phraseReals;
+    return pool[pool.length - 1];
+  }
+
+  function renderLatestRealizationBar() {
+    const bar = document.getElementById("renderResultBar");
+    const latest = getActivePhraseRealization(state.selectedPhraseId);
     if (!latest) {
       bar.innerHTML = `<span class="muted">No realization for this phrase yet — click <strong>Preview Guide</strong> or <strong>Render ACE-Step</strong>.</span>`;
       return;
@@ -1109,13 +1390,20 @@
          <button class="btn btn-sm" id="btnTakeRollSeed" title="Reroll this take's private seed only">🎲</button>
          <button class="icon-btn ${takeSeedNode.is_named ? "named" : ""}" id="btnTakeNameSeed" title="Name &amp; share this take's seed">🏷</button>`
       : `<span class="badge badge-muted" title="Seed used for this take">seed ${takeSeedVal}</span>`;
+    const isGloballySelected = state.selectedNodeId === latest.id;
     bar.innerHTML = `
       ${staleTag}
-      <strong>${latest.label || latest.id}</strong>
+      <strong id="activeRealTitle" style="cursor:pointer" title="Click to select this realization across all views">${nodeDisplayName(latest)}</strong>
+      ${isGloballySelected ? `<span class="badge badge-tag" title="Selected across all views">● Selected</span>` : ""}
       ${seedCtrlHtml}
       <span class="muted">${m.engine_id || ""} · ${m.model_ref || ""} · ${metricsTxt}</span>
       ${latest.audio_url ? `<audio controls src="${latest.audio_url}"></audio>` : ""}
     `;
+    document.getElementById("activeRealTitle")?.addEventListener("click", () => {
+      selectEntity(latest.id);
+      renderComposerControls();
+      showToast(`Selected ${nodeDisplayName(latest)} across all views`);
+    });
     if (takeSeedNode && takeSeedNode.is_editable && !seedIsShared) {
       document.getElementById("takeSeedInput")?.addEventListener("change", (e) => {
         const p = structuredClone(takeSeedNode.payload);
@@ -1134,6 +1422,109 @@
       document.getElementById("btnTakeNameSeed")?.addEventListener("click", () => {
         promptRenameNode(takeSeedNode.id, "Mikä tämä Seed-solmu on?");
       });
+    }
+  }
+
+  function renderPhraseRendersDrawer() {
+    const toggleBar = document.getElementById("phraseRendersToggleBar");
+    const chevron = document.getElementById("phraseRendersChevron");
+    const titleEl = document.getElementById("phraseRendersTitle");
+    const countEl = document.getElementById("phraseRendersCount");
+    const staleEl = document.getElementById("phraseRendersStaleBadge");
+    const summaryEl = document.getElementById("phraseRendersSummary");
+    const bodyEl = document.getElementById("phraseRendersBody");
+    if (!toggleBar || !bodyEl) return;
+
+    const phrase = getNode(state.selectedPhraseId);
+    const reals = getPhraseRealizations(state.selectedPhraseId);
+    const activeReal = getActivePhraseRealization(state.selectedPhraseId);
+    const staleCount = reals.filter((r) => r.is_stale).length;
+
+    titleEl.textContent = phrase ? `Renders — ${phraseDisplayName(phrase)}` : "Phrase Renders";
+    countEl.textContent = String(reals.length);
+    countEl.className = reals.length > 0 ? "badge badge-derived" : "badge badge-muted";
+    if (staleCount > 0) {
+      staleEl.textContent = `${staleCount} stale`;
+      staleEl.classList.remove("hidden");
+    } else {
+      staleEl.classList.add("hidden");
+    }
+
+    const open = Boolean(state.phraseRendersOpen);
+    chevron.textContent = open ? "▾" : "▸";
+    toggleBar.setAttribute("aria-expanded", open ? "true" : "false");
+    bodyEl.classList.toggle("hidden", !open);
+
+    if (reals.length === 0) {
+      summaryEl.textContent = "No renders yet for this phrase";
+    } else if (activeReal) {
+      summaryEl.textContent = `Selected: ${nodeDisplayName(activeReal)} · click to ${open ? "hide" : "show"} all`;
+    } else {
+      summaryEl.textContent = `Click to ${open ? "hide" : "show"} ${reals.length} render(s)`;
+    }
+
+    if (!open) {
+      bodyEl.innerHTML = "";
+      return;
+    }
+
+    if (reals.length === 0) {
+      bodyEl.innerHTML = `<span class="muted">No realizations rendered for this phrase yet. Click <strong>⚡ Preview Guide</strong> or <strong>✦ Render ACE-Step</strong> above.</span>`;
+      return;
+    }
+
+    bodyEl.innerHTML = "";
+    const ordered = [...reals].reverse();
+    for (const r of ordered) {
+      const m = r.payload.metrics || {};
+      const voiceId = r.origin?.inputs?.voice?.[0] || null;
+      const vNode = voiceId ? getNode(voiceId) : null;
+      const seedId = r.origin?.inputs?.seed?.[0] || null;
+      const sNode = seedId ? getNode(seedId) : null;
+      const seedVal = sNode ? sNode.payload.value : (r.origin?.params?.seed ?? "—");
+      const isSelected = r.id === state.selectedRealizationId || r.id === state.selectedNodeId || (!state.selectedRealizationId && activeReal?.id === r.id);
+      const metricsTxt = m.oct_fold !== undefined
+        ? `${r.payload.duration_sec}s · pitch ${Math.round((m.within_1_semitone || 0) * 100)}% · oct ${Math.round(m.oct_fold * 100)}%`
+        : `${r.payload.duration_sec}s`;
+
+      const row = document.createElement("div");
+      row.className = `phrase-render-row ${isSelected ? "selected" : ""}`;
+      row.dataset.realizationId = r.id;
+      row.innerHTML = `
+        <div class="phrase-render-info">
+          ${r.is_stale ? staleBadgeHtml(r.id, "↻ STALE") : `<span class="badge badge-ok">FRESH</span>`}
+          ${r.is_in_use ? `<span class="badge badge-tag">● IN USE</span>` : ""}
+          <strong>${nodeDisplayName(r)}</strong>
+          <code class="muted">${r.id}</code>
+          ${vNode ? `<span class="badge">${voiceDisplayName(vNode)}</span>` : ""}
+          <span class="muted">${m.engine_id || r.origin?.command || ""}${m.model_ref ? ` · ${m.model_ref}` : ""} · seed ${seedVal} · ${metricsTxt}</span>
+        </div>
+        <div class="phrase-render-actions">
+          ${r.audio_url ? `<button type="button" class="btn btn-sm" data-act="play" title="Play this realization">▶</button>` : ""}
+          <button type="button" class="btn btn-sm" data-act="rename" title="Name / share this realization">🏷</button>
+          <button type="button" class="btn btn-sm btn-danger" data-act="delete" title="Delete this realization (Ctrl+Z undoable)">🗑</button>
+        </div>
+      `;
+      row.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        selectEntity(r.id);
+        renderComposerControls();
+      });
+      row.querySelector('[data-act="play"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        selectEntity(r.id);
+        renderComposerControls();
+        if (r.audio_url) audioMixer.playSingleUrl(r.audio_url);
+      });
+      row.querySelector('[data-act="rename"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        promptRenameNode(r.id, "Mikä tämä renderöinti on?");
+      });
+      row.querySelector('[data-act="delete"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        deleteSelectedGraphNode(r);
+      });
+      bodyEl.appendChild(row);
     }
   }
 
@@ -1263,8 +1654,21 @@
       return null;
     }
 
+    function focusPianoRoll() {
+      const active = document.activeElement;
+      if (active && active !== canvas && typeof active.blur === "function") {
+        active.blur();
+      }
+      canvas.focus({ preventScroll: true });
+    }
+
+    canvas.parentElement?.addEventListener("mousedown", () => {
+      focusPianoRoll();
+    });
+
     canvas.addEventListener("contextmenu", (e) => {
       e.preventDefault();
+      focusPianoRoll();
       const phrase = getNode(state.selectedPhraseId);
       if (!phrase || phrase.is_immutable) return;
       const rect = canvas.getBoundingClientRect();
@@ -1280,6 +1684,7 @@
 
     canvas.addEventListener("dragstart", (e) => e.preventDefault());
     canvas.addEventListener("mousedown", (e) => {
+      focusPianoRoll();
       if (e.button !== 0) return;
       // BUG-004 fix: stop browser drag/text selection from grabbing the window
       e.preventDefault();
@@ -1394,7 +1799,7 @@
       `;
       item.addEventListener("click", async () => {
         await flushAllPendingSaves();
-        state.selectedVoiceId = v.id;
+        selectEntity(v.id);
         renderVoicesLens();
       });
       listEl.appendChild(item);
@@ -1427,9 +1832,67 @@
     ].join("");
 
     const dp = p.default_params || {};
+    const voiceLib = state.data?.voice_library || [];
+    const stemInsts = state.data?.stem_instruments || ["piano", "electric_piano", "acoustic_guitar", "electric_guitar", "bass", "violin", "cello", "strings", "woodwind", "brass", "organ", "synth_pad"];
+    const curRefPath = String(p.reference_audio_path || "");
+    const curLibItem = voiceLib.find((x) => x.path === curRefPath);
+    const isSVS = p.engine_id === "finnish_svs";
+    const isStem = p.engine_id === "stem_synth";
+
     titleEl.textContent = `${v.name || p.name} (${v.id})`;
     roleBadge.textContent = p.role;
     roleBadge.className = p.role === "vocal" ? "badge badge-derived" : "badge badge-ok";
+
+    const svsControlsHtml = isSVS ? `
+      <div class="insp-section">
+        <h4>SVS 2.0 Artist Timbre &amp; Flow Expression</h4>
+        <div class="voice-form-grid">
+          <div class="voice-field" style="grid-column:span 2">
+            <label>Studio Singer Reference (Zero-Shot Timbre)</label>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <select id="vEditVoiceLib" style="flex:1;min-width:200px">
+                <option value="">(Default Neutral Singer)</option>
+                ${voiceLib.map((vl) => `<option value="${vl.path.replace(/"/g, "&quot;")}" ${vl.path === curRefPath ? "selected" : ""}>${vl.label}</option>`).join("")}
+                ${curRefPath && !curLibItem ? `<option value="${curRefPath.replace(/"/g, "&quot;")}" selected>Custom: ${curRefPath.split("/").pop()}</option>` : ""}
+              </select>
+              <label class="btn" style="cursor:pointer;font-size:12px;padding:4px 8px;margin:0" title="Upload your own 4-10s dry .wav/.flac vocal sample">
+                + Upload WAV/FLAC
+                <input type="file" id="vUploadVoiceRef" accept=".wav,.flac,audio/wav,audio/flac" style="display:none" />
+              </label>
+              ${curLibItem ? `<audio controls src="${curLibItem.preview_url}" style="height:28px;max-width:210px"></audio>` : `<span id="vVoiceLibPreviewSlot" class="muted" style="font-size:11px">Select singer to preview</span>`}
+            </div>
+          </div>
+          <div class="voice-field">
+            <label>Expression Mode</label>
+            <select id="vpExprMode">
+              ${["auto", "flow", "learned", "humanize", "strict"].map((em) => `<option value="${em}" ${(dp.expression_mode || "auto") === em ? "selected" : ""}>${em === "auto" ? "Auto (Flow v2)" : em}</option>`).join("")}
+            </select>
+          </div>
+          <div class="voice-field">
+            <label>Expression Strength (<span id="vpExprStrVal">${Number(dp.expression_strength ?? 0.55).toFixed(2)}</span>)</label>
+            <input type="range" id="vpExprStrength" min="0" max="1" step="0.05" value="${dp.expression_strength ?? 0.55}" />
+          </div>
+        </div>
+      </div>
+    ` : "";
+
+    const stemControlsHtml = isStem ? `
+      <div class="insp-section">
+        <h4>Stem Synth 2.0 Instrument &amp; Release</h4>
+        <div class="voice-form-grid">
+          <div class="voice-field">
+            <label>Instrument Class (12 Studio Stems)</label>
+            <select id="vpStemInst">
+              ${stemInsts.map((ic) => `<option value="${ic}" ${(dp.instrument || "piano") === ic ? "selected" : ""}>${ic.replace(/_/g, " ")}</option>`).join("")}
+            </select>
+          </div>
+          <div class="voice-field">
+            <label>Natural Release Tail (sec)</label>
+            <input type="number" id="vpTailSec" min="0" max="4" step="0.25" value="${dp.tail_sec ?? 1.5}" />
+          </div>
+        </div>
+      </div>
+    ` : "";
 
     bodyEl.innerHTML = `
       <div class="insp-section">
@@ -1474,6 +1937,9 @@
         </div>
       </div>
 
+      ${svsControlsHtml}
+      ${stemControlsHtml}
+
       <div class="insp-section">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
           <h4 style="margin:0">Descriptive Caption Text Node</h4>
@@ -1492,8 +1958,9 @@
       <div class="insp-section">
         <h4>Inference Parameters</h4>
         <div class="voice-form-grid">
-          <div class="voice-field"><label>Steps</label><input type="number" id="vpSteps" min="1" max="100" step="1" value="${dp.steps ?? (p.role === "vocal" ? 32 : 8)}" /></div>
-          <div class="voice-field"><label>Guidance Scale (CFG)</label><input type="number" id="vpCfg" min="0.5" max="12" step="0.1" value="${dp.guidance_scale ?? (p.role === "vocal" ? 2.6 : 1.0)}" /></div>
+          <div class="voice-field"><label>Steps</label><input type="number" id="vpSteps" min="1" max="100" step="1" value="${dp.steps ?? (isSVS ? 20 : isStem ? 24 : p.role === "vocal" ? 32 : 8)}" /></div>
+          <div class="voice-field"><label>Guidance Scale (CFG)</label><input type="number" id="vpCfg" min="0.5" max="12" step="0.1" value="${dp.guidance_scale ?? (isSVS || isStem ? 2.0 : p.role === "vocal" ? 2.6 : 1.0)}" /></div>
+          <div class="voice-field"><label>Release Tail (sec)</label><input type="number" id="vpTailSecCommon" min="0" max="4" step="0.25" value="${dp.tail_sec ?? (p.role === "instrument" ? 1.5 : 0)}" /></div>
           <div class="voice-field"><label>Decoder LoRA Scale</label><input type="number" id="vpDecScale" min="0" max="2" step="0.02" value="${dp.decoder_scale ?? (p.role === "vocal" ? 0.82 : 1.0)}" /></div>
           <div class="voice-field"><label>Lyric Encoder LoRA Scale</label><input type="number" id="vpLyrScale" min="0" max="2" step="0.05" value="${dp.lyric_lora_scale ?? 1.0}" /></div>
           <div class="voice-field"><label>Shift</label><input type="number" id="vpShift" min="0.5" max="6" step="0.5" value="${dp.shift ?? 3.0}" /></div>
@@ -1511,7 +1978,7 @@
         <div class="subbar-group">
           <label>Test Phrase
             <select id="vTestPhraseSel">
-              ${phrases.map((ph) => `<option value="${ph.id}" ${ph.id === state.selectedPhraseId ? "selected" : ""}>${ph.payload.name}</option>`).join("")}
+              ${phrases.map((ph) => `<option value="${ph.id}" ${ph.id === state.selectedPhraseId ? "selected" : ""}>${phraseDisplayName(ph)}</option>`).join("")}
             </select>
           </label>
           <button class="btn btn-sm" id="vBtnTestGuide">⚡ Test Guide</button>
@@ -1540,8 +2007,83 @@
     });
     document.getElementById("vEditEngine").addEventListener("change", (e) => {
       v.payload.engine_id = e.target.value;
+      if (v.payload.engine_id === "finnish_svs" && !String(v.payload.model_ref || "").includes("svs")) {
+        v.payload.model_ref = "finnish_svs_v2";
+      } else if (v.payload.engine_id === "stem_synth" && !String(v.payload.model_ref || "").includes("stem")) {
+        v.payload.model_ref = "stem_synth_v1";
+      }
       saveVoice(60);
+      renderVoicesLens();
     });
+    const vlSel = document.getElementById("vEditVoiceLib");
+    if (vlSel) {
+      vlSel.addEventListener("change", (e) => {
+        v.payload.reference_audio_path = e.target.value || undefined;
+        saveVoice(60);
+        renderVoicesLens();
+      });
+    }
+    const vlUp = document.getElementById("vUploadVoiceRef");
+    if (vlUp) {
+      vlUp.addEventListener("change", async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+          setStatus(`Uploading voice reference ${file.name}…`);
+          const buf = await file.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let bin = "";
+          for (let i = 0; i < bytes.length; i += 0x8000) {
+            bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+          }
+          const resp = await api("POST", "/api/voice-library/upload", {
+            filename: file.name,
+            data_base64: btoa(bin),
+          });
+          if (resp.state) applyServerState(resp.state);
+          if (resp.voice?.path) {
+            v.payload.reference_audio_path = resp.voice.path;
+            saveVoice(40);
+          }
+          renderVoicesLens();
+          setStatus(`Added voice reference "${resp.voice?.label || file.name}" to library.`);
+        } catch (err) {
+          setStatus(`Voice upload failed: ${err.message || err}`, true);
+        }
+      });
+    }
+    const exprModeSel = document.getElementById("vpExprMode");
+    if (exprModeSel) {
+      exprModeSel.addEventListener("change", (e) => {
+        v.payload.default_params = { ...(v.payload.default_params || {}), expression_mode: e.target.value };
+        saveVoice(80);
+      });
+    }
+    const exprStrEl = document.getElementById("vpExprStrength");
+    if (exprStrEl) {
+      exprStrEl.addEventListener("input", (e) => {
+        const lbl = document.getElementById("vpExprStrVal");
+        if (lbl) lbl.textContent = Number(e.target.value).toFixed(2);
+      });
+      exprStrEl.addEventListener("change", (e) => {
+        v.payload.default_params = { ...(v.payload.default_params || {}), expression_strength: Number(e.target.value) };
+        saveVoice(80);
+      });
+    }
+    const stemInstSel = document.getElementById("vpStemInst");
+    if (stemInstSel) {
+      stemInstSel.addEventListener("change", (e) => {
+        v.payload.default_params = { ...(v.payload.default_params || {}), instrument: e.target.value };
+        saveVoice(80);
+      });
+    }
+    const tailEl = document.getElementById("vpTailSec");
+    if (tailEl) {
+      tailEl.addEventListener("change", (e) => {
+        v.payload.default_params = { ...(v.payload.default_params || {}), tail_sec: Number(e.target.value || 0) };
+        saveVoice(80);
+      });
+    }
     document.getElementById("vEditAdapter").addEventListener("change", (e) => {
       v.payload.model_ref = e.target.value;
       document.getElementById("vEditModelCustom").value = e.target.value;
@@ -1619,8 +2161,9 @@
     const syncParams = () => {
       v.payload.default_params = {
         ...(v.payload.default_params || {}),
-        steps: Number(document.getElementById("vpSteps").value || 8),
-        guidance_scale: Number(document.getElementById("vpCfg").value || 1.0),
+        steps: Number(document.getElementById("vpSteps").value || 20),
+        guidance_scale: Number(document.getElementById("vpCfg").value || 2.0),
+        tail_sec: Number(document.getElementById("vpTailSecCommon").value || 0),
         decoder_scale: Number(document.getElementById("vpDecScale").value || 1.0),
         lyric_lora_scale: Number(document.getElementById("vpLyrScale").value || 1.0),
         shift: Number(document.getElementById("vpShift").value || 3.0),
@@ -1628,7 +2171,7 @@
       };
       saveVoice(140);
     };
-    ["vpSteps", "vpCfg", "vpDecScale", "vpLyrScale", "vpShift", "vpAdg"].forEach((id) => {
+    ["vpSteps", "vpCfg", "vpTailSecCommon", "vpDecScale", "vpLyrScale", "vpShift", "vpAdg"].forEach((id) => {
       document.getElementById(id).addEventListener("change", syncParams);
     });
 
@@ -1644,6 +2187,8 @@
           engine_id: engId,
           seed: 42,
         });
+        state.selectedRealizationId = res.node.id;
+        state.selectedNodeId = res.node.id;
         applyServerState(res.state);
         const bar2 = document.getElementById("vTestResultBar");
         if (bar2) {
@@ -1655,7 +2200,12 @@
       }
     };
     document.getElementById("vBtnTestGuide").addEventListener("click", () => runVoiceTest("guide_synth"));
-    document.getElementById("vBtnTestAceStep").addEventListener("click", () => runVoiceTest("acestep"));
+    const vTestPrimBtn = document.getElementById("vBtnTestAceStep");
+    if (vTestPrimBtn) {
+      const primEng = primaryEngineForVoice(v);
+      vTestPrimBtn.textContent = `✦ Render Test (${engineDisplayLabel(primEng)})`;
+      vTestPrimBtn.addEventListener("click", () => runVoiceTest(primEng));
+    }
   }
 
   // ==================== LENS 3: TRACKS & ARRANGEMENT (FREE LANES + ROUTING + AUTOMATION) ====================
@@ -1737,6 +2287,7 @@
     state.selectedLaneId = targetLane.lane_id;
     state.selectedClipRef = { trackId: tr.id, clipId };
     state.selectedAutoRef = null;
+    selectEntity(src.id, { keepTrackSelection: true, keepClipRef: true });
     renderTracksLens();
     scheduleNodeSave(tr.id, tr.payload, 80);
     showToast(`Placed ${entry.label}${entry.channel ? ` → ${entry.channel}` : " (nested stems)"} at beat ${beat}`);
@@ -1811,7 +2362,7 @@
 
     document.getElementById("clipPaletteCount").textContent = String(reals.length + Math.max(0, tracks.length - 1));
     document.getElementById("tracksBpmBadge").textContent = activeTr
-      ? `${bpm} BPM · ${activeTr.payload.name} · ${(activeTr.payload.clips || []).length} clip(s) · ${(activeTr.payload.automations || []).length} auto`
+      ? `${bpm} BPM · ${nodeDisplayName(activeTr)} · ${(activeTr.payload.clips || []).length} clip(s) · ${(activeTr.payload.automations || []).length} auto`
       : `${bpm} BPM`;
 
     // 1) Left Palette: Audio Clips + Reusable Nested Tracks
@@ -1824,12 +2375,14 @@
     } else {
       for (const r of reals) {
         const card = document.createElement("div");
-        card.className = "palette-clip";
+        const isSelPal = r.id === state.selectedRealizationId || r.id === state.selectedNodeId;
+        card.className = `palette-clip ${isSelPal ? "selected" : ""}`;
+        card.dataset.nodeId = r.id;
         card.draggable = true;
         const isBounce = ["track.bounce", "mix.bounce", "arrangement.render"].includes(r.origin?.command);
         card.innerHTML = `
           <div class="palette-clip-head">
-            <span>${r.label || r.id}</span>
+            <span>${nodeDisplayName(r)}</span>
             ${r.is_stale ? staleBadgeHtml(r.id, "↻ STALE") : `<span class="badge ${isBounce ? "badge-ok" : "badge-derived"}">${r.payload.duration_sec}s</span>`}
           </div>
           <div class="muted" style="font-size:11px">${r.origin?.command || "realization"} · ${r.id}</div>
@@ -1838,10 +2391,17 @@
             <button class="btn btn-sm btn-primary" data-act="paste">+ Glue to Lane</button>
           </div>
         `;
+        card.addEventListener("click", (e) => {
+          if (e.target.closest("button")) return;
+          selectEntity(r.id, { keepTrackSelection: true });
+          renderTracksLens();
+        });
         card.addEventListener("dragstart", (e) => {
           e.dataTransfer.setData("text/plain", r.id);
         });
         card.querySelector('[data-act="audition"]').addEventListener("click", () => {
+          selectEntity(r.id, { keepTrackSelection: true });
+          renderTracksLens();
           if (r.audio_url) trackPlayer.playSingleUrl(r.audio_url);
         });
         card.querySelector('[data-act="paste"]').addEventListener("click", () => {
@@ -1859,7 +2419,9 @@
         pal.appendChild(secTitle);
         for (const ot of otherTracks) {
           const card = document.createElement("div");
-          card.className = "palette-clip";
+          const isSelOt = ot.id === state.selectedNodeId;
+          card.className = `palette-clip ${isSelOt ? "selected" : ""}`;
+          card.dataset.nodeId = ot.id;
           card.draggable = true;
           card.innerHTML = `
             <div class="palette-clip-head">
@@ -1871,6 +2433,11 @@
               <button class="btn btn-sm btn-primary" data-act="nest">+ Nest Track</button>
             </div>
           `;
+          card.addEventListener("click", (e) => {
+            if (e.target.closest("button")) return;
+            selectEntity(ot.id, { keepTrackSelection: true });
+            renderTracksLens();
+          });
           card.addEventListener("dragstart", (e) => {
             e.dataTransfer.setData("text/plain", ot.id);
           });
@@ -1921,20 +2488,25 @@
     `;
 
     const defaultLaneId = lanes[0].lane_id;
-    for (const laneObj of lanes) {
+    lanes.forEach((laneObj, laneIdx) => {
       const row = document.createElement("div");
       row.className = `track-row ${laneObj.lane_id === state.selectedLaneId ? "selected" : ""}`;
 
       const hdr = document.createElement("div");
       hdr.className = "track-header";
+      const immAttr = activeTr.is_immutable ? "disabled" : "";
       hdr.innerHTML = `
         <div class="track-header-top">
-          <span>${laneObj.label || laneObj.lane_id}</span>
-          ${lanes.length > 1 ? `<button class="icon-btn" data-act="rm-lane" title="Remove lane">×</button>` : ""}
+          <input type="text" class="lane-label-input" value="${(laneObj.label || laneObj.lane_id).replace(/"/g, "&quot;")}" placeholder="Lane name…" title="Rename visual lane" ${immAttr} />
+          <div class="track-header-btns">
+            <button type="button" class="icon-btn" data-act="move-lane-up" ${laneIdx === 0 || activeTr.is_immutable ? "disabled" : ""} title="Move lane up">↑</button>
+            <button type="button" class="icon-btn" data-act="move-lane-down" ${laneIdx === lanes.length - 1 || activeTr.is_immutable ? "disabled" : ""} title="Move lane down">↓</button>
+            ${lanes.length > 1 ? `<button type="button" class="icon-btn" data-act="rm-lane" ${immAttr} title="Remove lane">×</button>` : ""}
+          </div>
         </div>
         <div class="strip-key-row" title="Default → channel for new clips dropped on this visual lane">
           <span class="muted">→</span>
-          <input type="text" class="strip-key-input lane-def-ch" value="${(laneObj.default_channel || "").replace(/"/g, "&quot;")}" placeholder="master" />
+          <input type="text" class="strip-key-input lane-def-ch" value="${(laneObj.default_channel || "").replace(/"/g, "&quot;")}" placeholder="master" ${immAttr} />
         </div>
       `;
       hdr.addEventListener("click", (e) => {
@@ -1942,11 +2514,51 @@
         state.selectedLaneId = laneObj.lane_id;
         renderTracksLens();
       });
+      const labelInp = hdr.querySelector(".lane-label-input");
+      labelInp.addEventListener("focus", () => {
+        state.selectedLaneId = laneObj.lane_id;
+      });
+      labelInp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          labelInp.blur();
+        }
+      });
+      labelInp.addEventListener("change", (e) => {
+        const cleaned = e.target.value.trim();
+        if (!cleaned) {
+          e.target.value = laneObj.label || laneObj.lane_id;
+          return;
+        }
+        laneObj.label = cleaned;
+        renderClipInspectorBar();
+        scheduleNodeSave(activeTr.id, activeTr.payload, 80);
+      });
+      hdr.querySelector('[data-act="move-lane-up"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        e.currentTarget.blur();
+        if (laneIdx <= 0 || activeTr.is_immutable) return;
+        [lanes[laneIdx - 1], lanes[laneIdx]] = [lanes[laneIdx], lanes[laneIdx - 1]];
+        state.selectedLaneId = laneObj.lane_id;
+        renderTracksLens();
+        scheduleNodeSave(activeTr.id, activeTr.payload, 80);
+      });
+      hdr.querySelector('[data-act="move-lane-down"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        e.currentTarget.blur();
+        if (laneIdx >= lanes.length - 1 || activeTr.is_immutable) return;
+        [lanes[laneIdx], lanes[laneIdx + 1]] = [lanes[laneIdx + 1], lanes[laneIdx]];
+        state.selectedLaneId = laneObj.lane_id;
+        renderTracksLens();
+        scheduleNodeSave(activeTr.id, activeTr.payload, 80);
+      });
       hdr.querySelector(".lane-def-ch").addEventListener("change", (e) => {
         laneObj.default_channel = e.target.value.trim().toLowerCase().replace(/\s+/g, "_");
         scheduleNodeSave(activeTr.id, activeTr.payload, 80);
       });
-      hdr.querySelector('[data-act="rm-lane"]')?.addEventListener("click", () => {
+      hdr.querySelector('[data-act="rm-lane"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        e.currentTarget.blur();
         const fallback = lanes.find((l) => l.lane_id !== laneObj.lane_id)?.lane_id || "lane_1";
         for (const c of activeTr.payload.clips || []) {
           if (c.lane_id === laneObj.lane_id) c.lane_id = fallback;
@@ -2031,11 +2643,15 @@
         `;
         block.addEventListener("mousedown", (e) => {
           if (e.button !== 0 || e.target.closest("[data-refresh-stale]")) return;
+          if (document.activeElement && document.activeElement !== document.body) {
+            document.activeElement.blur?.();
+          }
           e.preventDefault();
           e.stopPropagation();
           state.selectedLaneId = laneObj.lane_id;
           state.selectedClipRef = { trackId: activeTr.id, clipId: clip.clip_id };
           state.selectedAutoRef = null;
+          selectEntity(srcId, { keepTrackSelection: true, keepClipRef: true });
           state.dragClip = {
             kind: "clip",
             trackId: activeTr.id,
@@ -2053,6 +2669,9 @@
           renderClipInspectorBar();
           document.querySelectorAll(".placed-clip, .placed-auto").forEach((b) => b.classList.remove("selected"));
           block.classList.add("selected");
+          document.querySelectorAll("#clipPaletteList .palette-clip").forEach((c) => {
+            c.classList.toggle("selected", c.dataset.nodeId === srcId);
+          });
         });
         lane.appendChild(block);
       }
@@ -2079,11 +2698,17 @@
         `;
         aEl.addEventListener("mousedown", (e) => {
           if (e.button !== 0) return;
+          if (document.activeElement && document.activeElement !== document.body) {
+            document.activeElement.blur?.();
+          }
           e.preventDefault();
           e.stopPropagation();
           state.selectedLaneId = laneObj.lane_id;
           state.selectedAutoRef = { trackId: activeTr.id, autoId: auto.auto_id };
           state.selectedClipRef = null;
+          if (auto.curve_node_id) {
+            selectEntity(auto.curve_node_id, { keepTrackSelection: true, keepClipRef: true });
+          }
           state.dragClip = {
             kind: "auto",
             trackId: activeTr.id,
@@ -2108,7 +2733,7 @@
       row.appendChild(hdr);
       row.appendChild(lane);
       canvas.appendChild(row);
-    }
+    });
 
     updateTracksPlayheadDom();
     renderClipInspectorBar();
@@ -2253,6 +2878,8 @@
         warnings: res.warnings || [],
         unmapped: res.unmapped_channels || [],
       };
+      state.selectedRealizationId = res.node.id;
+      state.selectedNodeId = res.node.id;
       applyServerState(res.state);
       const hitTxt = res.cache_hit ? " (cache hit!)" : "";
       const warnTxt = res.unmapped_channels?.length ? ` · ⚠ unmapped: ${res.unmapped_channels.join(", ")}` : "";
@@ -2324,6 +2951,8 @@
     showToast("Bouncing track to 48 kHz WAV clip…");
     try {
       const res = await api("POST", "/api/commands/bounce-track", { track_id: tid });
+      state.selectedRealizationId = res.node.id;
+      state.selectedNodeId = res.node.id;
       applyServerState(res.state);
       const hitTxt = res.cache_hit ? " (idempotent cache hit!)" : "";
       showToast(`Bounced ${res.node.label || res.node.id}${hitTxt} — now available in Clips, Graph & Mixer!`, 4000);
@@ -2474,7 +3103,7 @@
 
       el.addEventListener("mousedown", (e) => {
         if (e.target.closest("[data-refresh-stale]")) return;
-        state.selectedNodeId = n.id;
+        selectEntity(n.id);
         renderInspector();
         document.querySelectorAll(".dag-node").forEach((d) => d.classList.toggle("selected", d.dataset.nodeId === n.id));
         state.dragGraph = {
@@ -2534,7 +3163,7 @@
       return;
     }
 
-    titleEl.textContent = node.label || node.id;
+    titleEl.textContent = nodeDisplayName(node);
     kindEl.textContent = node.kind;
     const voices = nodesByKind("voice");
 
@@ -2569,7 +3198,7 @@
     const delLabel = downCount > 0 ? `🗑 Delete (+${downCount} downstream)` : "🗑 Delete Node";
     actions.push(`<button class="btn btn-sm btn-danger" id="inspBtnDelete">${delLabel}</button>`);
     if (node.kind === "realization" && node.is_derived) {
-      const opts = voices.map((v) => `<option value="${v.id}">${v.payload.name}</option>`).join("");
+      const opts = voices.map((v) => `<option value="${v.id}">${voiceDisplayName(v)}</option>`).join("");
       actions.push(`
         <div style="display:flex;gap:6px;width:100%;margin-top:6px">
           <select id="inspForkVoice" style="flex:1">${opts}</select>
@@ -2631,8 +3260,9 @@
     });
     document.getElementById("inspBtnThaw")?.addEventListener("click", async () => {
       const res = await api("POST", `/api/nodes/${encodeURIComponent(node.id)}/thaw`, {});
-      state.selectedNodeId = res.node.id;
       applyServerState(res.state);
+      selectEntity(res.node.id);
+      renderAll();
       showToast(`Thawed editable copy: ${res.node.id}`);
     });
     document.getElementById("inspBtnDetach")?.addEventListener("click", async () => {
@@ -2647,8 +3277,9 @@
         voice_id: voiceId,
         engine_id: "guide_synth",
       });
-      state.selectedNodeId = res.node.id;
       applyServerState(res.state);
+      selectEntity(res.node.id);
+      renderAll();
       showToast(`Forked sibling realization: ${res.node.id}`);
     });
     document.getElementById("inspBtnBindTag")?.addEventListener("click", async () => {
@@ -2902,8 +3533,9 @@
       strip.className = `strip ${ch.id === state.selectedChannelId ? "selected" : ""} ${isSubBoard ? "master" : ""}`;
       strip.innerHTML = `
         <div class="strip-title">
-          <span>${ch.name || p.name}${isSubBoard ? " ◫" : ""}</span>
-          <span class="muted" style="font-size:11px">${gainVal.toFixed(1)} dB</span>
+          <input type="text" class="strip-name-input" value="${(ch.name || p.name || "").replace(/"/g, "&quot;")}" placeholder="Channel name…" title="Rename channel (zero-stale, undoable)" />
+          <span class="strip-db-readout muted" style="font-size:11px;flex-shrink:0">${gainVal.toFixed(1)} dB</span>
+          <button type="button" class="icon-btn strip-del-btn" title="${isSubBoard ? "Remove submix from this MixBoard" : "Delete channel (Ctrl+Z undoable)"}">${isSubBoard ? "×" : "🗑"}</button>
         </div>
         ${isSubBoard ? `<div class="muted" style="font-size:11px">Submix MixBoard (${(p.channel_ids || []).length} ch)</div>` : `
           <div class="strip-key-row" title="Track clips with → ${chKey} route automatically into this strip">
@@ -2935,8 +3567,58 @@
 
       strip.addEventListener("click", (e) => {
         if (["SELECT", "INPUT", "BUTTON", "SUMMARY"].includes(e.target.tagName)) return;
-        state.selectedChannelId = ch.id;
+        selectEntity(ch.id);
         renderMixer();
+      });
+      const stripNameInp = strip.querySelector(".strip-name-input");
+      stripNameInp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          stripNameInp.blur();
+        }
+      });
+      stripNameInp.addEventListener("change", async (e) => {
+        const nextName = e.target.value.trim();
+        const curName = ch.name || p.name || "";
+        if (!nextName) {
+          e.target.value = curName;
+          showToast("Channel name cannot be empty");
+          return;
+        }
+        if (nextName === curName) return;
+        try {
+          await flushAllPendingSaves();
+          const res = await api("PATCH", `/api/nodes/${encodeURIComponent(ch.id)}/name`, { name: nextName });
+          applyServerState(res.state);
+          showToast(`Renamed channel to "${nextName}"`);
+        } catch (err) {
+          e.target.value = curName;
+          showToast(err.message, 4500);
+        }
+      });
+      strip.querySelector(".strip-del-btn").addEventListener("click", async (e) => {
+        e.stopPropagation();
+        e.currentTarget.blur();
+        await flushAllPendingSaves();
+        if (isSubBoard && activeBoard && activeBoard.is_editable) {
+          const bp = structuredClone(activeBoard.payload);
+          bp.channel_ids = (bp.channel_ids || []).filter((cid) => cid !== ch.id);
+          const res = await api("PUT", `/api/nodes/${encodeURIComponent(activeBoard.id)}`, { payload: bp });
+          if (state.selectedChannelId === ch.id) state.selectedChannelId = activeBoard.id;
+          applyServerState(res.state);
+          showToast(`Removed submix "${ch.name || p.name}" from ${activeBoard.name || activeBoard.payload.name}`);
+          return;
+        }
+        try {
+          const res = await api("POST", "/api/commands/delete-channel", { channel_id: ch.id });
+          const delSet = new Set(res.deleted_ids || [ch.id]);
+          if (delSet.has(state.selectedChannelId)) state.selectedChannelId = activeBoard?.id || null;
+          if (delSet.has(state.selectedNodeId)) state.selectedNodeId = activeBoard?.id || null;
+          applyServerState(res.state);
+          showToast(`Deleted channel "${ch.name || p.name}" — press Ctrl+Z to undo`);
+        } catch (err) {
+          showToast(`Delete channel failed: ${err.message}`, 4500);
+        }
       });
       strip.querySelector(".strip-ch-key")?.addEventListener("change", (e) => {
         const clean = e.target.value.trim().toLowerCase().replace(/\s+/g, "_");
@@ -2989,8 +3671,8 @@
       mStrip.className = `strip master ${activeBoard.id === state.selectedChannelId ? "selected" : ""}`;
       mStrip.innerHTML = `
         <div class="strip-title">
-          <span>${activeBoard.name || activeBoard.payload.name}</span>
-          <span class="badge badge-tag">${activeBoard.tags?.includes("project.master") ? "#master" : "Board"}</span>
+          <input type="text" class="strip-name-input" value="${(activeBoard.name || activeBoard.payload.name || "").replace(/"/g, "&quot;")}" placeholder="Board name…" title="Rename MixBoard (zero-stale, undoable)" />
+          <span class="badge badge-tag" style="flex-shrink:0">${activeBoard.tags?.includes("project.master") ? "#master" : "Board"}</span>
         </div>
         <div class="muted" style="font-size:11px">Target: ${mLufs} LUFS · ${(activeBoard.payload.channel_ids || []).length} ch</div>
         <div class="meter-fader-row">
@@ -3005,8 +3687,33 @@
       `;
       mStrip.addEventListener("click", (e) => {
         if (["SELECT", "INPUT", "BUTTON"].includes(e.target.tagName)) return;
-        state.selectedChannelId = activeBoard.id;
+        selectEntity(activeBoard.id);
         renderMixer();
+      });
+      const mNameInp = mStrip.querySelector(".strip-name-input");
+      mNameInp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          mNameInp.blur();
+        }
+      });
+      mNameInp.addEventListener("change", async (e) => {
+        const nextName = e.target.value.trim();
+        const curName = activeBoard.name || activeBoard.payload.name || "";
+        if (!nextName) {
+          e.target.value = curName;
+          return;
+        }
+        if (nextName === curName) return;
+        try {
+          await flushAllPendingSaves();
+          const res = await api("PATCH", `/api/nodes/${encodeURIComponent(activeBoard.id)}/name`, { name: nextName });
+          applyServerState(res.state);
+          showToast(`Renamed MixBoard to "${nextName}"`);
+        } catch (err) {
+          e.target.value = curName;
+          showToast(err.message, 4500);
+        }
       });
       mStrip.querySelector("#masterFader").addEventListener("input", (e) => {
         const lbl = mStrip.querySelector("#masterGainDbLabel");
@@ -3178,19 +3885,54 @@
     const editingInTracks = opts.preserveFocus && isInteractiveFocus && document.getElementById("lens-tracks")?.contains(activeEl);
     const editingInComposer = opts.preserveFocus && isInteractiveFocus && document.getElementById("lens-composer")?.contains(activeEl);
 
-    if (state.activeLens === "composer" && !editingInComposer) renderComposerControls();
+    if (state.activeLens === "composer") {
+      if (!editingInComposer) renderComposerControls();
+      else drawPianoRoll();
+    }
     if (state.activeLens === "voices" && !editingInVoices) renderVoicesLens();
     if (state.activeLens === "tracks" && !editingInTracks) renderTracksLens();
     if (state.activeLens === "graph" && !editingInInspector) renderProvenanceGraph();
     if (state.activeLens === "mixer" && !editingInMixer) renderMixer();
   }
 
+  function scrollSelectedIntoViewForLens(lens) {
+    requestAnimationFrame(() => {
+      if (lens === "graph") {
+        const el = document.querySelector("#dagNodesLayer .dag-node.selected");
+        if (el) el.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
+      } else if (lens === "tracks") {
+        const el = document.querySelector("#clipPaletteList .palette-clip.selected");
+        if (el) el.scrollIntoView({ block: "nearest" });
+      } else if (lens === "voices") {
+        const el = document.querySelector("#voicesList .voice-item.selected");
+        if (el) el.scrollIntoView({ block: "nearest" });
+      } else if (lens === "composer" && state.phraseRendersOpen) {
+        const el = document.querySelector("#phraseRendersBody .phrase-render-row.selected");
+        if (el) el.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
   async function switchLens(lens) {
     await flushAllPendingSaves();
     state.activeLens = lens;
+    persistSelectionState();
     document.querySelectorAll(".lens-btn").forEach((b) => b.classList.toggle("active", b.dataset.lens === lens));
     document.querySelectorAll(".lens-panel").forEach((p) => p.classList.toggle("active", p.id === `lens-${lens}`));
     renderAll();
+    scrollSelectedIntoViewForLens(lens);
+  }
+
+  function primaryEngineForVoice(voice) {
+    const eid = voice?.payload?.engine_id;
+    return eid && eid !== "guide_synth" ? eid : "acestep";
+  }
+
+  function engineDisplayLabel(engineId) {
+    if (engineId === "finnish_svs") return "SVS 2.0";
+    if (engineId === "stem_synth") return "Stem Synth 2.0";
+    if (engineId === "acestep") return "ACE-Step";
+    return engineId || "ACE-Step";
   }
 
   async function runRender(engineId) {
@@ -3203,8 +3945,13 @@
     const guideBtn = document.getElementById("btnPreviewGuide");
     if (aceBtn) aceBtn.disabled = true;
     if (guideBtn) guideBtn.disabled = true;
-    if (engineId === "acestep" && aceBtn) aceBtn.textContent = "⏳ Rendering ACE-Step…";
-    showToast(engineId === "guide_synth" ? "Rendering instant guide preview…" : "Rendering with ACE-Step (cold load ~25s, warm ~5–15s on XPU)…", 6000);
+    if (engineId !== "guide_synth" && aceBtn) aceBtn.textContent = `⏳ Rendering ${engineDisplayLabel(engineId)}…`;
+    const toastMsg = engineId === "guide_synth"
+      ? "Rendering instant guide preview…"
+      : engineId === "finnish_svs"
+        ? "Rendering with Finnish SVS 2.0 (~1–2 s warm on XPU/CUDA)…"
+        : "Rendering with ACE-Step (cold load ~25s, warm ~5–15s on XPU)…";
+    showToast(toastMsg, 6000);
     try {
       const res = await api("POST", "/api/commands/render", {
         phrase_id: phrase.id,
@@ -3212,6 +3959,8 @@
         seed,
         engine_id: engineId,
       });
+      state.selectedRealizationId = res.node.id;
+      state.selectedNodeId = res.node.id;
       applyServerState(res.state);
       const hitTxt = res.cache_hit ? " (idempotent cache hit!)" : "";
       const warnTxt = res.warnings?.length ? ` · ⚠ ${res.warnings[0]}` : "";
@@ -3223,25 +3972,37 @@
     } finally {
       if (aceBtn) {
         aceBtn.disabled = false;
-        aceBtn.textContent = "✦ Render ACE-Step";
+        aceBtn.textContent = `✦ Render ${engineDisplayLabel(primaryEngineForVoice(getNode(state.selectedVoiceId)))}`;
       }
       if (guideBtn) guideBtn.disabled = false;
     }
   }
 
-  async function deleteSelectedGraphNode(node) {
+  async function deleteSelectedGraphNode(node, { confirmCascade = false } = {}) {
     if (!node) return;
     await flushAllPendingSaves();
-    const hasDown = (node.downstream || []).length > 0;
+    const downCount = (node.downstream || []).length;
+    const hasDown = downCount > 0;
+    if (confirmCascade && hasDown) {
+      const ok = window.confirm(
+        `Delete "${nodeDisplayName(node)}" and its ${downCount} derived node(s)? (Press Ctrl+Z to undo)`
+      );
+      if (!ok) return false;
+    }
     const url = `/api/nodes/${encodeURIComponent(node.id)}${hasDown ? "?cascade=true" : ""}`;
     try {
       const res = await api("DELETE", url);
-      state.selectedNodeId = null;
+      const deletedSet = new Set(res.deleted_ids || [node.id]);
+      if (deletedSet.has(state.selectedNodeId)) state.selectedNodeId = null;
+      if (deletedSet.has(state.selectedRealizationId)) state.selectedRealizationId = null;
+      if (deletedSet.has(state.selectedPhraseId)) state.selectedPhraseId = null;
       applyServerState(res.state);
       const count = res.deleted_ids?.length || 1;
       showToast(`Deleted ${count} node(s) — press Ctrl+Z to undo`);
+      return true;
     } catch (err) {
       showToast(`Delete failed: ${err.message}`, 4500);
+      return false;
     }
   }
 
@@ -3329,11 +4090,65 @@
 
     document.getElementById("composerPhraseSelect").addEventListener("change", async (e) => {
       await flushAllPendingSaves();
-      state.selectedPhraseId = e.target.value;
+      selectEntity(e.target.value);
       renderComposerControls();
     });
+    const commitComposerPhraseRename = async () => {
+      const phrase = getNode(state.selectedPhraseId);
+      const inp = document.getElementById("composerPhraseNameInput");
+      if (!phrase || !inp) return;
+      const newName = inp.value.trim();
+      const curName = phraseDisplayName(phrase);
+      if (!newName) {
+        inp.value = curName;
+        showToast("Phrase name cannot be empty");
+        return;
+      }
+      if (newName === curName) return;
+      try {
+        await flushAllPendingSaves();
+        const res = await api("PATCH", `/api/nodes/${encodeURIComponent(phrase.id)}/name`, { name: newName });
+        applyServerState(res.state);
+        showToast(`Renamed phrase to "${newName}"`);
+      } catch (err) {
+        inp.value = curName;
+        showToast(err.message, 4500);
+      }
+    };
+    document.getElementById("composerPhraseNameInput").addEventListener("change", commitComposerPhraseRename);
+    document.getElementById("composerPhraseNameInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.target.blur();
+      }
+    });
+    document.getElementById("btnDeletePhrase").addEventListener("click", async () => {
+      const phrase = getNode(state.selectedPhraseId);
+      if (!phrase) return;
+      await deleteSelectedGraphNode(phrase, { confirmCascade: true });
+    });
+
+    const togglePhraseRendersDrawer = () => {
+      state.phraseRendersOpen = !state.phraseRendersOpen;
+      persistSelectionState();
+      renderPhraseRendersDrawer();
+      if (state.phraseRendersOpen) scrollSelectedIntoViewForLens("composer");
+    };
+    const toggleBarEl = document.getElementById("phraseRendersToggleBar");
+    toggleBarEl.addEventListener("click", () => {
+      toggleBarEl.blur();
+      togglePhraseRendersDrawer();
+    });
+    toggleBarEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        togglePhraseRendersDrawer();
+      }
+    });
+
     document.getElementById("composerVoiceSelect").addEventListener("change", (e) => {
-      state.selectedVoiceId = e.target.value;
+      selectEntity(e.target.value);
       renderComposerControls();
     });
     document.getElementById("composerLyrics").addEventListener("input", (e) => {
@@ -3361,7 +4176,7 @@
         const created = await api("POST", "/api/nodes", {
           kind: "text",
           name: "",
-          label: `${phrase.payload.name} Lyrics`,
+          label: `${phraseDisplayName(phrase)} Lyrics`,
           payload: { value: phrase.payload.lyrics_text || "", language: phrase.payload.language || "fi", role: "lyrics" },
         });
         lyrId = created.node.id;
@@ -3403,6 +4218,8 @@
         payload: { name: `Phrase ${n}`, length_bars: 4, notes: [], lyrics_text: "", lyrics_node_id: lyr.node.id, language: "fi" },
       });
       state.selectedPhraseId = res.node.id;
+      state.selectedNodeId = res.node.id;
+      state.selectedRealizationId = null;
       applyServerState(res.state);
     });
     document.getElementById("btnDetectKey").addEventListener("click", async () => {
@@ -3423,6 +4240,8 @@
       if (!state.selectedPhraseId) return;
       const res = await api("POST", `/api/nodes/${encodeURIComponent(state.selectedPhraseId)}/thaw`, {});
       state.selectedPhraseId = res.node.id;
+      state.selectedNodeId = res.node.id;
+      state.selectedRealizationId = null;
       applyServerState(res.state);
       showToast(`Thawed editable phrase: ${res.node.id}`);
     });
@@ -3436,7 +4255,7 @@
 
     document.getElementById("btnPlayMelody").addEventListener("click", toggleComposerMelody);
     document.getElementById("btnPreviewGuide").addEventListener("click", () => runRender("guide_synth"));
-    document.getElementById("btnRenderAceStep").addEventListener("click", () => runRender("acestep"));
+    document.getElementById("btnRenderAceStep").addEventListener("click", () => runRender(primaryEngineForVoice(getNode(state.selectedVoiceId))));
 
     document.getElementById("btnNewInstrumentVoice").addEventListener("click", async () => {
       await flushAllPendingSaves();
@@ -3448,6 +4267,7 @@
         model_ref: "stage2_xl_super",
       });
       state.selectedVoiceId = res.node.id;
+      state.selectedNodeId = res.node.id;
       applyServerState(res.state);
       showToast(`Created instrument: ${res.node.name}`);
     });
@@ -3461,16 +4281,14 @@
         model_ref: "stage5_fi_vocal_xl",
       });
       state.selectedVoiceId = res.node.id;
+      state.selectedNodeId = res.node.id;
       applyServerState(res.state);
       showToast(`Created vocal: ${res.node.name}`);
     });
 
     document.getElementById("tracksActiveSelect").addEventListener("change", async (e) => {
       await flushAllPendingSaves();
-      state.selectedTrackId = e.target.value;
-      state.selectedLaneId = null;
-      state.selectedClipRef = null;
-      state.selectedAutoRef = null;
+      selectEntity(e.target.value);
       renderTracksLens();
     });
     document.getElementById("btnToggleTrackActive").addEventListener("click", async () => {
@@ -3497,6 +4315,7 @@
         },
       });
       state.selectedTrackId = res.node.id;
+      state.selectedNodeId = res.node.id;
       state.selectedLaneId = "lane_1";
       applyServerState(res.state);
       showToast(`Created ${tName.trim()}`);
@@ -3579,18 +4398,20 @@
         };
         const d = defaults[kind];
         const res = await api("POST", "/api/nodes", { kind, name: d.name, label: d.label, payload: d.payload });
-        state.selectedNodeId = res.node.id;
         applyServerState(res.state);
+        selectEntity(res.node.id);
+        renderAll();
         showToast(`Created ${kind} node: ${res.node.id}`);
       });
     });
 
     document.getElementById("mixerBoardSelect").addEventListener("change", (e) => {
-      state.selectedBoardId = e.target.value;
+      selectEntity(e.target.value);
       renderMixer();
     });
     document.getElementById("mixerTrackSelect").addEventListener("change", (e) => {
       state.selectedTrackId = e.target.value;
+      persistSelectionState();
       renderMixer();
     });
     document.getElementById("btnMixerRenderArrangement").addEventListener("click", () => {
@@ -3607,6 +4428,8 @@
         payload: { name: bName.trim(), channel_ids: [], sends: [] },
       });
       state.selectedBoardId = res.node.id;
+      state.selectedChannelId = res.node.id;
+      state.selectedNodeId = res.node.id;
       applyServerState(res.state);
       showToast(`Created MixBoard: ${bName.trim()}`);
     });
@@ -3617,6 +4440,7 @@
         name: `Channel ${idx}`,
       });
       state.selectedChannelId = res.node.id;
+      state.selectedNodeId = res.node.id;
       applyServerState(res.state);
     });
     document.getElementById("btnNameFxChain").addEventListener("click", () => {
@@ -3691,6 +4515,8 @@
           source_realization_id: srcId,
           fx_chain_id: fxId,
         });
+        state.selectedRealizationId = res.node.id;
+        state.selectedNodeId = res.node.id;
         applyServerState(res.state);
         showToast(`Rendered FX clip: ${res.node.id} (+${res.node.payload.tail_sec}s tail)`);
       } catch (err) {

@@ -6,6 +6,7 @@ directly over `core.ProvenanceGraph`, `engine.AudioBlobStore`, and `engine.Studi
 """
 from __future__ import annotations
 
+import base64
 import json
 import mimetypes
 import re
@@ -37,10 +38,67 @@ from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.protocol import AudioEngine, GuideSynthEngine
 from engine.registry import list_available_adapters
 from engine.runner import StudioRunner
+from engine.stem_engine import StemSynthEngine
+from engine.stem_planner import STEM_INSTRUMENTS
 from engine.store import AudioBlobStore
+from engine.svs_engine import FinnishSVSEngine, default_svs_search_roots
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _SHA_WAV_RE = re.compile(r"^/api/audio/([0-9a-f]{64})\.wav$")
+_VOICE_LIB_AUDIO_RE = re.compile(r"^/api/voice-library/audio/([A-Za-z0-9_.\-]+)$")
+
+
+def _voice_library_dir() -> Path:
+    for root in default_svs_search_roots():
+        vd = root / "voices"
+        if vd.is_dir():
+            return vd
+    return Path(__file__).resolve().parent.parent / "models" / "voices"
+
+
+def _load_voice_library() -> list[dict[str, Any]]:
+    """Return curated local zero-shot artist reference clips from `models/voices/`."""
+    vdir = _voice_library_dir()
+    out: list[dict[str, Any]] = []
+    seen_files: set[str] = set()
+    manifest_p = vdir / "manifest.json"
+    if manifest_p.is_file():
+        try:
+            items = json.loads(manifest_p.read_text(encoding="utf-8"))
+            if isinstance(items, list):
+                for item in items:
+                    fn = str(item.get("file", "")).strip()
+                    fp = vdir / fn
+                    if fn and fp.is_file():
+                        seen_files.add(fn)
+                        out.append(
+                            {
+                                "id": str(item.get("id", fp.stem)),
+                                "label": str(item.get("label", fp.stem)),
+                                "file": fn,
+                                "path": str(fp.resolve()),
+                                "preview_url": f"/api/voice-library/audio/{fn}",
+                                "role": str(item.get("role", "vocal")),
+                                "source": str(item.get("source", "local")),
+                            }
+                        )
+        except Exception:
+            pass
+    if vdir.is_dir():
+        for fp in sorted(vdir.iterdir()):
+            if fp.is_file() and fp.suffix.lower() in (".flac", ".wav") and fp.name not in seen_files:
+                out.append(
+                    {
+                        "id": fp.stem,
+                        "label": fp.stem.replace("_", " ").title(),
+                        "file": fp.name,
+                        "path": str(fp.resolve()),
+                        "preview_url": f"/api/voice-library/audio/{fp.name}",
+                        "role": "vocal",
+                        "source": "local",
+                    }
+                )
+    return out
 
 
 def default_channel_fx() -> list[dict[str, Any]]:
@@ -318,7 +376,12 @@ class StudioApp:
         self.graph_path = self.project_dir / "studio.json"
         self.blob_store = AudioBlobStore(self.project_dir / "audio")
 
-        eng_map: dict[str, AudioEngine] = {"guide_synth": GuideSynthEngine(), "acestep": AceStepEngine()}
+        eng_map: dict[str, AudioEngine] = {
+            "guide_synth": GuideSynthEngine(),
+            "acestep": AceStepEngine(),
+            "finnish_svs": FinnishSVSEngine(),
+            "stem_synth": StemSynthEngine(),
+        }
         if engines:
             eng_map.update(engines)
         self.runner = StudioRunner(self.blob_store, engines=eng_map)
@@ -413,6 +476,8 @@ class StudioApp:
                 "kinds": list(self.graph.registry.list_kinds()),
                 "engines": sorted(self.runner._engines.keys()),
                 "adapters": adapters,
+                "voice_library": _load_voice_library(),
+                "stem_instruments": list(STEM_INSTRUMENTS),
                 "fx_presets": FX_ROLE_PRESETS,
                 "track_routing": track_routing,
                 "board_channels": board_channels,
@@ -752,6 +817,88 @@ class StudioApp:
             self._save()
             return {"node": self._serialize_node(ch), "state": self.get_state()}
 
+    def command_delete_channel(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Atomically detach & delete a `mix_channel` (cleaning board `channel_ids`, `sends`, and sidechain refs)."""
+        with self._lock:
+            ch_id = str(body["channel_id"])
+            ch = self.graph.get(ch_id)
+            if ch.kind != "mix_channel":
+                raise TypeError(f"Expected `mix_channel` node, got `{ch.kind}` ({ch_id})")
+
+            undo_depth = len(self.graph._undo_stack)
+            orphan_send_lvl_ids: list[str] = []
+
+            # 1. Detach from all mix_boards' channel_ids and sends
+            for bd in list(self.graph.nodes(kind="mix_board")):
+                if not bd.is_editable:
+                    continue
+                bp = bd.payload_copy()
+                changed = False
+                cids = list(bp.get("channel_ids") or ())
+                if ch_id in cids:
+                    bp["channel_ids"] = [c for c in cids if c != ch_id]
+                    changed = True
+                raw_sends = bp.get("sends")
+                if isinstance(raw_sends, list):
+                    kept = []
+                    for s in raw_sends:
+                        if s.get("target_channel_id") == ch_id:
+                            changed = True
+                            if s.get("level_node_id"):
+                                orphan_send_lvl_ids.append(str(s["level_node_id"]))
+                        else:
+                            kept.append(s)
+                    if changed:
+                        bp["sends"] = kept
+                if changed:
+                    self.graph.update_node(bd.id, bp)
+
+            # 2. Remove sends targeting this channel from all other mix_channels
+            for other in list(self.graph.nodes(kind="mix_channel")):
+                if other.id == ch_id or not other.is_editable:
+                    continue
+                raw_sends = other.payload.get("sends")
+                if not isinstance(raw_sends, list):
+                    continue
+                if any(s.get("target_channel_id") == ch_id for s in raw_sends):
+                    op = other.payload_copy()
+                    kept = []
+                    for s in op["sends"]:
+                        if s.get("target_channel_id") == ch_id:
+                            if s.get("level_node_id"):
+                                orphan_send_lvl_ids.append(str(s["level_node_id"]))
+                        else:
+                            kept.append(s)
+                    op["sends"] = kept
+                    self.graph.update_node(other.id, op)
+
+            # 3. Clear any fx_chain sidechain references pointing to this channel
+            for fx in list(self.graph.nodes(kind="fx_chain")):
+                if not fx.is_editable:
+                    continue
+                mods = fx.payload.get("modules") or []
+                if any(m.get("sidechain_node_id") == ch_id for m in mods):
+                    fp = fx.payload_copy()
+                    for m in fp["modules"]:
+                        if m.get("sidechain_node_id") == ch_id:
+                            m.pop("sidechain_node_id", None)
+                    self.graph.update_node(fx.id, fp)
+
+            # 4. Delete the channel node itself (and any orphaned private send level nodes)
+            deleted_ids = list(self.graph.delete_node(ch_id, cascade=True))
+            for lvl_id in orphan_send_lvl_ids:
+                if lvl_id in self.graph:
+                    ln = self.graph.get(lvl_id)
+                    if not ln.is_named and not self.graph.owner_ids(lvl_id) and not self.graph.tags_for_node(lvl_id):
+                        deleted_ids.extend(self.graph.delete_node(lvl_id))
+
+            # Collapse intermediate undo frames so one Ctrl+Z restores the channel + board/send wiring atomically
+            if len(self.graph._undo_stack) > undo_depth + 1:
+                del self.graph._undo_stack[undo_depth + 1 :]
+
+            self._save()
+            return {"deleted_ids": deleted_ids, "state": self.get_state()}
+
     def command_apply_fx(self, body: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             ex = self.runner.apply_fx_chain(
@@ -1019,6 +1166,22 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                 if m_wav:
                     self._serve_audio(m_wav.group(1))
                     return
+                m_vlib = _VOICE_LIB_AUDIO_RE.match(path)
+                if m_vlib:
+                    fn = Path(m_vlib.group(1)).name
+                    fp = _voice_library_dir() / fn
+                    if not fp.is_file():
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Voice reference {fn} not found"})
+                        return
+                    data = fp.read_bytes()
+                    ctype = "audio/flac" if fp.suffix.lower() == ".flac" else "audio/wav"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if path in ("/", "/index.html"):
                     self._serve_static("index.html")
                     return
@@ -1050,6 +1213,36 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/analyze/finnish":
                     self._send_json(HTTPStatus.OK, app.analyze_finnish(body))
                     return
+                if path == "/api/voice-library/upload":
+                    fn_raw = str(body.get("filename", "")).strip()
+                    b64 = str(body.get("data_base64", "")).strip()
+                    if not fn_raw or not b64:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing filename or data_base64"})
+                        return
+                    ext = Path(fn_raw).suffix.lower()
+                    if ext not in (".wav", ".flac"):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Only .wav and .flac voice references are supported"})
+                        return
+                    safe_stem = re.sub(r"[^A-Za-z0-9_\-]+", "_", Path(fn_raw).stem).strip("_") or "custom_voice"
+                    raw_bytes = base64.b64decode(b64, validate=True)
+                    if len(raw_bytes) > 25 * 1024 * 1024:
+                        self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Voice sample exceeds 25 MB limit"})
+                        return
+                    vdir = _voice_library_dir()
+                    vdir.mkdir(parents=True, exist_ok=True)
+                    dest = vdir / f"{safe_stem}{ext}"
+                    dest.write_bytes(raw_bytes)
+                    item = {
+                        "id": dest.stem,
+                        "label": dest.stem.replace("_", " ").title(),
+                        "file": dest.name,
+                        "path": str(dest.resolve()),
+                        "preview_url": f"/api/voice-library/audio/{dest.name}",
+                        "role": "vocal",
+                        "source": "local",
+                    }
+                    self._send_json(HTTPStatus.CREATED, {"voice": item, "state": app.get_state()})
+                    return
                 if path == "/api/commands/detect-key":
                     self._send_json(HTTPStatus.OK, app.command_detect_key(body))
                     return
@@ -1070,6 +1263,9 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                     return
                 if path == "/api/commands/create-channel":
                     self._send_json(HTTPStatus.CREATED, app.command_create_channel(body))
+                    return
+                if path == "/api/commands/delete-channel":
+                    self._send_json(HTTPStatus.OK, app.command_delete_channel(body))
                     return
                 if path == "/api/commands/apply-fx":
                     self._send_json(HTTPStatus.OK, app.command_apply_fx(body))

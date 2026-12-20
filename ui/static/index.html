@@ -50,7 +50,9 @@
           <label>Phrase
             <select id="composerPhraseSelect"></select>
           </label>
+          <input type="text" id="composerPhraseNameInput" placeholder="Phrase name…" title="Rename selected phrase (zero-stale, undoable)" style="width:165px" />
           <button class="btn btn-sm" id="btnNewPhrase">+ Phrase</button>
+          <button class="btn btn-sm btn-danger" id="btnDeletePhrase" title="Delete selected phrase (Ctrl+Z undoable)">🗑 Delete</button>
           <button class="btn btn-sm" id="btnDetectKey" title="Detect key from melody and bind #project.key">Detect Key → #key</button>
           <span class="badge badge-warn hidden" id="composerImmutableBanner">
             Immutable Derived · <button class="link-btn" id="btnComposerThaw">Thaw Editable Copy</button>
@@ -93,7 +95,7 @@
             </div>
           </div>
           <div class="canvas-wrap">
-            <canvas id="pianoRollCanvas" width="960" height="420"></canvas>
+            <canvas id="pianoRollCanvas" width="960" height="420" tabindex="-1"></canvas>
           </div>
           <div class="render-result-bar" id="renderResultBar">
             <span class="muted">No realization selected yet — click <strong>Preview Guide</strong> or <strong>Render ACE-Step</strong>.</span>
@@ -120,6 +122,21 @@
           </div>
           <div class="voice-card" id="activeVoiceSummary"></div>
         </aside>
+      </div>
+
+      <div class="phrase-renders-drawer" id="phraseRendersDrawer">
+        <div class="phrase-renders-bar" id="phraseRendersToggleBar" role="button" tabindex="0" aria-expanded="false" aria-controls="phraseRendersBody">
+          <div class="subbar-group">
+            <span class="drawer-chevron" id="phraseRendersChevron">▸</span>
+            <strong id="phraseRendersTitle">Phrase Renders</strong>
+            <span class="badge badge-muted" id="phraseRendersCount">0</span>
+            <span class="badge badge-err hidden" id="phraseRendersStaleBadge">0 stale</span>
+          </div>
+          <div class="subbar-group">
+            <span class="muted" id="phraseRendersSummary">Click to show all renders for this phrase</span>
+          </div>
+        </div>
+        <div class="phrase-renders-body hidden" id="phraseRendersBody"></div>
       </div>
     </section>
 
