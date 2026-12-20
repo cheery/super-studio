@@ -8,6 +8,36 @@
 
 ## Fixed
 
+### BUG-017: Voices lens reads nonexistent `state.serverState` (hiding all studio/custom singers), Piano Roll cuts off at `C3` (`minPitch=48`), and `editingInComposer` skips `drawPianoRoll()`
+- **Status:** fixed (2026-12-20)
+- **Symptom:** During real UI composing (`/tmp/oma-biisi`), the user could not select their baritone voice (`henri_vocal.wav`), the Piano Roll did not go low enough for baritone/bass notes (`< C3`), and the Piano Roll stayed stale/blank after changing phrase/bars until clicking the canvas.
+- **Root cause:** Three UI defects in `ui/static/app.js`: (1) `renderVoicesLens()` read `state.serverState?.voice_library` / `stem_instruments` instead of `state.data`, so the Studio Singer Reference dropdown was always empty; (2) `state.pianoRoll.minPitch` was hardcoded to `48` (`C3`), excluding baritone (`B2`) and bass/cello (`C2..B2`) notes; (3) `renderAll()` skipped `renderComposerControls()` (and thus `drawPianoRoll()`) whenever any input/select inside `#lens-composer` had focus, leaving the canvas un-redrawn until clicked. Fixed all three: switched to `state.data`, expanded Piano Roll range to `C2..E6` (`36..88`), and always invoke `drawPianoRoll()` inside `renderAll()` when `activeLens === "composer"`.
+- **Verification:** Verified `node --check ui/static/app.js` OK, `pytest -q tests/test_studio_ui_api.py` (`11 passed`), and `tools/gate.py` 7/7 + `--self-test` green.
+
+### BUG-016: `svs_worker.py` and `stem_worker.py` only attenuate `reference_audio_path` when `peak > 0.95` instead of peak-normalizing quiet recordings to training level (`0.89`)
+- **Status:** fixed (2026-12-20)
+- **Symptom:** Zero-shot cloning from quiet user/studio mic recordings (`henri_vocal.wav` at `peak=0.260`, `human_alto_en.wav` at `peak=0.075`, `human_soprano_de.wav` at `peak=0.058`) shifted `ref_mel` down by `-1.23` to `-2.73` log-mel units below the training distribution (`peak=0.89`), causing `ZeroShotTimbreEncoder` to synthesize muffled, low-articulation vocals.
+- **Root cause:** Both `engine/svs_worker.py` and `engine/stem_worker.py` only attenuated reference clips when `pk_r > 0.95`, leaving quiet clips un-normalized while all training clips in `fi_svs_v1`, `gtsinger_v2`, and `stem_v1` are peak-normalized to `0.89` (`-1 dBFS`). Extracted shared `prepare_reference_mono()` in `engine/audio_io.py` that converts to mono at `target_sr`, caps length, and peak-normalizes any non-silent clip (`peak > 1e-4`) to `0.89`, and wired both workers to call it (plus `local_files_only=True` fast-path for cached BigVGAN).
+- **Verification:** Added `test_bug016_prepare_reference_mono_peak_normalizes_quiet_and_loud_refs` in `tests/test_svs_engine.py`, verified full `pytest -q tests` + `tools/gate.py` 7/7 + `--self-test` green, and ear-verified A/B vocal renders on `henri_vocal.wav` (`/tmp/henri-clarity-ab/`).
+
+### BUG-015: `core/kinds.py:_normalize_voice` silently strips `reference_audio_path` and `StudioRunner._resolve_timbre_ref_path` never reads it
+- **Status:** fixed (2026-12-20)
+- **Symptom:** Setting `reference_audio_path` on a `voice` node (for zero-shot SVS 2.0 singer cloning or Stem Synth timbre cloning) silently dropped the field on `update_node()` / `save_json()`, causing renders to fall back to `null_timbre` instead of cloning the selected artist clip.
+- **Root cause:** `_normalize_voice` in `core/kinds.py` only whitelisted `timbre_ref_sha` and `timbre_ref_node_id`, omitting `reference_audio_path`; likewise `StudioRunner._resolve_timbre_ref_path` in `engine/runner.py` never checked `voice.payload["reference_audio_path"]`. Added canonical `reference_audio_path` preservation in `_normalize_voice` and file-path resolution in `_resolve_timbre_ref_path`.
+- **Verification:** Added `test_bug015_voice_reference_audio_path_persists_and_resolves` in `tests/test_svs_engine.py`, `node --check ui/static/app.js` OK, `pytest -q tests` green, and `tools/gate.py` 7/7 + `--self-test` green.
+
+### BUG-014: `svs_planner.plan_phrase_frames` crushes onset consonants down to 12–23 ms (1–2 frames) whenever the preceding syllable ends in a coda consonant
+- **Status:** fixed (2026-12-20)
+- **Symptom:** Step 10k/15k SVS benchmark evals dropped every post-coda consonant (`Mus[t]aa`, `Täh[t]i`, `kuusen [l]at[v]assa`, `ul[k]ona`, `[p]el[k]kää`, `Ka[t]karapukon[s]ertto`, `[k]aikuu`, `[p]äässä`), stalling Whisper CER at ~22% despite 96.7% exact pitch fidelity.
+- **Root cause:** When a syllable had an onset consonant immediately following a previous syllable's coda consonant, `plan_phrase_frames()` in `engine/svs_planner.py` failed to trim the previous short coda, snapped `onset_actual_start = prev_end_sec == nt.start_sec`, and computed `onset_actual_end = max(onset_actual_start + 0.015, nt.start_sec)`, crushing post-coda onsets down to `12–23 ms` (1–2 BigVGAN frames). Fixed by distinguishing rest/open-vowel anticipation from post-coda onset placement: after a coda consonant, the onset starts cleanly at `prev_end_sec` and preserves its full realistic duration (`55–70 ms` short, `115 ms` geminate) into the start of the current note without overwriting the coda.
+- **Verification:** Added `test_bug014_coda_followed_by_onset_never_crushes_consonants` in `tests/test_svs_planner.py` (`15 passed`), verified *Musta Joulu* (`t: 23ms→70ms`, `t: 12ms→58ms`, `l: 23ms→70ms`) & *Katkarapukonsertto* (`k: 23ms→70ms`, `s: 12ms→70ms`, `k: 12ms→58ms`), and `tools/gate.py` 7/7 + `--self-test` green.
+
+### BUG-013: Clicking the Piano Roll does not blur previously focused menus/inputs, so pressing Space activates dropdowns/buttons instead of playing the melody
+- **Status:** fixed (2026-12-20)
+- **Symptom:** After using any `<select>` dropdown, `<input>`, or button in Composer and then clicking the Piano Roll canvas, pressing `Space` opened/activated the previously focused menu or button instead of playing the melody.
+- **Root cause:** `#pianoRollCanvas`'s `mousedown` handler called `e.preventDefault()` (to block browser drag selection from `BUG-004`), which also suppresses the browser's default focus change on click, leaving `document.activeElement` stuck on the previously focused `<select>`/`<input>`/`<button>` (and `<canvas>` lacked `tabindex="-1"`). Added `tabindex="-1"` to `#pianoRollCanvas` (`outline: none` in CSS), added `focusPianoRoll()` (explicitly blurring `document.activeElement` and focusing the canvas with `{ preventScroll: true }`) on both `mousedown` and `contextmenu` of the canvas and its `.canvas-wrap` container, added matching blur guards on Tracks timeline clip/automation `mousedown`, and prevented `#phraseRendersToggleBar` mouse clicks / `Space` keydown from retaining or leaking focus.
+- **Verification:** `node --check ui/static/app.js` OK, `tests/test_studio_ui_api.py` (`75 passed`), and `tools/gate.py` 7/7 green.
+
 ### BUG-012: Dragging a fader, pan, send, or FX slider drops grip mid-drag after ~140 ms
 - **Status:** fixed (2026-12-19)
 - **Symptom:** Holding and dragging any slider/fader (`<input type="range">`) in Mixer or FX Rack spontaneously releases the drag after ~140 ms.

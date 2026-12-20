@@ -4,21 +4,43 @@
 
 ## Now (WIP Limit: 1)
 
-### WRK-005: [Modal — Month 2] Finnish Forced Alignment + Stage 5 Distillation Dataset
-- **Because:** Training a lightweight ~80M SVS model requires phoneme-level timestamps and clean Finnish singing pairs; we already hold 6,920 high-bandwidth Finnish clips + 48 kHz GTSinger on Modal volume `daw-instrument-vol`.
-- **Postcondition:** Modular Modal scripts (`engine/training/`) align `/vol/finnish_vocal_hq` to IPA + F0 and optionally generate 500–1,500 CER<2% / `oct_fold`>0.90 distilled 48 kHz Finnish singing clips on `daw-instrument-vol`.
+*(Queue open — ready for `WRK-007-full` next month or UI/songwriting polish.)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
-### WRK-006: [Modal — Month 2] Lightweight Finnish Flow-Matching SVS (~50–100M) + Zero-Shot SVC
-- **Because:** ACE-Step 4B XL takes 15–25 s/clip and still guesses syllable alignment implicitly; a dedicated ~80M IPA+F0 SVS + ~100M SVC renders deterministic Finnish singing in ~0.5–2 s with consistent artist timbre across a full album.
-- **Postcondition:** Local offline SVS+SVC engine passes Finnish singing CER `< 3%`, pitch fidelity `> 0.92`, `< 3 s` render latency on local Arc XPU/CPU, and ear-check on `piano.daw` + *Katkarapukonsertto* stress test.
+### WRK-007-full: [Modal — Month 3] Cross-Element Context-Conditioned Stem Synth (~200–300M) + Drums
+- **Because:** Adding cross-element groove/harmony context conditioning (piano/bass listening to vocal/drum stems) plus full Slakh2100 + drum stems unlocks cohesive full-band AI interplay locally without 4B models.
+- **Postcondition:** Context-conditioned stem synth renders cohesive multi-stem grooves with drum & harmonic lock and fits concurrently in local XPU memory alongside SVS 2.0.
 
-### WRK-007: [Modal — Month 2+] Lightweight Stem Synth (~150–400M / DDSP + Neural Re-Amp) & Context Conditioning
-- **Because:** Replacing 2B/4B full-song models for individual dry instruments (URMP + GuitarSet) slashes VRAM from ~16 GB to `< 4 GB` and enables lightweight cross-element groove/harmony context conditioning.
-- **Postcondition:** Single-instrument stem engine renders piano/bass/strings/guitar in `< 3 s` with chroma fidelity `> 0.90` and fits concurrently in memory alongside SVS.
+### WRK-012: [Modal — Month 3] Streaming MIDI-to-Score Partituuri Transcriber (Inverse of `WRK-011`)
+- **Because:** Standard DAW grid quantization destroys rubato, triplets, and voice separation unless you play to a rigid click; the natural inverse of `WRK-011` (`Score → Human Performance`) is a lightweight streaming neural model (`~5–10M`) that listens continuously to free-time MIDI input, tracks tempo/beat phase without a metronome, segments phrases into musical groups, separates voices/hands, and outputs clean quantized Super Studio `phrase` nodes (and Gestate `.notes`) while preserving original expressive timing offsets.
+- **Postcondition:** Trained on aligned score↔performance MIDI (e.g. ASAP + Slakh2100 with synthetic rubato, `~$0.50` on Modal `L4`), verified streaming rolling-window MIDI listener outputting clean beat-aligned score phrases + voice separation into Super Studio & Gestate.
+
+### WRK-013: [Modal — Month 3] SVS v3 Continuous Emotional Timbre Control (`Loudness + Effort/Brightness + Breathiness`)
+- **Because:** `finnish_svs_v2` conditions frame-by-frame only on phonemes + F0 (guessing uniform loudness and vocal-fold effort across a phrase) and excluded GTSinger's `Pharyngeal`/`Breathy` expressive subsets; adding the exact 3 continuous physical control curves already produced by `WRK-011` (`amplitude`, `brightness`, `noisiness`, trained with 20% conditioning dropout so consonants stay crisp) unlocks continuous whisper → intimate → belting/gritty emotional transitions within a single phrase via a macro slider or Super Studio `curve` automation.
+- **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ## Done
+
+### WRK-011: Neural Expressive Gesture Controller (~5.75M Flow-Matching MIDI → 6-Ch 100 Hz Performance Signals)
+- **Because:** Synthesizers like `gestate` (and modular CV / MPE / physical models) sound mechanical with fixed LFO vibrato and static ADSR envelopes, while real human phrasing couples pitch glides/vibrato, bow/breath amplitude swells, brightness bloom, rosin/breath noise, onset articulation, and voicing pauses jointly; a compact ~5.75M OT-CFM gesture controller trained on real URMP + GTSinger + Slakh2100 solo performances isolates that expressive control into a universal format (`super-studio-gesture/v1`) independent of any specific synth.
+- **Spec:** `specs/012-neural-gesture-controller.md`
+- **Postcondition:** Shipped `engine/{gesture_schema,gesture_model,gesture_engine}.py` + `engine/training/modal_gesture_train.py` + `tools/gestate_violin_demo.py` + `tests/test_gesture_controller.py`, cached ~6,400 real human performance segments across all 6 styles (`URMP 2,608 + GTSinger 3,008 + Slakh`), trained **`5.75M` `GestureFlowModel`** on Modal `L4` (`best/model.pt` at `step 6,000`, **`val_loss = 0.1270`**, `vib_std = 42.0c vs GT 44.0c`, `amp_rng = 0.946 vs GT 0.945`), downloaded & verified `models/gesture_controller_v1.pt` (`46.1 MB`, `238 ms` / 10s on local Arc XPU), and ear-verified live `gestate` A/B renders across Violin, Flute, and Horn (`/tmp/gestate-gesture-6k/`).
+
+### WRK-007-light: [Modal — Month 2] Lightweight ~58.5M Polyphonic MIDI-to-Stem Flow-Matching Synth
+- **Because:** Rendering individual dry backing instruments (Piano, Upright Bass, Strings, Guitar, Cello, Organ) via ACE-Step 4B XL consumes ~16 GB VRAM (`T06` blocks concurrent SVS rendering) and imparts heavily compressed pop-mix timbre; a dedicated ~58.5M polyphonic MIDI piano-roll Flow-Matching DiT + BigVGAN-v2 fits in `< 1.2 GB` VRAM concurrently with SVS 2.0 and renders expressive dry studio stems.
+- **Spec:** `specs/011-lightweight-midi-stem-synth.md`
+- **Postcondition:** Pre-cached **24,136** active 12s MIDI-aligned dry studio segments (~80 h across 12 instrument classes from `slakh2100/train` + `urmp`, `0` errors, ~$0.49 on 4× L4), trained **58.5M `StemFlowModel`** (`25k` steps, `best_val_loss = 0.1163`, 55 min on L40S ≈ ~$1.82; `piano_ballad chroma=0.9715`, `acoustic_guitar=0.9568`, `mean=0.8983`), shipped `engine/{stem_planner,stem_model,stem_worker,stem_engine}.py` + UI controls + seamless `tail_sec`/cosine-fade transitions, and verified live 100% Super-Instrument 2.0 renders on local Arc XPU (*Yön Kirkas Kaiku*, *Ruudun Valossa*, *Keinotekoinen Blues* with zero 4B models — user ear-check verdict: *"kylmiä väreitä"*, more expressive than 4B instruments!).
+
+### WRK-006: [Modal — Month 2] Lightweight Finnish Flow-Matching SVS (`78.9M` v1+v2) + Flow-Matching Expression + Zero-Shot SVC
+- **Because:** ACE-Step 4B XL takes 15–25 s/clip and guesses syllable alignment implicitly; a dedicated ~78.9M IPA+F0 SVS with zero-shot timbre conditioning and learned singing expression renders deterministic, dry, studio-mixable Finnish singing in ~3.5 s on local Intel Arc XPU.
+- **Spec:** `specs/009-finnish-flow-matching-svs.md`, `specs/010-svs-v2-human-singing-and-flow-expression.md`
+- **Postcondition:** Shipped `engine/{svs_planner,svs_model,svs_expression,svs_flow_expression,svs_worker,svs_engine}.py` + `engine/training/{gtsinger_prep,modal_svs_train,modal_svs_v2}.py` + seamless `tail_sec`/cosine-fade Track transitions + `tools/generate_svs_showcase.py`. Trained `v1` (40k L40S, ~$3.86) and `v2` cross-lingual human-singing fine-tune (1,770 GTSinger 48 kHz studio singing clips with zero-pollution `<pad>` loss masking, 12k L40S, new record `finnish_val_loss = 0.1913`, ~$1.70) + `7.4M` Flow-Matching F0 & `2.0M` beat-locked Duration expression (`97.00%` exact pitch, `10–14c` median error). Verified on 2-minute local Intel Arc XPU showcase *Yön Kirkas Kaiku* (`93.86% oct_fold`, `11.5c` med error, `3.82 s/clip` warm) — **user ear-check verdict: better than ACE-Step 4B XL!**
+
+### WRK-005: [Modal — Month 2] Finnish Forced Alignment + Stage 5 Distillation Dataset
+- **Because:** Training a lightweight ~80M SVS model requires phoneme-level timestamps and clean Finnish singing pairs; we already hold 6,920 high-bandwidth Finnish clips + 48 kHz GTSinger on Modal volume `daw-instrument-vol`.
+- **Spec:** `specs/008-finnish-alignment-and-f0.md`
+- **Postcondition:** Shipped modular pure-Python + Modal pipelines (`engine/training/{alignment,modal_align,distill,modal_distill}.py`): aligned **6,915/6,920 (`99.93%`, `16.333 h`, `mean_ok_align_score=0.9425`)** Finnish HQ clips to 55-token canonical Finnish IPA + 100 Hz `torchfcpe` F0 (`daw-instrument-vol:/vol/aligned/finnish_vocal_hq`, ~$0.23 on L4), and distilled **1,129/1,500 (`75.27%`, `3.25 h`, `167 strict_gold + 564 gold + 398 silver`, `mean_cer=1.44%`, `mean_fcpe_oct_fold=0.8300`)** aligned 48 kHz Finnish singing clips across 8 personas (`daw-instrument-vol:/vol/aligned/finnish_distill_stage5`, ~$2.81 on L40S); offline `test_alignment.py` + `test_distill.py` + `tools/gate.py` 7/7 green.
 
 ### WRK-010: Decoupled Track-Against-Mixer Rendering, Nested Tracks & Non-Overlapping Automation Curves
 - **Because:** Stress-testing `/tmp/super-studio-demo2` showed that bouncing a Track and then manually wiring it into a MixChannel dropdown created duplicate parallel lists and friction; Track (Time/Arrangement) and Mixer (Stage/Sound Design) needed to be decoupled cleanly via `render(Track, Mixer) → AudioClip`.

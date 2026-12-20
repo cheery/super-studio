@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Package production Super-Instrument 2.0 standalone neural models into a clean Hugging Face Model Pack (`cc-by-nc-sa-4.0`).
+
+Packages the standalone Flow-Matching models (NOT LoRAs — those live in `super-studio-loras`)
+into `~/super-studio-models` with SHA-256 checksums, `registry.json`, `README.md`, `LICENSE`,
+and `.gitattributes`, excluding any personal voice recordings not listed in `voices/manifest.json`.
+
+Usage:
+  1. Build/refresh local model pack at ~/super-studio-models:
+       python3 tools/publish_models.py --src ./models --out ~/super-studio-models
+  2. Upload to Hugging Face Hub (`hf auth whoami` verified):
+       hf upload henrituhola/super-studio-models ~/super-studio-models .
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+LICENSE_ID = "cc-by-nc-sa-4.0"
+DEFAULT_HF_REPO = "henrituhola/super-studio-models"
+
+MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "finnish_svs_v2": {
+        "file": "finnish_svs_v2.pt",
+        "role": "vocal_svs",
+        "params": "78.9M",
+        "architecture": "OT-CFM ConvNeXt+RoPE DiT + Perceiver Zero-Shot Timbre Encoder -> BigVGAN-v2 (44.1 kHz, 128-mel)",
+        "languages": ["fi", "en", "de", "it", "es"],
+        "metrics": "finnish_val_loss=0.1913, exact_pitch=97.0%, med_cents=10.5-14.4c",
+        "description": (
+            "Production Finnish Singing Voice Synthesis (SVS 2.0) & Zero-Shot Voice Cloning model. "
+            "Initialized from v1 (step 35k) and fine-tuned on a stratified mix of 44% Finnish Stage 5 "
+            "singing, 31% real 48 kHz studio human singing (GTSinger with zero-pollution <pad> loss "
+            "masking), and 25% 22-48 kHz Finnish speech. Renders dry, studio-mixable vocals in ~3.5s on Arc XPU."
+        ),
+        "recommended_params": {
+            "steps": 24,
+            "guidance_scale": 2.0,
+            "expression_mode": "auto",
+            "expression_strength": 0.55,
+            "vocoder": "nvidia/bigvgan_v2_44khz_128band_512x",
+        },
+    },
+    "finnish_svs_flow_expr_v2": {
+        "file": "finnish_svs_flow_expr_v2.pt",
+        "role": "vocal_expression",
+        "params": "9.4M (7.4M F0 + 2.0M Dur)",
+        "architecture": "OT-CFM FlowF0ExpressionPredictor + Beat-Locked FlowDurationPredictor",
+        "languages": ["fi", "en", "de", "it", "es"],
+        "metrics": "val_sustained_bias=13.7c, val_vibrato_std=72.9c",
+        "description": (
+            "Companion Flow-Matching singing expression predictor for `finnish_svs_v2`. Predicts "
+            "natural 5-7 Hz vibrato, pitch scoops, portamento glides, and beat-locked phoneme durations."
+        ),
+        "recommended_params": {
+            "expression_strength": 0.55,
+            "expr_cfg": 1.6,
+        },
+    },
+    "stem_synth_v1": {
+        "file": "stem_synth_v1.pt",
+        "role": "instrument_stem",
+        "params": "58.5M",
+        "architecture": "OT-CFM Polyphonic 88-Key MIDI-to-Stem ConvNeXt+RoPE DiT -> BigVGAN-v2 (44.1 kHz, 128-mel)",
+        "languages": [],
+        "metrics": "best_val_loss=0.1163 (step 20k), mean_chroma=0.898, piano=0.985, guitar=0.957, bass=0.924, woodwind=0.991, violin=0.990",
+        "description": (
+            "Lightweight 58.5M polyphonic MIDI-to-Stem Flow-Matching synthesizer trained on 24,136 dry "
+            "MIDI-aligned studio segments (Slakh2100 + URMP) across 12 pitched instrument classes "
+            "(piano, electric_piano, acoustic_guitar, electric_guitar, bass, violin, cello, strings, "
+            "woodwind, brass, organ, synth_pad). Fits in < 1.2 GB VRAM alongside SVS 2.0."
+        ),
+        "recommended_params": {
+            "steps": 24,
+            "guidance_scale": 2.0,
+            "tail_sec": 1.5,
+            "vocoder": "nvidia/bigvgan_v2_44khz_128band_512x",
+        },
+    },
+    "gesture_controller_v1": {
+        "file": "gesture_controller_v1.pt",
+        "role": "gesture_controller",
+        "params": "5.75M",
+        "architecture": "OT-CFM 6-Channel 100 Hz Continuous Performance Controller (ConvNeXt+RoPE DiT)",
+        "languages": [],
+        "metrics": "best_val_loss=0.1270 (step 6k), vib_std=42.0c (GT 44.0c), amp_range=0.946 (GT 0.945)",
+        "description": (
+            "Synth-agnostic Neural Expressive Gesture Controller (`super-studio-gesture/v1`). Generates "
+            "6 coupled 100 Hz physical performance curves (`pitch_dev_cents, amplitude, brightness, "
+            "noisiness, onset_impulse, voicing`) across 6 instrument styles (vocal, bowed_strings, "
+            "woodwind, brass, plucked_guitar, keyboard_synth) from rigid MIDI in ~238 ms / 10s on Arc XPU. "
+            "Exports to JSON, CSV, 6-ch float32 CV WAV, NPZ, and Gestate `List Envelope`."
+        ),
+        "recommended_params": {
+            "steps": 12,
+            "cfg_scale": 1.8,
+            "intensity": 0.65,
+        },
+    },
+    "finnish_svs_v1": {
+        "file": "finnish_svs_v1.pt",
+        "role": "vocal_svs_legacy",
+        "params": "78.9M",
+        "architecture": "OT-CFM ConvNeXt+RoPE DiT (v1, 40k steps)",
+        "languages": ["fi"],
+        "metrics": "mean_whisper_cer=8.12%, exact_pitch=96.2%",
+        "description": (
+            "Original v1 Finnish Flow-Matching SVS checkpoint (40k steps on Finnish speech + Stage 5 "
+            "distilled singing). Retained for reproducibility alongside `finnish_svs_v2`."
+        ),
+        "recommended_params": {
+            "steps": 24,
+            "guidance_scale": 2.0,
+            "expression_mode": "learned",
+        },
+    },
+    "finnish_svs_expr_v1": {
+        "file": "finnish_svs_expr_v1.pt",
+        "role": "vocal_expression_legacy",
+        "params": "0.61M",
+        "architecture": "Lightweight ConvNeXt Pitch Expression Predictor (v1)",
+        "languages": ["fi"],
+        "metrics": "trained in 75s on 1,129 distilled Finnish singing clips",
+        "description": "Legacy lightweight v1 pitch expression predictor (used by `expression_mode='learned'`).",
+        "recommended_params": {
+            "expression_strength": 1.0,
+        },
+    },
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_model_card(registry: dict[str, Any]) -> str:
+    rows = []
+    for name, info in registry["models"].items():
+        mb = round(info["bytes"] / (1024 * 1024), 1)
+        rows.append(
+            f"| `{info['file']}` | `{info['role']}` | {info['params']} | {mb} MB | {info['metrics']} |"
+        )
+    table = "\n".join(rows)
+    n_voices = len(registry.get("voices", []))
+    return f"""---
+license: {LICENSE_ID}
+language:
+  - fi
+  - en
+  - de
+  - it
+  - es
+tags:
+  - audio
+  - music
+  - flow-matching
+  - singing-voice-synthesis
+  - svs
+  - midi-to-audio
+  - synthesizer
+  - expressive-control
+  - finnish
+  - super-studio
+---
+
+# Super Studio Models (`super-studio-models`)
+
+Standalone lightweight **Super-Instrument 2.0** Flow-Matching neural models for **Super Studio** (and external synthesizers like **Gestate**):
+- **Finnish SVS 2.0 (`finnish_svs_v2.pt` + `finnish_svs_flow_expr_v2.pt`)** — 78.9M dry studio Finnish singing & zero-shot voice cloning + 9.4M Flow-Matching vibrato/duration expression.
+- **Polyphonic MIDI-to-Stem Synth (`stem_synth_v1.pt`)** — 58.5M dry acoustic/electric instrument synthesizer across 12 studio classes.
+- **Neural Expressive Gesture Controller (`gesture_controller_v1.pt`)** — 5.75M MIDI → 6-channel 100 Hz continuous control signal generator (`pitch_dev_cents, amplitude, brightness, noisiness, onset_impulse, voicing`).
+- **Curated Studio Voice References (`voices/`, {n_voices} clips)** — public dataset reference clips for zero-shot singer selection.
+
+> Note: ACE-Step 1.5 PEFT LoRA adapters live separately in [`henrituhola/super-studio-loras`](https://huggingface.co/henrituhola/super-studio-loras).
+
+## Included Models
+
+| Checkpoint | Role | Params | Size | Measured Highlights |
+|---|---|---|---|---|
+{table}
+
+All mel-domain models target the frozen pretrained **`nvidia/bigvgan_v2_44khz_128band_512x`** vocoder (44.1 kHz, 128 Slaney mel bands, MIT license) and run comfortably together in `< 2.5 GB` VRAM locally (e.g., Intel Arc XPU / consumer GPU / CPU).
+
+## Quick Install & Usage
+
+Download directly into `~/super-studio-models` (automatically discovered by `super-studio`):
+
+```bash
+hf download {DEFAULT_HF_REPO} --local-dir ~/super-studio-models
+```
+
+Or generate 6-channel 100 Hz expressive synth gestures directly from any MIDI file:
+
+```bash
+python3 -m engine.gesture_engine --midi melody.mid --style bowed_strings --out-prefix /tmp/violin_ctrl
+# Writes: .gesture.json, .gesture.csv, .gesture.wav (6-ch float32 CV), .gesture.ges (Gestate List Envelope)
+```
+
+## License & Dataset Attribution
+
+Released under **CC-BY-NC-SA 4.0** (`{LICENSE_ID}`) to honor the non-commercial ShareAlike terms of upstream studio singing and orchestral training datasets:
+
+- **Vocoder (external pretrained):** NVIDIA BigVGAN-v2 (`nvidia/bigvgan_v2_44khz_128band_512x`, `MIT`)
+- **Finnish Speech (22–48 kHz):** Mozilla Common Voice 22.0 (`CC0`), EuroSpeech-24kHz (`CC-BY-4.0`), CSS10 Finnish (`CC0`)
+- **Studio Singing (48 kHz):** GTSinger (`CC-BY-NC-SA-4.0`) + distilled Stage 5 Finnish singing (`CC-BY-NC-SA-4.0`)
+- **Solo & Multitrack Instruments:** URMP (`CC-BY-NC`), Slakh2100 (`CC-BY-4.0`)
+"""
+
+
+def build_pack(src_dir: Path, out_dir: Path, *, include_legacy: bool = True) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    registry: dict[str, Any] = {
+        "schema_version": "super-studio-models-v1",
+        "license": LICENSE_ID,
+        "built_at": datetime.now(timezone.utc).isoformat(),
+        "models": {},
+        "voices": [],
+    }
+
+    for name, spec in MODEL_CATALOG.items():
+        if not include_legacy and "legacy" in spec["role"]:
+            continue
+        s_file = src_dir / spec["file"]
+        if not s_file.is_file():
+            print(f"[pack skip] missing {s_file}", flush=True)
+            continue
+        d_file = out_dir / spec["file"]
+        shutil.copy2(s_file, d_file)
+        size = d_file.stat().st_size
+        registry["models"][name] = {
+            "file": spec["file"],
+            "role": spec["role"],
+            "params": spec["params"],
+            "architecture": spec["architecture"],
+            "languages": spec["languages"],
+            "metrics": spec["metrics"],
+            "license": LICENSE_ID,
+            "description": spec["description"],
+            "recommended_params": spec["recommended_params"],
+            "bytes": size,
+            "sha256": sha256_file(d_file),
+        }
+        print(f"[pack] {spec['file']:30s} -> {d_file} ({size / (1024*1024):.1f} MB)", flush=True)
+
+    # Copy ONLY the curated public dataset voices listed in voices/manifest.json (never personal recordings!)
+    src_voices = src_dir / "voices"
+    manifest_p = src_voices / "manifest.json"
+    if manifest_p.is_file():
+        dst_voices = out_dir / "voices"
+        dst_voices.mkdir(parents=True, exist_ok=True)
+        items = json.loads(manifest_p.read_text(encoding="utf-8"))
+        kept_manifest = []
+        for item in items:
+            fn = str(item.get("file", "")).strip()
+            sf = src_voices / fn
+            if not fn or not sf.is_file():
+                continue
+            df = dst_voices / fn
+            shutil.copy2(sf, df)
+            kept_manifest.append(item)
+            registry["voices"].append(
+                {
+                    "id": item.get("id", df.stem),
+                    "file": f"voices/{fn}",
+                    "source": item.get("source", "dataset"),
+                    "bytes": df.stat().st_size,
+                    "sha256": sha256_file(df),
+                }
+            )
+        (dst_voices / "manifest.json").write_text(
+            json.dumps(kept_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        print(f"[pack] voices/ ({len(kept_manifest)} curated dataset references; personal clips excluded)", flush=True)
+
+    (out_dir / "registry.json").write_text(json.dumps(registry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out_dir / "README.md").write_text(build_model_card(registry), encoding="utf-8")
+    (out_dir / "LICENSE").write_text(
+        "Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)\n\n"
+        "Full legal code: https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode\n\n"
+        "You are free to:\n"
+        "  - Share: copy and redistribute the material in any medium or format\n"
+        "  - Adapt: remix, transform, and build upon the material\n\n"
+        "Under the following terms:\n"
+        "  - Attribution: You must give appropriate credit, provide a link to the license, and indicate if changes were made.\n"
+        "  - NonCommercial: You may not use the material for commercial purposes.\n"
+        "  - ShareAlike: If you remix, transform, or build upon the material, you must distribute your contributions under the same license.\n",
+        encoding="utf-8",
+    )
+    (out_dir / ".gitattributes").write_text(
+        "*.pt filter=lfs diff=lfs merge=lfs -text\n"
+        "*.safetensors filter=lfs diff=lfs merge=lfs -text\n"
+        "*.flac filter=lfs diff=lfs merge=lfs -text\n"
+        "*.wav filter=lfs diff=lfs merge=lfs -text\n",
+        encoding="utf-8",
+    )
+    print(f"[pack] Wrote registry.json + README.md + LICENSE (license={LICENSE_ID}) in {out_dir}", flush=True)
+    return registry
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Package Super Studio standalone Flow-Matching models for Hugging Face Hub.")
+    ap.add_argument("--src", type=Path, default=Path(__file__).resolve().parent.parent / "models")
+    ap.add_argument("--out", type=Path, default=Path.home() / "super-studio-models")
+    ap.add_argument("--no-legacy", action="store_true", help="Exclude v1 legacy SVS checkpoints")
+    args = ap.parse_args(argv)
+
+    build_pack(args.src.expanduser(), args.out.expanduser(), include_legacy=not args.no_legacy)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,6 +2,100 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-20 — Session 016: Ship `WRK-011` (~5.75M Flow-Matching Neural Gesture Controller for `gestate` & Synths), Fix `BUG-016` & `BUG-017`, Voice Upload UI, *Revontulten Kammari* & *Varjojen Katedraali*
+
+### Decisions
+
+- **DEC-021**: Isolate human musical phrasing into a **synth-agnostic 6-channel 100 Hz continuous control schema (`super-studio-gesture/v1`)** (`pitch_dev_cents, amplitude, brightness, noisiness, onset_impulse, voicing` + continuous `f0_hz`, exported to `.gesture.json`, `.csv`, 6-ch `float32` CV `.wav`, `.npz`, and thin Douglas-Peucker `List Envelope` `.ges` adapters) predicted jointly by a **`5.75M` OT-CFM `GestureFlowModel`** (`engine/{gesture_schema,gesture_model,gesture_engine}.py`, `specs/012-neural-gesture-controller.md`).
+  - **Why:** Training one compact flow model on ~6,400 real solo performance segments (`URMP` + `GTSinger` + monophonic `Slakh2100`, `step 6k` `best/model.pt`, `val_loss=0.1270`, `vib_std=42.0c vs GT 44.0c`, `amp_rng=0.946 vs GT 0.945`) captures coupled physical performance cues (bow swell + brightness bloom + delayed vibrato + rosin/breath noise) in `238 ms` / 10s on local Arc XPU, transforming simple 10-line `gestate` oscillators (`saw`/`sine` + `bandpassSvf` + `white`) into expressive solo violin, flute, and horn performances without locking the model to any single synth DSL.
+  - **Rejected:** Hardcoding a `gestate`-only model output format (limits reuse across DAW CV, MPE, and Super Studio automation curves) or independent per-channel regressors (loses coupled swell↔brightness↔vibrato physics).
+  - **Reversibility:** High (`models/gesture_controller_v1.pt` is a standalone 46 MB local checkpoint; all 5 serializers share `GestureStream`).
+
+### Kaizen
+
+- **Learned:** (1) Ear-checking real user voice recordings revealed three huge acoustic wins: peak-normalizing quiet mic refs to `-1 dBFS` (`BUG-016`), carving `180 Hz` out of backing instruments + adding `5.5 kHz` air (`deep_baritone_vocal` preset) to keep soothing baritone warmth while clarifying Finnish consonants, and dropping a gritty vocal reference (`henri_vocal_gritty.wav`) down into `D2–Bb2` (`73–116 Hz`) so SVS 2.0 naturally produces organic basso-profundo doom vocal fry with crystal-clear Finnish (*Varjojen Katedraali*, built from Henri's own `/tmp/oma-biisi` UI riff!). (2) Pure 100% `Stem Synth v1` instrumental chamber showcase (*Revontulten Kammari*, 7 instruments: `Woodwind 99.1%`, `Violin 99.0%`, `Cello 92.6%`) confirmed studio-grade acoustic intonation and dynamics locally in `< 1.2 GB` VRAM. (3) Vectorizing `extract_physical_gestures` (batched `np.fft.rfft`) + GPU `torchaudio.functional.resample` + `max_segs=5` accelerated Modal gesture caching by >10× (~4 min vs >40 min).
+- **Mistakes & mechanism:** First interactive UI composing session (`/tmp/oma-biisi`) immediately caught `BUG-017` (`app.js` read nonexistent `state.serverState?.voice_library` instead of `state.data`, Piano Roll stopped at `C3=48`, and `editingInComposer` skipped `drawPianoRoll()`) -> logged & fixed all three in `BUGS.md`, added 1-click `+ Upload WAV/FLAC` voice library upload in `ui/server.py` + `app.js`, and added `deep_baritone_vocal` & `gritty_baritone_vocal` presets in `engine/mixer_dsp.py` (`108 passed`, `node --check` OK, `tools/gate.py` 7/7 + `--self-test` green).
+- **Next:** Ear-check the 3-instrument `step 6k` Gestate showcase (`/tmp/gestate-gesture-6k/`), optionally wire live `GestureController` export into Super Studio's `curve` automation nodes or `gestate` workbench, and plan `WRK-007-full` (cross-element context conditioning + drums) for next month.
+
+## 2026-12-20 — Session 015: Ship `WRK-006` v2 (Human-Singing Fine-Tune + Flow-Matching Expression), Seamless Transitions, `BUG-015` Fix, Voice Library & `WRK-007-light` (58.5M Polyphonic Stem Synth)
+
+### Decisions
+
+- **DEC-019**: Fine-tune `finnish_svs_v2` (78.9M, initialized from `v1 step 35k`) on a stratified mix of `44%` Finnish Stage 5 singing + `31%` real 48 kHz studio singing (`GTSinger`: 1,770 clips across EN/IT/DE/ES, excluding `Paired_Speech_Group` and `Pharyngeal`, with foreign phonemes mapped to `<pad>` and zeroed out via `loss_mask=0`) + `25%` Finnish HQ speech, paired with a **`7.4M` OT-CFM `FlowF0ExpressionPredictor` + `2.0M` beat-locked `FlowDurationPredictor`** (`engine/svs_flow_expression.py`, `specs/010-svs-v2-human-singing-and-flow-expression.md`).
+  - **Why:** Real cross-lingual studio singing lowered Finnish validation loss to a new record (`0.1958 → 0.1913` in 28 min / ~$0.93) without polluting Finnish articulation, while OT-CFM F0 expression replaced L1 flat averages with coherent 5–7 Hz vibrato and onset scoops (`97.00%` exact pitch, `10–14c` median error). User ear-check on *Yön Kirkas Kaiku*: **better than 4B ACE-Step XL**.
+  - **Rejected:** Expanding `FINNISH_IPA_VOCAB` with foreign phonemes (breaks `v1` weight compatibility) or keeping L1 pitch regression (collapses stochastic vibrato to zero).
+  - **Reversibility:** High (`finnish_svs_v2` is now `DEFAULT_SVS_MODEL_REF`, while `v1` and `"learned"`/`"humanize"`/`"strict"` remain selectable).
+- **DEC-020**: Ship `WRK-007-light` as a **58.5M polyphonic 88-key MIDI-to-Stem Flow-Matching DiT** (`engine/{stem_planner,stem_model,stem_worker,stem_engine}.py`, `specs/011-lightweight-midi-stem-synth.md`) reusing BigVGAN-v2 44.1 kHz / 128-mel and trained on **24,136** dry MIDI-aligned studio segments (`slakh2100/train` + `urmp`, 12 pitched classes, 25k steps on L40S ≈ ~$1.82, `best_val_loss=0.1163`).
+  - **Why:** Fits in `< 1.2 GB` VRAM concurrently alongside `finnish_svs_v2`, delivers expressive unmastered acoustic dynamics (`piano chroma=0.972–0.985`, `acoustic_guitar=0.957`, `bass=0.924`) without 4B pop-compression caricature, and renders long-form stems seamlessly with native `tail_sec` overhangs.
+  - **Rejected:** Running 4B ACE-Step for dry solo instruments (`~16 GB` VRAM blocks concurrent SVS under `T06` and bakes in commercial pop-mix compression).
+  - **Reversibility:** High (`stem_synth` is a pluggable `AudioEngine` alongside `acestep`, `finnish_svs`, and `guide_synth`).
+
+### Kaizen
+
+- **Learned:** (1) Linear streaming via Modal Python SDK (`modal.Volume.from_name(...).read_file(...)`) downloads 315 MB checkpoints cleanly in **21–28 s** with zero chunk corruption (vs. `modal volume get` stalling 13–15+ min on the last 8 MB). (2) Adding `tail_sec` release overhang + smooth half-cosine fades + section-length 12-bar clips completely eliminated section-boundary chops, and passing `routed_buffers` into `_resolve_sidechain_buffers` unlocked vocal-driven sidechain ducking on decoupled `Track × Mixer` arrangements. (3) Total Modal spend across `WRK-005a/b`, `WRK-006 v1+v2`, and `WRK-007-light` was **~$10.90** out of the $30/mo Starter credit — leaving ~$19 untouched while delivering 100% local Super-Instrument 2.0 songs (*Yön Kirkas Kaiku*, *Ruudun Valossa*, *Keinotekoinen Blues* using Henri's own `henri_vocal.wav` baritone!).
+- **Mistakes & mechanism:** Discovered `BUG-015` (`core/kinds.py:_normalize_voice` silently stripped `reference_audio_path` and `StudioRunner._resolve_timbre_ref_path` ignored it) and `BUG-016` (`svs_worker.py` / `stem_worker.py` only attenuated reference clips when `peak > 0.95` instead of peak-normalizing quiet user/studio mic recordings up to the training target `0.89`, muddying zero-shot timbre cloning) -> logged & fixed both in `BUGS.md`, extracted shared `prepare_reference_mono()` in `engine/audio_io.py`, added `test_bug015_*` and `test_bug016_*` (`104 passed`, `tools/gate.py` 7/7 + `--self-test` green), and ear-verified clear re-renders of *Keinotekoinen Blues* and *Ruudun Valossa* on `henri_vocal.wav`.
+- **Next:** Ear-check Henri's two personal 100% Super-Instrument 2.0 songs (*Ruudun Valossa* and *Keinotekoinen Blues*), explore a lightweight `gestate` Flow-Expression-to-CV control-signal bridge (`pitch_dev`, `amp_env`, `brightness`, `breathiness`), and plan `WRK-007-full` (cross-element context conditioning + drums) for next month.
+
+## 2026-12-20 — Session 014: Train 40k `finnish_svs_v1` (78.9M) + 612k Pitch-Expression Predictor, Fix `BUG-014`, Ship Local SVS/SVC Engine & 2-Minute Showcase Generator
+
+### Decisions
+
+- **DEC-018**: Ship three selectable expression modes inside `FinnishSVSEngine` (`engine/svs_engine.py`, `engine/svs_worker.py`) — `humanize` (phoneme-class durations, 62/38 diphthongs, onset scoops, organic vibrato in `engine/svs_planner.py`), `learned` (612k-param `SingingExpressionPredictor` in `engine/svs_expression.py` trained on our 1,129 distilled singing clips in 75 s for ~$0.015), and `svc` (zero-shot voice conversion via `source_vocal_path` + `MMS_FA` + `torchfcpe`) — alongside `tools/generate_svs_showcase.py` for reproducible 2-minute A/B projects (`SVS 2.0` vs. `ACE-Step Stage 5`).
+  - **Why:** Mid-run ear-checks at 5k/10k/15k/20k revealed that while the 78.9M acoustic model locked dry timbre and `96%+` exact pitch, strict MIDI grids sounded mechanically paced; separating expression from the acoustic DiT lets composers pick rule-based humanization, learned singing bends, or their own hummed SVC phrasing on the exact same model weights with zero retraining.
+  - **Rejected:** Retraining the 78.9M acoustic DiT from scratch every time phrasing/rubato rules are tuned (wastes GPU hours and couples musical taste to acoustic weights).
+  - **Reversibility:** High (all three modes are runtime `Voice.default_params` options; `models/finnish_svs_v1.pt` and `models/finnish_svs_expr_v1.pt` are independently swappable).
+
+### Kaizen
+
+- **Learned:** Downloading & ear-checking live 5k/10k/15k/20k checkpoints mid-training caught `BUG-014` (post-coda onsets crushed to 12–23 ms in `svs_planner.py` — fixing it instantly slashed step-15k mean CER from `22.1%` → `12.6%` with zero retraining) and confirmed the full 40k run (`1h 49m` on `L40S`, ~$3.63) reached **`mean_cer = 8.12%`** (`kaunis_yö_alto = 4.0%`, `katkarapu_soprano = 8.96%`, `musta_joulu = 11.39%`, held-out GT timing `0%` CER) and **`96.19%` exact pitch** with **`0.8–2.5 s`** render latency. Ear-checks also confirmed `v1`'s clean dry stems vs. 4B ACE-Step, while identifying a slight "spoken" timbre edge because `v1` trained on 83% speech + 17% synthetic singing and 0% real human singing (`GTSinger`).
+- **Mistakes & mechanism:** Early `svs_planner.py` onset anticipation fell back to a 15 ms stub whenever a syllable followed a coda consonant (`BUG-014`), and `best/model.pt` inside the live container used the pre-fix planner's CER -> added regression test `test_bug014_coda_followed_by_onset_never_crushes_consonants`, verified `step_035000.pt` vs. `step_040000.pt` with the fixed `learned` planner (`8.65%` vs. `8.12%` CER), and downloaded `step_040000.pt` to `./models/finnish_svs_v1.pt` (`16 passed`, `node --check` OK, `tools/gate.py` 7/7 + `--self-test` green).
+- **Next:** Ear-check `step 40,000` FLACs (`./eval_svs_v1_40k_learned/`) and render *"Yön Kirkas Kaiku"* via `tools/generate_svs_showcase.py --render ab --bounce`; optionally run a short `v2` musicality fine-tune (~45 min, ~$1.50) mixing 50% real 48 kHz human singing (`/vol/gtsinger`) + 35% Finnish gold singing + 15% Finnish speech to eliminate the slight spoken edge and close `WRK-006`.
+
+## 2026-12-20 — Session 013: Ship `WRK-005b` Stage 5 Finnish Singing Distillation (1,129 Clips, 3.25 h, 1.44% CER) & Approve/Build `WRK-006` ~78.9M SVS Core
+
+### Decisions
+
+- **DEC-017**: Build `WRK-006` as a unified **~78.9M Conditional Flow-Matching hybrid ConvNeXt+RoPE DiT** (`engine/svs_model.py`, `d_model=512`, `n_layers=14`, SwiGLU, bottlenecked AdaLN-Zero) with built-in zero-shot reference timbre conditioning (global AdaLN vector + 16-token Perceiver cross-attention) targeting frozen pretrained **`nvidia/bigvgan_v2_44khz_128band_512x`** (`86.13 Hz` 128-band Slaney log-mel) and deterministic singing-physics score-to-frame planning (`engine/svs_planner.py`).
+  - **Why:** Unifies Finnish SVS and zero-shot SVC into one compact `< 1 GB` VRAM model that renders in `< 3 s` locally on Arc XPU/CPU with zero vocoder training spend, zero custom CUDA kernels, and exact Finnish vowel-length / ambisyllabic geminate control (`specs/009-finnish-flow-matching-svs.md`).
+  - **Rejected:** Training two separate 80M+100M diffusion models for SVS and SVC (doubles Modal GPU cost and inference complexity) or training a custom neural vocoder from scratch (unnecessary when BigVGAN-v2 44.1 kHz 128-band is MIT-licensed and singing-grade).
+  - **Reversibility:** High (BigVGAN-v2 can optionally be fine-tuned later for ~$3 without changing the SVS DiT, and an optional ~2M pitch/duration variance predictor can layer cleanly on top of `svs_planner.py`).
+
+### Kaizen
+
+- **Learned:** Enforcing strict 1:1 Finnish syllable-to-note melodies (`T04`) + `[Chorus]` (`T01`) + space-insensitive Finnish compound CER in `engine/training/distill.py` raised Stage 5 XL's distillation acceptance rate from `37.5%` on the 8-clip pilot to **`75.27%` (`1,129 / 1,500`, `3.25 h`, `mean_cer=1.44%`, `mean_fcpe_oct_fold=0.8300`, `mean_align_score=0.9169`)** across all 8 personas in **18m 23s wall-clock (~1.41 L40S GPU-hrs ≈ $2.81)**. Combined with `WRK-005a` (`$0.23`), `daw-instrument-vol` now holds **19.58 h** of aligned IPA + 100 Hz F0 Finnish vocals for ~$3.04 total.
+- **Mistakes & mechanism:** Two of the 30 distillation shards (`005` and `025`) slowed down (`421–665 s` vs `~140 s` typical) due to uncapped Whisper decoding on a few sustained singing clips -> added `max_new_tokens=160` to `self.whisper(...)` in `engine/training/modal_distill.py` and verified `svs_planner.py` + `svs_model.py` (`78,895,649` params, finite OT-CFM backward + 4-step midpoint CFG sampling + BigVGAN mel extractor).
+- **Next:** Build `engine/training/modal_svs_train.py` (data loader over `/vol/aligned/finnish_vocal_hq` + `/vol/aligned/finnish_distill_stage5` + optional `/vol/gtsinger`, BigVGAN-v2 mel caching + OT-CFM training + periodic Whisper CER & FCPE pitch eval on *Musta Joulu* / *Katkarapukonsertto*), run a 5-min Modal smoke test, and launch `WRK-006` SVS training!
+
+## 2026-12-20 — Session 012: Ship `WRK-005a` Finnish Forced Alignment (`MMS_FA`) + 100 Hz F0 (`torchfcpe`) Across All 6,920 Clips
+
+### Decisions
+
+- **DEC-016**: Align `/vol/finnish_vocal_hq` using `torchaudio.pipelines.MMS_FA` (`with_star=False`, `log_softmax`) paired with a pure-Python orthography-to-IPA projection (`engine/training/alignment.py`) and 100 Hz `torchfcpe` F0 + RMS stored in sharded `.npz` bundles (`500` clips/shard) on `daw-instrument-vol:/vol/aligned/finnish_vocal_hq`.
+  - **Why:** Finnish orthography is ~1:1 phonemic, so romanized `MMS_FA` character spans project losslessly onto our 55-token canonical Finnish IPA inventory (`engine/finnish.py`) with zero CTC spike-lag, zero Kaldi/MFA dependency fragility, and resolution-independent second-domain timestamps usable by any downstream `WRK-006` SVS mel hop; sharded `.npz` avoids 6,920 tiny FUSE files and makes Modal runs resumable.
+  - **Rejected:** Montreal Forced Aligner / Kaldi (heavy conda/C++ build fragility and no native Finnish IPA geminate preservation) or standard ASR Wav2Vec2 CTC without alignment regularization (prone to CTC emission lag).
+  - **Reversibility:** High (every raw clip & non-destructive QC report remains in `manifest.jsonl`, and `modal_align.py` is cleanly separated from `WRK-006`).
+
+### Kaizen
+
+- **Learned:** Running a 10-clip Modal smoke test (`--limit 10`, ~$0.01) before the full 6,920-clip batch immediately exposed real CTC spike physics: `MMS_FA` emits crisp 1-frame (20 ms) spikes separated by blanks, so `collapsed_ratio` must be computed *post-expansion* and `max_intra_word_gap_sec=0.28s` / `min_sil_sec=0.08s` prevents spurious `<sil>` splits inside stretched diphthongs (`"ei"`, 141 ms). Sharding across 4× `L4` aligned all **6,920 clips (16.34 h)** in **5m 33s wall-clock (~18.2 GPU-min, ~$0.23)** with **6,915/6,920 (`99.93%`) passing QC** and **`mean_ok_align_score = 0.9425`** across 46 Finnish IPA phonemes.
+- **Mistakes & mechanism:** Resampling peak-normalized clips with `torchaudio.functional.resample` produced +0.07–1.0 dB inter-sample overshoot (`~1.008–1.12`), triggering harmless `torchfcpe` `MelModule` warning prints -> added `.clamp(-1.0, 1.0)` after resampling in `engine/training/modal_align.py` and added regression test `test_pos02c_realistic_mms_fa_1frame_ctc_spikes_and_stretched_diphthong` in `tests/test_alignment.py` (`6 passed`, `tools/gate.py` 7/7 + `--self-test` green).
+- **Next:** Proceed to `WRK-005b` (optional 500–1,000 clip Stage 5 Finnish singing distillation — on Modal or locally overnight on Intel Arc XPU) and align `/vol/gtsinger` (or jump into `specs/009` for `WRK-006` ~80M Finnish Flow-Matching SVS).
+
+## 2026-12-20 — Session 011: Cross-Lens Entity Selection Persistence, Phrase Rename/Delete & Collapsible Phrase Renders Drawer
+
+### Decisions
+
+- **DEC-015**: Centralize UI entity selection in `selectEntity(nodeId)` (backed by `sessionStorage` per `project_dir`) so selecting a realization, phrase, voice, track, channel, or curve synchronizes focus across all 5 lenses (`Composer`, `Voices`, `Tracks`, `Mixer`, `Provenance Graph`), and wire inline Phrase renaming in Composer directly to `PATCH /api/nodes/<id>/name` (`Node.name`) instead of mutating `phrase.payload.name`.
+  - **Why:** Selecting a phrase's realization in Composer (or via the new collapsible bottom Phrase Renders drawer) should persist when switching to Tracks, Mixer, Voices, or Provenance Graph; renaming via `Node.name` preserves `content_hash` so renaming a phrase is undoable and never marks existing rendered audio `STALE`.
+  - **Rejected:** Keeping independent per-lens selection pointers (`selectedPhraseId` / `selectedNodeId` / latest-only realization bar) which broke mental continuity across views, or editing `phrase.payload.name` via `PUT` (spurious `STALE` invalidation of every rendered take).
+  - **Reversibility:** High (pure frontend selection state + additive `Node.name` preference in `engine/runner.py` realization labels).
+
+### Kaizen
+
+- **Learned:** Checking `core/graph.py`'s `rename_node()` before wiring the Composer rename input revealed that `app.js` was displaying `p.payload.name` in `composerPhraseSelect` and `vTestPhraseSel` instead of `p.name || p.payload.name`; unifying display helpers (`phraseDisplayName`, `voiceDisplayName`, `nodeDisplayName`) made zero-stale renaming work seamlessly across every lens.
+- **Mistakes & mechanism:** Early realization bar logic unconditionally picked the last realization for a phrase+voice, making it impossible to inspect or keep an older take selected across lenses -> replaced with explicit `state.selectedRealizationId` + `selectEntity()` + collapsible bottom Phrase Renders drawer (collapsed by default) and verified with `test_phrase_rename_zero_stale_delete_cascade_and_ui_controls` (`75 passed`, `node --check` OK, `tools/gate.py` 7/7).
+- **Next:** Interactive UI dogfooding of cross-lens selection, phrase rename/delete, and the collapsible Phrase Renders drawer in the browser; in January, begin `WRK-005` on Modal (`daw-instrument-vol`).
+
 ## 2026-12-19 — Session 010: Fix `BUG-007`..`BUG-010` (Exact LoRA Prompt, 4B XL Instrument Default, Clean Mixer & Live WebAudio Automation)
 
 ### Decisions
@@ -66,108 +160,3 @@
 - **Learned:** Computing `effective_content_hash(node_id)` recursively over structural refs (`mix_board -> mix_channel -> unnamed Decimal gain_node`) and walking structural refs in `topological_order()` + `is_stale()` makes nested submixes and private parameter nodes trigger exact transitive staleness and topologically-ordered `recompute_all_stale()` with zero special cases.
 - **Mistakes & mechanism:** Explicitly distinguishing `Node.name` (documentation/sharing, excluded from `content_hash`) from `Node.id` (immutable reference) prevents renaming a parameter from spuriously invalidating rendered audio (`test_pos01_named_unnamed_scope_zero_stale_rename_and_private_gc`, `62 passed`).
 - **Next:** Build Spec 006 Phase 2 in `ui/`: wire the new REST endpoints (`rename`, `fx.apply`, `mix.bounce`), hide unnamed nodes by default in the Graph/Outliner (with *"Show hidden"* toggle), add inline *"Mikä tämä on? / Jaa"* naming on parameters/FX chains, dynamic auto-growing `+ Send` slots targeting any channel, and visual lead-in/tail shading on Clips in Tracks.
-
-## 2026-12-19 — Session 006: Ship `WRK-008` Track Arrangement Nodes, Lossless Bounce & Dedicated Tracks Lens (4-Lens Studio)
-
-### Decisions
-
-- **DEC-009**: Model `track` as a first-class editable node kind in the Provenance DAG (holding beat-domain references to `Realization` clips) with its own dedicated **`2 · Tracks & Arrangement`** lens and lossless `track.bounce` derivation into immutable `Realization` nodes.
-  - **Why:** Keeps `1 · Composer & Lyrics` completely free of tracklist clutter while giving arrangement a dedicated timeline where any audio clip can be glued at any beat (and reused multiple times), played live with Spacebar just like a clip, and bounced into a provenance-tracked `Realization` that participates in transitive `stale` propagation, `Refresh All Stale`, Mixer strips, and nested submix tracks.
-  - **Rejected:** Merging a multi-track timeline back into the Composer canvas (re-creates DAW 1.0's tracklist clutter) or storing tracks outside the DAG (breaks unified provenance and Undo/Redo).
-  - **Reversibility:** High (`track` is a registered `NodeKind` in `core/kinds.py` and `track.bounce` is a standard `StudioRunner` derivation).
-
-### Kaizen
-
-- **Learned:** Real user testing immediately exposed two high-leverage ergonomics & correctness wins: `BUG-001` (internal `{"__type__": "decimal"}` hash tags leaking into stored `default_params`/`fx` dicts — fixed cleanly via `normalize_json_value()` + live XPU verification in 11.3 s) and `BUG-002` (zero-latency Spacebar melody preview + playhead + pitch audition). Adding node deletion, topological single/all stale recompute, and the dedicated Tracks lens completed the end-to-end creative loop (`Phrase → Clip → Track → Bounce → Mix`).
-- **Mistakes & mechanism:** Adding a real `StudioRunner → AceStepEngine` float `default_params` regression test (`test_bug001_regression_voice_float_default_params_through_runner`) plus a live Intel Arc XPU smoke run prevents payload-type mismatches from slipping past unit mocks again.
-- **Next:** Continue interactive UX polishing as needed without locking into production project migrations; when Modal budget refreshes in January, begin `WRK-005` (Finnish forced alignment + Stage 5 distillation dataset on `daw-instrument-vol`).
-
-## 2026-12-19 — Session 005: Ship `WRK-004` 3-Lens Studio UI, Stdlib HTTP API & WebAudio FX Rack (`ui/`)
-
-### Decisions
-
-- **DEC-008**: Build `ui/` on Python stdlib `ThreadingHTTPServer` + zero-build vanilla ES6 & live WebAudio DSP rather than pulling FastAPI/Node/React bundler toolchains.
-  - **Why:** Runs immediately on any local Python 3.10+ interpreter (`python3 -m ui --port 8787`), boots in `< 30 ms`, keeps the entire 3-lens studio (`Composer`, `Provenance Graph`, `Mixer + Horizontal FX Rack`) transparent and easy to iterate on, and enables fast real-HTTP offline tests without external packages.
-  - **Rejected:** FastAPI + Vite/React SPA (missing `fastapi` in `.venv`, adds build latency and dependency drift before real studio UX feedback is gathered).
-  - **Reversibility:** High (clean JSON REST API contract in `specs/004-studio-ui-and-mixer-fx.md` allows swapping either frontend or ASGI server independently).
-
-### Kaizen
-
-- **Learned:** Completing `WRK-001` through `WRK-004` in sequential `WIP = 1` spec-first slices produced a complete, playable local studio (52 offline tests in ~3 s, 12.9 ms pre-commit gate) with zero external web dependencies before spending a single euro on Month-2 Modal training.
-- **Mistakes & mechanism:** Checking for `fastapi` upfront before writing `ui/server.py` avoided a broken import dependency and led to a cleaner zero-dependency stdlib server verified end-to-end over real HTTP sockets (`tests/test_studio_ui_api.py`).
-- **Next:** Human interactive browser + ear-check session (`python3 -m ui --port 8787`) to test real composing ergonomics and live ACE-Step XPU renders; when Modal budget refreshes in January, begin `WRK-005` (Finnish forced alignment + Stage 5 distillation dataset on `daw-instrument-vol`).
-
-## 2026-12-19 — Session 004: Ship `WRK-003` Named DAG Tags, `AudioEngine` Protocol & ACE-Step Bridge
-
-### Decisions
-
-- **DEC-007**: Make project-level configuration (e.g., `project.bpm`, `project.key`, `project.master`) **Named DAG Tags** pointing to canonical nodes (including derived nodes like `finnish.detect_key`) rather than separate project metadata fields, and wire all rendering through `StudioRunner` + pluggable `AudioEngine` protocol with pre-GPU idempotent caching.
-  - **Why:** Unifies the entire studio around one provenance model: editing the `Decimal` node tagged `project.bpm` automatically propagates `stale` to every rendered `Realization`, and `detect_key`'s output can drive `project.key` directly. Pre-GPU `find_derived()` avoids redundant 20-second renders on identical recipes, and keeping `AceStepEngine` behind `AudioEngine` lets Month 2's SVS/SVC snap in cleanly.
-  - **Rejected:** Storing `bpm`/`key` as ad-hoc mutable project header fields outside the DAG (which would break unified provenance and staleness tracking).
-  - **Reversibility:** High (tags are a clean `{tag -> node_id}` map inside `ProvenanceGraph` with full Undo/Redo and JSON persistence).
-
-### Kaizen
-
-- **Learned:** Checking `~/daw/workers/super_instrument_worker.py` before writing `engine/acestep_worker.py` ensured the Intel Arc XPU VAE VRAM patch (`get_effective_free_vram_gb` fix, 2–4 s vs 95 s) and warm `--serve` persistent worker pattern carried over cleanly without pulling any `daw_core` dependency.
-- **Mistakes & mechanism:** Traps `T01` (`[Chorus]` vocal prefix), `T03` (separate instrument vs. vocal LoRAs), `T04` (pre-render Finnish syllable overflow warning), and `T06` (single-GPU render lock) are now mechanically enforced in `engine/acestep_bridge.py` and verified by `tests/test_engine_bridge.py` (`47 passed in 0.25s`).
-- **Next:** Draft `specs/004-studio-ui-and-mixer-fx.md` and build `WRK-004` — the 3-Lens Studio UI (`ui/`): Composer/Lyrics Canvas, interactive Provenance Graph (with Named Tags & 1-click Thaw/Fork), and Mixer (clean Channel Strips + bottom horizontal WebAudio FX Rack).
-
-## 2026-12-19 — Session 003: Ship `WRK-002` Finnish Syllabifier, IPA G2P & Key Detector (`engine/finnish.py`)
-
-### Decisions
-
-- **DEC-006**: Keep `engine/finnish.py` pure Python stdlib (rule-based Finnish phonology + duration-weighted Krumhansl-Schmuckler key profiles) rather than pulling heavy external G2P binaries (`espeak-ng` / `phonemizer`).
-  - **Why:** Finnish orthography-to-phoneme rules are ~99% regular (long vowels, geminates, initial-only `ie/uo/yö` opening diphthongs, `ng -> ŋː`, `nk -> ŋk`, `v -> ʋ`), so pure stdlib runs in `< 1 ms` with zero OS/system binary fragility across both local Arc XPU studio and Modal training containers.
-  - **Rejected:** Requiring `espeak-ng` C libraries in `engine/` (brittle cross-platform install, loses syllable-aligned velar assimilation, and breaks sub-second offline tests).
-  - **Reversibility:** High (an optional compound-word lexicon or neural aligner in `WRK-005` can layer on top without changing function signatures).
-
-### Kaizen
-
-- **Learned:** Separating Finnish opening diphthongs (`ie, uo, yö`, valid only in the initial syllable) from closing diphthongs (`ai..öy`) accurately splits both `yö-hön`/`huo-ne` and non-initial hiatus forms like `pil-vi-en` and `kuo-ri-äy-ri-äi-nen` in one pass. On the real 30-note `piano.daw` melody, duration-weighted Krumhansl-Kessler + diatonic coverage cleanly picks `C# major` (`in_scale_ratio = 1.0`).
-- **Mistakes & mechanism:** Initial manual syllable count in `test_pos04` miscounted 25 syllables as 27; letting `pytest` verify the exact syllabified output caught it immediately (`42 passed in 0.12s`).
-- **Next:** Draft `specs/003-engine-protocol-and-dag-tags.md` incorporating the founder's **Named DAG Tags** idea (e.g. `project.bpm -> node_id`, `project.key -> node_id` so the DAG itself defines all project settings) and implement `WRK-003` (`AudioEngine` protocol + ACE-Step Stage 5 / 2B Turbo bridge).
-
-## 2026-12-19 — Session 002: Ship `WRK-001` Extensible Immutable-Derivation & Thaw DAG (`core/`)
-
-### Decisions
-
-- **DEC-005**: Generalize `core/` into an extensible `NodeKindRegistry` (including primitive `text` and canonical `decimal` nodes) with strictly immutable multi-output `Derivation(command, inputs, output_key, params)`, idempotent derivation via `recipe_hash`, and explicit `thaw()` editable copies carrying a detachable `ThawOrigin`.
-  - **Why:** Allowing primitives (`text`, `decimal`) and future custom node kinds to participate directly in the DAG eliminates schema churn, multi-output `output_key` supports commands that yield multiple artifacts at once, immutability keeps provenance truthful and idempotent, and `thaw()` + `detach_thaw_origin()` gives a safe, explicit workflow for hand-editing AI-generated notes or lyrics.
-  - **Rejected:** Hardcoding only 5 mutable domain classes (`SongMap`, `Phrase`, `Voice`, `Realization`, `MixChain`), which would allow silent in-place corruption of derived artifacts and block future node types.
-  - **Reversibility:** Medium (core graph contract; clean JSON `schema_version = "super-studio-dag-v1"` and extensible kind registry minimize future migrations).
-
-### Kaizen
-
-- **Learned:** Making `Decimal` canonicalization strip trailing zeros without scientific notation (`120.00 -> "120"`, `0.8200 -> "0.82"`) and keeping UI `metadata` outside `content_hash` eliminates false staleness triggers while preserving exact arbitrary-precision hashing. Transitive `is_stale()` propagation is essential for multi-hop pipelines (`text -> syllables -> audio`).
-- **Mistakes & mechanism:** Caught Hugging Face YAML frontmatter rejecting `license_name` with spaces when `license: cc-by-nc-sa-4.0` is already a built-in SPDX tag -> removed `license_name` in `tools/publish_loras.py` and `~/super-studio-loras/README.md`, and wired `DEFAULT_HF_REPO = "henrituhola/super-studio-loras"` into `engine/registry.py`.
-- **Next:** Draft `specs/002-finnish-g2p-key.md` and execute `WRK-002` (Finnish syllabifier, IPA G2P & Krumhansl key detector in `engine/finnish.py`).
-
-## 2026-12-19 — Session 001: Found `super-studio` (Lean Level 2) & Port Proven `engine/` Core
-
-### Decisions
-
-- **DEC-001**: Start `super-studio` as a fresh repository rather than refactoring `~/daw` v1 in place.
-  - **Why:** `~/daw` v1 embeds `Track -> Clip -> Take` deeply across `daw_core`, `server.py`, and 2,600+ lines of `app.js`, plus a 4,146-line `modal_train.py`. Starting clean avoids v1 schema drag while preserving `~/daw` intact as the working archive for *Autonominen Kaaos*.
-  - **Rejected:** In-place rewrite inside `~/daw` (high risk of breaking v1 projects and unconsciously copying v1 UI assumptions).
-  - **Reversibility:** High (shared Modal volume `daw-instrument-vol` and local `~/daw/loras/` remain directly reusable).
-
-- **DEC-002**: Adopt Lean **Level 2** governance (`AGENTS.md <= 75L`, `WORK.md` WIP=1, `BUGS.md`, rolling `JOURNAL.md <= 10`, `specs/`, sub-second `tools/gate.py` with `core/` boundary enforcement).
-  - **Why:** Multi-session engine + UI build needs pre-code seam specs, fault-first tracking, and a mechanical `core/` boundary gate without premature Level 3 swarm DAG ceremony.
-  - **Rejected:** Level 1 (too thin for multi-module provenance + audio engine); Level 3 swarm DAG (`BOARD.md` + disjoint `owns` adds waste while working solo `WIP = 1`).
-  - **Reversibility:** High (can graduate to Level 3 cleanly if parallel agent waves are introduced later).
-
-- **DEC-003**: Make `core/` a pure-Python **Provenance-First DAG** (`SongMap`, `Phrase`, `Voice`, `Realization`, `MixChain`) with zero `ui/` or ML/GPU imports.
-  - **Why:** Solves DAW 1.0's root UX/architecture failures (bolt-on read-only provenance, tracklist-first friction, lost edits, hidden lyrics) and guarantees `< 1 s` deterministic offline testing.
-  - **Rejected:** Classic `Track -> Clip -> Take` timeline model as primary data structure (relegates provenance to an audit log and forces every sketch into a track).
-  - **Reversibility:** Medium (core data model; locked by `specs/001-provenance-dag.md` before coding).
-
-- **DEC-004**: Separate the audio engine into specialized lightweight models (Finnish IPA+F0 SVS ~50–100M + Zero-Shot SVC ~100M + lightweight stem synth) while bridging existing ACE-Step Stage 5 / 2B Turbo weights immediately.
-  - **Why:** Using a 4B full-song diffusion model to synthesize one dry stem wastes ~90% capacity, runs 15–25 s/clip, and still guesses syllable timing implicitly.
-  - **Rejected:** Switching to YuE (7B+1B autoregressive LLM — heavier and slower than ACE-Step); discarding Stage 5 weights before Month-2 Modal budget arrives.
-  - **Reversibility:** High (`AudioEngine` protocol keeps backends swappable).
-
-### Kaizen
-
-- **Learned:** Real use of `~/daw` v1 (`piano.daw` + producing a 9-track album) proved that the symbolic-guided Super-Instrument paradigm works musically, while revealing that DAW UX (auto-save, tracklist dominance, late provenance) and vocal alignment (implicit diffusion vs. explicit IPA+F0) are the two biggest levers for generation 2.
-- **Mistakes & mechanism:** In `~/daw` v1 we had no pre-commit structural/boundary gate and let `app.js` wipe unsaved notes on track click and `modal_train.py` balloon to 4,146 lines -> installed `tools/gate.py` (`G01..G07` incl. `G06-core-boundary` + `--self-test`), `.githooks/pre-commit`, `AGENTS.md` traps `T01..T06`, and pre-code `specs/001-provenance-dag.md`.
-- **Next:** Review `CHARTER.md` and `specs/001-provenance-dag.md` with founder, then execute `WRK-001` (implement `core/` Provenance-First DAG + offline tests).
