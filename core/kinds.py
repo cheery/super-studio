@@ -168,6 +168,8 @@ def _normalize_voice(payload: Any) -> dict[str, Any]:
     }
     if d.get("timbre_ref_sha") is not None:
         out["timbre_ref_sha"] = _require_str("voice", "timbre_ref_sha", d["timbre_ref_sha"], allow_empty=True)
+    if d.get("reference_audio_path") is not None and str(d["reference_audio_path"]).strip():
+        out["reference_audio_path"] = _require_str("voice", "reference_audio_path", d["reference_audio_path"], allow_empty=False)
     for ref_key in ("caption_node_id", "timbre_ref_node_id"):
         if d.get(ref_key) is not None and str(d[ref_key]).strip():
             out[ref_key] = _require_str("voice", ref_key, d[ref_key], allow_empty=False)
@@ -374,6 +376,12 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
                     f"`track.clips[{idx}].trim_end_sec` ({trim_end}) must be > trim_start_sec ({trim_start})"
                 )
             entry["trim_end_sec"] = trim_end
+        for fk in ("fade_in_sec", "fade_out_sec"):
+            if clip.get(fk) is not None:
+                fv = canonical_decimal_str(clip[fk])
+                if Decimal(fv) < 0:
+                    raise PayloadValidationError(f"`track.clips[{idx}].{fk}` must be >= 0, got {fv}")
+                entry[fk] = fv
         clips.append(entry)
 
     # Automation curves with strict non-overlapping validation per `(channel, param)` (TM-1)

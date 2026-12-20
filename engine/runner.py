@@ -190,6 +190,11 @@ class StudioRunner:
         timbre_sha = voice.payload.get("timbre_ref_sha")
         if timbre_sha and self.blob_store.has(timbre_sha):
             return self.blob_store.path_for(timbre_sha)
+        ref_raw = str(voice.payload.get("reference_audio_path") or "").strip()
+        if ref_raw:
+            p = Path(ref_raw).expanduser()
+            if p.is_file():
+                return p.resolve()
         return None
 
     def render_realization(
@@ -303,10 +308,16 @@ class StudioRunner:
         res = engine.render(req)
         sha, audio_path = self.blob_store.put_audio(res.audio, res.sample_rate)
 
+        lead_s = max(0.0, float(res.lead_in_sec))
+        tail_s = max(0.0, float(res.tail_sec))
+        core_s = max(0.0, round(float(res.duration_sec) - lead_s - tail_s, 4))
         realization_payload = {
             "audio_sha256": sha,
             "sample_rate": res.sample_rate,
             "duration_sec": Decimal(str(res.duration_sec)),
+            "lead_in_sec": Decimal(str(round(lead_s, 4))),
+            "core_duration_sec": Decimal(str(core_s)),
+            "tail_sec": Decimal(str(round(tail_s, 4))),
             "section_name": section_name,
             "metrics": {
                 **res.metrics,
@@ -324,7 +335,7 @@ class StudioRunner:
             params=recipe_params,
             node_id=node_id,
             name=name,
-            label=label or f"{voice.payload['name']} ({section_name or phrase.payload['name']})",
+            label=label or f"{voice.name or voice.payload['name']} ({section_name or phrase.name or phrase.payload['name']})",
         )
         return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=res.warnings)
 
@@ -391,6 +402,8 @@ class StudioRunner:
                         "gain_db": eff_gain,
                         "trim_start_sec": float(Decimal(clip.get("trim_start_sec", "0"))),
                         "trim_end_sec": float(Decimal(clip["trim_end_sec"])) if clip.get("trim_end_sec") is not None else None,
+                        "fade_in_sec": float(Decimal(clip["fade_in_sec"])) if clip.get("fade_in_sec") is not None else None,
+                        "fade_out_sec": float(Decimal(clip["fade_out_sec"])) if clip.get("fade_out_sec") is not None else None,
                     }
                 )
             else:
@@ -441,11 +454,28 @@ class StudioRunner:
             gain_db = float(ev.get("gain_db", 0.0))
             if abs(gain_db) > 1e-6:
                 seg *= 10.0 ** (gain_db / 20.0)
-            fade_n = min(int(round(0.005 * sample_rate)), len(seg) // 4)
-            if fade_n > 1:
-                ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float64)[:, None]
-                seg[:fade_n] *= ramp
-                seg[-fade_n:] *= ramp[::-1]
+            # Smooth half-cosine clip fades prevent section-boundary clicks and let release tails dissolve cleanly
+            if ev.get("fade_in_sec") is not None:
+                fade_in_s = float(ev["fade_in_sec"])
+            else:
+                fade_in_s = 0.015
+            if ev.get("fade_out_sec") is not None:
+                fade_out_s = float(ev["fade_out_sec"])
+            elif clip_tail > 0.05 and ev.get("trim_end_sec") is None:
+                fade_out_s = min(0.25, clip_tail * 0.45)
+            elif ev.get("trim_end_sec") is not None:
+                fade_out_s = 0.060
+            else:
+                fade_out_s = 0.025
+
+            fade_in_n = min(int(round(fade_in_s * sample_rate)), len(seg) // 2)
+            fade_out_n = min(int(round(fade_out_s * sample_rate)), len(seg) // 2)
+            if fade_in_n > 1:
+                t_in = np.linspace(0.0, np.pi, fade_in_n, dtype=np.float64)
+                seg[:fade_in_n] *= (0.5 * (1.0 - np.cos(t_in)))[:, None]
+            if fade_out_n > 1:
+                t_out = np.linspace(0.0, np.pi, fade_out_n, dtype=np.float64)
+                seg[-fade_out_n:] *= (0.5 * (1.0 + np.cos(t_out)))[:, None]
 
             eff_lead_in = max(0.0, clip_lead_in - trim_start_s)
             downbeat_sec = float(ev["start_beat"]) * sec_per_beat
@@ -912,6 +942,8 @@ class StudioRunner:
         bpm: float,
         sample_rate: int,
         visiting: set[str],
+        routed_buffers: Mapping[str, tuple[np.ndarray, float, float]] | None = None,
+        auto_by_target: Mapping[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] | None = None,
     ) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
         for mod in modules:
@@ -920,7 +952,14 @@ class StudioRunner:
             sc_id = str(mod.get("sidechain_node_id") or "").strip()
             if sc_id and sc_id not in out and sc_id in graph and sc_id not in visiting:
                 sc_arr, _lead, _tail = self._synthesize_mix_node(
-                    graph, sc_id, bpm=bpm, sample_rate=sample_rate, send_inbox={}, visiting=set(visiting)
+                    graph,
+                    sc_id,
+                    bpm=bpm,
+                    sample_rate=sample_rate,
+                    send_inbox={},
+                    visiting=set(visiting),
+                    routed_buffers=routed_buffers,
+                    auto_by_target=auto_by_target,
                 )
                 out[sc_id] = sc_arr
         return out
@@ -1012,7 +1051,15 @@ class StudioRunner:
 
                 raw_buf, lead, tail = self._mix_aligned_buffers(inputs_to_sum, sample_rate)
                 modules = self._resolve_fx_modules(graph, p)
-                sc_bufs = self._resolve_sidechain_buffers(graph, modules, bpm=bpm, sample_rate=sample_rate, visiting=visiting)
+                sc_bufs = self._resolve_sidechain_buffers(
+                    graph,
+                    modules,
+                    bpm=bpm,
+                    sample_rate=sample_rate,
+                    visiting=visiting,
+                    routed_buffers=routed_buffers,
+                    auto_by_target=auto_by_target,
+                )
                 proc_buf, added_tail = process_fx_chain(
                     raw_buf, sample_rate, modules, extend_tail=True, sidechain_buffers=sc_bufs
                 )
@@ -1087,7 +1134,15 @@ class StudioRunner:
 
                 raw_buf, lead, tail = self._mix_aligned_buffers(summed_items, sample_rate)
                 modules = self._resolve_fx_modules(graph, p)
-                sc_bufs = self._resolve_sidechain_buffers(graph, modules, bpm=bpm, sample_rate=sample_rate, visiting=visiting)
+                sc_bufs = self._resolve_sidechain_buffers(
+                    graph,
+                    modules,
+                    bpm=bpm,
+                    sample_rate=sample_rate,
+                    visiting=visiting,
+                    routed_buffers=routed_buffers,
+                    auto_by_target=auto_by_target,
+                )
                 proc_buf, added_tail = process_fx_chain(
                     raw_buf, sample_rate, modules, extend_tail=True, sidechain_buffers=sc_bufs
                 )

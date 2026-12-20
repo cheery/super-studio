@@ -41,6 +41,8 @@ class RenderResult:
     duration_sec: float
     engine_id: str
     model_ref: str
+    lead_in_sec: float = 0.0
+    tail_sec: float = 0.0
     resolved_params: dict[str, Any] = field(default_factory=dict)
     metrics: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
@@ -86,18 +88,22 @@ class GuideSynthEngine:
     engine_id = "guide_synth"
 
     def render(self, request: RenderRequest) -> RenderResult:
-        guide_notes, duration_sec = phrase_notes_to_guide_notes(
+        guide_notes, core_dur = phrase_notes_to_guide_notes(
             request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
         )
-        audio = render_notes_to_guide(guide_notes, duration_sec, sample_rate=request.sample_rate)
+        tail_sec = max(0.0, float((request.params or {}).get("tail_sec", 0.0)))
+        total_dur = core_dur + tail_sec
+        audio = render_notes_to_guide(guide_notes, total_dur, sample_rate=request.sample_rate)
         actual_dur = float(len(audio)) / float(request.sample_rate)
+        actual_tail = round(max(0.0, actual_dur - core_dur), 4)
         return RenderResult(
             audio=audio,
             sample_rate=request.sample_rate,
             duration_sec=round(actual_dur, 4),
             engine_id=self.engine_id,
             model_ref="neutral_4harmonic_guide",
-            resolved_params={"notes_count": len(guide_notes), "bpm": request.bpm, "key": request.key},
+            tail_sec=actual_tail,
+            resolved_params={"notes_count": len(guide_notes), "bpm": request.bpm, "key": request.key, "tail_sec": actual_tail},
             metrics={"notes_count": len(guide_notes)},
             warnings=(),
         )

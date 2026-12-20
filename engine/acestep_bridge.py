@@ -232,10 +232,13 @@ class AceStepEngine:
 
     def render(self, request: RenderRequest) -> RenderResult:
         """Render a `RenderRequest` via ACE-Step 1.5 (serialized behind T06 GPU lock)."""
-        guide_notes, duration_sec = phrase_notes_to_guide_notes(
+        guide_notes, core_duration_sec = phrase_notes_to_guide_notes(
             request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
         )
+        tail_sec = max(0.0, float((request.params or {}).get("tail_sec", 0.0)))
+        duration_sec = core_duration_sec + tail_sec
         guide_audio = render_notes_to_guide(guide_notes, duration_sec, sample_rate=request.sample_rate)
+        core_samples = max(1, int(round(core_duration_sec * request.sample_rate)))
         target_samples = len(guide_audio)
 
         with tempfile.TemporaryDirectory(prefix="super-studio-acestep-") as tmpdir:
@@ -278,8 +281,21 @@ class AceStepEngine:
             audio, sr = read_audio_file(rendered_path, target_sr=request.sample_rate)
             audio = ensure_stereo_f32(audio)
 
-        pitch_metrics = measure_pitch_fidelity(guide_audio, audio, sample_rate=sr)
-        chroma_metrics = measure_chroma_fidelity(guide_audio, audio, sample_rate=sr)
+        # Apply smooth half-cosine release tail fade so overhang dissolves seamlessly over the next section
+        actual_dur_sec = float(len(audio)) / float(sr)
+        actual_tail_sec = round(max(0.0, actual_dur_sec - core_duration_sec), 4) if tail_sec > 0.0 else 0.0
+        if actual_tail_sec > 0.05:
+            fade_s = min(0.30, actual_tail_sec * 0.45)
+            fade_n = min(len(audio) // 2, int(round(fade_s * sr)))
+            if fade_n > 1:
+                t = np.linspace(0.0, np.pi, fade_n, dtype=np.float32)
+                curve = (0.5 * (1.0 + np.cos(t)))[:, None]
+                audio = audio.copy()
+                audio[-fade_n:] *= curve
+
+        eval_len = min(len(guide_audio), len(audio), core_samples)
+        pitch_metrics = measure_pitch_fidelity(guide_audio[:eval_len], audio[:eval_len], sample_rate=sr)
+        chroma_metrics = measure_chroma_fidelity(guide_audio[:eval_len], audio[:eval_len], sample_rate=sr)
         metrics: dict[str, Any] = {
             "oct_fold": pitch_metrics["within_1_semitone_octave_folded"],
             "within_1_semitone": pitch_metrics["within_1_semitone"],
@@ -293,9 +309,10 @@ class AceStepEngine:
         return RenderResult(
             audio=audio,
             sample_rate=sr,
-            duration_sec=round(float(len(audio)) / float(sr), 4),
+            duration_sec=round(actual_dur_sec, 4),
             engine_id=self.engine_id,
             model_ref=adapter.name,
+            tail_sec=actual_tail_sec,
             resolved_params={
                 "config_path": job["config_path"],
                 "lora_scale": job["lora_scale"],
@@ -304,6 +321,7 @@ class AceStepEngine:
                 "guidance_scale": job["guidance_scale"],
                 "use_adg": job["use_adg"],
                 "shift": job["shift"],
+                "tail_sec": actual_tail_sec,
                 "lyrics_tag_applied": job["lyrics"].splitlines()[0] if request.voice_role == "vocal" else "[Instrumental]",
             },
             metrics=metrics,

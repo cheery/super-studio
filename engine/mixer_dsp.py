@@ -26,6 +26,17 @@ FX_ROLE_PRESETS: dict[str, list[dict[str, Any]]] = {
         {"type": "eq3", "enabled": True, "low_db": -1.0, "mid_db": 1.5, "high_db": 2.0},
         {"type": "comp", "enabled": True, "threshold_db": -16.0, "ratio": 3.5, "attack_ms": 10.0, "release_ms": 120.0},
     ],
+    "deep_baritone_vocal": [
+        {"type": "hpf", "enabled": True, "freq_hz": 75},
+        {"type": "eq3", "enabled": True, "low_db": 0.5, "mid_db": 1.5, "high_db": 4.5},
+        {"type": "comp", "enabled": True, "threshold_db": -18.0, "ratio": 3.2, "attack_ms": 8.0, "release_ms": 120.0},
+    ],
+    "gritty_baritone_vocal": [
+        {"type": "hpf", "enabled": True, "freq_hz": 75},
+        {"type": "comp", "enabled": True, "threshold_db": -20.0, "ratio": 4.0, "attack_ms": 6.0, "release_ms": 100.0},
+        {"type": "eq3", "enabled": True, "low_db": 0.5, "mid_db": 3.0, "high_db": 5.0},
+        {"type": "drive", "enabled": True, "amount": 0.75},
+    ],
     "warm_piano": [
         {"type": "hpf", "enabled": True, "freq_hz": 65},
         {"type": "eq3", "enabled": True, "low_db": 1.0, "mid_db": -0.5, "high_db": 0.5},

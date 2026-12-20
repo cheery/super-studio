@@ -47,3 +47,27 @@ def write_audio_file(path: Path | str, audio: np.ndarray, sample_rate: int, *, s
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(p), ensure_stereo_f32(audio), int(sample_rate), subtype=subtype)
+
+
+def prepare_reference_mono(
+    audio: np.ndarray,
+    src_sr: int,
+    target_sr: int,
+    *,
+    max_sec: float = 6.0,
+    target_peak: float = 0.89,
+) -> np.ndarray:
+    """Convert an arbitrary user/studio reference clip to mono float32 at `target_sr`
+    and peak-normalize both quiet and loud recordings to `target_peak` (-1 dBFS = 0.89)
+    to match the exact training mel distribution of ZeroShotTimbreEncoder (BUG-016)."""
+    arr = np.asarray(audio, dtype=np.float32)
+    mono = (arr.mean(axis=1) if arr.ndim == 2 else arr).astype(np.float32, copy=False)
+    if int(src_sr) != int(target_sr) and len(mono) > 0:
+        mono = resample_linear(ensure_stereo_f32(mono), int(src_sr), int(target_sr)).mean(axis=1).astype(np.float32)
+    max_samples = max(1, int(round(float(max_sec) * int(target_sr))))
+    if len(mono) > max_samples:
+        mono = mono[:max_samples]
+    peak = float(np.max(np.abs(mono))) if len(mono) > 0 else 0.0
+    if peak > 1e-4:
+        mono = (mono * (float(target_peak) / peak)).astype(np.float32)
+    return mono
