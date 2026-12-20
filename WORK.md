@@ -8,9 +8,9 @@
 
 ## Next (Ordered Next-Generation Roadmap)
 
-### WRK-007-full: [Modal — Month 3] Cross-Element Context-Conditioned Stem Synth (~200–300M) + Drums
-- **Because:** Adding cross-element groove/harmony context conditioning (piano/bass listening to vocal/drum stems) plus full Slakh2100 + drum stems unlocks cohesive full-band AI interplay locally without 4B models.
-- **Postcondition:** Context-conditioned stem synth renders cohesive multi-stem grooves with drum & harmonic lock and fits concurrently in local XPU memory alongside SVS 2.0.
+### WRK-007-full: [Modal — Month 3] Expressive Neural Drums & Percussion + Cross-Element Context-Conditioned Stem Synth (~200–300M)
+- **Because:** `WRK-007-light` covered 12 pitched instruments with zero drums/percussion (not even a triangle!), yet expressive drumming (ghost notes, hi-hat sizzle/openness, rimshots, brush/cymbal swells, percussion, and band-locked groove micro-timing) is central to cohesive full-band music; training dedicated neural drums & percussion from `daw-instrument-vol:/vol/slakh2100/train` (`is_drum: true` dry studio kits + GM percussion including triangle/tambourine/shaker) plus cross-element groove/harmony context conditioning (piano/bass/drums listening to each other & vocals) completes the full local Super-Instrument 2.0 band without 4B models (optionally paired with a lightweight local GM drum/percussion sketch engine for instant zero-GPU prototyping).
+- **Postcondition:** Expressive neural drum/percussion + context-conditioned stem synth renders cohesive multi-stem grooves with ghost-note/cymbal dynamics and harmonic lock, fitting concurrently in local XPU memory alongside SVS 2.0.
 
 ### WRK-012: [Modal — Month 3] Streaming MIDI-to-Score Partituuri Transcriber (Inverse of `WRK-011`)
 - **Because:** Standard DAW grid quantization destroys rubato, triplets, and voice separation unless you play to a rigid click; the natural inverse of `WRK-011` (`Score → Human Performance`) is a lightweight streaming neural model (`~5–10M`) that listens continuously to free-time MIDI input, tracks tempo/beat phase without a metronome, segments phrases into musical groups, separates voices/hands, and outputs clean quantized Super Studio `phrase` nodes (and Gestate `.notes`) while preserving original expressive timing offsets.
@@ -19,6 +19,19 @@
 ### WRK-013: [Modal — Month 3] SVS v3 Continuous Emotional Timbre Control (`Loudness + Effort/Brightness + Breathiness`)
 - **Because:** `finnish_svs_v2` conditions frame-by-frame only on phonemes + F0 (guessing uniform loudness and vocal-fold effort across a phrase) and excluded GTSinger's `Pharyngeal`/`Breathy` expressive subsets; adding the exact 3 continuous physical control curves already produced by `WRK-011` (`amplitude`, `brightness`, `noisiness`, trained with 20% conditioning dropout so consonants stay crisp) unlocks continuous whisper → intimate → belting/gritty emotional transitions within a single phrase via a macro slider or Super Studio `curve` automation.
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
+
+### WRK-014: Portable WASM Gesture-Controlled Synth Cartridges (`gestate/audiowasm` + `WasmSynthEngine` + Browser `AudioWorklet`)
+- **Because:** Sharing custom `gestate` synthesizers (and playing them inside Super Studio's DAG/Mixer alongside SVS 2.0 and Stem Synth) currently requires running `gestate` externally and exporting static envelopes; wrapping Gestate's exact `render_block(state, out, want, slots)` `.wasm` ABI with a forward-compatible named gesture binding manifest (`cartridge.json`) lets any ~15 KB `.wasm` instrument run sandboxed both offline (`< 50 ms` via V8 WebAssembly) and live in the browser `AudioWorklet`, automatically scaling as `GestureController` gains richer expressive channels (`v2/v3`).
+- **Spec:** `specs/013-wasm-gesture-synth-cartridges.md`
+- **Postcondition:** Shipped `engine/{wasm_cartridge,wasm_synth_engine}.py` + `engine/wasm_worker.mjs` + `tools/export_gestate_cartridge.py` + UI cartridge picker/importer & dynamic knob sliders + `tests/test_wasm_cartridge.py`, verified bit-exact parity on a live exported `gestate` violin cartridge driven by `models/gesture_controller_v1.pt` inside Super Studio (`pytest` + `tools/gate.py` 7/7 green).
+
+### WRK-015: Composer Phrase Editor Ergonomics (Octave/Transpose, Multi-Select/Copy-Paste, Chord Palette, Step Sequencer & Staff View)
+- **Because:** Real composing in `/tmp/oma-biisi` showed that although the DAG makes phrase reuse clean, editing notes inside a phrase still lacks fast everyday musical operations: shifting notes/phrases ±1 octave (e.g., into Baritone or Basso Profundo) or ±1 semitone, marquee/Shift multi-note selection with group drag & copy/paste/duplicate, quick chord/arpeggio entry, and alternate Step Sequencer & Staff notation views over the same canonical `phrase` notes.
+- **Postcondition:** Piano Roll supports ±12 / ±1 transpose buttons & shortcuts, marquee + Shift-click multi-selection with group move & `Ctrl+C`/`Ctrl+V`/`Ctrl+D` copy/paste/duplicate, 1-click chord/arpeggio palette, and toggleable Piano Roll / Step Sequencer / Musical Staff views over the exact same canonical `phrase` node with full Undo/Redo (`node --check`, UI API tests, and `tools/gate.py` 7/7 green).
+
+### WRK-016: Procedural Preset & Euclidean Rhythm Phrase Generators (DAG-Derived & Thawable)
+- **Because:** Hand-drawing repetitive rhythms, walking basslines, arpeggios, and drum patterns is slow, and Super Studio's Provenance DAG already supports live parametric derivations and explicit `thaw()` editing — making generative preset phrases (Bjorklund Euclidean rhythm generator `E(k, n, rot)`, chord-progression arpeggiator, bassline/comping presets) a natural first-class DAG superpower.
+- **Postcondition:** Pure-Python generators in `core/`/`engine/` produce deterministic derived `phrase` nodes from editable `Decimal`/chord parameters (`E(k, n, rot)`, swing, velocity accents, scale/chord voicing) with instant UI creation, live parameter re-derivation, and 1-click `Thaw` into manual Piano Roll editing (`pytest` + `tools/gate.py` 7/7 green).
 
 ## Done
 
