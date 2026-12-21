@@ -103,14 +103,25 @@ OUTRO_BARS: list[tuple[int, list[int]]] = [
 # ── Delicate Chamber Instrumental Countermelodies ──────────────────────────
 
 def _interlude_cello_8b() -> list[dict[str, Any]]:
-    """Wistful breathing solo cello answering Stanza 1 (8 x 3-beat bars = 24 beats)."""
+    """Wistful breathing solo cello answering Stanza 1 with delicate swells & slides."""
     line = [
         (0.0, 2.8, 52), (3.0, 2.0, 55), (5.0, 1.0, 54),
         (6.0, 2.8, 52), (9.0, 2.5, 48),
         (12.0, 2.8, 57), (15.0, 2.0, 55), (17.0, 1.0, 54),
-        (18.0, 2.8, 52), (21.0, 2.8, 51),  # D#3 gentle yearning into Stanza 2
+        (18.0, 2.8, 52), (21.0, 2.8, 51),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 78} for sb, db, p in line]
+    out: list[dict[str, Any]] = []
+    for sb, db, p in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 78}
+        if sb in (12.0, 21.0):
+            nt["shells"] = [
+                {"type": "slide", "in_st": -2.0, "in_beats": 0.35, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 24.0, "rate_hz": 5.0, "delay_frac": 0.25},
+            ]
+        elif db >= 2.5:
+            nt["shells"] = [{"type": "swell", "peak_pos": 0.55, "min_gain": 0.55}, {"type": "vibrato", "depth_cents": 20.0, "rate_hz": 5.0, "delay_frac": 0.28}]
+        out.append(nt)
+    return out
 
 
 def _interlude_woodwind_8b() -> list[dict[str, Any]]:
@@ -119,9 +130,18 @@ def _interlude_woodwind_8b() -> list[dict[str, Any]]:
         (3.0, 2.5, 76), (6.0, 2.0, 74), (8.0, 1.0, 71),
         (9.0, 2.8, 72),
         (15.0, 2.5, 76), (18.0, 2.0, 78), (20.0, 1.0, 76),
-        (21.0, 2.8, 75),  # D#5 sigh
+        (21.0, 2.8, 75),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 72} for sb, db, p in line]
+    return [
+        {
+            "start_beat": sb,
+            "dur_beats": db,
+            "pitch": p,
+            "velocity": 72,
+            **({"shells": [{"type": "swell", "peak_pos": 0.6, "min_gain": 0.55}]} if db >= 2.5 else {}),
+        }
+        for sb, db, p in line
+    ]
 
 
 def _stanza2_cello_16b() -> list[dict[str, Any]]:
@@ -130,23 +150,54 @@ def _stanza2_cello_16b() -> list[dict[str, Any]]:
         (0.0, 5.5, 52), (6.0, 5.5, 48), (12.0, 5.5, 55), (18.0, 2.8, 54), (21.0, 2.8, 51),
         (24.0, 2.8, 52), (27.0, 2.8, 55), (30.0, 5.5, 57), (36.0, 5.5, 54), (42.0, 5.8, 52),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 76} for sb, db, p in line]
+    return [
+        {
+            "start_beat": sb,
+            "dur_beats": db,
+            "pitch": p,
+            "velocity": 76,
+            "shells": [
+                {"type": "swell", "peak_pos": 0.52, "min_gain": 0.52},
+                {"type": "vibrato", "depth_cents": 22.0, "rate_hz": 5.0, "delay_frac": 0.28},
+            ],
+        }
+        for sb, db, p in line
+    ]
 
 
 def _outro_violin_12b() -> list[dict[str, Any]]:
-    """Fragile, airy solo violin carrying the melody home in the final 12 bars."""
+    """Fragile, airy solo violin carrying the melody home with delicate slides & vibrato."""
     line = [
         (0.0, 2.8, 71), (3.0, 2.8, 72), (6.0, 2.8, 76), (9.0, 2.8, 75),
         (12.0, 2.8, 76), (15.0, 2.0, 79), (17.0, 1.0, 78), (18.0, 2.8, 76), (21.0, 2.8, 74),
-        (24.0, 5.5, 71), (30.0, 5.8, 76),  # quiet floating E5 vanishing into space
+        (24.0, 5.5, 71), (30.0, 5.8, 76),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 74} for sb, db, p in line]
+    out: list[dict[str, Any]] = []
+    for sb, db, p in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 74}
+        if sb in (6.0, 15.0, 30.0):
+            nt["shells"] = [
+                {"type": "slide", "in_st": -2.0, "in_beats": 0.35, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 26.0, "rate_hz": 5.4, "delay_frac": 0.25},
+            ]
+        elif db >= 2.8:
+            nt["shells"] = [
+                {"type": "swell", "peak_pos": 0.55, "min_gain": 0.52},
+                {"type": "vibrato", "depth_cents": 22.0, "rate_hz": 5.2, "delay_frac": 0.28},
+            ]
+        out.append(nt)
+    return out
 
 
 # ── Henri's Ballad Lyrics — 100% Verbatim, 1:1 Aligned in Flowing 3/4 Dactylic Meter! ──
 
 def _vnotes(lyrics: str, spec: list[tuple[float, float, int]]) -> list[dict[str, Any]]:
-    notes = [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 92} for sb, db, p in spec]
+    notes = []
+    for idx, (sb, db, p) in enumerate(spec):
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 92}
+        if db >= 2.0 or (idx == len(spec) - 1 and db >= 1.5):
+            nt["shells"] = [{"type": "vibrato", "depth_cents": 20.0, "rate_hz": 5.1, "delay_frac": 0.28}]
+        notes.append(nt)
     rep = align_lyrics_to_notes(lyrics, notes)
     if rep.status != "exact":
         raise AssertionError(f"1:1 Finnish alignment mismatch on {lyrics!r}: {rep.syllable_count} vs {rep.note_count}")
@@ -455,8 +506,14 @@ def build_sulle_kone(
     g.create_node(
         "curve",
         {
-            "name": "Airy Ballad Fade",
-            "points": [{"x": 0.0, "y": 0.0}, {"x": 0.45, "y": -2.0}, {"x": 0.85, "y": -11.0}, {"x": 1.0, "y": -32.0}],
+            "target_param": "gain_db",
+            "unit": "dB",
+            "points": [
+                {"beat": 0.0, "value": 0.0, "interp": "linear"},
+                {"beat": 10.8, "value": -2.0, "interp": "linear"},
+                {"beat": 20.4, "value": -11.0, "interp": "linear"},
+                {"beat": 24.0, "value": -32.0, "interp": "linear"},
+            ],
         },
         node_id="curve_outro",
         name="Airy Ballad Fade",

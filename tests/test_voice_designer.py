@@ -221,3 +221,29 @@ def test_spec021_example_3_dag_binding_recompute_and_gesso_voice_designer_modal(
             assert r1.ok, r1.error
             r2 = studio.run_command("voice.design voice_vocal mode=synth formant=-2.5 pitch=-4 breath=0.2 grit=0.25 duration=2.0 seed=77")
             assert r2.ok and r2.data["cache_hit"] is True
+
+
+def test_bug033_sculpt_with_non_48k_source_and_pitch_bias(tmp_path: Path) -> None:
+    from engine.audio_io import write_audio_file
+
+    sr_src = 44100
+    t = np.arange(sr_src, dtype=np.float32) / float(sr_src)
+    tone = 0.4 * np.sin(2.0 * np.pi * 160.0 * t).astype(np.float32)
+    src_wav = tmp_path / "src_44k.wav"
+    write_audio_file(src_wav, np.stack([tone, tone], axis=1), sr_src)
+
+    spec = VoiceDesignSpec(
+        mode="sculpt",
+        source_a=str(src_wav),
+        formant_shift=-1.1,
+        pitch_bias=-1.5,
+        sample_rate=48000,
+        duration_sec=2.0,
+        seed=42,
+    )
+    audio, out_sr, metrics = synthesize_voice_sample(spec)
+    assert out_sr == 48000
+    assert audio.ndim == 2 and audio.shape[1] == 2 and len(audio) > 20000
+    assert np.isfinite(audio).all()
+    assert metrics["mode"] == "sculpt"
+

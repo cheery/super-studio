@@ -338,3 +338,48 @@ def test_pos04_stem_synth_slide_vibrato_dsp_and_polyphonic_split(tmp_path: Path)
     assert res_poly.metrics["shell_pitch_dsp"] is True
     assert res_poly.metrics["shell_split_poly"] is True
     assert len(res_poly.audio) == len(res_mono.audio)
+
+
+def test_bug032_svs_engine_forwards_note_shells_in_worker_job(tmp_path: Path) -> None:
+    from engine.svs_engine import FinnishSVSEngine
+
+    ckpt = tmp_path / "finnish_svs_v2.pt"
+    ckpt.write_bytes(b"fake-svs-ckpt")
+    eng = FinnishSVSEngine(search_roots=[tmp_path], persistent=False)
+
+    plain = {"start_beat": 0.0, "dur_beats": 2.0, "pitch": 67, "velocity": 100}
+    slid = {
+        "start_beat": 2.0,
+        "dur_beats": 2.0,
+        "pitch": 72,
+        "velocity": 110,
+        "shells": [
+            {"type": "slide", "in_st": 0.0, "in_beats": 0.25, "out_st": 3.0, "out_beats": 1.0, "curve": "smooth"},
+            {"type": "vibrato", "depth_cents": 38.0, "rate_hz": 6.0, "delay_frac": 0.15},
+        ],
+    }
+    req = RenderRequest(
+        phrase_notes=(plain, slid),
+        length_bars=1.0,
+        bpm=120.0,
+        key="C minor",
+        voice_name="Neito",
+        voice_role="vocal",
+        caption="",
+        model_ref="finnish_svs_v2",
+        lyrics_text="kiitos",
+    )
+    job, _model_name, _warns = eng.build_worker_job(req, output_path=tmp_path / "out.wav", duration_sec=2.0)
+    assert "shells" not in job["notes"][0]
+    assert len(job["notes"][1]["shells"]) == 2
+    assert job["notes"][1]["shells"][0]["type"] == "slide"
+    assert job["notes"][1]["shells"][0]["out_st"] == 3.0
+    assert job["notes"][1]["shells"][1]["type"] == "vibrato"
+
+    # End-to-end check: feeding job["notes"] straight into plan_phrase_frames shifts tail F0 upward!
+    plan = plan_phrase_frames(job["notes"], "kiitos", duration_sec=2.0, bpm=120.0, humanize=0.0, vibrato_depth_cents=0.0)
+    voiced = np.where(plan.uv_mask > 0.5)[0]
+    assert len(voiced) > 20
+    # Tail of note 2 (pitch 72 = C5 = 523 Hz, sliding +3 st -> D#5 = 622 Hz) rises cleanly above 580 Hz!
+    assert float(np.max(plan.f0_hz[voiced[-10:]])) > 580.0
+

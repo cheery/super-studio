@@ -8,6 +8,24 @@
 
 ## Fixed
 
+### BUG-034: `evaluate_automation_samples()` snaps back to `default_value` (`0 dB`) after the final automation segment ends, causing fade-out reverb/release tails to "pop" back up
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Songs with a master `Fade Out` automation (`0 dB -> -26/-28 dB`) ending at the final bar jumped back up in volume (`+11.4 dB` on *Ruudun Valossa* at `120.00 s`) during the remaining `1.5–4 s` of natural clip/reverb tail.
+- **Root cause:** `evaluate_automation_samples()` in `engine/mixer_dsp.py` only wrote samples inside `beats < s_beat + d_beat`, leaving every sample after the final automation segment at `default_value` (`0.0 dB`). Latched `out[beats >= last_end_beat] = last_end_val` (standard DAW automation hold past the final breakpoint, preserving outer-track override precedence).
+- **Verification:** Added `test_bug034_automation_fade_out_holds_terminal_value_through_tail` in `tests/test_track_against_mixer.py`, verified all automation/live-audio tests pass, and re-bounced the Deluxe winter album tracks cleanly with zero fade-out tail pop.
+
+### BUG-033: `voice_designer._load_mono_at_sr()` returns 2D stereo array after `resample_linear()`, crashing `sculpt`/`morph` when `sr != target_sr` and `pitch_bias != 0`
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Calling `synthesize_voice_sample()` in `sculpt` or `morph` mode with non-zero `pitch_bias` on any reference WAV/FLAC whose sample rate differs from `target_sr` (e.g. `44.1 kHz` `henri_vocal.wav`) raised `ValueError: object too deep for desired array` inside `np.interp`.
+- **Root cause:** `engine/audio_io.py::resample_linear()` returns stereo `(N, 2)` via `ensure_stereo_f32()`, so `_load_mono_at_sr()` in `engine/voice_designer.py` returned a 2D array instead of 1D mono whenever resampling ran. Averaged resampled output back to 1D mono (`mono.mean(axis=1)` + `.reshape(-1)`).
+- **Verification:** Added `test_bug033_sculpt_with_non_48k_source_and_pitch_bias` in `tests/test_voice_designer.py` (`44.1 kHz` stereo source sculpted with `pitch_bias=-1.5` at `48 kHz`), verified all 8 Deluxe winter album scripts dry-run cleanly, and confirmed full `pytest -q tests` + `tools/gate.py` 7/7 green.
+
+### BUG-032: `FinnishSVSEngine.build_worker_job()` drops `note.shells` when serializing notes to `svs_worker.py`
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Vocal `phrase` notes wearing composable Note Shells (`slide`, `vibrato`, `tremolo`, `swell`, `accent`, `staccato` from `SPEC-026`) rendered flat without their shells via `FinnishSVSEngine` (`finnish_svs_v2`), even though `engine/svs_planner.py` evaluated shells.
+- **Root cause:** `FinnishSVSEngine.build_worker_job()` in `engine/svs_engine.py` serialized only `start_sec`, `end_sec`, `pitch`, and `velocity` per `GuideNote`, omitting `n.shells`. Forwarded `shells` whenever `n.shells` is non-empty (preserving legacy worker payloads when empty).
+- **Verification:** Added `test_bug032_svs_engine_forwards_note_shells_in_worker_job` in `tests/test_note_shells.py` (verifying `build_worker_job` forwarding + end-to-end `plan_phrase_frames` tail F0 rise `523 Hz → 622 Hz`), ear-verified live `+3 st` vocal panic slide on `"Kiitos, eiku apua!"` in `/home/henri/super-studio-projects/test2`, and confirmed full `pytest -q tests` + `tools/gate.py` 7/7 green.
+
 ### BUG-031: Track Timeline bar numbers and mid-track time-signature flag pills (`B5 3/4`) are overlapped/covered by Lane 0 clips and vertical lane scrolling
 - **Status:** fixed (2026-12-21)
 - **Symptom:** On the Track Arrangement Timeline, bar labels (`B1 4/4`) and purple mid-track time-signature flags (`B5 3/4`) were rendered inside the top of Lane 0 before clips/automations, causing clips on the top lane (and scrolled lanes) to cover the time-signature flags.

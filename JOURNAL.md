@@ -2,6 +2,29 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 031: Fix `BUG-032`/`033`/`034`, Ship 6:00 *"Neito Pulassa"* (`tools/generate_neito_pulassa.py`) & Deluxe Remaster of *Ihminen, Kone ja Talvi*
+
+### Decisions
+
+- **DEC-043**: Forward non-empty `GuideNote.shells` from `FinnishSVSEngine.build_worker_job()` (`BUG-032`), keep `voice_designer._load_mono_at_sr()` strictly 1D after stereo resampling (`BUG-033`), and latch `evaluate_automation_samples()` at the final automation segment's terminal value past `last_end_beat` (`BUG-034`, standard DAW automation hold preventing fade-out reverb tails from snapping back to `0 dB`).
+  - **Why:** Fixed three real studio-polish defects surfaced by listening directly to full multi-minute renders: vocal Note Shell slides were dropped before `svs_worker.py`, `sculpt`/`morph` with `pitch_bias != 0` crashed on `44.1 kHz` reference clips, and song-ending `Fade Out` curves popped back up `+11.4 dB` once `beats >= end_beat`.
+  - **Rejected:** Leaving tails un-latched (audibly pops reverb tails back up) or hand-extending every fade curve manually past reverb decay.
+  - **Reversibility:** High (every fix is surgical with dedicated offline regression tests in `tests/test_note_shells.py`, `tests/test_voice_designer.py`, and `tests/test_track_against_mixer.py`).
+- **DEC-044**: Voice *"Neito Pulassa"* (`tools/generate_neito_pulassa.py`, 6:01 / 360 bars @ 240 BPM) using a human-anchored operetta morph (`mode="morph"`, 68% `fi_soprano_clear.flac` + 32% `human_soprano_de.wav`) in the Finnish soprano sweet spot (`E4–D5`, `1.25–3.5` beats/syl), upgrade `gestate_drums_v1` (`models/wasm/gestate_drums_v1/source.ges`) from filtered white-noise cymbals to a 6-oscillator inharmonic TR-808/bronze metallic alloy + noise-modulated chaotic-FM B20 bronze cymbal bank (distinct Crash, Ride, Open/Closed Hat), and upgrade all 8 tracks of *Kaikukone — Ihminen, Kone ja Talvi* (16:41, `-14.2 LUFS`) with Note Shell slides/vibrato/swells, fixed `beat`/`value` outro fade curves, Gestate WASM drums on Blues/Doom/Waltz choruses, `BUG-030` bass gain-staging, and rebuilt 1080p YouTube release assets.
+  - **Why:** Controlled 8-way XPU A/B ear-checks proved consonant-free `mode="synth"` references + pitches `> D5` + `250 ms` syllables smeared Finnish consonants (`oct_fold` `0.588` → `0.897+` once fixed); ear-checks on `gestate_drums_v1` also proved pure noise cymbals hissed while narrow modal `resonate` filters sounded too bell-like — chaotic FM + 6-osc inharmonic square ring-mod yields authentic hammered bronze cymbals (`0` non-finite samples).
+  - **Rejected:** Keeping `mode="synth"` gritty vowel reference on Finnish vocals, keeping filtered white-noise cymbals on `gestate_drums_v1`, or shipping the album with pre-`BUG-030` bass drop and pre-`BUG-034` fade-out tail pops.
+  - **Reversibility:** High (all 9 song generators and `gestate_drums_v1/source.ges` are deterministic and reproducible).
+- **DEC-045**: Ship `WRK-030` Physical-Modeling Gestate WASM Cartridge Collection (`models/wasm/`: `gestate_bottleneck_v1` 6.7 KB variable-length `slide` Karplus-Strong waveguide, `gestate_marimba_v1` 18.0 KB morphable Marimba/Xylophone/Glockenspiel modal bar, `gestate_bronze_bell_v1` 20.0 KB beating detuned bronze bell & gamelan, `gestate_membrane_v1` 18.8 KB circular Bessel membrane morphing War Tom ↔ Orchestral Timpani, `gestate_windpipe_v1` 5.9 KB blown `pmSelf` reed/didgeridoo, and `gestate_cymbal_plate_v1` 29.1 KB nonlinear von Kármán dispersive Schroeder `allpass` + prime `damped` B20 bronze cymbal plate).
+  - **Why:** Harvested Gestate's real physical-modeling primitives (`slide`, `resonate`, `allpass`, `damped`, `pmSelf`, `wrapFold`) into zero-GPU portable `.wasm`/`.sswasm.zip` instruments discoverable out-of-the-box in Super Studio's Voice Editor, solving static synth cymbal hiss via true nonlinear dispersive bronze plate physics (`0` non-finite samples across all 9 cartridges).
+  - **Rejected:** Adding more subtractive saw/noise synths when Gestate already ships full physical-modeling waveguides and modal resonators.
+  - **Reversibility:** High (every cartridge is self-contained in `models/wasm/<id>/{source.ges,cartridge.json,synth.wasm}` + `.sswasm.zip`).
+
+### Kaizen
+
+- **Learned:** Real human-reference `mode="morph"`/`mode="sculpt"` preserves `ZeroShotTimbreEncoder`'s consonant articulation manifold far better than pure vowel-sweep `mode="synth"`, and DAW-style terminal automation latching (`beats >= last_end_beat`) is essential whenever clip/reverb tails extend past the last arranged bar.
+- **Mistakes & mechanism:** (1) Initial `test2` extension copied the original `mode="synth"` reference and `B4–G5` range without dry-stem ear-checking -> isolated via 8-way XPU A/B and fixed along with `BUG-032`; (2) five earlier winter-album scripts used `x`/`y` instead of `beat`/`value` on `curve_outro`, and `evaluate_automation_samples()` snapped back to `0 dB` after `end_beat` -> both caught by Henri's ear-check & RMS tail inspection and permanently fixed via `BUG-034` + regression test.
+- **Next:** Ready for Christmas Eve YouTube upload (`Kaikukone_-_Ihminen_Kone_ja_Talvi_YouTube_1080p.mp4`), committing `BUG-032/033/034` + `generate_neito_pulassa.py` + Deluxe album updates, and pulling `WRK-007-full` (Neural Drums) next month!
+
 ## 2026-12-21 — Session 030: Ship `WRK-031` Label Propagation & Clip Tails (`SPEC-027`), `WRK-028` Automation Presets & GPU Curve Editor (`SPEC-028`), and `WRK-033` Track Multi-Select, Copy/Paste & Cross-Lane Auto Drag (`SPEC-029`)
 
 ### Decisions
@@ -153,18 +176,3 @@
 - **Learned:** Auditing `core/kinds.py` + `engine/mixer_dsp.py` field-by-field before designing the Mixer polish surfaced every single hidden parameter (`channel_key`, `target_lufs`, `pre_fader`, `attack_ms`, `release_ms`, `sidechain_node_id`, `depth_ms`) so nothing was missed.
 - **Mistakes & mechanism:** Initial `18 px` wide `←`/`→` FX reorder buttons clipped slightly inside Gesso's button padding -> caught immediately by visual PNG inspection of `mixer_complete.png`, widened to `22 px` with crisp ASCII `<`/`>`, re-verified `72 passed` + `tools/gate.py` 7/7 green.
 - **Next:** Live Wayland mixing test on `/tmp/super-studio-gesso-test` and commit `WRK-023` when ready!
-
-## 2026-12-21 — Session 021: Ship `WRK-022` Studio Ergonomics Across Phrase (`WRK-015`), Track Live Automation & Waveforms, and Mixer Sends / Multi-Knob FX / Master WAV Export (`SPEC-018`)
-
-### Decisions
-
-- **DEC-029**: Evaluate Track `curve` automation nodes directly into Gestate's per-frame C `auto_gain` (relative linear multiplier `10^((curve_db - base_db)/20)`) and `auto_pan` (additive offset `curve_pan - base_pan`) buffers inside `GessoStudioApp._sync_audio_for_track()` using `engine.mixer_dsp.evaluate_automation_samples()`.
-  - **Why:** Reuses the exact offline automation evaluator already powering `render(Track, Mixer)` while composing multiplicatively/additively with live `< 10 ms` C fader/pan drags in `studio_audio_slots.c` — so fade-ins and pan sweeps are audible live on `Space` with zero Python in the audio callback.
-  - **Rejected:** Re-rendering full mix WAVs on every automation edit or leaving automation silent during live playback.
-  - **Reversibility:** High (pure scene-publish wiring in `ui/gesso_app.py`; zero changes to `core/` or `studio_audio_slots.c`).
-
-### Kaizen
-
-- **Learned:** Reading `engine/native/studio_audio_slots.c` lines 302–313 before wiring live automation avoided a double-gain mistake (`auto_gain` multiplies `ch->smooth_gain` and `auto_pan` adds to `ch->smooth_pan`), letting live automation curves and live console faders compose naturally on the very first run.
-- **Mistakes & mechanism:** None in this slice — all 4 `SPEC-018` headless tests passed on the first run (`4.47 s`), including real C PCM RMS verification (`late_rms > early_rms * 6.0`), and golden PNGs (`track_ergonomics.png`, `mixer_ergonomics.png`) confirmed zero clipping or overlap across all 4 FX cards and Send bars.
-- **Next:** Live Wayland dogfooding of multi-note Phrase editing, live Track automation + waveforms, and Mixer Sends / multi-knob FX / `⬇ Export WAV` on `/tmp/super-studio-gesso-test`!

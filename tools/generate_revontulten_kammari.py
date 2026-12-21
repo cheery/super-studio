@@ -160,95 +160,143 @@ OUTRO_CHORDS: list[tuple[float, int, list[int]]] = [
 # ── Expressive Solo Melodies (12-bar singing lines!) ───────────────────────
 
 def _cello_theme_a() -> list[dict[str, Any]]:
-    """Haunting, singing solo cello theme in D minor (C3..A4 sweet spot)."""
+    """Haunting, singing solo cello theme in D minor with expressive swells, slides & vibrato."""
     line = [
-        # Bars 1-4: Dm -> Bb -> Gm -> A7
-        (0.0, 2.5, 50, 86), (2.5, 1.5, 53, 88),      # D3 -> F3
-        (4.0, 2.5, 57, 94), (6.5, 1.5, 55, 86),      # A3 -> G3
-        (8.0, 2.0, 53, 88), (10.0, 1.0, 55, 84), (11.0, 1.0, 53, 82),  # F3 -> G3 -> F3
-        (12.0, 3.5, 52, 86),                          # E3 (long yearning cadence on A7)
-        # Bars 5-8: Dm7 -> F -> C -> Gm9 (rising higher into singing tenor clef!)
-        (16.0, 1.5, 57, 90), (17.5, 1.5, 60, 94), (19.0, 1.0, 62, 96),  # A3 -> C4 -> D4
-        (20.0, 2.5, 65, 100), (22.5, 1.5, 64, 92),    # F4 -> E4
-        (24.0, 2.0, 60, 90), (26.0, 2.0, 55, 84),     # C4 -> G3
-        (28.0, 3.5, 58, 90),                          # Bb3
-        # Bars 9-12: Bbmaj7 -> Gm7 -> A7sus4 -> A7
-        (32.0, 2.0, 62, 96), (34.0, 1.0, 60, 90), (35.0, 1.0, 58, 88),  # D4 -> C4 -> Bb3
-        (36.0, 2.5, 57, 92), (38.5, 1.5, 55, 86),     # A3 -> G3
-        (40.0, 2.0, 53, 86), (42.0, 2.0, 52, 84),     # F3 -> E3
-        (44.0, 3.5, 50, 88),                          # D3 warm resolve
+        (0.0, 2.5, 50, 86), (2.5, 1.5, 53, 88),
+        (4.0, 2.5, 57, 94), (6.5, 1.5, 55, 86),
+        (8.0, 2.0, 53, 88), (10.0, 1.0, 55, 84), (11.0, 1.0, 53, 82),
+        (12.0, 3.5, 52, 86),
+        (16.0, 1.5, 57, 90), (17.5, 1.5, 60, 94), (19.0, 1.0, 62, 96),
+        (20.0, 2.5, 65, 100), (22.5, 1.5, 64, 92),
+        (24.0, 2.0, 60, 90), (26.0, 2.0, 55, 84),
+        (28.0, 3.5, 58, 90),
+        (32.0, 2.0, 62, 96), (34.0, 1.0, 60, 90), (35.0, 1.0, 58, 88),
+        (36.0, 2.5, 57, 92), (38.5, 1.5, 55, 86),
+        (40.0, 2.0, 53, 86), (42.0, 2.0, 52, 84),
+        (44.0, 3.5, 50, 88),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": v} for sb, db, p, v in line]
+    out: list[dict[str, Any]] = []
+    for sb, db, p, v in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": v}
+        if sb in (4.0, 20.0, 32.0):
+            nt["shells"] = [
+                {"type": "slide", "in_st": -2.0, "in_beats": 0.3, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 28.0, "rate_hz": 5.4, "delay_frac": 0.25},
+            ]
+        elif db >= 2.5:
+            nt["shells"] = [
+                {"type": "swell", "peak_pos": 0.55, "min_gain": 0.55},
+                {"type": "vibrato", "depth_cents": 24.0, "rate_hz": 5.2, "delay_frac": 0.25},
+            ]
+        out.append(nt)
+    return out
 
 
 def _woodwind_bridge_b() -> list[dict[str, Any]]:
-    """Tender Nordic flute/woodwind solo in sunlit F major (call phrases, leaving space for Violin answers!)."""
+    """Tender Nordic flute/woodwind solo in sunlit F major with airy swells & vibrato."""
     line = [
-        # Bars 1-2 (Fmaj7 -> C/E): Woodwind call
-        (0.5, 1.5, 69, 86), (2.0, 1.0, 72, 90), (3.0, 1.0, 74, 92),     # A4 -> C5 -> D5
-        (4.0, 2.5, 76, 94), (6.5, 1.25, 72, 84),                        # E5 -> C5
-        # Bars 5-6 (F -> C): Woodwind soaring second call
-        (16.0, 1.5, 77, 96), (17.5, 1.5, 76, 92), (19.0, 1.0, 74, 88),  # F5 -> E5 -> D5
-        (20.0, 2.5, 72, 90), (22.5, 1.25, 69, 82),                      # C5 -> A4
-        # Bars 9-12 (Fmaj7 -> Bbmaj7 -> Gm7 -> A7): Woodwind lyrical lead into climax!
-        (32.0, 2.0, 72, 90), (34.0, 1.0, 74, 92), (35.0, 1.0, 76, 96),  # C5 -> D5 -> E5
-        (36.0, 2.5, 77, 100), (38.5, 1.5, 74, 92),                      # F5 -> D5
-        (40.0, 2.0, 70, 90), (42.0, 2.0, 69, 86),                       # Bb4 -> A4
-        (44.0, 3.5, 67, 88),                                            # G4 (tension into Dm!)
+        (0.5, 1.5, 69, 86), (2.0, 1.0, 72, 90), (3.0, 1.0, 74, 92),
+        (4.0, 2.5, 76, 94), (6.5, 1.25, 72, 84),
+        (16.0, 1.5, 77, 96), (17.5, 1.5, 76, 92), (19.0, 1.0, 74, 88),
+        (20.0, 2.5, 72, 90), (22.5, 1.25, 69, 82),
+        (32.0, 2.0, 72, 90), (34.0, 1.0, 74, 92), (35.0, 1.0, 76, 96),
+        (36.0, 2.5, 77, 100), (38.5, 1.5, 74, 92),
+        (40.0, 2.0, 70, 90), (42.0, 2.0, 69, 86),
+        (44.0, 3.5, 67, 88),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": v} for sb, db, p, v in line]
+    out: list[dict[str, Any]] = []
+    for sb, db, p, v in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": v}
+        if db >= 2.5:
+            nt["shells"] = [
+                {"type": "swell", "peak_pos": 0.6, "min_gain": 0.58},
+                {"type": "vibrato", "depth_cents": 22.0, "rate_hz": 5.5, "delay_frac": 0.28},
+            ]
+        out.append(nt)
+    return out
 
 
 def _violin_bridge_b() -> list[dict[str, Any]]:
-    """Delicate solo violin answering the woodwind in Bars 3-4 & 7-8, then harmonizing into the climax!"""
+    """Delicate solo violin answering the woodwind with singing slides & vibrato."""
     line = [
-        # Bars 3-4 (Dm7 -> Bbmaj7): Answering the woodwind
-        (8.5, 1.5, 74, 88), (10.0, 1.0, 72, 86), (11.0, 1.0, 69, 84),   # D5 -> C5 -> A4
-        (12.0, 2.5, 70, 90), (14.5, 1.25, 69, 82),                      # Bb4 -> A4
-        # Bars 7-8 (Gm7 -> C7): Second violin answer
-        (24.5, 1.5, 70, 88), (26.0, 1.0, 74, 92), (27.0, 1.0, 77, 96),  # Bb4 -> D5 -> F5
-        (28.0, 2.5, 76, 94), (30.5, 1.25, 72, 86),                      # E5 -> C5
-        # Bars 10-12: Rising harmonic duet preparing climax
-        (36.5, 2.0, 81, 96), (38.5, 1.5, 77, 92),                       # A5 -> F5
-        (40.0, 2.0, 74, 94), (42.0, 2.0, 73, 96),                       # D5 -> C#5 (leading tone!)
-        (44.0, 3.5, 76, 100),                                           # E5 (launches into C!)
+        (8.5, 1.5, 74, 88), (10.0, 1.0, 72, 86), (11.0, 1.0, 69, 84),
+        (12.0, 2.5, 70, 90), (14.5, 1.25, 69, 82),
+        (24.5, 1.5, 70, 88), (26.0, 1.0, 74, 92), (27.0, 1.0, 77, 96),
+        (28.0, 2.5, 76, 94), (30.5, 1.25, 72, 86),
+        (36.5, 2.0, 81, 96), (38.5, 1.5, 77, 92),
+        (40.0, 2.0, 74, 94), (42.0, 2.0, 73, 96),
+        (44.0, 3.5, 76, 100),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": v} for sb, db, p, v in line]
+    out: list[dict[str, Any]] = []
+    for sb, db, p, v in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": v}
+        if sb in (28.0, 36.5, 44.0):
+            nt["shells"] = [
+                {"type": "slide", "in_st": -2.0, "in_beats": 0.28, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 30.0, "rate_hz": 5.6, "delay_frac": 0.2},
+            ]
+        elif db >= 2.5:
+            nt["shells"] = [{"type": "vibrato", "depth_cents": 26.0, "rate_hz": 5.5, "delay_frac": 0.25}]
+        out.append(nt)
+    return out
 
 
 def _violin_climax_c() -> list[dict[str, Any]]:
-    """Sweeping, passionate solo violin melody an octave above Cello in Section C!"""
+    """Sweeping, passionate solo violin melody with romantic slides & aurora vibrato in Section C!"""
     line = [
-        # Bars 1-4
-        (0.0, 2.5, 74, 98), (2.5, 1.5, 77, 102),       # D5 -> F5
-        (4.0, 2.5, 81, 108), (6.5, 1.5, 79, 98),       # A5 -> G5
+        (0.0, 2.5, 74, 98), (2.5, 1.5, 77, 102),
+        (4.0, 2.5, 81, 108), (6.5, 1.5, 79, 98),
         (8.0, 2.0, 77, 100), (10.0, 1.0, 79, 98), (11.0, 1.0, 77, 94),
-        (12.0, 3.5, 76, 98),                           # E5
-        # Bars 5-8: Emotional peak soaring to Bb5/A5!
+        (12.0, 3.5, 76, 98),
         (16.0, 1.5, 74, 98), (17.5, 1.5, 77, 102), (19.0, 1.0, 81, 108),
-        (20.0, 2.5, 84, 112), (22.5, 1.5, 81, 102),    # C6 -> A5 (peak aurora!)
-        (24.0, 2.0, 79, 100), (26.0, 2.0, 76, 94),     # G5 -> E5
-        (28.0, 3.5, 77, 98),                           # F5
-        # Bars 9-12: Graceful descending resolution
+        (20.0, 2.5, 84, 112), (22.5, 1.5, 81, 102),
+        (24.0, 2.0, 79, 100), (26.0, 2.0, 76, 94),
+        (28.0, 3.5, 77, 98),
         (32.0, 2.0, 81, 104), (34.0, 1.0, 79, 98), (35.0, 1.0, 77, 94),
         (36.0, 2.5, 74, 96), (38.5, 1.5, 72, 90),
         (40.0, 2.0, 70, 90), (42.0, 2.0, 69, 88),
-        (44.0, 3.5, 69, 92),                           # A4 -> hands off to Outro!
+        (44.0, 3.5, 69, 92),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": v} for sb, db, p, v in line]
+    out: list[dict[str, Any]] = []
+    for sb, db, p, v in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": v}
+        if sb in (4.0, 20.0, 32.0):
+            nt["shells"] = [
+                {"type": "slide", "in_st": -2.0, "in_beats": 0.3, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 32.0, "rate_hz": 5.8, "delay_frac": 0.2},
+            ]
+        elif db >= 2.5:
+            nt["shells"] = [
+                {"type": "swell", "peak_pos": 0.55, "min_gain": 0.6},
+                {"type": "vibrato", "depth_cents": 28.0, "rate_hz": 5.6, "delay_frac": 0.22},
+            ]
+        out.append(nt)
+    return out
 
 
 def _cello_outro() -> list[dict[str, Any]]:
     """Gentle 6-bar farewell cello line resolving warmly onto F#3 -> D3 (Picardy third)."""
     line = [
-        (0.0, 3.5, 53, 82),   # F3
-        (4.0, 3.5, 57, 84),   # A3
-        (8.0, 3.5, 55, 78),   # G3
-        (12.0, 3.5, 52, 76),  # E3
-        (16.0, 3.5, 54, 82),  # F#3 (warm major light!)
-        (20.0, 3.8, 50, 74),  # D3 (peaceful rest)
+        (0.0, 3.5, 53, 82),
+        (4.0, 3.5, 57, 84),
+        (8.0, 3.5, 55, 78),
+        (12.0, 3.5, 52, 76),
+        (16.0, 3.5, 54, 82),
+        (20.0, 3.8, 50, 74),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": v} for sb, db, p, v in line]
+    return [
+        {
+            "start_beat": sb,
+            "dur_beats": db,
+            "pitch": p,
+            "velocity": v,
+            "shells": [
+                {"type": "swell", "peak_pos": 0.5, "min_gain": 0.55},
+                {"type": "vibrato", "depth_cents": 22.0, "rate_hz": 5.0, "delay_frac": 0.28},
+            ],
+        }
+        for sb, db, p, v in line
+    ]
 
 
 def build_revontulten_kammari(
@@ -445,12 +493,13 @@ def build_revontulten_kammari(
     g.create_node(
         "curve",
         {
-            "name": "Outro Fade",
+            "target_param": "gain_db",
+            "unit": "dB",
             "points": [
-                {"x": 0.0, "y": 0.0},
-                {"x": 0.55, "y": -2.0},
-                {"x": 0.85, "y": -10.0},
-                {"x": 1.0, "y": -28.0},
+                {"beat": 0.0, "value": 0.0, "interp": "linear"},
+                {"beat": 8.8, "value": -2.0, "interp": "linear"},
+                {"beat": 13.6, "value": -10.0, "interp": "linear"},
+                {"beat": 16.0, "value": -28.0, "interp": "linear"},
             ],
         },
         node_id="curve_outro",

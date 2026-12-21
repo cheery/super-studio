@@ -154,14 +154,23 @@ def _upright_bass(chords: list[tuple[float, float, int, list[int]]]) -> list[dic
 
 
 def _warm_cello_verse() -> list[dict[str, Any]]:
-    """Lyrical singing cello counter-line under Verses 2 & 3 (stays warm below voice)."""
+    """Lyrical singing cello counter-line under Verses 2 & 3 with gentle swells & vibrato."""
     line = [
         (0.0, 3.6, 47), (4.0, 1.8, 52), (6.0, 1.8, 51),
         (8.0, 3.6, 47), (12.0, 1.8, 52), (14.0, 1.8, 54),
         (16.0, 3.6, 51), (20.0, 3.6, 56),
         (24.0, 1.8, 52), (26.0, 1.8, 49), (28.0, 2.2, 54), (30.5, 1.5, 47),
     ]
-    return [{"start_beat": sb, "dur_beats": d, "pitch": p, "velocity": 74} for sb, d, p in line]
+    return [
+        {
+            "start_beat": sb,
+            "dur_beats": d,
+            "pitch": p,
+            "velocity": 74,
+            **({"shells": [{"type": "swell", "peak_pos": 0.55, "min_gain": 0.58}, {"type": "vibrato", "depth_cents": 20.0, "rate_hz": 5.0, "delay_frac": 0.28}]} if d >= 3.0 else {}),
+        }
+        for sb, d, p in line
+    ]
 
 
 def _bridge_woodwind() -> list[dict[str, Any]]:
@@ -184,7 +193,7 @@ def _bridge_woodwind() -> list[dict[str, Any]]:
 
 
 def _bridge_violin() -> list[dict[str, Any]]:
-    """Warm singing folk-violin harmony answering the woodwind on the ice."""
+    """Warm singing folk-violin harmony answering the woodwind with playful slides & vibrato."""
     line = [
         (0.0, 2.0, 68), (2.0, 2.0, 71),
         (4.0, 2.0, 71), (6.0, 1.8, 75),
@@ -195,7 +204,18 @@ def _bridge_violin() -> list[dict[str, Any]]:
         (24.0, 2.0, 73), (26.0, 2.0, 68),
         (28.0, 2.0, 70), (30.0, 1.8, 73),
     ]
-    return [{"start_beat": sb, "dur_beats": d, "pitch": p, "velocity": 78} for sb, d, p in line]
+    out: list[dict[str, Any]] = []
+    for sb, d, p in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": d, "pitch": p, "velocity": 78}
+        if sb in (8.0, 20.0):
+            nt["shells"] = [
+                {"type": "slide", "in_st": -2.0, "in_beats": 0.22, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 26.0, "rate_hz": 5.6, "delay_frac": 0.25},
+            ]
+        elif sb in (6.0, 22.0, 30.0):
+            nt["shells"] = [{"type": "vibrato", "depth_cents": 24.0, "rate_hz": 5.5, "delay_frac": 0.25}]
+        out.append(nt)
+    return out
 
 
 def _strings_bloom() -> list[dict[str, Any]]:
@@ -279,8 +299,10 @@ def _vocal_notes_for_stanza(lyrics: str) -> list[dict[str, Any]]:
             f"Syllable/note mismatch: {rep.syllable_count} syllables vs {rep.note_count} notes:\n"
             f"  syllables={[p.syllable for p in rep.pairs]}\n  lyrics={lyrics!r}"
         )
-    for n, pair in zip(notes, rep.pairs):
+    for idx, (n, pair) in enumerate(zip(notes, rep.pairs)):
         n["lyric"] = pair.syllable
+        if float(n["dur_beats"]) >= 1.5 and idx in (6, 14, 18, 21, 28):
+            n["shells"] = [{"type": "vibrato", "depth_cents": 22.0, "rate_hz": 5.4, "delay_frac": 0.25}]
     return notes
 
 
@@ -506,8 +528,14 @@ def build_kettu_juoksi(
     g.create_node(
         "curve",
         {
-            "name": "Sunlit Snow Fade",
-            "points": [{"x": 0.0, "y": 0.0}, {"x": 0.55, "y": -1.0}, {"x": 0.85, "y": -8.0}, {"x": 1.0, "y": -28.0}],
+            "target_param": "gain_db",
+            "unit": "dB",
+            "points": [
+                {"beat": 0.0, "value": 0.0, "interp": "linear"},
+                {"beat": 6.6, "value": -1.0, "interp": "linear"},
+                {"beat": 10.2, "value": -8.0, "interp": "linear"},
+                {"beat": 12.0, "value": -28.0, "interp": "linear"},
+            ],
         },
         node_id="curve_outro",
         name="Sunlit Snow Fade",

@@ -4,17 +4,13 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-031`, `WRK-028`, and `WRK-033` all complete!)*
+*(Queue open — `WRK-030` Physical-Modeling Gestate WASM Cartridge Library complete!)*
 
 ## Next (Ordered Roadmap)
 
 ### WRK-029: Live MIDI Controller Input & Recording into Canonical `phrase` Nodes
 - **Because:** Entering expressive melodies, chords, and drum grooves by mouse click alone is slower than playing a physical MIDI keyboard/pad controller, and live MIDI capture also establishes the input pipeline for `WRK-012` (Streaming MIDI-to-Score Partituuri Transcriber).
 - **Postcondition:** Zero-heavy-dependency Linux ALSA/MIDI input listener wired to instant live auditioning (Gestate `AuditionSynthSlot` / active WASM cartridge) and record-into-`phrase` with Undo/Redo and optional snap quantization, verified by mock MIDI event stream tests + `tools/gate.py` 7/7 green.
-
-### WRK-030: Expanded Portable Gestate WASM Synth Cartridge Library
-- **Because:** `WRK-014` shipped 3 starter cartridges (`gestate_violin_v1`, `gestate_polysaw_v1`, `gestate_drums_v1`), leaving common zero-GPU sketching voices (analog/FM bass, electric piano, lush pad/strings, pluck) dependent on heavier neural models.
-- **Postcondition:** Exported and verified additional portable `.wasm` / `.sswasm.zip` Gestate cartridges with curated named gesture & knob bindings discoverable out-of-the-box in the Voice Editor, ear-checked and passing `tests/test_wasm_cartridge.py` + `tools/gate.py` 7/7 green.
 
 ### WRK-007-full: [Modal — Month 3] Expressive Neural Drums & Percussion + Polyphonic MPE Pitch-Bend (`pitch_frac` / `f0_hz`) + Cross-Element Context-Conditioned Stem Synth (~200–300M)
 - **Because:** `WRK-007-light` covered 12 pitched instruments on a discrete 88-key MIDI grid with zero drums/percussion (not even a triangle!) and no native continuous per-note pitch bend (currently bridged by post-render phase-vocoder DSP in `SPEC-026`), yet expressive drumming (ghost notes, hi-hat sizzle/openness, rimshots, brush/cymbal swells, percussion, and band-locked groove micro-timing), native polyphonic per-note MPE pitch slides/vibrato (`pitch_frac ∈ [-0.5, +0.5]` semitone channel per key + continuous `f0_hz` on solo URMP strings/brass/woodwinds/bass), and cross-element groove/harmony context conditioning (piano/bass/drums listening to each other & vocals) are central to cohesive full-band music without 4B models.
@@ -29,6 +25,10 @@
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ## Done
+
+### WRK-030: Expanded Portable Gestate WASM Synth Cartridge Library (Physical-Modeling Collection)
+- **Because:** `WRK-014` shipped 3 starter cartridges (`gestate_violin_v1`, `gestate_polysaw_v1`, `gestate_drums_v1`), leaving Gestate's physical-modeling primitives (Karplus-Strong `slide` waveguides, modal struck `resonate` bars/bells/membranes, blown `pmSelf` wind pipes, and dispersive nonlinear bronze cymbal plates) untapped in Super Studio.
+- **Postcondition:** Exported, `.sswasm.zip`-bundled, and ear-verified 6 new physical-modeling WASM cartridges (`gestate_bottleneck_v1` 6.7 KB, `gestate_marimba_v1` 18.0 KB, `gestate_bronze_bell_v1` 20.0 KB, `gestate_membrane_v1` 18.8 KB, `gestate_windpipe_v1` 5.9 KB, `gestate_cymbal_plate_v1` 29.1 KB) plus upgraded `gestate_drums_v1` to metallic B20 bronze cymbals; all 9 cartridges verified in `tests/test_wasm_cartridge.py` + full `pytest` suite + `tools/gate.py` 7/7 green.
 
 ### WRK-033: Track Timeline Multi-Select, Copy/Paste/Duplicate & Cross-Lane Automation Drag (`SPEC-029`)
 - **Because:** Arranging multi-section songs on the Track Timeline previously supported only single-clip drag, lacked multi-selection and Copy/Paste/Duplicate, and did not allow dragging automation blocks across beats or lanes.

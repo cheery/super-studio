@@ -31,6 +31,7 @@ from engine.runner import StudioRunner
 from engine.stem_engine import StemSynthEngine
 from engine.store import AudioBlobStore
 from engine.svs_engine import FinnishSVSEngine
+from engine.wasm_synth_engine import WasmSynthEngine
 
 BPM = Decimal("120")
 KEY = "D minor"
@@ -100,10 +101,155 @@ def _doom_intro_bass_3bar() -> list[dict[str, Any]]:
 
 def _doom_intro_cello_3bar() -> list[dict[str, Any]]:
     return [
-        {"start_beat": 0.0, "dur_beats": 3.8, "pitch": 50, "velocity": 86},
-        {"start_beat": 4.0, "dur_beats": 3.8, "pitch": 46, "velocity": 84},
+        {"start_beat": 0.0, "dur_beats": 3.8, "pitch": 50, "velocity": 86, "shells": [{"type": "swell", "peak_pos": 0.55, "min_gain": 0.45}, {"type": "vibrato", "depth_cents": 26.0, "rate_hz": 5.0, "delay_frac": 0.25}]},
+        {"start_beat": 4.0, "dur_beats": 3.8, "pitch": 46, "velocity": 84, "shells": [{"type": "slide", "in_st": 2.0, "in_beats": 0.35, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"}, {"type": "vibrato", "depth_cents": 26.0, "rate_hz": 5.0, "delay_frac": 0.25}]},
         {"start_beat": 8.0, "dur_beats": 2.0, "pitch": 43, "velocity": 84},
-        {"start_beat": 10.0, "dur_beats": 1.9, "pitch": 52, "velocity": 88},
+        {"start_beat": 10.0, "dur_beats": 1.9, "pitch": 52, "velocity": 88, "shells": [{"type": "swell", "peak_pos": 0.7, "min_gain": 0.45}]},
+    ]
+
+
+def _doom_drums_verse_7bar() -> list[dict[str, Any]]:
+    """Sinister, heavy gothic doom metal shells (7 bars = 28 beats): double-kick growls + layered snare/tom slams (cymbals live on physical bronze plate!)."""
+    notes: list[dict[str, Any]] = []
+    for bar in range(7):
+        sb = bar * 4.0
+        # Sinister doom double-kick rumble on beat 1 and pickup into crushing beat 3!
+        notes.append({"start_beat": sb + 0.0, "dur_beats": 0.25, "pitch": 36, "velocity": 127})
+        notes.append({"start_beat": sb + 0.5, "dur_beats": 0.25, "pitch": 36, "velocity": 112})
+        notes.append({"start_beat": sb + 1.5, "dur_beats": 0.25, "pitch": 36, "velocity": 114})
+        notes.append({"start_beat": sb + 1.75, "dur_beats": 0.25, "pitch": 36, "velocity": 120})
+        # Crushing layered Snare + Low Tom cathedral war-drum slam on beat 3!
+        notes.append({"start_beat": sb + 2.0, "dur_beats": 0.25, "pitch": 38, "velocity": 127})
+        notes.append({"start_beat": sb + 2.0, "dur_beats": 0.25, "pitch": 45, "velocity": 122})
+        notes.append({"start_beat": sb + 3.25, "dur_beats": 0.25, "pitch": 36, "velocity": 110})
+        notes.append({"start_beat": sb + 3.5, "dur_beats": 0.25, "pitch": 36, "velocity": 118})
+        if bar == 6:
+            # Thunderous double-kick + tom/snare cascade straight into the Chorus!
+            for off, p, v in (
+                (2.5, 45, 120), (2.75, 36, 122), (3.0, 45, 124), (3.0, 38, 120),
+                (3.25, 36, 124), (3.5, 38, 127), (3.5, 45, 126), (3.75, 38, 127),
+            ):
+                notes.append({"start_beat": sb + off, "dur_beats": 0.25, "pitch": p, "velocity": v})
+    return notes
+
+
+def _doom_drums_chorus_8bar() -> list[dict[str, Any]]:
+    """Apocalyptic cathedral doom metal chorus shells (8 bars = 32 beats): pounding double kicks & war toms."""
+    notes: list[dict[str, Any]] = []
+    for bar in range(8):
+        sb = bar * 4.0
+        # Relentless evil double-kick doom gallop
+        for k_off, k_vel in ((0.0, 127), (0.25, 114), (0.5, 120), (1.25, 110), (1.5, 118), (1.75, 124), (3.0, 122), (3.25, 114), (3.5, 124)):
+            notes.append({"start_beat": sb + k_off, "dur_beats": 0.25, "pitch": 36, "velocity": k_vel})
+        # Brutal layered Snare + Low Tom backbeat on beat 3 (+ flam slam on beat 4.5 on even bars)
+        notes.append({"start_beat": sb + 2.0, "dur_beats": 0.25, "pitch": 38, "velocity": 127})
+        notes.append({"start_beat": sb + 2.0, "dur_beats": 0.25, "pitch": 45, "velocity": 126})
+        if bar % 2 == 1 and bar < 7:
+            notes.append({"start_beat": sb + 3.5, "dur_beats": 0.25, "pitch": 45, "velocity": 122})
+            notes.append({"start_beat": sb + 3.75, "dur_beats": 0.25, "pitch": 38, "velocity": 124})
+        if bar == 7:
+            # Brutal cathedral doom turnaround fill
+            for off, p, v in (
+                (2.25, 36, 124), (2.5, 45, 124), (2.75, 38, 124),
+                (3.0, 45, 127), (3.0, 36, 127), (3.25, 38, 126),
+                (3.5, 45, 127), (3.5, 38, 127), (3.75, 38, 127),
+            ):
+                notes.append({"start_beat": sb + off, "dur_beats": 0.25, "pitch": p, "velocity": v})
+    return notes
+
+
+def _doom_cymbals_verse_7bar() -> list[dict[str, Any]]:
+    """Physical B20 bronze cymbal plate (`gestate_cymbal_plate_v1`) for the 7-bar Verse: dark bronze hats, B20 crashes & china buildup."""
+    notes: list[dict[str, Any]] = []
+    for bar in range(7):
+        sb = bar * 4.0
+        if bar in (0, 4):
+            notes.append({"start_beat": sb, "dur_beats": 0.5, "pitch": 49, "velocity": 118})
+        elif bar == 2:
+            notes.append({"start_beat": sb, "dur_beats": 0.5, "pitch": 57, "velocity": 110})
+        elif bar == 6:
+            # Dark hammered china smash leading into the Chorus!
+            notes.append({"start_beat": sb, "dur_beats": 0.5, "pitch": 52, "velocity": 122})
+        # Subtle dark bronze ride/hat pulse (keeps plenty of air for Henri's baritone)
+        for beat in range(4):
+            if beat == 0 and bar in (0, 2, 4, 6):
+                continue
+            p = 46 if beat == 2 else 42
+            v = 86 if beat == 2 else 68
+            notes.append({"start_beat": sb + float(beat), "dur_beats": 0.25, "pitch": p, "velocity": v})
+    return notes
+
+
+def _doom_cymbals_chorus_8bar() -> list[dict[str, Any]]:
+    """Physical B20 bronze cymbal plate (`gestate_cymbal_plate_v1`) for the 8-bar Gothic Chorus: B20 crashes, dark china accents & bronze ride."""
+    notes: list[dict[str, Any]] = []
+    for bar in range(8):
+        sb = bar * 4.0
+        # Alternating massive B20 Crash (49) & wicked Dark China (52) on downbeats!
+        if bar in (0, 4):
+            notes.append({"start_beat": sb, "dur_beats": 0.5, "pitch": 49, "velocity": 127})
+        elif bar in (2, 6):
+            notes.append({"start_beat": sb, "dur_beats": 0.5, "pitch": 52, "velocity": 124})
+        else:
+            notes.append({"start_beat": sb, "dur_beats": 0.5, "pitch": 57, "velocity": 116})
+        # Glassy bronze ride bell/bow pulse on beats 2, 3, 4
+        for beat, vel in ((1.0, 82), (2.0, 96), (3.0, 84)):
+            notes.append({"start_beat": sb + beat, "dur_beats": 0.25, "pitch": 51 if beat != 2.0 else 46, "velocity": vel})
+        if bar == 7:
+            # Explosive china + crash climax on final turnaround!
+            notes.append({"start_beat": sb + 3.5, "dur_beats": 0.5, "pitch": 52, "velocity": 126})
+    return notes
+
+
+def _doom_timpani_intro_3bar() -> list[dict[str, Any]]:
+    """Solemn cathedral orchestral timpani (`gestate_membrane_v1`) under Henri's 3-bar Doom Intro (Dm -> Bb -> Gm -> A)."""
+    return [
+        {"start_beat": 0.0, "dur_beats": 2.0, "pitch": 38, "velocity": 112},   # D2 cathedral strike
+        {"start_beat": 3.5, "dur_beats": 0.5, "pitch": 38, "velocity": 84},    # pickup
+        {"start_beat": 4.0, "dur_beats": 2.0, "pitch": 34, "velocity": 108},   # Bb1 thunder
+        {"start_beat": 8.0, "dur_beats": 1.5, "pitch": 43, "velocity": 104},   # G2
+        {"start_beat": 10.0, "dur_beats": 1.0, "pitch": 45, "velocity": 112},  # A2 dominant swell
+        {"start_beat": 11.0, "dur_beats": 0.5, "pitch": 45, "velocity": 96},
+        {"start_beat": 11.5, "dur_beats": 0.5, "pitch": 45, "velocity": 114},
+    ]
+
+
+def _doom_timpani_verse_roll_7bar() -> list[dict[str, Any]]:
+    """Tasteful timpani punctuation in Verse: rests during quiet bars, swells with an ominous crescendo roll in bar 7 into Chorus!"""
+    notes: list[dict[str, Any]] = [
+        # Subtle solemn D2 toll on bar 1 & bar 4
+        {"start_beat": 0.0, "dur_beats": 2.0, "pitch": 38, "velocity": 96},
+        {"start_beat": 12.0, "dur_beats": 2.0, "pitch": 38, "velocity": 98},
+        # Bar 7 (beats 24..28): ominous A2 -> D2 crescendo timpani roll slamming straight into Chorus!
+        {"start_beat": 24.0, "dur_beats": 1.0, "pitch": 45, "velocity": 94},
+    ]
+    for idx, (off, vel) in enumerate(((25.0, 82), (25.5, 90), (26.0, 98), (26.5, 106), (27.0, 114), (27.25, 118), (27.5, 122), (27.75, 126))):
+        notes.append({"start_beat": off, "dur_beats": 0.25, "pitch": 45 if idx < 6 else 38, "velocity": vel})
+    return notes
+
+
+def _doom_timpani_chorus_8bar() -> list[dict[str, Any]]:
+    """Majestic cathedral orchestral timpani (`gestate_membrane_v1`) doubling the Gothic Chorus progression (Dm -> Bb -> Gm -> A7 x2)."""
+    prog = [(0.0, 38), (4.0, 34), (8.0, 43), (12.0, 45), (16.0, 38), (20.0, 34), (24.0, 43), (28.0, 45)]
+    notes: list[dict[str, Any]] = []
+    for idx, (sb, root) in enumerate(prog):
+        notes.append({"start_beat": sb, "dur_beats": 1.5, "pitch": root, "velocity": 122})
+        notes.append({"start_beat": sb + 2.0, "dur_beats": 1.0, "pitch": root, "velocity": 106})
+        if idx in (3, 7):
+            # Thunderous A2 orchestral timpani roll at end of 4-bar phrase!
+            for off, vel in ((3.0, 102), (3.25, 110), (3.5, 118), (3.75, 126)):
+                notes.append({"start_beat": sb + off, "dur_beats": 0.25, "pitch": 45, "velocity": vel})
+        else:
+            notes.append({"start_beat": sb + 3.5, "dur_beats": 0.5, "pitch": root, "velocity": 98})
+    return notes
+
+
+def _doom_timpani_outro_3bar() -> list[dict[str, Any]]:
+    """Final solemn cathedral D2 timpani tolls fading into the dark."""
+    return [
+        {"start_beat": 0.0, "dur_beats": 3.0, "pitch": 38, "velocity": 108},
+        {"start_beat": 4.0, "dur_beats": 3.0, "pitch": 34, "velocity": 86},
+        {"start_beat": 8.0, "dur_beats": 3.5, "pitch": 38, "velocity": 72},
     ]
 
 
@@ -211,13 +357,32 @@ def _chorus_cello_8bar() -> list[dict[str, Any]]:
         (0.0, 3.8, 57), (4.0, 3.8, 58), (8.0, 2.0, 55), (10.0, 1.8, 53), (12.0, 3.8, 52),
         (16.0, 3.8, 62), (20.0, 3.8, 58), (24.0, 2.0, 55), (26.0, 1.8, 53), (28.0, 3.8, 52),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 90} for sb, db, p in line]
+    out: list[dict[str, Any]] = []
+    for sb, db, p in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 90}
+        if sb in (0.0, 16.0):
+            nt["shells"] = [
+                {"type": "slide", "in_st": -2.0, "in_beats": 0.35, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 32.0, "rate_hz": 5.2, "delay_frac": 0.2},
+            ]
+        elif db >= 3.5:
+            nt["shells"] = [
+                {"type": "swell", "peak_pos": 0.55, "min_gain": 0.5},
+                {"type": "vibrato", "depth_cents": 28.0, "rate_hz": 5.0, "delay_frac": 0.22},
+            ]
+        out.append(nt)
+    return out
 
 
 # ── Deep Soothing Finnish Baritone Vocals (following Henri's exact `phrase_0032` rhythm!) ──
 
 def _vnotes(lyrics: str, spec: list[tuple[float, float, int]]) -> list[dict[str, Any]]:
-    notes = [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 96} for sb, db, p in spec]
+    notes = []
+    for idx, (sb, db, p) in enumerate(spec):
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 96}
+        if db >= 1.8 or (idx == len(spec) - 1 and db >= 1.5):
+            nt["shells"] = [{"type": "vibrato", "depth_cents": 26.0, "rate_hz": 5.0, "delay_frac": 0.22}]
+        notes.append(nt)
     rep = align_lyrics_to_notes(lyrics, notes)
     if rep.status != "exact":
         raise AssertionError(f"1:1 Finnish alignment mismatch for {lyrics!r}: {rep.syllable_count} vs {rep.note_count}")
@@ -426,6 +591,56 @@ def build_henri_doom(
     p_o_verse = mk_ph("p_o_verse", "Organ Verse (7b)", 7, _verse_organ_7bar())
     p_p_verse = mk_ph("p_p_verse", "Dark Piano Verse (7b)", 7, _verse_piano_7bar())
     p_s_chorus = mk_ph("p_s_chorus", "Gothic Strings Chorus (8b)", 8, _chorus_strings_8bar())
+    p_d_verse = mk_ph("p_d_verse", "Doom Drums Verse (7b)", 7, _doom_drums_verse_7bar())
+    p_d_chorus = mk_ph("p_d_chorus", "Doom Drums Chorus (8b)", 8, _doom_drums_chorus_8bar())
+    p_cym_verse = mk_ph("p_cym_verse", "Physical B20 Cymbals Verse (7b)", 7, _doom_cymbals_verse_7bar())
+    p_cym_chorus = mk_ph("p_cym_chorus", "Physical B20 Cymbals Chorus (8b)", 8, _doom_cymbals_chorus_8bar())
+    p_timp_intro = mk_ph("p_timp_intro", "Cathedral Timpani Intro (3b)", 3, _doom_timpani_intro_3bar())
+    p_timp_verse = mk_ph("p_timp_verse", "Cathedral Timpani Verse Roll (7b)", 7, _doom_timpani_verse_roll_7bar())
+    p_timp_chorus = mk_ph("p_timp_chorus", "Cathedral Timpani Chorus (8b)", 8, _doom_timpani_chorus_8bar())
+    p_timp_outro = mk_ph("p_timp_outro", "Cathedral Timpani Outro (3b)", 3, _doom_timpani_outro_3bar())
+
+    v_drums = g.create_node(
+        "voice",
+        {
+            "name": "Cathedral Doom Drums (WASM)",
+            "role": "instrument",
+            "caption": "",
+            "engine_id": "wasm_synth" if render else "guide_synth",
+            "model_ref": "gestate_drums_v1" if render else "default",
+            "default_params": {},
+        },
+        node_id="v_drums",
+        name="Cathedral Doom Drums (WASM)",
+    ).id
+
+    v_cymbals = g.create_node(
+        "voice",
+        {
+            "name": "Physical B20 Bronze Cymbals (WASM)",
+            "role": "instrument",
+            "caption": "",
+            "engine_id": "wasm_synth" if render else "guide_synth",
+            "model_ref": "gestate_cymbal_plate_v1" if render else "default",
+            "default_params": {"knobs": {"plate_bright": 0.56, "turbulence": 0.68, "decay": 0.70}},
+        },
+        node_id="v_cymbals",
+        name="Physical B20 Bronze Cymbals (WASM)",
+    ).id
+
+    v_timpani = g.create_node(
+        "voice",
+        {
+            "name": "Cathedral Orchestral Timpani (WASM)",
+            "role": "instrument",
+            "caption": "",
+            "engine_id": "wasm_synth" if render else "guide_synth",
+            "model_ref": "gestate_membrane_v1" if render else "default",
+            "default_params": {"knobs": {"kettle_tune": 0.86, "skin_decay": 0.72, "stick_snap": 0.46, "room_mix": 0.26}},
+        },
+        node_id="v_timpani",
+        name="Cathedral Orchestral Timpani (WASM)",
+    ).id
 
     vox_pids: list[str] = []
     for item in DOOM_VOCALS:
@@ -436,7 +651,31 @@ def build_henri_doom(
     if render:
         engines["stem_synth"] = StemSynthEngine()
         engines["finnish_svs"] = FinnishSVSEngine()
+        engines["wasm_synth"] = WasmSynthEngine()
     runner = StudioRunner(AudioBlobStore(out_dir / "audio"), engines=engines)
+
+    # Sculpt Henri's real voice subtly into a deep cathedral Basso Profundo (preserves 100% human consonants!)
+    if singer_ref.is_file():
+        runner.synthesize_voice_reference(
+            g,
+            v_vocal,
+            spec={
+                "mode": "sculpt",
+                "source_a": str(singer_ref.resolve()),
+                "formant_shift": -1.1,
+                "pitch_bias": -1.0,
+                "breathiness": 0.08,
+                "grit": 0.08,
+                "brightness": 0.12,
+                "nasality": -0.05,
+                "warmth": 0.42,
+                "vibrato_depth": 20.0,
+                "vibrato_rate": 5.0,
+                "seed": 42,
+            },
+            bind_to_voice=True,
+            name="Henri Cathedral Basso Profundo (Sculpt)",
+        )
 
     def r_inst(pid: str, vid: str, seed: int) -> str:
         ex = runner.render_realization(g, pid, vid, engine_id=eng_inst, seed=seed)
@@ -473,6 +712,19 @@ def build_henri_doom(
     vox_r = {pid: r_vox(pid, 700 + i) for i, pid in enumerate(vox_pids)}
     if render:
         engines["finnish_svs"].close()  # type: ignore[attr-defined]
+
+    print("[henri-doom] Rendering heavy cathedral doom drums, physical B20 cymbals & timpani (WASM)...", flush=True)
+    eng_drm = "wasm_synth" if render else "guide_synth"
+    r_d_v = runner.render_realization(g, p_d_verse, v_drums, engine_id=eng_drm, seed=801).node.id
+    r_d_ch = runner.render_realization(g, p_d_chorus, v_drums, engine_id=eng_drm, seed=802).node.id
+    r_cym_v = runner.render_realization(g, p_cym_verse, v_cymbals, engine_id=eng_drm, seed=811).node.id
+    r_cym_ch = runner.render_realization(g, p_cym_chorus, v_cymbals, engine_id=eng_drm, seed=812).node.id
+    r_timp_in = runner.render_realization(g, p_timp_intro, v_timpani, engine_id=eng_drm, seed=821).node.id
+    r_timp_v = runner.render_realization(g, p_timp_verse, v_timpani, engine_id=eng_drm, seed=822).node.id
+    r_timp_ch = runner.render_realization(g, p_timp_chorus, v_timpani, engine_id=eng_drm, seed=823).node.id
+    r_timp_out = runner.render_realization(g, p_timp_outro, v_timpani, engine_id=eng_drm, seed=824).node.id
+    if render:
+        engines["wasm_synth"].close()  # type: ignore[attr-defined]
 
     # ── Gothic Baritone Studio Mixer (`deep_baritone_vocal` + carved accompaniment + cathedral hall) ──
     def _dec(val: float, unit: str, lbl: str) -> str:
@@ -544,12 +796,28 @@ def build_henri_doom(
         {"type": "chorus", "enabled": True, "rate_hz": 0.4, "depth_ms": 5.0, "wet": 0.22},
     ])
     ch_bass = mk_ch("ch_bass", "bass", "Doom Bass", -1.5, 0.0, 0.05, [dict(m) for m in FX_ROLE_PRESETS["bass"]], preset="bass")
+    ch_drums = mk_ch("ch_drums", "drums", "Cathedral Doom Drums", 0.5, 0.0, 0.34, [
+        {"type": "hpf", "enabled": True, "freq_hz": 30},
+        {"type": "drive", "enabled": True, "amount": 0.52},
+        {"type": "eq3", "enabled": True, "low_db": 3.5, "mid_db": -0.5, "high_db": 2.5},
+        {"type": "comp", "enabled": True, "threshold_db": -18.0, "ratio": 6.0, "attack_ms": 6.0, "release_ms": 110.0},
+    ])
+    ch_cymbals = mk_ch("ch_cymbals", "cymbals", "B20 Bronze Cymbals", -4.2, 0.06, 0.38, [
+        {"type": "hpf", "enabled": True, "freq_hz": 320},
+        {"type": "eq3", "enabled": True, "low_db": -2.0, "mid_db": -0.5, "high_db": 1.2},
+        {"type": "comp", "enabled": True, "threshold_db": -16.0, "ratio": 3.0, "attack_ms": 10.0, "release_ms": 180.0, "sidechain_node_id": ch_vocal},
+    ])
+    ch_timpani = mk_ch("ch_timpani", "timpani", "Cathedral Timpani", -3.2, -0.14, 0.42, [
+        {"type": "hpf", "enabled": True, "freq_hz": 45},
+        {"type": "eq3", "enabled": True, "low_db": 1.5, "mid_db": -2.2, "high_db": -0.5},
+        {"type": "comp", "enabled": True, "threshold_db": -16.0, "ratio": 3.5, "attack_ms": 12.0, "release_ms": 160.0, "sidechain_node_id": ch_vocal},
+    ])
 
     g.create_node(
         "mix_board",
         {
             "name": "Varjojen Katedraali Master",
-            "channel_ids": [ch_vocal, ch_guitar, ch_piano, ch_organ, ch_cello, ch_strings, ch_bass, ch_hall],
+            "channel_ids": [ch_vocal, ch_guitar, ch_piano, ch_organ, ch_cello, ch_strings, ch_bass, ch_drums, ch_cymbals, ch_timpani, ch_hall],
             "gain_node_id": _dec(0.0, "dB", "Master Gain"),
             "target_lufs_node_id": _dec(-14.0, "LUFS", "Target LUFS"),
             "fx_chain_node_id": _fx([{"type": "limiter", "enabled": True, "ceiling_db": -1.0}], "master", "Master Limiter"),
@@ -561,8 +829,14 @@ def build_henri_doom(
     g.create_node(
         "curve",
         {
-            "name": "Doom Outro Fade",
-            "points": [{"x": 0.0, "y": 0.0}, {"x": 0.5, "y": -2.5}, {"x": 0.85, "y": -11.0}, {"x": 1.0, "y": -30.0}],
+            "target_param": "gain_db",
+            "unit": "dB",
+            "points": [
+                {"beat": 0.0, "value": 0.0, "interp": "linear"},
+                {"beat": 6.0, "value": -2.5, "interp": "linear"},
+                {"beat": 10.2, "value": -11.0, "interp": "linear"},
+                {"beat": 12.0, "value": -30.0, "interp": "linear"},
+            ],
         },
         node_id="curve_outro",
         name="Doom Outro Fade",
@@ -589,14 +863,18 @@ def build_henri_doom(
                 {"lane_id": "lane_strings", "name": "Gothic Strings"},
                 {"lane_id": "lane_piano", "name": "Dark Piano"},
                 {"lane_id": "lane_organ", "name": "Cathedral Organ"},
-                {"lane_id": "lane_bass", "name": "Doom Bass"},
-                {"lane_id": "lane_auto", "name": "Master Automation"},
+                {"lane_id": "lane_bass", "label": "Doom Bass", "default_channel": "bass"},
+                {"lane_id": "lane_drums", "label": "Cathedral Doom Drums", "default_channel": "drums"},
+                {"lane_id": "lane_cymbals", "label": "B20 Bronze Cymbals", "default_channel": "cymbals"},
+                {"lane_id": "lane_timpani", "label": "Cathedral Timpani", "default_channel": "timpani"},
+                {"lane_id": "lane_auto", "label": "Master Automation", "default_channel": "master"},
             ],
             "clips": [
                 # 1. Doom Intro (beats 0..12)
                 {"clip_id": "in_g", "source_node_id": r_g_in, "start_beat": 0.0, "lane_id": "lane_guitar", "channel": "guitar"},
                 {"clip_id": "in_b", "source_node_id": r_b_in, "start_beat": 0.0, "lane_id": "lane_bass", "channel": "bass"},
                 {"clip_id": "in_c", "source_node_id": r_c_in, "start_beat": 0.0, "lane_id": "lane_cello", "channel": "cello", "fade_in_sec": 0.3},
+                {"clip_id": "in_t", "source_node_id": r_timp_in, "start_beat": 0.0, "lane_id": "lane_timpani", "channel": "timpani"},
                 # 2. Instrumental Verse (beats 12..40 — exactly where Henri placed his Verse!)
                 {"clip_id": "iv_g", "source_node_id": r_g_v, "start_beat": 12.0, "lane_id": "lane_guitar", "channel": "guitar"},
                 {"clip_id": "iv_b", "source_node_id": r_b_v, "start_beat": 12.0, "lane_id": "lane_bass", "channel": "bass"},
@@ -607,6 +885,9 @@ def build_henri_doom(
                 {"clip_id": "v1_b", "source_node_id": r_b_v, "start_beat": 40.0, "lane_id": "lane_bass", "channel": "bass"},
                 {"clip_id": "v1_p", "source_node_id": r_p_v, "start_beat": 40.0, "lane_id": "lane_piano", "channel": "piano"},
                 {"clip_id": "v1_o", "source_node_id": r_o_v, "start_beat": 40.0, "lane_id": "lane_organ", "channel": "organ"},
+                {"clip_id": "v1_d", "source_node_id": r_d_v, "start_beat": 40.0, "lane_id": "lane_drums", "channel": "drums"},
+                {"clip_id": "v1_cy", "source_node_id": r_cym_v, "start_beat": 40.0, "lane_id": "lane_cymbals", "channel": "cymbals"},
+                {"clip_id": "v1_t", "source_node_id": r_timp_v, "start_beat": 40.0, "lane_id": "lane_timpani", "channel": "timpani"},
                 {"clip_id": "v1_va", "source_node_id": vox_r["ph_v1a"], "start_beat": 40.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 {"clip_id": "v1_vb", "source_node_id": vox_r["ph_v1b"], "start_beat": 52.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 # 4. Gothic Chorus 1 (beats 68..100)
@@ -614,17 +895,24 @@ def build_henri_doom(
                 {"clip_id": "c1_b", "source_node_id": r_b_ch, "start_beat": 68.0, "lane_id": "lane_bass", "channel": "bass"},
                 {"clip_id": "c1_c", "source_node_id": r_c_ch, "start_beat": 68.0, "lane_id": "lane_cello", "channel": "cello", "fade_in_sec": 0.25},
                 {"clip_id": "c1_s", "source_node_id": r_s_ch, "start_beat": 68.0, "lane_id": "lane_strings", "channel": "strings", "fade_in_sec": 0.5},
+                {"clip_id": "c1_d", "source_node_id": r_d_ch, "start_beat": 68.0, "lane_id": "lane_drums", "channel": "drums"},
+                {"clip_id": "c1_cy", "source_node_id": r_cym_ch, "start_beat": 68.0, "lane_id": "lane_cymbals", "channel": "cymbals"},
+                {"clip_id": "c1_t", "source_node_id": r_timp_ch, "start_beat": 68.0, "lane_id": "lane_timpani", "channel": "timpani"},
                 {"clip_id": "c1_va", "source_node_id": vox_r["ph_cha"], "start_beat": 68.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 {"clip_id": "c1_vb", "source_node_id": vox_r["ph_chb"], "start_beat": 84.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 # 5. Doom Interlude (beats 100..112)
                 {"clip_id": "mid_g", "source_node_id": r_g_in, "start_beat": 100.0, "lane_id": "lane_guitar", "channel": "guitar"},
                 {"clip_id": "mid_b", "source_node_id": r_b_in, "start_beat": 100.0, "lane_id": "lane_bass", "channel": "bass"},
                 {"clip_id": "mid_c", "source_node_id": r_c_in, "start_beat": 100.0, "lane_id": "lane_cello", "channel": "cello"},
+                {"clip_id": "mid_t", "source_node_id": r_timp_in, "start_beat": 100.0, "lane_id": "lane_timpani", "channel": "timpani"},
                 # 6. Verse 2 + Henri Baritone (beats 112..140)
                 {"clip_id": "v2_g", "source_node_id": r_g_v, "start_beat": 112.0, "lane_id": "lane_guitar", "channel": "guitar"},
                 {"clip_id": "v2_b", "source_node_id": r_b_v, "start_beat": 112.0, "lane_id": "lane_bass", "channel": "bass"},
                 {"clip_id": "v2_p", "source_node_id": r_p_v, "start_beat": 112.0, "lane_id": "lane_piano", "channel": "piano"},
                 {"clip_id": "v2_o", "source_node_id": r_o_v, "start_beat": 112.0, "lane_id": "lane_organ", "channel": "organ"},
+                {"clip_id": "v2_d", "source_node_id": r_d_v, "start_beat": 112.0, "lane_id": "lane_drums", "channel": "drums"},
+                {"clip_id": "v2_cy", "source_node_id": r_cym_v, "start_beat": 112.0, "lane_id": "lane_cymbals", "channel": "cymbals"},
+                {"clip_id": "v2_t", "source_node_id": r_timp_v, "start_beat": 112.0, "lane_id": "lane_timpani", "channel": "timpani"},
                 {"clip_id": "v2_va", "source_node_id": vox_r["ph_v2a"], "start_beat": 112.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 {"clip_id": "v2_vb", "source_node_id": vox_r["ph_v2b"], "start_beat": 124.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 # 7. Final Gothic Chorus (beats 140..172)
@@ -632,11 +920,15 @@ def build_henri_doom(
                 {"clip_id": "c2_b", "source_node_id": r_b_ch, "start_beat": 140.0, "lane_id": "lane_bass", "channel": "bass"},
                 {"clip_id": "c2_c", "source_node_id": r_c_ch, "start_beat": 140.0, "lane_id": "lane_cello", "channel": "cello"},
                 {"clip_id": "c2_s", "source_node_id": r_s_ch, "start_beat": 140.0, "lane_id": "lane_strings", "channel": "strings"},
+                {"clip_id": "c2_d", "source_node_id": r_d_ch, "start_beat": 140.0, "lane_id": "lane_drums", "channel": "drums"},
+                {"clip_id": "c2_cy", "source_node_id": r_cym_ch, "start_beat": 140.0, "lane_id": "lane_cymbals", "channel": "cymbals"},
+                {"clip_id": "c2_t", "source_node_id": r_timp_ch, "start_beat": 140.0, "lane_id": "lane_timpani", "channel": "timpani"},
                 {"clip_id": "c2_va", "source_node_id": vox_r["ph_cha"], "start_beat": 140.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 {"clip_id": "c2_vb", "source_node_id": vox_r["ph_chb"], "start_beat": 156.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 # 8. Doom Outro (beats 172..184)
                 {"clip_id": "out_g", "source_node_id": r_g_in, "start_beat": 172.0, "lane_id": "lane_guitar", "channel": "guitar", "fade_out_sec": 2.2},
                 {"clip_id": "out_c", "source_node_id": r_c_in, "start_beat": 172.0, "lane_id": "lane_cello", "channel": "cello", "fade_out_sec": 2.5},
+                {"clip_id": "out_t", "source_node_id": r_timp_out, "start_beat": 172.0, "lane_id": "lane_timpani", "channel": "timpani", "fade_out_sec": 2.0},
             ],
             "automations": [
                 {"auto_id": "auto_out", "curve_node_id": "curve_outro", "channel": "master", "param": "gain_db", "start_beat": 172.0, "duration_beats": 12.0, "lane_id": "lane_auto"},

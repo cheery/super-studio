@@ -32,6 +32,7 @@ from engine.runner import StudioRunner
 from engine.stem_engine import StemSynthEngine
 from engine.store import AudioBlobStore
 from engine.svs_engine import FinnishSVSEngine
+from engine.wasm_synth_engine import WasmSynthEngine
 
 BPM = Decimal("132")  # Cheerful classic Finnish folk-waltz tempo (3 beats/waltz-bar = 1.364s/bar)
 KEY = "A minor"
@@ -149,20 +150,34 @@ OUTRO_BASS: list[tuple[int, int]] = [
 # ── Playful Folk-Waltz Fiddle & Bird-Chirp Woodwind Parts ──────────────────
 
 def _intro_fiddle_8w() -> list[dict[str, Any]]:
-    """Cheerful Finnish pelimanni violin opening waltz melody (8 waltz bars = 24 beats)."""
+    """Cheerful Finnish pelimanni violin opening waltz melody with expressive folk slides & accents (8w = 24b)."""
     line = [
-        (0.0, 2.0, 69), (2.0, 1.0, 72), (3.0, 2.0, 76), (5.0, 1.0, 74),
-        (6.0, 2.0, 74), (8.0, 1.0, 72), (9.0, 2.5, 69),
-        (12.0, 1.5, 68), (13.5, 0.5, 69), (14.0, 1.0, 71), (15.0, 2.0, 76), (17.0, 1.0, 74),
-        (18.0, 2.0, 72), (20.0, 1.0, 71), (21.0, 2.8, 69),
+        (0.0, 2.0, 69, [{"type": "accent", "boost": 1.25, "decay_frac": 0.35}]),
+        (2.0, 1.0, 72, None),
+        (3.0, 2.0, 76, [{"type": "slide", "in_st": -2.0, "in_beats": 0.22, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"}, {"type": "vibrato", "depth_cents": 28.0, "rate_hz": 5.8, "delay_frac": 0.25}]),
+        (5.0, 1.0, 74, None),
+        (6.0, 2.0, 74, [{"type": "accent", "boost": 1.22, "decay_frac": 0.35}]),
+        (8.0, 1.0, 72, None),
+        (9.0, 2.5, 69, [{"type": "vibrato", "depth_cents": 26.0, "rate_hz": 5.6, "delay_frac": 0.25}]),
+        (12.0, 1.5, 68, [{"type": "accent", "boost": 1.2, "decay_frac": 0.35}]),
+        (13.5, 0.5, 69, None), (14.0, 1.0, 71, None),
+        (15.0, 2.0, 76, [{"type": "slide", "in_st": -2.0, "in_beats": 0.22, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"}]),
+        (17.0, 1.0, 74, None),
+        (18.0, 2.0, 72, None), (20.0, 1.0, 71, None),
+        (21.0, 2.8, 69, [{"type": "vibrato", "depth_cents": 30.0, "rate_hz": 5.6, "delay_frac": 0.2}]),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 86} for sb, db, p in line]
+    out: list[dict[str, Any]] = []
+    for sb, db, p, sh in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 86}
+        if sh:
+            nt["shells"] = sh
+        out.append(nt)
+    return out
 
 
 def _spider_dance_fiddle_16w() -> list[dict[str, Any]]:
-    """Playful tiptoeing violin countermelody for Verse 3 ('Hämähäkit riemukseen tanssii valssin')."""
+    """Playful tiptoeing violin countermelody with pelimanni slides & accents for Verse 3."""
     line = [
-        # Light skipping waltz fills between vocal lines (bars 4, 8, 12, 16 + joyful climax)
         (9.0, 0.5, 76), (9.5, 0.5, 77), (10.0, 0.5, 76), (10.5, 0.5, 74), (11.0, 1.0, 72),
         (21.0, 0.5, 72), (21.5, 0.5, 74), (22.0, 0.5, 76), (22.5, 0.5, 79), (23.0, 1.0, 81),
         (24.0, 2.0, 77), (26.0, 1.0, 76), (27.0, 2.0, 72), (29.0, 1.0, 74),
@@ -170,7 +185,27 @@ def _spider_dance_fiddle_16w() -> list[dict[str, Any]]:
         (36.0, 1.5, 74), (37.5, 1.5, 72), (39.0, 2.0, 71), (41.0, 1.0, 76),
         (42.0, 2.0, 72), (44.0, 1.0, 71), (45.0, 2.8, 69),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 82} for sb, db, p in line]
+    out: list[dict[str, Any]] = []
+    for sb, db, p in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 82}
+        if sb in (24.0, 30.0):
+            nt["shells"] = [{"type": "slide", "in_st": -2.0, "in_beats": 0.22, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"}]
+        elif db >= 2.4:
+            nt["shells"] = [{"type": "vibrato", "depth_cents": 28.0, "rate_hz": 5.6, "delay_frac": 0.2}]
+        out.append(nt)
+    return out
+
+
+def _cabin_waltz_perc_16w() -> list[dict[str, Any]]:
+    """Feather-light acoustic cabin waltz pulse (soft kick on 1, warm rimshot on 2 & 3, gentle tambourine on 2)."""
+    notes: list[dict[str, Any]] = []
+    for bar in range(16):
+        sb = bar * 3.0
+        notes.append({"start_beat": sb, "dur_beats": 0.25, "pitch": 36, "velocity": 68})
+        notes.append({"start_beat": sb + 1.0, "dur_beats": 0.25, "pitch": 37, "velocity": 58})
+        notes.append({"start_beat": sb + 1.0, "dur_beats": 0.25, "pitch": 54, "velocity": 50})
+        notes.append({"start_beat": sb + 2.0, "dur_beats": 0.25, "pitch": 37, "velocity": 52})
+    return notes
 
 
 def _bird_woodwind_chorus_16w() -> list[dict[str, Any]]:
@@ -191,7 +226,12 @@ def _bird_woodwind_chorus_16w() -> list[dict[str, Any]]:
 # ── 100% Verbatim Henri Lyrics, Strictly 1:1 Aligned in Cozy 3/4 Waltz Rhythm! ──
 
 def _vnotes(lyrics: str, spec: list[tuple[float, float, int]]) -> list[dict[str, Any]]:
-    notes = [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 96} for sb, db, p in spec]
+    notes = []
+    for idx, (sb, db, p) in enumerate(spec):
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 96}
+        if db >= 2.0 or (idx == len(spec) - 1 and db >= 1.5):
+            nt["shells"] = [{"type": "vibrato", "depth_cents": 22.0, "rate_hz": 5.3, "delay_frac": 0.25}]
+        notes.append(nt)
     rep = align_lyrics_to_notes(lyrics, notes)
     if rep.status != "exact":
         raise AssertionError(f"1:1 Finnish alignment mismatch on {lyrics!r}: {rep.syllable_count} vs {rep.note_count}")
@@ -490,6 +530,21 @@ def build_hamahakkivalssi(
     p_vln_in = mk_ph("p_vln_in", "Violin · Pelimanni Intro (8w)", 6, _intro_fiddle_8w())
     p_vln_v3 = mk_ph("p_vln_v3", "Violin · Spider Waltz (16w)", 12, _spider_dance_fiddle_16w())
     p_ww_ch = mk_ph("p_ww_ch", "Woodwind · Bird Chirps (16w)", 12, _bird_woodwind_chorus_16w())
+    p_perc_ch = mk_ph("p_perc_ch", "Cabin Waltz Percussion · Chorus (16w)", 12, _cabin_waltz_perc_16w())
+
+    v_perc = g.create_node(
+        "voice",
+        {
+            "name": "Cabin Waltz Percussion (WASM)",
+            "role": "instrument",
+            "caption": "",
+            "engine_id": "wasm_synth" if render else "guide_synth",
+            "model_ref": "gestate_drums_v1" if render else "default",
+            "default_params": {},
+        },
+        node_id="v_perc",
+        name="Cabin Waltz Percussion (WASM)",
+    ).id
 
     vox_pids: list[str] = []
     for item in WALTZ_VOCALS:
@@ -500,6 +555,7 @@ def build_hamahakkivalssi(
     if render:
         engines["stem_synth"] = StemSynthEngine()
         engines["finnish_svs"] = FinnishSVSEngine()
+        engines["wasm_synth"] = WasmSynthEngine()
     runner = StudioRunner(AudioBlobStore(out_dir / "audio"), engines=engines)
 
     def r_inst(pid: str, vid: str, seed: int) -> str:
@@ -544,6 +600,10 @@ def build_hamahakkivalssi(
     vox_r = {pid: r_vox(pid, 700 + i) for i, pid in enumerate(vox_pids)}
     if render:
         engines["finnish_svs"].close()  # type: ignore[attr-defined]
+
+    r_perc_ch = runner.render_realization(g, p_perc_ch, v_perc, engine_id="wasm_synth" if render else "guide_synth", seed=801).node.id
+    if render:
+        engines["wasm_synth"].close()  # type: ignore[attr-defined]
 
     # ── Cozy Winter-Cabin Studio Mixer (`deep_baritone_vocal` + carved accompaniment) ──
     def _dec(val: float, unit: str, lbl: str) -> str:
@@ -609,12 +669,16 @@ def build_hamahakkivalssi(
         {"type": "hpf", "enabled": True, "freq_hz": 200},
         {"type": "eq3", "enabled": True, "low_db": -1.5, "mid_db": 0.5, "high_db": 1.5},
     ])
+    ch_perc = mk_ch("ch_perc", "perc", "Cabin Percussion", -8.0, 0.0, 0.14, [
+        {"type": "hpf", "enabled": True, "freq_hz": 45},
+        {"type": "eq3", "enabled": True, "low_db": 0.0, "mid_db": -1.0, "high_db": 0.5},
+    ])
 
     g.create_node(
         "mix_board",
         {
             "name": "Hämähäkkivalssi Master",
-            "channel_ids": [ch_vocal, ch_piano, ch_guitar, ch_bass, ch_violin, ch_woodwind, ch_room],
+            "channel_ids": [ch_vocal, ch_piano, ch_guitar, ch_bass, ch_violin, ch_woodwind, ch_perc, ch_room],
             "gain_node_id": _dec(0.0, "dB", "Master Gain"),
             "target_lufs_node_id": _dec(-14.0, "LUFS", "Target LUFS"),
             "fx_chain_node_id": _fx([{"type": "limiter", "enabled": True, "ceiling_db": -1.0}], "master", "Master Limiter"),
@@ -626,8 +690,14 @@ def build_hamahakkivalssi(
     g.create_node(
         "curve",
         {
-            "name": "Warm Cabin Outro Fade",
-            "points": [{"x": 0.0, "y": 0.0}, {"x": 0.65, "y": -1.5}, {"x": 0.9, "y": -10.0}, {"x": 1.0, "y": -28.0}],
+            "target_param": "gain_db",
+            "unit": "dB",
+            "points": [
+                {"beat": 0.0, "value": 0.0, "interp": "linear"},
+                {"beat": 7.8, "value": -1.5, "interp": "linear"},
+                {"beat": 10.8, "value": -10.0, "interp": "linear"},
+                {"beat": 12.0, "value": -28.0, "interp": "linear"},
+            ],
         },
         node_id="curve_outro",
         name="Warm Cabin Outro Fade",
@@ -652,8 +722,9 @@ def build_hamahakkivalssi(
                 {"lane_id": "lane_woodwind", "name": "Bird Woodwind"},
                 {"lane_id": "lane_piano", "name": "Waltz Piano"},
                 {"lane_id": "lane_guitar", "name": "Folk Guitar"},
-                {"lane_id": "lane_bass", "name": "Upright Bass"},
-                {"lane_id": "lane_auto", "name": "Master Automation"},
+                {"lane_id": "lane_bass", "label": "Upright Bass", "default_channel": "bass"},
+                {"lane_id": "lane_perc", "label": "Cabin Percussion", "default_channel": "perc"},
+                {"lane_id": "lane_auto", "label": "Master Automation", "default_channel": "master"},
             ],
             "clips": [
                 # Intro (0..24)
@@ -672,6 +743,7 @@ def build_hamahakkivalssi(
                 {"clip_id": "c1_gtr", "source_node_id": r_gtr_ch, "start_beat": 72.0, "lane_id": "lane_guitar", "channel": "guitar"},
                 {"clip_id": "c1_bas", "source_node_id": r_bas_ch, "start_beat": 72.0, "lane_id": "lane_bass", "channel": "bass"},
                 {"clip_id": "c1_ww", "source_node_id": r_ww_ch, "start_beat": 72.0, "lane_id": "lane_woodwind", "channel": "woodwind"},
+                {"clip_id": "c1_pr", "source_node_id": r_perc_ch, "start_beat": 72.0, "lane_id": "lane_perc", "channel": "perc"},
                 {"clip_id": "c1_va", "source_node_id": vox_r["ph_ch_a"], "start_beat": 72.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 {"clip_id": "c1_vb", "source_node_id": vox_r["ph_ch_1b"], "start_beat": 96.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 # Verse 2 (120..180)
@@ -685,6 +757,7 @@ def build_hamahakkivalssi(
                 {"clip_id": "c2_gtr", "source_node_id": r_gtr_ch, "start_beat": 180.0, "lane_id": "lane_guitar", "channel": "guitar"},
                 {"clip_id": "c2_bas", "source_node_id": r_bas_ch, "start_beat": 180.0, "lane_id": "lane_bass", "channel": "bass"},
                 {"clip_id": "c2_ww", "source_node_id": r_ww_ch, "start_beat": 180.0, "lane_id": "lane_woodwind", "channel": "woodwind"},
+                {"clip_id": "c2_pr", "source_node_id": r_perc_ch, "start_beat": 180.0, "lane_id": "lane_perc", "channel": "perc"},
                 {"clip_id": "c2_va", "source_node_id": vox_r["ph_ch_a"], "start_beat": 180.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 {"clip_id": "c2_vb", "source_node_id": vox_r["ph_ch_2b"], "start_beat": 204.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 # Verse 3 (228..276) — Spider Dance with Playful Violin!
@@ -699,6 +772,7 @@ def build_hamahakkivalssi(
                 {"clip_id": "c3_gtr", "source_node_id": r_gtr_ch, "start_beat": 276.0, "lane_id": "lane_guitar", "channel": "guitar"},
                 {"clip_id": "c3_bas", "source_node_id": r_bas_ch, "start_beat": 276.0, "lane_id": "lane_bass", "channel": "bass"},
                 {"clip_id": "c3_ww", "source_node_id": r_ww_ch, "start_beat": 276.0, "lane_id": "lane_woodwind", "channel": "woodwind"},
+                {"clip_id": "c3_pr", "source_node_id": r_perc_ch, "start_beat": 276.0, "lane_id": "lane_perc", "channel": "perc"},
                 {"clip_id": "c3_va", "source_node_id": vox_r["ph_ch_a"], "start_beat": 276.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 {"clip_id": "c3_vb", "source_node_id": vox_r["ph_ch_3b"], "start_beat": 300.0, "lane_id": "lane_vocal", "channel": "lead_vocal"},
                 # Outro (324..360): Pirkka-niksi & cozy warm cabin hearth!

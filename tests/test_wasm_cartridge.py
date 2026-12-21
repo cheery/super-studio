@@ -147,9 +147,20 @@ def test_named_gesture_binding_optional_fallback_exp_curve_and_required_error(tm
 
 
 def test_gestate_cartridges_end_to_end_render_and_dag_staleness(tmp_path: Path) -> None:
-    """SPEC-013 Example 1 (POS): Render real exported Gestate Violin, Polysaw & Drum Kit through StudioRunner."""
+    """SPEC-013 Example 1 (POS): Render real exported Gestate Violin, Polysaw, Drum Kit & Physical-Modeling Cartridges."""
     carts = {c.id: c for c in discover_cartridges([WASM_LIB_DIR])}
-    assert {"gestate_violin_v1", "gestate_polysaw_v1", "gestate_drums_v1"}.issubset(carts.keys())
+    expected_ids = {
+        "gestate_violin_v1",
+        "gestate_polysaw_v1",
+        "gestate_drums_v1",
+        "gestate_bottleneck_v1",
+        "gestate_marimba_v1",
+        "gestate_bronze_bell_v1",
+        "gestate_membrane_v1",
+        "gestate_windpipe_v1",
+        "gestate_cymbal_plate_v1",
+    }
+    assert expected_ids.issubset(carts.keys())
 
     g = ProvenanceGraph()
     g.create_node("decimal", {"value": "120", "unit": "bpm"}, node_id="bpm")
@@ -250,6 +261,29 @@ def test_gestate_cartridges_end_to_end_render_and_dag_staleness(tmp_path: Path) 
             imported = import_sswasm_archive(zip_src, dest_root=tmp_path / "imported_wasm")
             assert imported.id == "gestate_drums_v1"
             assert imported.wasm_sha256 == carts["gestate_drums_v1"].wasm_sha256
+
+        # Smoke-render all 6 WRK-030 physical-modeling cartridges (zero non-finite samples, audible output, valid zip!)
+        phys_specs = [
+            ("gestate_bottleneck_v1", {"gesture_style": "plucked_guitar", "use_physics_fallback": True}, p_mel.id),
+            ("gestate_marimba_v1", {"knobs": {"material": 0.15}}, p_mel.id),
+            ("gestate_bronze_bell_v1", {"knobs": {"shimmer": 0.6}}, p_mel.id),
+            ("gestate_membrane_v1", {"knobs": {"kettle_tune": 0.7}}, p_drums.id),
+            ("gestate_windpipe_v1", {"gesture_style": "woodwind", "use_physics_fallback": True}, p_mel.id),
+            ("gestate_cymbal_plate_v1", {"knobs": {"turbulence": 0.65}}, p_drums.id),
+        ]
+        for cid, vparams, pid in phys_specs:
+            vc = g.create_node(
+                "voice",
+                {"name": cid, "role": "instrument", "engine_id": "wasm_synth", "model_ref": cid, "default_params": vparams},
+            )
+            ex_c = runner.render_realization(g, pid, vc.id, seed=11)
+            arr_c, _ = store.get_audio(ex_c.node.payload["audio_sha256"])
+            assert ex_c.node.payload["metrics"]["wasm_nonfinite_samples"] == 0
+            assert float(np.max(np.abs(arr_c))) > 0.12
+            zpath = WASM_LIB_DIR / f"{cid}.sswasm.zip"
+            assert zpath.is_file()
+            imp_c = import_sswasm_archive(zpath, dest_root=tmp_path / f"imp_{cid}")
+            assert imp_c.wasm_sha256 == carts[cid].wasm_sha256
     finally:
         eng.close()
 

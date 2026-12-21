@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -76,11 +77,17 @@ def _bass_pattern(roots: list[tuple[float, int, int]]) -> list[dict[str, Any]]:
 
 
 def _strings_pad(chords: list[tuple[float, list[int]]]) -> list[dict[str, Any]]:
-    """Build sustained 4-bar legato string ensemble harmonies."""
+    """Build sustained 4-bar legato string ensemble harmonies with gentle breath swells."""
     out: list[dict[str, Any]] = []
     for b0, ps in chords:
         for p in ps:
-            out.append({"start_beat": b0, "dur_beats": 3.85, "pitch": p, "velocity": 76})
+            out.append({
+                "start_beat": b0,
+                "dur_beats": 3.85,
+                "pitch": p,
+                "velocity": 76,
+                "shells": [{"type": "swell", "peak_pos": 0.55, "min_gain": 0.62}],
+            })
     return out
 
 
@@ -89,10 +96,12 @@ def _vocal_phrase_notes(lyrics: str, raw_notes: list[tuple[float, float, int]]) 
     syls = syllabify_text(lyrics)
     if len(syls) != len(raw_notes):
         raise ValueError(f"Syllable-note mismatch for {lyrics!r}: {len(syls)} syls ({syls}) vs {len(raw_notes)} notes")
-    notes = [
-        {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 94, "syllable": s}
-        for (sb, db, p), s in zip(raw_notes, syls)
-    ]
+    notes = []
+    for idx, ((sb, db, p), s) in enumerate(zip(raw_notes, syls)):
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 94, "syllable": s}
+        if db >= 2.0 or (idx == len(raw_notes) - 1 and db >= 1.5):
+            nt["shells"] = [{"type": "vibrato", "depth_cents": 24.0, "rate_hz": 5.4, "delay_frac": 0.25}]
+        notes.append(nt)
     rep = align_lyrics_to_notes(lyrics, notes)
     if rep.status != "exact":
         raise AssertionError(f"Expected exact alignment for {lyrics!r}, got {rep.status}")
@@ -236,14 +245,15 @@ def build_svs_showcase_graph() -> ProvenanceGraph:
         for r in range(repeats):
             off = r * cycle_beats
             for n in notes:
-                out.append(
-                    {
-                        "start_beat": round(float(n["start_beat"]) + off, 4),
-                        "dur_beats": float(n["dur_beats"]),
-                        "pitch": int(n["pitch"]),
-                        "velocity": int(n["velocity"]),
-                    }
-                )
+                item: dict[str, Any] = {
+                    "start_beat": round(float(n["start_beat"]) + off, 4),
+                    "dur_beats": float(n["dur_beats"]),
+                    "pitch": int(n["pitch"]),
+                    "velocity": int(n["velocity"]),
+                }
+                if n.get("shells"):
+                    item["shells"] = [dict(s) for s in n["shells"]]
+                out.append(item)
         return out
 
     # Section-length continuous instrument phrases (zero mid-section cuts; rendered with +1.5-2.2s release tails!)
@@ -385,7 +395,7 @@ def build_svs_showcase_graph() -> ProvenanceGraph:
         "dry studio Finnish alto singing voice via lightweight 79M flow-matching SVS 2.0",
         "finnish_svs",
         "finnish_svs_v2",
-        {"steps": 20, "guidance_scale": 2.0, "solver": "midpoint", "expression_mode": "auto", "humanize": 0.70},
+        {"steps": 24, "guidance_scale": 2.05, "solver": "midpoint", "expression_mode": "auto", "humanize": 0.60},
     )
     _make_voice(
         "voice_vocal_acestep",
@@ -688,7 +698,9 @@ def populate_showcase_project(
         print("[showcase] Rendering full 2-minute Track x Mixer master bounces...", flush=True)
         b_svs = runner.render_track_against_mixer(g, "track_song_svs", "mix_master")
         b_ace = runner.render_track_against_mixer(g, "track_song_acestep", "mix_master")
-        bounced["svs_master"] = str(b_svs.audio_path)
+        svs_out = out_dir / "bounce_svs_2_0.wav"
+        shutil.copy2(b_svs.audio_path, svs_out)
+        bounced["svs_master"] = str(svs_out)
         bounced["acestep_master"] = str(b_ace.audio_path)
 
     g._undo_stack.clear()

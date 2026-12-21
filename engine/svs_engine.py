@@ -192,6 +192,7 @@ class FinnishSVSEngine:
                     "end_sec": round(n.end_sec, 4),
                     "pitch": int(n.pitch),
                     "velocity": round(float(n.velocity), 3),
+                    **({"shells": [dict(s) for s in n.shells]} if n.shells else {}),
                 }
                 for n in guide_notes
             ],

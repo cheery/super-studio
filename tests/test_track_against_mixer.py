@@ -433,3 +433,26 @@ def test_bug008_and_bug009_clean_mixer_and_live_automation_playback() -> None:
     assert "buildAutomationCurveArray" in app_js
     assert "setValueCurveAtTime" in app_js
 
+
+def test_bug034_automation_fade_out_holds_terminal_value_through_tail() -> None:
+    """BUG-034: Fade-out automation must hold its final attenuated value past end_beat instead of popping back to 0 dB."""
+    from engine.mixer_dsp import evaluate_automation_samples
+
+    sr = 48000
+    bpm = 120.0  # 2 beats/sec -> 4 beats = 2.0s; total audio = 4.0s (2.0s fade + 2.0s tail!)
+    segs = [(0.0, 4.0, [{"beat": 0.0, "value": 0.0, "interp": "linear"}, {"beat": 4.0, "value": -28.0, "interp": "linear"}])]
+    vals = evaluate_automation_samples(
+        segs,
+        num_samples=int(4.0 * sr),
+        sample_rate=sr,
+        bpm=bpm,
+        lead_in_sec=0.0,
+        default_value=0.0,
+    )
+    assert vals[0] == pytest.approx(0.0, abs=0.05)
+    assert vals[int(1.99 * sr)] < -27.5
+    # Critical: samples AFTER beat 4 (2.0s .. 4.0s tail) must stay latched at -28.0 dB, NEVER snap back to 0.0 dB!
+    assert float(np.max(vals[int(2.0 * sr) :])) == pytest.approx(-28.0, abs=1e-6)
+    assert float(np.min(vals[int(2.0 * sr) :])) == pytest.approx(-28.0, abs=1e-6)
+
+

@@ -95,7 +95,13 @@ def _blues_guitar_12bar() -> list[dict[str, Any]]:
         for o, d, p, v in riff_cm:
             notes.append({"start_beat": round(bar_off + o, 3), "dur_beats": d, "pitch": p, "velocity": v})
     for o, d, p, v in lick_b2 + lick_b4:
-        notes.append({"start_beat": o, "dur_beats": d, "pitch": p, "velocity": v})
+        nt: dict[str, Any] = {"start_beat": o, "dur_beats": d, "pitch": p, "velocity": v}
+        if o in (6.70, 7.25, 14.0):
+            nt["shells"] = [
+                {"type": "slide", "in_st": -2.0, "in_beats": 0.22, "out_st": 0.0, "out_beats": 0.15, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 32.0, "rate_hz": 5.8, "delay_frac": 0.2},
+            ]
+        notes.append(nt)
 
     # Bars 5-6 (Fm7) + Bars 7-8 (Cm7)
     riff_fm = [
@@ -105,9 +111,15 @@ def _blues_guitar_12bar() -> list[dict[str, Any]]:
     for bar_off in (16.0, 20.0):
         for o, d, p, v in riff_fm:
             notes.append({"start_beat": round(bar_off + o, 3), "dur_beats": d, "pitch": p, "velocity": v})
-    # Stinging Fm7 blues cry (bar 6)
+    # Stinging Fm7 blues cry (bar 6) with authentic blues guitar bend!
     for o, d, p, v in ((22.0, 0.45, 68, 106), (22.45, 0.35, 70, 104), (22.80, 0.60, 72, 110), (23.40, 0.55, 68, 98)):
-        notes.append({"start_beat": o, "dur_beats": d, "pitch": p, "velocity": v})
+        nt_cry: dict[str, Any] = {"start_beat": o, "dur_beats": d, "pitch": p, "velocity": v}
+        if o == 22.80:
+            nt_cry["shells"] = [
+                {"type": "slide", "in_st": -2.0, "in_beats": 0.25, "out_st": 0.0, "out_beats": 0.15, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 34.0, "rate_hz": 6.0, "delay_frac": 0.2},
+            ]
+        notes.append(nt_cry)
     for bar_off in (24.0, 28.0):
         for o, d, p, v in riff_cm:
             notes.append({"start_beat": round(bar_off + o, 3), "dur_beats": d, "pitch": p, "velocity": v})
@@ -177,31 +189,44 @@ def _blues_organ_12bar() -> list[dict[str, Any]]:
 
 
 def _blues_drums_12bar() -> list[dict[str, Any]]:
-    """Swinging 12-bar blues shuffle drum guide (C2=kick 1&3, D3=snare 2&4, F#4=swung triplet ride, fill on bar 12)."""
+    """Swinging 12-bar Chicago blues shuffle drum kit (GM map for Gestate WASM `gestate_drums_v1`)."""
     notes: list[dict[str, Any]] = []
     for bar in range(12):
         sb = bar * 4.0
+        if bar in (0, 4, 8):
+            notes.append({"start_beat": sb, "dur_beats": 0.5, "pitch": 49, "velocity": 92})
         # Kick on 1 & 3 (plus swung ghost kick before 3 on even bars)
-        notes.append({"start_beat": sb + 0.0, "dur_beats": 0.25, "pitch": 36, "velocity": 108})
-        notes.append({"start_beat": sb + 2.0, "dur_beats": 0.25, "pitch": 36, "velocity": 102})
+        notes.append({"start_beat": sb + 0.0, "dur_beats": 0.25, "pitch": 36, "velocity": 106})
+        notes.append({"start_beat": sb + 2.0, "dur_beats": 0.25, "pitch": 36, "velocity": 98})
         if bar % 2 == 1:
-            notes.append({"start_beat": round(sb + 1.67, 3), "dur_beats": 0.20, "pitch": 36, "velocity": 82})
-        # Snare backbeat on 2 & 4
-        notes.append({"start_beat": sb + 1.0, "dur_beats": 0.25, "pitch": 50, "velocity": 106})
-        notes.append({"start_beat": sb + 3.0, "dur_beats": 0.25, "pitch": 50, "velocity": 110})
-        # Swung triplet ride cymbal shuffle
+            notes.append({"start_beat": round(sb + 1.67, 3), "dur_beats": 0.20, "pitch": 36, "velocity": 76})
+        # Crisp snare backbeat on 2 & 4
+        notes.append({"start_beat": sb + 1.0, "dur_beats": 0.25, "pitch": 38, "velocity": 102})
+        notes.append({"start_beat": sb + 3.0, "dur_beats": 0.25, "pitch": 38, "velocity": 108})
+        # Swung triplet hi-hat shuffle (+ subtle open-hat lift on beat 4-and)
         for beat in range(4):
-            notes.append({"start_beat": sb + float(beat), "dur_beats": 0.20, "pitch": 66, "velocity": 84})
-            notes.append({"start_beat": round(sb + float(beat) + 0.67, 3), "dur_beats": 0.18, "pitch": 66, "velocity": 72})
+            notes.append({"start_beat": sb + float(beat), "dur_beats": 0.20, "pitch": 42, "velocity": 82})
+            hat_p = 46 if (beat == 3 and bar in (3, 7)) else 42
+            notes.append({"start_beat": round(sb + float(beat) + 0.67, 3), "dur_beats": 0.18, "pitch": hat_p, "velocity": 68})
         # Turnaround drum fill on bar 12 (beats 46..48)
         if bar == 11:
-            for off, p, v in ((2.33, 50, 96), (2.67, 50, 102), (3.0, 48, 104), (3.33, 45, 106), (3.67, 43, 112)):
+            for off, p, v in ((2.33, 38, 92), (2.67, 38, 98), (3.0, 45, 102), (3.33, 45, 108), (3.67, 38, 114)):
                 notes.append({"start_beat": round(sb + off, 3), "dur_beats": 0.20, "pitch": p, "velocity": v})
     return notes
 
 
 def _vocal_phrase_notes(lyrics: str, spec: list[tuple[float, float, int]]) -> list[dict[str, Any]]:
-    notes = [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 98} for sb, db, p in spec]
+    notes = []
+    for idx, (sb, db, p) in enumerate(spec):
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 98}
+        if idx == len(spec) - 1 and db >= 1.75:
+            nt["shells"] = [
+                {"type": "slide", "in_st": -1.5, "in_beats": 0.25, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 28.0, "rate_hz": 5.6, "delay_frac": 0.25},
+            ]
+        elif db >= 1.75:
+            nt["shells"] = [{"type": "vibrato", "depth_cents": 24.0, "rate_hz": 5.5, "delay_frac": 0.25}]
+        notes.append(nt)
     rep = align_lyrics_to_notes(lyrics, notes)
     if rep.status != "exact":
         raise AssertionError(
@@ -376,8 +401,10 @@ def build_blues_project(
         eng_map["acestep"] = AceStepEngine()
     elif instruments_mode == "stem_synth":
         from engine.stem_engine import StemSynthEngine
+        from engine.wasm_synth_engine import WasmSynthEngine
 
         eng_map["stem_synth"] = StemSynthEngine()
+        eng_map["wasm_synth"] = WasmSynthEngine()
 
     runner = StudioRunner(store, engines=eng_map)
     g = ProvenanceGraph()
@@ -424,12 +451,15 @@ def build_blues_project(
         else ("acestep" if (instruments_mode == "acestep" or (instruments_mode == "auto" and render_mode == "svs")) else "guide_synth")
     )
     svs_eng = "finnish_svs" if render_mode == "svs" else "guide_synth"
-    drum_eng = "acestep" if "acestep" in eng_map else "guide_synth"
+    drum_eng = "wasm_synth" if "wasm_synth" in eng_map else ("acestep" if "acestep" in eng_map else "guide_synth")
 
     def _inst_voice(vid: str, name: str, caption: str, stem_cls: str, tail_s: float, *, force_eng: str | None = None) -> None:
         cap = g.create_node("text", {"value": caption, "language": "en", "role": "caption"}, name="", label=f"{name} Caption")
         eng = force_eng or inst_eng
-        if eng == "stem_synth":
+        if eng == "wasm_synth":
+            mref = "gestate_drums_v1"
+            dparams: dict[str, Any] = {}
+        elif eng == "stem_synth":
             mref = "stem_synth_v1"
             dparams = {"instrument": stem_cls, "steps": 24, "guidance_scale": 2.0, "tail_sec": tail_s}
         else:
@@ -476,8 +506,8 @@ def build_blues_project(
     r_piano = runner.render_realization(g, "phrase_blues_piano", "voice_blues_piano", engine_id=inst_eng, seed=902).node.id
     r_bass = runner.render_realization(g, "phrase_blues_bass", "voice_blues_bass", engine_id=inst_eng, seed=903).node.id
     r_organ = runner.render_realization(g, "phrase_blues_organ", "voice_blues_organ", engine_id=inst_eng, seed=904).node.id
-    r_drums = runner.render_realization(g, "phrase_blues_drums", "voice_blues_drums", engine_id=drum_eng, seed=905).node.id if drum_eng == "acestep" else None
-    for eng_k in ("acestep", "stem_synth"):
+    r_drums = runner.render_realization(g, "phrase_blues_drums", "voice_blues_drums", engine_id=drum_eng, seed=905).node.id if drum_eng in ("acestep", "wasm_synth") else None
+    for eng_k in ("acestep", "stem_synth", "wasm_synth"):
         if eng_k in eng_map and hasattr(eng_map[eng_k], "close"):
             eng_map[eng_k].close()
 
@@ -498,8 +528,9 @@ def build_blues_project(
             sends.append({"send_id": "s_room", "target_channel_id": ch_room.id, "level_node_id": sn.id})
         return g.create_node("mix_channel", {"name": name, "channel_key": key, "gain_db": Decimal(gain_db), "pan": Decimal(pan), "gain_node_id": gn.id, "pan_node_id": pn.id, "fx_chain_node_id": fx.id, "sends": sends, "placements": []}, node_id=cid, name=f"Mix: {name}", label=f"Mix: {name}").id
 
+    vox_preset = "deep_baritone_vocal" if int(transpose_vocal) <= -6 else "finnish_vocal"
     ch_hook = _strip("ch_hook", "GPT-Blues Hook", "hook", "-1.2", "0.0", "warm_piano", "0.20")
-    ch_vocal = _strip("ch_vocal", "Lead Vocal", "lead_vocal", "4.5", "0.0", "finnish_vocal", "0.24")
+    ch_vocal = _strip("ch_vocal", "Lead Vocal", "lead_vocal", "5.0" if vox_preset == "deep_baritone_vocal" else "4.5", "0.0", vox_preset, "0.20")
     ch_guitar = _strip(
         "ch_guitar",
         "Electric Guitar",
@@ -517,7 +548,19 @@ def build_blues_project(
     ch_piano = _strip("ch_piano", "Blues Piano", "piano", "-5.0", "-0.32", "warm_piano", "0.18")
     ch_bass = _strip("ch_bass", "Blues Bass", "bass", "-2.5", "0.0", "bass", "0.04")
     ch_organ = _strip("ch_organ", "Hammond B3", "organ", "-6.0", "0.20", "warm_piano", "0.28")
-    ch_drums = _strip("ch_drums", "Shuffle Drums", "drums", "-4.0", "0.0", "bass", "0.14")
+    ch_drums = _strip(
+        "ch_drums",
+        "Shuffle Drums",
+        "drums",
+        "-4.5",
+        "0.0",
+        "warm_piano",
+        "0.14",
+        extra_fx=[
+            {"type": "hpf", "enabled": True, "freq_hz": 35.0},
+            {"type": "comp", "enabled": True, "threshold_db": -14.0, "ratio": 3.2, "attack_ms": 12.0, "release_ms": 140.0},
+        ],
+    )
 
     mg = g.create_node("decimal", {"value": Decimal("0"), "unit": "dB"}, name="")
     ml = g.create_node("decimal", {"value": Decimal("-14"), "unit": "LUFS"}, name="")

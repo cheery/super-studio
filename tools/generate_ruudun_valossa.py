@@ -79,17 +79,36 @@ def _folk_bass_4bar(roots: list[tuple[float, int, int]]) -> list[dict[str, Any]]
 
 
 def _folk_cello_12bar() -> list[dict[str, Any]]:
-    """Warm singing solo cello countermelody across 12 bars (48 beats) in E minor."""
+    """Warm singing solo cello countermelody with expressive swells & slides across 12 bars (48b) in E minor."""
     line = [
         (0.0, 3.8, 40), (4.0, 3.8, 48), (8.0, 3.8, 43), (12.0, 3.8, 45),
         (16.0, 2.0, 47), (18.0, 1.8, 48), (20.0, 3.8, 52), (24.0, 3.8, 50), (28.0, 3.8, 47),
         (32.0, 3.8, 48), (36.0, 3.8, 47), (40.0, 3.8, 45), (44.0, 3.8, 43),
     ]
-    return [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 78} for sb, db, p in line]
+    out: list[dict[str, Any]] = []
+    for sb, db, p in line:
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 78}
+        if sb in (20.0, 32.0):
+            nt["shells"] = [
+                {"type": "slide", "in_st": -2.0, "in_beats": 0.35, "out_st": 0.0, "out_beats": 0.2, "curve": "smooth"},
+                {"type": "vibrato", "depth_cents": 26.0, "rate_hz": 5.2, "delay_frac": 0.25},
+            ]
+        elif db >= 3.5:
+            nt["shells"] = [
+                {"type": "swell", "peak_pos": 0.55, "min_gain": 0.55},
+                {"type": "vibrato", "depth_cents": 22.0, "rate_hz": 5.0, "delay_frac": 0.3},
+            ]
+        out.append(nt)
+    return out
 
 
 def _vocal_notes(lyrics: str, spec: list[tuple[float, float, int]]) -> list[dict[str, Any]]:
-    notes = [{"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 96} for sb, db, p in spec]
+    notes = []
+    for idx, (sb, db, p) in enumerate(spec):
+        nt: dict[str, Any] = {"start_beat": sb, "dur_beats": db, "pitch": p, "velocity": 96}
+        if db >= 2.0 or (idx == len(spec) - 1 and db >= 1.5):
+            nt["shells"] = [{"type": "vibrato", "depth_cents": 22.0, "rate_hz": 5.2, "delay_frac": 0.28}]
+        notes.append(nt)
     rep = align_lyrics_to_notes(lyrics, notes)
     if rep.status != "exact":
         raise AssertionError(f"1:1 Finnish alignment mismatch on {lyrics!r}: {rep.syllable_count} vs {rep.note_count}")
@@ -364,7 +383,7 @@ def build_ruudun_valossa(
         sends = [{"send_id": "s_room", "target_channel_id": ch_room.id, "level_node_id": g.create_node("decimal", {"value": Decimal(send_lvl), "unit": "send"}, name="").id}] if float(send_lvl) > 0 else []
         return g.create_node("mix_channel", {"name": name, "channel_key": key, "gain_db": Decimal(gain_db), "pan": Decimal(pan), "gain_node_id": gn.id, "pan_node_id": pn.id, "fx_chain_node_id": fx.id, "sends": sends, "placements": []}, node_id=cid, name=f"Mix: {name}", label=f"Mix: {name}").id
 
-    ch_vocal = _strip("ch_vocal", "Henri Lead Vocal", "lead_vocal", "3.2", "0.0", "finnish_vocal", "0.24")
+    ch_vocal = _strip("ch_vocal", "Henri Lead Vocal", "lead_vocal", "4.5", "0.0", "deep_baritone_vocal", "0.20")
     ch_guitar = _strip("ch_guitar", "Acoustic Guitar", "guitar", "-4.5", "-0.26", "warm_piano", "0.22")
     ch_piano = _strip("ch_piano", "Acoustic Piano", "piano", "-5.5", "0.24", "warm_piano", "0.26")
     ch_cello = _strip("ch_cello", "Solo Cello", "cello", "-6.0", "0.18", "warm_piano", "0.30")

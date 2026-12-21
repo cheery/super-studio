@@ -472,7 +472,9 @@ def _load_mono_at_sr(path: Path, target_sr: int, max_sec: float) -> np.ndarray:
     arr, sr = read_audio_file(path)
     mono = (arr.mean(axis=1) if arr.ndim == 2 else arr).astype(np.float32)
     if sr != target_sr:
-        mono = resample_linear(mono, sr, target_sr)
+        resampled = resample_linear(mono, sr, target_sr)
+        mono = (resampled.mean(axis=1) if resampled.ndim == 2 else resampled).astype(np.float32)
+    mono = mono.reshape(-1)
     max_n = int(round(max_sec * target_sr))
     if len(mono) > max_n:
         mono = mono[:max_n]

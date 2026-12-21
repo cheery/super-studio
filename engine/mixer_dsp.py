@@ -449,17 +449,23 @@ def evaluate_automation_samples(
     beats_per_sec = float(bpm) / 60.0
     beats = (np.arange(num_samples, dtype=np.float64) / float(sample_rate) - float(lead_in_sec)) * beats_per_sec
 
+    last_end_beat: float | None = None
+    last_end_val: float | None = None
     for s_beat, d_beat, points in segments:
         if not points or d_beat <= 0:
             continue
-        mask = (beats >= s_beat) & (beats < s_beat + d_beat)
-        if not np.any(mask):
-            continue
-        rel = beats[mask] - s_beat
         pts = sorted(
             ((float(p["beat"]), float(p["value"]), str(p.get("interp", "linear")).lower()) for p in points),
             key=lambda x: x[0],
         )
+        end_beat = s_beat + d_beat
+        if last_end_beat is None or end_beat >= last_end_beat:
+            last_end_beat = end_beat
+            last_end_val = pts[-1][1]
+        mask = (beats >= s_beat) & (beats < end_beat)
+        if not np.any(mask):
+            continue
+        rel = beats[mask] - s_beat
         seg_vals = np.full(len(rel), pts[0][1], dtype=np.float64)
         for i in range(len(pts) - 1):
             b0, v0, interp0 = pts[i]
@@ -476,6 +482,10 @@ def evaluate_automation_samples(
         if np.any(after):
             seg_vals[after] = pts[-1][1]
         out[mask] = seg_vals
+    if last_end_beat is not None and last_end_val is not None:
+        tail_mask = beats >= last_end_beat
+        if np.any(tail_mask):
+            out[tail_mask] = last_end_val
     return out
 
 
