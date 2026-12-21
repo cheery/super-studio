@@ -1,0 +1,331 @@
+"""Headless tests for Revolver Selection & Kind-Driven Editors (`SPEC-016` / `WRK-019`)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from core import ProvenanceGraph
+from engine.audio_io import write_audio_file
+from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, PR_HSCROLL_H, VISIBLE_PITCH_ROWS
+
+
+def _maybe_dump(name: str, png: bytes) -> None:
+    if os.environ.get("SUPER_STUDIO_DUMP_GOLDEN") == "1":
+        out = Path("/tmp/super-studio-spec016-golden")
+        out.mkdir(parents=True, exist_ok=True)
+        (out / name).write_bytes(png)
+
+
+def test_spec016_example_1_revolver_rotation_preserves_chambers(tmp_path: Path) -> None:
+    """POS Example 1: Studio launches Revolver-First (`view_mode == 'editor'`, `show_outliner == True`) and rotating between Phrase & Voice preserves each chamber."""
+    with GessoStudioApp(tmp_path / "proj_rev", enable_audio=False) as studio:
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            assert studio.view_mode == "editor"
+            assert studio.show_outliner is True
+            assert studio.selection_by_kind["phrase"] == "phrase_piano"
+            assert studio.selection_by_kind["voice"] == "voice_piano"
+            _maybe_dump("revolver_outliner.png", ui.render_png())
+
+            # Focus `phrase_vocal` -> chambers `phrase_vocal` and stays in Phrase Editor
+            assert studio.run_command("focus phrase_vocal open_editor=true").ok
+            assert studio.view_mode == "editor"
+            assert studio.focal_node_id == "phrase_vocal"
+            assert studio.selection_by_kind["phrase"] == "phrase_vocal"
+
+            # Click `◈ Voice` Revolver chamber chip at (x=240, y=65) -> opens Voice Editor on chambered `voice_piano`!
+            ui.apply(studio.notebook.build_update_messages())
+            ui.click(240.0, 65.0)
+            assert studio.focal_node_id == "voice_piano"
+            assert studio.selection_by_kind["voice"] == "voice_piano"
+            # Phrase chamber was preserved untouched!
+            assert studio.selection_by_kind["phrase"] == "phrase_vocal"
+
+            # Click `♪ Phrase` Revolver chamber chip at (x=148, y=65) -> rotates straight back to `phrase_vocal`!
+            ui.click(148.0, 65.0)
+            assert studio.focal_node_id == "phrase_vocal"
+            assert studio.view_mode == "editor"
+
+
+def test_spec016_example_2_voice_editor_caption_file_drop_and_test_render(tmp_path: Path) -> None:
+    """POS Example 2: Voice Editor edits upstream caption, accepts `file_drop` WAV ref, and test-renders against chambered phrase."""
+    ref_wav = tmp_path / "singer_ref.wav"
+    write_audio_file(ref_wav, np.zeros((4800, 2), dtype=np.float32), 48000)
+
+    with GessoStudioApp(tmp_path / "proj_voice", enable_audio=False) as studio:
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # Chamber `phrase_vocal`, then open Voice Editor on `voice_vocal`
+            assert studio.run_command("focus phrase_vocal open_editor=true").ok
+            assert studio.run_command("focus voice_vocal open_editor=true").ok
+            assert studio.focal_node_id == "voice_vocal"
+            assert studio.selection_by_kind["phrase"] == "phrase_vocal"
+            ui.apply(studio.notebook.build_update_messages())
+
+            # Edit voice caption via `voice.set_caption` -> persists to upstream `caption_node_id`
+            assert studio.run_command('voice.set_caption voice_vocal "intimate warm Finnish baritone, close studio mic"').ok
+            reloaded = ProvenanceGraph.load_json(tmp_path / "proj_voice" / "studio.json")
+            cap_id = reloaded.get("voice_vocal").payload["caption_node_id"]
+            assert "warm Finnish baritone" in reloaded.get(cap_id).as_text()
+
+            # Drag-and-drop WAV reference file via Gesso `file_drop`!
+            ui.file_drop([str(ref_wav)], at=(300.0, 340.0))
+            assert studio.controller.graph.get("voice_vocal").payload["reference_audio_path"] == str(ref_wav)
+
+            # Click `⚡ Guide` inside Voice Editor (vw - 130, 101) -> renders `voice_vocal` against chambered `phrase_vocal`!
+            ui.click(1280.0 - 130.0, 101.0)
+            assert studio.selected_realization_id is not None
+            rn = studio.controller.graph.get(studio.selected_realization_id)
+            assert rn.origin is not None and rn.origin.inputs["phrase"] == ("phrase_vocal",)
+            assert rn.origin.inputs["voice"] == ("voice_vocal",)
+            # Focal node stays on `voice_vocal` while `realization` chamber updates cleanly!
+            assert studio.focal_node_id == "voice_vocal"
+
+            png = ui.render_png()
+            assert png.startswith(b"\x89PNG\r\n\x1a\n")
+            _maybe_dump("voice_editor.png", png)
+
+
+def test_spec016_example_3_decimal_and_realization_kind_editors(tmp_path: Path) -> None:
+    """POS Example 3: Focusing `#bpm` opens Value & Formula Editor (`× 0.5 & Replace`); focusing Take opens Take Inspector."""
+    with GessoStudioApp(tmp_path / "proj_val", enable_audio=False) as studio:
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # Focus `#bpm` -> opens Decimal Value Editor!
+            assert studio.run_command("focus bpm open_editor=true").ok
+            assert studio.focal_node_id == "bpm"
+            ui.apply(studio.notebook.build_update_messages())
+
+            # Click `× 0.5 & Replace` button inside Decimal Editor (with Outliner open, content_x = 244, y = 84 + 80 + 28 + 18 + 24 = 234)
+            ui.click(310.0, 246.0)
+            bpm_node = studio.controller.graph.resolve_tag("project.bpm")
+            assert bpm_node.is_derived is True
+            assert float(bpm_node.as_decimal()) == pytest.approx(60.0)
+            assert studio.focal_node_id == bpm_node.id
+
+            png_val = ui.render_png()
+            assert png_val.startswith(b"\x89PNG\r\n\x1a\n")
+            _maybe_dump("value_editor.png", png_val)
+
+            # Render a guide take, then rotate Revolver to `realization` (`focus.kind realization`) -> Take Inspector!
+            assert studio.run_command("render.run phrase_piano voice_piano seed=42 engine=guide_synth").ok
+            assert studio.run_command("focus.kind realization open_editor=true").ok
+            focal = studio._focal_node()
+            assert focal is not None and focal.kind == "realization"
+            ui.apply(studio.notebook.build_update_messages())
+            png_take = ui.render_png()
+            assert png_take.startswith(b"\x89PNG\r\n\x1a\n")
+            _maybe_dump("take_editor.png", png_take)
+
+
+def test_spec016_example_4_neg_empty_kind_and_deleting_focal_voice(tmp_path: Path) -> None:
+    """NEG Example 4: `focus.kind` on empty kind fails cleanly; deleting focal voice rotates to remaining voice."""
+    with GessoStudioApp(tmp_path / "proj_neg", enable_audio=False) as studio:
+        # Zero `curve` nodes exist in starter graph -> `focus.kind curve` fails cleanly without mutating focus
+        prev_focal = studio.focal_node_id
+        res = studio.run_command("focus.kind curve")
+        assert res.ok is False
+        assert studio.focal_node_id == prev_focal
+
+        # Focus `voice_vocal` in Editor, then delete it -> cleanly rotates to `voice_piano`!
+        assert studio.run_command("focus voice_vocal open_editor=true").ok
+        assert studio.focal_node_id == "voice_vocal"
+        assert studio.run_command("node.delete voice_vocal").ok
+        assert "voice_vocal" not in studio.controller.graph
+        assert studio.focal_node_id == "voice_piano"
+        assert studio.selection_by_kind["voice"] == "voice_piano"
+
+
+def test_wrk020_outliner_rail_local_lineage_and_bug022_textarea_right_click(tmp_path: Path) -> None:
+    """Verify Left DAG Outliner Rail, scoped Local Lineage view, and `BUG-022` right-click inside Lyrics & Caption TextAreas."""
+    with GessoStudioApp(tmp_path / "proj_wrk020", enable_audio=False) as studio:
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # 1. Starts Revolver-First with Outliner Rail open; click `Hiljainen Huone (Vocal)` row in Outliner (row 2 -> y = 120 + 2*24 + 10 = 178)
+            ui.click(110.0, 178.0)
+            assert studio.focal_node_id == "phrase_vocal"
+
+            # 2. BUG-022 regression: right-click directly INSIDE the Lyrics `TextArea` (right dock) -> opens NodeContextMenu on lyrics `text` node!
+            px, py, pw, _ph = studio._pr_rect
+            lyr_box_x = px + pw + 80.0
+            lyr_box_y = py + 90.0
+            ui.click(lyr_box_x, lyr_box_y, button="right")
+            assert studio._context_menu is not None
+            expected_lyr_id = studio.controller.graph.get("phrase_vocal").payload["lyrics_node_id"]
+            assert studio._context_menu["node_id"] == expected_lyr_id
+            # Dismiss menu
+            ui.key("Escape")
+            assert studio._context_menu is None
+
+            # 3. BUG-022 regression: switch to Voice Editor (`voice_vocal`), right-click directly INSIDE Voice Caption `TextArea`!
+            assert studio.run_command("focus voice_vocal open_editor=true").ok
+            ui.apply(studio.notebook.build_update_messages())
+            ui.click(1050.0, 250.0, button="right")
+            assert studio._context_menu is not None
+            expected_cap_id = studio.controller.graph.get("voice_vocal").payload["caption_node_id"]
+            assert studio._context_menu["node_id"] == expected_cap_id
+            ui.key("Escape")
+
+            # 4. Toggle Outliner closed via `☰ DAG` button at (210, 25) and back via `Ctrl+B`
+            ui.click(210.0, 25.0)
+            assert studio.show_outliner is False
+            ui.key("b", ctrl=True)
+            assert studio.show_outliner is True
+
+            # 5. Render a guide take, then open scoped `☍ Lineage` view -> shows ONLY focal node's connected subgraph (NOT all 16+ cards!)
+            assert studio.run_command("render.run phrase_vocal voice_vocal seed=42 engine=guide_synth").ok
+            assert studio.run_command("focus.kind realization open_editor=true").ok
+            assert studio.run_command("view.lineage").ok
+            ui.apply(studio.notebook.build_update_messages())
+            local_cards = ui.inspect()["card_count"]
+            # Realization + upstream (phrase, lyrics, voice, caption, bpm, key, seed) = 8 connected nodes (< full graph 18+)
+            assert 4 <= local_cards <= 10
+            _maybe_dump("local_lineage.png", ui.render_png())
+
+            # Toggle `Full Graph` on -> expands to full project graph (> local_cards)
+            studio.lineage_show_all = True
+            ui.apply(studio.notebook.build_update_messages())
+            assert ui.inspect()["card_count"] > local_cards
+
+
+def test_bug023_outliner_wheel_scroll_bug024_piano_roll_hscroll_and_text_drag_select(tmp_path: Path) -> None:
+    """Verify BUG-023 (Outliner scroll over node rows), BUG-024 (Piano Roll horizontal scroll + hit accuracy), and Gesso mouse-drag text selection."""
+    with GessoStudioApp(tmp_path / "proj_scroll_sel", enable_audio=False) as studio:
+        # Add extra phrases so the Outliner visibly overflows vertically
+        for i in range(18):
+            assert studio.run_command(f'phrase.create name="Extra Phrase {i + 1}" bars=8').ok
+        assert studio.run_command("focus phrase_piano open_editor=true").ok
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # 1. BUG-023: Wheel directly over an Outliner node row (`outliner:<id>`) falls through to `outliner_scroll`!
+            assert studio._outliner_scroll == 0
+            ui.wheel(100.0, 220.0, dy=-1.0)
+            assert studio._outliner_scroll > 0
+            scrolled = studio._outliner_scroll
+            ui.wheel(100.0, 220.0, dy=1.0)
+            assert studio._outliner_scroll < scrolled
+
+            # 2. BUG-024: Zoom in Piano Roll (`100 px/beat`), scroll horizontally via `Shift+Wheel` AND `dx` AND scrollbar drag!
+            assert studio.run_command("view.zoom 100").ok
+            ui.apply(studio.notebook.build_update_messages())
+            px, py, pw, ph = studio._pr_rect
+            assert studio.pr_left_beat == pytest.approx(0.0)
+            ui.wheel(px + 200.0, py + 150.0, dy=-1.0, shift=True)
+            assert studio.pr_left_beat > 0.0
+            after_shift = studio.pr_left_beat
+            ui.wheel(px + 200.0, py + 150.0, dx=-1.0, dy=0.0)
+            assert studio.pr_left_beat > after_shift
+
+            # Drag the bottom horizontal scrollbar thumb right -> `pr_left_beat` increases further!
+            grid_x = px + KEY_RAIL_W
+            grid_w = pw - KEY_RAIL_W
+            hs_y = py + ph - PR_HSCROLL_H * 0.5
+            ui.drag((grid_x + 40.0, hs_y), (grid_x + grid_w * 0.8, hs_y), steps=4)
+            assert studio.pr_left_beat > 2.0
+
+            # Click to add a note while scrolled horizontally -> lands at `pr_left_beat + offset`, NOT beat 0!
+            row_h = (ph - PR_HEADER_H - PR_HSCROLL_H) / VISIBLE_PITCH_ROWS
+            before_n = len(studio._active_phrase().payload["notes"])  # type: ignore[union-attr]
+            click_x = grid_x + 1.0 * studio.pr_px_per_beat + 8.0
+            click_y = py + PR_HEADER_H + 5 * row_h + row_h * 0.5
+            ui.click(click_x, click_y)
+            notes = studio._active_phrase().payload["notes"]  # type: ignore[union-attr]
+            assert len(notes) == before_n + 1
+            assert float(notes[-1]["start_beat"]) >= studio.pr_left_beat + 0.5
+            _maybe_dump("hscroll_outliner.png", ui.render_png())
+
+            # 3. Mouse-drag text selection in Gesso `TextInput` (`phrase_rename`) + replacement typing!
+            assert studio.run_command("phrase.create name=AlphaBeta bars=4").ok
+            p = studio._active_phrase()
+            assert p is not None
+            assert studio.run_command(f"focus {p.id} open_editor=true").ok
+            ui.apply(studio.notebook.build_update_messages())
+            # `phrase_rename` is at x = content_x + 6 + 160 + 5 = 212 + 171 = 383..487, y = 87..115
+            # Drag from near left edge to right edge across "AlphaBeta" and type "Gamma"
+            ui.drag((387.0, 101.0), (482.0, 101.0), steps=6)
+            assert ui.inspect()["focused_widget"] == "phrase_rename"
+            ui.type_text("Gamma")
+            ui.key("Enter")
+            assert studio._active_phrase().name == "Gamma"  # type: ignore[union-attr]
+
+            # 4. Mouse-drag text selection in Gesso `TextArea` (`lyrics_area`) + Backspace deletion!
+            assert studio.run_command(f'lyrics.set {p.id} "Kuu loistaa"').ok
+            ui.apply(studio.notebook.build_update_messages())
+            rx = px + pw + 12.0
+            # `lyrics_area` is at (rx + 10, py + 36); drag across the first line and press Backspace!
+            ui.drag((rx + 14.0, py + 48.0), (rx + 180.0, py + 48.0), steps=6)
+            assert ui.inspect()["focused_widget"] == "lyrics_area"
+            ui.key("Backspace")
+            assert studio._phrase_lyrics(studio._active_phrase()) == ""  # type: ignore[arg-type]
+
+
+def test_bug025_stem_synth_model_ref_and_engine_forces_role(tmp_path: Path) -> None:
+    """Verify BUG-025 (`stem_synth` uses `stem_synth_v1` + `default_params['instrument']`) and Engine-driven Role auto-forcing."""
+    from engine.protocol import RenderRequest
+    from engine.stem_engine import StemSynthEngine
+
+    # Create a mock `stem_synth_v1.pt` checkpoint for pure offline resolution testing
+    ckpt = tmp_path / "stem_synth_v1.pt"
+    ckpt.write_bytes(b"stub")
+
+    # 1. Legacy saved voice with `model_ref="cello"` & empty `default_params` STILL resolves `stem_synth_v1.pt` + `instrument="cello"`!
+    eng = StemSynthEngine(search_roots=[tmp_path], persistent=False)
+    req = RenderRequest(
+        phrase_notes=({"start_beat": 0.0, "dur_beats": 1.0, "pitch": 60, "velocity": 96},),
+        bpm=120.0,
+        key="C major",
+        length_bars=1.0,
+        lyrics_text="",
+        language="fi",
+        voice_name="Voice 3",
+        voice_role="instrument",
+        caption="",
+        model_ref="cello",
+        seed=42,
+        params={},
+    )
+    job, model_name = eng.build_worker_job(req, output_path=tmp_path / "out.wav", core_duration_sec=2.0)
+    assert model_name == "stem_synth_v1"
+    assert job["checkpoint_path"] == str(ckpt.resolve())
+    assert job["instrument"] == "cello"
+
+    # 2. Voice commands & Gesso Voice Editor: Engine sits above Role and auto-forces Role when obvious!
+    with GessoStudioApp(tmp_path / "proj_stem", enable_audio=False) as studio:
+        # Even if `role=vocal` is passed, `engine=stem_synth` forces `role='instrument'` and `model_ref='stem_synth_v1'`!
+        res = studio.run_command('voice.create name="Studio Cello" role=vocal engine=stem_synth instrument=cello')
+        assert res.ok
+        vid = str(res.data["node"]["id"])
+        v = studio.controller.graph.get(vid)
+        assert v.payload["engine_id"] == "stem_synth"
+        assert v.payload["model_ref"] == "stem_synth_v1"
+        assert v.payload["default_params"]["instrument"] == "cello"
+        assert v.payload["role"] == "instrument"
+
+        # Switching to `finnish_svs` forces `role='vocal'`!
+        assert studio.run_command(f"voice.update {vid} engine=finnish_svs model=finnish_svs_v2").ok
+        assert studio.controller.graph.get(vid).payload["role"] == "vocal"
+
+        # Switching back to `stem_synth` with legacy `model=violin` normalizes to `stem_synth_v1` + `instrument='violin'` + `role='instrument'`!
+        assert studio.run_command(f"voice.update {vid} engine=stem_synth model=violin").ok
+        v2 = studio.controller.graph.get(vid)
+        assert v2.payload["model_ref"] == "stem_synth_v1"
+        assert v2.payload["default_params"]["instrument"] == "violin"
+        assert v2.payload["role"] == "instrument"
+
+        # Switching to `guide_synth` unlocks Role so either `vocal` or `instrument` is freely selectable!
+        assert studio.run_command(f"voice.update {vid} engine=guide_synth model=guide_synth role=vocal").ok
+        assert studio.controller.graph.get(vid).payload["role"] == "vocal"
+        assert studio.run_command(f"voice.update {vid} role=instrument").ok
+        assert studio.controller.graph.get(vid).payload["role"] == "instrument"
+
+        # Render golden PNG of Voice Editor on `stem_synth` showing Engine -> Instrument -> Locked Role!
+        assert studio.run_command(f"voice.update {vid} engine=stem_synth model=stem_synth_v1 instrument=cello").ok
+        assert studio.run_command(f"focus {vid} open_editor=true").ok
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            png = ui.render_png()
+            assert png.startswith(b"\x89PNG\r\n\x1a\n")
+            _maybe_dump("voice_editor_stem.png", png)

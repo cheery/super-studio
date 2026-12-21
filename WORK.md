@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-018` complete; ready for Wayland dogfooding `python3 -m ui --gesso --project /tmp/super-studio-gesso-test` before porting Voices/Tracks/Mixer.)*
+*(Queue open — `WRK-020` complete; ready for live Wayland testing `python3 -m ui --gesso --project /tmp/super-studio-gesso-test`, git commit, and porting Track Timeline & Mixer/FX Rack into the Revolver Editor dispatch.)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -34,6 +34,16 @@
 - **Postcondition:** Pure-Python generators in `core/`/`engine/` produce deterministic derived `phrase` nodes from editable `Decimal`/chord parameters (`E(k, n, rot)`, swing, velocity accents, scale/chord voicing) with instant UI creation, live parameter re-derivation, and 1-click `Thaw` into manual Piano Roll editing (`pytest` + `tools/gate.py` 7/7 green).
 
 ## Done
+
+### WRK-020: Revolver-First Studio, Collapsible Left DAG Outliner Rail, Scoped Local Lineage View & TextArea Right-Click (`BUG-022`)
+- **Because:** With Revolver Selection working smoothly, launching into a full-project 2D card Canvas felt unwieldy and forced panning across dozens of unrelated cards; launching Revolver-First with a collapsible Left DAG Outliner Rail plus a scoped *Local Lineage* view makes provenance fast and effortless, while fixing right-click context menus inside Lyrics/Caption `TextArea`s (`BUG-022`).
+- **Spec:** `specs/016-revolver-selection-and-kind-editors.md`
+- **Postcondition:** Studio now launches Revolver-First (`view_mode == "editor"`, `show_outliner == True`) with a collapsible Left DAG Outliner Rail (`☰ DAG` / `Ctrl+B`, grouped by kind with `↻ Stale`, `× Prune`, `Hid`, wheel scroll, left-click focus, right-click `NodeContextMenu`), scoped Local Lineage view (`☍ Lineage`, connected subgraph of `focal_node_id` + optional `Full Graph` toggle), and full-rect right-click `NodeContextMenu` on Lyrics, Voice Caption, and Value text boxes (`BUG-022`); verified `54 passed in 7.75s`, visual inspection of `revolver_outliner.png`, `local_lineage.png`, and `voice_editor.png`, and `tools/gate.py` 7/7 green.
+
+### WRK-019: Revolver Selection Model (`focal_node_id` + `selection_by_kind`) & Kind-Driven Studio Editors (Voice, Take, Value/Formula)
+- **Because:** Keeping scattered `selected_*_id` fields and hard-coding Editor view solely to `phrase` nodes limited navigation across Voices, Takes, and Parameters; replacing them with a single focal selection (determining the open editor) plus per-kind remembered chambers (`selection_by_kind`, like a revolver) streamlines DAG navigation and unifies all future editors under one dispatch model.
+- **Spec:** `specs/016-revolver-selection-and-kind-editors.md`
+- **Postcondition:** Shipped `focus` / `focus.kind` / `voice.create` / `voice.update` / `voice.set_caption` in `ui/commands.py`, Revolver Selection (`focal_node_id` + `selection_by_kind`, clickable/right-clickable Revolver + Lineage Bar, dynamic Topbar editor label) and Kind-Driven Editors (**Phrase**, **Voice & Instrument** with `file_drop` WAV/FLAC ref audio & Test Render against chambered phrase, **Take/Realization Inspector**, **Decimal/Text Value & Formula**, and **Node Summary**) in `ui/gesso_app.py`; verified `53 passed in 6.76s` (`tests/test_revolver_and_editors.py` + existing suite), visual PNG inspection of `voice_editor.png`, `value_editor.png`, `take_editor.png`, and `focused_composer.png`, and `tools/gate.py` 7/7 green.
 
 ### WRK-018: Command-Oriented Canvas-First DAG UI, Universal Node Context Menu & Mutable→Derived Replacement
 - **Because:** Live Wayland dogfooding of `WRK-017-p2` confirmed Gesso v3 + Gestate audio work cleanly, while revealing that (1) relegating the DAG to a separate `"5 · Provenance Graph"` tab hides provenance during composing, (2) any node-backed field (`#bpm`, `#key`, `Seed`, `Phrase`, `Voice`, `Take`, Canvas card) should offer a universal right-click `NodeContextMenu` exposing live derivations and `Mutable → Derived` replacement, (3) routing every UI gesture through a typed 1-line command language (`ui/commands.py`) enables replayable `.ss` GUI transcripts and cleaner UX, and (4) Piano Roll scroll needs a fractional wheel accumulator plus explicit `−`/`+` zoom buttons.

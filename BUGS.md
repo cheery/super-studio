@@ -4,9 +4,33 @@
 
 ## Open
 
-*(None — all reported defects fixed and verified.)*
+*(None)*
 
 ## Fixed
+
+### BUG-025: Stem Synth fails to render from Gesso Voice Editor because instrument class names are written to `model_ref` instead of `stem_synth_v1` + `default_params["instrument"]`
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Selecting `Stem Synth v1 (58.5M)` in the Gesso Voice Editor (e.g. `Voice 3` in `/tmp/super-studio-gesso-test`) and clicking `✦ Render` failed with `FileNotFoundError: Finnish SVS checkpoint 'cello' not found`.
+- **Root cause:** `ui/gesso_app.py` and `ui/commands.py` wrote instrument names (`"cello"`, `"piano_ballad"`, etc.) into `voice.payload["model_ref"]` instead of keeping `model_ref="stem_synth_v1"` and storing the instrument class in `default_params["instrument"]`. Fixed `ui/commands.py` (`voice.create`/`voice.update` + `forced_role_for_engine`) and `ui/gesso_app.py` (reordered Voice Editor to `Engine → Instrument/Model → Role`, with `voice_stem_inst_sel` listing all 12 `STEM_INSTRUMENTS` against `stem_synth_v1.pt` and locking `Role` whenever the engine/model determines it), and added backward-compatible fallback in `engine/stem_engine.py` so existing voices with instrument-named `model_ref` resolve `stem_synth_v1.pt` + the matching instrument class immediately.
+- **Verification:** Verified real end-to-end Intel Arc XPU render on a copy of `/tmp/super-studio-gesso-test` (`voice_0025` + `phrase_piano` -> `9.18s`, `instrument='cello'`, `oct_fold=0.9685` in `6.4s` gen), added `test_bug025_stem_synth_model_ref_and_engine_forces_role` in `tests/test_revolver_and_editors.py` (`59 passed`), visually inspected `voice_editor_stem.png` & `voice_editor.png`, and confirmed `tools/gate.py` 7/7 green.
+
+### BUG-023: DAG Outliner rail cannot be scrolled because row `hit_region`s block the scroll container's `capture_wheel`
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Scrolling the mouse wheel over the Left DAG Outliner rail did not scroll the node list, and the `224 px` rail consumed excess horizontal screen estate.
+- **Root cause:** `~/gesso/crates/gesso-window/src/notebook.rs::on_wheel_v3` checked only the single topmost `HitRegion` returned by `hit_test_regions()`; because `outliner:<node_id>` rows sit above `outliner_scroll` with `capture_wheel=false`, wheel events over any row were dropped instead of falling through to `outliner_scroll`. Updated `on_wheel_v3` to iterate `hit_regions` top-down for the topmost region with `capture_wheel == true`, tightened `OUTLINER_W` from `224 px` to `192 px` (+32 px back to editors), added fractional wheel scrolling (`_outliner_scroll_accum`), and rendered a visible vertical scrollbar thumb whenever the list overflows.
+- **Verification:** Rebuilt `~/gesso` (`cargo test --workspace --offline --release` + 14/14 Python tests + 8/8 gates PASS); verified `test_bug023_outliner_wheel_scroll_bug024_piano_roll_hscroll_and_text_drag_select` in `tests/test_revolver_and_editors.py` (`55 passed`), visually inspected `revolver_outliner.png` & `hscroll_outliner.png`, and confirmed `tools/gate.py` 7/7 green.
+
+### BUG-024: Piano Roll lacks horizontal scrolling when zoomed in or editing multi-bar phrases
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Zooming in on the Piano Roll clipped beats beyond the right edge with no horizontal scrollbar or horizontal wheel panning.
+- **Root cause:** `GessoStudioApp` rendered Piano Roll beats fixed at `beat = 0.0` with no `pr_left_beat` offset, horizontal wheel handling, or draggable horizontal scrollbar. Added `pr_left_beat` horizontal scroll state, inner clipping right of `KEY_RAIL_W` (so partially scrolled notes never overlap the keyboard rail), `B1/B2/…` bar headers, horizontal wheel panning (`dx`, `Shift+Wheel`, `Alt+Wheel`; `Ctrl+Wheel` zooms), and an interactive draggable bottom horizontal scrollbar (`piano_roll_hscroll`, `PR_HSCROLL_H = 12 px`) with exact beat/pitch mapping in `_local_to_beat_pitch`, `_hit_test_note`, and `_build_transport_overlay`.
+- **Verification:** Verified `test_bug023_outliner_wheel_scroll_bug024_piano_roll_hscroll_and_text_drag_select` in `tests/test_revolver_and_editors.py` (horizontal scroll via `Shift+Wheel`, touchpad `dx`, scrollbar drag, and exact scrolled note placement) + `test_spec014_example_1` (`55 passed`), visually inspected `hscroll_outliner.png`, and confirmed `tools/gate.py` 7/7 green.
+
+### BUG-022: Right-clicking inside the Lyrics or Voice Caption `TextArea` does not open `NodeContextMenu`
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Right-clicking directly inside the Lyrics text box (Phrase Editor) or Voice Caption text box (Voice Editor) did not open the universal `NodeContextMenu`.
+- **Root cause:** `ui/gesso_app.py` registered `hit_region("node:<id>", ...)` only over the 32–34 px header strip above `lyrics_area` / `voice_caption_area`, omitting the `TextArea` rect itself. Extended `hit_region` over the full header + `TextArea` rect in `_render_phrase_editor`, `_render_voice_editor`, and `_render_value_editor`.
+- **Verification:** Verified in `test_wrk020_outliner_rail_local_lineage_and_bug022_textarea_right_click` in `tests/test_revolver_and_editors.py` (right-click inside `lyrics_area` opens menu on `lyrics_node_id`; right-click inside `voice_caption_area` opens menu on `caption_node_id`; `54 passed`, `tools/gate.py` 7/7 green).
 
 ### BUG-021: Render/Guide button throws `ModuleNotFoundError: No module named 'soundfile'` under system `python3`, and Render Bar Seed field is not a DAG node
 - **Status:** fixed (2026-12-21)

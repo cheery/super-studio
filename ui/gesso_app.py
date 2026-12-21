@@ -37,7 +37,9 @@ from engine.audio_io import read_audio_file
 from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
 from engine.live_audio import LiveAudioEngine
 from engine.protocol import AudioEngine
-from .commands import CommandBus, CommandResult, format_command
+from engine.stem_engine import DEFAULT_STEM_MODEL_REF
+from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
+from .commands import CommandBus, CommandResult, forced_role_for_engine, format_command
 from .server import StudioApp
 
 
@@ -85,9 +87,11 @@ DEFAULT_VIEW_TOP_PITCH = 76  # E5
 VISIBLE_PITCH_ROWS = 24
 KEY_RAIL_W = 52.0
 PR_HEADER_H = 28.0
+PR_HSCROLL_H = 12.0
 PR_WHEEL_THRESHOLD = 0.65
 PR_ZOOM_MIN = 24.0
 PR_ZOOM_MAX = 120.0
+OUTLINER_W = 192.0
 
 
 def midi_name(pitch: int) -> str:
@@ -149,7 +153,8 @@ class GessoStudioApp:
         enable_audio: bool = True,
         start_audio_device: bool = False,
         audio_fade_in: bool = True,
-        initial_view: str = "canvas",
+        initial_view: str = "editor",
+        show_outliner: bool = True,
     ) -> None:
         self.gesso = _import_gesso()
         self.controller = StudioApp(project_dir, engines=engines)
@@ -159,20 +164,34 @@ class GessoStudioApp:
             if start_audio_device:
                 self.audio.start_output()
 
-        # Canvas-First Home (`"canvas"` or `"editor"`)
-        self.view_mode: str = initial_view if initial_view in ("canvas", "editor") else "canvas"
-        self.selected_phrase_id: str | None = None
-        self.selected_voice_id: str | None = None
-        self.selected_entity_id: str | None = None
-        self.selected_realization_id: str | None = None
+        # Revolver-First Studio (`SPEC-016` / `WRK-020`):
+        # - Launches directly into `view_mode = "editor"` (with optional `view_mode = "canvas"` Local Lineage view)
+        # - `focal_node_id` determines which node & Kind Editor is open
+        # - `selection_by_kind[kind]` remembers the active chambered node per kind
+        norm_view = "canvas" if initial_view in ("canvas", "lineage") else "editor"
+        self.view_mode: str = norm_view
+        self.show_outliner: bool = bool(show_outliner)
+        self._outliner_scroll: int = 0
+        self._outliner_scroll_accum: float = 0.0
+        self.lineage_show_all: bool = False
+        self.focal_node_id: str | None = None
+        self.selection_by_kind: dict[str, str] = {}
         self.selected_seed_node_id: str | None = None
         self.selected_note_index: int | None = None
         self._anchor_hit: bool = False
 
+        # Transient edit buffers for Value / Voice editors
+        self._val_edit_buf: str = ""
+        self._val_edit_node_id: str | None = None
+        self._voice_ref_buf: str = ""
+        self._voice_ref_node_id: str | None = None
+
         self.snap_beats: float = 0.5
         self.pr_top_pitch: int = DEFAULT_VIEW_TOP_PITCH
         self.pr_px_per_beat: float = 48.0
+        self.pr_left_beat: float = 0.0
         self._pr_scroll_accum: float = 0.0
+        self._pr_hscroll_drag: bool = False
         self.show_hidden_nodes: bool = False
         self.show_transcript: bool = False
         self._cmd_input: str = ""
@@ -221,11 +240,13 @@ class GessoStudioApp:
                 "transport_stop": self.stop_playback,
                 "view_canvas": self._switch_to_canvas,
                 "view_focus": self._focus_node,
+                "focus_kind": self._focus_kind,
                 "view_zoom": self._set_zoom,
                 "view_snap": self._set_snap,
                 "view_seed": self._set_seed,
                 "view_select_voice": self._set_voice,
                 "view_toggle_hidden": self._set_show_hidden,
+                "view_toggle_outliner": self._set_show_outliner,
             },
         )
 
@@ -243,6 +264,71 @@ class GessoStudioApp:
     def active_lens(self) -> str:
         """Backward-compatible alias (`'graph'` <-> `'canvas'`, `'composer'` <-> `'editor'`)."""
         return "graph" if self.view_mode == "canvas" else "composer"
+
+    # --- Revolver Selection Properties (compatible with callers & tests) ---
+
+    @property
+    def selected_entity_id(self) -> str | None:
+        return self.focal_node_id
+
+    @selected_entity_id.setter
+    def selected_entity_id(self, node_id: str | None) -> None:
+        self.focal_node_id = node_id
+        if node_id and node_id in self.controller.graph:
+            node = self.controller.graph.get(node_id)
+            self.selection_by_kind[node.kind] = node.id
+
+    @property
+    def selected_phrase_id(self) -> str | None:
+        return self.selection_by_kind.get("phrase")
+
+    @selected_phrase_id.setter
+    def selected_phrase_id(self, node_id: str | None) -> None:
+        if node_id is None:
+            self.selection_by_kind.pop("phrase", None)
+        else:
+            self.selection_by_kind["phrase"] = node_id
+
+    @property
+    def selected_voice_id(self) -> str | None:
+        return self.selection_by_kind.get("voice")
+
+    @selected_voice_id.setter
+    def selected_voice_id(self, node_id: str | None) -> None:
+        if node_id is None:
+            self.selection_by_kind.pop("voice", None)
+        else:
+            self.selection_by_kind["voice"] = node_id
+
+    @property
+    def selected_realization_id(self) -> str | None:
+        return self.selection_by_kind.get("realization")
+
+    @selected_realization_id.setter
+    def selected_realization_id(self, node_id: str | None) -> None:
+        if node_id is None:
+            self.selection_by_kind.pop("realization", None)
+        else:
+            self.selection_by_kind["realization"] = node_id
+
+    def _focal_node(self) -> Node | None:
+        self._ensure_selections()
+        if self.focal_node_id and self.focal_node_id in self.controller.graph:
+            return self.controller.graph.get(self.focal_node_id)
+        return None
+
+    def _chamber_node(self, kind: str) -> Node | None:
+        g = self.controller.graph
+        nid = self.selection_by_kind.get(kind)
+        if nid and nid in g and g.get(nid).kind == kind:
+            return g.get(nid)
+        if kind == "realization":
+            return None
+        nodes = g.nodes(kind=kind)
+        if nodes:
+            self.selection_by_kind[kind] = nodes[0].id
+            return nodes[0]
+        return None
 
     def close(self) -> None:
         self._stop_meter_ev.set()
@@ -281,51 +367,54 @@ class GessoStudioApp:
     def _hook_node_selected(self, node_id: str) -> None:
         if node_id not in self.controller.graph:
             return
-        self.selected_entity_id = node_id
         n = self.controller.graph.get(node_id)
-        if n.kind == "phrase":
-            self.selected_phrase_id = n.id
+        prev_phrase = self.selection_by_kind.get("phrase")
+        self.selection_by_kind[n.kind] = n.id
+        self.focal_node_id = n.id
+        if n.kind == "phrase" and n.id != prev_phrase:
             self.selected_note_index = None
-            reals = self._realizations_for_phrase(n.id)
-            self.selected_realization_id = reals[-1].id if reals else None
+            self._sync_render_anchor()
         elif n.kind == "voice":
-            self.selected_voice_id = n.id
-        elif n.kind == "realization":
-            self.selected_realization_id = n.id
+            self._sync_render_anchor()
 
     def _hook_node_replaced(self, old_id: str, new_id: str) -> None:
-        if self.selected_entity_id == old_id:
-            self.selected_entity_id = new_id
-        if self.selected_phrase_id == old_id:
-            self.selected_phrase_id = new_id
-            self.selected_note_index = None
-        if self.selected_voice_id == old_id:
-            self.selected_voice_id = new_id
-        if self.selected_realization_id == old_id:
-            self.selected_realization_id = new_id
+        if self.focal_node_id == old_id:
+            self.focal_node_id = new_id
+        for k, nid in list(self.selection_by_kind.items()):
+            if nid == old_id:
+                self.selection_by_kind[k] = new_id
+                if k == "phrase":
+                    self.selected_note_index = None
         if self.selected_seed_node_id == old_id:
             self.selected_seed_node_id = new_id
         self._ensure_selections()
 
     def _hook_node_deleted(self, node_id: str) -> None:
-        if self.selected_entity_id == node_id:
-            self.selected_entity_id = None
-        if self.selected_phrase_id == node_id:
-            self.selected_phrase_id = None
-            self.selected_note_index = None
-        if self.selected_realization_id == node_id:
-            self.selected_realization_id = None
+        deleted_focal = self.focal_node_id == node_id
+        deleted_kind: str | None = None
+        for k, nid in list(self.selection_by_kind.items()):
+            if nid == node_id:
+                del self.selection_by_kind[k]
+                deleted_kind = k
+                if k == "phrase":
+                    self.selected_note_index = None
+        if deleted_focal:
+            self.focal_node_id = None
         if self.selected_seed_node_id == node_id:
             self.selected_seed_node_id = None
         self._ensure_selections()
-        if self.view_mode == "editor" and self.selected_phrase_id is None:
-            self._switch_to_canvas()
+        # If focal node was deleted while in Editor view, rotate to another node of the same kind or Canvas
+        if deleted_focal and self.view_mode == "editor":
+            if deleted_kind and deleted_kind in self.selection_by_kind:
+                self.focal_node_id = self.selection_by_kind[deleted_kind]
+            elif self.focal_node_id is None:
+                self._switch_to_canvas()
 
     def _hook_rendered(self, res: Mapping[str, Any]) -> None:
         node_d = res["node"]
-        self.selected_realization_id = str(node_d["id"])
-        self.selected_entity_id = self.selected_realization_id
-        rn = self.controller.graph.get(self.selected_realization_id)
+        rid = str(node_d["id"])
+        self.selection_by_kind["realization"] = rid
+        rn = self.controller.graph.get(rid)
         if rn.origin is not None and hasattr(rn.origin, "inputs") and rn.origin.inputs.get("seed"):
             sid = rn.origin.inputs["seed"][0]
             if sid in self.controller.graph:
@@ -370,19 +459,32 @@ class GessoStudioApp:
         self._sync_shell_policy()
 
     def _focus_node(self, node_id: str, open_editor: bool = True) -> None:
+        """Revolver focus: chamber `node_id` under its kind, set `focal_node_id`, and open its Kind Editor."""
         self._context_menu = None
         if node_id not in self.controller.graph:
             return
         self._hook_node_selected(node_id)
-        node = self.controller.graph.get(node_id)
-        if open_editor and node.kind == "phrase":
+        if open_editor:
             self.view_mode = "editor"
-        elif not open_editor:
+        else:
             self.view_mode = "canvas"
         self._sync_shell_policy()
 
+    def _focus_kind(self, kind: str, open_editor: bool = True) -> str | None:
+        """Rotate Revolver to the chambered node of `kind` (selecting first of that kind if empty)."""
+        node = self._chamber_node(kind)
+        if node is None:
+            g = self.controller.graph
+            nodes = g.nodes(kind=kind)
+            if not nodes:
+                return None
+            node = nodes[-1] if kind == "realization" else nodes[0]
+        self._focus_node(node.id, open_editor=open_editor)
+        return node.id
+
     def _set_zoom(self, px_per_beat: float) -> None:
         self.pr_px_per_beat = max(PR_ZOOM_MIN, min(PR_ZOOM_MAX, float(px_per_beat)))
+        self._set_pr_left_beat(self.pr_left_beat)
 
     def _set_snap(self, snap_beats: float) -> None:
         self.snap_beats = max(0.0625, float(snap_beats))
@@ -486,6 +588,16 @@ class GessoStudioApp:
     def _set_show_hidden(self, val: bool | None) -> None:
         self.show_hidden_nodes = (not self.show_hidden_nodes) if val is None else bool(val)
 
+    def _set_show_outliner(self, val: bool | None) -> None:
+        self.show_outliner = (not self.show_outliner) if val is None else bool(val)
+
+    def _content_bounds(self, vw: float) -> tuple[float, float]:
+        """Return `(left_x, width)` of the main editor workspace accounting for the collapsible DAG Outliner Rail."""
+        if self.view_mode == "editor" and self.show_outliner:
+            left_x = 12.0 + OUTLINER_W + 8.0
+            return left_x, max(540.0, vw - left_x - 12.0)
+        return 12.0, max(540.0, vw - 24.0)
+
     def _sync_shell_policy(self) -> None:
         pol = self._policy_for_view(self.view_mode)
         self.notebook.shell_policy = pol
@@ -534,16 +646,28 @@ class GessoStudioApp:
 
     def _ensure_selections(self) -> None:
         g = self.controller.graph
-        phrases = self._phrases()
-        if not self.selected_phrase_id or self.selected_phrase_id not in g:
-            self.selected_phrase_id = phrases[0].id if phrases else None
-        voices = self._voices()
-        if not self.selected_voice_id or self.selected_voice_id not in g:
-            self.selected_voice_id = voices[0].id if voices else None
-        if not self.selected_entity_id or self.selected_entity_id not in g:
-            self.selected_entity_id = self.selected_phrase_id or (voices[0].id if voices else None)
+        # Prune deleted IDs from Revolver chambers
+        for k in list(self.selection_by_kind.keys()):
+            nid = self.selection_by_kind[k]
+            if nid not in g or g.get(nid).kind != k:
+                del self.selection_by_kind[k]
+        # Default chambers for core domain kinds
+        for kind in ("phrase", "voice", "track", "mix_board"):
+            if kind not in self.selection_by_kind:
+                nodes = g.nodes(kind=kind)
+                if nodes:
+                    self.selection_by_kind[kind] = nodes[0].id
+        if not self.focal_node_id or self.focal_node_id not in g:
+            self.focal_node_id = (
+                self.selection_by_kind.get("phrase")
+                or self.selection_by_kind.get("voice")
+                or (g.nodes()[0].id if g.nodes() else None)
+            )
         self._ensure_seed_node()
-        self._sync_render_anchor()
+        # Keep realization chamber anchored to active (phrase, voice, seed) unless user explicitly focused a take
+        focal = g.get(self.focal_node_id) if (self.focal_node_id and self.focal_node_id in g) else None
+        if focal is None or focal.kind != "realization":
+            self._sync_render_anchor()
 
     def _active_phrase(self) -> Node | None:
         self._ensure_selections()
@@ -772,13 +896,13 @@ class GessoStudioApp:
             px, py, pw, ph = self._pr_rect
             grid_x = px + KEY_RAIL_W
             grid_w = max(40.0, pw - KEY_RAIL_W)
-            hx = grid_x + beat * self.pr_px_per_beat
+            hx = grid_x + (beat - self.pr_left_beat) * self.pr_px_per_beat
             if grid_x <= hx <= grid_x + grid_w:
                 ov.rounded_rect(
                     hx - 1.5,
                     py + PR_HEADER_H,
                     3.0,
-                    ph - PR_HEADER_H,
+                    self._pr_grid_h(),
                     fill=self.gesso.Color.from_hex(0x22D3EE),
                 )
 
@@ -905,19 +1029,60 @@ class GessoStudioApp:
     # --- Piano Roll Coordinate Mapping ---
 
     def _pr_geometry(self, vw: float, vh: float) -> tuple[float, float, float, float]:
-        right_w = max(310.0, min(390.0, vw * 0.30))
-        pr_x = 12.0
+        cx, cw = self._content_bounds(vw)
+        right_w = max(296.0, min(360.0, cw * 0.31))
+        pr_x = cx
         pr_y = 124.0
-        pr_w = max(360.0, vw - right_w - 32.0)
+        pr_w = max(320.0, cw - right_w - 12.0)
         pr_h = max(230.0, vh - pr_y - 84.0)
         self._pr_rect = (pr_x, pr_y, pr_w, pr_h)
         return self._pr_rect
 
+    def _pr_grid_h(self) -> float:
+        _px, _py, _pw, ph = self._pr_rect
+        return max(40.0, ph - PR_HEADER_H - PR_HSCROLL_H)
+
+    def _pr_total_beats(self) -> float:
+        phrase = self._active_phrase()
+        length_bars = float(phrase.payload.get("length_bars", 4.0)) if phrase else 4.0
+        total = max(4.0, length_bars * 4.0)
+        if phrase is not None:
+            for nt in phrase.payload.get("notes") or []:
+                end_b = float(nt.get("start_beat", 0.0)) + _note_dur(nt)
+                if end_b > total:
+                    total = math.ceil(end_b / 4.0) * 4.0
+        return total
+
+    def _pr_visible_beats(self) -> float:
+        _px, _py, pw, _ph = self._pr_rect
+        grid_w = max(40.0, pw - KEY_RAIL_W)
+        return grid_w / max(12.0, self.pr_px_per_beat)
+
+    def _pr_max_left_beat(self) -> float:
+        return max(0.0, self._pr_total_beats() - self._pr_visible_beats())
+
+    def _set_pr_left_beat(self, val: float) -> None:
+        self.pr_left_beat = max(0.0, min(self._pr_max_left_beat(), float(val)))
+
+    def _hscroll_from_local_x(self, lx: float) -> None:
+        _px, _py, pw, _ph = self._pr_rect
+        grid_w = max(40.0, pw - KEY_RAIL_W)
+        total_beats = self._pr_total_beats()
+        vis_beats = self._pr_visible_beats()
+        max_left = max(0.0, total_beats - vis_beats)
+        if max_left <= 1e-6:
+            self.pr_left_beat = 0.0
+            return
+        frac_w = min(1.0, vis_beats / max(0.01, total_beats))
+        thumb_w = max(28.0, (grid_w - 4.0) * frac_w)
+        max_travel = max(1.0, (grid_w - 4.0) - thumb_w)
+        ratio = max(0.0, min(1.0, (lx - 2.0 - thumb_w * 0.5) / max_travel))
+        self.pr_left_beat = ratio * max_left
+
     def _local_to_beat_pitch(self, lx: float, ly: float) -> tuple[float, int]:
         """Map `piano_roll` hit-region local coords (`ly=0` at top of pitch row 0) to `(beat, pitch)`."""
-        _px, _py, _pw, ph = self._pr_rect
-        row_h = max(12.0, (ph - PR_HEADER_H) / VISIBLE_PITCH_ROWS)
-        beat = max(0.0, (lx - KEY_RAIL_W) / max(12.0, self.pr_px_per_beat))
+        row_h = max(12.0, self._pr_grid_h() / VISIBLE_PITCH_ROWS)
+        beat = max(0.0, self.pr_left_beat + (lx - KEY_RAIL_W) / max(12.0, self.pr_px_per_beat))
         row_idx = int(math.floor(ly / row_h))
         pitch = max(MIN_PITCH, min(MAX_PITCH, self.pr_top_pitch - row_idx))
         return beat, pitch
@@ -929,8 +1094,7 @@ class GessoStudioApp:
     def _hit_test_note(
         self, notes: list[dict[str, Any]], lx: float, ly: float
     ) -> tuple[int, str] | None:
-        _px, _py, _pw, ph = self._pr_rect
-        row_h = max(12.0, (ph - PR_HEADER_H) / VISIBLE_PITCH_ROWS)
+        row_h = max(12.0, self._pr_grid_h() / VISIBLE_PITCH_ROWS)
         for idx in range(len(notes) - 1, -1, -1):
             nt = notes[idx]
             pitch = int(nt.get("pitch", 60))
@@ -938,8 +1102,10 @@ class GessoStudioApp:
             if not (0 <= row < VISIBLE_PITCH_ROWS):
                 continue
             ny = row * row_h
-            nx = KEY_RAIL_W + float(nt.get("start_beat", 0.0)) * self.pr_px_per_beat
+            nx = KEY_RAIL_W + (float(nt.get("start_beat", 0.0)) - self.pr_left_beat) * self.pr_px_per_beat
             nw = max(10.0, _note_dur(nt) * self.pr_px_per_beat)
+            if nx + nw < KEY_RAIL_W:
+                continue
             if nx <= lx <= nx + nw and ny <= ly <= ny + row_h:
                 mode = "resize" if (nx + nw - lx) <= min(12.0, nw * 0.35) else "move"
                 return idx, mode
@@ -953,16 +1119,34 @@ class GessoStudioApp:
         @nb.on_change("mode_tabs")
         def _on_mode_tabs(ctx: Any) -> None:
             val = str(ctx.value("mode_tabs"))
-            if val == "canvas":
-                self.run_command("view.canvas", ctx=ctx, toast=False)
+            if val in ("canvas", "lineage"):
+                self.run_command("view.lineage", ctx=ctx, toast=False)
             elif val == "editor":
-                phrase = self._active_phrase()
-                if phrase is not None:
-                    self.run_command(format_command("view.focus", phrase.id, open_editor=True), ctx=ctx, toast=False)
+                focal = self._focal_node() or self._active_phrase()
+                if focal is not None:
+                    self.run_command(format_command("view.focus", focal.id, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_toggle_outliner")
+        def _on_toggle_outliner(ctx: Any) -> None:
+            self.run_command("view.toggle_outliner", ctx=ctx, toast=False)
+
+        @nb.on_click("btn_outliner_hidden")
+        def _on_outliner_hidden(ctx: Any) -> None:
+            self.run_command("view.toggle_hidden", ctx=ctx, toast=False)
+
+        @nb.on_change("chk_lineage_all")
+        def _on_toggle_lineage_all(ctx: Any) -> None:
+            self.lineage_show_all = bool(ctx.value("chk_lineage_all"))
 
         @nb.on_click("btn_back_canvas")
         def _on_back_canvas(ctx: Any) -> None:
-            self.run_command("view.canvas", ctx=ctx, toast=False)
+            self.run_command("view.lineage", ctx=ctx, toast=False)
+
+        @nb.on_click("btn_back_editor")
+        def _on_back_editor(ctx: Any) -> None:
+            focal = self._focal_node() or self._active_phrase()
+            if focal is not None:
+                self.run_command(format_command("view.focus", focal.id, open_editor=True), ctx=ctx, toast=False)
 
         @nb.on_change("bpm_input")
         def _on_bpm_change(ctx: Any, ev: dict[str, Any]) -> None:
@@ -1094,6 +1278,152 @@ class GessoStudioApp:
             if phrase is not None:
                 self.run_command(format_command("lyrics.set", phrase.id, str(ev.get("value", ""))), ctx=ctx, toast=False)
 
+        # --- Voice Editor Handlers (`SPEC-016`) ---
+
+        @nb.on_change("voice_ed_sel")
+        def _on_voice_ed_sel(ctx: Any) -> None:
+            vid = str(ctx.value("voice_ed_sel"))
+            if vid in self.controller.graph:
+                self.run_command(format_command("view.focus", vid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("voice_ed_rename")
+        def _on_voice_ed_rename(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            v = self._active_voice()
+            if v is not None:
+                self.run_command(format_command("node.rename", v.id, str(ev.get("value", "")).strip()), ctx=ctx)
+
+        @nb.on_click("btn_new_voice")
+        def _on_new_voice(ctx: Any) -> None:
+            n = len(self._voices()) + 1
+            res = self.run_command(format_command("voice.create", name=f"Voice {n}", role="vocal", engine="finnish_svs"), ctx=ctx)
+            if res.ok and res.data.get("node"):
+                self.run_command(format_command("view.focus", str(res.data["node"]["id"]), open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("voice_role_tabs")
+        def _on_voice_role(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                eng = str(v.payload.get("engine_id", ""))
+                mref = str(v.payload.get("model_ref", ""))
+                if forced_role_for_engine(eng, mref) is None:
+                    self.run_command(format_command("voice.update", v.id, role=str(ctx.value("voice_role_tabs"))), ctx=ctx)
+
+        @nb.on_change("voice_engine_sel")
+        def _on_voice_engine(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                eng = str(ctx.value("voice_engine_sel"))
+                if eng == "finnish_svs":
+                    self.run_command(format_command("voice.update", v.id, engine=eng, model="finnish_svs_v2"), ctx=ctx)
+                elif eng == "stem_synth":
+                    dp = dict(v.payload.get("default_params") or {})
+                    inst = resolve_stem_instrument(str(dp.get("instrument") or v.name or "piano"))
+                    self.run_command(
+                        format_command("voice.update", v.id, engine=eng, model=DEFAULT_STEM_MODEL_REF, instrument=inst),
+                        ctx=ctx,
+                    )
+                elif eng == "guide_synth":
+                    self.run_command(format_command("voice.update", v.id, engine=eng, model="guide_synth"), ctx=ctx)
+                else:
+                    cur_role = str(v.payload.get("role", "instrument"))
+                    default_m = "stage5_fi_vocal_xl" if cur_role == "vocal" else "stage2_xl_super"
+                    self.run_command(format_command("voice.update", v.id, engine=eng, model=default_m), ctx=ctx)
+
+        @nb.on_change("voice_model_sel")
+        def _on_voice_model(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self.run_command(format_command("voice.update", v.id, model=str(ctx.value("voice_model_sel"))), ctx=ctx)
+
+        @nb.on_change("voice_stem_inst_sel")
+        def _on_voice_stem_inst(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                inst = str(ctx.value("voice_stem_inst_sel"))
+                self.run_command(
+                    format_command("voice.update", v.id, model=DEFAULT_STEM_MODEL_REF, instrument=inst),
+                    ctx=ctx,
+                )
+
+        @nb.on_change("voice_caption_area")
+        def _on_voice_caption(ctx: Any, ev: dict[str, Any]) -> None:
+            v = self._active_voice()
+            if v is not None:
+                self.run_command(format_command("voice.set_caption", v.id, str(ev.get("value", ""))), ctx=ctx, toast=False)
+
+        @nb.on_change("voice_ref_input")
+        def _on_voice_ref_input(ctx: Any, ev: dict[str, Any]) -> None:
+            self._voice_ref_buf = str(ev.get("value", ""))
+            if ev.get("submitted"):
+                v = self._active_voice()
+                if v is not None and v.is_editable:
+                    self.run_command(format_command("voice.update", v.id, ref=self._voice_ref_buf.strip()), ctx=ctx)
+
+        @nb.on_click("btn_voice_ref_apply")
+        def _on_voice_ref_apply(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self.run_command(format_command("voice.update", v.id, ref=self._voice_ref_buf.strip()), ctx=ctx)
+
+        @nb.on_click("btn_voice_edit_phrase")
+        def _on_voice_edit_phrase(ctx: Any) -> None:
+            self.run_command("focus.kind phrase open_editor=true", ctx=ctx, toast=False)
+
+        # --- Value / Take / Generic Editor Handlers (`SPEC-016`) ---
+
+        @nb.on_change("val_editor_input")
+        def _on_val_editor_input(ctx: Any, ev: dict[str, Any]) -> None:
+            self._val_edit_buf = str(ev.get("value", ""))
+            if ev.get("submitted"):
+                f = self._focal_node()
+                if f is not None and f.is_editable and f.kind in ("decimal", "text"):
+                    self.run_command(format_command("node.set", f.id, self._val_edit_buf.strip()), ctx=ctx)
+
+        @nb.on_click("btn_val_apply")
+        def _on_val_apply(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is not None and f.is_editable and f.kind in ("decimal", "text"):
+                self.run_command(format_command("node.set", f.id, self._val_edit_buf.strip()), ctx=ctx)
+
+        @nb.on_click("btn_val_half")
+        def _on_val_half(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is not None and f.kind == "decimal":
+                self.run_command(format_command("decimal.derive", f.id, op="scale", factor="0.5", replace_id=f.id), ctx=ctx)
+
+        @nb.on_click("btn_val_double")
+        def _on_val_double(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is not None and f.kind == "decimal":
+                self.run_command(format_command("decimal.derive", f.id, op="scale", factor="2", replace_id=f.id), ctx=ctx)
+
+        @nb.on_click("btn_val_plus10")
+        def _on_val_plus10(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is not None and f.kind == "decimal":
+                self.run_command(format_command("decimal.derive", f.id, op="offset", delta="10", replace_id=f.id), ctx=ctx)
+
+        @nb.on_click("btn_val_minus10")
+        def _on_val_minus10(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is not None and f.kind == "decimal":
+                self.run_command(format_command("decimal.derive", f.id, op="offset", delta="-10", replace_id=f.id), ctx=ctx)
+
+        @nb.on_event("file_drop")
+        def _on_file_drop(ctx: Any, ev: dict[str, Any]) -> None:
+            paths = ev.get("paths") or []
+            if not paths:
+                return
+            first_path = str(paths[0])
+            focal = self._focal_node()
+            target_voice = focal if (focal is not None and focal.kind == "voice") else self._active_voice()
+            if target_voice is not None and target_voice.is_editable:
+                self._voice_ref_buf = first_path
+                self._voice_ref_node_id = target_voice.id
+                self.run_command(format_command("voice.update", target_voice.id, ref=first_path), ctx=ctx)
+
         # --- Canvas Actions & Inspector ---
 
         @nb.on_change("chk_show_hidden")
@@ -1216,6 +1546,28 @@ class GessoStudioApp:
                     self.open_context_menu(target_id, sx, sy)
                 return
 
+            # Left DAG Outliner row clicks (`outliner:<node_id>`)
+            if rid.startswith("outliner:"):
+                target_id = rid[len("outliner:") :]
+                if target_id not in self.controller.graph:
+                    return
+                if btn == "right":
+                    self.open_context_menu(target_id, sx, sy)
+                elif btn == "left":
+                    self.run_command(format_command("view.focus", target_id, open_editor=True), ctx=ctx, toast=False)
+                return
+
+            # Revolver chamber clicks (`revolver:<kind>`)
+            if rid.startswith("revolver:"):
+                kind = rid[len("revolver:") :]
+                if btn == "right":
+                    node = self._chamber_node(kind)
+                    if node is not None:
+                        self.open_context_menu(node.id, sx, sy)
+                elif btn == "left":
+                    self.run_command(format_command("focus.kind", kind, open_editor=True), ctx=ctx, toast=False)
+                return
+
             if rid.startswith("crumb:"):
                 target_id = rid[len("crumb:") :]
                 if target_id not in self.controller.graph:
@@ -1223,9 +1575,8 @@ class GessoStudioApp:
                 if btn == "right":
                     self.open_context_menu(target_id, sx, sy)
                 elif btn == "left":
-                    node = self.controller.graph.get(target_id)
                     self.run_command(
-                        format_command("view.focus", target_id, open_editor=(node.kind == "phrase")),
+                        format_command("view.focus", target_id, open_editor=True),
                         ctx=ctx,
                         toast=False,
                     )
@@ -1239,9 +1590,15 @@ class GessoStudioApp:
                 if btn == "right":
                     self.open_context_menu(target_id, sx, sy)
                 elif btn == "left" and clicks >= 2:
-                    node = self.controller.graph.get(target_id)
-                    if node.kind == "phrase":
-                        self.run_command(format_command("view.focus", target_id, open_editor=True), ctx=ctx, toast=False)
+                    self.run_command(format_command("view.focus", target_id, open_editor=True), ctx=ctx, toast=False)
+                return
+
+            if rid == "piano_roll_hscroll":
+                self._context_menu = None
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 1:
+                    self._pr_hscroll_drag = True
+                    self._hscroll_from_local_x(float(loc[0]))
                 return
 
             if rid != "piano_roll":
@@ -1330,6 +1687,11 @@ class GessoStudioApp:
 
         @nb.on_event("pointer_move")
         def _on_pointer_move(ctx: Any, ev: dict[str, Any]) -> None:
+            if self._pr_hscroll_drag and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 1:
+                    self._hscroll_from_local_x(float(loc[0]))
+                return
             if not ev.get("dragging") or ev.get("region_id") != "piano_roll" or not self._pr_drag:
                 return
             loc = ev.get("local")
@@ -1366,16 +1728,39 @@ class GessoStudioApp:
         @nb.on_event("pointer_up")
         def _on_pointer_up(_ctx: Any, _ev: dict[str, Any]) -> None:
             self._pr_drag = None
+            self._pr_hscroll_drag = False
 
         @nb.on_event("wheel")
         def _on_wheel(ctx: Any, ev: dict[str, Any]) -> None:
-            if ev.get("region_id") != "piano_roll":
-                return
+            rid = str(ev.get("region_id") or "")
+            dx = float(ev.get("dx", 0.0))
             dy = float(ev.get("dy", 0.0))
+            if rid == "outliner_scroll":
+                self._outliner_scroll_accum += dy
+                steps = 0
+                while self._outliner_scroll_accum >= 0.45:
+                    steps -= 1
+                    self._outliner_scroll_accum -= 0.45
+                while self._outliner_scroll_accum <= -0.45:
+                    steps += 1
+                    self._outliner_scroll_accum += 0.45
+                if steps != 0:
+                    self._outliner_scroll = max(0, self._outliner_scroll + steps)
+                return
+            if rid == "piano_roll_hscroll":
+                delta_h = -dx if abs(dx) > 1e-6 else -dy
+                self._set_pr_left_beat(self.pr_left_beat + delta_h * 1.5)
+                return
+            if rid != "piano_roll":
+                return
             mods = ev.get("modifiers") or {}
-            if mods.get("shift") or mods.get("ctrl"):
+            if mods.get("ctrl"):
                 new_z = max(PR_ZOOM_MIN, min(PR_ZOOM_MAX, round(self.pr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
                 self.run_command(format_command("view.zoom", new_z), ctx=ctx, toast=False)
+                return
+            if abs(dx) > 1e-6 or mods.get("shift") or mods.get("alt"):
+                delta_h = -dx if abs(dx) > 1e-6 else -dy
+                self._set_pr_left_beat(self.pr_left_beat + delta_h * 1.5)
                 return
             # Fractional wheel accumulator (`SPEC-015` §4.4 — smooth 1-row steps!)
             self._pr_scroll_accum += dy
@@ -1406,6 +1791,9 @@ class GessoStudioApp:
                     self.run_command("view.canvas", ctx=ctx, toast=False)
                 return
 
+            if ctrl and key.lower() == "b":
+                self.run_command("view.toggle_outliner", ctx=ctx, toast=False)
+                return
             if ctrl and key.lower() == "z":
                 self.run_command("history.redo" if shift else "history.undo", ctx=ctx)
                 return
@@ -1413,24 +1801,24 @@ class GessoStudioApp:
                 self.run_command("history.redo", ctx=ctx)
                 return
 
-            if key == "Enter" and self.view_mode == "canvas" and self.selected_entity_id:
-                node = self.controller.graph.get(self.selected_entity_id)
-                if node.kind == "phrase":
-                    self.run_command(format_command("view.focus", node.id, open_editor=True), ctx=ctx, toast=False)
-                    return
+            if key == "Enter" and self.view_mode == "canvas" and self.focal_node_id:
+                self.run_command(format_command("view.focus", self.focal_node_id, open_editor=True), ctx=ctx, toast=False)
+                return
 
             if key == "Space":
-                self.toggle_playback(mode="melody")
+                focal = self._focal_node()
+                mode = "realization" if (focal is not None and focal.kind == "realization") else "melody"
+                self.toggle_playback(mode=mode)
                 return
 
             if key in ("Delete", "Backspace") and self.view_mode == "editor":
-                phrase = self._active_phrase()
-                if phrase is not None and phrase.is_editable and self.selected_note_index is not None:
-                    notes = phrase.payload.get("notes") or []
+                focal = self._focal_node()
+                if focal is not None and focal.kind == "phrase" and focal.is_editable and self.selected_note_index is not None:
+                    notes = focal.payload.get("notes") or []
                     if 0 <= self.selected_note_index < len(notes):
                         idx = self.selected_note_index
                         self.selected_note_index = None
-                        self.run_command(format_command("note.delete", phrase.id, idx=idx), ctx=ctx)
+                        self.run_command(format_command("note.delete", focal.id, idx=idx), ctx=ctx)
 
         @nb.render
         def _render(ctx: Any) -> Any:
@@ -1462,11 +1850,30 @@ class GessoStudioApp:
         sc.text(16, 15, "SUPER STUDIO", font_size=13.5, bold=True, color=C.from_hex(0x38BDF8))
         sc.text(130, 17, self.status_message[:14], font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
 
-        mode_rect = (218.0, 9.0, 210.0, 32.0)
+        dag_btn_rect = (182.0, 11.0, 58.0, 28.0)
+        if not self._widget_occluded(dag_btn_rect):
+            nb.button(
+                "btn_toggle_outliner",
+                "☰ DAG",
+                accent=C.from_hex(0x0284C7 if self.show_outliner else 0x475569),
+                rect=dag_btn_rect,
+            )
+
+        focal = self._focal_node()
+        ed_kind_lbl = {
+            "phrase": "♪ Phrase",
+            "voice": "◈ Voice",
+            "realization": "◉ Take",
+            "decimal": "ƒ Value",
+            "text": "¶ Text",
+            "track": "▤ Track",
+            "mix_board": "⊞ Mixer",
+        }.get(focal.kind if focal else "", "♪ Editor")
+        mode_rect = (246.0, 9.0, 188.0, 32.0)
         if not self._widget_occluded(mode_rect):
             nb.segmented_tabs(
                 "mode_tabs",
-                [("canvas", "◈ Canvas"), ("editor", "♪ Editor")],
+                [("editor", ed_kind_lbl), ("canvas", "☍ Lineage")],
                 value=self.view_mode,
                 rect=mode_rect,
             )
@@ -1711,9 +2118,9 @@ class GessoStudioApp:
             )
             iy += 32.0
 
-    # --- Focused Phrase Editor + Provenance Breadcrumb Bar (`SPEC-015` §4.1) ---
+    # --- Revolver Chamber Strip + Provenance Lineage Bar (`SPEC-016`) ---
 
-    def _render_breadcrumb_bar(self, ctx: Any, vw: float, phrase: Node | None) -> None:
+    def _render_revolver_bar(self, ctx: Any, vw: float, focal: Node | None) -> None:
         nb = self.notebook
         sc = ctx.screen
         C = self.gesso.Color
@@ -1723,26 +2130,58 @@ class GessoStudioApp:
             12, 50, vw - 24, 30, corner_radius=6,
             fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(0x1E293B),
         )
-        back_rect = (16.0, 52.0, 88.0, 26.0)
+        back_rect = (16.0, 52.0, 82.0, 26.0)
         if not self._widget_occluded(back_rect):
-            nb.button("btn_back_canvas", "← Canvas", accent=C.from_hex(0x334155), rect=back_rect)
+            nb.button("btn_back_canvas", "☍ Lineage", accent=C.from_hex(0x334155), rect=back_rect)
 
-        if phrase is None:
-            sc.text(116, 58, "No active phrase selected", font_size=11.0, mono=True, color=C.from_hex(0x64748B))
+        cx = 104.0
+        # Revolver chambers: each kind remembers its own chambered node; left-click rotates, right-click opens menu!
+        chambers: list[tuple[str, str]] = [
+            ("phrase", "♪ Phrase"),
+            ("voice", "◈ Voice"),
+            ("realization", "◉ Take"),
+            ("track", "▤ Track"),
+            ("mix_board", "⊞ Mixer"),
+        ]
+        focal_kind = focal.kind if focal is not None else ""
+        for kind, lbl in chambers:
+            has_any = bool(g.nodes(kind=kind))
+            chamber_node = self._chamber_node(kind)
+            is_active = focal_kind == kind
+            cw = 88.0 if kind in ("phrase", "voice") else 76.0
+            fill_hex = 0x0284C7 if is_active else (0x111827 if has_any else 0x0A101D)
+            bdr_hex = 0x38BDF8 if is_active else (0x334155 if has_any else 0x1E293B)
+            txt_hex = 0xF8FAFC if is_active else (0xCBD5E1 if has_any else 0x475569)
+            sc.rounded_rect(
+                cx, 53, cw, 24, corner_radius=5,
+                fill=C.from_hex(fill_hex), border_width=1.2 if is_active else 1.0, border_color=C.from_hex(bdr_hex),
+            )
+            sc.text(cx + 8, 59, lbl, font_size=10.5, mono=True, bold=is_active, color=C.from_hex(txt_hex))
+            if self._context_menu is None and (has_any or chamber_node is not None):
+                sc.hit_region(f"revolver:{kind}", cx, 53, cw, 24, capture_drag=False, cursor="pointer")
+            cx += cw + 5.0
+
+        # Divider between Revolver cylinder and Focal Node Provenance Lineage
+        sc.rounded_rect(cx + 2, 54, 1.5, 22, fill=C.from_hex(0x334155))
+        cx += 10.0
+
+        if focal is None:
+            sc.text(cx, 59, "No focal node", font_size=10.5, mono=True, color=C.from_hex(0x64748B))
             return
 
-        cx = 114.0
-        up_ids = list(g.upstream(phrase.id, recursive=False, include_structural=True))
-        down_ids = list(g.downstream(phrase.id, recursive=False))
+        up_ids = list(g.upstream(focal.id, recursive=False, include_structural=True))
+        down_ids = list(g.downstream(focal.id, recursive=False))
 
-        def _draw_chip(nid: str, *, active: bool = False, kind_prefix: str = "") -> None:
+        def _draw_chip(nid: str, *, active: bool = False) -> None:
             nonlocal cx
-            if nid not in g or cx > vw - 260.0:
+            if nid not in g or cx > vw - 120.0:
                 return
             node = g.get(nid)
-            raw_lbl = f"{'ƒ ' if node.is_derived else ''}{kind_prefix}{_display_name(node)}"
-            lbl = (raw_lbl[:22] + "…") if len(raw_lbl) > 23 else raw_lbl
-            cw = max(76.0, min(210.0, len(lbl) * 6.9 + 20.0))
+            raw_lbl = f"{'ƒ ' if node.is_derived else ''}{_display_name(node)}"
+            lbl = (raw_lbl[:17] + "…") if len(raw_lbl) > 18 else raw_lbl
+            cw = max(68.0, min(168.0, len(lbl) * 6.8 + 18.0))
+            if cx + cw > vw - 18.0:
+                return
             fill_hex = 0x1E3A5F if active else (0x1F1A12 if node.is_derived else 0x111827)
             bdr_hex = 0x38BDF8 if active else (0xF59E0B if node.is_derived else 0x334155)
             sc.rounded_rect(
@@ -1750,91 +2189,636 @@ class GessoStudioApp:
                 fill=C.from_hex(fill_hex), border_width=1.2 if active else 1.0, border_color=C.from_hex(bdr_hex),
             )
             sc.text(
-                cx + 8, 59, lbl,
-                font_size=10.5, mono=True, bold=active,
+                cx + 7, 59, lbl,
+                font_size=10.0, mono=True, bold=active,
                 color=C.from_hex(0xF8FAFC if active else 0xCBD5E1),
             )
             if self._context_menu is None:
                 sc.hit_region(f"crumb:{nid}", cx, 53, cw, 24, capture_drag=False, cursor="pointer")
-            cx += cw + 6.0
+            cx += cw + 5.0
 
-        for uid in up_ids[:2]:
+        for uid in up_ids[:1]:
             _draw_chip(uid)
-            sc.text(cx - 2, 59, "→", font_size=11.0, color=C.from_hex(0x64748B))
-            cx += 14.0
+            if cx + 16.0 < vw - 24.0:
+                sc.text(cx - 1, 59, "→", font_size=10.5, color=C.from_hex(0x64748B))
+                cx += 13.0
 
-        _draw_chip(phrase.id, active=True)
+        _draw_chip(focal.id, active=True)
 
-        if down_ids:
-            sc.text(cx - 2, 59, "→", font_size=11.0, color=C.from_hex(0x64748B))
-            cx += 14.0
-            for did in down_ids[:2]:
-                _draw_chip(did)
+        if down_ids and cx + 80.0 < vw - 24.0:
+            sc.text(cx - 1, 59, "→", font_size=10.5, color=C.from_hex(0x64748B))
+            cx += 13.0
+            _draw_chip(down_ids[0])
 
-        sc.text(
-            vw - 246, 59,
-            "Right-click any chip for DAG menu",
-            font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+    # --- Collapsible Left DAG Outliner Rail (`WRK-020`) ---
+
+    def _render_outliner_rail(self, ctx: Any, vh: float) -> None:
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+        state = self.controller.get_state()
+
+        ox, oy, ow, oh = 12.0, 84.0, OUTLINER_W, max(240.0, vh - 128.0)
+        sc.rounded_rect(
+            ox, oy, ow, oh, corner_radius=8,
+            fill=C.from_hex(0x0D1526), border_width=1.1, border_color=C.from_hex(0x1E293B),
         )
+        sc.text(ox + 9, oy + 9, "DAG", font_size=11.5, bold=True, color=C.from_hex(0x38BDF8))
+
+        # Compact hygiene actions right in the Outliner header
+        stale_n = len(state["active_stale_nodes"])
+        unused_n = len(state["unused_takes"])
+        for wid, lbl, acc, rect in [
+            ("btn_refresh_stale", f"↻{stale_n}", 0xA855F7 if stale_n else 0x475569, (ox + 72.0, oy + 5.0, 36.0, 22.0)),
+            ("btn_prune_unused", f"×{unused_n}", 0x64748B, (ox + 112.0, oy + 5.0, 34.0, 22.0)),
+            ("btn_outliner_hidden", "Hid", 0x0284C7 if self.show_hidden_nodes else 0x334155, (ox + 150.0, oy + 5.0, 36.0, 22.0)),
+        ]:
+            if not self._widget_occluded(rect):
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+
+        sc.rounded_rect(ox + 8, oy + 31, ow - 16, 1.0, fill=C.from_hex(0x1E293B))
+
+        # Build grouped items (flat virtualized list for smooth scrolling)
+        groups: list[tuple[str, list[Node]]] = [
+            ("PHRASES", list(g.nodes(kind="phrase"))),
+            ("VOICES", list(g.nodes(kind="voice"))),
+            ("TAKES", list(g.nodes(kind="realization"))),
+            ("TRACKS", list(g.nodes(kind="track"))),
+            ("MIXERS", [*g.nodes(kind="mix_board"), *g.nodes(kind="mix_channel"), *g.nodes(kind="fx_chain")]),
+            ("VALUES", [
+                n for n in (*g.nodes(kind="decimal"), *g.nodes(kind="text"), *g.nodes(kind="curve"))
+                if self.show_hidden_nodes or n.is_named or g.tags_for_node(n.id)
+            ]),
+        ]
+        flat_rows: list[tuple[str, Node | None]] = []
+        for title, items in groups:
+            vis_items = [
+                n for n in items
+                if self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "voice", "realization", "track", "mix_board") or g.tags_for_node(n.id)
+            ]
+            if not vis_items:
+                continue
+            flat_rows.append((f"{title} ({len(vis_items)})", None))
+            for n in vis_items:
+                flat_rows.append(("", n))
+
+        list_y = oy + 36.0
+        list_h = max(60.0, oh - 42.0)
+        row_h = 24.0
+        max_vis = max(1, int(list_h // row_h))
+        max_scroll = max(0, len(flat_rows) - max_vis)
+        self._outliner_scroll = max(0, min(self._outliner_scroll, max_scroll))
+
+        if self._context_menu is None:
+            sc.hit_region("outliner_scroll", ox, list_y, ow, list_h, capture_drag=False, capture_wheel=True)
+
+        sb_w = 6.0 if max_scroll > 0 else 0.0
+        row_w = ow - 12.0 - sb_w
+
+        sc.push_clip(ox + 2, list_y, ow - 4 - sb_w, list_h)
+        ry = list_y
+        for heading, node in flat_rows[self._outliner_scroll : self._outliner_scroll + max_vis + 1]:
+            if ry + 14.0 > list_y + list_h:
+                break
+            if node is None:
+                sc.text(ox + 9, ry + 5, heading, font_size=9.5, mono=True, bold=True, color=C.from_hex(0x64748B))
+            else:
+                is_focal = node.id == self.focal_node_id
+                is_chamber = self.selection_by_kind.get(node.kind) == node.id
+                stale = g.is_stale(node.id)
+                fill_hex = 0x1E3A5F if is_focal else (0x131D31 if is_chamber else 0x0B1220)
+                bdr_hex = 0x38BDF8 if is_focal else (0x334155 if is_chamber else 0x162033)
+                sc.rounded_rect(
+                    ox + 6, ry + 1, row_w, row_h - 3, corner_radius=4,
+                    fill=C.from_hex(fill_hex), border_width=1.0 if (is_focal or is_chamber) else 0.5,
+                    border_color=C.from_hex(bdr_hex),
+                )
+                prefix = "!" if stale else ("ƒ" if node.is_derived else ("▸" if is_focal else ("·" if is_chamber else " ")))
+                pre_col = 0xEF4444 if stale else (0xFBBF24 if node.is_derived else (0x38BDF8 if is_focal else 0x64748B))
+                sc.text(ox + 10, ry + 5, prefix, font_size=10.0, mono=True, bold=True, color=C.from_hex(pre_col))
+                raw_n = _display_name(node)
+                shown = (raw_n[:17] + "…") if len(raw_n) > 18 else raw_n
+                sc.text(
+                    ox + 22, ry + 5, shown,
+                    font_size=10.0, mono=True, bold=is_focal,
+                    color=C.from_hex(0xF8FAFC if is_focal else 0xCBD5E1),
+                )
+                if self._context_menu is None:
+                    sc.hit_region(f"outliner:{node.id}", ox + 6, ry + 1, row_w, row_h - 3, capture_drag=False, cursor="pointer")
+            ry += row_h
+        sc.pop_clip()
+
+        # Visible scrollbar thumb when Outliner overflows vertically (`BUG-023`)
+        if max_scroll > 0:
+            track_x = ox + ow - 6.0
+            track_h = list_h - 4.0
+            sc.rounded_rect(track_x, list_y + 2.0, 4.0, track_h, corner_radius=2.0, fill=C.from_hex(0x0A101E))
+            thumb_h = max(22.0, track_h * (max_vis / max(1, len(flat_rows))))
+            thumb_y = list_y + 2.0 + (self._outliner_scroll / max(1, max_scroll)) * max(0.0, track_h - thumb_h)
+            sc.rounded_rect(track_x, thumb_y, 4.0, thumb_h, corner_radius=2.0, fill=C.from_hex(0x38BDF8))
+
+    # --- Kind-Driven Editor Dispatch (`SPEC-016` §2) ---
 
     def _render_focused_editor(self, ctx: Any, vw: float, vh: float) -> None:
+        focal = self._focal_node()
+        self._render_revolver_bar(ctx, vw, focal)
+        if self.show_outliner:
+            self._render_outliner_rail(ctx, vh)
+        if focal is None:
+            return
+        if focal.kind == "phrase":
+            self._render_phrase_editor(ctx, vw, vh)
+        elif focal.kind == "voice":
+            self._render_voice_editor(ctx, vw, vh, focal)
+        elif focal.kind == "realization":
+            self._render_realization_editor(ctx, vw, vh, focal)
+        elif focal.kind in ("decimal", "text"):
+            self._render_value_editor(ctx, vw, vh, focal)
+        else:
+            self._render_generic_node_editor(ctx, vw, vh, focal)
+
+    def _voice_caption_text(self, voice: Node) -> str:
+        cid = voice.payload.get("caption_node_id")
+        if cid and str(cid) in self.controller.graph:
+            return self.controller.graph.get(str(cid)).as_text()
+        return str(voice.payload.get("caption", ""))
+
+    def _render_voice_editor(self, ctx: Any, vw: float, vh: float, voice: Node) -> None:
+        """Kind Editor for `voice` nodes (`SPEC-016` §2): Engine, Model, Caption, Timbre Ref (`file_drop`), & Test Render."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        phrase = self._active_phrase()
+
+        # Toolbar
+        cx, cw = self._content_bounds(vw)
+        sc.rounded_rect(
+            cx, 84, cw, 34, corner_radius=7,
+            fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        v_opts = [
+            (v.id, (_display_name(v)[:18] + "…") if len(_display_name(v)) > 19 else _display_name(v))
+            for v in self._voices()
+        ]
+        v_sel_r = (cx + 6.0, 87.0, 198.0, 28.0)
+        if not self._widget_occluded(v_sel_r):
+            nb.dropdown("voice_ed_sel", "Voice", v_opts, value=voice.id, rect=v_sel_r)
+        if self._context_menu is None:
+            sc.hit_region(f"node:{voice.id}", *v_sel_r, capture_drag=False)
+
+        v_ren_r = (cx + 210.0, 87.0, 146.0, 28.0)
+        if not self._widget_occluded(v_ren_r):
+            nb.text_input("voice_ed_rename", "", value=_display_name(voice), placeholder="Rename voice...", rect=v_ren_r)
+
+        new_v_r = (cx + 362.0, 87.0, 76.0, 28.0)
+        if not self._widget_occluded(new_v_r):
+            nb.button("btn_new_voice", "+ Voice", accent=C.from_hex(0x38BDF8), rect=new_v_r)
+
+        # Right side: Test Guide & Test Render against chambered Phrase + Seed
+        seed_node = self._ensure_seed_node()
+        seed_derived = seed_node.is_derived
+        seed_box = (vw - 292.0, 86.0, 74.0, 30.0)
+        sc.rounded_rect(
+            *seed_box, corner_radius=5,
+            fill=C.from_hex(0x1E1B12 if seed_derived else 0x0F172A),
+            border_width=1.0, border_color=C.from_hex(0xF59E0B if seed_derived else 0x334155),
+        )
+        sc.text(vw - 288.0, 95.0, "ƒ#" if seed_derived else "#", font_size=10.0, mono=True, color=C.from_hex(0xFBBF24 if seed_derived else 0x94A3B8))
+        seed_r = (vw - 268.0, 87.0, 48.0, 28.0)
+        if not self._widget_occluded(seed_r):
+            nb.text_input("seed_input", "", value=str(self.seed_value), rect=seed_r)
+        if self._context_menu is None:
+            sc.hit_region(f"node:{seed_node.id}", *seed_box, capture_drag=False, cursor="pointer")
+
+        for wid, lbl, acc, rect in [
+            ("btn_roll_seed", "Rnd", 0x64748B, (vw - 212.0, 87.0, 38.0, 28.0)),
+            ("btn_preview_guide", "⚡ Guide", 0x22C55E, (vw - 168.0, 87.0, 74.0, 28.0)),
+            (
+                "btn_render_voice",
+                "◌ Busy..." if self.render_busy else "✦ Render",
+                0xF59E0B if self.render_busy else 0xA855F7,
+                (vw - 88.0, 87.0, 76.0, 28.0),
+            ),
+        ]:
+            if not self._widget_occluded(rect):
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+
+        # Left Panel: Voice Profile, Engine, Model & Zero-Shot Reference Audio Drop Zone
+        lx = cx
+        ly = 124.0
+        lw = max(400.0, (cw - 12.0) * 0.58)
+        lh = max(280.0, vh - ly - 48.0)
+        sc.rounded_rect(
+            lx, ly, lw, lh, corner_radius=8,
+            fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        sc.text(lx + 14, ly + 12, f"Voice & Instrument Profile · {voice.id}", font_size=13.0, bold=True, color=C.from_hex(0xF8FAFC))
+
+        role = str(voice.payload.get("role", "vocal"))
+        eng = str(voice.payload.get("engine_id", "acestep"))
+        model_ref = str(voice.payload.get("model_ref", ""))
+        dp = dict(voice.payload.get("default_params") or {})
+        ref_path = str(voice.payload.get("reference_audio_path") or "")
+        if self._voice_ref_node_id != voice.id:
+            self._voice_ref_node_id = voice.id
+            self._voice_ref_buf = ref_path
+
+        # 1. Engine FIRST (drives Model/Instrument choices and auto-forces Role when obvious)
+        sc.text(lx + 14, ly + 46, "Engine", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
+        eng_r = (lx + 110.0, ly + 40.0, min(296.0, lw - 126.0), 28.0)
+        if not self._widget_occluded(eng_r):
+            nb.dropdown(
+                "voice_engine_sel",
+                "",
+                [
+                    ("finnish_svs", "Finnish SVS 2.0 (78.9M)"),
+                    ("stem_synth", "Stem Synth v1 (58.5M)"),
+                    ("acestep", "ACE-Step 1.5 Dual-LoRA"),
+                    ("guide_synth", "Guide Synth (Instant)"),
+                ],
+                value=eng,
+                rect=eng_r,
+            )
+
+        # 2. Instrument (for Stem Synth) or Model (for SVS / ACE-Step / Guide)
+        if eng == "stem_synth":
+            sc.text(lx + 14, ly + 86, "Instrument", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
+            cur_inst = resolve_stem_instrument(
+                str(dp.get("instrument", "")).strip()
+                or (model_ref if model_ref != DEFAULT_STEM_MODEL_REF else "")
+                or "piano"
+            )
+            inst_opts = [(ic, ic.replace("_", " ").title()) for ic in STEM_INSTRUMENTS]
+            inst_r = (lx + 110.0, ly + 80.0, min(220.0, lw - 210.0), 28.0)
+            if not self._widget_occluded(inst_r):
+                nb.dropdown("voice_stem_inst_sel", "", inst_opts, value=cur_inst, rect=inst_r)
+            sc.text(
+                inst_r[0] + inst_r[2] + 10.0, ly + 88,
+                f"{DEFAULT_STEM_MODEL_REF}.pt",
+                font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+            )
+        else:
+            sc.text(lx + 14, ly + 86, "Model", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
+            if eng == "finnish_svs":
+                model_opts = [("finnish_svs_v2", "finnish_svs_v2 (Human Singing)"), ("finnish_svs_v1", "finnish_svs_v1")]
+            elif eng == "guide_synth":
+                model_opts = [("guide_synth", "guide_synth (Dry Sine/Saw)")]
+            else:
+                model_opts = [
+                    ("stage5_fi_vocal_xl", "stage5_fi_vocal_xl (Finnish Vocal)"),
+                    ("stage2_xl_super", "stage2_xl_super (4B XL Instrument)"),
+                    ("stage2_turbo_super", "stage2_turbo_super (2B Fast Sketch)"),
+                ]
+            if model_ref and not any(k == model_ref for k, _ in model_opts):
+                model_opts.insert(0, (model_ref, model_ref))
+            mod_r = (lx + 110.0, ly + 80.0, min(320.0, lw - 126.0), 28.0)
+            if not self._widget_occluded(mod_r):
+                nb.dropdown("voice_model_sel", "", model_opts, value=model_ref or model_opts[0][0], rect=mod_r)
+
+        # 3. Role BELOW Engine/Model (auto-forced & locked whenever Engine/Model makes it obvious!)
+        sc.text(lx + 14, ly + 126, "Role", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
+        forced_role = forced_role_for_engine(eng, model_ref)
+        role_r = (lx + 110.0, ly + 120.0, min(260.0, lw - 126.0), 28.0)
+        if forced_role is not None:
+            is_voc = forced_role == "vocal"
+            sc.rounded_rect(
+                *role_r, corner_radius=5,
+                fill=C.from_hex(0x1E1B12 if is_voc else 0x0F1D2E),
+                border_width=1.0,
+                border_color=C.from_hex(0xF59E0B if is_voc else 0x38BDF8),
+            )
+            lbl_r = "◆ Vocal · forced by engine" if is_voc else "◆ Instrument · forced by engine"
+            sc.text(
+                role_r[0] + 10.0, ly + 127.0, lbl_r,
+                font_size=10.5, mono=True, bold=True,
+                color=C.from_hex(0xFBBF24 if is_voc else 0x7DD3FC),
+            )
+        else:
+            if not self._widget_occluded(role_r):
+                nb.segmented_tabs("voice_role_tabs", [("vocal", "Vocal"), ("instrument", "Instrument")], value=role, rect=role_r)
+
+        # Reference Audio Drop Zone (`file_drop` enabled!)
+        ref_y = ly + 168.0
+        sc.rounded_rect(
+            lx + 14, ref_y, lw - 28, 114.0, corner_radius=7,
+            fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x38BDF8 if ref_path else 0x334155),
+        )
+        sc.text(lx + 24, ref_y + 10, "Zero-Shot Timbre Reference Audio (Drop .WAV / .FLAC anywhere)", font_size=11.0, bold=True, color=C.from_hex(0x38BDF8))
+        ref_in_r = (lx + 24.0, ref_y + 36.0, lw - 122.0, 28.0)
+        if not self._widget_occluded(ref_in_r):
+            nb.text_input("voice_ref_input", "", value=self._voice_ref_buf, placeholder="/path/to/singer_or_instrument.wav", rect=ref_in_r)
+        ref_btn_r = (lx + lw - 92.0, ref_y + 36.0, 68.0, 28.0)
+        if not self._widget_occluded(ref_btn_r):
+            nb.button("btn_voice_ref_apply", "Apply", accent=C.from_hex(0x0284C7), rect=ref_btn_r)
+        sc.text(
+            lx + 24, ref_y + 76,
+            f"Active ref: {Path(ref_path).name}" if ref_path else "Active ref: (none — using default model timbre)",
+            font_size=10.5, mono=True, color=C.from_hex(0x22C55E if ref_path else 0x64748B),
+        )
+
+        # Chambered Phrase + Ship-Anchored Test Take Summary at bottom of Left Panel
+        tp_y = ref_y + 130.0
+        sc.rounded_rect(
+            lx + 14, tp_y, lw - 28, 72.0, corner_radius=7,
+            fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        p_lbl = _display_name(phrase) if phrase is not None else "(no phrase)"
+        sc.text(lx + 24, tp_y + 10, f"Chambered Test Phrase: {p_lbl}", font_size=11.5, bold=True, color=C.from_hex(0xE2E8F0))
+        if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
+            rn = self.controller.graph.get(self.selected_realization_id)
+            dur_s = float(rn.payload.get("duration_sec", 0.0))
+            rn_lbl = _display_name(rn)
+            if len(rn_lbl) > 26:
+                rn_lbl = rn_lbl[:25] + "…"
+            sc.text(
+                lx + 24, tp_y + 39,
+                f"◆ Anchored: {rn_lbl} ({dur_s:.1f}s)",
+                font_size=10.5, mono=True, color=C.from_hex(0x38BDF8),
+            )
+            pt_r = (lx + lw - 208.0, tp_y + 32.0, 92.0, 28.0)
+            if not self._widget_occluded(pt_r):
+                nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x22C55E), rect=pt_r)
+        else:
+            sc.text(
+                lx + 24, tp_y + 36,
+                f"No clip yet for seed={self.seed_value} — click ⚡ Guide or ✦ Render",
+                font_size=10.5, mono=True, color=C.from_hex(0x94A3B8),
+            )
+        ep_r = (lx + lw - 110.0, tp_y + 32.0, 86.0, 28.0)
+        if not self._widget_occluded(ep_r):
+            nb.button("btn_voice_edit_phrase", "♪ Phrase", accent=C.from_hex(0x475569), rect=ep_r)
+
+        # Right Panel: Live Caption Editor (bound to upstream `caption_node_id`!)
+        rx = lx + lw + 12.0
+        rw = max(260.0, vw - rx - 12.0)
+        sc.rounded_rect(
+            rx, ly, rw, lh, corner_radius=8,
+            fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        cap_nid = voice.payload.get("caption_node_id")
+        cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id
+        sc.text(rx + 14, ly + 12, "Timbre / Performance Caption", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
+        # BUG-022 fix: cover BOTH header AND caption TextArea so right-click works anywhere inside the box!
+        if self._context_menu is None:
+            sc.hit_region(f"node:{cap_target}", rx, ly, rw, lh, capture_drag=False)
+        sc.text(
+            rx + 14, ly + 32,
+            f"Node: {cap_nid} (right-click header for DAG menu)" if cap_nid else "Inline voice caption",
+            font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+        )
+        cap_r = (rx + 12.0, ly + 52.0, rw - 24.0, max(160.0, lh - 120.0))
+        if not self._widget_occluded(cap_r):
+            nb.text_area(
+                "voice_caption_area",
+                "",
+                value=self._voice_caption_text(voice),
+                placeholder="Describe timbre, mic placement, and style...",
+                rect=cap_r,
+            )
+
+    def _render_realization_editor(self, ctx: Any, vw: float, vh: float, real: Node) -> None:
+        """Kind Editor for `realization` (Take) nodes (`SPEC-016` §2)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+        cx, cw = self._content_bounds(vw)
+        px, py, pw, ph = cx, 84.0, cw, vh - 128.0
+        sc.rounded_rect(
+            px, py, pw, ph, corner_radius=8,
+            fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        stale = g.is_stale(real.id)
+        dur_s = float(real.payload.get("duration_sec", 0.0))
+        sr = int(real.payload.get("sample_rate", 48000))
+        eng = str(real.payload.get("metrics", {}).get("engine_id") or "?")
+        model = str(real.payload.get("metrics", {}).get("model_ref") or "—")
+        sc.text(px + 18, py + 16, f"Take Inspector · {_display_name(real)}", font_size=15.0, bold=True, color=C.from_hex(0xF8FAFC))
+        sc.text(
+            px + 18, py + 44,
+            f"ID: {real.id} · Engine: {eng} ({model}) · {dur_s:.2f}s @ {sr} Hz · {'STALE' if stale else 'FRESH'}",
+            font_size=11.5, mono=True, color=C.from_hex(0xF59E0B if stale else 0x22C55E),
+        )
+        by = py + 78.0
+        bx = px + 18.0
+        for wid, lbl, acc, bw in [
+            ("btn_play_take", "■ Stop" if self.is_playing else "▶ Play Take", 0xEF4444 if self.is_playing else 0x22C55E, 116.0),
+            ("btn_insp_recompute", "↻ Recompute", 0x0EA5E9, 118.0),
+            ("btn_insp_ctx_menu", "⋮ Node Menu", 0x818CF8, 114.0),
+            ("btn_insp_delete", "× Delete Take", 0xEF4444, 118.0),
+        ]:
+            r = (bx, by, bw, 30.0)
+            if not self._widget_occluded(r):
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+            bx += bw + 10.0
+
+        # Clickable Provenance Inputs Card
+        sc.text(px + 18, py + 132, "Derivation Recipe Inputs (click to edit · right-click for DAG menu):", font_size=12.0, bold=True, color=C.from_hex(0xCBD5E1))
+        cy = py + 162.0
+        if real.origin is not None and hasattr(real.origin, "inputs"):
+            for slot, ids in sorted(real.origin.inputs.items()):
+                for uid in ids:
+                    if uid not in g:
+                        continue
+                    un = g.get(uid)
+                    row_r = (px + 18.0, cy, min(520.0, pw - 36.0), 30.0)
+                    sc.rounded_rect(*row_r, corner_radius=6, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155))
+                    sc.text(px + 28, cy + 8, f"{slot:<10} ->  {_display_name(un)} ({un.kind} · {un.id})", font_size=11.0, mono=True, color=C.from_hex(0xE2E8F0))
+                    if self._context_menu is None:
+                        sc.hit_region(f"crumb:{un.id}", *row_r, capture_drag=False, cursor="pointer")
+                    cy += 38.0
+
+    def _render_value_editor(self, ctx: Any, vw: float, vh: float, node: Node) -> None:
+        """Kind Editor for `decimal` and `text` nodes (`SPEC-016` §2)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+        cx, cw = self._content_bounds(vw)
+        px, py, pw, ph = cx, 84.0, cw, vh - 128.0
+        sc.rounded_rect(
+            px, py, pw, ph, corner_radius=8,
+            fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        cur_val = str(node.payload.get("value", ""))
+        if self._val_edit_node_id != node.id:
+            self._val_edit_node_id = node.id
+            self._val_edit_buf = cur_val
+
+        tags = g.tags_for_node(node.id)
+        tag_s = f" · #{', #'.join(tags)}" if tags else ""
+        sc.text(px + 18, py + 16, f"{node.kind.title()} Editor · {_display_name(node)}", font_size=15.0, bold=True, color=C.from_hex(0xF8FAFC))
+        sc.text(
+            px + 18, py + 44,
+            f"ID: {node.id}{tag_s} · {'MUTABLE' if node.is_editable else 'DERIVED (immutable)'}",
+            font_size=11.5, mono=True, color=C.from_hex(0x22C55E if node.is_editable else 0xF59E0B),
+        )
+
+        y = py + 80.0
+        if node.is_editable:
+            in_h = 28.0 if node.kind == "decimal" else 110.0
+            in_r = (px + 18.0, y, min(420.0, pw - 130.0), in_h)
+            if not self._widget_occluded(in_r):
+                if node.kind == "decimal":
+                    nb.text_input("val_editor_input", "", value=self._val_edit_buf, placeholder="Value...", rect=in_r)
+                else:
+                    nb.text_area("val_editor_input", "", value=self._val_edit_buf, placeholder="Text value...", rect=in_r)
+            if self._context_menu is None:
+                sc.hit_region(f"node:{node.id}", *in_r, capture_drag=False)
+            ap_r = (px + min(420.0, pw - 130.0) + 28.0, y, 86.0, 28.0)
+            if not self._widget_occluded(ap_r):
+                nb.button("btn_val_apply", "Apply", accent=C.from_hex(0x22C55E), rect=ap_r)
+            y += in_h + 18.0
+        else:
+            cmd_txt = node.origin.command if (node.origin is not None and hasattr(node.origin, "command")) else "derived"
+            params_txt = str(getattr(node.origin, "params", {}))
+            sc.rounded_rect(px + 18, y, min(580.0, pw - 36), 62, corner_radius=6, fill=C.from_hex(0x1E1B12), border_width=1.0, border_color=C.from_hex(0xF59E0B))
+            sc.text(px + 28, y + 10, f"Current value: {cur_val}", font_size=12.5, mono=True, bold=True, color=C.from_hex(0xFBBF24))
+            sc.text(px + 28, y + 34, f"Formula: {cmd_txt} {params_txt}", font_size=10.5, mono=True, color=C.from_hex(0xCBD5E1))
+            y += 74.0
+            for idx, (wid, lbl, acc) in enumerate([
+                ("btn_insp_thaw", "Thaw Editable Copy", 0xF59E0B),
+                ("btn_insp_recompute", "↻ Recompute", 0x0EA5E9),
+            ]):
+                r = (px + 18.0 + idx * 158.0, y, 148.0, 28.0)
+                if not self._widget_occluded(r):
+                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+            y += 42.0
+
+        if node.kind == "decimal":
+            sc.text(px + 18, y, "Live Derivations (Derive & Replace in place):", font_size=11.5, bold=True, color=C.from_hex(0xCBD5E1))
+            y += 24.0
+            for idx, (wid, lbl, acc) in enumerate([
+                ("btn_val_half", "× 0.5 & Replace", 0xF59E0B),
+                ("btn_val_double", "× 2 & Replace", 0xF59E0B),
+                ("btn_val_plus10", "+ 10 & Replace", 0x38BDF8),
+                ("btn_val_minus10", "- 10 & Replace", 0x38BDF8),
+            ]):
+                r = (px + 18.0 + idx * 140.0, y, 130.0, 28.0)
+                if not self._widget_occluded(r):
+                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+            y += 44.0
+
+        # Clickable upstream & downstream links
+        rel_ids = list(g.upstream(node.id, recursive=False, include_structural=True)) + list(g.downstream(node.id, recursive=False))
+        if rel_ids:
+            sc.text(px + 18, y, "Connected DAG Nodes (click to focus):", font_size=11.5, bold=True, color=C.from_hex(0x94A3B8))
+            y += 24.0
+            for rid in rel_ids[:5]:
+                if rid not in g:
+                    continue
+                rn = g.get(rid)
+                rr = (px + 18.0, y, min(480.0, pw - 36.0), 28.0)
+                sc.rounded_rect(*rr, corner_radius=5, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155))
+                sc.text(px + 28, y + 7, f"{_display_name(rn)} ({rn.kind} · {rn.id})", font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0))
+                if self._context_menu is None:
+                    sc.hit_region(f"crumb:{rn.id}", *rr, capture_drag=False, cursor="pointer")
+                y += 34.0
+
+    def _render_generic_node_editor(self, ctx: Any, vw: float, vh: float, node: Node) -> None:
+        """Clean Revolver summary editor for `track` / `mix_board` / `mix_channel` / `fx_chain` / `curve`."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+        cx, cw = self._content_bounds(vw)
+        px, py, pw, ph = cx, 84.0, cw, vh - 128.0
+        sc.rounded_rect(
+            px, py, pw, ph, corner_radius=8,
+            fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        sc.text(px + 18, py + 16, f"{node.kind.replace('_', ' ').title()} · {_display_name(node)}", font_size=15.0, bold=True, color=C.from_hex(0xF8FAFC))
+        sc.text(
+            px + 18, py + 44,
+            f"ID: {node.id} · Hash: {node.content_hash[:12]} · {'mutable' if node.is_editable else 'derived'}",
+            font_size=11.0, mono=True, color=C.from_hex(0x94A3B8),
+        )
+        menu_r = (px + 18.0, py + 76.0, 160.0, 28.0)
+        if not self._widget_occluded(menu_r):
+            nb.button("btn_insp_ctx_menu", "⋮ Node Actions Menu", accent=C.from_hex(0x818CF8), rect=menu_r)
+
+        y = py + 122.0
+        deps = list(g.upstream(node.id, recursive=False, include_structural=True))
+        if deps:
+            sc.text(px + 18, y, "Referenced Child / Upstream Nodes (click to focus):", font_size=11.5, bold=True, color=C.from_hex(0xCBD5E1))
+            y += 24.0
+            for uid in deps[:8]:
+                if uid not in g:
+                    continue
+                un = g.get(uid)
+                rr = (px + 18.0, y, min(520.0, pw - 36.0), 28.0)
+                sc.rounded_rect(*rr, corner_radius=5, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155))
+                sc.text(px + 28, y + 7, f"{_display_name(un)} ({un.kind} · {un.id})", font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0))
+                if self._context_menu is None:
+                    sc.hit_region(f"crumb:{un.id}", *rr, capture_drag=False, cursor="pointer")
+                y += 34.0
+
+    def _render_phrase_editor(self, ctx: Any, vw: float, vh: float) -> None:
         nb = self.notebook
         sc = ctx.screen
         C = self.gesso.Color
         phrase = self._active_phrase()
         voice = self._active_voice()
 
-        # Live Provenance Breadcrumb Bar
-        self._render_breadcrumb_bar(ctx, vw, phrase)
-
-        # Composer Toolbar
+        # Composer Toolbar (adapts cleanly whether Left DAG Outliner Rail is open or collapsed)
+        cx, cw = self._content_bounds(vw)
+        compact = cw < 1100.0
         sc.rounded_rect(
-            12, 84, vw - 24, 34, corner_radius=7,
+            cx, 84, cw, 34, corner_radius=7,
             fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
         )
         phrase_opts = [
-            (p.id, (_display_name(p)[:17] + "…") if len(_display_name(p)) > 18 else _display_name(p))
+            (p.id, (_display_name(p)[:14] + "…") if len(_display_name(p)) > 15 else _display_name(p))
             for p in self._phrases()
         ]
-        p_sel_rect = (18.0, 87.0, 200.0, 28.0)
+        p_w = 160.0 if compact else 200.0
+        ren_w = 104.0 if compact else 128.0
+        new_w = 64.0 if compact else 76.0
+        key_w = 66.0 if compact else 84.0
+        p_sel_rect = (cx + 6.0, 87.0, p_w, 28.0)
         if not self._widget_occluded(p_sel_rect):
             nb.dropdown("phrase_sel", "Phrase", phrase_opts, value=phrase.id if phrase else "", rect=p_sel_rect)
         if phrase is not None and self._context_menu is None:
             sc.hit_region(f"node:{phrase.id}", *p_sel_rect, capture_drag=False)
 
-        p_ren_rect = (224.0, 87.0, 128.0, 28.0)
+        p_ren_rect = (p_sel_rect[0] + p_w + 5.0, 87.0, ren_w, 28.0)
         if not self._widget_occluded(p_ren_rect):
             nb.text_input(
                 "phrase_rename", "",
                 value=_display_name(phrase) if phrase else "",
                 placeholder="Rename...", rect=p_ren_rect,
             )
+        new_x = p_ren_rect[0] + ren_w + 5.0
+        key_x = new_x + new_w + 5.0
         for wid, lbl, acc, rect in [
-            ("btn_new_phrase", "+ Phrase", 0x38BDF8, (358.0, 87.0, 76.0, 28.0)),
-            ("btn_detect_key", "Key→#key", 0x818CF8, (440.0, 87.0, 84.0, 28.0)),
+            ("btn_new_phrase", "+ Phrase" if not compact else "+ New", 0x38BDF8, (new_x, 87.0, new_w, 28.0)),
+            ("btn_detect_key", "Key→#key" if not compact else "Key", 0x818CF8, (key_x, 87.0, key_w, 28.0)),
         ]:
             if not self._widget_occluded(rect):
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         if phrase is not None and not phrase.is_editable:
-            thaw_r = (530.0, 87.0, 86.0, 28.0)
+            thaw_r = (key_x + key_w + 5.0, 87.0, 68.0 if compact else 84.0, 28.0)
             if not self._widget_occluded(thaw_r):
-                nb.button("btn_thaw_phrase", "Thaw Copy", accent=C.from_hex(0xF59E0B), rect=thaw_r)
+                nb.button("btn_thaw_phrase", "Thaw" if compact else "Thaw Copy", accent=C.from_hex(0xF59E0B), rect=thaw_r)
 
         voice_opts = [
-            (v.id, (_display_name(v)[:20] + "…") if len(_display_name(v)) > 21 else _display_name(v))
+            (v.id, (_display_name(v)[:16] + "…") if len(_display_name(v)) > 17 else _display_name(v))
             for v in self._voices()
         ]
-        v_rect = (vw - 586.0, 87.0, 196.0, 28.0)
+        v_w = 166.0 if compact else 196.0
+        snap_w = 74.0 if compact else 86.0
+        v_rect = (vw - 298.0 - snap_w - 6.0 - v_w, 87.0, v_w, 28.0)
         if not self._widget_occluded(v_rect):
             nb.dropdown("voice_sel", "Voice", voice_opts, value=voice.id if voice else "", rect=v_rect)
         if voice is not None and self._context_menu is None:
             sc.hit_region(f"node:{voice.id}", *v_rect, capture_drag=False)
 
-        snap_r = (vw - 384.0, 87.0, 86.0, 28.0)
+        snap_r = (vw - 298.0 - snap_w, 87.0, snap_w, 28.0)
         if not self._widget_occluded(snap_r):
             nb.dropdown(
-                "snap_sel", "Snap",
+                "snap_sel", "Snap" if not compact else "",
                 [("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4"), ("2.0", "1/2")],
                 value=f"{self.snap_beats}", rect=snap_r,
             )
@@ -1901,13 +2885,16 @@ class GessoStudioApp:
         if not self._widget_occluded(z_in_r):
             nb.button("btn_pr_zoom_in", "+", accent=C.from_hex(0x475569), rect=z_in_r)
 
-        # Clip inner grid + notes cleanly
-        sc.push_clip(px + 1, py + PR_HEADER_H, pw - 2, ph - PR_HEADER_H - 1)
-        row_h = max(12.0, (ph - PR_HEADER_H) / VISIBLE_PITCH_ROWS)
+        # Clip inner grid + notes cleanly (reserving bottom `PR_HSCROLL_H` for horizontal scrollbar — `BUG-024`)
+        total_beats = self._pr_total_beats()
+        self._set_pr_left_beat(self.pr_left_beat)
+        grid_h = self._pr_grid_h()
+        row_h = max(12.0, grid_h / VISIBLE_PITCH_ROWS)
         in_scale = parse_scale_pcs(self._get_key())
         grid_x = px + KEY_RAIL_W
         grid_w = max(40.0, pw - KEY_RAIL_W)
 
+        sc.push_clip(px + 1, py + PR_HEADER_H, pw - 2, grid_h)
         for r in range(VISIBLE_PITCH_ROWS):
             pitch = self.pr_top_pitch - r
             ry = py + PR_HEADER_H + r * row_h
@@ -1931,16 +2918,24 @@ class GessoStudioApp:
             )
             sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=row_col)
 
-        b = 0.0
+        # Clip beat grid & notes strictly right of the keyboard rail so horizontal scrolling never overlaps keys
+        sc.push_clip(grid_x, py + PR_HEADER_H, grid_w - 1, grid_h)
+        b = float(max(0, int(math.floor(self.pr_left_beat))))
         while b <= total_beats + 0.01:
-            bx = grid_x + b * self.pr_px_per_beat
+            bx = grid_x + (b - self.pr_left_beat) * self.pr_px_per_beat
             if bx > px + pw:
                 break
-            is_bar = abs(b % 4.0) < 1e-6
-            sc.rounded_rect(
-                bx, py + PR_HEADER_H, 1.5 if is_bar else 1.0, ph - PR_HEADER_H,
-                fill=C.from_hex(0x334155 if is_bar else 0x1E293B),
-            )
+            if bx >= grid_x - 2.0:
+                is_bar = abs(b % 4.0) < 1e-6
+                sc.rounded_rect(
+                    bx, py + PR_HEADER_H, 1.5 if is_bar else 1.0, grid_h,
+                    fill=C.from_hex(0x334155 if is_bar else 0x1E293B),
+                )
+                if is_bar:
+                    sc.text(
+                        bx + 3.0, py + PR_HEADER_H + 2.0,
+                        f"B{int(b // 4) + 1}", font_size=9.0, mono=True, color=C.from_hex(0x64748B),
+                    )
             b += 1.0
 
         for idx, nt in enumerate(notes):
@@ -1948,8 +2943,10 @@ class GessoStudioApp:
             row = self.pr_top_pitch - pitch
             if not (0 <= row < VISIBLE_PITCH_ROWS):
                 continue
-            nx = grid_x + float(nt.get("start_beat", 0.0)) * self.pr_px_per_beat
+            nx = grid_x + (float(nt.get("start_beat", 0.0)) - self.pr_left_beat) * self.pr_px_per_beat
             nw = max(10.0, _note_dur(nt) * self.pr_px_per_beat)
+            if nx + nw < grid_x or nx > px + pw:
+                continue
             ny = py + PR_HEADER_H + row * row_h + 1.0
             nh = max(6.0, row_h - 3.0)
             is_sel = self.selected_note_index == idx
@@ -1967,11 +2964,35 @@ class GessoStudioApp:
                     color=C.from_hex(0xF8FAFC),
                 )
         sc.pop_clip()
+        sc.pop_clip()
+
+        # Interactive Bottom Horizontal Scrollbar (`BUG-024`)
+        hs_y = py + PR_HEADER_H + grid_h
+        sc.rounded_rect(px + 1, hs_y, pw - 2, PR_HSCROLL_H, fill=C.from_hex(0x0A101E))
+        sc.text(
+            px + 6, hs_y + 1,
+            f"b{self.pr_left_beat:.1f}", font_size=8.5, mono=True, color=C.from_hex(0x64748B),
+        )
+        vis_beats = self._pr_visible_beats()
+        max_left = max(0.0, total_beats - vis_beats)
+        frac_w = min(1.0, vis_beats / max(0.01, total_beats))
+        thumb_w = max(28.0, (grid_w - 4.0) * frac_w)
+        max_travel = max(0.0, (grid_w - 4.0) - thumb_w)
+        thumb_x = grid_x + 2.0 + (0.0 if max_left <= 1e-6 else (self.pr_left_beat / max_left) * max_travel)
+        thumb_col = 0x38BDF8 if (self._pr_hscroll_drag or max_left > 1e-6) else 0x1E293B
+        sc.rounded_rect(
+            thumb_x, hs_y + 2.0, thumb_w, PR_HSCROLL_H - 4.0, corner_radius=3.0,
+            fill=C.from_hex(thumb_col),
+        )
 
         if self._context_menu is None:
             sc.hit_region(
-                "piano_roll", px, py + PR_HEADER_H, pw, ph - PR_HEADER_H,
+                "piano_roll", px, py + PR_HEADER_H, pw, grid_h,
                 capture_drag=True, capture_wheel=True, cursor="crosshair",
+            )
+            sc.hit_region(
+                "piano_roll_hscroll", grid_x, hs_y, grid_w, PR_HSCROLL_H,
+                capture_drag=True, capture_wheel=True, cursor="pointer",
             )
 
         # --- Bottom Realization Take Bar (right-clickable!) ---
@@ -2015,10 +3036,12 @@ class GessoStudioApp:
         syls = syllabify_text(lyrics_text)
         ipa = text_to_ipa(lyrics_text)
 
-        sc.text(rx + 12, py + 10, "Finnish Lyrics & Syllable Guard", font_size=12.0, bold=True)
+        sc.text(rx + 12, py + 10, "Finnish Lyrics & Guard", font_size=12.0, bold=True)
         lyr_target_id = str(phrase.payload.get("lyrics_node_id") or (phrase.id if phrase else ""))
+        ta_h = max(126.0, ph * 0.42)
+        # BUG-022 fix: cover BOTH header AND the full Lyrics TextArea so right-click works anywhere inside the box!
         if lyr_target_id and lyr_target_id in self.controller.graph and self._context_menu is None:
-            sc.hit_region(f"node:{lyr_target_id}", rx, py, rw, 32.0, capture_drag=False)
+            sc.hit_region(f"node:{lyr_target_id}", rx, py, rw, 36.0 + ta_h, capture_drag=False)
 
         is_overflow = "overflow" in report.status.lower()
         badge_col = (
@@ -2034,7 +3057,6 @@ class GessoStudioApp:
             font_size=10.5, mono=True, bold=True, color=C.from_hex(0xF8FAFC),
         )
 
-        ta_h = max(126.0, ph * 0.42)
         ta_r = (rx + 10.0, py + 36.0, rw - 20.0, ta_h)
         if not self._widget_occluded(ta_r):
             nb.text_area(
@@ -2087,7 +3109,7 @@ class GessoStudioApp:
             if self._context_menu is None:
                 sc.hit_region(f"node:{voice.id}", rx + 10, vy, rw - 20, 62.0, capture_drag=False)
 
-    # --- Canvas-First Home (`SPEC-015` §4.1) ---
+    # --- Scoped Local Lineage View (with optional Full Graph toggle — `WRK-020`) ---
 
     def _render_canvas_home(self, ctx: Any, vw: float, vh: float) -> Any:
         nb = self.notebook
@@ -2095,43 +3117,56 @@ class GessoStudioApp:
         C = self.gesso.Color
         g = self.controller.graph
         state = self.controller.get_state()
+        focal = self._focal_node()
 
-        # Canvas Subbar
+        # Lineage Subbar
         sc.rounded_rect(
             12, 52, vw - 24, 36, corner_radius=7,
             fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
         )
         for wid, lbl, acc, rect in [
-            ("btn_new_phrase", "+ Phrase", 0x38BDF8, (18.0, 56.0, 82.0, 28.0)),
-            ("btn_refresh_stale", f"↻ Stale ({len(state['active_stale_nodes'])})", 0xA855F7, (106.0, 56.0, 118.0, 28.0)),
-            ("btn_prune_unused", f"× Prune ({len(state['unused_takes'])})", 0x64748B, (230.0, 56.0, 108.0, 28.0)),
+            ("btn_back_editor", "← Back to Editor", 0x0284C7, (18.0, 56.0, 120.0, 28.0)),
+            ("btn_refresh_stale", f"↻ Stale ({len(state['active_stale_nodes'])})", 0xA855F7, (144.0, 56.0, 108.0, 28.0)),
+            ("btn_prune_unused", f"× Prune ({len(state['unused_takes'])})", 0x64748B, (258.0, 56.0, 102.0, 28.0)),
         ]:
             if not self._widget_occluded(rect):
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
-        hid_r = (346.0, 56.0, 192.0, 28.0)
+        all_r = (368.0, 56.0, 154.0, 28.0)
+        if not self._widget_occluded(all_r):
+            nb.toggle("chk_lineage_all", "Full Graph", value=self.lineage_show_all, rect=all_r)
+
+        hid_r = (530.0, 56.0, 178.0, 28.0)
         if not self._widget_occluded(hid_r):
             nb.toggle(
                 "chk_show_hidden",
-                f"Show hidden ({state['unnamed_count']})",
+                f"Hidden ({state['unnamed_count']})",
                 value=self.show_hidden_nodes,
                 rect=hid_r,
             )
-        sc.text(
-            552, 63,
-            "Right-click any card or #bpm/#key for DAG menu · Double-click Phrase to edit",
-            font_size=10.5, mono=True, color=C.from_hex(0x64748B),
-        )
 
-        # Native Gesso `Workspace` of semantic-zoom DAG cards
+        # Native Gesso `Workspace` of semantic-zoom DAG cards (scoped to focal node's connected lineage by default!)
         ws = self.gesso.Workspace()
-        nodes = [
-            n for n in g.nodes()
-            if self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "voice", "realization", "track", "mix_board")
-        ]
+        if not self.lineage_show_all and focal is not None:
+            sub_ids = (
+                {focal.id}
+                | set(g.upstream(focal.id, recursive=True, include_structural=True))
+                | set(g.downstream(focal.id, recursive=True))
+            )
+            nodes = [g.get(nid) for nid in g.topological_order(list(sub_ids)) if nid in g]
+            scope_hint = f"Local Lineage of {_display_name(focal)} ({len(nodes)} connected nodes)"
+        else:
+            nodes = [
+                n for n in g.nodes()
+                if self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "voice", "realization", "track", "mix_board")
+            ]
+            scope_hint = f"Full Project Graph ({len(nodes)} nodes)"
+        sc.text(722, 63, scope_hint[:52], font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+
         depth_map: dict[str, int] = {}
-        for nid in g.topological_order():
-            ups = g.upstream(nid, recursive=False, include_structural=True)
+        vis_set = {n.id for n in nodes}
+        for nid in g.topological_order(list(vis_set)):
+            ups = [u for u in g.upstream(nid, recursive=False, include_structural=True) if u in vis_set]
             depth_map[nid] = max((depth_map.get(u, 0) for u in ups), default=-1) + 1
 
         by_col: dict[int, list[Node]] = {}
@@ -2246,7 +3281,10 @@ class GessoStudioApp:
         else:
             if self._context_menu is None:
                 sc.hit_region(f"node:{sel.id}", ix, iy, iw, 34.0, capture_drag=False)
-            sc.text(ix + 12, iy + 34, f"{_display_name(sel)}", font_size=12.0, bold=True, max_width=iw - 24)
+            sel_title = _display_name(sel)
+            if len(sel_title) > 30:
+                sel_title = sel_title[:29] + "…"
+            sc.text(ix + 12, iy + 34, sel_title, font_size=12.0, bold=True)
             sc.text(ix + 12, iy + 54, f"{sel.kind} · {sel.id} · #{sel.content_hash[:8]}", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
             sc.text(
                 ix + 12, iy + 72,
@@ -2261,10 +3299,10 @@ class GessoStudioApp:
                 font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0), max_width=iw - 24,
             )
             by = iy + 116.0
-            buttons: list[tuple[str, str, int]] = []
-            if sel.kind == "phrase":
-                buttons.append(("btn_insp_open_editor", "♪ Open Phrase Editor", 0x38BDF8))
-            buttons.append(("btn_insp_ctx_menu", "⋮ Node Actions Menu", 0x818CF8))
+            buttons: list[tuple[str, str, int]] = [
+                ("btn_insp_open_editor", f"▸ Open {sel.kind.replace('_', ' ').title()} Editor", 0x38BDF8),
+                ("btn_insp_ctx_menu", "⋮ Node Actions Menu", 0x818CF8),
+            ]
             if not sel.is_editable:
                 buttons.append(("btn_insp_thaw", "Thaw Editable Copy", 0xF59E0B))
             if sel.is_derived:

@@ -12,9 +12,28 @@ import json
 import re
 from typing import Any, Callable, Mapping
 
+from engine.stem_engine import DEFAULT_STEM_MODEL_REF
+from engine.stem_planner import STEM_INST_TO_ID, resolve_stem_instrument
 from .server import StudioApp
 
 _SIMPLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-:#/@+]+$")
+_LEGACY_STEM_INST_ALIASES = frozenset(STEM_INST_TO_ID) | frozenset({"piano_ballad", "upright_bass", "strings_ensemble"})
+
+
+def forced_role_for_engine(engine_id: str, model_ref: str = "") -> str | None:
+    """Return the forced Voice role (`'vocal'` | `'instrument'`) when obvious from engine/model, else `None`."""
+    eng = engine_id.strip().lower()
+    if eng == "finnish_svs":
+        return "vocal"
+    if eng == "stem_synth":
+        return "instrument"
+    if eng == "acestep":
+        m = model_ref.strip().lower()
+        if "vocal" in m or "stage5" in m:
+            return "vocal"
+        if "stage2" in m:
+            return "instrument"
+    return None
 
 
 @dataclass(frozen=True)
@@ -210,8 +229,10 @@ def parse_command(line: str) -> ParsedCommand:
         return ParsedCommand("transport.play", tuple(args), kwargs, stripped)
     if verb == "stop":
         return ParsedCommand("transport.stop", (), {}, stripped)
-    if verb == "canvas":
-        return ParsedCommand("view.canvas", (), {}, stripped)
+    if verb in ("canvas", "lineage"):
+        return ParsedCommand("view.lineage", (), {}, stripped)
+    if verb == "focus" and len(args) >= 1:
+        return ParsedCommand("view.focus", tuple(args), kwargs, stripped)
 
     return ParsedCommand(verb=verb, args=tuple(args), kwargs=kwargs, raw=stripped)
 
@@ -374,7 +395,7 @@ class CommandBus:
             elif rebind_all and tags_before:
                 for t in tags_before:
                     c.bind_tag({"tag": t, "node_id": new_id})
-            self._call_hook("on_node_selected", new_id)
+            self._call_hook("on_node_replaced", nid, new_id)
             canon = format_command("node.thaw", nid, bind_tag=bind_t, rebind_tags=True if rebind_all else None)
             return f"Thawed {nid} -> {new_id}", res, True, canon
 
@@ -594,6 +615,134 @@ class CommandBus:
             canon = format_command("lyrics.set", pid, text)
             return f"Updated lyrics on {pid}", res, True, canon
 
+        # ---- Voice & Instrument Commands (`SPEC-016`) ----
+        if v == "voice.create":
+            name = kw.get("name") or (args[0] if args else f"Voice {len(g.nodes(kind='voice')) + 1}")
+            role = kw.get("role", "vocal").strip().lower()
+            if role not in ("vocal", "instrument"):
+                raise ValueError(f"Voice role must be 'vocal' or 'instrument', got `{role}`")
+            engine_id = kw.get("engine", "finnish_svs" if role == "vocal" else "stem_synth").strip()
+            default_model = (
+                "finnish_svs_v2"
+                if engine_id == "finnish_svs"
+                else (
+                    DEFAULT_STEM_MODEL_REF
+                    if engine_id == "stem_synth"
+                    else ("guide_synth" if engine_id == "guide_synth" else ("stage5_fi_vocal_xl" if role == "vocal" else "stage2_xl_super"))
+                )
+            )
+            model_ref = kw.get("model", default_model).strip()
+            default_params: dict[str, Any] = {}
+            if engine_id == "stem_synth":
+                raw_inst = kw.get("instrument", "").strip()
+                if model_ref.lower() in _LEGACY_STEM_INST_ALIASES:
+                    raw_inst = raw_inst or model_ref
+                    model_ref = DEFAULT_STEM_MODEL_REF
+                default_params["instrument"] = resolve_stem_instrument(raw_inst or "piano")
+            forced = forced_role_for_engine(engine_id, model_ref)
+            if forced is not None:
+                role = forced
+            caption = kw.get("caption", "")
+            cap_res = c.create_node({
+                "kind": "text",
+                "name": "",
+                "label": f"{name} Caption",
+                "payload": {"value": caption, "language": "en", "role": "caption"},
+            })
+            cap_id = str(cap_res["node"]["id"])
+            res = c.create_node({
+                "kind": "voice",
+                "node_id": kw.get("node_id"),
+                "name": name,
+                "label": name,
+                "payload": {
+                    "name": name,
+                    "role": role,
+                    "caption": "",
+                    "caption_node_id": cap_id,
+                    "engine_id": engine_id,
+                    "model_ref": model_ref,
+                    "reference_audio_path": kw.get("ref", ""),
+                    "default_params": default_params,
+                },
+            })
+            created_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", created_id)
+            canon = format_command(
+                "voice.create",
+                name=name,
+                role=role,
+                engine=engine_id,
+                model=model_ref,
+                instrument=default_params.get("instrument"),
+                caption=caption if caption else None,
+                node_id=created_id,
+            )
+            return f"Created voice {name} ({created_id})", res, True, canon
+
+        if v == "voice.update":
+            if len(args) < 1:
+                raise ValueError("Usage: voice.update <voice_id> [engine=...] [model=...] [instrument=...] [role=...] [ref=...]")
+            vid = self._resolve_node_ref(args[0])
+            voice = g.get(vid)
+            if voice.kind != "voice":
+                raise TypeError(f"Expected `voice` node, got `{voice.kind}` ({vid})")
+            vp = voice.payload_copy()
+            dp = dict(vp.get("default_params") or {})
+            if "role" in kw:
+                vp["role"] = kw["role"].strip().lower()
+            if "engine" in kw:
+                vp["engine_id"] = kw["engine"].strip()
+            if "model" in kw:
+                vp["model_ref"] = kw["model"].strip()
+            if "instrument" in kw:
+                dp["instrument"] = resolve_stem_instrument(kw["instrument"].strip())
+            if "ref" in kw:
+                vp["reference_audio_path"] = kw["ref"].strip()
+            if str(vp.get("engine_id", "")).strip() == "stem_synth":
+                m_cur = str(vp.get("model_ref", "")).strip()
+                if not m_cur or m_cur.lower() in _LEGACY_STEM_INST_ALIASES:
+                    if m_cur and ("instrument" not in kw and ("model" in kw or not dp.get("instrument"))):
+                        dp["instrument"] = resolve_stem_instrument(m_cur)
+                    vp["model_ref"] = DEFAULT_STEM_MODEL_REF
+                dp.setdefault("instrument", "piano")
+            vp["default_params"] = dp
+            forced = forced_role_for_engine(str(vp.get("engine_id", "")), str(vp.get("model_ref", "")))
+            if forced is not None:
+                vp["role"] = forced
+            res = c.update_node(vid, {"payload": vp})
+            canon = format_command(
+                "voice.update",
+                vid,
+                role=vp.get("role") if ("role" in kw or forced is not None) else None,
+                engine=kw.get("engine"),
+                model=vp.get("model_ref") if ("model" in kw or str(vp.get("engine_id", "")) == "stem_synth") else None,
+                instrument=dp.get("instrument") if "instrument" in kw else None,
+                ref=kw.get("ref"),
+            )
+            return f"Updated voice {voice.name or vid}", res, True, canon
+
+        if v == "voice.set_caption":
+            if len(args) < 2:
+                raise ValueError("Usage: voice.set_caption <voice_id> <text>")
+            vid = self._resolve_node_ref(args[0])
+            text = args[1]
+            voice = g.get(vid)
+            if voice.kind != "voice":
+                raise TypeError(f"Expected `voice` node, got `{voice.kind}` ({vid})")
+            cid = voice.payload.get("caption_node_id")
+            if cid and str(cid) in g and g.get(str(cid)).is_editable:
+                cn = g.get(str(cid))
+                cp = cn.payload_copy()
+                cp["value"] = text
+                res = c.update_node(cn.id, {"payload": cp})
+            else:
+                vp = voice.payload_copy()
+                vp["caption"] = text
+                res = c.update_node(vid, {"payload": vp})
+            canon = format_command("voice.set_caption", vid, text)
+            return f"Updated caption on {voice.name or vid}", res, True, canon
+
         # ---- Engine & Graph ----
         if v == "render.run":
             if len(args) < 2:
@@ -645,9 +794,15 @@ class CommandBus:
             self._call_hook("transport_stop")
             return "Stop", {}, False, "transport.stop"
 
-        if v == "view.canvas":
+        if v in ("view.canvas", "view.lineage"):
             self._call_hook("view_canvas")
-            return "Canvas view", {}, False, "view.canvas"
+            return "Lineage view", {}, False, "view.lineage"
+
+        if v == "view.toggle_outliner":
+            val = _as_bool(args[0], True) if args else None
+            self._call_hook("view_toggle_outliner", val)
+            canon = format_command("view.toggle_outliner", val) if val is not None else "view.toggle_outliner"
+            return "Toggled DAG outliner", {"value": val}, False, canon
 
         if v == "view.focus":
             if len(args) < 1:
@@ -656,6 +811,23 @@ class CommandBus:
             open_ed = _as_bool(kw.get("open_editor"), True)
             self._call_hook("view_focus", nid, open_ed)
             return f"Focused {nid}", {"node_id": nid}, False, format_command("view.focus", nid, open_editor=open_ed)
+
+        if v == "focus.kind":
+            if len(args) < 1:
+                raise ValueError("Usage: focus.kind <kind> [open_editor=true]")
+            kind = args[0].strip().lower()
+            open_ed = _as_bool(kw.get("open_editor"), True)
+            if not g.nodes(kind=kind):
+                raise LookupError(f"No nodes of kind `{kind}` exist in the project")
+            focused_id = self._call_hook("focus_kind", kind, open_ed)
+            if not focused_id:
+                focused_id = g.nodes(kind=kind)[0].id
+            return (
+                f"Focused {kind}: {focused_id}",
+                {"kind": kind, "node_id": focused_id},
+                False,
+                format_command("focus.kind", kind, open_editor=open_ed),
+            )
 
         if v == "view.zoom":
             if len(args) < 1:

@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from core import ProvenanceGraph
-from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, VISIBLE_PITCH_ROWS
+from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, PR_HSCROLL_H, VISIBLE_PITCH_ROWS
 
 
 def _rms(x: np.ndarray) -> float:
@@ -32,11 +32,19 @@ def _maybe_dump_golden(name: str, png: bytes) -> None:
 def test_spec015_example_4_canvas_first_context_menu_command_bar_scroll_zoom_and_golden_pngs(
     tmp_path: Path,
 ) -> None:
-    """POS Example 4 (`SPEC-015`): Canvas-First home -> Focused Editor -> smooth scroll & zoom -> right-click `#bpm` & Phrase context menus -> Command Bar -> 3 Golden PNGs."""
-    with GessoStudioApp(tmp_path / "proj_spec015", enable_audio=True, start_audio_device=False, audio_fade_in=False) as studio:
+    """POS Example 4 (`SPEC-015`): Lineage/Canvas view -> Focused Editor -> smooth scroll & zoom -> right-click `#bpm` & Phrase context menus -> Command Bar -> Golden PNGs."""
+    with GessoStudioApp(
+        tmp_path / "proj_spec015",
+        enable_audio=True,
+        start_audio_device=False,
+        audio_fade_in=False,
+        initial_view="canvas",
+        show_outliner=False,
+    ) as studio:
+        studio.lineage_show_all = True
         gesso = studio.gesso
         with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
-            # 1. Launches directly on Canvas-First Home with visible selection highlight (`BUG-020`)
+            # 1. Launches on Lineage/Canvas view with visible selection highlight (`BUG-020`)
             assert studio.view_mode == "canvas"
             assert studio.notebook.shell_policy is not None
             assert studio.notebook.shell_policy.camera_pan is True
@@ -82,8 +90,8 @@ def test_spec015_example_4_canvas_first_context_menu_command_bar_scroll_zoom_and
             bpm_thawed = studio.controller.graph.resolve_tag("project.bpm")
             assert bpm_thawed.is_thawed and bpm_thawed.is_editable
 
-            # 3. Open Focused Phrase Editor via `♪ Editor` mode tab (right half of [218, 9, 210, 32])
-            ui.click(370, 25)
+            # 3. Open Focused Phrase Editor via `♪ Phrase` mode tab (left half of [246, 9, 188, 32])
+            ui.click(290, 25)
             assert studio.view_mode == "editor"
             assert studio.notebook.shell_policy.camera_pan is False
 
@@ -145,6 +153,7 @@ def test_spec014_example_1_composer_piano_roll_finnish_lyrics_space_playback_and
         start_audio_device=False,
         audio_fade_in=False,
         initial_view="editor",
+        show_outliner=False,
     ) as studio:
         gesso = studio.gesso
         with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
@@ -156,7 +165,7 @@ def test_spec014_example_1_composer_piano_roll_finnish_lyrics_space_playback_and
 
             # 1. Click Piano Roll grid at beat=1.0, row=6 -> verify EXACT pitch alignment (`BUG-018`)!
             px, py, pw, ph = studio._pr_rect
-            row_h = (ph - PR_HEADER_H) / VISIBLE_PITCH_ROWS
+            row_h = (ph - PR_HEADER_H - PR_HSCROLL_H) / VISIBLE_PITCH_ROWS
             expected_pitch = studio.pr_top_pitch - 6
             note_x = px + KEY_RAIL_W + 1.0 * studio.pr_px_per_beat + 8.0
             note_y = py + PR_HEADER_H + 6 * row_h + row_h * 0.5

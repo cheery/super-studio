@@ -19,10 +19,11 @@ from .audio_io import ensure_stereo_f32, read_audio_file
 from .eval import measure_chroma_fidelity, measure_pitch_fidelity
 from .guide_synth import render_notes_to_guide
 from .protocol import RenderRequest, RenderResult, phrase_notes_to_guide_notes
-from .stem_planner import resolve_stem_instrument
+from .stem_planner import STEM_INST_TO_ID, resolve_stem_instrument
 from .svs_engine import default_svs_search_roots, resolve_svs_checkpoint, resolve_svs_python
 
 DEFAULT_STEM_MODEL_REF = "stem_synth_v1"
+_LEGACY_INST_MODEL_ALIASES = frozenset(STEM_INST_TO_ID) | frozenset({"piano_ballad", "upright_bass", "strings_ensemble"})
 
 StemExecutorFn = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -34,10 +35,19 @@ def resolve_stem_checkpoint(
     *,
     search_roots: list[Path] | None = None,
 ) -> tuple[Path, str]:
-    """Resolve a stem synth checkpoint ref/path to `(checkpoint_path, canonical_name)`."""
+    """Resolve a stem synth checkpoint ref/path to `(checkpoint_path, canonical_name)`.
+
+    Legacy or misconfigured voices that stored an instrument class (e.g. ``"cello"``)
+    in ``model_ref`` automatically fall back to ``stem_synth_v1`` (`BUG-025`).
+    """
     cleaned = ref.strip() or DEFAULT_STEM_MODEL_REF
     roots = search_roots if search_roots is not None else default_svs_search_roots()
-    return resolve_svs_checkpoint(cleaned, search_roots=roots)
+    try:
+        return resolve_svs_checkpoint(cleaned, search_roots=roots)
+    except FileNotFoundError:
+        if cleaned.lower() in _LEGACY_INST_MODEL_ALIASES:
+            return resolve_svs_checkpoint(DEFAULT_STEM_MODEL_REF, search_roots=roots)
+        raise
 
 
 class StemSynthEngine:
@@ -77,7 +87,9 @@ class StemSynthEngine:
             request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
         )
         p = dict(request.params or {})
-        inst_raw = str(p.get("instrument", "")).strip() or f"{request.voice_name} {request.caption}"
+        ref_low = request.model_ref.strip().lower()
+        ref_inst = ref_low if ref_low in _LEGACY_INST_MODEL_ALIASES else ""
+        inst_raw = str(p.get("instrument", "")).strip() or ref_inst or f"{request.voice_name} {request.caption}"
         inst_class = resolve_stem_instrument(inst_raw)
         tail_sec = max(0.0, float(p.get("tail_sec", 1.5)))
 

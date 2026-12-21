@@ -2,6 +2,25 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 019: Ship `WRK-019` Revolver Selection & Kind Editors (`SPEC-016`), `WRK-020` Revolver-First DAG Outliner & Local Lineage, `BUG-022..025` & Engine→Role Auto-Forcing
+
+### Decisions
+
+- **DEC-026**: Replace fixed "lens tabs" and scattered `selected_*_id` fields with the **Revolver Selection** model (`focal_node_id` + `selection_by_kind: dict[str, str]`, `specs/016-revolver-selection-and-kind-editors.md`), launching directly into Revolver-First editing (`initial_view="editor"`) paired with a collapsible `192 px` scrollable **DAG Outliner Rail** (`☰ DAG` / `Ctrl+B`) and replacing the full-project Canvas wall with a scoped **Local Lineage View** (`☍ Lineage` + `Full Graph` toggle).
+  - **Why:** Eliminates multi-tab friction and the unwieldy full-graph canvas wall while giving every Kind Editor implicit cross-kind context (Phrase Editor renders against the chambered Voice; Voice Editor test-renders against the chambered Phrase; Outliner gives instant 1-click navigation + universal right-click menus across every node).
+  - **Rejected:** Launching onto an unmanageable full-project node canvas or rebuilding a disconnected 5-tab navigation shell.
+  - **Reversibility:** High (backward-compatible `selected_*_id` properties sit over `focal_node_id` + `selection_by_kind`; `Full Graph` toggle restores the whole DAG view in 1 click).
+- **DEC-027**: Order the Voice Editor **`Engine → Instrument/Model → Role`** and auto-force `Role` (`forced_role_for_engine` in `ui/commands.py`) whenever the engine/model makes it obvious (`finnish_svs` → `vocal`, `stem_synth` → `instrument`, `acestep` `stage5`/`stage2` → `vocal`/`instrument`; `guide_synth` unlocked), storing Stem Synth instrument selection in `default_params["instrument"]` against `model_ref="stem_synth_v1"`.
+  - **Why:** Putting `Role` above `Engine` inverted causality and let users put voices into contradictory states (or write instrument names like `"cello"` into `model_ref`, breaking checkpoint resolution — `BUG-025`).
+  - **Rejected:** Keeping free-form `Role` tabs above `Engine` or overloading `model_ref` with Stem Synth instrument classes.
+  - **Reversibility:** High (pure UI + command-layer normalization, plus backward-compatible fallback in `engine/stem_engine.py`).
+
+### Kaizen
+
+- **Learned:** (1) Live Wayland dogfooding surfaced real ergonomic gaps invisible in unit tests (`BUG-022` `TextArea` right-click coverage, `BUG-023` non-wheel hit regions blocking wheel-capturing containers in `~/gesso`, `BUG-024` Piano Roll horizontal scroll + scrollbar, `BUG-025` Stem Synth `model_ref` vs `default_params["instrument"]`, and mouse-drag/double/triple-click text selection in Gesso). (2) Always visually inspect golden PNGs for glyph coverage — catching the `🔒` tofu glyph in `voice_editor_stem.png` took 2 seconds and replaced it cleanly with `◆`.
+- **Mistakes & mechanism:** Initially wrote Stem Synth instrument names into `voice.payload["model_ref"]` in `ui/gesso_app.py` and `ui/commands.py` instead of `model_ref="stem_synth_v1"` + `default_params["instrument"]` -> fixed in both UI/commands and added legacy fallback in `engine/stem_engine.py`, verified with a real Arc XPU render on a copy of `/tmp/super-studio-gesso-test` (`oct_fold=0.9685` in `6.4 s`) plus `test_bug025_stem_synth_model_ref_and_engine_forces_role` (`59 passed`, `tools/gate.py` 7/7 green).
+- **Next:** Dogfood the updated Revolver-First Voice + Piano Roll workflow live, then build the GPU **Track Arrangement Timeline** and **Mixer + FX Rack** directly inside the Revolver Editor dispatch!
+
 ## 2026-12-21 — Session 018: Ship `WRK-018` Command-Oriented Canvas-First DAG UI, Universal Right-Click `NodeContextMenu` & `Mutable → Derived` Replacement (`SPEC-015`)
 
 ### Decisions
@@ -148,18 +167,3 @@
 - **Learned:** Never launch a second local ACE-Step XPU diagnostic subprocess while the user's Super Studio server already holds the warm worker in 28 GB Intel Arc VRAM (`T06` applies across processes, not just threads!). Always inspect saved `studio.json` + code first. Also: LoRA conditioning strings like `SUPER_INSTRUMENT_INSTRUCTION` must be single-sourced and verified by a unit test so paraphrasing can never silently drift from training data.
 - **Mistakes & mechanism:** Two paraphrased copies of `SUPER_INSTRUMENT_INSTRUCTION` drifted from `~/daw`'s exact training string (`BUG-007`), and `Direct source` + split WebAudio players broke live Track-against-Mixer playback (`BUG-008`/`BUG-009`) -> unified `SUPER_INSTRUMENT_INSTRUCTION` in `engine/__init__.py` with regression test `test_bug007_exact_lora_training_instruction_and_starter_caption`, removed `Direct source`, and wired live WebAudio automation scheduling (`73 passed`, `node --check` OK, `tools/gate.py` 7/7).
 - **Next:** User restarts Super Studio server and ear-checks piano rendering (`stage2_turbo_super` / `stage2_xl_super`) + live `Fade In` automation playback in `/tmp/super-studio-demo3` (or fresh demo4); in January, begin `WRK-005` on Modal (`daw-instrument-vol`).
-
-## 2026-12-19 — Session 009: Ship `WRK-010` Decoupled Track-Against-Mixer (`render(Track, Mixer) → AudioClip`), Nested Tracks & Validated Automation Curves
-
-### Decisions
-
-- **DEC-013**: Decouple **Time/Arrangement (`Track`)** completely from **Sound-Design/Stage (`Mixer` / `MixBoard`)** and combine them via `render_track_against_mixer(track, mixer) → AudioClip` (`command="arrangement.render"`), with free visual lanes on `Track`, logical `→ channel` routing per clip, reusable nested multi-stem `Track`s, and strict single-track non-overlapping `curve` automation validation (`OverlappingAutomationError`).
-  - **Why:** Eliminates the duplicate "Track list + Mixer Channel dropdown" clumsiness discovered during `/tmp/super-studio-demo2` dogfooding, lets one reusable multi-stem section (like `"Chorus"`) be nested across a full song and rendered against multiple Mixers (`Dry Stage` vs. `Wet Room Stage`) without re-gluing clips, and catches accidental conflicting automation curves immediately at write time while cleanly letting outer Tracks override inner nested Tracks.
-  - **Rejected:** Merging `Track` and `MixChannel` into one hybrid object (locks every arrangement section to one sound-design state and kills A/B mixing) or allowing silent "last-curve-wins" overlap within a single Track (hides user mistakes).
-  - **Reversibility:** High (`mix_channel` still retains optional direct `source_node_id` override and `track.bounce` remains available alongside `arrangement.render`).
-
-### Kaizen
-
-- **Learned:** Graduating worked examples directly into `tests/test_track_against_mixer.py` immediately caught a schema field mismatch (`curve.points` using `beat`/`value` vs. `t`/`v`) before it ever reached the browser, verifying real RMS gain attenuation (`rms_start > rms_end_fade * 4.0`) and transitive stale recompute on curve edits (`71 passed in 7.40s`).
-- **Mistakes & mechanism:** Initial `curve` presets used normalized `t`/`v` keys while `_normalize_curve()` expected beat-domain `beat`/`value` keys -> unified on beat-domain `{beat, value, interp}` across `core/kinds.py`, `ui/server.py`, and `ui/static/app.js` (with `t`/`v` fallback) and verified via `test_pos02_automation_fade_out_touching_boundaries_and_stale_recompute`.
-- **Next:** Interactive dogfooding of the decoupled 5-lens studio (`Main Arrangement` free lanes, nested `"Chorus"` track, automation curves + overlap guard, 1-click `+ Add Strip` unmapped channels, `Render Track × Mixer`); in January, begin `WRK-005` on Modal (`daw-instrument-vol`).
