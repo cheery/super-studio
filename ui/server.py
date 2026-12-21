@@ -762,6 +762,27 @@ class StudioApp:
             self._save()
             return {"node": self._serialize_node(node), "state": self.get_state()}
 
+    def command_design_voice(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Synthesize/sculpt/morph a dry 48 kHz voice reference and bind it to `voice_id` (`WRK-024`)."""
+        with self._lock:
+            vid = str(body["voice_id"]) if body.get("voice_id") else None
+            spec = dict(body.get("spec") or {})
+            exec_res = self.runner.synthesize_voice_reference(
+                self.graph,
+                voice_id=vid,
+                spec=spec,
+                bind_to_voice=bool(body.get("bind_to_voice", True)),
+                name=str(body.get("name", "")),
+                label=str(body.get("label", "")),
+            )
+            self._save()
+            return {
+                "node": self._serialize_node(exec_res.node),
+                "audio_path": str(exec_res.audio_path),
+                "cache_hit": exec_res.cache_hit,
+                "state": self.get_state(),
+            }
+
     def bind_tag(self, body: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             node = self.graph.bind_tag(str(body["tag"]), str(body["node_id"]))

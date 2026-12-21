@@ -1053,6 +1053,53 @@ class CommandBus:
             )
             return f"Created voice {name} ({created_id})", res, True, canon
 
+        if v == "voice.design":
+            if len(args) < 1:
+                raise ValueError("Usage: voice.design <voice_id> [mode=synth|sculpt|morph] [formant=0] [pitch=0] [breath=0.15] [grit=0.08]")
+            vid = self._resolve_node_ref(args[0])
+            spec_d: dict[str, Any] = {
+                "mode": str(kw.get("mode", "synth")).strip().lower(),
+                "source_a": str(kw.get("source_a", "")).strip(),
+                "source_b": str(kw.get("source_b", "")).strip(),
+                "morph": float(kw.get("morph", "0.5")),
+                "formant_shift": float(kw.get("formant", kw.get("formant_shift", "0.0"))),
+                "pitch_bias": float(kw.get("pitch", kw.get("pitch_bias", "0.0"))),
+                "breathiness": float(kw.get("breath", kw.get("breathiness", "0.15"))),
+                "grit": float(kw.get("grit", "0.08")),
+                "brightness": float(kw.get("bright", kw.get("brightness", "0.0"))),
+                "nasality": float(kw.get("nasal", kw.get("nasality", "0.0"))),
+                "warmth": float(kw.get("warmth", "0.1")),
+                "vibrato_depth": float(kw.get("vib", kw.get("vibrato_depth", "18.0"))),
+                "duration_sec": float(kw.get("duration", kw.get("duration_sec", "5.0"))),
+                "seed": int(kw.get("seed", "42")),
+            }
+            res = c.command_design_voice({
+                "voice_id": vid,
+                "spec": spec_d,
+                "bind_to_voice": _as_bool(kw.get("bind"), True),
+                "name": kw.get("name", ""),
+            })
+            ref_id = str(res["node"]["id"])
+            canon = format_command(
+                "voice.design",
+                vid,
+                mode=spec_d["mode"],
+                source_a=spec_d["source_a"] or None,
+                source_b=spec_d["source_b"] or None,
+                morph=spec_d["morph"] if spec_d["mode"] == "morph" else None,
+                formant=spec_d["formant_shift"],
+                pitch=spec_d["pitch_bias"],
+                breath=spec_d["breathiness"],
+                grit=spec_d["grit"],
+                bright=spec_d["brightness"],
+                nasal=spec_d["nasality"],
+                warmth=spec_d["warmth"],
+                vib=spec_d["vibrato_depth"],
+                seed=spec_d["seed"],
+                name=kw.get("name"),
+            )
+            return f"Designed voice ref {ref_id} ({spec_d['mode']}) -> {vid}", res, True, canon
+
         if v == "voice.update":
             if len(args) < 1:
                 raise ValueError("Usage: voice.update <voice_id> [engine=...] [model=...] [instrument=...] [role=...] [ref=...]")

@@ -43,6 +43,7 @@ from engine.mixer_dsp import FX_ROLE_PRESETS, evaluate_automation_samples
 from engine.protocol import AudioEngine
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
+from engine.voice_designer import VOICE_DESIGNER_PRESETS, list_voice_library
 from .commands import CommandBus, CommandResult, FX_MODULE_DEFAULTS, forced_role_for_engine, format_command
 from .server import StudioApp
 
@@ -232,6 +233,20 @@ class GessoStudioApp:
         self.show_transcript: bool = False
         self.show_help: bool = False
         self.show_compose: bool = False
+        self.show_voice_designer: bool = False
+        self._vd_mode: str = "synth"
+        self._vd_source_a: str = ""
+        self._vd_source_b: str = ""
+        self._vd_morph: float = 0.5
+        self._vd_formant: float = 0.0
+        self._vd_pitch: float = 0.0
+        self._vd_breath: float = 0.15
+        self._vd_grit: float = 0.08
+        self._vd_bright: float = 0.0
+        self._vd_nasal: float = 0.0
+        self._vd_warmth: float = 0.1
+        self._vd_vib: float = 18.0
+        self._vd_last_info: str = ""
         self._comp_chords: str = "Am | F | C | G"
         self._comp_voicing: str = "close"
         self._comp_euc_k: str = "5"
@@ -1184,6 +1199,52 @@ class GessoStudioApp:
         self._sync_shell_policy()
         self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
 
+    def _audition_audio_path(self, audio_path: str | Path) -> bool:
+        """Play a WAV/FLAC reference clip immediately through Gestate `LiveAudioEngine`."""
+        p = Path(str(audio_path)).expanduser()
+        if not p.is_file():
+            self.status_message = "Ref audio not found"
+            return False
+        if self.audio is not None:
+            pcm, _sr = read_audio_file(p)
+            self.audio.publish_scene(channels=[{"key": "voice_ref", "audio": pcm}], start_frame=0)
+            self.audio.set_loop(0, len(pcm))
+            self.audio.seek(0)
+            self.audio.advancing = True
+            self.audio.playing = True
+        self.play_mode = "realization"
+        self.is_playing = True
+        self._sync_shell_policy()
+        self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+        return True
+
+    def _hydrate_voice_designer_from_voice(self, voice: Node | None) -> None:
+        lib = list_voice_library()
+        if lib:
+            if not self._vd_source_a:
+                self._vd_source_a = lib[0][0]
+            if not self._vd_source_b:
+                self._vd_source_b = lib[min(1, len(lib) - 1)][0]
+        if voice is None:
+            return
+        dp = dict(voice.payload.get("default_params") or {})
+        vd = dp.get("voice_design")
+        if isinstance(vd, Mapping):
+            self._vd_mode = str(vd.get("mode", self._vd_mode))
+            if vd.get("source_a"):
+                self._vd_source_a = str(vd["source_a"])
+            if vd.get("source_b"):
+                self._vd_source_b = str(vd["source_b"])
+            self._vd_morph = float(vd.get("morph", self._vd_morph))
+            self._vd_formant = float(vd.get("formant_shift", self._vd_formant))
+            self._vd_pitch = float(vd.get("pitch_bias", self._vd_pitch))
+            self._vd_breath = float(vd.get("breathiness", self._vd_breath))
+            self._vd_grit = float(vd.get("grit", self._vd_grit))
+            self._vd_bright = float(vd.get("brightness", self._vd_bright))
+            self._vd_nasal = float(vd.get("nasality", self._vd_nasal))
+            self._vd_warmth = float(vd.get("warmth", self._vd_warmth))
+            self._vd_vib = float(vd.get("vibrato_depth", self._vd_vib))
+
     def toggle_playback(self, *, mode: str = "melody") -> None:
         if self.is_playing:
             self.run_command("transport.stop", toast=False)
@@ -1548,11 +1609,139 @@ class GessoStudioApp:
         def _on_toggle_help(_ctx: Any) -> None:
             self._context_menu = None
             self.show_compose = False
+            self.show_voice_designer = False
             self.show_help = not self.show_help
 
         @nb.on_click("btn_close_help")
         def _on_close_help(_ctx: Any) -> None:
             self.show_help = False
+
+        # Parametric Voice Sample Synthesizer & Timbre Designer (`SPEC-021` / `WRK-024`)
+        def _toggle_voice_designer(_ctx: Any) -> None:
+            self._context_menu = None
+            self.show_help = False
+            self.show_compose = False
+            self.show_voice_designer = not self.show_voice_designer
+            if self.show_voice_designer:
+                self._hydrate_voice_designer_from_voice(self._active_voice())
+
+        nb.on_click("btn_open_voice_designer")(_toggle_voice_designer)
+        nb.on_click("btn_open_voice_designer_ref")(_toggle_voice_designer)
+
+        def _on_close_vd(_ctx: Any) -> None:
+            self.show_voice_designer = False
+
+        nb.on_click("btn_close_voice_designer")(_on_close_vd)
+        nb.on_click("btn_close_voice_designer_ok")(_on_close_vd)
+
+        @nb.on_change("vd_mode_tabs")
+        def _on_vd_mode(ctx: Any) -> None:
+            self._vd_mode = str(ctx.value("vd_mode_tabs"))
+
+        @nb.on_change("vd_source_a")
+        def _on_vd_src_a(ctx: Any) -> None:
+            self._vd_source_a = str(ctx.value("vd_source_a"))
+
+        @nb.on_change("vd_source_b")
+        def _on_vd_src_b(ctx: Any) -> None:
+            self._vd_source_b = str(ctx.value("vd_source_b"))
+
+        @nb.on_change("vd_formant")
+        def _on_vd_formant(ctx: Any) -> None:
+            self._vd_formant = round(float(ctx.value("vd_formant")), 2)
+
+        @nb.on_change("vd_pitch")
+        def _on_vd_pitch(ctx: Any) -> None:
+            self._vd_pitch = round(float(ctx.value("vd_pitch")), 2)
+
+        @nb.on_change("vd_breath")
+        def _on_vd_breath(ctx: Any) -> None:
+            self._vd_breath = round(float(ctx.value("vd_breath")), 2)
+
+        @nb.on_change("vd_grit")
+        def _on_vd_grit(ctx: Any) -> None:
+            self._vd_grit = round(float(ctx.value("vd_grit")), 2)
+
+        @nb.on_change("vd_bright")
+        def _on_vd_bright(ctx: Any) -> None:
+            self._vd_bright = round(float(ctx.value("vd_bright")), 2)
+
+        @nb.on_change("vd_warmth")
+        def _on_vd_warmth(ctx: Any) -> None:
+            self._vd_warmth = round(float(ctx.value("vd_warmth")), 2)
+
+        @nb.on_change("vd_nasal")
+        def _on_vd_nasal(ctx: Any) -> None:
+            self._vd_nasal = round(float(ctx.value("vd_nasal")), 2)
+
+        @nb.on_change("vd_morph")
+        def _on_vd_morph(ctx: Any) -> None:
+            self._vd_morph = round(float(ctx.value("vd_morph")), 2)
+
+        @nb.on_change("vd_vib")
+        def _on_vd_vib(ctx: Any) -> None:
+            self._vd_vib = round(float(ctx.value("vd_vib")), 1)
+
+        for _pk in VOICE_DESIGNER_PRESETS:
+            def _make_preset_cb(pk: str) -> Any:
+                def _cb(_ctx: Any) -> None:
+                    pr = VOICE_DESIGNER_PRESETS[pk]
+                    self._vd_formant = float(pr["formant_shift"])
+                    self._vd_pitch = float(pr["pitch_bias"])
+                    self._vd_breath = float(pr["breathiness"])
+                    self._vd_grit = float(pr["grit"])
+                    self._vd_bright = float(pr["brightness"])
+                    self._vd_nasal = float(pr["nasality"])
+                    self._vd_warmth = float(pr["warmth"])
+                    self._vd_vib = float(pr["vibrato_depth"])
+                    self.status_message = f"Preset: {pk}"
+                return _cb
+            nb.on_click(f"btn_vd_preset_{_pk}")(_make_preset_cb(_pk))
+
+        @nb.on_click("btn_vd_synth")
+        def _on_vd_synth(ctx: Any) -> None:
+            voice = self._active_voice()
+            if voice is None:
+                return
+            kw: dict[str, Any] = {
+                "mode": self._vd_mode,
+                "formant": self._vd_formant,
+                "pitch": self._vd_pitch,
+                "breath": self._vd_breath,
+                "grit": self._vd_grit,
+                "bright": self._vd_bright,
+                "nasal": self._vd_nasal,
+                "warmth": self._vd_warmth,
+                "vib": self._vd_vib,
+                "seed": self.seed_value,
+            }
+            if self._vd_mode in ("sculpt", "morph"):
+                kw["source_a"] = self._vd_source_a
+            if self._vd_mode == "morph":
+                kw["source_b"] = self._vd_source_b
+                kw["morph"] = self._vd_morph
+            res = self.run_command(format_command("voice.design", voice.id, **kw), ctx=ctx)
+            if res.ok and res.data.get("node"):
+                nd = res.data["node"]
+                m = (nd.get("payload") or {}).get("metrics") or {}
+                c_hz = float(m.get("spectral_centroid_hz", 0.0))
+                dur = float((nd.get("payload") or {}).get("duration_sec", 0.0))
+                self._vd_last_info = f"Synthesized {nd['id']} ({dur:.1f}s · centroid {c_hz:.0f} Hz)"
+                self._voice_ref_node_id = voice.id
+                self._voice_ref_buf = str(res.data.get("audio_path", ""))
+
+        def _audition_active_voice_ref(_ctx: Any) -> None:
+            voice = self._active_voice()
+            if voice is None:
+                return
+            ref = str(voice.payload.get("reference_audio_path") or "").strip()
+            if ref:
+                self._audition_audio_path(ref)
+            else:
+                self.status_message = "No ref audio on voice yet"
+
+        nb.on_click("btn_vd_audition")(_audition_active_voice_ref)
+        nb.on_click("btn_audition_voice_ref")(_audition_active_voice_ref)
 
         # Composable Procedural Phrase Modal (`SPEC-020` / `WRK-016`)
         @nb.on_click("btn_open_compose")
@@ -2499,6 +2688,9 @@ class GessoStudioApp:
             if rid == "compose_backdrop":
                 self.show_compose = False
                 return
+            if rid == "vd_backdrop":
+                self.show_voice_designer = False
+                return
             if rid == "help_backdrop":
                 self.show_help = False
                 return
@@ -2947,6 +3139,8 @@ class GessoStudioApp:
                     self._context_menu = None
                 elif self.show_compose:
                     self.show_compose = False
+                elif self.show_voice_designer:
+                    self.show_voice_designer = False
                 elif self.show_help:
                     self.show_help = False
                 elif self.show_transcript:
@@ -3140,7 +3334,7 @@ class GessoStudioApp:
             fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1F2937),
         )
         sc.text(16, 15, "SUPER STUDIO", font_size=13.5, bold=True, color=C.from_hex(0x38BDF8))
-        sc.text(130, 17, self.status_message[:14], font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+        sc.text(130, 17, self._trunc(self.status_message, 48.0, 10.0, mono=True), font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
 
         dag_btn_rect = (182.0, 11.0, 58.0, 28.0)
         nb.button(
@@ -3243,6 +3437,8 @@ class GessoStudioApp:
         # 3 & 4. Floating Modal Popovers via Gesso native `z_layer=10` / `layer=10` (`SPEC-021`)
         if self._context_menu is not None:
             self._render_context_menu(ctx, vw, vh)
+        elif self.show_voice_designer:
+            self._render_voice_designer_modal(ctx, vw, vh)
         elif self.show_compose:
             self._render_compose_modal(ctx, vw, vh)
         elif self.show_help:
@@ -3289,13 +3485,13 @@ class GessoStudioApp:
                 "Voice & Instrument",
                 [
                     ("Engine → Model", "Engine auto-forces Vocal/Inst role"),
+                    ("◉ Designer", "Synthesize / sculpt / morph new SVS voices"),
                     ("Drop WAV / FLAC", "Zero-shot singer / timbre ref audio"),
                     ("⚡ Guide / ✦ Render", "Test vs chambered Phrase + Seed"),
                     ("Right-Click Text", "Open DAG menu on caption node"),
-                    ("Right-Click #Seed", "Derive / reuse / anchor seed node"),
                     ("Revolver Bar", "Click ♪ Phrase / ◈ Voice / ◉ Take"),
                 ],
-                "voice.create name=Cello engine=stem_synth",
+                "voice.design voice_vocal mode=synth formant=-2.5 grit=0.3",
             )
         if kind == "track":
             return (
@@ -3559,6 +3755,127 @@ class GessoStudioApp:
             "All outputs are live DAG phrases · edit upstream params + ↻ Recompute · or click Thaw.",
             font_size=9.5, mono=True, color=C.from_hex(0x94A3B8),
         )
+        ctx.patch_overlay("modal_popover", ov, z_layer=10)
+
+    def _render_voice_designer_modal(self, ctx: Any, vw: float, vh: float) -> None:
+        """Parametric Voice Sample Synthesizer & Timbre Designer on native `z_layer=10` (`SPEC-021` / `WRK-024`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        ov = self.gesso.ScreenCanvas()
+        C = self.gesso.Color
+
+        cx, _cw = self._content_bounds(vw)
+        mw, mh = 548.0, 444.0
+        mx = max(12.0, min(vw - mw - 12.0, cx + 48.0))
+        my = max(52.0, min(vh - mh - 46.0, 120.0))
+
+        sc.hit_region("vd_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
+
+        ov.rounded_rect(
+            mx, my, mw, mh, corner_radius=9,
+            fill=C(11, 17, 32, 252), border_width=1.4, border_color=C.from_hex(0xA855F7),
+        )
+        ov.text(
+            mx + 14.0, my + 10.0,
+            "◉ Voice Sample Synthesizer & Timbre Designer",
+            font_size=12.5, bold=True, color=C.from_hex(0xC084FC),
+        )
+        nb.button(
+            "btn_close_voice_designer", "×",
+            accent=C.from_hex(0x475569),
+            rect=(mx + mw - 34.0, my + 7.0, 24.0, 22.0),
+            layer=10,
+        )
+        ov.rounded_rect(mx + 10.0, my + 35.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+
+        # 1. Synthesis Mode Tabs
+        nb.segmented_tabs(
+            "vd_mode_tabs",
+            [("synth", "Synth (Invent New)"), ("sculpt", "Sculpt (1 Ref)"), ("morph", "Morph (A ↔ B)")],
+            value=self._vd_mode,
+            rect=(mx + 14.0, my + 43.0, mw - 28.0, 28.0),
+            layer=10,
+        )
+
+        # 2. One-click Character Presets
+        preset_specs = [
+            ("neutral", "Neutral"),
+            ("ethereal", "Ethereal"),
+            ("smoky", "Smoky"),
+            ("basso", "Basso"),
+            ("crisp_pop", "Crisp Pop"),
+            ("androgynous", "Androg."),
+            ("gritty_rock", "Gritty"),
+        ]
+        px_b = mx + 14.0
+        pw_b = (mw - 28.0 - 6.0 * (len(preset_specs) - 1)) / len(preset_specs)
+        for pk, plbl in preset_specs:
+            nb.button(f"btn_vd_preset_{pk}", plbl, accent=C.from_hex(0x334155), rect=(px_b, my + 79.0, pw_b, 24.0), layer=10)
+            px_b += pw_b + 6.0
+
+        # 3. Source Reference Pickers (for `sculpt` and `morph`; scrollable Dropdowns!)
+        y_cur = my + 111.0
+        lib = list_voice_library()
+        lib_opts = [(p, self._trunc(lbl, 196.0, 10.0)) for p, lbl in lib] or [("", "(no clips in models/voices)")]
+        if lib and not any(p == self._vd_source_a for p, _ in lib_opts):
+            self._vd_source_a = lib[0][0]
+        if lib and not any(p == self._vd_source_b for p, _ in lib_opts):
+            self._vd_source_b = lib[min(1, len(lib) - 1)][0]
+
+        if self._vd_mode == "synth":
+            ov.rounded_rect(mx + 14.0, y_cur, mw - 28.0, 32.0, corner_radius=6, fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(0x1E293B))
+            ov.text(
+                mx + 24.0, y_cur + 9.0,
+                "Pure Glottal + 5-Formant Finnish Vowel Synth (a·e·i·o·u·ä·ö) — 0 recordings needed",
+                font_size=10.0, mono=True, color=C.from_hex(0x7DD3FC),
+            )
+            y_cur += 40.0
+        else:
+            half_w = (mw - 36.0) * 0.5
+            nb.dropdown("vd_source_a", "Ref A", lib_opts, value=self._vd_source_a, rect=(mx + 14.0, y_cur, half_w if self._vd_mode == "morph" else (mw - 28.0), 28.0), layer=10)
+            if self._vd_mode == "morph":
+                nb.dropdown("vd_source_b", "Ref B", lib_opts, value=self._vd_source_b, rect=(mx + 22.0 + half_w, y_cur, half_w, 28.0), layer=10)
+            y_cur += 36.0
+
+        ov.rounded_rect(mx + 10.0, y_cur, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+        y_cur += 8.0
+
+        # 4. Two-Column Precision Timbre Sliders (all `layer=10`)
+        col_w = (mw - 40.0) * 0.5
+        col_l = mx + 14.0
+        col_r = mx + 26.0 + col_w
+        sl_h = 46.0
+        nb.slider("vd_formant", "Formant Shift (st)", -6.0, 6.0, value=self._vd_formant, step=0.1, rect=(col_l, y_cur, col_w, sl_h), layer=10)
+        nb.slider("vd_grit", "Grit / Rasp", 0.0, 1.0, value=self._vd_grit, step=0.02, rect=(col_r, y_cur, col_w, sl_h), layer=10)
+        y_cur += sl_h + 6.0
+
+        nb.slider("vd_pitch", "Pitch Bias (st)", -12.0, 12.0, value=self._vd_pitch, step=0.5, rect=(col_l, y_cur, col_w, sl_h), layer=10)
+        nb.slider("vd_bright", "Brightness / Presence", -1.0, 1.0, value=self._vd_bright, step=0.05, rect=(col_r, y_cur, col_w, sl_h), layer=10)
+        y_cur += sl_h + 6.0
+
+        nb.slider("vd_breath", "Breathiness", 0.0, 1.0, value=self._vd_breath, step=0.02, rect=(col_l, y_cur, col_w, sl_h), layer=10)
+        nb.slider("vd_warmth", "Chest Warmth", -1.0, 1.0, value=self._vd_warmth, step=0.05, rect=(col_r, y_cur, col_w, sl_h), layer=10)
+        y_cur += sl_h + 6.0
+
+        if self._vd_mode == "morph":
+            nb.slider("vd_morph", "Morph Blend (A ↔ B)", 0.0, 1.0, value=self._vd_morph, step=0.02, rect=(col_l, y_cur, col_w, sl_h), layer=10)
+        else:
+            nb.slider("vd_vib", "Vibrato Depth (cents)", 0.0, 50.0, value=self._vd_vib, step=1.0, rect=(col_l, y_cur, col_w, sl_h), layer=10)
+        nb.slider("vd_nasal", "Nasality", -1.0, 1.0, value=self._vd_nasal, step=0.05, rect=(col_r, y_cur, col_w, sl_h), layer=10)
+        y_cur += sl_h + 10.0
+
+        ov.rounded_rect(mx + 10.0, y_cur, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+        y_cur += 10.0
+
+        # 5. Synthesize & Bind + Audition Actions
+        nb.button("btn_vd_synth", "✦ Synthesize & Bind to Voice", accent=C.from_hex(0x22C55E), rect=(mx + 14.0, y_cur, 268.0, 30.0), layer=10)
+        nb.button("btn_vd_audition", "▶ Audition Ref", accent=C.from_hex(0x38BDF8), rect=(mx + 290.0, y_cur, 134.0, 30.0), layer=10)
+        nb.button("btn_close_voice_designer_ok", "Done", accent=C.from_hex(0x475569), rect=(mx + 432.0, y_cur, 102.0, 30.0), layer=10)
+
+        voice = self._active_voice()
+        vname = _display_name(voice) if voice else "(no voice)"
+        footer = self._vd_last_info or f"Target Voice: {vname} · 48 kHz dry -1 dBFS WAV stored in DAG"
+        ov.text(mx + 14.0, my + mh - 20.0, self._trunc(footer, mw - 28.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
         ctx.patch_overlay("modal_popover", ov, z_layer=10)
 
     def _render_command_bar(self, ctx: Any, vw: float, vh: float) -> None:
@@ -3984,6 +4301,12 @@ class GessoStudioApp:
 
         new_v_r = (cx + 362.0, 87.0, 76.0, 28.0)
         nb.button("btn_new_voice", "+ Voice", accent=C.from_hex(0x38BDF8), rect=new_v_r)
+        nb.button(
+            "btn_open_voice_designer",
+            "◉ Designer",
+            accent=C.from_hex(0x7C3AED if self.show_voice_designer else 0xA855F7),
+            rect=(cx + 444.0, 87.0, 96.0, 28.0),
+        )
 
         # Right side: Test Guide & Test Render against chambered Phrase + Seed
         seed_node = self._ensure_seed_node()
@@ -4113,10 +4436,13 @@ class GessoStudioApp:
         ref_btn_r = (lx + lw - 92.0, ref_y + 36.0, 68.0, 28.0)
         nb.button("btn_voice_ref_apply", "Apply", accent=C.from_hex(0x0284C7), rect=ref_btn_r)
         sc.text(
-            lx + 24, ref_y + 76,
-            f"Active ref: {Path(ref_path).name}" if ref_path else "Active ref: (none — using default model timbre)",
+            lx + 24, ref_y + 78,
+            self._trunc(f"Active ref: {Path(ref_path).name}" if ref_path else "Active ref: (none — default timbre)", lw - 240.0, 10.5, mono=True),
             font_size=10.5, mono=True, color=C.from_hex(0x22C55E if ref_path else 0x64748B),
         )
+        if ref_path:
+            nb.button("btn_audition_voice_ref", "▶ Audition", accent=C.from_hex(0x22C55E), rect=(lx + lw - 196.0, ref_y + 72.0, 82.0, 26.0))
+        nb.button("btn_open_voice_designer_ref", "◉ Design", accent=C.from_hex(0xA855F7), rect=(lx + lw - 108.0, ref_y + 72.0, 84.0, 26.0))
 
         # Chambered Phrase + Ship-Anchored Test Take Summary at bottom of Left Panel
         tp_y = ref_y + 130.0

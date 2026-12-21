@@ -32,6 +32,7 @@ from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
 from .mixer_dsp import apply_gain_and_pan, evaluate_automation_samples, process_fx_chain
 from .protocol import AudioEngine, GuideSynthEngine, RenderRequest
 from .store import AudioBlobStore
+from .voice_designer import VoiceDesignSpec, synthesize_voice_sample
 
 
 @dataclass(frozen=True)
@@ -679,6 +680,71 @@ class StudioRunner:
             exclude = (derived.id,) if replace_id == src.id else ()
             graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
         return graph.get(derived.id)
+
+    # ------------------------------------------------------------------
+    # Parametric Voice Sample Synthesizer & Timbre Designer (`WRK-024`)
+    # ------------------------------------------------------------------
+
+    def synthesize_voice_reference(
+        self,
+        graph: ProvenanceGraph,
+        voice_id: str | None = None,
+        *,
+        spec: VoiceDesignSpec | Mapping[str, Any],
+        bind_to_voice: bool = True,
+        name: str = "",
+        label: str = "",
+    ) -> RenderExecution:
+        """Synthesize/sculpt/morph a dry 48 kHz voice reference clip, store in DAG, and optionally bind to `voice_id`."""
+        s = VoiceDesignSpec(**{k: v for k, v in spec.items() if k in VoiceDesignSpec.__dataclass_fields__}).validate() if isinstance(spec, Mapping) else spec.validate()
+        params = s.to_params()
+
+        # Optional idempotent reuse if exact recipe already exists in DAG & blob store
+        inputs: dict[str, str] = {}
+        cached = graph.find_derived("voice.synthesize_ref", inputs, output_key="audio", params=params)
+        if cached is not None and self.blob_store.has(str(cached.payload.get("audio_sha256", ""))):
+            ref_node = cached
+            sha = str(cached.payload["audio_sha256"])
+            audio_path = self.blob_store.path_for(sha)
+            cache_hit = True
+        else:
+            audio, sr, metrics = synthesize_voice_sample(s)
+            sha, audio_path = self.blob_store.put_audio(audio, sr)
+            dur_sec = round(float(len(audio)) / float(sr), 4)
+            disp = name or f"Designed Voice ({s.mode}, f{s.formant_shift:+.1f} p{s.pitch_bias:+.1f})"
+            payload = {
+                "audio_sha256": sha,
+                "sample_rate": sr,
+                "duration_sec": Decimal(str(dur_sec)),
+                "section_name": disp,
+                "metrics": metrics,
+            }
+            ref_node = graph.derive(
+                "voice.synthesize_ref",
+                inputs=inputs,
+                kind="realization",
+                payload=payload,
+                output_key="audio",
+                params=params,
+                name=disp,
+                label=label or disp,
+            )
+            cache_hit = False
+
+        if bind_to_voice and voice_id is not None:
+            v_node = graph.get(voice_id)
+            if v_node.kind != "voice":
+                raise TypeError(f"Expected `voice` node, got `{v_node.kind}` ({voice_id})")
+            vp = v_node.payload_copy()
+            vp["timbre_ref_node_id"] = ref_node.id
+            vp["timbre_ref_sha"] = sha
+            vp["reference_audio_path"] = str(audio_path)
+            dp = dict(vp.get("default_params") or {})
+            dp["voice_design"] = params
+            vp["default_params"] = dp
+            graph.update_node(voice_id, payload=vp)
+
+        return RenderExecution(node=ref_node, audio_path=audio_path, cache_hit=cache_hit, warnings=())
 
     # ------------------------------------------------------------------
     # Audio Rendering (Tag Resolution + Pre-GPU Idempotent Caching)
@@ -2100,6 +2166,20 @@ class StudioRunner:
                 times=int(orig.params.get("times", 2)),
                 name=str(node.name or node.payload.get("name", "")),
             )
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "voice.synthesize_ref":
+            audio, sr, metrics = synthesize_voice_sample(orig.params)
+            sha, _ = self.blob_store.put_audio(audio, sr)
+            dur_sec = round(float(len(audio)) / float(sr), 4)
+            payload = {
+                "audio_sha256": sha,
+                "sample_rate": sr,
+                "duration_sec": Decimal(str(dur_sec)),
+                "section_name": str(node.name or node.payload.get("section_name", "Designed Voice")),
+                "metrics": metrics,
+            }
             graph.recompute_stale(node_id, payload)
             return True, ()
 

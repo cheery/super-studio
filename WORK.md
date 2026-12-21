@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-016` complete! Composable procedural phrase algebra (`chords`, `euclidean`, `arpeggiate`, `apply_rhythm`, `merge`, `concat`, `harmonize`, `humanize`, `repeat`) live in DAG & Gesso `ƒ Gen` modal.)*
+*(Queue open — `WRK-024` complete! Parametric Voice Sample Synthesizer & Timbre Designer live in Voice Editor & DAG.)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -29,11 +29,12 @@
 - **Because:** Real composing in `/tmp/oma-biisi` showed that although the DAG makes phrase reuse clean, editing notes inside a phrase still lacks fast everyday musical operations: shifting notes/phrases ±1 octave (e.g., into Baritone or Basso Profundo) or ±1 semitone, marquee/Shift multi-note selection with group drag & copy/paste/duplicate, quick chord/arpeggio entry, and alternate Step Sequencer & Staff notation views over the same canonical `phrase` notes.
 - **Postcondition:** Piano Roll supports ±12 / ±1 transpose buttons & shortcuts, marquee + Shift-click multi-selection with group move & `Ctrl+C`/`Ctrl+V`/`Ctrl+D` copy/paste/duplicate, 1-click chord/arpeggio palette, and toggleable Piano Roll / Step Sequencer / Musical Staff views over the exact same canonical `phrase` node with full Undo/Redo (`node --check`, UI API tests, and `tools/gate.py` 7/7 green).
 
-### WRK-024: Parametric Voice Sample Synthesizer & Timbre Designer (Inventing Non-Existing SVS Voices)
-- **Because:** Zero-shot SVS 2.0 voices currently rely on pre-recorded human reference clips (`models/voices/` or user `.wav`/`.flac` drops), limiting musicians to existing singers; building a dedicated voice-sample synthesizer / latent timbre designer that generates or finely sculpts synthetic dry 4–10 s vocal reference clips (formant shift / vocal tract length, tessitura, breathiness, grit/rasp, brightness/nasality, vibrato, and latent timbre interpolation/morphing between voices) lets musicians invent completely new, non-existing SVS voices with reproducible DAG parameters.
-- **Postcondition:** Parametric `voice_designer` / reference-sample synthesizer node produces deterministic, clean 44.1/48 kHz dry reference clips (and/or sculpted `ZeroShotTimbreEncoder` embeddings) directly from editable DAG sliders (`formant_shift`, `pitch_bias`, `breathiness`, `grit`, `brightness`, `morph_weights`), wired straight into the Voice Editor so invented singers render seamlessly in `finnish_svs` with full provenance and Undo/Redo.
-
 ## Done
+
+### WRK-024: Parametric Voice Sample Synthesizer & Timbre Designer (Inventing Non-Existing SVS Voices)
+- **Because:** Zero-shot SVS 2.0 voices previously relied on pre-recorded human reference clips (`models/voices/` or user `.wav`/`.flac` drops), limiting musicians to existing singers; a parametric voice-sample synthesizer & spectral vocal-tract sculptor lets musicians invent non-existing SVS voices or morph/sculpt existing voices with full DAG provenance.
+- **Spec:** `specs/021-parametric-voice-sample-synthesizer.md`
+- **Postcondition:** Shipped pure-NumPy `engine/voice_designer.py` (`synth` glottal + 5-formant Finnish vowel sweep, `sculpt` orthogonal cepstral formant-warping + pitch bias + breathiness + grit + brightness + nasality + chest warmth, `morph` dual-voice log-spectral vocal-tract blending, 7 character presets, `models/voices/` library discovery), `StudioRunner.synthesize_voice_reference` + `_recompute_single_stale` (`voice.synthesize_ref`), `voice.design` `CommandBus` verb, and Gesso Voice Editor `◉ Designer` `z_layer=10` modal + `▶ Audition Ref`; verified `81 passed` (`tests/test_voice_designer.py` + full suite), visually inspected `voice_designer_modal.png` & `voice_designer_morph.png`, and confirmed `tools/gate.py` 7/7 green.
 
 ### WRK-016: Composable Procedural Phrase Algebra (Chords, Euclidean Rhythms, Arpeggiator, Rhythm-Gating, Harmonizer & Multi-Phrase Merge)
 - **Because:** Hand-drawing repetitive chord voicings, arpeggios, basslines, and rhythmic grooves slows down songwriting, while monolithic generators fight Super Studio's Provenance DAG; modeling procedural generators and combinators as pure composable `phrase` derivations (including `phrase.merge` / `phrase.concat` into one single `phrase` object plus 1-click `Thaw`) lets procedural and handmade phrases compose seamlessly.

@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 024: Ship `WRK-024` Parametric Voice Sample Synthesizer & Timbre Designer (`SPEC-021`) + `BUG-027`
+
+### Decisions
+
+- **DEC-032**: Implement `WRK-024` as a pure-NumPy vocal-tract synthesizer & spectral sculptor (`engine/voice_designer.py`) supporting three modes — **`synth`** (from-scratch Rosenberg/LF glottal harmonic pulse + 5-formant Finnish vowel sweep), **`sculpt`** (independent cepstral formant warping + pitch-compensated tessitura + envelope-tracked breathiness/grit + spectral EQ), and **`morph`** (dual-voice log-spectral vocal-tract envelope blending without double-pitch echo) — stored as content-addressed `voice.synthesize_ref` DAG `realization` nodes bound to `voice` nodes (`specs/021-parametric-voice-sample-synthesizer.md`).
+  - **Why:** Runs in `< 250 ms` offline on CPU with zero `torch`/`scipy` dependency, outputs clean 48 kHz dry `-1 dBFS` (`0.89`) WAVs matching `finnish_svs_v2`'s exact training distribution (`BUG-016`), lets users audition invented voices immediately via Gestate `LiveAudioEngine`, and integrates natively into the DAG with full idempotency and Undo/Redo.
+  - **Rejected:** Requiring GPU/PyTorch neural vocoder inference just to tweak formant/breathiness sliders (slow feedback loop) or mutating reference WAV files in place outside the content-addressed `AudioBlobStore` (breaks provenance).
+  - **Reversibility:** High (every synthesized reference is an ordinary `realization` node bound via `timbre_ref_node_id`; future neural latent timbre blending can sit cleanly alongside `mode="synth|sculpt|morph"`).
+
+### Kaizen
+
+- **Learned:** Separating log-magnitude STFT frames via real cepstral liftering (`lifter_order=34`) makes `formant_shift`, `pitch_bias`, and dual-voice `morph` completely orthogonal in ~40 lines of pure NumPy with zero muddy double-echo artifacts.
+- **Mistakes & mechanism:** (1) `nb.slider(...)` takes `value=` as a keyword-only arg -> caught in 2 s by `tests/test_voice_designer.py`; (2) visual PNG inspection of `voice_designer_modal.png` caught color emoji rendering as a missing-glyph box in DejaVuSans and `"Preset: smoky"` brushing `☰ DAG` in the Topbar -> swapped to bundled glyph `◉` and bounded Topbar status via `self._trunc(..., 48.0)` cleanly.
+- **Next:** Commit `WRK-024` and enjoy composing *"Itse tehty"* — ready to fix any real songwriting wrinkles as they appear!
+
 ## 2026-12-21 — Session 023: Ship Gesso `WRK-023` Native Modal Layering & `WRK-016` Composable Procedural Phrase Algebra (`SPEC-020`)
 
 ### Decisions
@@ -152,18 +167,3 @@
 - **Learned:** (1) Linear streaming via Modal Python SDK (`modal.Volume.from_name(...).read_file(...)`) downloads 315 MB checkpoints cleanly in **21–28 s** with zero chunk corruption (vs. `modal volume get` stalling 13–15+ min on the last 8 MB). (2) Adding `tail_sec` release overhang + smooth half-cosine fades + section-length 12-bar clips completely eliminated section-boundary chops, and passing `routed_buffers` into `_resolve_sidechain_buffers` unlocked vocal-driven sidechain ducking on decoupled `Track × Mixer` arrangements. (3) Total Modal spend across `WRK-005a/b`, `WRK-006 v1+v2`, and `WRK-007-light` was **~$10.90** out of the $30/mo Starter credit — leaving ~$19 untouched while delivering 100% local Super-Instrument 2.0 songs (*Yön Kirkas Kaiku*, *Ruudun Valossa*, *Keinotekoinen Blues* using Henri's own `henri_vocal.wav` baritone!).
 - **Mistakes & mechanism:** Discovered `BUG-015` (`core/kinds.py:_normalize_voice` silently stripped `reference_audio_path` and `StudioRunner._resolve_timbre_ref_path` ignored it) and `BUG-016` (`svs_worker.py` / `stem_worker.py` only attenuated reference clips when `peak > 0.95` instead of peak-normalizing quiet user/studio mic recordings up to the training target `0.89`, muddying zero-shot timbre cloning) -> logged & fixed both in `BUGS.md`, extracted shared `prepare_reference_mono()` in `engine/audio_io.py`, added `test_bug015_*` and `test_bug016_*` (`104 passed`, `tools/gate.py` 7/7 + `--self-test` green), and ear-verified clear re-renders of *Keinotekoinen Blues* and *Ruudun Valossa* on `henri_vocal.wav`.
 - **Next:** Ear-check Henri's two personal 100% Super-Instrument 2.0 songs (*Ruudun Valossa* and *Keinotekoinen Blues*), explore a lightweight `gestate` Flow-Expression-to-CV control-signal bridge (`pitch_dev`, `amp_env`, `brightness`, `breathiness`), and plan `WRK-007-full` (cross-element context conditioning + drums) for next month.
-
-## 2026-12-20 — Session 014: Train 40k `finnish_svs_v1` (78.9M) + 612k Pitch-Expression Predictor, Fix `BUG-014`, Ship Local SVS/SVC Engine & 2-Minute Showcase Generator
-
-### Decisions
-
-- **DEC-018**: Ship three selectable expression modes inside `FinnishSVSEngine` (`engine/svs_engine.py`, `engine/svs_worker.py`) — `humanize` (phoneme-class durations, 62/38 diphthongs, onset scoops, organic vibrato in `engine/svs_planner.py`), `learned` (612k-param `SingingExpressionPredictor` in `engine/svs_expression.py` trained on our 1,129 distilled singing clips in 75 s for ~$0.015), and `svc` (zero-shot voice conversion via `source_vocal_path` + `MMS_FA` + `torchfcpe`) — alongside `tools/generate_svs_showcase.py` for reproducible 2-minute A/B projects (`SVS 2.0` vs. `ACE-Step Stage 5`).
-  - **Why:** Mid-run ear-checks at 5k/10k/15k/20k revealed that while the 78.9M acoustic model locked dry timbre and `96%+` exact pitch, strict MIDI grids sounded mechanically paced; separating expression from the acoustic DiT lets composers pick rule-based humanization, learned singing bends, or their own hummed SVC phrasing on the exact same model weights with zero retraining.
-  - **Rejected:** Retraining the 78.9M acoustic DiT from scratch every time phrasing/rubato rules are tuned (wastes GPU hours and couples musical taste to acoustic weights).
-  - **Reversibility:** High (all three modes are runtime `Voice.default_params` options; `models/finnish_svs_v1.pt` and `models/finnish_svs_expr_v1.pt` are independently swappable).
-
-### Kaizen
-
-- **Learned:** Downloading & ear-checking live 5k/10k/15k/20k checkpoints mid-training caught `BUG-014` (post-coda onsets crushed to 12–23 ms in `svs_planner.py` — fixing it instantly slashed step-15k mean CER from `22.1%` → `12.6%` with zero retraining) and confirmed the full 40k run (`1h 49m` on `L40S`, ~$3.63) reached **`mean_cer = 8.12%`** (`kaunis_yö_alto = 4.0%`, `katkarapu_soprano = 8.96%`, `musta_joulu = 11.39%`, held-out GT timing `0%` CER) and **`96.19%` exact pitch** with **`0.8–2.5 s`** render latency. Ear-checks also confirmed `v1`'s clean dry stems vs. 4B ACE-Step, while identifying a slight "spoken" timbre edge because `v1` trained on 83% speech + 17% synthetic singing and 0% real human singing (`GTSinger`).
-- **Mistakes & mechanism:** Early `svs_planner.py` onset anticipation fell back to a 15 ms stub whenever a syllable followed a coda consonant (`BUG-014`), and `best/model.pt` inside the live container used the pre-fix planner's CER -> added regression test `test_bug014_coda_followed_by_onset_never_crushes_consonants`, verified `step_035000.pt` vs. `step_040000.pt` with the fixed `learned` planner (`8.65%` vs. `8.12%` CER), and downloaded `step_040000.pt` to `./models/finnish_svs_v1.pt` (`16 passed`, `node --check` OK, `tools/gate.py` 7/7 + `--self-test` green).
-- **Next:** Ear-check `step 40,000` FLACs (`./eval_svs_v1_40k_learned/`) and render *"Yön Kirkas Kaiku"* via `tools/generate_svs_showcase.py --render ab --bounce`; optionally run a short `v2` musicality fine-tune (~45 min, ~$1.50) mixing 50% real 48 kHz human singing (`/vol/gtsinger`) + 35% Finnish gold singing + 15% Finnish speech to eliminate the slight spoken edge and close `WRK-006`.
