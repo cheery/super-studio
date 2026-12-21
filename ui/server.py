@@ -42,10 +42,17 @@ from engine.stem_engine import StemSynthEngine
 from engine.stem_planner import STEM_INSTRUMENTS
 from engine.store import AudioBlobStore
 from engine.svs_engine import FinnishSVSEngine, default_svs_search_roots
+from engine.wasm_cartridge import (
+    discover_cartridges,
+    import_sswasm_archive,
+    resolve_cartridge,
+)
+from engine.wasm_synth_engine import WasmSynthEngine
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _SHA_WAV_RE = re.compile(r"^/api/audio/([0-9a-f]{64})\.wav$")
 _VOICE_LIB_AUDIO_RE = re.compile(r"^/api/voice-library/audio/([A-Za-z0-9_.\-]+)$")
+_WASM_MODULE_RE = re.compile(r"^/api/wasm-cartridges/([A-Za-z0-9_.\-]+)/module\.wasm$")
 
 
 def _voice_library_dir() -> Path:
@@ -381,6 +388,7 @@ class StudioApp:
             "acestep": AceStepEngine(),
             "finnish_svs": FinnishSVSEngine(),
             "stem_synth": StemSynthEngine(),
+            "wasm_synth": WasmSynthEngine(),
         }
         if engines:
             eng_map.update(engines)
@@ -478,6 +486,7 @@ class StudioApp:
                 "adapters": adapters,
                 "voice_library": _load_voice_library(),
                 "stem_instruments": list(STEM_INSTRUMENTS),
+                "wasm_cartridges": [c.to_summary_dict() for c in discover_cartridges()],
                 "fx_presets": FX_ROLE_PRESETS,
                 "track_routing": track_routing,
                 "board_channels": board_channels,
@@ -1399,6 +1408,20 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/state":
                     self._send_json(HTTPStatus.OK, app.get_state())
                     return
+                if path == "/api/wasm-cartridges":
+                    self._send_json(HTTPStatus.OK, {"cartridges": [c.to_summary_dict() for c in discover_cartridges()]})
+                    return
+                m_wasm = _WASM_MODULE_RE.match(path)
+                if m_wasm:
+                    cart = resolve_cartridge(m_wasm.group(1))
+                    data = cart.wasm_path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/wasm")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 m_wav = _SHA_WAV_RE.match(path)
                 if m_wav:
                     self._serve_audio(m_wav.group(1))
@@ -1479,6 +1502,27 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
                         "source": "local",
                     }
                     self._send_json(HTTPStatus.CREATED, {"voice": item, "state": app.get_state()})
+                    return
+                if path == "/api/wasm-cartridges/upload":
+                    fn_raw = str(body.get("filename", "")).strip()
+                    b64 = str(body.get("data_base64", "")).strip()
+                    if not fn_raw or not b64:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing filename or data_base64"})
+                        return
+                    if not fn_raw.lower().endswith((".sswasm.zip", ".zip")):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected a .sswasm.zip archive"})
+                        return
+                    raw_bytes = base64.b64decode(b64, validate=True)
+                    if len(raw_bytes) > 16 * 1024 * 1024:
+                        self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Cartridge archive exceeds 16 MB limit"})
+                        return
+                    import tempfile
+
+                    with tempfile.TemporaryDirectory(prefix="ss_wasm_up_") as td:
+                        zpath = Path(td) / Path(fn_raw).name
+                        zpath.write_bytes(raw_bytes)
+                        cart = import_sswasm_archive(zpath)
+                    self._send_json(HTTPStatus.CREATED, {"cartridge": cart.to_summary_dict(), "state": app.get_state()})
                     return
                 if path == "/api/commands/detect-key":
                     self._send_json(HTTPStatus.OK, app.command_detect_key(body))

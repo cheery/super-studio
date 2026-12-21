@@ -20,6 +20,7 @@ from engine.audio_io import ensure_stereo_f32, read_audio_file, write_audio_file
 from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INST_TO_ID, resolve_stem_instrument
+from engine.wasm_cartridge import discover_cartridges, import_sswasm_archive
 from .server import StudioApp
 
 FX_MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -51,7 +52,7 @@ def forced_role_for_engine(engine_id: str, model_ref: str = "") -> str | None:
     eng = engine_id.strip().lower()
     if eng == "finnish_svs":
         return "vocal"
-    if eng == "stem_synth":
+    if eng in ("stem_synth", "wasm_synth"):
         return "instrument"
     if eng == "acestep":
         m = model_ref.strip().lower()
@@ -196,7 +197,7 @@ def _tokenize_raw_kv(line: str) -> list[tuple[str | None, str]]:
             if line[i] == "=" and eq_pos == -1 and i > tok_start:
                 eq_pos = i
             i += 1
-        if eq_pos != -1 and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", line[tok_start:eq_pos]):
+        if eq_pos != -1 and re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", line[tok_start:eq_pos]):
             key = line[tok_start:eq_pos]
             val_parts: list[str] = [line[eq_pos + 1 : i]]
             while i < n and not line[i].isspace():
@@ -822,6 +823,90 @@ class CommandBus:
             canon = format_command("note.add", pid, beat=beat, dur=dur, pitch=pitch, vel=vel)
             return f"Added note pitch={pitch} @ beat {beat:g}", {"index": len(notes) - 1, **res}, True, canon
 
+        if v == "step.toggle":
+            if len(args) < 1:
+                raise ValueError("Usage: step.toggle <phrase_id> pitch=36 beat=0 [dur=0.25] [vel=104] [cycle=true]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            pitch = int(kw.get("pitch", "36"))
+            if not (0 <= pitch <= 127):
+                raise ValueError(f"MIDI pitch must be in 0..127, got {pitch}")
+            beat = round(float(kw.get("beat", "0")), 4)
+            if beat < 0.0:
+                raise ValueError(f"Step beat must be >= 0, got {beat}")
+            dur = round(float(kw.get("dur", "0.25")), 4)
+            if dur <= 0.0:
+                raise ValueError(f"Step duration must be > 0, got {dur}")
+            vel = max(1, min(127, int(kw.get("vel", "104"))))
+            cycle = kw.get("cycle", "true").strip().lower() not in ("0", "false", "no")
+
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            hit_idx = -1
+            for idx_n, n in enumerate(notes):
+                if int(n.get("pitch", -1)) == pitch and abs(float(Decimal(str(n.get("start_beat", 0)))) - beat) < 0.04:
+                    hit_idx = idx_n
+                    break
+
+            action = "added"
+            out_vel = vel
+            if hit_idx >= 0:
+                if not cycle:
+                    notes.pop(hit_idx)
+                    action = "off"
+                    out_vel = 0
+                else:
+                    cur_v = int(notes[hit_idx].get("velocity", 104))
+                    if 80 <= cur_v <= 115:
+                        notes[hit_idx]["velocity"] = 125
+                        action = "accent"
+                        out_vel = 125
+                    elif cur_v > 115:
+                        notes[hit_idx]["velocity"] = 56
+                        action = "ghost"
+                        out_vel = 56
+                    else:
+                        notes.pop(hit_idx)
+                        action = "off"
+                        out_vel = 0
+            else:
+                notes.append({"start_beat": beat, "dur_beats": dur, "pitch": pitch, "velocity": vel})
+                action = "on"
+                out_vel = vel
+
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("step.toggle", pid, pitch=pitch, beat=beat, dur=dur, vel=vel, cycle=cycle)
+            return f"Step p={pitch} @ {beat:g} -> {action}", {"action": action, "velocity": out_vel, "count": len(notes), **res}, True, canon
+
+        if v == "step.clear_row":
+            if len(args) < 1:
+                raise ValueError("Usage: step.clear_row <phrase_id> pitch=36 [bar=0]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            pitch = int(kw.get("pitch", "36"))
+            bar_filter = int(kw["bar"]) if "bar" in kw else None
+            p = phrase.payload_copy()
+            orig_notes = [dict(n) for n in (p.get("notes") or [])]
+            kept: list[dict[str, Any]] = []
+            removed = 0
+            for n in orig_notes:
+                npitch = int(n.get("pitch", -1))
+                nbeat = float(Decimal(str(n.get("start_beat", 0))))
+                in_bar = True if bar_filter is None else (bar_filter * 4.0 - 1e-4 <= nbeat < (bar_filter + 1) * 4.0 - 1e-4)
+                if npitch == pitch and in_bar:
+                    removed += 1
+                else:
+                    kept.append(n)
+            p["notes"] = kept
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("step.clear_row", pid, pitch=pitch, bar=bar_filter)
+            return f"Cleared {removed} step(s) on pitch={pitch}", {"removed": removed, "count": len(kept), **res}, True, canon
+
         if v == "note.move":
             if len(args) < 1:
                 raise ValueError("Usage: note.move <phrase_id> idx=0 beat=1.0 pitch=62")
@@ -1117,6 +1202,24 @@ class CommandBus:
                 vp["model_ref"] = kw["model"].strip()
             if "instrument" in kw:
                 dp["instrument"] = resolve_stem_instrument(kw["instrument"].strip())
+            if "gesture_style" in kw:
+                dp["gesture_style"] = kw["gesture_style"].strip().lower()
+            if "intensity" in kw:
+                dp["intensity"] = max(0.0, min(1.0, round(float(kw["intensity"]), 3)))
+            if "expression" in kw:
+                dp["expression_strength"] = max(0.0, min(2.0, round(float(kw["expression"]), 3)))
+            if kw.get("reset_knobs", "").strip().lower() in ("1", "true", "yes"):
+                dp.pop("knobs", None)
+            knob_updates: dict[str, float] = {}
+            for k_key, k_val in kw.items():
+                if k_key.startswith("knob."):
+                    kid = k_key[len("knob.") :].strip()
+                    if kid:
+                        knob_updates[kid] = round(float(k_val), 4)
+            if knob_updates:
+                knobs_d = dict(dp.get("knobs") or {})
+                knobs_d.update(knob_updates)
+                dp["knobs"] = knobs_d
             if "ref" in kw:
                 vp["reference_audio_path"] = kw["ref"].strip()
             if str(vp.get("engine_id", "")).strip() == "stem_synth":
@@ -1126,21 +1229,48 @@ class CommandBus:
                         dp["instrument"] = resolve_stem_instrument(m_cur)
                     vp["model_ref"] = DEFAULT_STEM_MODEL_REF
                 dp.setdefault("instrument", "piano")
+            elif str(vp.get("engine_id", "")).strip() == "wasm_synth":
+                if not str(vp.get("model_ref", "")).strip():
+                    carts = discover_cartridges()
+                    if carts:
+                        vp["model_ref"] = carts[0].id
             vp["default_params"] = dp
             forced = forced_role_for_engine(str(vp.get("engine_id", "")), str(vp.get("model_ref", "")))
             if forced is not None:
                 vp["role"] = forced
             res = c.update_node(vid, {"payload": vp})
-            canon = format_command(
-                "voice.update",
-                vid,
-                role=vp.get("role") if ("role" in kw or forced is not None) else None,
-                engine=kw.get("engine"),
-                model=vp.get("model_ref") if ("model" in kw or str(vp.get("engine_id", "")) == "stem_synth") else None,
-                instrument=dp.get("instrument") if "instrument" in kw else None,
-                ref=kw.get("ref"),
-            )
+            canon_kw: dict[str, Any] = {
+                "role": vp.get("role") if ("role" in kw or forced is not None) else None,
+                "engine": kw.get("engine"),
+                "model": vp.get("model_ref") if ("model" in kw or str(vp.get("engine_id", "")) in ("stem_synth", "wasm_synth")) else None,
+                "instrument": dp.get("instrument") if "instrument" in kw else None,
+                "gesture_style": dp.get("gesture_style") if "gesture_style" in kw else None,
+                "intensity": dp.get("intensity") if "intensity" in kw else None,
+                "expression": dp.get("expression_strength") if "expression" in kw else None,
+                "ref": kw.get("ref"),
+            }
+            for kid, kval in knob_updates.items():
+                canon_kw[f"knob.{kid}"] = kval
+            canon = format_command("voice.update", vid, **canon_kw)
             return f"Updated voice {voice.name or vid}", res, True, canon
+
+        if v == "wasm.import":
+            if len(args) < 1:
+                raise ValueError("Usage: wasm.import <archive.sswasm.zip> [voice=<voice_id>]")
+            cart = import_sswasm_archive(args[0])
+            res_data: dict[str, Any] = {"cartridge": cart.to_summary_dict()}
+            if kw.get("voice"):
+                vid = self._resolve_node_ref(kw["voice"])
+                voice = g.get(vid)
+                if voice.kind == "voice" and voice.is_editable:
+                    vp = voice.payload_copy()
+                    vp["engine_id"] = "wasm_synth"
+                    vp["model_ref"] = cart.id
+                    vp["role"] = "instrument"
+                    c.update_node(vid, {"payload": vp})
+                    res_data["voice_id"] = vid
+            canon = format_command("wasm.import", args[0], voice=kw.get("voice"))
+            return f"Imported WASM cartridge {cart.name} ({cart.id})", res_data, True, canon
 
         if v == "voice.set_caption":
             if len(args) < 2:

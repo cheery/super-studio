@@ -1,0 +1,324 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency V8 WebAssembly Audio Renderer for Super Studio (`WRK-014` / `SPEC-013`).
+ *
+ * Executes any Gestate-compatible `.wasm` synth module (`render_block(state, out, want, slots)`)
+ * using V8's built-in `WebAssembly.Instance` — identical math & ABI to browser `AudioWorklet`.
+ *
+ * Modes:
+ *   Single-shot: node engine/wasm_worker.mjs /path/to/job.json
+ *   Persistent:  node engine/wasm_worker.mjs --serve   (NDJSON stdin -> stdout)
+ */
+import fs from "node:fs";
+import readline from "node:readline";
+import { performance } from "node:perf_hooks";
+
+const MAX_MEMORY_BYTES = 32 * 1024 * 1024; // 32 MB safety cap
+const MAX_TOTAL_FRAMES = 48000 * 180;      // 3-minute safety cap per clip
+const CLAMP_LIMIT = 4.0;
+
+const HOST_MATH = {
+  exp: Math.exp,
+  log: Math.log,
+  sin: Math.sin,
+  cos: Math.cos,
+  pow: Math.pow,
+  fmax: Math.max,
+  fmin: Math.min,
+  floor: Math.floor,
+  sqrt: Math.sqrt,
+};
+
+// Warm compiled WebAssembly.Module cache keyed by `${wasm_path}:${mtimeMs}:${size}`
+const moduleCache = new Map();
+
+function loadCompiledModule(wasmPath) {
+  const st = fs.statSync(wasmPath);
+  const key = `${wasmPath}:${st.mtimeMs}:${st.size}`;
+  const hit = moduleCache.get(key);
+  if (hit) return { mod: hit, warmHit: true };
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = new WebAssembly.Module(bytes);
+  for (const imp of WebAssembly.Module.imports(mod)) {
+    if (imp.module !== "env" || !(imp.name in HOST_MATH)) {
+      throw new Error(`Unsafe WASM import '${imp.module}.${imp.name}' rejected by sandbox`);
+    }
+  }
+  moduleCache.set(key, mod);
+  return { mod, warmHit: false };
+}
+
+function writeSlot(f64, i64, base, slot, value, slotType) {
+  if (slotType === "Int") {
+    i64[base + slot] = BigInt(Math.round(value));
+  } else {
+    f64[base + slot] = Number(value);
+  }
+}
+
+function writeStereoWavPcm16(outputPath, stereoInterleaved, sampleRate) {
+  const numChannels = 2;
+  const bitsPerSample = 16;
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const byteRate = sampleRate * blockAlign;
+  const numSamples = stereoInterleaved.length;
+  const dataBytes = numSamples * 2;
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + dataBytes, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM (universal stdlib wave + soundfile compatibility)
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(dataBytes, 40);
+
+  const payload = Buffer.allocUnsafe(dataBytes);
+  for (let i = 0; i < numSamples; i++) {
+    const clamped = Math.max(-1.0, Math.min(1.0, stereoInterleaved[i]));
+    const s16 = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+    payload.writeInt16LE(Math.max(-32768, Math.min(32767, s16)), i * 2);
+  }
+  fs.writeFileSync(outputPath, Buffer.concat([header, payload]));
+}
+
+function executeJob(job) {
+  const t0 = performance.now();
+  const wasmPath = String(job.wasm_path);
+  const outputPath = String(job.output_path);
+  const sampleRate = Math.max(8000, Number(job.sample_rate || 48000) | 0);
+  const channels = Number(job.channels || 1) === 2 ? 2 : 1;
+  const stateBytes = Math.max(0, Number(job.state_bytes || 4096) | 0);
+  const slotCount = Math.max(1, Number(job.slot_count || 1) | 0);
+  const blockFrames = Math.max(16, Math.min(1024, Number(job.block_frames || 64) | 0));
+  const totalFrames = Math.max(1, Number(job.total_frames || 0) | 0);
+  const slotTypes = Array.isArray(job.slot_types) ? job.slot_types : new Array(slotCount).fill("Float");
+  const mode = String(job.mode || "monophonic");
+
+  if (totalFrames > MAX_TOTAL_FRAMES) {
+    throw new Error(`total_frames=${totalFrames} exceeds 3-minute safety cap (${MAX_TOTAL_FRAMES})`);
+  }
+
+  const { mod, warmHit } = loadCompiledModule(wasmPath);
+  const inst = new WebAssembly.Instance(mod, { env: HOST_MATH });
+  const ex = inst.exports;
+  if (typeof ex.render_block !== "function" || !ex.memory) {
+    throw new Error("WASM module must export `render_block` and `memory`");
+  }
+
+  const heapBase =
+    ex.__heap_base !== undefined
+      ? typeof ex.__heap_base === "number"
+        ? ex.__heap_base
+        : Number(ex.__heap_base.value)
+      : 65536;
+
+  // Align pointers to 8 bytes (required for Float64Array / BigInt64Array views)
+  const statePtr = (heapBase + 7) & ~7;
+  const outPtr = (statePtr + stateBytes + 7) & ~7;
+  const slotsPtr = (outPtr + 8 * blockFrames * channels + 7) & ~7;
+  const needBytes = slotsPtr + 8 * slotCount + 32;
+
+  if (needBytes > MAX_MEMORY_BYTES) {
+    throw new Error(`WASM required memory (${needBytes} B) exceeds 32 MB safety cap`);
+  }
+  while (ex.memory.buffer.byteLength < needBytes) {
+    const nextBytes = ex.memory.buffer.byteLength + 65536;
+    if (nextBytes > MAX_MEMORY_BYTES) {
+      throw new Error("WASM memory growth exceeded 32 MB safety cap");
+    }
+    ex.memory.grow(1);
+  }
+
+  // Zero state & initial slots
+  new Uint8Array(ex.memory.buffer, statePtr, stateBytes).fill(0);
+  new Uint8Array(ex.memory.buffer, slotsPtr, 8 * slotCount).fill(0);
+
+  // Initialize static/default slots
+  const initSlots = Array.isArray(job.init_slots) ? job.init_slots : [];
+  {
+    const f64 = new Float64Array(ex.memory.buffer);
+    const i64 = new BigInt64Array(ex.memory.buffer);
+    const base = slotsPtr >> 3;
+    for (let s = 0; s < Math.min(slotCount, initSlots.length); s++) {
+      writeSlot(f64, i64, base, s, initSlots[s], slotTypes[s] || "Float");
+    }
+  }
+
+  // Load optional binary f64 slot frames for monophonic continuous gesture rendering
+  let slotFramesF64 = null;
+  let numSlotBlocks = 0;
+  if (job.slot_frames_path) {
+    const raw = fs.readFileSync(String(job.slot_frames_path));
+    const aligned = Buffer.allocUnsafe(raw.byteLength);
+    raw.copy(aligned);
+    slotFramesF64 = new Float64Array(aligned.buffer, aligned.byteOffset, aligned.byteLength / 8);
+    numSlotBlocks = Math.floor(slotFramesF64.length / slotCount);
+  } else if (Array.isArray(job.slot_frames)) {
+    numSlotBlocks = job.slot_frames.length;
+    slotFramesF64 = new Float64Array(numSlotBlocks * slotCount);
+    for (let b = 0; b < numSlotBlocks; b++) {
+      const row = job.slot_frames[b];
+      for (let s = 0; s < slotCount; s++) {
+        slotFramesF64[b * slotCount + s] = Number(row[s] || 0);
+      }
+    }
+  }
+
+  const slotChanges = Array.isArray(job.slot_changes) ? job.slot_changes : [];
+  let changeIdx = 0;
+
+  // Render stereo interleaved f32 output
+  const outStereo = new Float32Array(totalFrames * 2);
+  let nonFiniteCount = 0;
+  let peakAbs = 0.0;
+  let done = 0;
+  let blockIdx = 0;
+
+  while (done < totalFrames) {
+    const want = Math.min(blockFrames, totalFrames - done);
+    const mem = ex.memory.buffer;
+    const f64 = new Float64Array(mem);
+    const i64 = new BigInt64Array(mem);
+    const base = slotsPtr >> 3;
+
+    if (mode === "monophonic" && slotFramesF64 && numSlotBlocks > 0) {
+      const bi = Math.min(blockIdx, numSlotBlocks - 1);
+      const off = bi * slotCount;
+      for (let s = 0; s < slotCount; s++) {
+        writeSlot(f64, i64, base, s, slotFramesF64[off + s], slotTypes[s] || "Float");
+      }
+    }
+
+    while (changeIdx < slotChanges.length && Number(slotChanges[changeIdx][0]) <= done) {
+      const [, slot, val] = slotChanges[changeIdx++];
+      if (slot >= 0 && slot < slotCount) {
+        writeSlot(f64, i64, base, slot, val, slotTypes[slot] || "Float");
+      }
+    }
+
+    ex.render_block(statePtr, outPtr, BigInt(want), slotsPtr);
+
+    const got = new Float64Array(ex.memory.buffer, outPtr, want * channels);
+    if (channels === 1) {
+      for (let i = 0; i < want; i++) {
+        let v = got[i];
+        if (!Number.isFinite(v)) {
+          v = 0.0;
+          nonFiniteCount++;
+        } else if (v > CLAMP_LIMIT) {
+          v = CLAMP_LIMIT;
+          nonFiniteCount++;
+        } else if (v < -CLAMP_LIMIT) {
+          v = -CLAMP_LIMIT;
+          nonFiniteCount++;
+        }
+        const a = Math.abs(v);
+        if (a > peakAbs) peakAbs = a;
+        const idx = (done + i) * 2;
+        outStereo[idx] = v;
+        outStereo[idx + 1] = v;
+      }
+    } else {
+      for (let i = 0; i < want; i++) {
+        let l = got[i * 2];
+        let r = got[i * 2 + 1];
+        if (!Number.isFinite(l)) {
+          l = 0.0;
+          nonFiniteCount++;
+        } else if (l > CLAMP_LIMIT || l < -CLAMP_LIMIT) {
+          l = Math.max(-CLAMP_LIMIT, Math.min(CLAMP_LIMIT, l));
+          nonFiniteCount++;
+        }
+        if (!Number.isFinite(r)) {
+          r = 0.0;
+          nonFiniteCount++;
+        } else if (r > CLAMP_LIMIT || r < -CLAMP_LIMIT) {
+          r = Math.max(-CLAMP_LIMIT, Math.min(CLAMP_LIMIT, r));
+          nonFiniteCount++;
+        }
+        const a = Math.max(Math.abs(l), Math.abs(r));
+        if (a > peakAbs) peakAbs = a;
+        const idx = (done + i) * 2;
+        outStereo[idx] = l;
+        outStereo[idx + 1] = r;
+      }
+    }
+
+    done += want;
+    blockIdx++;
+  }
+
+  // Gentle 15 ms tail fade-out to guarantee click-free clip ends
+  const fadeFrames = Math.min(Math.round(0.015 * sampleRate), Math.floor(totalFrames / 4));
+  if (fadeFrames > 1) {
+    for (let i = 0; i < fadeFrames; i++) {
+      const g = (fadeFrames - 1 - i) / (fadeFrames - 1);
+      const idx = (totalFrames - fadeFrames + i) * 2;
+      outStereo[idx] *= g;
+      outStereo[idx + 1] *= g;
+    }
+  }
+
+  // Gentle peak safety guard if raw WASM output exceeded 0.98
+  if (peakAbs > 0.98) {
+    const sc = 0.98 / peakAbs;
+    for (let i = 0; i < outStereo.length; i++) outStereo[i] *= sc;
+  }
+
+  writeStereoWavPcm16(outputPath, outStereo, sampleRate);
+  const renderMs = performance.now() - t0;
+  return {
+    ok: true,
+    output_path: outputPath,
+    sample_rate: sampleRate,
+    total_frames: totalFrames,
+    peak_abs: Number(peakAbs.toFixed(5)),
+    wasm_nonfinite_samples: nonFiniteCount,
+    render_ms: Number(renderMs.toFixed(2)),
+    warm_hit: warmHit,
+  };
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args[0] === "--serve") {
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const job = JSON.parse(trimmed);
+        if (job && job.cmd === "quit") {
+          process.stdout.write(JSON.stringify({ ok: true, quit: true }) + "\n");
+          break;
+        }
+        const res = executeJob(job);
+        process.stdout.write(JSON.stringify(res) + "\n");
+      } catch (err) {
+        process.stdout.write(
+          JSON.stringify({ ok: false, error: err && err.message ? err.message : String(err) }) + "\n"
+        );
+      }
+    }
+    return;
+  }
+
+  if (args.length < 1) {
+    process.stderr.write("Usage: wasm_worker.mjs <job.json> | --serve\n");
+    process.exit(2);
+  }
+  const job = JSON.parse(fs.readFileSync(args[0], "utf8"));
+  const res = executeJob(job);
+  process.stdout.write(JSON.stringify(res) + "\n");
+}
+
+main().catch((err) => {
+  process.stderr.write((err && err.stack ? err.stack : String(err)) + "\n");
+  process.exit(1);
+});

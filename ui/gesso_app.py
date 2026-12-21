@@ -36,14 +36,17 @@ from typing import Any, Mapping
 import numpy as np
 
 from core import Node
+from core.procedural import SCALE_INTERVALS, parse_key_signature
 from engine.audio_io import ensure_stereo_f32, read_audio_file
 from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
+from engine.gesture_schema import GESTURE_STYLES
 from engine.live_audio import LiveAudioEngine
 from engine.mixer_dsp import FX_ROLE_PRESETS, evaluate_automation_samples
 from engine.protocol import AudioEngine
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
 from engine.voice_designer import VOICE_DESIGNER_PRESETS, list_voice_library
+from engine.wasm_cartridge import WasmCartridge, discover_cartridges
 from .commands import CommandBus, CommandResult, FX_MODULE_DEFAULTS, forced_role_for_engine, format_command
 from .server import StudioApp
 
@@ -229,6 +232,13 @@ class GessoStudioApp:
         self.pr_left_beat: float = 0.0
         self._pr_scroll_accum: float = 0.0
         self._pr_hscroll_drag: bool = False
+        self.phrase_view_mode: str = "piano"  # "piano" | "steps"
+        self.step_lane_mode: str = "auto"     # "auto" | "kit" | "scale"
+        self.step_bar_idx: int = 0
+        self.step_scale_octave: int = 4
+        self._step_grid_rect: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+        self._step_row_h: float = 32.0
+        self._step_col_w: float = 36.0
         self.show_hidden_nodes: bool = False
         self.show_transcript: bool = False
         self.show_help: bool = False
@@ -1281,18 +1291,36 @@ class GessoStudioApp:
         focal = self._focal_node()
         if self.view_mode == "editor" and focal is not None:
             if focal.kind == "phrase":
-                px, py, pw, ph = self._pr_rect
-                grid_x = px + KEY_RAIL_W
-                grid_w = max(40.0, pw - KEY_RAIL_W)
-                hx = grid_x + (beat - self.pr_left_beat) * self.pr_px_per_beat
-                if grid_x <= hx <= grid_x + grid_w:
-                    ov.rounded_rect(
-                        hx - 1.5,
-                        py + PR_HEADER_H,
-                        3.0,
-                        self._pr_grid_h(),
-                        fill=self.gesso.Color.from_hex(0x22D3EE),
-                    )
+                if self.phrase_view_mode == "steps":
+                    gx, gy, gw, gh = self._step_grid_rect
+                    cur_bar = int(beat // 4.0)
+                    if cur_bar == self.step_bar_idx and gw > 16.0:
+                        step_idx = int((beat - cur_bar * 4.0) / 0.25)
+                        if 0 <= step_idx < 16:
+                            cw_step = gw / 16.0
+                            ov.rounded_rect(
+                                gx + step_idx * cw_step + 1.0,
+                                gy,
+                                max(4.0, cw_step - 2.0),
+                                gh,
+                                corner_radius=4.0,
+                                fill=self.gesso.Color(34, 211, 238, 42),
+                                border_width=1.5,
+                                border_color=self.gesso.Color.from_hex(0x22D3EE),
+                            )
+                else:
+                    px, py, pw, ph = self._pr_rect
+                    grid_x = px + KEY_RAIL_W
+                    grid_w = max(40.0, pw - KEY_RAIL_W)
+                    hx = grid_x + (beat - self.pr_left_beat) * self.pr_px_per_beat
+                    if grid_x <= hx <= grid_x + grid_w:
+                        ov.rounded_rect(
+                            hx - 1.5,
+                            py + PR_HEADER_H,
+                            3.0,
+                            self._pr_grid_h(),
+                            fill=self.gesso.Color.from_hex(0x22D3EE),
+                        )
             elif focal.kind == "track":
                 tx, ty, tw, th = self._tr_rect
                 grid_x = tx + TR_LANE_W
@@ -1750,6 +1778,37 @@ class GessoStudioApp:
             self.show_help = False
             self.show_compose = not self.show_compose
 
+        @nb.on_change("phrase_view_tabs")
+        def _on_phrase_view_tabs(ctx: Any) -> None:
+            mode = str(ctx.value("phrase_view_tabs")).strip().lower()
+            if mode in ("piano", "steps"):
+                self.phrase_view_mode = mode
+                self._context_menu = None
+
+        @nb.on_change("step_lane_tabs")
+        def _on_step_lane_tabs(ctx: Any) -> None:
+            lm = str(ctx.value("step_lane_tabs")).strip().lower()
+            if lm in ("kit", "scale"):
+                self.step_lane_mode = lm
+
+        @nb.on_click("btn_step_bar_prev")
+        def _on_step_bar_prev(_ctx: Any) -> None:
+            self.step_bar_idx = max(0, self.step_bar_idx - 1)
+
+        @nb.on_click("btn_step_bar_next")
+        def _on_step_bar_next(_ctx: Any) -> None:
+            p = self._active_phrase()
+            max_bars = max(1, int(math.ceil(float(p.payload.get("length_bars", 4.0))))) if p else 4
+            self.step_bar_idx = min(max_bars - 1, self.step_bar_idx + 1)
+
+        @nb.on_click("btn_step_oct_down")
+        def _on_step_oct_down(_ctx: Any) -> None:
+            self.step_scale_octave = max(2, self.step_scale_octave - 1)
+
+        @nb.on_click("btn_step_oct_up")
+        def _on_step_oct_up(_ctx: Any) -> None:
+            self.step_scale_octave = min(6, self.step_scale_octave + 1)
+
         @nb.on_click("btn_close_compose")
         def _on_close_compose(_ctx: Any) -> None:
             self.show_compose = False
@@ -2071,6 +2130,11 @@ class GessoStudioApp:
                         format_command("voice.update", v.id, engine=eng, model=DEFAULT_STEM_MODEL_REF, instrument=inst),
                         ctx=ctx,
                     )
+                elif eng == "wasm_synth":
+                    carts = discover_cartridges()
+                    cur_m = str(v.payload.get("model_ref", "")).strip()
+                    cart_id = cur_m if any(c.id == cur_m for c in carts) else (carts[0].id if carts else "")
+                    self.run_command(format_command("voice.update", v.id, engine=eng, model=cart_id), ctx=ctx)
                 elif eng == "guide_synth":
                     self.run_command(format_command("voice.update", v.id, engine=eng, model="guide_synth"), ctx=ctx)
                 else:
@@ -2093,6 +2157,59 @@ class GessoStudioApp:
                     format_command("voice.update", v.id, model=DEFAULT_STEM_MODEL_REF, instrument=inst),
                     ctx=ctx,
                 )
+
+        @nb.on_change("voice_wasm_cart_sel")
+        def _on_voice_wasm_cart(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                cid = str(ctx.value("voice_wasm_cart_sel"))
+                self.run_command(format_command("voice.update", v.id, engine="wasm_synth", model=cid), ctx=ctx)
+
+        @nb.on_change("voice_wasm_style_sel")
+        def _on_voice_wasm_style(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                st = str(ctx.value("voice_wasm_style_sel"))
+                self.run_command(format_command("voice.update", v.id, gesture_style=st), ctx=ctx)
+
+        @nb.on_change("voice_wasm_intensity")
+        def _on_voice_wasm_intensity(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                val = round(float(ctx.value("voice_wasm_intensity")), 2)
+                self.run_command(format_command("voice.update", v.id, intensity=val), ctx=ctx, toast=False)
+
+        @nb.on_change("voice_wasm_expr")
+        def _on_voice_wasm_expr(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                val = round(float(ctx.value("voice_wasm_expr")), 2)
+                self.run_command(format_command("voice.update", v.id, expression=val), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_wasm_reset_knobs")
+        def _on_wasm_reset_knobs(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self.run_command(format_command("voice.update", v.id, reset_knobs=True), ctx=ctx)
+
+        for _ki in range(8):
+            def _make_wasm_knob_handler(idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    v = self._active_voice()
+                    if v is None or not v.is_editable:
+                        return
+                    cart = self._active_wasm_cartridge(v)
+                    if cart is None or idx >= len(cart.knobs):
+                        return
+                    kdef = cart.knobs[idx]
+                    val = round(float(ctx.value(f"voice_wasm_knob_{idx}")), 3)
+                    self.run_command(
+                        format_command("voice.update", v.id, **{f"knob.{kdef.id}": val}),
+                        ctx=ctx,
+                        toast=False,
+                    )
+                return _h
+            nb.on_change(f"voice_wasm_knob_{_ki}")(_make_wasm_knob_handler(_ki))
 
         @nb.on_change("voice_caption_area")
         def _on_voice_caption(ctx: Any, ev: dict[str, Any]) -> None:
@@ -2566,6 +2683,10 @@ class GessoStudioApp:
             first_path = str(paths[0])
             focal = self._focal_node()
             target_voice = focal if (focal is not None and focal.kind == "voice") else self._active_voice()
+            if first_path.lower().endswith((".sswasm.zip", ".zip")):
+                v_arg = target_voice.id if (target_voice is not None and target_voice.is_editable) else None
+                self.run_command(format_command("wasm.import", first_path, voice=v_arg), ctx=ctx)
+                return
             if target_voice is not None and target_voice.is_editable:
                 self._voice_ref_buf = first_path
                 self._voice_ref_node_id = target_voice.id
@@ -2855,6 +2976,72 @@ class GessoStudioApp:
                     self.run_command(format_command("mixer.set_send", ch_id, send_id=send_id, level=lvl), ctx=ctx, toast=False)
                 return
 
+            if rid == "step_grid":
+                self._context_menu = None
+                loc = ev.get("local")
+                phrase = self._active_phrase()
+                voice = self._active_voice()
+                if not isinstance(loc, list) or len(loc) < 2 or phrase is None:
+                    return
+                lanes = self._step_sequencer_lanes(phrase, voice)
+                if not lanes:
+                    return
+                lx, ly = float(loc[0]), float(loc[1])
+                col_w = max(8.0, self._step_col_w)
+                row_h = max(8.0, self._step_row_h)
+                step_idx = int(lx // col_w)
+                row_idx = int(ly // row_h)
+                if not (0 <= step_idx < 16 and 0 <= row_idx < len(lanes)):
+                    return
+                pitch = int(lanes[row_idx][0])
+                beat = round(self.step_bar_idx * 4.0 + step_idx * 0.25, 4)
+                if not phrase.is_editable:
+                    self.toast = "Derived phrase is read-only — click Thaw first"
+                    return
+                if btn == "right":
+                    self.run_command(format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, cycle=False), ctx=ctx, toast=False)
+                elif btn == "left":
+                    def_vel = 114 if (step_idx % 4 == 0) else 104
+                    res = self.run_command(
+                        format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, dur=0.25, vel=def_vel, cycle=True),
+                        ctx=ctx,
+                        toast=False,
+                    )
+                    if res.ok and res.data.get("action") != "off" and self.audio is not None:
+                        v_aud = max(0.25, min(1.0, float(res.data.get("velocity", 104)) / 127.0))
+                        self.audio.audition_note(pitch, velocity=v_aud, duration_sec=0.22)
+                return
+
+            if rid.startswith("step_row:"):
+                self._context_menu = None
+                phrase = self._active_phrase()
+                voice = self._active_voice()
+                lanes = self._step_sequencer_lanes(phrase, voice)
+                try:
+                    ridx = int(rid.split(":", 1)[1])
+                except ValueError:
+                    return
+                if 0 <= ridx < len(lanes) and btn == "left" and self.audio is not None:
+                    self.audio.audition_note(int(lanes[ridx][0]), velocity=0.88, duration_sec=0.28)
+                return
+
+            if rid.startswith("step_clear:"):
+                self._context_menu = None
+                phrase = self._active_phrase()
+                voice = self._active_voice()
+                lanes = self._step_sequencer_lanes(phrase, voice)
+                try:
+                    ridx = int(rid.split(":", 1)[1])
+                except ValueError:
+                    return
+                if phrase is not None and phrase.is_editable and 0 <= ridx < len(lanes) and btn == "left":
+                    self.run_command(
+                        format_command("step.clear_row", phrase.id, pitch=int(lanes[ridx][0]), bar=self.step_bar_idx),
+                        ctx=ctx,
+                        toast=False,
+                    )
+                return
+
             if rid != "piano_roll":
                 self._context_menu = None
                 return
@@ -3103,6 +3290,72 @@ class GessoStudioApp:
                     delta_h = -dx if abs(dx) > 1e-6 else -dy
                     self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
                 return
+            if rid == "step_grid":
+                self._context_menu = None
+                loc = ev.get("local")
+                phrase = self._active_phrase()
+                voice = self._active_voice()
+                if not isinstance(loc, list) or len(loc) < 2 or phrase is None:
+                    return
+                lanes = self._step_sequencer_lanes(phrase, voice)
+                if not lanes:
+                    return
+                lx, ly = float(loc[0]), float(loc[1])
+                col_w = max(8.0, self._step_col_w)
+                row_h = max(8.0, self._step_row_h)
+                step_idx = int(lx // col_w)
+                row_idx = int(ly // row_h)
+                if not (0 <= step_idx < 16 and 0 <= row_idx < len(lanes)):
+                    return
+                pitch = int(lanes[row_idx][0])
+                beat = round(self.step_bar_idx * 4.0 + step_idx * 0.25, 4)
+                if not phrase.is_editable:
+                    self.toast = "Derived phrase is read-only — click Thaw first"
+                    return
+                if btn == "right":
+                    self.run_command(format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, cycle=False), ctx=ctx, toast=False)
+                elif btn == "left":
+                    def_vel = 114 if (step_idx % 4 == 0) else 104
+                    res = self.run_command(
+                        format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, dur=0.25, vel=def_vel, cycle=True),
+                        ctx=ctx,
+                        toast=False,
+                    )
+                    if res.ok and res.data.get("action") != "off" and self.audio is not None:
+                        v_aud = max(0.25, min(1.0, float(res.data.get("velocity", 104)) / 127.0))
+                        self.audio.audition_note(pitch, velocity=v_aud, duration_sec=0.22)
+                return
+
+            if rid.startswith("step_row:"):
+                self._context_menu = None
+                phrase = self._active_phrase()
+                voice = self._active_voice()
+                lanes = self._step_sequencer_lanes(phrase, voice)
+                try:
+                    ridx = int(rid.split(":", 1)[1])
+                except ValueError:
+                    return
+                if 0 <= ridx < len(lanes) and btn == "left" and self.audio is not None:
+                    self.audio.audition_note(int(lanes[ridx][0]), velocity=0.88, duration_sec=0.28)
+                return
+
+            if rid.startswith("step_clear:"):
+                self._context_menu = None
+                phrase = self._active_phrase()
+                voice = self._active_voice()
+                lanes = self._step_sequencer_lanes(phrase, voice)
+                try:
+                    ridx = int(rid.split(":", 1)[1])
+                except ValueError:
+                    return
+                if phrase is not None and phrase.is_editable and 0 <= ridx < len(lanes) and btn == "left":
+                    self.run_command(
+                        format_command("step.clear_row", phrase.id, pitch=int(lanes[ridx][0]), bar=self.step_bar_idx),
+                        ctx=ctx,
+                        toast=False,
+                    )
+                return
+
             if rid != "piano_roll":
                 return
             mods = ev.get("modifiers") or {}
@@ -4269,6 +4522,14 @@ class GessoStudioApp:
         else:
             self._render_generic_node_editor(ctx, vw, vh, focal)
 
+    def _active_wasm_cartridge(self, voice: Node) -> WasmCartridge | None:
+        mref = str(voice.payload.get("model_ref", "")).strip()
+        carts = discover_cartridges()
+        for c in carts:
+            if c.id == mref:
+                return c
+        return carts[0] if carts else None
+
     def _voice_caption_text(self, voice: Node) -> str:
         cid = voice.payload.get("caption_node_id")
         if cid and str(cid) in self.controller.graph:
@@ -4363,6 +4624,7 @@ class GessoStudioApp:
             [
                 ("finnish_svs", "Finnish SVS 2.0 (78.9M)"),
                 ("stem_synth", "Stem Synth v1 (58.5M)"),
+                ("wasm_synth", "WASM Synth Cartridge (Gestate)"),
                 ("acestep", "ACE-Step 1.5 Dual-LoRA"),
                 ("guide_synth", "Guide Synth (Instant)"),
             ],
@@ -4370,7 +4632,8 @@ class GessoStudioApp:
             rect=eng_r,
         )
 
-        # 2. Instrument (for Stem Synth) or Model (for SVS / ACE-Step / Guide)
+        # 2. Instrument (Stem Synth) | Cartridge (WASM Synth) | Model (SVS / ACE-Step / Guide)
+        active_cart: WasmCartridge | None = None
         if eng == "stem_synth":
             sc.text(lx + 14, ly + 86, "Instrument", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
             cur_inst = resolve_stem_instrument(
@@ -4385,6 +4648,19 @@ class GessoStudioApp:
                 inst_r[0] + inst_r[2] + 10.0, ly + 88,
                 f"{DEFAULT_STEM_MODEL_REF}.pt",
                 font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+            )
+        elif eng == "wasm_synth":
+            sc.text(lx + 14, ly + 86, "Cartridge", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
+            carts = discover_cartridges()
+            active_cart = self._active_wasm_cartridge(voice)
+            cart_opts = [(c.id, f"{c.name} ({c.wasm_path.stat().st_size / 1024.0:.0f} KB)") for c in carts]
+            if not cart_opts:
+                cart_opts = [("", "(No cartridges in models/wasm/)")]
+            cart_r = (lx + 110.0, ly + 80.0, min(320.0, lw - 126.0), 28.0)
+            nb.dropdown(
+                "voice_wasm_cart_sel", "", cart_opts,
+                value=active_cart.id if active_cart is not None else "",
+                rect=cart_r,
             )
         else:
             sc.text(lx + 14, ly + 86, "Model", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
@@ -4424,25 +4700,61 @@ class GessoStudioApp:
         else:
             nb.segmented_tabs("voice_role_tabs", [("vocal", "Vocal"), ("instrument", "Instrument")], value=role, rect=role_r)
 
-        # Reference Audio Drop Zone (`file_drop` enabled!)
+        # Reference Audio Drop Zone (or WASM Gesture & Cartridge Info Panel!)
         ref_y = ly + 168.0
-        sc.rounded_rect(
-            lx + 14, ref_y, lw - 28, 114.0, corner_radius=7,
-            fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x38BDF8 if ref_path else 0x334155),
-        )
-        sc.text(lx + 24, ref_y + 10, "Zero-Shot Timbre Reference Audio (Drop .WAV / .FLAC anywhere)", font_size=11.0, bold=True, color=C.from_hex(0x38BDF8))
-        ref_in_r = (lx + 24.0, ref_y + 36.0, lw - 122.0, 28.0)
-        nb.text_input("voice_ref_input", "", value=self._voice_ref_buf, placeholder="/path/to/singer_or_instrument.wav", rect=ref_in_r)
-        ref_btn_r = (lx + lw - 92.0, ref_y + 36.0, 68.0, 28.0)
-        nb.button("btn_voice_ref_apply", "Apply", accent=C.from_hex(0x0284C7), rect=ref_btn_r)
-        sc.text(
-            lx + 24, ref_y + 78,
-            self._trunc(f"Active ref: {Path(ref_path).name}" if ref_path else "Active ref: (none — default timbre)", lw - 240.0, 10.5, mono=True),
-            font_size=10.5, mono=True, color=C.from_hex(0x22C55E if ref_path else 0x64748B),
-        )
-        if ref_path:
-            nb.button("btn_audition_voice_ref", "▶ Audition", accent=C.from_hex(0x22C55E), rect=(lx + lw - 196.0, ref_y + 72.0, 82.0, 26.0))
-        nb.button("btn_open_voice_designer_ref", "◉ Design", accent=C.from_hex(0xA855F7), rect=(lx + lw - 108.0, ref_y + 72.0, 84.0, 26.0))
+        if eng == "wasm_synth":
+            sc.rounded_rect(
+                lx + 14, ref_y, lw - 28, 114.0, corner_radius=7,
+                fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x22C55E if active_cart else 0x334155),
+            )
+            if active_cart is not None and active_cart.polyphony_mode == "monophonic":
+                sc.text(lx + 24, ref_y + 10, "Neural Gesture Controller · Expressive Performance", font_size=11.0, bold=True, color=C.from_hex(0x38BDF8))
+                cur_style = str(dp.get("gesture_style") or active_cart.default_gesture_style)
+                style_opts = [(s, s.replace("_", " ").title()) for s in GESTURE_STYLES]
+                sc.text(lx + 24, ref_y + 42, "Style", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+                nb.dropdown("voice_wasm_style_sel", "", style_opts, value=cur_style, rect=(lx + 74.0, ref_y + 36.0, 168.0, 26.0))
+                cur_int = float(dp.get("intensity", 0.72))
+                cur_exp = float(dp.get("expression_strength", 1.0))
+                sl_w = max(120.0, (lw - 64.0) * 0.46)
+                nb.slider("voice_wasm_intensity", "Intensity", 0.0, 1.0, value=cur_int, rect=(lx + 24.0, ref_y + 70.0, sl_w, 34.0))
+                ex_x = lx + 36.0 + sl_w
+                nb.slider("voice_wasm_expr", "Expression", 0.0, 1.5, value=cur_exp, rect=(ex_x, ref_y + 70.0, max(110.0, lw - (ex_x - lx) - 24.0), 34.0))
+            elif active_cart is not None:
+                n_v = sum(len(rows) for rows in active_cart.polyphony_banks.values())
+                sc.text(lx + 24, ref_y + 10, f"WASM Cartridge · {active_cart.name}", font_size=11.0, bold=True, color=C.from_hex(0x22C55E))
+                sc.text(
+                    lx + 24, ref_y + 36,
+                    f"ABI: {active_cart.abi} · {n_v}-Voice Bank · {active_cart.sample_rate // 1000} kHz · {len(active_cart.knobs)} Knobs",
+                    font_size=10.5, mono=True, color=C.from_hex(0xCBD5E1),
+                )
+                if active_cart.drum_map:
+                    dm_str = ", ".join(f"{k}:{v}" for k, v in list(sorted(active_cart.drum_map.items()))[:6])
+                    sc.text(lx + 24, ref_y + 60, self._trunc(f"GM Kit: {dm_str}", lw - 52.0, 10.0, mono=True), font_size=10.0, mono=True, color=C.from_hex(0xFBBF24))
+                sc.text(
+                    lx + 24, ref_y + 84,
+                    f"SHA: {active_cart.wasm_sha256[:12]} · Drop .sswasm.zip anywhere to import",
+                    font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+                )
+            else:
+                sc.text(lx + 24, ref_y + 14, "No WASM cartridges found — drop a .sswasm.zip archive anywhere", font_size=11.0, color=C.from_hex(0x94A3B8))
+        else:
+            sc.rounded_rect(
+                lx + 14, ref_y, lw - 28, 114.0, corner_radius=7,
+                fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x38BDF8 if ref_path else 0x334155),
+            )
+            sc.text(lx + 24, ref_y + 10, "Zero-Shot Timbre Reference Audio (Drop .WAV / .FLAC anywhere)", font_size=11.0, bold=True, color=C.from_hex(0x38BDF8))
+            ref_in_r = (lx + 24.0, ref_y + 36.0, lw - 122.0, 28.0)
+            nb.text_input("voice_ref_input", "", value=self._voice_ref_buf, placeholder="/path/to/singer_or_instrument.wav", rect=ref_in_r)
+            ref_btn_r = (lx + lw - 92.0, ref_y + 36.0, 68.0, 28.0)
+            nb.button("btn_voice_ref_apply", "Apply", accent=C.from_hex(0x0284C7), rect=ref_btn_r)
+            sc.text(
+                lx + 24, ref_y + 78,
+                self._trunc(f"Active ref: {Path(ref_path).name}" if ref_path else "Active ref: (none — default timbre)", lw - 240.0, 10.5, mono=True),
+                font_size=10.5, mono=True, color=C.from_hex(0x22C55E if ref_path else 0x64748B),
+            )
+            if ref_path:
+                nb.button("btn_audition_voice_ref", "▶ Audition", accent=C.from_hex(0x22C55E), rect=(lx + lw - 196.0, ref_y + 72.0, 82.0, 26.0))
+            nb.button("btn_open_voice_designer_ref", "◉ Design", accent=C.from_hex(0xA855F7), rect=(lx + lw - 108.0, ref_y + 72.0, 84.0, 26.0))
 
         # Chambered Phrase + Ship-Anchored Test Take Summary at bottom of Left Panel
         tp_y = ref_y + 130.0
@@ -4474,31 +4786,67 @@ class GessoStudioApp:
         ep_r = (lx + lw - 110.0, tp_y + 32.0, 86.0, 28.0)
         nb.button("btn_voice_edit_phrase", "♪ Phrase", accent=C.from_hex(0x475569), rect=ep_r)
 
-        # Right Panel: Live Caption Editor (bound to upstream `caption_node_id`!)
+        # Right Panel: Dynamic WASM Cartridge Knobs (when `wasm_synth`) OR Live Caption Editor
         rx = lx + lw + 12.0
         rw = max(260.0, vw - rx - 12.0)
         sc.rounded_rect(
             rx, ly, rw, lh, corner_radius=8,
             fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
         )
-        cap_nid = voice.payload.get("caption_node_id")
-        cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id
-        sc.text(rx + 14, ly + 12, "Timbre / Performance Caption", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
-        # BUG-022 fix: cover BOTH header AND caption TextArea so right-click works anywhere inside the box!
-        sc.hit_region(f"node:{cap_target}", rx, ly, rw, lh, capture_drag=False)
-        sc.text(
-            rx + 14, ly + 32,
-            f"Node: {cap_nid} (right-click header for DAG menu)" if cap_nid else "Inline voice caption",
-            font_size=10.0, mono=True, color=C.from_hex(0x64748B),
-        )
-        cap_r = (rx + 12.0, ly + 52.0, rw - 24.0, max(160.0, lh - 120.0))
-        nb.text_area(
-            "voice_caption_area",
-            "",
-            value=self._voice_caption_text(voice),
-            placeholder="Describe timbre, mic placement, and style...",
-            rect=cap_r,
-        )
+        if eng == "wasm_synth" and active_cart is not None:
+            sc.text(rx + 14, ly + 12, f"Cartridge Knobs · {active_cart.id}", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
+            nb.button("btn_wasm_reset_knobs", "Reset", accent=C.from_hex(0x475569), rect=(rx + rw - 68.0, ly + 8.0, 56.0, 24.0))
+            sc.text(
+                rx + 14, ly + 32,
+                f"Author: {active_cart.author} · v{active_cart.version} · Sandboxed V8 WASM",
+                font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+            )
+            cur_knobs = dict(dp.get("knobs") or {})
+            ky = ly + 56.0
+            if not active_cart.knobs:
+                sc.text(rx + 14, ky + 6, "This cartridge declares no user knobs.", font_size=11.0, color=C.from_hex(0x94A3B8))
+            for kidx, kdef in enumerate(active_cart.knobs[:8]):
+                kval = float(cur_knobs.get(kdef.id, kdef.default))
+                nb.slider(
+                    f"voice_wasm_knob_{kidx}",
+                    self._trunc(kdef.label, rw - 92.0, 11.0),
+                    float(kdef.min_val),
+                    float(kdef.max_val),
+                    value=kval,
+                    rect=(rx + 14.0, ky, rw - 28.0, 36.0),
+                )
+                ky += 44.0
+            if active_cart.gesture_bindings:
+                ky += 6.0
+                sc.text(rx + 14, ky, "Bound Gesture Channels:", font_size=10.5, bold=True, color=C.from_hex(0x94A3B8))
+                ky += 16.0
+                for b in active_cart.gesture_bindings[:7]:
+                    tag = " (opt)" if b.optional else ""
+                    sc.text(
+                        rx + 18, ky,
+                        self._trunc(f"slot {b.slot} <- {b.source}{tag}", rw - 32.0, 9.8, mono=True),
+                        font_size=9.8, mono=True, color=C.from_hex(0x64748B if b.optional else 0x7DD3FC),
+                    )
+                    ky += 14.0
+        else:
+            cap_nid = voice.payload.get("caption_node_id")
+            cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id
+            sc.text(rx + 14, ly + 12, "Timbre / Performance Caption", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
+            # BUG-022 fix: cover BOTH header AND caption TextArea so right-click works anywhere inside the box!
+            sc.hit_region(f"node:{cap_target}", rx, ly, rw, lh, capture_drag=False)
+            sc.text(
+                rx + 14, ly + 32,
+                f"Node: {cap_nid} (right-click header for DAG menu)" if cap_nid else "Inline voice caption",
+                font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+            )
+            cap_r = (rx + 12.0, ly + 52.0, rw - 24.0, max(160.0, lh - 120.0))
+            nb.text_area(
+                "voice_caption_area",
+                "",
+                value=self._voice_caption_text(voice),
+                placeholder="Describe timbre, mic placement, and style...",
+                rect=cap_r,
+            )
 
     def _render_realization_editor(self, ctx: Any, vw: float, vh: float, real: Node) -> None:
         """Kind Editor for `realization` (Take) nodes (`SPEC-016` §2)."""
@@ -5523,6 +5871,356 @@ class GessoStudioApp:
                 sc.hit_region(f"crumb:{un.id}", *rr, capture_drag=False, cursor="pointer")
                 y += 34.0
 
+    def _resolve_step_lane_mode(self, phrase: Node | None, voice: Node | None) -> str:
+        if self.step_lane_mode in ("kit", "scale"):
+            return self.step_lane_mode
+        if voice is not None and str(voice.payload.get("engine_id", "")) == "wasm_synth":
+            cart = self._active_wasm_cartridge(voice)
+            if cart is not None and cart.drum_map:
+                return "kit"
+        if phrase is not None:
+            notes = list(phrase.payload.get("notes") or ())
+            if notes:
+                drum_hits = sum(1 for n in notes if 35 <= int(n.get("pitch", 60)) <= 54)
+                if drum_hits * 2 >= len(notes):
+                    return "kit"
+        return "scale"
+
+    def _step_sequencer_lanes(self, phrase: Node | None, voice: Node | None) -> list[tuple[int, str, int]]:
+        """Return 8 `(midi_pitch, label, accent_hex)` lanes top-to-bottom for the Step Sequencer."""
+        mode = self._resolve_step_lane_mode(phrase, voice)
+        if mode == "kit":
+            dm: dict[int, str] = {}
+            if voice is not None and str(voice.payload.get("engine_id", "")) == "wasm_synth":
+                cart = self._active_wasm_cartridge(voice)
+                if cart is not None:
+                    dm = cart.drum_map
+            base_kit = [
+                (49, "Crash", 0xF59E0B),
+                (46, "Open Hat", 0xFBBF24),
+                (42, "Closed Hat", 0xFDE047),
+                (45, "Mid Tom", 0x38BDF8),
+                (39, "Clap", 0xEC4899),
+                (37, "Rim", 0xA855F7),
+                (38, "Snare", 0xF97316),
+                (36, "Kick", 0xEF4444),
+            ]
+            return [(p, dm.get(p, lbl), col) for p, lbl, col in base_kit]
+
+        key_str = self._get_key()
+        try:
+            root_pc, mode_name = parse_key_signature(key_str)
+        except Exception:
+            root_pc, mode_name = 0, "major"
+        ivs = SCALE_INTERVALS.get(mode_name, SCALE_INTERVALS["major"])
+        base_midi = 12 * (self.step_scale_octave + 1) + root_pc
+        pitches = [min(108, max(24, base_midi + iv)) for iv in ivs] + [min(108, max(24, base_midi + 12))]
+        palette = [0x38BDF8, 0x0EA5E9, 0x818CF8, 0xA855F7, 0x22C55E, 0x14B8A6, 0xF59E0B, 0x38BDF8]
+        lanes = [(p, f"{midi_name(p)}", palette[i % len(palette)]) for i, p in enumerate(pitches)]
+        lanes.reverse()  # Highest pitch on top, matching Piano Roll
+        return lanes
+
+    def _render_step_sequencer_body(
+        self,
+        ctx: Any,
+        px: float,
+        py: float,
+        pw: float,
+        ph: float,
+        phrase: Node | None,
+        voice: Node | None,
+        notes: list[dict[str, Any]],
+        length_bars: float,
+    ) -> None:
+        """Render the 16-step pad matrix over canonical `phrase` notes (`SPEC-022` / `WRK-015`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+
+        max_bars = max(1, int(math.ceil(length_bars)))
+        self.step_bar_idx = max(0, min(max_bars - 1, self.step_bar_idx))
+        eff_mode = self._resolve_step_lane_mode(phrase, voice)
+        lanes = self._step_sequencer_lanes(phrase, voice)
+
+        # Header controls for Steps view
+        nb.segmented_tabs(
+            "step_lane_tabs",
+            [("kit", "Kit"), ("scale", "Scale")],
+            value=eff_mode,
+            rect=(px + pw - 318.0, py + 3.0, 96.0, 22.0),
+        )
+        if eff_mode == "scale":
+            nb.button("btn_step_oct_down", "-8", accent=C.from_hex(0x475569), rect=(px + pw - 216.0, py + 3.0, 26.0, 22.0))
+            nb.button("btn_step_oct_up", "+8", accent=C.from_hex(0x475569), rect=(px + pw - 186.0, py + 3.0, 26.0, 22.0))
+        nb.button("btn_step_bar_prev", "<", accent=C.from_hex(0x334155), rect=(px + pw - 152.0, py + 3.0, 22.0, 22.0))
+        sc.text(
+            px + pw - 126.0, py + 8.0,
+            f"B{self.step_bar_idx + 1}/{max_bars}",
+            font_size=10.5, mono=True, bold=True, color=C.from_hex(0x38BDF8),
+        )
+        nb.button("btn_step_bar_next", ">", accent=C.from_hex(0x334155), rect=(px + pw - 86.0, py + 3.0, 22.0, 22.0))
+        nb.button("btn_pr_bars_dec", "−b", accent=C.from_hex(0x334155), rect=(px + pw - 58.0, py + 3.0, 25.0, 22.0))
+        nb.button("btn_pr_bars_inc", "+b", accent=C.from_hex(0x334155), rect=(px + pw - 30.0, py + 3.0, 25.0, 22.0))
+
+        # Grid geometry
+        rail_w = 118.0
+        col_hdr_h = 20.0
+        footer_h = 20.0
+        gx = px + rail_w
+        gy = py + PR_HEADER_H + col_hdr_h
+        gw = max(160.0, pw - rail_w - 8.0)
+        gh = max(140.0, ph - PR_HEADER_H - col_hdr_h - footer_h - 4.0)
+        n_rows = max(1, len(lanes))
+        col_w = gw / 16.0
+        row_h = gh / n_rows
+        self._step_grid_rect = (gx, gy, gw, gh)
+        self._step_col_w = col_w
+        self._step_row_h = row_h
+
+        # Index active notes in the current bar by `(pitch, step_idx)` -> velocity
+        bar_start = self.step_bar_idx * 4.0
+        active_cells: dict[tuple[int, int], int] = {}
+        for nt in notes:
+            st = float(nt.get("start_beat", 0.0))
+            if bar_start - 0.04 <= st < bar_start + 4.0 - 0.04:
+                s_idx = int(round((st - bar_start) / 0.25))
+                if 0 <= s_idx < 16:
+                    p_int = int(nt.get("pitch", 60))
+                    v_int = int(nt.get("velocity", 104))
+                    active_cells[(p_int, s_idx)] = max(active_cells.get((p_int, s_idx), 0), v_int)
+
+        # Column header numbers (`1 · · · 2 · · · 3 · · · 4 · · ·`)
+        sc.rounded_rect(px + 1, py + PR_HEADER_H, pw - 2, col_hdr_h, fill=C.from_hex(0x0D1526))
+        sc.text(px + 10, py + PR_HEADER_H + 4, "KIT PIECE" if eff_mode == "kit" else f"SCALE ({self._get_key()})", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
+        for s_i in range(16):
+            cx_s = gx + s_i * col_w
+            is_beat = (s_i % 4 == 0)
+            lbl_s = str(s_i // 4 + 1) if is_beat else "·"
+            sc.text(
+                cx_s + col_w * 0.38, py + PR_HEADER_H + 4,
+                lbl_s, font_size=10.0, mono=True, bold=is_beat,
+                color=C.from_hex(0xE2E8F0 if is_beat else 0x475569),
+            )
+
+        # Rows & 16 Step Pads
+        for r_idx, (pitch, label, accent_hex) in enumerate(lanes):
+            ry = gy + r_idx * row_h
+            sc.rounded_rect(
+                px + 4.0, ry + 2.0, rail_w - 8.0, max(12.0, row_h - 4.0), corner_radius=4.0,
+                fill=C.from_hex(0x111B2E), border_width=1.0, border_color=C.from_hex(0x1E293B),
+            )
+            sc.rounded_rect(px + 6.0, ry + 5.0, 4.0, max(6.0, row_h - 10.0), corner_radius=2.0, fill=C.from_hex(accent_hex))
+            sc.text(
+                px + 14.0, ry + max(4.0, (row_h - 12.0) * 0.5),
+                self._trunc(label, rail_w - 40.0, 10.5),
+                font_size=10.5, bold=True, color=C.from_hex(0xE2E8F0),
+            )
+            sc.hit_region(f"step_row:{r_idx}", px + 4.0, ry + 2.0, rail_w - 28.0, max(12.0, row_h - 4.0), cursor="pointer")
+            clr_x = px + rail_w - 22.0
+            sc.text(clr_x + 4.0, ry + max(4.0, (row_h - 12.0) * 0.5), "×", font_size=10.5, mono=True, color=C.from_hex(0x64748B))
+            sc.hit_region(f"step_clear:{r_idx}", clr_x, ry + 2.0, 18.0, max(12.0, row_h - 4.0), cursor="pointer")
+
+            for s_i in range(16):
+                sx = gx + s_i * col_w
+                grp_alt = ((s_i // 4) % 2 == 0)
+                pad_x = sx + 2.0
+                pad_y = ry + 3.0
+                pad_w = max(8.0, col_w - 4.0)
+                pad_h = max(10.0, row_h - 6.0)
+                vel = active_cells.get((pitch, s_i), 0)
+                if vel > 0:
+                    if vel > 115:
+                        sc.rounded_rect(
+                            pad_x, pad_y, pad_w, pad_h, corner_radius=4.0,
+                            fill=C.from_hex(accent_hex), border_width=1.6, border_color=C.from_hex(0xF8FAFC),
+                        )
+                        sc.text(pad_x + pad_w * 0.34, pad_y + max(2.0, pad_h * 0.22), "▲", font_size=9.0, color=C.from_hex(0x0B1220))
+                    elif vel >= 80:
+                        sc.rounded_rect(
+                            pad_x, pad_y, pad_w, pad_h, corner_radius=4.0,
+                            fill=C.from_hex(accent_hex), border_width=1.0, border_color=C.from_hex(0x0F172A),
+                        )
+                    else:
+                        sc.rounded_rect(
+                            pad_x, pad_y, pad_w, pad_h, corner_radius=4.0,
+                            fill=C.from_hex(0x162238 if grp_alt else 0x0F172A),
+                            border_width=1.0, border_color=C.from_hex(accent_hex),
+                        )
+                        gh_fill = max(4.0, pad_h * 0.45)
+                        sc.rounded_rect(
+                            pad_x + 2.0, pad_y + pad_h - gh_fill - 1.0, max(4.0, pad_w - 4.0), gh_fill, corner_radius=2.5,
+                            fill=C.from_hex(accent_hex),
+                        )
+                else:
+                    sc.rounded_rect(
+                        pad_x, pad_y, pad_w, pad_h, corner_radius=4.0,
+                        fill=C.from_hex(0x131E33 if grp_alt else 0x0E1627),
+                        border_width=1.0, border_color=C.from_hex(0x1E293B),
+                    )
+
+        sc.hit_region("step_grid", gx, gy, gw, gh, capture_drag=False, cursor="pointer")
+
+        fy = gy + gh + 3.0
+        sc.text(
+            px + 10.0, fy,
+            "Click: Normal -> Accent ▲ -> Ghost -> Off  ·  Right-click: Erase  ·  Row: Audition  ·  Canonical Phrase notes",
+            font_size=9.5, mono=True, color=C.from_hex(0x64748B),
+        )
+
+    def _render_piano_roll_grid(
+        self,
+        ctx: Any,
+        px: float,
+        py: float,
+        pw: float,
+        ph: float,
+        phrase: Node | None,
+        notes: list[dict[str, Any]],
+        report: Any,
+    ) -> None:
+        sc = ctx.screen
+        C = self.gesso.Color
+        total_beats = self._pr_total_beats()
+        self._set_pr_left_beat(self.pr_left_beat)
+        grid_h = self._pr_grid_h()
+        row_h = max(12.0, grid_h / VISIBLE_PITCH_ROWS)
+        in_scale = parse_scale_pcs(self._get_key())
+        grid_x = px + KEY_RAIL_W
+        grid_w = max(40.0, pw - KEY_RAIL_W)
+
+        sc.push_clip(px + 1, py + PR_HEADER_H, pw - 2, grid_h)
+        for r in range(VISIBLE_PITCH_ROWS):
+            pitch = self.pr_top_pitch - r
+            ry = py + PR_HEADER_H + r * row_h
+            pc = pitch % 12
+            is_black = pc in BLACK_PCS
+            in_key = pc in in_scale
+            sc.rounded_rect(
+                px + 1, ry, KEY_RAIL_W - 2, row_h - 1,
+                fill=C.from_hex(0x1E293B if is_black else 0x334155),
+            )
+            if pc == 0 or r % 3 == 0:
+                sc.text(
+                    px + 6, ry + max(1.0, (row_h - 10.0) * 0.4),
+                    midi_name(pitch), font_size=10.0, mono=True,
+                    color=C.from_hex(0x38BDF8 if pc == 0 else 0xCBD5E1),
+                )
+            row_col = (
+                C.from_hex(0x132036)
+                if in_key and not is_black
+                else (C.from_hex(0x0E1728) if in_key else C.from_hex(0x090F1C))
+            )
+            sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=row_col)
+
+        sc.push_clip(grid_x, py + PR_HEADER_H, grid_w - 1, grid_h)
+        b = float(max(0, int(math.floor(self.pr_left_beat))))
+        while b <= total_beats + 0.01:
+            bx = grid_x + (b - self.pr_left_beat) * self.pr_px_per_beat
+            if bx > px + pw:
+                break
+            if bx >= grid_x - 2.0:
+                is_bar = abs(b % 4.0) < 1e-6
+                sc.rounded_rect(
+                    bx, py + PR_HEADER_H, 1.5 if is_bar else 1.0, grid_h,
+                    fill=C.from_hex(0x334155 if is_bar else 0x1E293B),
+                )
+                if is_bar:
+                    sc.text(
+                        bx + 3.0, py + PR_HEADER_H + 2.0,
+                        f"B{int(b // 4) + 1}", font_size=9.0, mono=True, color=C.from_hex(0x64748B),
+                    )
+            b += 1.0
+
+        sorted_note_order = sorted(
+            range(len(notes)),
+            key=lambda i: (float(notes[i].get("start_beat", 0.0)), int(notes[i].get("pitch", 60))),
+        )
+        syl_by_note_idx: dict[int, tuple[str, bool]] = {}
+        for rank, orig_idx in enumerate(sorted_note_order):
+            if rank < len(report.pairs):
+                pr = report.pairs[rank]
+                syl_by_note_idx[orig_idx] = (pr.syllable, pr.is_melisma_extension)
+            else:
+                explicit_syl = str(notes[orig_idx].get("syllable", "")).strip()
+                if explicit_syl:
+                    syl_by_note_idx[orig_idx] = (explicit_syl, False)
+
+        for idx, nt in enumerate(notes):
+            pitch = int(nt.get("pitch", 60))
+            row = self.pr_top_pitch - pitch
+            if not (0 <= row < VISIBLE_PITCH_ROWS):
+                continue
+            nx = grid_x + (float(nt.get("start_beat", 0.0)) - self.pr_left_beat) * self.pr_px_per_beat
+            nw = max(10.0, _note_dur(nt) * self.pr_px_per_beat)
+            if nx + nw < grid_x or nx > px + pw:
+                continue
+            ny = py + PR_HEADER_H + row * row_h + 1.0
+            nh = max(6.0, row_h - 3.0)
+            is_sel = idx in self.selected_note_indices
+            base_col = 0xD97706 if (phrase is not None and phrase.is_derived) else (0x0EA5E9 if is_sel else 0x0284C7)
+            sc.rounded_rect(
+                nx, ny, nw, nh, corner_radius=4.0,
+                fill=C.from_hex(base_col),
+                border_width=1.6 if is_sel else 1.0,
+                border_color=C.from_hex(0xF8FAFC if is_sel else 0x7DD3FC),
+            )
+            syl_info = syl_by_note_idx.get(idx)
+            if syl_info is not None and nw >= 20.0:
+                syl_raw, is_mel = syl_info
+                syl_txt = f"~{syl_raw}" if is_mel else syl_raw
+                full_lbl = f"{syl_txt} · {midi_name(pitch)}" if nw >= 68.0 else syl_txt
+                max_ch = max(2, int((nw - 6.0) // 6.2))
+                shown_lbl = full_lbl if len(full_lbl) <= max_ch else full_lbl[: max(1, max_ch - 1)] + "…"
+                sc.text(
+                    nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
+                    shown_lbl, font_size=10.0, mono=True, bold=True,
+                    color=C.from_hex(0xE2E8F0 if is_mel else 0xFEF08A),
+                )
+            elif nw >= 28.0:
+                sc.text(
+                    nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
+                    midi_name(pitch), font_size=10.0, mono=True, bold=True,
+                    color=C.from_hex(0xF8FAFC),
+                )
+        if self._pr_marquee is not None:
+            mx0 = px + min(self._pr_marquee["x0"], self._pr_marquee["x1"])
+            my0 = py + PR_HEADER_H + min(self._pr_marquee["y0"], self._pr_marquee["y1"])
+            mw0 = abs(self._pr_marquee["x1"] - self._pr_marquee["x0"])
+            mh0 = abs(self._pr_marquee["y1"] - self._pr_marquee["y0"])
+            sc.rounded_rect(
+                mx0, my0, max(2.0, mw0), max(2.0, mh0), corner_radius=3.0,
+                fill=C(56, 189, 248, 48), border_width=1.2, border_color=C.from_hex(0x38BDF8),
+            )
+        sc.pop_clip()
+        sc.pop_clip()
+
+        hs_y = py + PR_HEADER_H + grid_h
+        sc.rounded_rect(px + 1, hs_y, pw - 2, PR_HSCROLL_H, fill=C.from_hex(0x0A101E))
+        sc.text(
+            px + 6, hs_y + 1,
+            f"b{self.pr_left_beat:.1f}", font_size=8.5, mono=True, color=C.from_hex(0x64748B),
+        )
+        vis_beats = self._pr_visible_beats()
+        max_left = max(0.0, total_beats - vis_beats)
+        frac_w = min(1.0, vis_beats / max(0.01, total_beats))
+        thumb_w = max(28.0, (grid_w - 4.0) * frac_w)
+        max_travel = max(0.0, (grid_w - 4.0) - thumb_w)
+        thumb_x = grid_x + 2.0 + (0.0 if max_left <= 1e-6 else (self.pr_left_beat / max_left) * max_travel)
+        thumb_col = 0x38BDF8 if (self._pr_hscroll_drag or max_left > 1e-6) else 0x1E293B
+        sc.rounded_rect(
+            thumb_x, hs_y + 2.0, thumb_w, PR_HSCROLL_H - 4.0, corner_radius=3.0,
+            fill=C.from_hex(thumb_col),
+        )
+
+        sc.hit_region(
+            "piano_roll", px, py + PR_HEADER_H, pw, grid_h,
+            capture_drag=True, capture_wheel=True, cursor="crosshair",
+        )
+        sc.hit_region(
+            "piano_roll_hscroll", grid_x, hs_y, grid_w, PR_HSCROLL_H,
+            capture_drag=True, capture_wheel=True, cursor="pointer",
+        )
+
     def _render_phrase_editor(self, ctx: Any, vw: float, vh: float) -> None:
         nb = self.notebook
         sc = ctx.screen
@@ -5618,7 +6316,7 @@ class GessoStudioApp:
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
-        # --- Piano Roll Card ---
+        # --- Piano Roll / Step Sequencer Card ---
         px, py, pw, ph = self._pr_geometry(vw, vh)
         sc.rounded_rect(
             px, py, pw, ph, corner_radius=8,
@@ -5626,180 +6324,56 @@ class GessoStudioApp:
         )
         sc.rounded_rect(px, py, pw, PR_HEADER_H, corner_radius=0, fill=C.from_hex(0x111827))
         length_bars = float(phrase.payload.get("length_bars", 4.0)) if phrase else 4.0
-        total_beats = max(4.0, length_bars * 4.0)
         notes = list(phrase.payload.get("notes") or []) if phrase else []
-        derived_mark = " · ƒ DERIVED (read-only)" if (phrase is not None and phrase.is_derived) else ""
-        sc.text(
-            px + 10, py + 7,
-            f"Piano Roll ({midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)}) · {len(notes)} notes · {length_bars:.0f} bars{derived_mark}",
-            font_size=11.5, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
-        )
-
-        # Compact Piano Roll Octave Transpose (`-8va`/`+8va`), Bar Length (`−b`/`+b`), and Zoom (`−`/`+`)
-        if pw >= 620.0:
-            for wid, lbl, acc, rect in [
-                ("btn_pr_oct_down", "-8va", 0x475569, (px + pw - 278.0, py + 3.0, 36.0, 22.0)),
-                ("btn_pr_oct_up", "+8va", 0x475569, (px + pw - 238.0, py + 3.0, 36.0, 22.0)),
-                ("btn_pr_bars_dec", "−b", 0x334155, (px + pw - 198.0, py + 3.0, 26.0, 22.0)),
-                ("btn_pr_bars_inc", "+b", 0x334155, (px + pw - 168.0, py + 3.0, 26.0, 22.0)),
-            ]:
-                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
-
-        sc.text(
-            px + pw - 134, py + 8,
-            f"{self.pr_px_per_beat:.0f}px",
-            font_size=10.5, mono=True, color=C.from_hex(0x94A3B8),
-        )
-        z_out_r = (px + pw - 92.0, py + 3.0, 40.0, 22.0)
-        z_in_r = (px + pw - 48.0, py + 3.0, 40.0, 22.0)
-        nb.button("btn_pr_zoom_out", "−", accent=C.from_hex(0x475569), rect=z_out_r)
-        nb.button("btn_pr_zoom_in", "+", accent=C.from_hex(0x475569), rect=z_in_r)
-
-        # Clip inner grid + notes cleanly (reserving bottom `PR_HSCROLL_H` for horizontal scrollbar — `BUG-024`)
-        total_beats = self._pr_total_beats()
-        self._set_pr_left_beat(self.pr_left_beat)
-        grid_h = self._pr_grid_h()
-        row_h = max(12.0, grid_h / VISIBLE_PITCH_ROWS)
-        in_scale = parse_scale_pcs(self._get_key())
-        grid_x = px + KEY_RAIL_W
-        grid_w = max(40.0, pw - KEY_RAIL_W)
-
-        sc.push_clip(px + 1, py + PR_HEADER_H, pw - 2, grid_h)
-        for r in range(VISIBLE_PITCH_ROWS):
-            pitch = self.pr_top_pitch - r
-            ry = py + PR_HEADER_H + r * row_h
-            pc = pitch % 12
-            is_black = pc in BLACK_PCS
-            in_key = pc in in_scale
-            sc.rounded_rect(
-                px + 1, ry, KEY_RAIL_W - 2, row_h - 1,
-                fill=C.from_hex(0x1E293B if is_black else 0x334155),
-            )
-            if pc == 0 or r % 3 == 0:
-                sc.text(
-                    px + 6, ry + max(1.0, (row_h - 10.0) * 0.4),
-                    midi_name(pitch), font_size=10.0, mono=True,
-                    color=C.from_hex(0x38BDF8 if pc == 0 else 0xCBD5E1),
-                )
-            row_col = (
-                C.from_hex(0x132036)
-                if in_key and not is_black
-                else (C.from_hex(0x0E1728) if in_key else C.from_hex(0x090F1C))
-            )
-            sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=row_col)
-
-        # Clip beat grid & notes strictly right of the keyboard rail so horizontal scrolling never overlaps keys
-        sc.push_clip(grid_x, py + PR_HEADER_H, grid_w - 1, grid_h)
-        b = float(max(0, int(math.floor(self.pr_left_beat))))
-        while b <= total_beats + 0.01:
-            bx = grid_x + (b - self.pr_left_beat) * self.pr_px_per_beat
-            if bx > px + pw:
-                break
-            if bx >= grid_x - 2.0:
-                is_bar = abs(b % 4.0) < 1e-6
-                sc.rounded_rect(
-                    bx, py + PR_HEADER_H, 1.5 if is_bar else 1.0, grid_h,
-                    fill=C.from_hex(0x334155 if is_bar else 0x1E293B),
-                )
-                if is_bar:
-                    sc.text(
-                        bx + 3.0, py + PR_HEADER_H + 2.0,
-                        f"B{int(b // 4) + 1}", font_size=9.0, mono=True, color=C.from_hex(0x64748B),
-                    )
-            b += 1.0
-
         lyrics_text = self._phrase_lyrics(phrase) if phrase else ""
         report = align_lyrics_to_notes(lyrics_text, notes)
-        sorted_note_order = sorted(
-            range(len(notes)),
-            key=lambda i: (float(notes[i].get("start_beat", 0.0)), int(notes[i].get("pitch", 60))),
-        )
-        syl_by_note_idx: dict[int, tuple[str, bool]] = {}
-        for rank, orig_idx in enumerate(sorted_note_order):
-            if rank < len(report.pairs):
-                pr = report.pairs[rank]
-                syl_by_note_idx[orig_idx] = (pr.syllable, pr.is_melisma_extension)
-            else:
-                explicit_syl = str(notes[orig_idx].get("syllable", "")).strip()
-                if explicit_syl:
-                    syl_by_note_idx[orig_idx] = (explicit_syl, False)
+        derived_mark = " · ƒ DERIVED" if (phrase is not None and phrase.is_derived) else ""
 
-        for idx, nt in enumerate(notes):
-            pitch = int(nt.get("pitch", 60))
-            row = self.pr_top_pitch - pitch
-            if not (0 <= row < VISIBLE_PITCH_ROWS):
-                continue
-            nx = grid_x + (float(nt.get("start_beat", 0.0)) - self.pr_left_beat) * self.pr_px_per_beat
-            nw = max(10.0, _note_dur(nt) * self.pr_px_per_beat)
-            if nx + nw < grid_x or nx > px + pw:
-                continue
-            ny = py + PR_HEADER_H + row * row_h + 1.0
-            nh = max(6.0, row_h - 3.0)
-            is_sel = idx in self.selected_note_indices
-            base_col = 0xD97706 if (phrase is not None and phrase.is_derived) else (0x0EA5E9 if is_sel else 0x0284C7)
-            sc.rounded_rect(
-                nx, ny, nw, nh, corner_radius=4.0,
-                fill=C.from_hex(base_col),
-                border_width=1.6 if is_sel else 1.0,
-                border_color=C.from_hex(0xF8FAFC if is_sel else 0x7DD3FC),
+        # View Mode Toggle: Piano Roll | Step Sequencer (`SPEC-022` / `WRK-015`)
+        nb.segmented_tabs(
+            "phrase_view_tabs",
+            [("piano", "Piano"), ("steps", "Steps")],
+            value=self.phrase_view_mode,
+            rect=(px + 6.0, py + 3.0, 108.0, 22.0),
+        )
+
+        if self.phrase_view_mode == "steps":
+            sc.text(
+                px + 122, py + 7,
+                self._trunc(f"Steps · {len(notes)} notes · {length_bars:.0f}b{derived_mark}", max(100.0, pw - 446.0), 11.0),
+                font_size=11.0, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
             )
-            syl_info = syl_by_note_idx.get(idx)
-            if syl_info is not None and nw >= 20.0:
-                syl_raw, is_mel = syl_info
-                syl_txt = f"~{syl_raw}" if is_mel else syl_raw
-                full_lbl = f"{syl_txt} · {midi_name(pitch)}" if nw >= 68.0 else syl_txt
-                max_ch = max(2, int((nw - 6.0) // 6.2))
-                shown_lbl = full_lbl if len(full_lbl) <= max_ch else full_lbl[: max(1, max_ch - 1)] + "…"
-                sc.text(
-                    nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
-                    shown_lbl, font_size=10.0, mono=True, bold=True,
-                    color=C.from_hex(0xE2E8F0 if is_mel else 0xFEF08A),
-                )
-            elif nw >= 28.0:
-                sc.text(
-                    nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
-                    midi_name(pitch), font_size=10.0, mono=True, bold=True,
-                    color=C.from_hex(0xF8FAFC),
-                )
-        if self._pr_marquee is not None:
-            mx0 = px + min(self._pr_marquee["x0"], self._pr_marquee["x1"])
-            my0 = py + PR_HEADER_H + min(self._pr_marquee["y0"], self._pr_marquee["y1"])
-            mw0 = abs(self._pr_marquee["x1"] - self._pr_marquee["x0"])
-            mh0 = abs(self._pr_marquee["y1"] - self._pr_marquee["y0"])
-            sc.rounded_rect(
-                mx0, my0, max(2.0, mw0), max(2.0, mh0), corner_radius=3.0,
-                fill=C(56, 189, 248, 48), border_width=1.2, border_color=C.from_hex(0x38BDF8),
+            self._render_step_sequencer_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars)
+        else:
+            sc.text(
+                px + 122, py + 7,
+                self._trunc(
+                    f"Piano ({midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)}) · {len(notes)} notes · {length_bars:.0f}b{derived_mark}",
+                    max(120.0, pw - 406.0), 11.0,
+                ),
+                font_size=11.0, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
             )
-        sc.pop_clip()
-        sc.pop_clip()
 
-        # Interactive Bottom Horizontal Scrollbar (`BUG-024`)
-        hs_y = py + PR_HEADER_H + grid_h
-        sc.rounded_rect(px + 1, hs_y, pw - 2, PR_HSCROLL_H, fill=C.from_hex(0x0A101E))
-        sc.text(
-            px + 6, hs_y + 1,
-            f"b{self.pr_left_beat:.1f}", font_size=8.5, mono=True, color=C.from_hex(0x64748B),
-        )
-        vis_beats = self._pr_visible_beats()
-        max_left = max(0.0, total_beats - vis_beats)
-        frac_w = min(1.0, vis_beats / max(0.01, total_beats))
-        thumb_w = max(28.0, (grid_w - 4.0) * frac_w)
-        max_travel = max(0.0, (grid_w - 4.0) - thumb_w)
-        thumb_x = grid_x + 2.0 + (0.0 if max_left <= 1e-6 else (self.pr_left_beat / max_left) * max_travel)
-        thumb_col = 0x38BDF8 if (self._pr_hscroll_drag or max_left > 1e-6) else 0x1E293B
-        sc.rounded_rect(
-            thumb_x, hs_y + 2.0, thumb_w, PR_HSCROLL_H - 4.0, corner_radius=3.0,
-            fill=C.from_hex(thumb_col),
-        )
+            # Compact Piano Roll Octave Transpose (`-8va`/`+8va`), Bar Length (`−b`/`+b`), and Zoom (`−`/`+`)
+            if pw >= 620.0:
+                for wid, lbl, acc, rect in [
+                    ("btn_pr_oct_down", "-8va", 0x475569, (px + pw - 278.0, py + 3.0, 36.0, 22.0)),
+                    ("btn_pr_oct_up", "+8va", 0x475569, (px + pw - 238.0, py + 3.0, 36.0, 22.0)),
+                    ("btn_pr_bars_dec", "−b", 0x334155, (px + pw - 198.0, py + 3.0, 26.0, 22.0)),
+                    ("btn_pr_bars_inc", "+b", 0x334155, (px + pw - 168.0, py + 3.0, 26.0, 22.0)),
+                ]:
+                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
-        sc.hit_region(
-            "piano_roll", px, py + PR_HEADER_H, pw, grid_h,
-            capture_drag=True, capture_wheel=True, cursor="crosshair",
-        )
-        sc.hit_region(
-            "piano_roll_hscroll", grid_x, hs_y, grid_w, PR_HSCROLL_H,
-            capture_drag=True, capture_wheel=True, cursor="pointer",
-        )
+            sc.text(
+                px + pw - 134, py + 8,
+                f"{self.pr_px_per_beat:.0f}px",
+                font_size=10.5, mono=True, color=C.from_hex(0x94A3B8),
+            )
+            z_out_r = (px + pw - 92.0, py + 3.0, 40.0, 22.0)
+            z_in_r = (px + pw - 48.0, py + 3.0, 40.0, 22.0)
+            nb.button("btn_pr_zoom_out", "−", accent=C.from_hex(0x475569), rect=z_out_r)
+            nb.button("btn_pr_zoom_in", "+", accent=C.from_hex(0x475569), rect=z_in_r)
+            self._render_piano_roll_grid(ctx, px, py, pw, ph, phrase, notes, report)
 
         # --- Bottom Realization Take Bar (right-clickable!) ---
         bar_y = py + ph + 6.0

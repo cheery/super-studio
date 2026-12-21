@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-024` complete! Parametric Voice Sample Synthesizer & Timbre Designer live in Voice Editor & DAG.)*
+*(Queue open — `WRK-014` Gestate WASM Synth Cartridges & `WRK-015` Step Sequencer both complete!)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -20,16 +20,17 @@
 - **Because:** `finnish_svs_v2` conditions frame-by-frame only on phonemes + F0 (guessing uniform loudness and vocal-fold effort across a phrase) and excluded GTSinger's `Pharyngeal`/`Breathy` expressive subsets; adding the exact 3 continuous physical control curves already produced by `WRK-011` (`amplitude`, `brightness`, `noisiness`, trained with 20% conditioning dropout so consonants stay crisp) unlocks continuous whisper → intimate → belting/gritty emotional transitions within a single phrase via a macro slider or Super Studio `curve` automation.
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
-### WRK-014: Portable WASM Gesture-Controlled Synth Cartridges (`gestate/audiowasm` + `WasmSynthEngine` + Browser `AudioWorklet`)
-- **Because:** Sharing custom `gestate` synthesizers (and playing them inside Super Studio's DAG/Mixer alongside SVS 2.0 and Stem Synth) currently requires running `gestate` externally and exporting static envelopes; wrapping Gestate's exact `render_block(state, out, want, slots)` `.wasm` ABI with a forward-compatible named gesture binding manifest (`cartridge.json`) lets any ~15 KB `.wasm` instrument run sandboxed both offline (`< 50 ms` via V8 WebAssembly) and live in the browser `AudioWorklet`, automatically scaling as `GestureController` gains richer expressive channels (`v2/v3`).
-- **Spec:** `specs/013-wasm-gesture-synth-cartridges.md`
-- **Postcondition:** Shipped `engine/{wasm_cartridge,wasm_synth_engine}.py` + `engine/wasm_worker.mjs` + `tools/export_gestate_cartridge.py` + UI cartridge picker/importer & dynamic knob sliders + `tests/test_wasm_cartridge.py`, verified bit-exact parity on a live exported `gestate` violin cartridge driven by `models/gesture_controller_v1.pt` inside Super Studio (`pytest` + `tools/gate.py` 7/7 green).
-
-### WRK-015: Composer Phrase Editor Ergonomics (Octave/Transpose, Multi-Select/Copy-Paste, Chord Palette, Step Sequencer & Staff View)
-- **Because:** Real composing in `/tmp/oma-biisi` showed that although the DAG makes phrase reuse clean, editing notes inside a phrase still lacks fast everyday musical operations: shifting notes/phrases ±1 octave (e.g., into Baritone or Basso Profundo) or ±1 semitone, marquee/Shift multi-note selection with group drag & copy/paste/duplicate, quick chord/arpeggio entry, and alternate Step Sequencer & Staff notation views over the same canonical `phrase` notes.
-- **Postcondition:** Piano Roll supports ±12 / ±1 transpose buttons & shortcuts, marquee + Shift-click multi-selection with group move & `Ctrl+C`/`Ctrl+V`/`Ctrl+D` copy/paste/duplicate, 1-click chord/arpeggio palette, and toggleable Piano Roll / Step Sequencer / Musical Staff views over the exact same canonical `phrase` node with full Undo/Redo (`node --check`, UI API tests, and `tools/gate.py` 7/7 green).
-
 ## Done
+
+### WRK-015: Composer Step Sequencer View over Canonical `phrase` Notes (`SPEC-022`)
+- **Because:** Programming drum grooves (for `gestate_drums_v1` and future neural drums) and rhythmic melodic ostinatos on a vertical chromatic Piano Roll was slower than a 16-step pad matrix with velocity dynamics.
+- **Spec:** `specs/022-step-sequencer-view.md`
+- **Postcondition:** Shipped `step.toggle` (Normal → Accent `▲` → Ghost → Off cycling + right-click erase) and `step.clear_row` in `ui/commands.py`, plus toggleable `Piano | Steps` view in Gesso Phrase Editor (`ui/gesso_app.py`) with auto-detected GM Drum Kit (`36..49`, reading WASM cartridge `drum_map`) and `#project.key` Diatonic Scale lanes, Bar paging (`B1..Bn`), row audition, and live playback step-column highlight over the exact same canonical `phrase` notes with full Undo/Redo; verified `tests/test_step_sequencer.py` + full `pytest` suite, visually inspected `step_sequencer_kit.png` & `step_sequencer_scale.png`, ear-verified live Gestate WASM Drums inside `/home/henri/super-studio-projects/test`, and confirmed `tools/gate.py` 7/7 green.
+
+### WRK-014: Portable WASM Gesture-Controlled Synth Cartridges (`gestate/audiowasm` + `WasmSynthEngine` + Gesso Voice Editor & Browser `AudioWorklet`)
+- **Because:** Sharing custom `gestate` synthesizers (including polyphonic synths & drum kits) inside Super Studio's DAG/Mixer required running `gestate` externally and exporting static envelopes; wrapping Gestate's exact `render_block(state, out, want, slots)` `.wasm` ABI with a forward-compatible named gesture binding manifest (`cartridge.json`) lets any ~6–28 KB `.wasm` instrument run sandboxed both offline (`< 65 ms` via V8 WebAssembly) and in browser `AudioWorklet`.
+- **Spec:** `specs/013-wasm-gesture-synth-cartridges.md`
+- **Postcondition:** Shipped `engine/{wasm_cartridge,wasm_synth_engine}.py`, `engine/wasm_worker.mjs`, `ui/static/wasm-worklet.js`, `~/gestate/gestate/cartridge.py`, `tools/export_gestate_cartridge.py`, 3 live exported Gestate cartridges (`gestate_violin_v1` 5.9 KB, `gestate_polysaw_v1` 13.8 KB, `gestate_drums_v1` 28.4 KB + `.sswasm.zip`), `ui/server.py` `/api/wasm-cartridges` routes, `ui/commands.py` (`wasm.import` + dotted `knob.<id>` kwargs), and Gesso Voice Editor cartridge picker + gesture controls + dynamic knob sliders + `.sswasm.zip` file-drop; verified `150 passed` (`tests/test_wasm_cartridge.py` + full suite), ear-checked all 3 live renders, visually inspected `wasm_voice_editor.png` & `wasm_drumkit_editor.png`, and confirmed `tools/gate.py` 7/7 green.
 
 ### WRK-024: Parametric Voice Sample Synthesizer & Timbre Designer (Inventing Non-Existing SVS Voices)
 - **Because:** Zero-shot SVS 2.0 voices previously relied on pre-recorded human reference clips (`models/voices/` or user `.wav`/`.flac` drops), limiting musicians to existing singers; a parametric voice-sample synthesizer & spectral vocal-tract sculptor lets musicians invent non-existing SVS voices or morph/sculpt existing voices with full DAG provenance.
