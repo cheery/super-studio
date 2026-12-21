@@ -112,11 +112,14 @@ FX_MODULE_PARAMS: dict[str, list[tuple[str, str, str, float, float, float]]] = {
     "comp": [
         ("threshold_db", "Thr", "dB", 2.0, -40.0, 0.0),
         ("ratio", "Ratio", ":1", 0.5, 1.0, 12.0),
+        ("attack_ms", "Atk", "ms", 2.0, 1.0, 100.0),
+        ("release_ms", "Rel", "ms", 20.0, 20.0, 500.0),
     ],
     "drive": [("amount", "Drive", "", 0.05, 0.0, 1.0)],
     "chorus": [
         ("wet", "Wet", "", 0.05, 0.0, 1.0),
         ("rate_hz", "Rate", "Hz", 0.2, 0.1, 6.0),
+        ("depth_ms", "Depth", "ms", 1.0, 1.0, 20.0),
     ],
     "delay": [
         ("wet", "Wet", "", 0.05, 0.0, 1.0),
@@ -233,6 +236,7 @@ class GessoStudioApp:
         self._pr_hscroll_drag: bool = False
         self.show_hidden_nodes: bool = False
         self.show_transcript: bool = False
+        self.show_help: bool = False
         self._cmd_input: str = ""
 
         # Floating universal right-click NodeContextMenu state
@@ -266,13 +270,16 @@ class GessoStudioApp:
         self._tr_hscroll_drag: bool = False
         self._waveform_cache: dict[str, list[float]] = {}
 
-        # Mixer Console + Horizontal FX Rack state (`SPEC-017` + `SPEC-018`)
+        # Mixer Console + Horizontal FX Rack state (`SPEC-017` + `SPEC-018` + `SPEC-019`)
         self.selected_mixer_channel_id: str | None = None
+        self._mixer_strip_scroll: int = 0
         self._mixer_channel_slots: list[str] = []
         self._mixer_meter_rects: dict[str, tuple[float, float, float, float]] = {}
         self._mixer_fader_rects: dict[str, tuple[float, float, float, float]] = {}
         self._mixer_pan_rects: dict[str, tuple[float, float, float, float]] = {}
         self._mixer_send_rects: dict[tuple[str, str], tuple[float, float, float, float]] = {}
+        self._mix_insp_sends: list[tuple[str, str]] = []
+        self._mix_send_target_id: str = ""
         self._mixer_drag: dict[str, Any] | None = None
         self._fx_active_chain_id: str | None = None
         self._fx_add_type: str = "room"
@@ -1507,6 +1514,15 @@ class GessoStudioApp:
         def _on_toggle_log(_ctx: Any) -> None:
             self.show_transcript = not self.show_transcript
 
+        @nb.on_click("btn_toggle_help")
+        def _on_toggle_help(_ctx: Any) -> None:
+            self._context_menu = None
+            self.show_help = not self.show_help
+
+        @nb.on_click("btn_close_help")
+        def _on_close_help(_ctx: Any) -> None:
+            self.show_help = False
+
         @nb.on_change("cmd_bar")
         def _on_cmd_bar(ctx: Any, ev: dict[str, Any]) -> None:
             self._cmd_input = str(ev.get("value", ""))
@@ -1941,6 +1957,137 @@ class GessoStudioApp:
             if fid and fid in self.controller.graph:
                 self.run_command(format_command("fx.add_module", fid, type=self._fx_add_type or "room"), ctx=ctx)
 
+        # --- Selected Channel Inspector Handlers (`SPEC-019`) ---
+
+        def _selected_mix_owner() -> Node | None:
+            bd = self._active_mix_board()
+            if self.selected_mixer_channel_id == "__master__":
+                return bd
+            if self.selected_mixer_channel_id and self.selected_mixer_channel_id in self.controller.graph:
+                return self.controller.graph.get(self.selected_mixer_channel_id)
+            return bd
+
+        @nb.on_click("btn_mix_strip_prev")
+        def _on_mix_strip_prev(_ctx: Any) -> None:
+            self._mixer_strip_scroll = max(0, self._mixer_strip_scroll - 1)
+
+        @nb.on_click("btn_mix_strip_next")
+        def _on_mix_strip_next(_ctx: Any) -> None:
+            self._mixer_strip_scroll += 1
+
+        @nb.on_change("mix_ch_name")
+        def _on_mix_ch_name(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            owner = _selected_mix_owner()
+            if owner is not None:
+                self.run_command(format_command("node.rename", owner.id, str(ev.get("value", "")).strip()), ctx=ctx)
+
+        @nb.on_change("mix_ch_key")
+        def _on_mix_ch_key(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            owner = _selected_mix_owner()
+            if owner is not None and owner.kind == "mix_channel":
+                self.run_command(format_command("mixer.set_channel_key", owner.id, str(ev.get("value", "")).strip()), ctx=ctx)
+
+        @nb.on_click("btn_mix_del_ch")
+        def _on_mix_del_ch(ctx: Any) -> None:
+            owner = _selected_mix_owner()
+            if owner is not None and owner.kind == "mix_channel":
+                self.selected_mixer_channel_id = None
+                self.run_command(format_command("mixer.delete_channel", owner.id), ctx=ctx)
+
+        @nb.on_change("mix_ch_gain_in")
+        def _on_mix_ch_gain_in(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            owner = _selected_mix_owner()
+            if owner is not None:
+                try:
+                    val = float(str(ev.get("value", "0")).strip())
+                    self.run_command(format_command("mixer.set_gain", owner.id, val), ctx=ctx, toast=False)
+                except ValueError:
+                    ctx.toast("Gain must be a number in dB")
+
+        @nb.on_click("btn_mix_gain_zero")
+        def _on_mix_gain_zero(ctx: Any) -> None:
+            owner = _selected_mix_owner()
+            if owner is not None:
+                self.run_command(format_command("mixer.set_gain", owner.id, 0.0), ctx=ctx, toast=False)
+
+        @nb.on_change("mix_ch_pan_in")
+        def _on_mix_ch_pan_in(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            owner = _selected_mix_owner()
+            if owner is not None and owner.kind == "mix_channel":
+                try:
+                    val = float(str(ev.get("value", "0")).strip())
+                    self.run_command(format_command("mixer.set_pan", owner.id, val), ctx=ctx, toast=False)
+                except ValueError:
+                    ctx.toast("Pan must be in [-1, 1]")
+
+        @nb.on_click("btn_mix_pan_center")
+        def _on_mix_pan_center(ctx: Any) -> None:
+            owner = _selected_mix_owner()
+            if owner is not None and owner.kind == "mix_channel":
+                self.run_command(format_command("mixer.set_pan", owner.id, 0.0), ctx=ctx, toast=False)
+
+        @nb.on_change("mix_master_lufs_in")
+        def _on_mix_master_lufs_in(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            bd = self._active_mix_board()
+            if bd is not None:
+                try:
+                    val = float(str(ev.get("value", "-14")).strip())
+                    self.run_command(format_command("mixer.set_lufs", bd.id, val), ctx=ctx)
+                except ValueError:
+                    ctx.toast("LUFS must be in [-24, -6]")
+
+        @nb.on_click("btn_mix_lufs_dec")
+        def _on_mix_lufs_dec(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            if bd is not None:
+                cur = self._resolve_decimal_param(bd, "target_lufs_node_id", "target_lufs", -14.0)
+                self.run_command(format_command("mixer.set_lufs", bd.id, max(-24.0, round(cur - 1.0, 1))), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_mix_lufs_inc")
+        def _on_mix_lufs_inc(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            if bd is not None:
+                cur = self._resolve_decimal_param(bd, "target_lufs_node_id", "target_lufs", -14.0)
+                self.run_command(format_command("mixer.set_lufs", bd.id, min(-6.0, round(cur + 1.0, 1))), ctx=ctx, toast=False)
+
+        @nb.on_change("mix_send_target_sel")
+        def _on_mix_send_target_sel(ctx: Any) -> None:
+            self._mix_send_target_id = str(ctx.value("mix_send_target_sel")).strip()
+
+        @nb.on_click("btn_mix_add_send")
+        def _on_mix_add_send(ctx: Any) -> None:
+            owner = _selected_mix_owner()
+            if owner is not None and owner.kind == "mix_channel" and self._mix_send_target_id:
+                self.run_command(format_command("mixer.add_send", owner.id, target=self._mix_send_target_id, level=0.2), ctx=ctx)
+
+        for _si in range(3):
+            def _make_send_pre(s_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    if 0 <= s_idx < len(self._mix_insp_sends):
+                        ch_id, sid = self._mix_insp_sends[s_idx]
+                        self.run_command(format_command("mixer.toggle_send_pre", ch_id, send_id=sid), ctx=ctx, toast=False)
+                return _h
+
+            def _make_send_rm(s_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    if 0 <= s_idx < len(self._mix_insp_sends):
+                        ch_id, sid = self._mix_insp_sends[s_idx]
+                        self.run_command(format_command("mixer.remove_send", ch_id, send_id=sid), ctx=ctx)
+                return _h
+
+            nb.on_click(f"btn_send_pre_{_si}")(_make_send_pre(_si))
+            nb.on_click(f"btn_send_rm_{_si}")(_make_send_rm(_si))
+
         for _fi in range(6):
             def _make_fx_tog(mod_idx: int) -> Any:
                 def _h(ctx: Any) -> None:
@@ -1956,10 +2103,37 @@ class GessoStudioApp:
                         self.run_command(format_command("fx.remove_module", fid, idx=mod_idx), ctx=ctx)
                 return _h
 
+            def _make_fx_mv(mod_idx: int, direction: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if fid and fid in self.controller.graph:
+                        self.run_command(format_command("fx.move_module", fid, idx=mod_idx, dir=direction), ctx=ctx, toast=False)
+                return _h
+
+            def _make_fx_sc(mod_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if not fid or fid not in self.controller.graph:
+                        return
+                    g = self.controller.graph
+                    fn = g.get(fid)
+                    mods = fn.payload.get("modules") or []
+                    if not (0 <= mod_idx < len(mods)):
+                        return
+                    owner = _selected_mix_owner()
+                    cur_sc = str(mods[mod_idx].get("sidechain_node_id") or "")
+                    cands = ["none"] + [ch.id for ch in g.nodes(kind="mix_channel") if owner is None or ch.id != owner.id]
+                    nxt = cands[(cands.index(cur_sc) + 1) % len(cands)] if cur_sc in cands else (cands[1] if len(cands) > 1 else "none")
+                    self.run_command(format_command("fx.set_sidechain", fid, idx=mod_idx, source=nxt), ctx=ctx)
+                return _h
+
             nb.on_click(f"btn_fx_tog_{_fi}")(_make_fx_tog(_fi))
             nb.on_click(f"btn_fx_rm_{_fi}")(_make_fx_rm(_fi))
+            nb.on_click(f"btn_fx_left_{_fi}")(_make_fx_mv(_fi, -1))
+            nb.on_click(f"btn_fx_right_{_fi}")(_make_fx_mv(_fi, +1))
+            nb.on_click(f"btn_fx_sc_{_fi}")(_make_fx_sc(_fi))
 
-            for _pi in range(3):
+            for _pi in range(4):
                 def _make_fx_step(mod_idx: int, param_idx: int, direction: int) -> Any:
                     def _h(ctx: Any) -> None:
                         fid = self._fx_active_chain_id
@@ -2106,9 +2280,12 @@ class GessoStudioApp:
             sx, sy = float(scr[0]), float(scr[1])
             clicks = int(ev.get("clicks", 1))
 
-            # Clicking backdrop closes open context menu cleanly
+            # Clicking backdrop closes open context menu or help card cleanly
             if rid == "ctx_backdrop":
                 self._context_menu = None
+                return
+            if rid == "help_backdrop":
+                self.show_help = False
                 return
 
             # Universal right-click on ANY node surface (`node:<id>`, `crumb:<id>`, `card:<id>`)
@@ -2215,6 +2392,9 @@ class GessoStudioApp:
                 rect = self._mixer_fader_rects.get(target_id)
                 if btn == "left" and isinstance(loc, list) and len(loc) >= 2 and rect is not None:
                     self.selected_mixer_channel_id = "__master__" if node.kind == "mix_board" else target_id
+                    if clicks >= 2:
+                        self.run_command(format_command("mixer.set_gain", target_id, 0.0), ctx=ctx, toast=False)
+                        return
                     db = self._fader_local_y_to_db(float(loc[1]), rect[3])
                     self._mixer_drag = {"kind": "fader", "target_id": target_id, "h": rect[3], "last_val": db}
                     self.run_command(format_command("mixer.set_gain", target_id, db), ctx=ctx, toast=False)
@@ -2235,6 +2415,9 @@ class GessoStudioApp:
                 rect = self._mixer_pan_rects.get(target_id)
                 if btn == "left" and isinstance(loc, list) and len(loc) >= 1 and rect is not None:
                     self.selected_mixer_channel_id = target_id
+                    if clicks >= 2:
+                        self.run_command(format_command("mixer.set_pan", target_id, 0.0), ctx=ctx, toast=False)
+                        return
                     pan = self._pan_local_x_to_val(float(loc[0]), rect[2])
                     self._mixer_drag = {"kind": "pan", "target_id": target_id, "w": rect[2], "last_val": pan}
                     self.run_command(format_command("mixer.set_pan", target_id, pan), ctx=ctx, toast=False)
@@ -2547,10 +2730,17 @@ class GessoStudioApp:
             if key == "Escape":
                 if self._context_menu is not None:
                     self._context_menu = None
+                elif self.show_help:
+                    self.show_help = False
                 elif self.show_transcript:
                     self.show_transcript = False
                 elif self.view_mode == "editor":
                     self.run_command("view.canvas", ctx=ctx, toast=False)
+                return
+
+            if key in ("F1", "?"):
+                self._context_menu = None
+                self.show_help = not self.show_help
                 return
 
             if ctrl and key.lower() == "b":
@@ -2701,11 +2891,18 @@ class GessoStudioApp:
 
     # --- Widget Registration Helper (respects floating NodeContextMenu occlusion) ---
 
+    def _help_card_rect(self, vw: float) -> tuple[float, float, float, float]:
+        hw, hh = 416.0, 296.0
+        return (max(12.0, vw - hw - 12.0), 50.0, hw, hh)
+
     def _widget_occluded(self, rect: tuple[float, float, float, float]) -> bool:
-        if self._context_menu is None:
-            return False
-        mrect = self._context_menu["rect"]
-        return _rects_intersect(rect, mrect)
+        if self._context_menu is not None and _rects_intersect(rect, self._context_menu["rect"]):
+            return True
+        if self.show_help:
+            vw, _vh = self._logical_viewport()
+            if _rects_intersect(rect, self._help_card_rect(vw)):
+                return True
+        return False
 
     # --- Rendering (Topbar + Canvas Home / Focused Editor + Command Bar + NodeContextMenu) ---
 
@@ -2810,8 +3007,11 @@ class GessoStudioApp:
                 rect=play_rect,
             )
 
+        help_rect = (vw - 210.0, 11.0, 28.0, 28.0)
         undo_rect = (vw - 176.0, 11.0, 78.0, 28.0)
         redo_rect = (vw - 92.0, 11.0, 78.0, 28.0)
+        if not self._widget_occluded(help_rect):
+            nb.button("btn_toggle_help", "?", accent=C.from_hex(0x0284C7 if self.show_help else 0x334155), rect=help_rect)
         if not self._widget_occluded(undo_rect):
             nb.button("btn_undo", "↶ Undo", accent=C.from_hex(0x64748B), rect=undo_rect)
         if not self._widget_occluded(redo_rect):
@@ -2827,11 +3027,129 @@ class GessoStudioApp:
         # 2. Persistent Bottom Command Bar + Optional Transcript Drawer (`SPEC-015` §4.3)
         self._render_command_bar(ctx, vw, vh)
 
-        # 3. Universal Floating NodeContextMenu (rendered last so it sits cleanly on top)
+        # 3. Compact In-Context Help Card (`?` / `F1` — strictly bounded height!)
+        if self.show_help and self._context_menu is None:
+            self._render_help_card(ctx, vw, vh)
+
+        # 4. Universal Floating NodeContextMenu (rendered last so it sits cleanly on top)
         if self._context_menu is not None:
             self._render_context_menu(ctx, vw, vh)
 
         return ws
+
+    def _context_help_content(self) -> tuple[str, list[tuple[str, str]], str]:
+        """Return compact `(title, [(shortcut, description), ...], cmd_examples)` for the active context."""
+        if self.view_mode == "canvas":
+            return (
+                "Lineage Graph (DAG)",
+                [
+                    ("Drag / Wheel", "Pan canvas · zoom to cursor"),
+                    ("Click / Dbl-Click", "Select node · open Kind Editor"),
+                    ("Right-Click card", "Node menu (Derive, Thaw, Name, Use)"),
+                    ("Full Graph", "Toggle local lineage vs entire project"),
+                    ("Ctrl+B / Esc", "Toggle Outliner · return to Editor"),
+                    ("Ctrl+Z / Ctrl+Y", "Undo / Redo any DAG change"),
+                ],
+                "view.lineage · focus phrase_piano · node.thaw <id>",
+            )
+        focal = self._focal_node()
+        kind = focal.kind if focal is not None else "phrase"
+        if kind == "phrase":
+            return (
+                "Piano Roll & Lyrics",
+                [
+                    ("Click / Drag", "Add note · move · edge drag resize"),
+                    ("Right-Click", "Delete note · empty = Phrase menu"),
+                    ("Shift+Click/Drag", "Toggle select · marquee box select"),
+                    ("Ctrl+A/C/V/D", "Select all · copy · paste · duplicate"),
+                    ("Shift/Alt + ↑/↓", "Transpose ±12st / ±1st"),
+                    ("Wheel/Shift/Ctrl", "Pitch (0..127) · pan beats · zoom"),
+                    ("Space / Del", "Play melody · delete selected notes"),
+                    ("Right-Click Text", "Lyrics DAG menu · Ctrl+B Outliner"),
+                ],
+                "bpm 128 · phrase.set_bars <id> 8 · note.transpose",
+            )
+        if kind == "voice":
+            return (
+                "Voice & Instrument",
+                [
+                    ("Engine → Model", "Engine auto-forces Vocal/Inst role"),
+                    ("Drop WAV / FLAC", "Zero-shot singer / timbre ref audio"),
+                    ("⚡ Guide / ✦ Render", "Test vs chambered Phrase + Seed"),
+                    ("Right-Click Text", "Open DAG menu on caption node"),
+                    ("Right-Click #Seed", "Derive / reuse / anchor seed node"),
+                    ("Revolver Bar", "Click ♪ Phrase / ◈ Voice / ◉ Take"),
+                ],
+                "voice.create name=Cello engine=stem_synth",
+            )
+        if kind == "track":
+            return (
+                "Track Arrangement",
+                [
+                    ("Click Lane", "Select lane for + Clip / + Fade"),
+                    ("+ Clip / Drag", "Place take · drag beats or lanes"),
+                    ("Ctrl+D / Delete", "Duplicate clip · delete clip/auto"),
+                    ("Right-Click Clip", "DAG menu on source take or curve"),
+                    ("Wheel / Ctrl", "Scroll beats · zoom timeline"),
+                    ("Space / ✦ Render", "Live track + auto · bounce full mix"),
+                ],
+                "track.add_clip track_song <take> · track.set_bars",
+            )
+        if kind in ("mix_board", "mix_channel", "fx_chain"):
+            return (
+                "Mixer Console & FX Rack",
+                [
+                    ("Drag Fader/Pan", "Live <10ms gain (-48..+6dB) & pan"),
+                    ("Dbl-Click", "Reset fader to 0dB · pan to Ctr"),
+                    ("Click Strip", "Inspect Name, Key, Sends & FX Rack"),
+                    ("Master Strip", "Edit Target LUFS & Master Bus FX"),
+                    ("FX < > ON × SC", "Reorder · bypass · knobs · sidechain"),
+                    ("Right-Click dB", "DAG menu on gain, pan, send or FX"),
+                    ("⬇ Export WAV", "Export 48kHz stereo master WAV"),
+                ],
+                "mixer.set_gain ch_piano -3 · export.master",
+            )
+        return (
+            "Node & Value Editor",
+            [
+                ("Click Revolver", "Rotate Phrase / Voice / Take / Track / Mixer"),
+                ("Right-Click Node", "Derive & Replace · Thaw · Rename · ⇄ Use"),
+                ("DAG Outliner", "Click to focus · Wheel scroll · Ctrl+B toggle"),
+                ("Command Bar (>)", "Type any command + Enter · Log shows .ss"),
+                ("Ctrl+Z / Ctrl+Y", "Undo / Redo across the entire DAG"),
+            ],
+            "bpm 120 · decimal.derive bpm op=scale factor=0.5 replace_id=bpm",
+        )
+
+    def _render_help_card(self, ctx: Any, vw: float, vh: float) -> None:
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        hx, hy, hw, hh = self._help_card_rect(vw)
+        title, rows, cmds = self._context_help_content()
+
+        # Backdrop click closes popover cleanly
+        sc.hit_region("help_backdrop", 0.0, 0.0, vw, vh, capture_drag=False)
+
+        sc.rounded_rect(
+            hx, hy, hw, hh, corner_radius=8,
+            fill=C(11, 17, 32, 250), border_width=1.4, border_color=C.from_hex(0x38BDF8),
+        )
+        sc.text(hx + 12.0, hy + 9.0, f"?  {title}", font_size=12.0, bold=True, color=C.from_hex(0x38BDF8))
+        nb.button("btn_close_help", "×", accent=C.from_hex(0x475569), rect=(hx + hw - 32.0, hy + 6.0, 24.0, 22.0))
+        sc.rounded_rect(hx + 8.0, hy + 33.0, hw - 16.0, 1.0, fill=C.from_hex(0x1E293B))
+
+        ry = hy + 42.0
+        for key_lbl, desc in rows[:8]:
+            sc.text(hx + 12.0, ry, key_lbl[:19], font_size=10.0, mono=True, bold=True, color=C.from_hex(0x7DD3FC))
+            sc.text(hx + 148.0, ry, desc[:38], font_size=10.0, color=C.from_hex(0xE2E8F0))
+            ry += 24.0
+
+        # Compact CLI examples footer
+        fy = hy + hh - 46.0
+        sc.rounded_rect(hx + 8.0, fy - 4.0, hw - 16.0, 1.0, fill=C.from_hex(0x1E293B))
+        sc.text(hx + 12.0, fy + 2.0, "Command Bar (>):", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+        sc.text(hx + 12.0, fy + 18.0, cmds[:56], font_size=9.5, mono=True, color=C.from_hex(0xFBBF24))
 
     def _render_command_bar(self, ctx: Any, vw: float, vh: float) -> None:
         nb = self.notebook
@@ -4135,24 +4453,39 @@ class GessoStudioApp:
         if self._last_export_summary and cw > 760.0:
             sc.text(cx + 290.0, 95.0, self._last_export_summary[:38], font_size=9.5, mono=True, color=C.from_hex(0x4ADE80))
 
-        # Layout split: Upper Console (~56%) + Lower Horizontal Multi-Knob FX Rack (~42%)
+        # Layout split: Upper Console + Channel Inspector (~56%) + Lower Horizontal All-Param FX Rack (~42%)
         body_y = 124.0
-        body_h = max(320.0, vh - body_y - 46.0)
-        fx_h = max(168.0, min(204.0, body_h * 0.40))
-        deck_h = max(180.0, body_h - fx_h - 10.0)
+        body_h = max(340.0, vh - body_y - 46.0)
+        fx_h = max(188.0, min(220.0, body_h * 0.42))
+        deck_h = max(210.0, body_h - fx_h - 8.0)
 
-        sc.rounded_rect(cx, body_y, cw, deck_h, corner_radius=8, fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x334155))
+        insp_w = 272.0
+        console_w = max(420.0, cw - insp_w - 8.0)
+        sc.rounded_rect(cx, body_y, console_w, deck_h, corner_radius=8, fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x334155))
 
         self._mixer_channel_slots = []
         self._mixer_meter_rects = {}
         self._mixer_fader_rects = {}
         self._mixer_pan_rects = {}
         self._mixer_send_rects = {}
+        self._mix_insp_sends = []
 
-        master_w = 148.0
-        strip_w = 138.0
-        gap = 8.0
-        max_ch = min(8, max(1, int((cw - master_w - 24.0) // (strip_w + gap))))
+        master_w = 136.0
+        strip_w = 130.0
+        gap = 7.0
+        avail_ch_w = console_w - master_w - 22.0
+        max_ch = min(8, max(1, int(avail_ch_w // (strip_w + gap))))
+        max_scroll = max(0, len(ch_ids) - max_ch)
+        self._mixer_strip_scroll = max(0, min(self._mixer_strip_scroll, max_scroll))
+        vis_ch_ids = ch_ids[self._mixer_strip_scroll : self._mixer_strip_scroll + max_ch]
+
+        if max_scroll > 0:
+            for wid, lbl, rect in [
+                ("btn_mix_strip_prev", "‹", (cx + console_w - master_w - 56.0, body_y + 4.0, 20.0, 20.0)),
+                ("btn_mix_strip_next", "›", (cx + console_w - master_w - 32.0, body_y + 4.0, 20.0, 20.0)),
+            ]:
+                if not self._widget_occluded(rect):
+                    nb.button(wid, lbl, accent=C.from_hex(0x334155), rect=rect)
 
         def _draw_strip(node: Node, sx: float, sw: float, *, is_master: bool = False, slot_idx: int = -1) -> None:
             sel_key = "__master__" if is_master else node.id
@@ -4258,19 +4591,142 @@ class GessoStudioApp:
                     if self._context_menu is None:
                         sc.hit_region(f"send:{node.id}:{sid0}", snd_x, snd_y, snd_w, 16.0, capture_drag=True, cursor="pointer")
 
-        sx = cx + 10.0
-        for idx, cid in enumerate(ch_ids[:max_ch]):
+        sx = cx + 8.0
+        for idx, cid in enumerate(vis_ch_ids):
             self._mixer_channel_slots.append(cid)
             _draw_strip(g.get(cid), sx, strip_w, is_master=False, slot_idx=idx)
             sx += strip_w + gap
 
-        # Pinned Master Bus strip on the right
-        _draw_strip(board, cx + cw - master_w - 10.0, master_w, is_master=True)
+        # Pinned Master Bus strip on right of Console Deck
+        _draw_strip(board, cx + console_w - master_w - 8.0, master_w, is_master=True)
 
-        # --- Lower Panel: Horizontal FX Rack for Selected Channel or Master ---
-        fx_y = body_y + deck_h + 10.0
-        sc.rounded_rect(cx, fx_y, cw, fx_h, corner_radius=8, fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155))
+        # --- Right-Side Selected Channel Inspector (`SPEC-019`: edit EVERY channel/master parameter!) ---
+        ix = cx + console_w + 8.0
+        iy = body_y
+        sc.rounded_rect(ix, iy, insp_w, deck_h, corner_radius=8, fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x38BDF8))
         owner_node = board if self.selected_mixer_channel_id == "__master__" else (g.get(self.selected_mixer_channel_id) if self.selected_mixer_channel_id in g else board)
+        is_owner_master = owner_node.kind == "mix_board"
+
+        sc.text(
+            ix + 10.0, iy + 9.0,
+            "Master Bus Inspector" if is_owner_master else "Channel Inspector",
+            font_size=11.5, bold=True, color=C.from_hex(0xE9D5FF if is_owner_master else 0x38BDF8),
+        )
+        if not is_owner_master:
+            del_r = (ix + insp_w - 58.0, iy + 5.0, 50.0, 22.0)
+            if not self._widget_occluded(del_r):
+                nb.button("btn_mix_del_ch", "× Del", accent=C.from_hex(0xDC2626), rect=del_r)
+
+        ry = iy + 34.0
+        # 1. Name
+        sc.text(ix + 10.0, ry + 5.0, "Name", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+        nr = (ix + 54.0, ry, insp_w - 64.0, 24.0)
+        if not self._widget_occluded(nr):
+            nb.text_input("mix_ch_name", "", value=_display_name(owner_node), rect=nr)
+        ry += 29.0
+
+        # 2. Routing Key (channel) or Target LUFS (master)
+        if is_owner_master:
+            lufs_v = self._resolve_decimal_param(board, "target_lufs_node_id", "target_lufs", -14.0)
+            sc.text(ix + 10.0, ry + 5.0, "LUFS", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+            lr = (ix + 54.0, ry, 74.0, 24.0)
+            if not self._widget_occluded(lr):
+                nb.text_input("mix_master_lufs_in", "", value=f"{lufs_v:.1f}", rect=lr)
+            for wid, lbl, rect in [
+                ("btn_mix_lufs_dec", "−1", (ix + 134.0, ry, 34.0, 24.0)),
+                ("btn_mix_lufs_inc", "+1", (ix + 172.0, ry, 34.0, 24.0)),
+            ]:
+                if not self._widget_occluded(rect):
+                    nb.button(wid, lbl, accent=C.from_hex(0x334155), rect=rect)
+            ry += 29.0
+        else:
+            sc.text(ix + 10.0, ry + 5.0, "Key", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+            kr = (ix + 54.0, ry, insp_w - 64.0, 24.0)
+            if not self._widget_occluded(kr):
+                nb.text_input("mix_ch_key", "", value=str(owner_node.payload.get("channel_key", "")), rect=kr)
+            ry += 29.0
+
+        # 3. Precision Gain (dB) + Unity 0 dB reset
+        cur_db = self._channel_gain_db(owner_node)
+        sc.text(ix + 10.0, ry + 5.0, "Gain", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+        gr = (ix + 54.0, ry, 74.0, 24.0)
+        if not self._widget_occluded(gr):
+            nb.text_input("mix_ch_gain_in", "", value=f"{cur_db:.1f}", rect=gr)
+        sc.text(ix + 132.0, ry + 5.0, "dB", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
+        z_r = (ix + 154.0, ry, 44.0, 24.0)
+        if not self._widget_occluded(z_r):
+            nb.button("btn_mix_gain_zero", "0 dB", accent=C.from_hex(0x334155), rect=z_r)
+        ry += 29.0
+
+        if not is_owner_master:
+            # 4. Precision Pan + Center reset
+            cur_pan = self._channel_pan(owner_node)
+            sc.text(ix + 10.0, ry + 5.0, "Pan", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+            pr_in = (ix + 54.0, ry, 74.0, 24.0)
+            if not self._widget_occluded(pr_in):
+                nb.text_input("mix_ch_pan_in", "", value=f"{cur_pan:.2f}", rect=pr_in)
+            c_r = (ix + 154.0, ry, 44.0, 24.0)
+            if not self._widget_occluded(c_r):
+                nb.button("btn_mix_pan_center", "Ctr", accent=C.from_hex(0x334155), rect=c_r)
+            ry += 30.0
+
+            # 5. Full Sends Routing (PRE/POST, level bar, remove + Add Send target picker)
+            sc.rounded_rect(ix + 8.0, ry, insp_w - 16.0, 1.0, fill=C.from_hex(0x1E293B))
+            ry += 6.0
+            o_sends = owner_node.payload.get("sends") if isinstance(owner_node.payload.get("sends"), list) else []
+            sc.text(ix + 10.0, ry, f"Sends ({len(o_sends)})", font_size=9.5, mono=True, bold=True, color=C.from_hex(0xC084FC))
+            ry += 16.0
+            for si, s_item in enumerate(o_sends[:3]):
+                if ry + 22.0 > iy + deck_h - 32.0:
+                    break
+                sid = str(s_item.get("send_id", f"s_{si}"))
+                self._mix_insp_sends.append((owner_node.id, sid))
+                tgt_id = str(s_item.get("target_channel_id") or "")
+                tgt_lbl = _display_name(g.get(tgt_id)).replace("Mix: ", "").replace(" (Send)", "")[:9] if tgt_id in g else tgt_id[:9]
+                lnid = str(s_item.get("level_node_id") or "")
+                lvl = float(g.get(lnid).as_decimal()) if (lnid and lnid in g and g.get(lnid).kind == "decimal") else float(s_item.get("level", 0.0))
+                is_pre = bool(s_item.get("pre_fader", False))
+
+                # Draggable send bar
+                sb_x, sb_w = ix + 10.0, insp_w - 92.0
+                sc.rounded_rect(sb_x, ry, sb_w, 20.0, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x334155))
+                sc.rounded_rect(sb_x + 1.0, ry + 1.0, max(2.0, (sb_w - 2.0) * max(0.0, min(1.0, lvl))), 18.0, corner_radius=3.0, fill=C(124, 58, 237, 175))
+                sc.text(sb_x + 5.0, ry + 4.0, f"→{tgt_lbl} {lvl:.2f}", font_size=9.0, mono=True, color=C.from_hex(0xF8FAFC))
+                self._mixer_send_rects[(owner_node.id, sid)] = (sb_x, ry, sb_w, 20.0)
+                if self._context_menu is None:
+                    sc.hit_region(f"send:{owner_node.id}:{sid}", sb_x, ry, sb_w, 20.0, capture_drag=True, cursor="pointer")
+
+                pre_r = (sb_x + sb_w + 4.0, ry, 42.0, 20.0)
+                rm_sr = (sb_x + sb_w + 50.0, ry, 24.0, 20.0)
+                if not self._widget_occluded(pre_r):
+                    nb.button(f"btn_send_pre_{si}", "PRE" if is_pre else "PST", accent=C.from_hex(0x0284C7 if is_pre else 0x334155), rect=pre_r)
+                if not self._widget_occluded(rm_sr):
+                    nb.button(f"btn_send_rm_{si}", "×", accent=C.from_hex(0x64748B), rect=rm_sr)
+                ry += 24.0
+
+            # Add Send row at bottom of Inspector
+            existing_tgts = {str(s.get("target_channel_id")) for s in o_sends}
+            send_cands = [
+                (cid, _display_name(g.get(cid)).replace("Mix: ", "")[:14])
+                for cid in ch_ids
+                if cid != owner_node.id and cid not in existing_tgts
+            ]
+            if send_cands:
+                if not any(k == self._mix_send_target_id for k, _ in send_cands):
+                    self._mix_send_target_id = send_cands[0][0]
+                add_y = iy + deck_h - 30.0
+                s_dd_r = (ix + 10.0, add_y, insp_w - 86.0, 24.0)
+                s_btn_r = (ix + insp_w - 70.0, add_y, 60.0, 24.0)
+                if not self._widget_occluded(s_dd_r):
+                    nb.dropdown("mix_send_target_sel", "", send_cands, value=self._mix_send_target_id, rect=s_dd_r)
+                if not self._widget_occluded(s_btn_r):
+                    nb.button("btn_mix_add_send", "+ Send", accent=C.from_hex(0x7C3AED), rect=s_btn_r)
+        else:
+            sc.text(ix + 10.0, ry + 8.0, "Tip: Double-click any fader\nfor 0.0 dB or pan for Ctr.\nRight-click dB for DAG menu.", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
+
+        # --- Lower Panel: All-Parameter Reorderable Horizontal FX Rack ---
+        fx_y = body_y + deck_h + 8.0
+        sc.rounded_rect(cx, fx_y, cw, fx_h, corner_radius=8, fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155))
         fx_id = str(owner_node.payload.get("fx_chain_node_id") or "")
         fx_node = g.get(fx_id) if (fx_id and fx_id in g) else None
         self._fx_active_chain_id = fx_node.id if fx_node is not None else None
@@ -4304,8 +4760,8 @@ class GessoStudioApp:
             if not mods:
                 sc.text(cx + 16, card_y + 24, "Empty FX Rack — pick a Preset or click + FX to build a signal chain.", font_size=11.0, mono=True, color=C.from_hex(0x64748B))
             else:
-                n_show = min(6, len(mods))
-                card_w = max(142.0, min(204.0, (cw - 24.0 - (n_show - 1) * 16.0) / n_show))
+                n_show = min(5, len(mods))
+                card_w = max(172.0, min(230.0, (cw - 24.0 - (n_show - 1) * 14.0) / n_show))
                 mx_c = cx + 12.0
                 for mi, m in enumerate(mods[:n_show]):
                     mtype = str(m.get("type", "?")).lower()
@@ -4317,6 +4773,15 @@ class GessoStudioApp:
                         border_color=C.from_hex(0x38BDF8 if enabled else 0x1E293B),
                     )
                     sc.text(mx_c + 8.0, card_y + 7.0, mtype.upper(), font_size=11.0, bold=True, color=C.from_hex(0xF8FAFC if enabled else 0x64748B))
+                    # Reorder (`<`/`>`), Bypass (`ON`/`BYP`), and Remove (`×`) buttons in card header
+                    if mi > 0:
+                        l_r = (mx_c + card_w - 122.0, card_y + 4.0, 22.0, 20.0)
+                        if not self._widget_occluded(l_r):
+                            nb.button(f"btn_fx_left_{mi}", "<", accent=C.from_hex(0x334155), rect=l_r)
+                    if mi < len(mods) - 1:
+                        r_r = (mx_c + card_w - 98.0, card_y + 4.0, 22.0, 20.0)
+                        if not self._widget_occluded(r_r):
+                            nb.button(f"btn_fx_right_{mi}", ">", accent=C.from_hex(0x334155), rect=r_r)
                     tog_r = (mx_c + card_w - 72.0, card_y + 4.0, 38.0, 20.0)
                     rm_r = (mx_c + card_w - 30.0, card_y + 4.0, 24.0, 20.0)
                     if not self._widget_occluded(tog_r):
@@ -4324,19 +4789,26 @@ class GessoStudioApp:
                     if not self._widget_occluded(rm_r):
                         nb.button(f"btn_fx_rm_{mi}", "×", accent=C.from_hex(0x64748B), rect=rm_r)
 
-                    # Render up to 3 multi-knob parameter rows per module (`SPEC-018`)
+                    # Render ALL DSP parameters (up to 4 rows) + Sidechain selector on COMP (`SPEC-019`)
                     specs = FX_MODULE_PARAMS.get(mtype) or []
-                    row_y = card_y + 30.0
-                    for pi, (pkey, slbl, unit, _step, _lo, _hi) in enumerate(specs[:3]):
+                    row_y = card_y + 28.0
+                    for pi, (pkey, slbl, unit, _step, _lo, _hi) in enumerate(specs[:4]):
                         val = float(m.get(pkey, 0.0))
-                        sc.text(mx_c + 8.0, row_y + 3.0, f"{slbl} {val:g}{unit}", font_size=9.5, mono=True, color=C.from_hex(0xCBD5E1 if enabled else 0x475569))
-                        dec_r = (mx_c + card_w - 54.0, row_y, 22.0, 20.0)
-                        inc_r = (mx_c + card_w - 28.0, row_y, 22.0, 20.0)
+                        sc.text(mx_c + 8.0, row_y + 2.5, f"{slbl} {val:g}{unit}", font_size=9.5, mono=True, color=C.from_hex(0xCBD5E1 if enabled else 0x475569))
+                        dec_r = (mx_c + card_w - 54.0, row_y, 22.0, 18.0)
+                        inc_r = (mx_c + card_w - 28.0, row_y, 22.0, 18.0)
                         if not self._widget_occluded(dec_r):
                             nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x334155), rect=dec_r)
                         if not self._widget_occluded(inc_r):
                             nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x334155), rect=inc_r)
-                        row_y += 24.0
+                        row_y += 21.0
+
+                    if mtype == "comp" and row_y + 20.0 <= card_y + card_h - 2.0:
+                        sc_id = str(m.get("sidechain_node_id") or "")
+                        sc_lbl = _display_name(g.get(sc_id)).replace("Mix: ", "")[:10] if (sc_id and sc_id in g) else "None"
+                        sc_r = (mx_c + 8.0, card_y + card_h - 23.0, card_w - 16.0, 19.0)
+                        if not self._widget_occluded(sc_r):
+                            nb.button(f"btn_fx_sc_{mi}", f"SC: {sc_lbl}", accent=C.from_hex(0x7C3AED if sc_id else 0x1E293B), rect=sc_r)
 
                     if mi < n_show - 1:
                         sc.text(mx_c + card_w + 3.0, card_y + card_h * 0.45, "→", font_size=11.5, color=C.from_hex(0x475569))

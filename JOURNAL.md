@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 022: Ship `WRK-023` Complete Mixer Console — Selected Channel / Master Inspector, Full Sends & All-Parameter Reorderable FX Rack (`SPEC-019`)
+
+### Decisions
+
+- **DEC-030**: Pair the vertical Console Strips + pinned Master Bus with a dedicated `272 px` **Selected Channel / Master Bus Inspector** on the right of the Mixer deck (`specs/019-complete-mixer-console-and-channel-inspector.md`) and expand the bottom Horizontal FX Rack to expose every DSP parameter in `engine/mixer_dsp.py` (including `COMP` `attack_ms`/`release_ms`/`sidechain_node_id`, `CHORUS` `depth_ms`, and `<`/`>` module reordering).
+  - **Why:** Keeps vertical channel strips spacious and tactile (fader + VU + dB + pan + M/S + primary send + double-click reset) while exposing 100% of every channel's properties (Name, Routing Key, exact dB/Pan, Master Target LUFS, multi-send `+ Send`/`PRE`/`PST`/`×`, Channel Delete) cleanly in one place.
+  - **Rejected:** Cramming 12+ text inputs and send rows into narrow `130 px` strips or hiding Routing Key / LUFS / Send creation behind raw CLI commands.
+  - **Reversibility:** High (all inspector controls emit canonical `mixer.*` / `fx.*` `CommandBus` commands).
+
+### Kaizen
+
+- **Learned:** Auditing `core/kinds.py` + `engine/mixer_dsp.py` field-by-field before designing the Mixer polish surfaced every single hidden parameter (`channel_key`, `target_lufs`, `pre_fader`, `attack_ms`, `release_ms`, `sidechain_node_id`, `depth_ms`) so nothing was missed.
+- **Mistakes & mechanism:** Initial `18 px` wide `←`/`→` FX reorder buttons clipped slightly inside Gesso's button padding -> caught immediately by visual PNG inspection of `mixer_complete.png`, widened to `22 px` with crisp ASCII `<`/`>`, re-verified `72 passed` + `tools/gate.py` 7/7 green.
+- **Next:** Live Wayland mixing test on `/tmp/super-studio-gesso-test` and commit `WRK-023` when ready!
+
 ## 2026-12-21 — Session 021: Ship `WRK-022` Studio Ergonomics Across Phrase (`WRK-015`), Track Live Automation & Waveforms, and Mixer Sends / Multi-Knob FX / Master WAV Export (`SPEC-018`)
 
 ### Decisions
@@ -152,18 +167,3 @@
 - **Learned:** Enforcing strict 1:1 Finnish syllable-to-note melodies (`T04`) + `[Chorus]` (`T01`) + space-insensitive Finnish compound CER in `engine/training/distill.py` raised Stage 5 XL's distillation acceptance rate from `37.5%` on the 8-clip pilot to **`75.27%` (`1,129 / 1,500`, `3.25 h`, `mean_cer=1.44%`, `mean_fcpe_oct_fold=0.8300`, `mean_align_score=0.9169`)** across all 8 personas in **18m 23s wall-clock (~1.41 L40S GPU-hrs ≈ $2.81)**. Combined with `WRK-005a` (`$0.23`), `daw-instrument-vol` now holds **19.58 h** of aligned IPA + 100 Hz F0 Finnish vocals for ~$3.04 total.
 - **Mistakes & mechanism:** Two of the 30 distillation shards (`005` and `025`) slowed down (`421–665 s` vs `~140 s` typical) due to uncapped Whisper decoding on a few sustained singing clips -> added `max_new_tokens=160` to `self.whisper(...)` in `engine/training/modal_distill.py` and verified `svs_planner.py` + `svs_model.py` (`78,895,649` params, finite OT-CFM backward + 4-step midpoint CFG sampling + BigVGAN mel extractor).
 - **Next:** Build `engine/training/modal_svs_train.py` (data loader over `/vol/aligned/finnish_vocal_hq` + `/vol/aligned/finnish_distill_stage5` + optional `/vol/gtsinger`, BigVGAN-v2 mel caching + OT-CFM training + periodic Whisper CER & FCPE pitch eval on *Musta Joulu* / *Katkarapukonsertto*), run a 5-min Modal smoke test, and launch `WRK-006` SVS training!
-
-## 2026-12-20 — Session 012: Ship `WRK-005a` Finnish Forced Alignment (`MMS_FA`) + 100 Hz F0 (`torchfcpe`) Across All 6,920 Clips
-
-### Decisions
-
-- **DEC-016**: Align `/vol/finnish_vocal_hq` using `torchaudio.pipelines.MMS_FA` (`with_star=False`, `log_softmax`) paired with a pure-Python orthography-to-IPA projection (`engine/training/alignment.py`) and 100 Hz `torchfcpe` F0 + RMS stored in sharded `.npz` bundles (`500` clips/shard) on `daw-instrument-vol:/vol/aligned/finnish_vocal_hq`.
-  - **Why:** Finnish orthography is ~1:1 phonemic, so romanized `MMS_FA` character spans project losslessly onto our 55-token canonical Finnish IPA inventory (`engine/finnish.py`) with zero CTC spike-lag, zero Kaldi/MFA dependency fragility, and resolution-independent second-domain timestamps usable by any downstream `WRK-006` SVS mel hop; sharded `.npz` avoids 6,920 tiny FUSE files and makes Modal runs resumable.
-  - **Rejected:** Montreal Forced Aligner / Kaldi (heavy conda/C++ build fragility and no native Finnish IPA geminate preservation) or standard ASR Wav2Vec2 CTC without alignment regularization (prone to CTC emission lag).
-  - **Reversibility:** High (every raw clip & non-destructive QC report remains in `manifest.jsonl`, and `modal_align.py` is cleanly separated from `WRK-006`).
-
-### Kaizen
-
-- **Learned:** Running a 10-clip Modal smoke test (`--limit 10`, ~$0.01) before the full 6,920-clip batch immediately exposed real CTC spike physics: `MMS_FA` emits crisp 1-frame (20 ms) spikes separated by blanks, so `collapsed_ratio` must be computed *post-expansion* and `max_intra_word_gap_sec=0.28s` / `min_sil_sec=0.08s` prevents spurious `<sil>` splits inside stretched diphthongs (`"ei"`, 141 ms). Sharding across 4× `L4` aligned all **6,920 clips (16.34 h)** in **5m 33s wall-clock (~18.2 GPU-min, ~$0.23)** with **6,915/6,920 (`99.93%`) passing QC** and **`mean_ok_align_score = 0.9425`** across 46 Finnish IPA phonemes.
-- **Mistakes & mechanism:** Resampling peak-normalized clips with `torchaudio.functional.resample` produced +0.07–1.0 dB inter-sample overshoot (`~1.008–1.12`), triggering harmless `torchfcpe` `MelModule` warning prints -> added `.clamp(-1.0, 1.0)` after resampling in `engine/training/modal_align.py` and added regression test `test_pos02c_realistic_mms_fa_1frame_ctc_spikes_and_stretched_diphthong` in `tests/test_alignment.py` (`6 passed`, `tools/gate.py` 7/7 + `--self-test` green).
-- **Next:** Proceed to `WRK-005b` (optional 500–1,000 clip Stage 5 Finnish singing distillation — on Modal or locally overnight on Intel Arc XPU) and align `/vol/gtsinger` (or jump into `specs/009` for `WRK-006` ~80M Finnish Flow-Matching SVS).

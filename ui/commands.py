@@ -27,7 +27,7 @@ FX_MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
     "eq3": {"type": "eq3", "enabled": True, "low_db": 0.0, "mid_db": 0.0, "high_db": 0.0},
     "comp": {"type": "comp", "enabled": True, "threshold_db": -16.0, "ratio": 3.0, "attack_ms": 12.0, "release_ms": 140.0},
     "drive": {"type": "drive", "enabled": True, "amount": 0.25},
-    "chorus": {"type": "chorus", "enabled": True, "wet": 0.25, "rate_hz": 1.2},
+    "chorus": {"type": "chorus", "enabled": True, "wet": 0.25, "rate_hz": 1.2, "depth_ms": 6.0},
     "delay": {"type": "delay", "enabled": True, "wet": 0.22, "time_ms": 375.0, "feedback": 0.35},
     "room": {"type": "room", "enabled": True, "wet": 0.22, "decay_sec": 1.6},
     "limiter": {"type": "limiter", "enabled": True, "ceiling_db": -1.0},
@@ -1236,6 +1236,157 @@ class CommandBus:
             fp["modules"] = mods
             res = c.update_node(fid, {"payload": fp})
             return f"Removed {str(removed.get('type', '?')).upper()}", res, True, format_command("fx.remove_module", fid, idx=idx)
+
+        if v == "mixer.set_channel_key":
+            if len(args) < 2:
+                raise ValueError("Usage: mixer.set_channel_key <channel_id> <key>")
+            cid = self._resolve_node_ref(args[0])
+            new_key = args[1].strip()
+            if not new_key:
+                raise ValueError("Channel key cannot be empty")
+            ch = g.get(cid)
+            if ch.kind != "mix_channel":
+                raise TypeError(f"Expected `mix_channel`, got `{ch.kind}` ({cid})")
+            cp = ch.payload_copy()
+            cp["channel_key"] = new_key
+            res = c.update_node(cid, {"payload": cp})
+            norm_k = str(res["node"]["payload"]["channel_key"])
+            return f"Routing key -> {norm_k}", res, True, format_command("mixer.set_channel_key", cid, norm_k)
+
+        if v == "mixer.set_lufs":
+            if len(args) < 2:
+                raise ValueError("Usage: mixer.set_lufs <board_id> <lufs>")
+            bid = self._resolve_node_ref(args[0])
+            lufs = round(float(args[1]), 1)
+            if not (-24.0 <= lufs <= -6.0):
+                raise ValueError(f"Target LUFS must be in [-24, -6], got {lufs}")
+            bd = g.get(bid)
+            if bd.kind != "mix_board":
+                raise TypeError(f"Expected `mix_board`, got `{bd.kind}` ({bid})")
+            lnid = bd.payload.get("target_lufs_node_id")
+            if lnid and str(lnid) in g:
+                ln = g.get(str(lnid))
+                if not ln.is_editable:
+                    raise ValueError(f"Target LUFS node `{ln.id}` is derived/immutable — thaw it first")
+                res = c.update_node(ln.id, {"payload": {"value": Decimal(str(lufs)), "unit": "LUFS"}})
+            else:
+                bp = bd.payload_copy()
+                bp["target_lufs"] = Decimal(str(lufs))
+                res = c.update_node(bid, {"payload": bp})
+            return f"Target LUFS = {lufs:.1f}", res, True, format_command("mixer.set_lufs", bid, lufs)
+
+        if v == "mixer.add_send":
+            if len(args) < 1 or "target" not in kw:
+                raise ValueError("Usage: mixer.add_send <channel_id> target=<target_ch_id> [level=0.20] [pre_fader=false]")
+            cid = self._resolve_node_ref(args[0])
+            tgt_id = self._resolve_node_ref(kw["target"])
+            if cid == tgt_id:
+                raise ValueError("Cannot route a channel send to itself")
+            ch = g.get(cid)
+            tgt = g.get(tgt_id)
+            if ch.kind != "mix_channel" or tgt.kind != "mix_channel":
+                raise TypeError("Both source and target of `mixer.add_send` must be `mix_channel` nodes")
+            lvl = max(0.0, min(1.5, round(float(kw.get("level", "0.2")), 2)))
+            pre = _as_bool(kw.get("pre_fader"), False)
+            sends = list(ch.payload.get("sends") or []) if isinstance(ch.payload.get("sends"), list) else []
+            if any(s.get("target_channel_id") == tgt_id for s in sends):
+                raise ValueError(f"Channel `{cid}` already sends to `{tgt_id}`")
+            lvl_res = c.create_node({"kind": "decimal", "name": "", "payload": {"value": Decimal(str(lvl)), "unit": "send"}})
+            lvl_id = str(lvl_res["node"]["id"])
+            sid = kw.get("send_id") or f"s_{tgt.payload.get('channel_key', tgt_id)[-8:]}_{len(sends) + 1}"
+            try:
+                cp = ch.payload_copy()
+                cur_s = list(cp.get("sends") or []) if isinstance(cp.get("sends"), list) else []
+                cur_s.append({"send_id": sid, "target_channel_id": tgt_id, "level_node_id": lvl_id, "pre_fader": pre})
+                cp["sends"] = cur_s
+                res = c.update_node(cid, {"payload": cp})
+            except Exception:
+                if lvl_id in g:
+                    c.delete_node(lvl_id)
+                raise
+            canon = format_command("mixer.add_send", cid, target=tgt_id, level=lvl, pre_fader=pre)
+            return f"Added send -> {tgt.name or tgt_id}", {"send_id": sid, **res}, True, canon
+
+        if v == "mixer.remove_send":
+            if len(args) < 1 or "send_id" not in kw:
+                raise ValueError("Usage: mixer.remove_send <channel_id> send_id=<id>")
+            cid = self._resolve_node_ref(args[0])
+            sid = kw["send_id"]
+            ch = g.get(cid)
+            if ch.kind != "mix_channel":
+                raise TypeError(f"Expected `mix_channel`, got `{ch.kind}` ({cid})")
+            sends = list(ch.payload.get("sends") or []) if isinstance(ch.payload.get("sends"), list) else []
+            removed = next((s for s in sends if s.get("send_id") == sid), None)
+            if removed is None:
+                raise LookupError(f"Send `{sid}` not found on channel `{cid}`")
+            cp = ch.payload_copy()
+            cp["sends"] = [s for s in sends if s.get("send_id") != sid]
+            res = c.update_node(cid, {"payload": cp})
+            lnid = str(removed.get("level_node_id") or "")
+            if lnid and lnid in g:
+                ln = g.get(lnid)
+                if not ln.is_named and not g.owner_ids(lnid) and not g.tags_for_node(lnid):
+                    c.delete_node(lnid)
+            return f"Removed send {sid}", res, True, format_command("mixer.remove_send", cid, send_id=sid)
+
+        if v == "mixer.toggle_send_pre":
+            if len(args) < 1 or "send_id" not in kw:
+                raise ValueError("Usage: mixer.toggle_send_pre <channel_id> send_id=<id>")
+            cid = self._resolve_node_ref(args[0])
+            sid = kw["send_id"]
+            ch = g.get(cid)
+            if ch.kind != "mix_channel":
+                raise TypeError(f"Expected `mix_channel`, got `{ch.kind}` ({cid})")
+            cp = ch.payload_copy()
+            sends = [dict(s) for s in (cp.get("sends") or [])] if isinstance(cp.get("sends"), list) else []
+            target_s = next((s for s in sends if s.get("send_id") == sid), None)
+            if target_s is None:
+                raise LookupError(f"Send `{sid}` not found on channel `{cid}`")
+            new_pre = not bool(target_s.get("pre_fader", False))
+            target_s["pre_fader"] = new_pre
+            cp["sends"] = sends
+            res = c.update_node(cid, {"payload": cp})
+            return f"Send {sid} -> {'PRE' if new_pre else 'POST'}", res, True, format_command("mixer.toggle_send_pre", cid, send_id=sid)
+
+        if v == "fx.move_module":
+            if len(args) < 1 or "idx" not in kw or "dir" not in kw:
+                raise ValueError("Usage: fx.move_module <fx_chain_id> idx=<int> dir=-1|1")
+            fid = self._resolve_node_ref(args[0])
+            idx = int(kw["idx"])
+            delta = -1 if int(kw["dir"]) < 0 else 1
+            fn = g.get(fid)
+            fp = fn.payload_copy()
+            mods = [dict(m) for m in (fp.get("modules") or [])]
+            nxt = idx + delta
+            if not (0 <= idx < len(mods)) or not (0 <= nxt < len(mods)):
+                raise IndexError("Cannot move FX module past chain boundary")
+            mods[idx], mods[nxt] = mods[nxt], mods[idx]
+            fp["modules"] = mods
+            res = c.update_node(fid, {"payload": fp})
+            return f"Moved {str(mods[nxt].get('type', '?')).upper()} {'left' if delta < 0 else 'right'}", res, True, format_command("fx.move_module", fid, idx=idx, dir=delta)
+
+        if v == "fx.set_sidechain":
+            if len(args) < 1 or "idx" not in kw or "source" not in kw:
+                raise ValueError("Usage: fx.set_sidechain <fx_chain_id> idx=<int> source=<channel_id|none>")
+            fid = self._resolve_node_ref(args[0])
+            idx = int(kw["idx"])
+            src_raw = kw["source"].strip()
+            fn = g.get(fid)
+            fp = fn.payload_copy()
+            mods = [dict(m) for m in (fp.get("modules") or [])]
+            if not (0 <= idx < len(mods)):
+                raise IndexError(f"FX module index {idx} out of range")
+            if src_raw.lower() in ("", "none", "off"):
+                mods[idx].pop("sidechain_node_id", None)
+                lbl = "None"
+            else:
+                src_id = self._resolve_node_ref(src_raw)
+                src_n = g.get(src_id)
+                mods[idx]["sidechain_node_id"] = src_id
+                lbl = src_n.name or src_id
+            fp["modules"] = mods
+            res = c.update_node(fid, {"payload": fp})
+            return f"Sidechain -> {lbl}", res, True, format_command("fx.set_sidechain", fid, idx=idx, source=src_raw)
 
         if v == "export.master":
             tid = self._resolve_node_ref(kw["track"]) if kw.get("track") else None

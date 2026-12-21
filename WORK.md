@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-022` complete across Phrase, Track & Mixer ergonomics!)*
+*(Queue open — `WRK-023` complete! Every channel, send, Master LUFS, and FX parameter is directly editable in the Mixer console.)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -33,7 +33,16 @@
 - **Because:** Hand-drawing repetitive rhythms, walking basslines, arpeggios, and drum patterns is slow, and Super Studio's Provenance DAG already supports live parametric derivations and explicit `thaw()` editing — making generative preset phrases (Bjorklund Euclidean rhythm generator `E(k, n, rot)`, chord-progression arpeggiator, bassline/comping presets) a natural first-class DAG superpower.
 - **Postcondition:** Pure-Python generators in `core/`/`engine/` produce deterministic derived `phrase` nodes from editable `Decimal`/chord parameters (`E(k, n, rot)`, swing, velocity accents, scale/chord voicing) with instant UI creation, live parameter re-derivation, and 1-click `Thaw` into manual Piano Roll editing (`pytest` + `tools/gate.py` 7/7 green).
 
+### WRK-024: Parametric Voice Sample Synthesizer & Timbre Designer (Inventing Non-Existing SVS Voices)
+- **Because:** Zero-shot SVS 2.0 voices currently rely on pre-recorded human reference clips (`models/voices/` or user `.wav`/`.flac` drops), limiting musicians to existing singers; building a dedicated voice-sample synthesizer / latent timbre designer that generates or finely sculpts synthetic dry 4–10 s vocal reference clips (formant shift / vocal tract length, tessitura, breathiness, grit/rasp, brightness/nasality, vibrato, and latent timbre interpolation/morphing between voices) lets musicians invent completely new, non-existing SVS voices with reproducible DAG parameters.
+- **Postcondition:** Parametric `voice_designer` / reference-sample synthesizer node produces deterministic, clean 44.1/48 kHz dry reference clips (and/or sculpted `ZeroShotTimbreEncoder` embeddings) directly from editable DAG sliders (`formant_shift`, `pitch_bias`, `breathiness`, `grit`, `brightness`, `morph_weights`), wired straight into the Voice Editor so invented singers render seamlessly in `finnish_svs` with full provenance and Undo/Redo.
+
 ## Done
+
+### WRK-023: Complete Mixer Console — Selected Channel Inspector, Full Sends/Pre-Post, Master LUFS & All-Param Reorderable FX Rack
+- **Because:** Musicians still lacked direct Mixer UI controls for channel rename, routing `channel_key`, exact typed dB/pan (and double-click resets), Master `target_lufs`, multi-send routing (`+ Send`, `PRE`/`POST`, `×`), channel delete, FX module reordering (`<`/`>`), `COMP` `attack_ms`/`release_ms`/sidechain, and `CHORUS` `depth_ms`.
+- **Spec:** `specs/019-complete-mixer-console-and-channel-inspector.md`
+- **Postcondition:** Shipped 7 new commands in `ui/commands.py` (`mixer.{set_channel_key,set_lufs,add_send,remove_send,toggle_send_pre}`, `fx.{move_module,set_sidechain}`), added the Selected Channel / Master Bus Inspector panel + double-click fader/pan resets + strip paging + complete all-parameter reorderable FX Rack with `SC` sidechain cycling in `ui/gesso_app.py`; verified `72 passed` (`tests/test_mixer_complete.py` + full suite), visually inspected `mixer_complete.png` & `mixer_master_inspector.png`, and confirmed `tools/gate.py` 7/7 green.
 
 ### WRK-022: Studio Ergonomics Across Phrase (`WRK-015`), Track Live Automation & Waveforms, and Mixer Sends / Full FX Rack / Master Export
 - **Because:** Real composing, arranging, and mixing across all 5 Revolver chambers still needed multi-note editing/transpose/bars on Phrase, live `curve` automation playback/waveforms/bars on Track, and Send sliders/multi-knob FX/Master WAV export on Mixer.
