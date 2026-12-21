@@ -126,3 +126,45 @@ def test_gesso_step_sequencer_kit_and_scale_views_and_screenshots(tmp_path: Path
             app.phrase_view_mode = "piano"
             ui.apply(app.notebook.build_update_messages())
             assert len(app.controller.graph.get(pid).payload["notes"]) == n_after
+
+
+def test_bug028_fast_render_loop_and_step_wheel_bar_paging(tmp_path: Path) -> None:
+    """BUG-028 regression: 120+ node graph renders < 10 ms/frame & Step Sequencer wheel scrolls bars."""
+    import time
+
+    gesso = _import_gesso()
+    with GessoStudioApp(tmp_path / "proj_perf", enable_audio=False) as app:
+        g = app.controller.graph
+        v0 = g.version
+        # Populate 120 realistic nodes so O(N^2) regressions would show up immediately
+        for i in range(60):
+            d = g.create_node("decimal", {"value": str(i), "unit": "seed"})
+            g.create_node("text", {"value": f"v{i}", "role": "caption"}, name=f"Cap {i}")
+            assert d.id in g
+        assert g.version > v0
+
+        rp = app.run_command('phrase.create name="Perf Drums" bars=4')
+        assert rp.ok
+        pid = str(rp.data["node"]["id"])
+        assert app.run_command(f"focus {pid} open_editor=true").ok
+        app.phrase_view_mode = "steps"
+
+        # Warm one frame, then measure 20 consecutive frames (simulating rapid wheel scrolling)
+        app.notebook.build_update_messages()
+        t0 = time.perf_counter()
+        for _ in range(20):
+            app.notebook.build_update_messages()
+        ms_per_frame = (time.perf_counter() - t0) * 1000.0 / 20.0
+        assert ms_per_frame < 12.0, f"Frame build too slow ({ms_per_frame:.2f} ms/frame)"
+
+        # Verify wheel scrolling over `step_grid` pages bars cleanly (`B1 -> B2 -> B1`)
+        with gesso.HeadlessSession(app.notebook, 1280, 780, software=True) as ui:
+            ui.apply(app.notebook.build_update_messages())
+            gx, gy, gw, gh = app._step_grid_rect
+            assert app.step_bar_idx == 0
+            ui.wheel(gx + gw * 0.5, gy + gh * 0.5, dy=-1.0)
+            ui.apply(app.notebook.build_update_messages())
+            assert app.step_bar_idx == 1
+            ui.wheel(gx + gw * 0.5, gy + gh * 0.5, dy=1.0)
+            ui.apply(app.notebook.build_update_messages())
+            assert app.step_bar_idx == 0

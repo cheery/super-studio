@@ -239,6 +239,11 @@ class GessoStudioApp:
         self._step_grid_rect: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
         self._step_row_h: float = 32.0
         self._step_col_w: float = 36.0
+        self._step_wheel_accum: float = 0.0
+        self._hygiene_cache_ver: int = -1
+        self._hygiene_cache: tuple[int, int, int] = (0, 0, 0)  # (active_stale, unused_takes, unnamed)
+        self._wasm_cart_cache: list[WasmCartridge] | None = None
+        self._wasm_cart_cache_ts: float = 0.0
         self.show_hidden_nodes: bool = False
         self.show_transcript: bool = False
         self.show_help: bool = False
@@ -2131,7 +2136,7 @@ class GessoStudioApp:
                         ctx=ctx,
                     )
                 elif eng == "wasm_synth":
-                    carts = discover_cartridges()
+                    carts = self._get_wasm_cartridges()
                     cur_m = str(v.payload.get("model_ref", "")).strip()
                     cart_id = cur_m if any(c.id == cur_m for c in carts) else (carts[0].id if carts else "")
                     self.run_command(format_command("voice.update", v.id, engine=eng, model=cart_id), ctx=ctx)
@@ -2685,6 +2690,7 @@ class GessoStudioApp:
             target_voice = focal if (focal is not None and focal.kind == "voice") else self._active_voice()
             if first_path.lower().endswith((".sswasm.zip", ".zip")):
                 v_arg = target_voice.id if (target_voice is not None and target_voice.is_editable) else None
+                self._wasm_cart_cache = None
                 self.run_command(format_command("wasm.import", first_path, voice=v_arg), ctx=ctx)
                 return
             if target_voice is not None and target_voice.is_editable:
@@ -3291,69 +3297,24 @@ class GessoStudioApp:
                     self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
                 return
             if rid == "step_grid":
-                self._context_menu = None
-                loc = ev.get("local")
+                mods = ev.get("modifiers") or {}
                 phrase = self._active_phrase()
                 voice = self._active_voice()
-                if not isinstance(loc, list) or len(loc) < 2 or phrase is None:
-                    return
-                lanes = self._step_sequencer_lanes(phrase, voice)
-                if not lanes:
-                    return
-                lx, ly = float(loc[0]), float(loc[1])
-                col_w = max(8.0, self._step_col_w)
-                row_h = max(8.0, self._step_row_h)
-                step_idx = int(lx // col_w)
-                row_idx = int(ly // row_h)
-                if not (0 <= step_idx < 16 and 0 <= row_idx < len(lanes)):
-                    return
-                pitch = int(lanes[row_idx][0])
-                beat = round(self.step_bar_idx * 4.0 + step_idx * 0.25, 4)
-                if not phrase.is_editable:
-                    self.toast = "Derived phrase is read-only — click Thaw first"
-                    return
-                if btn == "right":
-                    self.run_command(format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, cycle=False), ctx=ctx, toast=False)
-                elif btn == "left":
-                    def_vel = 114 if (step_idx % 4 == 0) else 104
-                    res = self.run_command(
-                        format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, dur=0.25, vel=def_vel, cycle=True),
-                        ctx=ctx,
-                        toast=False,
-                    )
-                    if res.ok and res.data.get("action") != "off" and self.audio is not None:
-                        v_aud = max(0.25, min(1.0, float(res.data.get("velocity", 104)) / 127.0))
-                        self.audio.audition_note(pitch, velocity=v_aud, duration_sec=0.22)
-                return
-
-            if rid.startswith("step_row:"):
-                self._context_menu = None
-                phrase = self._active_phrase()
-                voice = self._active_voice()
-                lanes = self._step_sequencer_lanes(phrase, voice)
-                try:
-                    ridx = int(rid.split(":", 1)[1])
-                except ValueError:
-                    return
-                if 0 <= ridx < len(lanes) and btn == "left" and self.audio is not None:
-                    self.audio.audition_note(int(lanes[ridx][0]), velocity=0.88, duration_sec=0.28)
-                return
-
-            if rid.startswith("step_clear:"):
-                self._context_menu = None
-                phrase = self._active_phrase()
-                voice = self._active_voice()
-                lanes = self._step_sequencer_lanes(phrase, voice)
-                try:
-                    ridx = int(rid.split(":", 1)[1])
-                except ValueError:
-                    return
-                if phrase is not None and phrase.is_editable and 0 <= ridx < len(lanes) and btn == "left":
-                    self.run_command(
-                        format_command("step.clear_row", phrase.id, pitch=int(lanes[ridx][0]), bar=self.step_bar_idx),
-                        ctx=ctx,
-                        toast=False,
-                    )
+                self._step_wheel_accum += dy
+                steps = 0
+                while self._step_wheel_accum >= 0.95:
+                    steps -= 1
+                    self._step_wheel_accum -= 0.95
+                while self._step_wheel_accum <= -0.95:
+                    steps += 1
+                    self._step_wheel_accum += 0.95
+                if steps != 0:
+                    eff_mode = self._resolve_step_lane_mode(phrase, voice)
+                    if mods.get("shift") and eff_mode == "scale":
+                        self.step_scale_octave = max(2, min(6, self.step_scale_octave - steps))
+                    else:
+                        max_bars = max(1, int(math.ceil(float(phrase.payload.get("length_bars", 4.0))))) if phrase else 4
+                        self.step_bar_idx = max(0, min(max_bars - 1, self.step_bar_idx + steps))
                 return
 
             if rid != "piano_roll":
@@ -4395,12 +4356,40 @@ class GessoStudioApp:
 
     # --- Collapsible Left DAG Outliner Rail (`WRK-020`) ---
 
+    def _hygiene_counts(self) -> tuple[int, int, int]:
+        """O(1) cached `(active_stale_count, unused_takes_count, unnamed_count)` keyed by `graph.version` (`BUG-028`)."""
+        g = self.controller.graph
+        ver = g.version
+        if self._hygiene_cache_ver == ver:
+            return self._hygiene_cache
+        all_nodes = g.nodes()
+        in_use_ids = self.controller.runner.compute_in_use_ids(g)
+        stale_all = g.stale_nodes()
+        active_stale = sum(1 for nid in stale_all if nid in in_use_ids)
+        unused_takes = sum(
+            1 for n in all_nodes
+            if n.kind == "realization" and n.is_derived and n.id not in in_use_ids and not n.is_named
+        )
+        unnamed = sum(1 for n in all_nodes if not n.is_named)
+        self._hygiene_cache = (active_stale, unused_takes, unnamed)
+        self._hygiene_cache_ver = ver
+        return self._hygiene_cache
+
+    def _get_wasm_cartridges(self, *, force: bool = False) -> list[WasmCartridge]:
+        """Cached WASM cartridge list (avoids re-reading/hashing `.wasm` binaries from disk every UI frame — `BUG-028`)."""
+        now = time.monotonic()
+        if not force and self._wasm_cart_cache is not None and (now - self._wasm_cart_cache_ts) < 5.0:
+            return self._wasm_cart_cache
+        self._wasm_cart_cache = discover_cartridges()
+        self._wasm_cart_cache_ts = now
+        return self._wasm_cart_cache
+
     def _render_outliner_rail(self, ctx: Any, vh: float) -> None:
         nb = self.notebook
         sc = ctx.screen
         C = self.gesso.Color
         g = self.controller.graph
-        state = self.controller.get_state()
+        stale_n, unused_n, _unnamed_n = self._hygiene_counts()
 
         ox, oy, ow, oh = 12.0, 84.0, OUTLINER_W, max(240.0, vh - 128.0)
         sc.rounded_rect(
@@ -4410,8 +4399,6 @@ class GessoStudioApp:
         sc.text(ox + 9, oy + 9, "DAG", font_size=11.5, bold=True, color=C.from_hex(0x38BDF8))
 
         # Compact hygiene actions right in the Outliner header
-        stale_n = len(state["active_stale_nodes"])
-        unused_n = len(state["unused_takes"])
         for wid, lbl, acc, rect in [
             ("btn_refresh_stale", f"↻{stale_n}", 0xA855F7 if stale_n else 0x475569, (ox + 72.0, oy + 5.0, 36.0, 22.0)),
             ("btn_prune_unused", f"×{unused_n}", 0x64748B, (ox + 112.0, oy + 5.0, 34.0, 22.0)),
@@ -4524,7 +4511,7 @@ class GessoStudioApp:
 
     def _active_wasm_cartridge(self, voice: Node) -> WasmCartridge | None:
         mref = str(voice.payload.get("model_ref", "")).strip()
-        carts = discover_cartridges()
+        carts = self._get_wasm_cartridges()
         for c in carts:
             if c.id == mref:
                 return c
@@ -4651,7 +4638,7 @@ class GessoStudioApp:
             )
         elif eng == "wasm_synth":
             sc.text(lx + 14, ly + 86, "Cartridge", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
-            carts = discover_cartridges()
+            carts = self._get_wasm_cartridges()
             active_cart = self._active_wasm_cartridge(voice)
             cart_opts = [(c.id, f"{c.name} ({c.wasm_path.stat().st_size / 1024.0:.0f} KB)") for c in carts]
             if not cart_opts:
@@ -6058,7 +6045,7 @@ class GessoStudioApp:
                         border_width=1.0, border_color=C.from_hex(0x1E293B),
                     )
 
-        sc.hit_region("step_grid", gx, gy, gw, gh, capture_drag=False, cursor="pointer")
+        sc.hit_region("step_grid", gx, gy, gw, gh, capture_drag=False, capture_wheel=True, cursor="pointer")
 
         fy = gy + gh + 3.0
         sc.text(
@@ -6490,7 +6477,7 @@ class GessoStudioApp:
         sc = ctx.screen
         C = self.gesso.Color
         g = self.controller.graph
-        state = self.controller.get_state()
+        stale_n, unused_n, unnamed_n = self._hygiene_counts()
         focal = self._focal_node()
 
         # Lineage Subbar
@@ -6500,8 +6487,8 @@ class GessoStudioApp:
         )
         for wid, lbl, acc, rect in [
             ("btn_back_editor", "← Back to Editor", 0x0284C7, (18.0, 56.0, 120.0, 28.0)),
-            ("btn_refresh_stale", f"↻ Stale ({len(state['active_stale_nodes'])})", 0xA855F7, (144.0, 56.0, 108.0, 28.0)),
-            ("btn_prune_unused", f"× Prune ({len(state['unused_takes'])})", 0x64748B, (258.0, 56.0, 102.0, 28.0)),
+            ("btn_refresh_stale", f"↻ Stale ({stale_n})", 0xA855F7, (144.0, 56.0, 108.0, 28.0)),
+            ("btn_prune_unused", f"× Prune ({unused_n})", 0x64748B, (258.0, 56.0, 102.0, 28.0)),
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
@@ -6511,7 +6498,7 @@ class GessoStudioApp:
         hid_r = (530.0, 56.0, 178.0, 28.0)
         nb.toggle(
             "chk_show_hidden",
-            f"Hidden ({state['unnamed_count']})",
+            f"Hidden ({unnamed_n})",
             value=self.show_hidden_nodes,
             rect=hid_r,
         )

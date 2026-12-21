@@ -50,8 +50,39 @@ class ProvenanceGraph:
         self._nodes: dict[str, Node] = {}
         self._tags: dict[str, str] = {}
         self._counter: int = 0
+        self._version: int = 0
+        self._cache_version: int = -1
+        self._owners_index: dict[str, tuple[str, ...]] = {}
+        self._children_index: dict[str, tuple[str, ...]] = {}
+        self._stale_cache: dict[str, bool] = {}
         self._undo_stack: list[tuple[dict[str, Node], dict[str, str], int]] = []
         self._redo_stack: list[tuple[dict[str, Node], dict[str, str], int]] = []
+
+    @property
+    def version(self) -> int:
+        """Monotonic mutation revision counter (invalidates read-only UI/graph caches in O(1))."""
+        return self._version
+
+    def _invalidate_caches(self) -> None:
+        self._version += 1
+        self._cache_version = -1
+
+    def _ensure_read_cache(self) -> None:
+        if self._cache_version == self._version:
+            return
+        owners_tmp: dict[str, list[str]] = {}
+        children_tmp: dict[str, list[str]] = {}
+        for n in self._nodes.values():
+            nid = n.id
+            for dep in self._direct_dependency_ids(n):
+                if dep != nid:
+                    owners_tmp.setdefault(dep, []).append(nid)
+            for up in self._direct_upstream_ids(n):
+                children_tmp.setdefault(up, []).append(nid)
+        self._owners_index = {k: tuple(v) for k, v in owners_tmp.items()}
+        self._children_index = {k: tuple(v) for k, v in children_tmp.items()}
+        self._stale_cache = {}
+        self._cache_version = self._version
 
     @property
     def registry(self) -> NodeKindRegistry:
@@ -81,6 +112,7 @@ class ProvenanceGraph:
     def _push_undo(self) -> None:
         self._undo_stack.append((dict(self._nodes), dict(self._tags), self._counter))
         self._redo_stack.clear()
+        self._invalidate_caches()
 
     def get(self, node_id: str) -> Node:
         node = self._nodes.get(node_id)
@@ -104,13 +136,8 @@ class ProvenanceGraph:
     def owner_ids(self, node_id: str) -> tuple[str, ...]:
         """Return all node IDs referencing `node_id` via Derivation inputs or structural refs."""
         self.get(node_id)
-        owners: list[str] = []
-        for n in self._nodes.values():
-            if n.id == node_id:
-                continue
-            if node_id in self._direct_dependency_ids(n):
-                owners.append(n.id)
-        return tuple(owners)
+        self._ensure_read_cache()
+        return self._owners_index.get(node_id, ())
 
     def rename_node(self, node_id: str, new_name: str) -> Node:
         """Set or clear a node's documentation `name` (never changing `id` or `content_hash`).
@@ -280,12 +307,8 @@ class ProvenanceGraph:
     def downstream(self, node_id: str, *, recursive: bool = True) -> tuple[str, ...]:
         """Return downstream derived node IDs that depend on `node_id`."""
         self.get(node_id)
-        # Build reverse adjacency
-        children: dict[str, list[str]] = {}
-        for n in self._nodes.values():
-            for up in self._direct_upstream_ids(n):
-                children.setdefault(up, []).append(n.id)
-        direct = tuple(children.get(node_id, ()))
+        self._ensure_read_cache()
+        direct = self._children_index.get(node_id, ())
         if not recursive:
             return direct
         visited: set[str] = set()
@@ -297,7 +320,7 @@ class ProvenanceGraph:
                 continue
             visited.add(cur)
             ordered.append(cur)
-            for nxt in reversed(children.get(cur, ())):
+            for nxt in reversed(self._children_index.get(cur, ())):
                 if nxt not in visited:
                     stack.append(nxt)
         return tuple(ordered)
@@ -1039,9 +1062,14 @@ class ProvenanceGraph:
         node = self.get(node_id)
         if not isinstance(node.origin, Derivation):
             return False
+        self._ensure_read_cache()
+        if node_id in self._stale_cache:
+            return self._stale_cache[node_id]
         memo: dict[str, bool] = {}
 
         def _has_stale(nid: str) -> bool:
+            if nid in self._stale_cache:
+                return self._stale_cache[nid]
             if nid in memo:
                 return memo[nid]
             cur = self._nodes.get(nid)
@@ -1052,10 +1080,12 @@ class ProvenanceGraph:
                 for up_id in cur.origin.input_node_ids():
                     if up_id not in self._nodes or _has_stale(up_id):
                         memo[nid] = True
+                        self._stale_cache[nid] = True
                         return True
                 expected = self.compute_current_recipe_hash(nid)
                 stale = expected != cur.origin.recipe_hash
                 memo[nid] = stale
+                self._stale_cache[nid] = stale
                 return stale
             # Editable node: check whether any structurally referenced derived node is stale
             for ref_id in self._direct_structural_refs(cur):
@@ -1065,7 +1095,9 @@ class ProvenanceGraph:
             memo[nid] = False
             return False
 
-        return _has_stale(node_id)
+        res = _has_stale(node_id)
+        self._stale_cache[node_id] = res
+        return res
 
     def stale_nodes(self) -> tuple[str, ...]:
         """Return IDs of all currently stale derived nodes."""
@@ -1080,6 +1112,7 @@ class ProvenanceGraph:
             return False
         self._redo_stack.append((dict(self._nodes), dict(self._tags), self._counter))
         self._nodes, self._tags, self._counter = self._undo_stack.pop()
+        self._invalidate_caches()
         return True
 
     def redo(self) -> bool:
@@ -1087,6 +1120,7 @@ class ProvenanceGraph:
             return False
         self._undo_stack.append((dict(self._nodes), dict(self._tags), self._counter))
         self._nodes, self._tags, self._counter = self._redo_stack.pop()
+        self._invalidate_caches()
         return True
 
     # ------------------------------------------------------------------

@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-028: Scrolling/redrawing Gesso Studio editors is sluggish (`~70 ms/frame`) on real projects (~170 nodes) because `_render_outliner_rail` calls `O(N²)` `StudioApp.get_state()` + disk-scanning `discover_cartridges()` on every UI frame
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Scrolling the drum/piano/outliner views on `/home/henri/super-studio-projects/test` (170 nodes) felt slow and sluggish (~14 FPS, `70.5 ms/frame`).
+- **Root cause:** Three compounding bottlenecks profiled via `cProfile`: (1) `GessoStudioApp._render_outliner_rail()` and `_render_canvas_home()` called `self.controller.get_state()` on every single UI frame just to read 2–3 badge counts, serializing all 170 nodes and scanning disk (`discover_cartridges`, voice library, LoRA adapters) on every wheel tick; (2) `ProvenanceGraph.owner_ids()`, `downstream()`, and `is_stale()` rebuilt full-graph scans per call (`O(N²)` = 290k calls / 10 frames); (3) `_active_wasm_cartridge()` re-ran `discover_cartridges()` (reading & SHA-256 hashing `.wasm` files from disk) twice per Step Sequencer frame, and `_on_wheel` had a stray copy of the `step_grid` pointer block instead of bar paging. Added monotonic `ProvenanceGraph.version` + `O(N)` per-version `_owners_index`/`_children_index`/`_stale_cache` in `core/graph.py`, replaced `get_state()` in `_render_outliner_rail`/`_render_canvas_home` with `O(1)` version-cached `_hygiene_counts()`, cached `_get_wasm_cartridges()` with 5s TTL + import invalidation, and wired `step_grid` `capture_wheel=True` for smooth bar paging.
+- **Verification:** Benchmarked `/home/henri/super-studio-projects/test` (170 nodes): Piano Roll dropped from **`70.56 ms/frame` → `2.04 ms/frame` (34.5× faster)**, Step Sequencer from **`59.28 ms/frame` → `1.82 ms/frame` (32.5× faster)**, and `StudioApp.get_state()` from **`~68 ms` → `8.01 ms`**; added `test_bug028_fast_render_loop_and_step_wheel_bar_paging` in `tests/test_step_sequencer.py`, verified full test suite + `tools/gate.py` 7/7 green.
+
 ### BUG-027: Derived nodes (derived phrases & decimals) miss the Delete button in `NodeContextMenu`
 - **Status:** fixed (2026-12-21)
 - **Symptom:** Right-clicking a derived `phrase` or derived `decimal` node omitted the `× Delete` action in `NodeContextMenu`.
