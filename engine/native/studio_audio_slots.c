@@ -429,3 +429,55 @@ void studio_render_block_mix_f32(void *state, float *out, int64_t n, void *contr
                                  double g0, double g1) {
     render_core((studio_slot_state *)state, out, n, (studio_control_block *)control, 1, g0, g1);
 }
+
+/* Fast GIL-free native DSP kernels for `engine/mixer_dsp.py` (`BUG-038`).
+ * Direct Form II Transposed causal IIR cascade in float64 precision (exact parity with `lfilter`). */
+void studio_biquad_cascade_f64(double *stereo, int64_t frames,
+                               const double *sections_5xn, int32_t n_sections) {
+    if (!stereo || !sections_5xn || frames <= 0 || n_sections <= 0) return;
+    for (int32_t s = 0; s < n_sections; s++) {
+        const double b0 = sections_5xn[s * 5 + 0];
+        const double b1 = sections_5xn[s * 5 + 1];
+        const double b2 = sections_5xn[s * 5 + 2];
+        const double a1 = sections_5xn[s * 5 + 3];
+        const double a2 = sections_5xn[s * 5 + 4];
+        double z1_l = 0.0, z2_l = 0.0;
+        double z1_r = 0.0, z2_r = 0.0;
+        for (int64_t i = 0; i < frames; i++) {
+            double xl = stereo[i * 2];
+            if (xl != 0.0 || z1_l != 0.0 || z2_l != 0.0) {
+                double yl = b0 * xl + z1_l;
+                z1_l = b1 * xl - a1 * yl + z2_l;
+                z2_l = b2 * xl - a2 * yl;
+                /* Flush IEEE-754 subnormals to prevent 100x x86 FPU traps on silent track gaps */
+                if (fabs(z1_l) < 1e-25) z1_l = 0.0;
+                if (fabs(z2_l) < 1e-25) z2_l = 0.0;
+                stereo[i * 2] = yl;
+            }
+
+            double xr = stereo[i * 2 + 1];
+            if (xr != 0.0 || z1_r != 0.0 || z2_r != 0.0) {
+                double yr = b0 * xr + z1_r;
+                z1_r = b1 * xr - a1 * yr + z2_r;
+                z2_r = b2 * xr - a2 * yr;
+                if (fabs(z1_r) < 1e-25) z1_r = 0.0;
+                if (fabs(z2_r) < 1e-25) z2_r = 0.0;
+                stereo[i * 2 + 1] = yr;
+            }
+        }
+    }
+}
+
+/* Fast GIL-free 1-pole attack/release envelope follower for `engine/mixer_dsp.py::_apply_compressor`. */
+void studio_compressor_env_f64(const double *block_rms, double *env_out,
+                               int64_t n_blocks, double atk_coeff, double rel_coeff) {
+    if (!block_rms || !env_out || n_blocks <= 0) return;
+    double cur = 0.0;
+    const double one_m_atk = 1.0 - atk_coeff;
+    const double one_m_rel = 1.0 - rel_coeff;
+    for (int64_t i = 0; i < n_blocks; i++) {
+        double v = block_rms[i];
+        cur = (v > cur) ? (atk_coeff * cur + one_m_atk * v) : (rel_coeff * cur + one_m_rel * v);
+        env_out[i] = cur;
+    }
+}

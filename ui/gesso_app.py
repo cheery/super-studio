@@ -21,6 +21,7 @@ Native Gesso Protocol v3 + Gestate Zero-GIL Audio Studio (`python3 -m ui --gesso
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import json
 import math
@@ -302,9 +303,12 @@ class GessoStudioApp:
         self._ctx_replace_target: str = ""
 
         self.is_playing: bool = False
+        self._play_loading: bool = False
+        self._play_req_seq: int = 0
         self.play_mode: str = "melody"  # "melody" | "realization" | "track"
         self._live_melody_sig: tuple[str, str, float] | None = None
         self._live_track_sig: tuple[Any, ...] | None = None
+        self._warm_track_sig: tuple[Any, ...] | None = None
         self._live_realization_sig: tuple[str, str] | None = None
         self._live_pcm_cache: dict[tuple[str, int], np.ndarray] = {}
         self._live_fx_cache: dict[tuple[Any, ...], np.ndarray] = {}
@@ -1507,6 +1511,31 @@ class GessoStudioApp:
                     ck = str(cn.payload.get("channel_key") or cn.id)
                     ch_nodes_by_key[ck] = cn
 
+        # Preload any missing clip WAVs in parallel across worker threads (`BUG-038`)
+        missing_shas: list[str] = []
+        seen_missing: set[str] = set()
+        for cl in track.payload.get("clips") or ():
+            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+            if src_id not in g:
+                continue
+            src = g.get(src_id)
+            if src.kind != "realization":
+                continue
+            sha = str(src.payload.get("audio_sha256", ""))
+            if sha and (sha, sr) not in self._live_pcm_cache and sha not in seen_missing and self.controller.blob_store.has(sha):
+                seen_missing.add(sha)
+                missing_shas.append(sha)
+        if len(missing_shas) > 1:
+            def _load_one_wav(sha: str) -> tuple[str, np.ndarray]:
+                raw_pcm, _ = read_audio_file(self.controller.blob_store.path_for(sha), target_sr=sr)
+                return sha, ensure_stereo_f32(raw_pcm)
+
+            with ThreadPoolExecutor(max_workers=min(8, len(missing_shas))) as pool:
+                for sha, pcm_arr in pool.map(_load_one_wav, missing_shas):
+                    if len(self._live_pcm_cache) >= 64:
+                        self._live_pcm_cache.pop(next(iter(self._live_pcm_cache)))
+                    self._live_pcm_cache[(sha, sr)] = pcm_arr
+
         # Accumulate placed realization clips per channel key (honoring trim, clip gain & lead-in alignment)
         ch_bufs: dict[str, np.ndarray] = {}
         ch_clip_sigs: dict[str, list[tuple[Any, ...]]] = {}
@@ -1526,7 +1555,7 @@ class GessoStudioApp:
             if pcm is None:
                 raw_pcm, _ = read_audio_file(self.controller.blob_store.path_for(sha), target_sr=sr)
                 pcm = ensure_stereo_f32(raw_pcm)
-                if len(self._live_pcm_cache) >= 48:
+                if len(self._live_pcm_cache) >= 64:
                     self._live_pcm_cache.pop(next(iter(self._live_pcm_cache)))
                 self._live_pcm_cache[pcm_key] = pcm
             trim_start_s = float(Decimal(str(cl.get("trim_start_sec", "0"))))
@@ -1572,14 +1601,16 @@ class GessoStudioApp:
                 return True
             return False
 
-        # Run each channel's FX chain (single source of truth in `engine/mixer_dsp.py`, cached per channel)
+        # Run each channel's FX chain in parallel across threads (native C + NumPy release the GIL, `BUG-038`)
         # so live playback matches offline WAV export (WYSIWYG), while live gain/pan/mute/solo stay <10 ms in C!
         proc_bufs: dict[str, np.ndarray] = {}
-        send_inbox: dict[str, list[tuple[np.ndarray, tuple[Any, ...]]]] = {}
+        fx_jobs: list[tuple[str, np.ndarray, list[dict[str, Any]], dict[str, np.ndarray], tuple[Any, ...]]] = []
+        ch_fx_json: dict[str, str] = {}
         for ck, raw_buf in ch_bufs.items():
             cn = ch_nodes_by_key.get(ck)
             mods = self._channel_fx_modules(cn)
             fx_json = json.dumps(mods, sort_keys=True) if mods else ""
+            ch_fx_json[ck] = fx_json
             if mods:
                 sc_bufs: dict[str, np.ndarray] = {}
                 sc_sig_parts: list[tuple[str, str]] = []
@@ -1610,59 +1641,80 @@ class GessoStudioApp:
                 )
                 cached = self._live_fx_cache.get(fx_key)
                 if cached is not None:
-                    p_buf = cached
+                    proc_bufs[ck] = cached
+                    max_end_frame = max(max_end_frame, len(cached))
                 else:
-                    p_buf, _ = process_fx_chain(raw_buf, sr, mods, extend_tail=True, sidechain_buffers=sc_bufs)
-                    if len(self._live_fx_cache) >= 32:
-                        self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
-                    self._live_fx_cache[fx_key] = p_buf
+                    fx_jobs.append((ck, raw_buf, mods, sc_bufs, fx_key))
             else:
-                p_buf = raw_buf
+                proc_bufs[ck] = raw_buf
+                max_end_frame = max(max_end_frame, len(raw_buf))
+
+        if len(fx_jobs) == 1:
+            ck, raw_buf, mods, sc_bufs, fx_key = fx_jobs[0]
+            p_buf, _ = process_fx_chain(raw_buf, sr, mods, extend_tail=True, sidechain_buffers=sc_bufs)
+            if len(self._live_fx_cache) >= 48:
+                self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
+            self._live_fx_cache[fx_key] = p_buf
             proc_bufs[ck] = p_buf
             max_end_frame = max(max_end_frame, len(p_buf))
+        elif len(fx_jobs) > 1:
+            def _run_ch_fx(job: tuple[str, np.ndarray, list[dict[str, Any]], dict[str, np.ndarray], tuple[Any, ...]]) -> tuple[str, tuple[Any, ...], np.ndarray]:
+                j_ck, j_raw, j_mods, j_sc, j_key = job
+                j_out, _ = process_fx_chain(j_raw, sr, j_mods, extend_tail=True, sidechain_buffers=j_sc)
+                return j_ck, j_key, j_out
 
-            # Accumulate channel Sends (e.g. Studio Room reverb send) into target return channels
-            if cn is not None and not bool(cn.payload.get("mute", False)):
-                sends = cn.payload.get("sends")
-                if isinstance(sends, list) and sends:
-                    base_db = self._channel_gain_db(cn)
-                    base_pan = self._channel_pan(cn)
-                    post_sig: np.ndarray | None = None
-                    for s in sends:
-                        tgt_id = str(s.get("target_channel_id") or "")
-                        if not tgt_id or tgt_id not in ch_nodes_by_id:
-                            continue
-                        lvl_nid = s.get("level_node_id")
-                        if lvl_nid and str(lvl_nid) in g and g.get(str(lvl_nid)).kind == "decimal":
-                            lvl = float(g.get(str(lvl_nid)).as_decimal())
-                        else:
-                            lvl = float(Decimal(str(s.get("level", "0"))))
-                        if lvl <= 1e-4:
-                            continue
-                        if s.get("pre_fader"):
-                            src_sig = p_buf
-                            s_sig = (ck, tuple(ch_clip_sigs.get(ck, ())), fx_json, "pre", round(lvl, 4))
-                        else:
-                            if post_sig is None:
-                                post_sig = apply_gain_and_pan(p_buf, base_db, base_pan)
-                            src_sig = post_sig
-                            s_sig = (ck, tuple(ch_clip_sigs.get(ck, ())), fx_json, round(base_db, 2), round(base_pan, 3), round(lvl, 4))
-                        send_inbox.setdefault(tgt_id, []).append(((src_sig.astype(np.float64) * lvl).astype(np.float32), s_sig))
+            with ThreadPoolExecutor(max_workers=min(8, len(fx_jobs))) as pool:
+                for j_ck, j_key, j_out in pool.map(_run_ch_fx, fx_jobs):
+                    if len(self._live_fx_cache) >= 48:
+                        self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
+                    self._live_fx_cache[j_key] = j_out
+                    proc_bufs[j_ck] = j_out
+                    max_end_frame = max(max_end_frame, len(j_out))
+
+        # Plan channel Sends (check `send_key` in `_live_fx_cache` BEFORE allocating `post_sig`/`raw_send`!)
+        send_plans: dict[str, list[tuple[str, bool, float, float, float, tuple[Any, ...]]]] = {}
+        for ck in ch_bufs:
+            cn = ch_nodes_by_key.get(ck)
+            if cn is None or bool(cn.payload.get("mute", False)):
+                continue
+            sends = cn.payload.get("sends")
+            if not isinstance(sends, list) or not sends:
+                continue
+            base_db = self._channel_gain_db(cn)
+            base_pan = self._channel_pan(cn)
+            fx_json = ch_fx_json.get(ck, "")
+            clip_sig_t = tuple(ch_clip_sigs.get(ck, ()))
+            for s in sends:
+                tgt_id = str(s.get("target_channel_id") or "")
+                if not tgt_id or tgt_id not in ch_nodes_by_id:
+                    continue
+                lvl_nid = s.get("level_node_id")
+                if lvl_nid and str(lvl_nid) in g and g.get(str(lvl_nid)).kind == "decimal":
+                    lvl = float(g.get(str(lvl_nid)).as_decimal())
+                else:
+                    lvl = float(Decimal(str(s.get("level", "0"))))
+                if lvl <= 1e-4:
+                    continue
+                pre = bool(s.get("pre_fader"))
+                if pre:
+                    s_sig = (ck, clip_sig_t, fx_json, "pre", round(lvl, 4))
+                else:
+                    s_sig = (ck, clip_sig_t, fx_json, round(base_db, 2), round(base_pan, 3), round(lvl, 4))
+                send_plans.setdefault(tgt_id, []).append((ck, pre, base_db, base_pan, lvl, s_sig))
 
         # Render Send-return channels (e.g. `ch_room`) through their own FX chain and expose as live channels
-        for tgt_id, items in send_inbox.items():
+        for tgt_id, plan_items in send_plans.items():
             tgt_cn = ch_nodes_by_id.get(tgt_id)
-            if tgt_cn is None or not items:
+            if tgt_cn is None or not plan_items:
                 continue
             tgt_ck = str(tgt_cn.payload.get("channel_key") or tgt_cn.id)
             if tgt_ck in proc_bufs:
                 continue
-            s_len = max(len(arr) for arr, _ in items)
             tgt_mods = self._channel_fx_modules(tgt_cn)
             send_key = (
                 "send",
                 tgt_id,
-                tuple(sig for _, sig in items),
+                tuple(sig for _, _, _, _, _, sig in plan_items),
                 json.dumps(tgt_mods, sort_keys=True),
                 sr,
             )
@@ -1670,15 +1722,17 @@ class GessoStudioApp:
             if cached_send is not None:
                 s_proc = cached_send
             else:
-                raw_send = np.zeros((s_len, 2), dtype=np.float64)
-                for arr, _ in items:
-                    raw_send[: len(arr)] += arr.astype(np.float64)
-                raw_send_f32 = raw_send.astype(np.float32)
+                s_len = max(len(proc_bufs[ck]) for ck, _, _, _, _, _ in plan_items)
+                raw_send = np.zeros((s_len, 2), dtype=np.float32)
+                for ck, pre, base_db, base_pan, lvl, _ in plan_items:
+                    p_buf = proc_bufs[ck]
+                    src_sig = p_buf if pre else apply_gain_and_pan(p_buf, base_db, base_pan)
+                    raw_send[: len(src_sig)] += src_sig * np.float32(lvl)
                 if tgt_mods:
-                    s_proc, _ = process_fx_chain(raw_send_f32, sr, tgt_mods, extend_tail=True)
+                    s_proc, _ = process_fx_chain(raw_send, sr, tgt_mods, extend_tail=True)
                 else:
-                    s_proc = raw_send_f32
-                if len(self._live_fx_cache) >= 32:
+                    s_proc = raw_send
+                if len(self._live_fx_cache) >= 48:
                     self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
                 self._live_fx_cache[send_key] = s_proc
             proc_bufs[tgt_ck] = s_proc
@@ -1780,18 +1834,94 @@ class GessoStudioApp:
         self.audio.set_loop(0, max_end_frame)
         if need_seek:
             self.audio.seek(target_frame)
-        self._live_track_sig = self._active_track_live_sig()
+        sig = self._active_track_live_sig()
+        self._live_track_sig = sig
+        self._warm_track_sig = sig
         return True
 
+    def _start_track_playback_worker(self, req_seq: int) -> None:
+        """Prepare a cold multi-channel Track scene off the UI thread so Play shows `⏳ Loading` instantly (`BUG-038`)."""
+        try:
+            if req_seq != self._play_req_seq:
+                return
+            ok = self._sync_audio_for_track()
+            with self.controller._lock:
+                if req_seq != self._play_req_seq:
+                    return
+                if not ok:
+                    if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
+                        rn = self.controller.graph.get(self.selected_realization_id)
+                        sha = str(rn.payload.get("audio_sha256", ""))
+                        if sha and self.controller.blob_store.has(sha):
+                            pcm, _sr = read_audio_file(self.controller.blob_store.path_for(sha))
+                            self.audio.publish_scene(channels=[{"key": "take", "audio": pcm}], start_frame=0)
+                            self.audio.set_loop(0, len(pcm))
+                            self._live_realization_sig = (rn.id, sha)
+                            self._warm_track_sig = None
+                        else:
+                            self._sync_audio_for_melody()
+                            self._warm_track_sig = None
+                    else:
+                        self._sync_audio_for_melody()
+                        self._warm_track_sig = None
+                if self.audio is not None:
+                    self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
+                    self.audio.seek(0)
+                    self.audio.advancing = True
+                    self.audio.playing = True
+                self._play_loading = False
+                self.is_playing = True
+                self.status_message = "Playing"
+                self._sync_shell_policy()
+                self.notebook.push_overlay("live_transport", self._build_transport_overlay().commands)
+                self.notebook.push_update()
+        except Exception as exc:
+            with self.controller._lock:
+                if req_seq == self._play_req_seq:
+                    self._play_loading = False
+                    self.is_playing = False
+                    self.status_message = f"Play error: {str(exc)[:32]}"
+                    self.notebook.push_toast(f"Playback failed: {exc}")
+                    self.notebook.push_update()
+
     def _start_playback(self, *, mode: str = "melody") -> None:
+        self._play_req_seq += 1
+        req_seq = self._play_req_seq
+        self._play_loading = False
         self.play_mode = mode
         self._live_melody_sig = None
         self._live_track_sig = None
         self._live_realization_sig = None
         if self.audio is not None:
             if mode == "track":
+                tsig = self._active_track_live_sig()
+                # Fast-path (< 1 ms): track scene is already warm in Gestate C memory!
+                if tsig is not None and self._warm_track_sig == tsig:
+                    self._push_mixer_controls_to_live_audio()
+                    self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
+                    self.audio.seek(0)
+                    self.audio.advancing = True
+                    self.audio.playing = True
+                    self._live_track_sig = tsig
+                    self.is_playing = True
+                    self._sync_shell_policy()
+                    self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+                    return
+                # Interactive desktop mode: show `⏳ Loading` immediately and prepare off-thread (`BUG-038`)
+                if self._meter_thread is not None:
+                    self._play_loading = True
+                    self.is_playing = False
+                    self.status_message = "Loading..."
+                    threading.Thread(
+                        target=self._start_track_playback_worker,
+                        args=(req_seq,),
+                        name="super-studio-track-play-prep",
+                        daemon=True,
+                    ).start()
+                    return
                 if not self._sync_audio_for_track():
                     # Fall back to active realization or melody if track has no placed clips yet
+                    self._warm_track_sig = None
                     if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
                         rn = self.controller.graph.get(self.selected_realization_id)
                         sha = str(rn.payload.get("audio_sha256", ""))
@@ -1805,6 +1935,7 @@ class GessoStudioApp:
                     else:
                         self._sync_audio_for_melody()
             elif mode == "realization" and self.selected_realization_id:
+                self._warm_track_sig = None
                 rn = self.controller.graph.get(self.selected_realization_id)
                 sha = str(rn.payload.get("audio_sha256", ""))
                 if sha and self.controller.blob_store.has(sha):
@@ -1816,7 +1947,9 @@ class GessoStudioApp:
                 else:
                     self._sync_audio_for_melody()
             else:
+                self._warm_track_sig = None
                 self._sync_audio_for_melody()
+            self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
             self.audio.seek(0)
             self.audio.advancing = True
             self.audio.playing = True
@@ -1831,8 +1964,10 @@ class GessoStudioApp:
             self.status_message = "Ref audio not found"
             return False
         if self.audio is not None:
+            self._warm_track_sig = None
             pcm, _sr = read_audio_file(p)
             self.audio.publish_scene(channels=[{"key": "voice_ref", "audio": pcm}], start_frame=0)
+            self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
             self.audio.set_loop(0, len(pcm))
             self.audio.seek(0)
             self.audio.advancing = True
@@ -1871,12 +2006,15 @@ class GessoStudioApp:
             self._vd_vib = float(vd.get("vibrato_depth", self._vd_vib))
 
     def toggle_playback(self, *, mode: str = "melody") -> None:
-        if self.is_playing:
+        if self.is_playing or self._play_loading:
             self.run_command("transport.stop", toast=False)
         else:
             self.run_command(format_command("transport.play", mode), toast=False)
 
     def stop_playback(self) -> None:
+        self._play_req_seq += 1
+        self._play_loading = False
+        was_track = self.play_mode == "track" and self._live_track_sig is not None
         self.is_playing = False
         self._live_melody_sig = None
         self._live_track_sig = None
@@ -1884,7 +2022,12 @@ class GessoStudioApp:
         if self.audio is not None:
             self.audio.advancing = False
             self.audio.seek(0)
-            self.audio.publish_scene(channels=[], notes=[], start_frame=0)
+            if was_track:
+                # Gate stem & note playback cleanly in C (< 1 us) while keeping the warm Track scene ready!
+                self.audio.set_transport_gates(mix_enabled=False, notes_enabled=False)
+            else:
+                self._warm_track_sig = None
+                self.audio.publish_scene(channels=[], notes=[], start_frame=0)
         self._sync_shell_policy()
         self.notebook.ctx.patch_overlay("live_transport", [])
 
@@ -4768,8 +4911,8 @@ class GessoStudioApp:
         play_rect = (720.0, 11.0, 86.0, 28.0)
         nb.button(
             "btn_play",
-            "■ Stop" if self.is_playing else "▶ Play",
-            accent=C.from_hex(0xEF4444 if self.is_playing else 0x22C55E),
+            "⏳ Loading" if self._play_loading else ("■ Stop" if self.is_playing else "▶ Play"),
+            accent=C.from_hex(0xF59E0B if self._play_loading else (0xEF4444 if self.is_playing else 0x22C55E)),
             rect=play_rect,
         )
 
@@ -6946,7 +7089,12 @@ class GessoStudioApp:
         for wid, lbl, acc, rect in [
             ("btn_tr_add_clip", "+ Clip", 0x0284C7, place_r),
             ("btn_tr_add_auto", "+ Auto", 0x818CF8, auto_r),
-            ("btn_play_track", "■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Track", 0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E, play_tr_r),
+            (
+                "btn_play_track",
+                "⏳ Load" if self._play_loading else ("■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Track"),
+                0xF59E0B if self._play_loading else (0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E),
+                play_tr_r,
+            ),
             ("btn_tr_render", "✦ Render", 0xA855F7, render_r),
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
@@ -7435,7 +7583,12 @@ class GessoStudioApp:
 
         for wid, lbl, acc, rect in [
             ("btn_mix_add_ch", "+ Channel", 0x38BDF8, (cx + 196.0, 87.0, 84.0, 28.0)),
-            ("btn_play_track", "■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Play Mix", 0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E, (vw - 384.0, 87.0, 84.0, 28.0)),
+            (
+                "btn_play_track",
+                "⏳ Loading" if self._play_loading else ("■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Play Mix"),
+                0xF59E0B if self._play_loading else (0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E),
+                (vw - 384.0, 87.0, 84.0, 28.0),
+            ),
             ("btn_tr_render", "✦ Render", 0xA855F7, (vw - 294.0, 87.0, 84.0, 28.0)),
             ("btn_mix_bounce", "Bounce", 0x64748B, (vw - 204.0, 87.0, 74.0, 28.0)),
             ("btn_export_master", "⬇ Export WAV", 0x16A34A, (vw - 124.0, 87.0, 112.0, 28.0)),

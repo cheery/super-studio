@@ -281,6 +281,10 @@ def _bind_symbols(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(c_f32),
     ]
     lib.studio_slot_take_channel_peak.restype = None
+    lib.studio_biquad_cascade_f64.argtypes = [c_vp, c_i64, c_vp, c_i32]
+    lib.studio_biquad_cascade_f64.restype = None
+    lib.studio_compressor_env_f64.argtypes = [c_vp, c_vp, c_i64, c_f64, c_f64]
+    lib.studio_compressor_env_f64.restype = None
 
 
 def _fn_addr(lib: ctypes.CDLL, name: str) -> ctypes.c_void_p:
@@ -642,6 +646,13 @@ class LiveAudioEngine:
         )
 
     # --- Transport & Metering (delegated directly to Gestate host.c) ---
+
+    def set_transport_gates(self, *, mix_enabled: bool, notes_enabled: bool) -> None:
+        """Gate stem playback and scheduled phrase notes in C (`< 1 us`) without dropping a warm scene (`BUG-038`)."""
+        if self._closed:
+            return
+        self.control.mix_enabled = 1 if mix_enabled else 0
+        self.control.notes_enabled = 1 if notes_enabled else 0
 
     @property
     def playing(self) -> bool:

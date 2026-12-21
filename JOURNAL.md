@@ -22,6 +22,10 @@
   - **Why:** Lets musicians keep Super Studio open (and even listening on loop!) while an AI collaborator or script edits/renders `studio.json` and `audio/` smoothly in real time without restarting or losing UI state.
   - **Rejected:** Replacing `self.controller.graph` blindly (would discard Undo history and invalidate caches unevenly) or polling without drag/race guards (would yank notes mid-drag or clobber concurrent local edits).
   - **Reversibility:** High (`auto_sync_external=True` flag on `GessoStudioApp`, pure additive API across `core/`, `ui/server.py`, `ui/commands.py`, `ui/gesso_app.py`, verified by 6 tests in `tests/test_external_project_sync.py`).
+- **DEC-047**: Fix `BUG-038` (30 s Track Play startup freeze on 12-channel `skies_symphonic`) by adding GIL-free native C `studio_biquad_cascade_f64` (with IEEE-754 subnormal flush to avoid 100× x86 FPU traps on silent track regions) and `studio_compressor_env_f64` in `engine/native/studio_audio_slots.c`, fusing adjacent `hpf`+`eq3` passes + parallelizing partitioned overlap-add `float32` reverb blocks in `engine/mixer_dsp.py`, parallelizing WAV loads & per-channel FX chains + caching sends before allocation + keeping Track scenes warm across Stop/Play via C `set_transport_gates()` (`< 1 ms` resume) + launching cold interactive Track Play off-thread with immediate amber `⏳ Loading` button feedback in `ui/gesso_app.py`.
+  - **Why:** Cold Track Play on `skies_symphonic` dropped from `29.58 s` → `2.62 s` (`11.3×` faster, plus instant `0 ms` UI response showing `⏳ Loading`), warm Stop→Play dropped from `1,189 ms` → `0.32 ms` (`3,700×` faster), and offline Track/Master WAV bounces inherit the exact same DSP speedup.
+  - **Rejected:** Dropping FX parity in live preview (would break WYSIWYG mix fidelity) or leaving synchronous UI-thread preparation.
+  - **Reversibility:** High (pure-NumPy/Python fallbacks preserved in `engine/mixer_dsp.py`; headless tests keep deterministic synchronous start; verified by `test_bug038_fast_dsp_warm_track_resume_and_async_loading_play` + 27 mixer/audio tests).
 
 ### Kaizen
 

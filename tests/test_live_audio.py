@@ -410,3 +410,75 @@ def test_bug036_live_track_preview_follows_clips_curves_recomputes_and_deletes(t
         pcm_tr2 = app.audio.fill(sr // 4)
         hz_tr2 = _dominant_hz(pcm_tr2[1000:9192], sr)
         assert abs(hz_tr2 - midi_to_hz(76)) < 18.0, f"expected Track 2 E5 ~659 Hz, got {hz_tr2:.1f} Hz"
+
+
+def test_bug038_fast_dsp_warm_track_resume_and_async_loading_play(tmp_path: Path) -> None:
+    """BUG-038: native C biquad/comp DSP, instant warm Stop->Play gate resume, and non-blocking Loading state."""
+    import time
+    from engine.mixer_dsp import process_fx_chain
+    from ui.gesso_app import GessoStudioApp
+
+    # 1. Native C biquad + compressor + room DSP produces clean finite output and attenuates DC/sub-bass
+    sr = 48000
+    t = np.arange(sr * 2, dtype=np.float32) / sr
+    sig = np.zeros((sr * 2, 2), dtype=np.float32)
+    # 1s of 40 Hz + 1 kHz followed by 1s of pure silence (exercises anti-denormal zero-gap path)
+    sig[:sr, 0] = 0.4 * np.sin(2.0 * np.pi * 40.0 * t[:sr]) + 0.4 * np.sin(2.0 * np.pi * 1000.0 * t[:sr])
+    sig[:sr, 1] = sig[:sr, 0]
+    fx = [
+        {"type": "hpf", "enabled": True, "freq_hz": 250.0},
+        {"type": "eq3", "enabled": True, "low_db": -3.0, "mid_db": 1.5, "high_db": 1.0},
+        {"type": "comp", "enabled": True, "threshold_db": -16.0, "ratio": 3.0, "attack_ms": 8.0, "release_ms": 100.0},
+        {"type": "room", "enabled": True, "wet": 0.25, "decay_sec": 0.6},
+    ]
+    out, tail_s = process_fx_chain(sig, sr, fx, extend_tail=True)
+    assert np.all(np.isfinite(out))
+    assert tail_s > 0.0 and len(out) > len(sig)
+    assert _rms(out[:sr]) > 0.05
+
+    # 2. Warm Stop -> Play resumes Track in < 50 ms via C transport gates (and Stop truly silences!)
+    proj = tmp_path / "proj_bug038"
+    with GessoStudioApp(proj, enable_audio=True, start_audio_device=False) as app:
+        assert app.audio is not None
+        r_ta = app.run_command("render.run phrase_piano voice_piano engine=guide_synth", toast=False)
+        assert r_ta.ok
+        rid = str(r_ta.data["node"]["id"])
+        r_tr = app.run_command('track.create name="Sym" bars=4', toast=False)
+        tid = str(r_tr.data["node"]["id"])
+        assert app.run_command(f"track.add_clip {tid} {rid} beat=0", toast=False).ok
+        assert app.run_command(f"focus {tid} open_editor=true", toast=False).ok
+
+        # Cold play
+        assert app.run_command("transport.play track", toast=False).ok
+        assert app.is_playing
+        pcm_on = app.audio.fill(sr // 4)
+        assert _rms(pcm_on[2000:]) > 0.01
+
+        # Stop gates stem playback cleanly to silence while keeping the warm scene intact
+        assert app.run_command("transport.stop", toast=False).ok
+        assert not app.is_playing
+        assert app._warm_track_sig is not None
+        pcm_off = app.audio.fill(sr // 4)
+        assert _rms(pcm_off) < 1e-5
+
+        # Warm resume (< 50 ms, no scene rebuild!)
+        t0 = time.perf_counter()
+        assert app.run_command("transport.play track", toast=False).ok
+        dt = time.perf_counter() - t0
+        assert dt < 0.05, f"expected instant warm resume, took {dt*1000:.1f} ms"
+        pcm_again = app.audio.fill(sr // 4)
+        assert _rms(pcm_again[2000:]) > 0.01
+
+        # 3. Interactive async Loading path: simulate active desktop meter thread + cold cache
+        assert app.run_command("transport.stop", toast=False).ok
+        app._warm_track_sig = None
+        app._meter_thread = object()  # type: ignore[assignment]
+        try:
+            app._start_playback(mode="track")
+            assert app._play_loading is True
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not app.is_playing:
+                time.sleep(0.02)
+            assert app.is_playing and not app._play_loading
+        finally:
+            app._meter_thread = None

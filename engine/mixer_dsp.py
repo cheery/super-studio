@@ -12,12 +12,41 @@ Supports all 8 modular `fx_chain` module types:
 """
 from __future__ import annotations
 
+import ctypes
+from concurrent.futures import ThreadPoolExecutor
 import math
+import threading
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from .audio_io import ensure_stereo_f32
+
+_NATIVE_DSP_LOCK = threading.Lock()
+_NATIVE_DSP_LIB: Any = False  # False = uninitialized, None = unavailable, CDLL = loaded
+_ROOM_IR_CACHE: dict[tuple[int, float], np.ndarray] = {}
+_ROOM_IR_LOCK = threading.Lock()
+
+
+def _get_native_dsp_lib() -> Any | None:
+    """Lazily load compiled `studio_audio_slots.c` DSP kernels (`BUG-038`); returns `None` if unavailable."""
+    global _NATIVE_DSP_LIB
+    if _NATIVE_DSP_LIB is not False:
+        return _NATIVE_DSP_LIB
+    with _NATIVE_DSP_LOCK:
+        if _NATIVE_DSP_LIB is not False:
+            return _NATIVE_DSP_LIB
+        try:
+            from .live_audio import load_audio_library
+
+            lib = load_audio_library()
+            if hasattr(lib, "studio_biquad_cascade_f64") and hasattr(lib, "studio_compressor_env_f64"):
+                _NATIVE_DSP_LIB = lib
+            else:
+                _NATIVE_DSP_LIB = None
+        except Exception:
+            _NATIVE_DSP_LIB = None
+        return _NATIVE_DSP_LIB
 
 # Curated role presets for non-engineer musicians
 FX_ROLE_PRESETS: dict[str, list[dict[str, Any]]] = {
@@ -126,10 +155,27 @@ def _biquad_coeffs_peaking(sr: int, freq_hz: float, gain_db: float, q: float = 1
 def _apply_biquad_cascade(
     audio: np.ndarray,
     sections: Sequence[tuple[float, float, float, float, float]],
+    *,
+    in_place: bool = False,
 ) -> np.ndarray:
-    """Apply one or more 2nd-order IIR biquad sections using scipy if available, else fast exact FFT convolution."""
+    """Apply one or more 2nd-order IIR biquad sections (native C -> scipy -> fast overlap-add FFT)."""
     if not sections or len(audio) == 0:
         return audio
+    # 1. Fast GIL-free C Direct Form II Transposed causal IIR cascade (~25 ms for 140s stereo!)
+    lib = _get_native_dsp_lib()
+    if lib is not None and audio.ndim == 2 and audio.shape[1] == 2:
+        if in_place and audio.dtype == np.float64 and audio.flags["C_CONTIGUOUS"]:
+            out = audio
+        else:
+            out = np.array(audio, dtype=np.float64, copy=True, order="C")
+        sec_arr = np.ascontiguousarray(sections, dtype=np.float64)
+        lib.studio_biquad_cascade_f64(
+            ctypes.c_void_p(out.ctypes.data),
+            ctypes.c_int64(out.shape[0]),
+            ctypes.c_void_p(sec_arr.ctypes.data),
+            ctypes.c_int32(sec_arr.shape[0]),
+        )
+        return out
     try:
         from scipy.signal import lfilter  # type: ignore
 
@@ -139,17 +185,35 @@ def _apply_biquad_cascade(
         return out
     except Exception:
         n = len(audio)
-        # Zero-pad past biquad impulse tail (>= 8192 samples ~= 170 ms at 48 kHz -> < -180 dB wrap)
-        pad = min(16384, max(8192, n))
-        fft_n = 1 << (n + pad - 1).bit_length()
+        # Fast L2-cache-friendly overlap-add FFT convolution (avoids 16M-point giant FFTs!)
+        ir_pad = 4096
+        fft_n = 16384
+        hop = fft_n - ir_pad
         w = 2.0 * math.pi * np.fft.rfftfreq(fft_n)
         z1 = np.exp(-1j * w)
         z2 = z1 * z1
         H = np.ones_like(z1, dtype=np.complex128)
         for b0, b1, b2, a1, a2 in sections:
             H *= (b0 + b1 * z1 + b2 * z2) / (1.0 + a1 * z1 + a2 * z2)
-        X = np.fft.rfft(audio, n=fft_n, axis=0)
-        return np.fft.irfft(X * H[:, None], n=fft_n, axis=0)[:n]
+        h = np.fft.irfft(H, n=fft_n)[:ir_pad]
+        Hf = np.fft.rfft(h, n=fft_n)
+        if n <= hop:
+            X = np.fft.rfft(audio, n=fft_n, axis=0)
+            return np.fft.irfft(X * Hf[:, None], n=fft_n, axis=0)[:n]
+        n_blocks = (n + hop - 1) // hop
+        pad_len = n_blocks * hop
+        buf = np.zeros((pad_len, audio.shape[1]), dtype=np.float64)
+        buf[:n] = audio
+        frames = buf.reshape(n_blocks, hop, audio.shape[1])
+        out = np.zeros((pad_len + ir_pad, audio.shape[1]), dtype=np.float64)
+        chunk = 32
+        for i in range(0, n_blocks, chunk):
+            j = min(n_blocks, i + chunk)
+            Y = np.fft.irfft(np.fft.rfft(frames[i:j], n=fft_n, axis=1) * Hf[None, :, None], n=fft_n, axis=1)
+            for k in range(j - i):
+                p = (i + k) * hop
+                out[p : p + fft_n] += Y[k]
+        return out[:n]
 
 
 def _apply_biquad(audio: np.ndarray, b0: float, b1: float, b2: float, a1: float, a2: float) -> np.ndarray:
@@ -205,11 +269,22 @@ def _apply_compressor(
     atk_coeff = math.exp(-1.0 / max(0.5, float(attack_ms)))
     rel_coeff = math.exp(-1.0 / max(1.0, float(release_ms)))
     env = np.empty(n_blocks, dtype=np.float64)
-    cur = 0.0
-    for i in range(n_blocks):
-        v = float(block_rms[i])
-        cur = atk_coeff * cur + (1.0 - atk_coeff) * v if v > cur else rel_coeff * cur + (1.0 - rel_coeff) * v
-        env[i] = cur
+    lib = _get_native_dsp_lib()
+    if lib is not None:
+        rms_c = np.ascontiguousarray(block_rms, dtype=np.float64)
+        lib.studio_compressor_env_f64(
+            ctypes.c_void_p(rms_c.ctypes.data),
+            ctypes.c_void_p(env.ctypes.data),
+            ctypes.c_int64(n_blocks),
+            ctypes.c_double(atk_coeff),
+            ctypes.c_double(rel_coeff),
+        )
+    else:
+        cur = 0.0
+        for i in range(n_blocks):
+            v = float(block_rms[i])
+            cur = atk_coeff * cur + (1.0 - atk_coeff) * v if v > cur else rel_coeff * cur + (1.0 - rel_coeff) * v
+            env[i] = cur
 
     env_db = 20.0 * np.log10(np.maximum(env, 1e-7))
     over = np.maximum(0.0, env_db - float(threshold_db))
@@ -292,11 +367,12 @@ def _apply_delay(audio: np.ndarray, sr: int, time_ms: float = 350.0, feedback: f
     return audio * dry_gain + wet_buf * wet
 
 
-def _apply_room(audio: np.ndarray, sr: int, wet: float = 0.22, decay_sec: float = 1.5) -> np.ndarray:
-    wet = max(0.0, min(1.0, float(wet)))
-    if wet <= 1e-4:
-        return audio
-    decay = max(0.2, min(6.0, float(decay_sec)))
+def _get_room_ir(sr: int, decay: float) -> np.ndarray:
+    key = (int(sr), round(float(decay), 4))
+    with _ROOM_IR_LOCK:
+        cached = _ROOM_IR_CACHE.get(key)
+        if cached is not None:
+            return cached
     ir_len = max(1024, int(round(sr * decay)))
     rng = np.random.default_rng(1337)
     t = np.linspace(0.0, 1.0, ir_len, dtype=np.float64)
@@ -307,16 +383,56 @@ def _apply_room(audio: np.ndarray, sr: int, wet: float = 0.22, decay_sec: float 
     # Subtle early reflections + gentle low-pass warmth
     ir = _biquad_shelf(ir, sr, 4500.0, -4.0, high=True)
     ir /= max(1e-6, float(np.sqrt(np.sum(ir[:, 0] ** 2))))
+    ir32 = np.ascontiguousarray(ir, dtype=np.float32)
+    with _ROOM_IR_LOCK:
+        if len(_ROOM_IR_CACHE) >= 16:
+            _ROOM_IR_CACHE.pop(next(iter(_ROOM_IR_CACHE)))
+        _ROOM_IR_CACHE[key] = ir32
+    return ir32
 
-    # Fast FFT convolution per stereo channel
+
+def _apply_room(audio: np.ndarray, sr: int, wet: float = 0.22, decay_sec: float = 1.5) -> np.ndarray:
+    wet = max(0.0, min(1.0, float(wet)))
+    if wet <= 1e-4:
+        return audio
+    decay = max(0.2, min(6.0, float(decay_sec)))
+    ir32 = _get_room_ir(sr, decay)
+    ir_len = len(ir32)
+
+    # Fast partitioned overlap-add float32 FFT convolution (avoids 16M-point FFT RAM/cache thrash!)
     n = len(audio)
-    fft_n = 1 << (n + ir_len - 1).bit_length()
-    wet_sig = np.empty((n, 2), dtype=np.float64)
-    for ch in range(2):
-        conv = np.fft.irfft(np.fft.rfft(audio[:, ch], n=fft_n) * np.fft.rfft(ir[:, ch], n=fft_n), n=fft_n)
-        wet_sig[:, ch] = conv[:n]
+    a32 = np.ascontiguousarray(audio, dtype=np.float32)
+    blk = 131072
+    if n <= blk:
+        fft_n = 1 << (n + ir_len - 1).bit_length()
+        H = np.fft.rfft(ir32, n=fft_n, axis=0)
+        wet_sig = np.fft.irfft(np.fft.rfft(a32, n=fft_n, axis=0) * H, n=fft_n, axis=0)[:n]
+    else:
+        fft_n = 1 << (blk + ir_len - 1).bit_length()
+        H = np.fft.rfft(ir32, n=fft_n, axis=0).astype(np.complex64)
+        out = np.zeros((n + ir_len, 2), dtype=np.float32)
+        active_starts = [s for s in range(0, n, blk) if np.any(a32[s : min(n, s + blk)])]
+        if len(active_starts) > 2:
+            def _conv_blk(s: int) -> tuple[int, np.ndarray]:
+                seg = a32[s : min(n, s + blk)]
+                Y = np.fft.irfft(np.fft.rfft(seg, n=fft_n, axis=0) * H, n=fft_n, axis=0).astype(np.float32)
+                return s, Y
+
+            with ThreadPoolExecutor(max_workers=min(8, len(active_starts))) as pool:
+                for s, Y in pool.map(_conv_blk, active_starts):
+                    take = min(fft_n, len(out) - s)
+                    out[s : s + take] += Y[:take]
+        else:
+            for s in active_starts:
+                seg = a32[s : min(n, s + blk)]
+                Y = np.fft.irfft(np.fft.rfft(seg, n=fft_n, axis=0) * H, n=fft_n, axis=0).astype(np.float32)
+                take = min(fft_n, len(out) - s)
+                out[s : s + take] += Y[:take]
+        wet_sig = out[:n]
     dry_gain = 0.0 if wet >= 0.99 else (1.0 - wet * 0.35)
-    return audio * dry_gain + wet_sig * wet
+    if dry_gain == 0.0:
+        return (wet_sig * wet).astype(np.float64)
+    return audio * dry_gain + wet_sig.astype(np.float64) * wet
 
 
 def _apply_limiter(audio: np.ndarray, ceiling_db: float = -1.0) -> np.ndarray:
@@ -367,25 +483,31 @@ def process_fx_chain(
         arr = np.concatenate([arr, np.zeros((pad_n, 2), dtype=np.float64)], axis=0)
 
     sc_map = sidechain_buffers or {}
+    # Fuse consecutive linear biquad modules (`hpf`, `eq3`) into one single pass for maximum throughput!
+    pending_biquads: list[tuple[float, float, float, float, float]] = []
+
+    def _flush_biquads() -> None:
+        nonlocal arr
+        if pending_biquads:
+            arr = _apply_biquad_cascade(arr, pending_biquads, in_place=True)
+            pending_biquads.clear()
+
     for mod in modules:
         if not mod.get("enabled", True):
             continue
         mtype = str(mod.get("type", "")).lower()
         if mtype == "hpf":
-            arr = _biquad_highpass(arr, sample_rate, float(mod.get("freq_hz", 80.0)))
+            pending_biquads.append(_biquad_coeffs_highpass(sample_rate, float(mod.get("freq_hz", 80.0))))
         elif mtype == "eq3":
-            eq_sections = [
-                c
-                for c in (
-                    _biquad_coeffs_shelf(sample_rate, 180.0, float(mod.get("low_db", 0.0)), high=False),
-                    _biquad_coeffs_peaking(sample_rate, 1200.0, float(mod.get("mid_db", 0.0)), q=1.0),
-                    _biquad_coeffs_shelf(sample_rate, 5500.0, float(mod.get("high_db", 0.0)), high=True),
-                )
-                if c is not None
-            ]
-            if eq_sections:
-                arr = _apply_biquad_cascade(arr, eq_sections)
+            for c in (
+                _biquad_coeffs_shelf(sample_rate, 180.0, float(mod.get("low_db", 0.0)), high=False),
+                _biquad_coeffs_peaking(sample_rate, 1200.0, float(mod.get("mid_db", 0.0)), q=1.0),
+                _biquad_coeffs_shelf(sample_rate, 5500.0, float(mod.get("high_db", 0.0)), high=True),
+            ):
+                if c is not None:
+                    pending_biquads.append(c)
         elif mtype == "comp":
+            _flush_biquads()
             sc_id = str(mod.get("sidechain_node_id") or "")
             sc_buf = sc_map.get(sc_id) if sc_id else None
             raw_mk = mod.get("makeup_db")
@@ -400,8 +522,10 @@ def process_fx_chain(
                 sidechain_audio=sc_buf,
             )
         elif mtype == "drive":
+            _flush_biquads()
             arr = _apply_drive(arr, float(mod.get("amount", 0.25)))
         elif mtype == "chorus":
+            _flush_biquads()
             arr = _apply_chorus(
                 arr,
                 sample_rate,
@@ -410,6 +534,7 @@ def process_fx_chain(
                 wet=float(mod.get("wet", 0.3)),
             )
         elif mtype == "delay":
+            _flush_biquads()
             arr = _apply_delay(
                 arr,
                 sample_rate,
@@ -418,6 +543,7 @@ def process_fx_chain(
                 wet=float(mod.get("wet", 0.25)),
             )
         elif mtype == "room":
+            _flush_biquads()
             arr = _apply_room(
                 arr,
                 sample_rate,
@@ -425,8 +551,10 @@ def process_fx_chain(
                 decay_sec=float(mod.get("decay_sec", 1.5)),
             )
         elif mtype == "limiter":
+            _flush_biquads()
             arr = _apply_limiter(arr, ceiling_db=float(mod.get("ceiling_db", -1.0)))
 
+    _flush_biquads()
     return arr.astype(np.float32), added_tail_sec
 
 
