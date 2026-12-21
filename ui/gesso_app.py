@@ -299,7 +299,10 @@ class GessoStudioApp:
         self._ctx_replace_target: str = ""
 
         self.is_playing: bool = False
-        self.play_mode: str = "melody"  # "melody" | "realization"
+        self.play_mode: str = "melody"  # "melody" | "realization" | "track"
+        self._live_melody_sig: tuple[str, str, float] | None = None
+        self._live_track_sig: tuple[str, str, float] | None = None
+        self._live_realization_sig: tuple[str, str] | None = None
         self._live_fx_cache: dict[tuple[Any, ...], np.ndarray] = {}
         self.status_message: str = "Saved"
         self._q_lock = threading.Lock()
@@ -521,21 +524,8 @@ class GessoStudioApp:
         self._ensure_selections()
         if res.ok:
             self.status_message = "Saved" if res.verb not in ("transport.play", "transport.stop") else res.summary
-            if (
-                self.is_playing
-                and self.play_mode == "track"
-                and (
-                    res.verb.startswith("fx.")
-                    or res.verb in ("mixer.set_send", "mixer.add_send", "mixer.remove_send")
-                )
-            ):
-                self._sync_audio_for_track(preserve_position=True)
-            elif (
-                self.is_playing
-                and self.play_mode == "melody"
-                and res.verb in ("note.set_shell", "note.toggle_shell", "note.remove_shell", "note.clear_shells", "note.set_slide")
-            ):
-                self._sync_audio_for_melody(preserve_position=True)
+            if res.verb not in ("transport.play", "transport.stop"):
+                self._sync_live_audio_if_needed(verb=res.verb)
         else:
             self.status_message = "Error"
         if toast:
@@ -559,6 +549,7 @@ class GessoStudioApp:
             self._sync_render_anchor()
         elif n.kind == "voice":
             self._sync_render_anchor()
+        self._sync_live_audio_if_needed()
 
     def _hook_node_replaced(self, old_id: str, new_id: str) -> None:
         if self.focal_node_id == old_id:
@@ -571,6 +562,7 @@ class GessoStudioApp:
         if self.selected_seed_node_id == old_id:
             self.selected_seed_node_id = new_id
         self._ensure_selections()
+        self._sync_live_audio_if_needed()
 
     def _hook_node_deleted(self, node_id: str) -> None:
         with self._q_lock:
@@ -597,6 +589,7 @@ class GessoStudioApp:
                 self.focal_node_id = self.selection_by_kind[deleted_kind]
             elif self.focal_node_id is None:
                 self._switch_to_canvas()
+        self._sync_live_audio_if_needed()
 
     def _hook_rendered(self, res: Mapping[str, Any]) -> None:
         node_d = res["node"]
@@ -1199,6 +1192,52 @@ class GessoStudioApp:
 
     # --- Audio Playback & Live Overlay ---
 
+    def _active_melody_live_sig(self) -> tuple[str, str, float] | None:
+        phrase = self._active_phrase()
+        if phrase is None:
+            return None
+        return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4))
+
+    def _sync_live_audio_if_needed(self, *, verb: str = "") -> None:
+        """Keep `LiveAudioEngine` locked to the on-screen phrase/track/take during live preview (`BUG-035`)."""
+        if not self.is_playing or self.audio is None:
+            return
+        if self.play_mode == "melody":
+            sig = self._active_melody_live_sig()
+            if sig is not None and sig != self._live_melody_sig:
+                same_phrase = self._live_melody_sig is not None and self._live_melody_sig[0] == sig[0]
+                self._sync_audio_for_melody(preserve_position=same_phrase)
+                if hasattr(self.notebook, "ctx"):
+                    self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+        elif self.play_mode == "track":
+            track = self._active_track()
+            tsig = (track.id, track.content_hash, round(float(self._get_bpm()), 4)) if track is not None else None
+            fx_or_send = verb.startswith("fx.") or verb in (
+                "mixer.set_send",
+                "mixer.add_send",
+                "mixer.remove_send",
+                "mixer.toggle_send_pre",
+            )
+            if fx_or_send or (tsig is not None and tsig != self._live_track_sig):
+                same_track = self._live_track_sig is not None and tsig is not None and self._live_track_sig[0] == tsig[0]
+                if self._sync_audio_for_track(preserve_position=same_track) and not same_track:
+                    self.audio.seek(0)
+                if hasattr(self.notebook, "ctx"):
+                    self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+        elif self.play_mode == "realization":
+            if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
+                rn = self.controller.graph.get(self.selected_realization_id)
+                sha = str(rn.payload.get("audio_sha256", ""))
+                rsig = (rn.id, sha)
+                if sha and rsig != self._live_realization_sig and self.controller.blob_store.has(sha):
+                    pcm, _sr = read_audio_file(self.controller.blob_store.path_for(sha))
+                    self.audio.publish_scene(channels=[{"key": "take", "audio": pcm}], start_frame=0)
+                    self.audio.set_loop(0, len(pcm))
+                    self.audio.seek(0)
+                    self._live_realization_sig = rsig
+                    if hasattr(self.notebook, "ctx"):
+                        self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+
     def _sync_audio_for_melody(self, *, preserve_position: bool = False) -> None:
         if self.audio is None:
             return
@@ -1206,10 +1245,27 @@ class GessoStudioApp:
         if phrase is None:
             return
         raw_notes = list(phrase.payload.get("notes") or [])
-        bpm = self._get_bpm()
+        bpm = float(self._get_bpm())
         length_bars = float(phrase.payload.get("length_bars", 4.0))
         bpb = self._phrase_bpb(phrase)
         loop_sec = length_bars * bpb * 60.0 / max(30.0, bpm)
+        loop_frames = max(1, int(round(loop_sec * self.audio.sample_rate)))
+
+        target_frame = 0
+        need_seek = not preserve_position
+        if preserve_position:
+            cur_pos = max(0, int(self.audio.position))
+            # Scale frame proportionally when BPM changes so the playhead stays on the exact musical beat
+            if self._live_melody_sig is not None and self._live_melody_sig[0] == phrase.id:
+                old_bpm = float(self._live_melody_sig[2])
+                if old_bpm > 0.0 and abs(old_bpm - bpm) > 1e-4:
+                    cur_pos = int(round(cur_pos * (old_bpm / max(30.0, bpm))))
+                    need_seek = True
+            if cur_pos >= loop_frames:
+                cur_pos = cur_pos % loop_frames
+                need_seek = True
+            target_frame = cur_pos
+
         # If any note wears composable Note Shells (`slide`, `vibrato`, `tremolo`, `volume`, `swell`, `accent`, `staccato`),
         # render via instant (<15 ms) shell-aware guide synth so Piano Roll Space playback plays exact slides & shells!
         if any(nt.get("shells") for nt in raw_notes):
@@ -1222,9 +1278,12 @@ class GessoStudioApp:
             )
             self.audio.publish_scene(
                 channels=[{"key": "melody_shells", "audio": pcm}],
-                start_frame=None if preserve_position else 0,
+                start_frame=target_frame if need_seek else None,
             )
-            self.audio.set_loop(0, int(round(loop_sec * self.audio.sample_rate)))
+            self.audio.set_loop(0, loop_frames)
+            if need_seek:
+                self.audio.seek(target_frame)
+            self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4))
             return
         norm_notes = [
             {
@@ -1235,8 +1294,15 @@ class GessoStudioApp:
             }
             for nt in raw_notes
         ]
-        self.audio.publish_scene(notes=norm_notes, bpm=bpm, start_frame=None if preserve_position else 0)
-        self.audio.set_loop(0, int(round(loop_sec * self.audio.sample_rate)))
+        self.audio.publish_scene(
+            notes=norm_notes,
+            bpm=bpm,
+            start_frame=target_frame if need_seek else None,
+        )
+        self.audio.set_loop(0, loop_frames)
+        if need_seek:
+            self.audio.seek(target_frame)
+        self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4))
 
     def _sync_audio_for_track(self, *, preserve_position: bool = False) -> bool:
         """Publish all Track clips onto Gestate `LiveAudioEngine` channels with FX chains, Sends & live Mixer settings."""
@@ -1506,10 +1572,14 @@ class GessoStudioApp:
             channels_spec.append(ch_entry)
         self.audio.publish_scene(channels=channels_spec, start_frame=None if preserve_position else 0)
         self.audio.set_loop(0, max_end_frame)
+        self._live_track_sig = (track.id, track.content_hash, round(float(bpm), 4))
         return True
 
     def _start_playback(self, *, mode: str = "melody") -> None:
         self.play_mode = mode
+        self._live_melody_sig = None
+        self._live_track_sig = None
+        self._live_realization_sig = None
         if self.audio is not None:
             if mode == "track":
                 if not self._sync_audio_for_track():
@@ -1521,6 +1591,7 @@ class GessoStudioApp:
                             pcm, _sr = read_audio_file(self.controller.blob_store.path_for(sha))
                             self.audio.publish_scene(channels=[{"key": "take", "audio": pcm}], start_frame=0)
                             self.audio.set_loop(0, len(pcm))
+                            self._live_realization_sig = (rn.id, sha)
                         else:
                             self._sync_audio_for_melody()
                     else:
@@ -1533,6 +1604,7 @@ class GessoStudioApp:
                     pcm, _sr = read_audio_file(wav_path)
                     self.audio.publish_scene(channels=[{"key": "take", "audio": pcm}], start_frame=0)
                     self.audio.set_loop(0, len(pcm))
+                    self._live_realization_sig = (rn.id, sha)
                 else:
                     self._sync_audio_for_melody()
             else:
@@ -1598,6 +1670,9 @@ class GessoStudioApp:
 
     def stop_playback(self) -> None:
         self.is_playing = False
+        self._live_melody_sig = None
+        self._live_track_sig = None
+        self._live_realization_sig = None
         if self.audio is not None:
             self.audio.advancing = False
             self.audio.seek(0)

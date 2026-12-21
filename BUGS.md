@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-035: Live phrase preview playback does not follow on-screen phrase edits or phrase switches until stopped and restarted
+- **Status:** fixed (2026-12-21)
+- **Symptom:** While previewing a phrase (`play_mode == "melody"`), adding/moving/resizing/deleting/transposing notes, toggling steps in the Step Sequencer, changing bar count/meter/BPM, running Undo/Redo, or switching focus to another phrase on screen left `LiveAudioEngine` playing the stale phrase snapshot until the user manually stopped and restarted playback.
+- **Root cause:** `GessoStudioApp.run_command()` in `ui/gesso_app.py` only called `_sync_audio_for_melody()` for the 5 Note Shell verbs (`note.*shell*` / `note.set_slide`), ignoring all other phrase/note/step/BPM/history edits and ignoring phrase focus switches in `_hook_node_selected` / `_hook_node_replaced` / `_hook_node_deleted`; additionally `engine/native/studio_audio_slots.c` only triggered scheduled notes at exact `start_frame == cur_t`, so hot-swapping mid-note left already-ringing notes silent until the next loop. Added `O(1)` content-hash live audio fingerprinting (`_sync_live_audio_if_needed()` across `run_command` and node selection/replacement/deletion hooks, with BPM-proportional playhead scaling, loop-shrink wrapping, and beat-0 restart on phrase switch) plus mid-note pickup (`start_frame < t0 < end_frame`) on fresh slot hot-swap in `studio_audio_slots.c`.
+- **Verification:** Added `test_bug035_live_phrase_preview_follows_edits_and_phrase_switches` in `tests/test_live_audio.py` (FFT-verifying live mid-note transpose `440 Hz → 659 Hz`, live undo `659 Hz → 440 Hz`, bar-shrink playhead wrap, live BPM scaling `120 → 180`, and live phrase switch to `523 Hz` from beat 0; `6 passed in 1.33s`), full `pytest -q tests`, and `tools/gate.py` 7/7 green.
+
 ### BUG-034: `evaluate_automation_samples()` snaps back to `default_value` (`0 dB`) after the final automation segment ends, causing fade-out reverb/release tails to "pop" back up
 - **Status:** fixed (2026-12-21)
 - **Symptom:** Songs with a master `Fade Out` automation (`0 dB -> -26/-28 dB`) ending at the final bar jumped back up in volume (`+11.4 dB` on *Ruudun Valossa* at `120.00 s`) during the remaining `1.5–4 s` of natural clip/reverb tail.

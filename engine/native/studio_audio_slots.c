@@ -255,6 +255,15 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
 
     int mix_on = ctrl ? ctrl->mix_enabled : 1;
     int notes_on = ctrl ? ctrl->notes_enabled : 1;
+    /* Pick up notes already ringing across t0 on a mid-phrase live hot-swap (BUG-035) */
+    if (st->last_sched_t < 0 && notes_on && st->notes && st->num_notes > 0) {
+        for (int32_t k = 0; k < st->num_notes; k++) {
+            if (st->notes[k].start_frame < t0 && st->notes[k].end_frame > t0) {
+                spawn_voice(st, st->notes[k].freq_hz, st->notes[k].velocity,
+                            1, k, st->notes[k].end_frame - t0);
+            }
+        }
+    }
     int any_solo = ctrl ? ctrl->any_solo : 0;
     double target_master = ctrl ? ctrl->master_gain : 1.0;
     if (target_master < 0.0) target_master = 0.0;

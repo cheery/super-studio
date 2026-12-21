@@ -218,3 +218,79 @@ def test_gesso_v3_headless_session_coupled_with_gestate_live_audio() -> None:
             assert "live_transport" in st["overlay_layers"]
             png = ui.render_png()
             assert png.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_bug035_live_phrase_preview_follows_edits_and_phrase_switches(tmp_path: Path) -> None:
+    """BUG-035: Live phrase preview must immediately follow edits, undo, bar/BPM changes, and phrase switches without restart."""
+    from ui.gesso_app import GessoStudioApp
+
+    def _dominant_hz(pcm: np.ndarray, sr: int = 48000) -> float:
+        seg = pcm[:, 0]
+        freqs = np.fft.rfftfreq(len(seg), 1.0 / sr)
+        mag = np.abs(np.fft.rfft(seg * np.hanning(len(seg))))
+        return float(freqs[int(np.argmax(mag))])
+
+    sr = 48000
+    with GessoStudioApp(tmp_path / "proj", enable_audio=True, start_audio_device=False) as app:
+        assert app.audio is not None
+        # Create Phrase A (2 bars, sustained A4 = 440 Hz) and Phrase B (2 bars, sustained C5 = 523.25 Hz)
+        r_a = app.run_command('phrase.create name="Phrase A" bars=2', toast=False)
+        assert r_a.ok
+        pid_a = str(r_a.data["node"]["id"])
+        assert app.run_command(f"note.add {pid_a} beat=0 dur=8 pitch=69 vel=110", toast=False).ok
+
+        r_b = app.run_command('phrase.create name="Phrase B" bars=2', toast=False)
+        assert r_b.ok
+        pid_b = str(r_b.data["node"]["id"])
+        assert app.run_command(f"note.add {pid_b} beat=0 dur=8 pitch=72 vel=110", toast=False).ok
+
+        # Focus Phrase A and start live phrase preview
+        assert app.run_command(f"focus {pid_a} open_editor=true", toast=False).ok
+        assert app.run_command("transport.play melody", toast=False).ok
+        assert app.is_playing and app.play_mode == "melody"
+
+        pcm_a = app.audio.fill(sr // 2)  # 0.5 s = beat 1.0 at 120 BPM
+        hz_a = _dominant_hz(pcm_a[4000:12192], sr)
+        assert abs(hz_a - midi_to_hz(69)) < 15.0, f"expected A4 ~440 Hz, got {hz_a:.1f} Hz"
+
+        # 1. Mid-note transpose (+7 st -> E5 = 659.25 Hz) WITHOUT stopping playback!
+        pos_before_edit = app.audio.position
+        assert app.run_command(f"note.transpose {pid_a} indices=0 semitones=7", toast=False).ok
+        assert app.is_playing
+        assert app.audio.position >= pos_before_edit, "in-place edit should preserve playhead position"
+        _ = app.audio.fill(3200)  # allow 40 ms click-free crossfade to complete
+        pcm_e = app.audio.fill(sr // 4)
+        hz_e = _dominant_hz(pcm_e[1000:9192], sr)
+        assert abs(hz_e - midi_to_hz(76)) < 15.0, f"expected live E5 ~659 Hz after edit, got {hz_e:.1f} Hz"
+
+        # 2. Undo mid-playback -> immediately reverts audio back to A4 (~440 Hz)!
+        assert app.run_command("history.undo", toast=False).ok
+        _ = app.audio.fill(3200)
+        pcm_undo = app.audio.fill(sr // 4)
+        hz_undo = _dominant_hz(pcm_undo[1000:9192], sr)
+        assert abs(hz_undo - midi_to_hz(69)) < 15.0, f"expected live A4 ~440 Hz after undo, got {hz_undo:.1f} Hz"
+
+        # 3. Advance past 1 bar (2.0 s @ 120 BPM) then shorten Phrase A to 1 bar -> playhead wraps cleanly on next block!
+        _ = app.audio.fill(sr * 2)
+        assert app.audio.position >= sr * 2
+        assert app.run_command(f"phrase.set_bars {pid_a} 1", toast=False).ok
+        _ = app.audio.fill(256)  # host.c applies lock-free seek/publish at next block boundary
+        assert app.audio.position < sr * 2, "shortening phrase must wrap playhead inside new loop length"
+
+        # 4. Change project BPM mid-playback (120 -> 180) -> playhead scales cleanly to stay on beat!
+        pos_120 = app.audio.position
+        assert app.run_command("node.set #project.bpm 180", toast=False).ok
+        assert app.is_playing
+        _ = app.audio.fill(256)
+        expected_180 = int(round(pos_120 * (120.0 / 180.0))) % int(round(4.0 * 60.0 / 180.0 * sr)) + 256
+        assert abs(app.audio.position - expected_180) <= 4
+
+        # 5. Switch focus to Phrase B on screen WITHOUT stopping playback -> immediately plays C5 (~523 Hz) from beat 0!
+        assert app.run_command(f"focus {pid_b} open_editor=true", toast=False).ok
+        assert app.is_playing
+        _ = app.audio.fill(256)
+        assert app.audio.position <= 256, "switching to a different phrase should start from beat 0"
+        _ = app.audio.fill(3200)
+        pcm_b = app.audio.fill(sr // 4)
+        hz_b = _dominant_hz(pcm_b[1000:9192], sr)
+        assert abs(hz_b - midi_to_hz(72)) < 15.0, f"expected Phrase B C5 ~523 Hz, got {hz_b:.1f} Hz"
