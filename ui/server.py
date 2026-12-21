@@ -636,6 +636,132 @@ class StudioApp:
             self._save()
             return {"node": self._serialize_node(node), "state": self.get_state()}
 
+    def command_procedural_phrase(self, op: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute any composable procedural phrase derivation (`SPEC-020` / `WRK-016`) and persist."""
+        with self._lock:
+            r = self.runner
+            g = self.graph
+            name = str(body.get("name", ""))
+            label = str(body.get("label", ""))
+            rep = str(body["replace_id"]) if body.get("replace_id") else None
+            del_old = bool(body.get("delete_old", False))
+
+            if op == "chords":
+                node = r.derive_phrase_chords(
+                    g,
+                    progression=str(body["progression"]) if body.get("progression") is not None else None,
+                    progression_node_id=str(body["progression_node_id"]) if body.get("progression_node_id") else None,
+                    key_node_id=str(body["key_node_id"]) if body.get("key_node_id") else None,
+                    bars=float(body.get("bars", 4.0)),
+                    octave=int(body.get("octave", 3)),
+                    voicing=str(body.get("voicing", "close")),
+                    velocity=int(body.get("velocity", 84)),
+                    gate=float(body.get("gate", 0.95)),
+                    name=name,
+                    label=label,
+                )
+            elif op == "euclidean":
+                node = r.derive_phrase_euclidean(
+                    g,
+                    k=int(body.get("k", 5)),
+                    n=int(body.get("n", 8)),
+                    rotation=int(body.get("rotation", 0)),
+                    k_node_id=str(body["k_node_id"]) if body.get("k_node_id") else None,
+                    n_node_id=str(body["n_node_id"]) if body.get("n_node_id") else None,
+                    rot_node_id=str(body["rot_node_id"]) if body.get("rot_node_id") else None,
+                    step_beats=float(body.get("step_beats", 0.25)),
+                    bars=float(body.get("bars", 4.0)),
+                    pitch=int(body.get("pitch", 60)),
+                    velocity=int(body.get("velocity", 92)),
+                    accent_velocity=int(body.get("accent_velocity", 116)),
+                    accent_every=int(body.get("accent_every", 4)),
+                    swing=float(body.get("swing", 0.0)),
+                    gate=float(body.get("gate", 0.8)),
+                    name=name,
+                    label=label,
+                )
+            elif op == "arpeggiate":
+                node = r.derive_phrase_arpeggiate(
+                    g,
+                    str(body["phrase_id"]),
+                    pattern=str(body.get("pattern", "up")),
+                    rate_beats=float(body.get("rate_beats", 0.25)),
+                    octaves=int(body.get("octaves", 1)),
+                    gate=float(body.get("gate", 0.85)),
+                    seed=int(body.get("seed", 42)),
+                    replace_id=rep,
+                    delete_old=del_old,
+                    name=name,
+                    label=label,
+                )
+            elif op == "apply_rhythm":
+                node = r.derive_phrase_apply_rhythm(
+                    g,
+                    str(body["harmony_id"]),
+                    str(body["rhythm_id"]),
+                    mode=str(body.get("mode", "chord")),
+                    octaves=int(body.get("octaves", 1)),
+                    gate=float(body.get("gate", 0.9)),
+                    seed=int(body.get("seed", 42)),
+                    name=name,
+                    label=label,
+                )
+            elif op == "merge":
+                node = r.derive_phrase_merge(
+                    g,
+                    [str(x) for x in (body.get("phrase_ids") or ())],
+                    bars=float(body["bars"]) if body.get("bars") is not None else None,
+                    dedupe=bool(body.get("dedupe", True)),
+                    name=name,
+                    label=label,
+                )
+            elif op == "concat":
+                node = r.derive_phrase_concat(
+                    g,
+                    [str(x) for x in (body.get("phrase_ids") or ())],
+                    name=name,
+                    label=label,
+                )
+            elif op == "harmonize":
+                node = r.derive_phrase_harmonize(
+                    g,
+                    str(body["phrase_id"]),
+                    degree=int(body.get("degree", 3)),
+                    key_node_id=str(body["key_node_id"]) if body.get("key_node_id") else None,
+                    include_source=bool(body.get("include_source", False)),
+                    velocity_scale=float(body.get("velocity_scale", 0.88)),
+                    replace_id=rep,
+                    delete_old=del_old,
+                    name=name,
+                    label=label,
+                )
+            elif op == "humanize":
+                node = r.derive_phrase_humanize(
+                    g,
+                    str(body["phrase_id"]),
+                    timing_beats=float(body.get("timing_beats", 0.02)),
+                    vel_jitter=int(body.get("vel_jitter", 10)),
+                    seed=int(body.get("seed", 42)),
+                    replace_id=rep,
+                    delete_old=del_old,
+                    name=name,
+                    label=label,
+                )
+            elif op == "repeat":
+                node = r.derive_phrase_repeat(
+                    g,
+                    str(body["phrase_id"]),
+                    times=int(body.get("times", 2)),
+                    replace_id=rep,
+                    delete_old=del_old,
+                    name=name,
+                    label=label,
+                )
+            else:
+                raise ValueError(f"Unknown procedural phrase op `{op}`")
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
     def bind_tag(self, body: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             node = self.graph.bind_tag(str(body["tag"]), str(body["node_id"]))

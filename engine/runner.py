@@ -12,7 +12,21 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from core import Derivation, EmptyLyricsError, Node, ProvenanceGraph
+from core import (
+    Derivation,
+    EmptyLyricsError,
+    Node,
+    ProvenanceGraph,
+    apply_rhythm_to_phrase,
+    arpeggiate_phrase,
+    concat_phrases,
+    generate_chord_phrase,
+    generate_euclidean_phrase,
+    harmonize_phrase,
+    humanize_phrase,
+    merge_phrases,
+    repeat_phrase,
+)
 
 from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
 from .mixer_dsp import apply_gain_and_pan, evaluate_automation_samples, process_fx_chain
@@ -220,6 +234,446 @@ class StudioRunner:
             params={"semitones": semi},
             name=name or f"{base_name} ({sign}{semi}st)",
             label=label or f"{base_name} ({sign}{semi}st)",
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    # ------------------------------------------------------------------
+    # Composable Procedural Phrase Algebra (`SPEC-020` / `WRK-016`)
+    # ------------------------------------------------------------------
+
+    def _resolve_key_only(self, graph: ProvenanceGraph, key_node_id: str | None = None) -> tuple[str, str | None]:
+        k_node = graph.get(key_node_id) if key_node_id is not None else graph.get_tag_node("project.key")
+        if k_node is not None:
+            if k_node.kind != "text":
+                raise TypeError(f"Key node `{k_node.id}` must be `text`, got `{k_node.kind}`")
+            return k_node.as_text(), k_node.id
+        sm_node = graph.get_tag_node("project.song_map")
+        if sm_node is not None and sm_node.kind == "song_map":
+            return str(sm_node.payload.get("key", "C major")), None
+        return "C major", None
+
+    def derive_phrase_chords(
+        self,
+        graph: ProvenanceGraph,
+        progression: str | None = None,
+        *,
+        progression_node_id: str | None = None,
+        key_node_id: str | None = None,
+        bars: float = 4.0,
+        octave: int = 3,
+        voicing: str = "close",
+        velocity: int = 84,
+        gate: float = 0.95,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a live chord-progression `phrase` node (`phrase.chords`) wired to a `text` progression + key."""
+        if progression_node_id is not None:
+            prog_node = graph.get(progression_node_id)
+            if prog_node.kind != "text":
+                raise TypeError(f"Expected `text` progression node, got `{prog_node.kind}`")
+            prog_text = prog_node.as_text()
+        else:
+            prog_text = (progression or "").strip()
+            if not prog_text:
+                raise ValueError("`phrase.chords` requires a non-empty progression string (e.g. 'Am | F | C | G')")
+            prog_node = graph.create_node(
+                "text",
+                {"value": prog_text, "language": "", "role": "chord_progression"},
+                name=f"Chords: {prog_text[:20]}",
+                label=f"Chords: {prog_text[:20]}",
+            )
+
+        key_str, resolved_key_id = self._resolve_key_only(graph, key_node_id=key_node_id)
+        payload = generate_chord_phrase(
+            prog_text,
+            key=key_str,
+            bars=float(bars),
+            octave=int(octave),
+            voicing=str(voicing),
+            velocity=int(velocity),
+            gate=float(gate),
+            name=name,
+        )
+        inputs: dict[str, str] = {"progression": prog_node.id}
+        if resolved_key_id is not None:
+            inputs["key"] = resolved_key_id
+        params = {
+            "bars": float(bars),
+            "octave": int(octave),
+            "voicing": str(voicing),
+            "velocity": int(velocity),
+            "gate": float(gate),
+        }
+        disp = name or payload["name"]
+        return graph.derive(
+            "phrase.chords",
+            inputs=inputs,
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=disp,
+            label=label or disp,
+        )
+
+    def derive_phrase_euclidean(
+        self,
+        graph: ProvenanceGraph,
+        k: int = 5,
+        n: int = 8,
+        *,
+        rotation: int = 0,
+        k_node_id: str | None = None,
+        n_node_id: str | None = None,
+        rot_node_id: str | None = None,
+        step_beats: float = 0.25,
+        bars: float = 4.0,
+        pitch: int = 60,
+        velocity: int = 92,
+        accent_velocity: int = 116,
+        accent_every: int = 4,
+        swing: float = 0.0,
+        gate: float = 0.8,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a live Euclidean rhythm `phrase` (`phrase.euclidean`) wired to editable `k`/`n`/`rot` decimals."""
+        if k_node_id is not None:
+            k_node = graph.get(k_node_id)
+            k_val = int(k_node.as_decimal())
+        else:
+            k_val = int(k)
+            k_node = graph.create_node("decimal", {"value": Decimal(k_val), "unit": "pulses"}, name=f"Euclid k={k_val}", label=f"Euclid k={k_val}")
+
+        if n_node_id is not None:
+            n_node = graph.get(n_node_id)
+            n_val = int(n_node.as_decimal())
+        else:
+            n_val = int(n)
+            n_node = graph.create_node("decimal", {"value": Decimal(n_val), "unit": "steps"}, name=f"Euclid n={n_val}", label=f"Euclid n={n_val}")
+
+        if rot_node_id is not None:
+            rot_node = graph.get(rot_node_id)
+            rot_val = int(rot_node.as_decimal())
+        else:
+            rot_val = int(rotation)
+            rot_node = graph.create_node("decimal", {"value": Decimal(rot_val), "unit": "rot"}, name=f"Euclid rot={rot_val}", label=f"Euclid rot={rot_val}")
+
+        payload = generate_euclidean_phrase(
+            k_val,
+            n_val,
+            rotation=rot_val,
+            step_beats=float(step_beats),
+            bars=float(bars),
+            pitch=int(pitch),
+            velocity=int(velocity),
+            accent_velocity=int(accent_velocity),
+            accent_every=int(accent_every),
+            swing=float(swing),
+            gate=float(gate),
+            name=name,
+        )
+        params = {
+            "step_beats": float(step_beats),
+            "bars": float(bars),
+            "pitch": int(pitch),
+            "velocity": int(velocity),
+            "accent_velocity": int(accent_velocity),
+            "accent_every": int(accent_every),
+            "swing": float(swing),
+            "gate": float(gate),
+        }
+        disp = name or payload["name"]
+        return graph.derive(
+            "phrase.euclidean",
+            inputs={"k": k_node.id, "n": n_node.id, "rot": rot_node.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=disp,
+            label=label or disp,
+        )
+
+    def derive_phrase_arpeggiate(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        pattern: str = "up",
+        rate_beats: float = 0.25,
+        octaves: int = 1,
+        gate: float = 0.85,
+        seed: int = 42,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive an arpeggiated `phrase` from any chord/polyphonic `phrase` (`phrase.arpeggiate`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        payload = arpeggiate_phrase(
+            src.payload,
+            pattern=str(pattern),
+            rate_beats=float(rate_beats),
+            octaves=int(octaves),
+            gate=float(gate),
+            seed=int(seed),
+            name=name,
+        )
+        params = {
+            "pattern": str(pattern),
+            "rate_beats": float(rate_beats),
+            "octaves": int(octaves),
+            "gate": float(gate),
+            "seed": int(seed),
+        }
+        disp = name or payload["name"]
+        derived = graph.derive(
+            "phrase.arpeggiate",
+            inputs={"phrase": src.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=disp,
+            label=label or disp,
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    def derive_phrase_apply_rhythm(
+        self,
+        graph: ProvenanceGraph,
+        harmony_id: str,
+        rhythm_id: str,
+        *,
+        mode: str = "chord",
+        octaves: int = 1,
+        gate: float = 0.9,
+        seed: int = 42,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Gate/drive a harmony `phrase` using a rhythm `phrase` (`phrase.apply_rhythm`)."""
+        h_node = graph.get(harmony_id)
+        r_node = graph.get(rhythm_id)
+        if h_node.kind != "phrase":
+            raise TypeError(f"Expected harmony `phrase` node, got `{h_node.kind}` ({harmony_id})")
+        if r_node.kind != "phrase":
+            raise TypeError(f"Expected rhythm `phrase` node, got `{r_node.kind}` ({rhythm_id})")
+        payload = apply_rhythm_to_phrase(
+            h_node.payload,
+            r_node.payload,
+            mode=str(mode),
+            octaves=int(octaves),
+            gate=float(gate),
+            seed=int(seed),
+            name=name,
+        )
+        params = {"mode": str(mode), "octaves": int(octaves), "gate": float(gate), "seed": int(seed)}
+        disp = name or payload["name"]
+        return graph.derive(
+            "phrase.apply_rhythm",
+            inputs={"harmony": h_node.id, "rhythm": r_node.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=disp,
+            label=label or disp,
+        )
+
+    def derive_phrase_merge(
+        self,
+        graph: ProvenanceGraph,
+        phrase_ids: Sequence[str],
+        *,
+        bars: float | None = None,
+        dedupe: bool = True,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Compose 2+ `phrase` nodes into ONE single polyphonic `phrase` (`phrase.merge`)."""
+        ids = tuple(str(pid) for pid in phrase_ids)
+        nodes = [graph.get(pid) for pid in ids]
+        for n in nodes:
+            if n.kind != "phrase":
+                raise TypeError(f"`phrase.merge` expects `phrase` nodes, got `{n.kind}` ({n.id})")
+        payload = merge_phrases(
+            [n.payload for n in nodes],
+            bars=float(bars) if bars is not None else None,
+            dedupe=bool(dedupe),
+            name=name,
+        )
+        params: dict[str, Any] = {"dedupe": bool(dedupe)}
+        if bars is not None:
+            params["bars"] = float(bars)
+        disp = name or payload["name"]
+        return graph.derive(
+            "phrase.merge",
+            inputs={"phrases": ids},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=disp,
+            label=label or disp,
+        )
+
+    def derive_phrase_concat(
+        self,
+        graph: ProvenanceGraph,
+        phrase_ids: Sequence[str],
+        *,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Chain 2+ `phrase` nodes sequentially into one longer `phrase` (`phrase.concat`)."""
+        ids = tuple(str(pid) for pid in phrase_ids)
+        nodes = [graph.get(pid) for pid in ids]
+        for n in nodes:
+            if n.kind != "phrase":
+                raise TypeError(f"`phrase.concat` expects `phrase` nodes, got `{n.kind}` ({n.id})")
+        payload = concat_phrases([n.payload for n in nodes], name=name)
+        disp = name or payload["name"]
+        return graph.derive(
+            "phrase.concat",
+            inputs={"phrases": ids},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params={},
+            name=disp,
+            label=label or disp,
+        )
+
+    def derive_phrase_harmonize(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        degree: int = 3,
+        key_node_id: str | None = None,
+        include_source: bool = False,
+        velocity_scale: float = 0.88,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a diatonic harmony `phrase` locked to `#project.key` (`phrase.harmonize`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        key_str, resolved_key_id = self._resolve_key_only(graph, key_node_id=key_node_id)
+        payload = harmonize_phrase(
+            src.payload,
+            degree=int(degree),
+            key=key_str,
+            include_source=bool(include_source),
+            velocity_scale=float(velocity_scale),
+            name=name,
+        )
+        inputs: dict[str, str] = {"phrase": src.id}
+        if resolved_key_id is not None:
+            inputs["key"] = resolved_key_id
+        params = {
+            "degree": int(degree),
+            "include_source": bool(include_source),
+            "velocity_scale": float(velocity_scale),
+        }
+        disp = name or payload["name"]
+        derived = graph.derive(
+            "phrase.harmonize",
+            inputs=inputs,
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=disp,
+            label=label or disp,
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    def derive_phrase_humanize(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        timing_beats: float = 0.02,
+        vel_jitter: int = 10,
+        seed: int = 42,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a humanized `phrase` with seeded micro-timing & velocity variation (`phrase.humanize`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        payload = humanize_phrase(
+            src.payload,
+            timing_beats=float(timing_beats),
+            vel_jitter=int(vel_jitter),
+            seed=int(seed),
+            name=name,
+        )
+        params = {"timing_beats": float(timing_beats), "vel_jitter": int(vel_jitter), "seed": int(seed)}
+        disp = name or payload["name"]
+        derived = graph.derive(
+            "phrase.humanize",
+            inputs={"phrase": src.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=disp,
+            label=label or disp,
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    def derive_phrase_repeat(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        times: int = 2,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a repeated `phrase` (`phrase.repeat`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        payload = repeat_phrase(src.payload, times=int(times), name=name)
+        disp = name or payload["name"]
+        derived = graph.derive(
+            "phrase.repeat",
+            inputs={"phrase": src.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params={"times": int(times)},
+            name=disp,
+            label=label or disp,
         )
         if replace_id:
             exclude = (derived.id,) if replace_id == src.id else ()
@@ -1524,6 +1978,128 @@ class StudioRunner:
             src = graph.get(orig.inputs["phrase"][0])
             semi = int(orig.params.get("semitones", 0))
             payload = self._compute_phrase_transpose_payload(src, semi)
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "phrase.chords":
+            prog_node = graph.get(orig.inputs["progression"][0])
+            key_id = orig.inputs["key"][0] if "key" in orig.inputs else None
+            key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
+            payload = generate_chord_phrase(
+                prog_node.as_text(),
+                key=key_str,
+                bars=float(orig.params.get("bars", 4.0)),
+                octave=int(orig.params.get("octave", 3)),
+                voicing=str(orig.params.get("voicing", "close")),
+                velocity=int(orig.params.get("velocity", 84)),
+                gate=float(orig.params.get("gate", 0.95)),
+                name=str(node.name or node.payload.get("name", "")),
+            )
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "phrase.euclidean":
+            k_val = int(graph.get(orig.inputs["k"][0]).as_decimal())
+            n_val = int(graph.get(orig.inputs["n"][0]).as_decimal())
+            rot_val = int(graph.get(orig.inputs["rot"][0]).as_decimal())
+            payload = generate_euclidean_phrase(
+                k_val,
+                n_val,
+                rotation=rot_val,
+                step_beats=float(orig.params.get("step_beats", 0.25)),
+                bars=float(orig.params.get("bars", 4.0)),
+                pitch=int(orig.params.get("pitch", 60)),
+                velocity=int(orig.params.get("velocity", 92)),
+                accent_velocity=int(orig.params.get("accent_velocity", 116)),
+                accent_every=int(orig.params.get("accent_every", 4)),
+                swing=float(orig.params.get("swing", 0.0)),
+                gate=float(orig.params.get("gate", 0.8)),
+                name=str(node.name or node.payload.get("name", "")),
+            )
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "phrase.arpeggiate":
+            src = graph.get(orig.inputs["phrase"][0])
+            payload = arpeggiate_phrase(
+                src.payload,
+                pattern=str(orig.params.get("pattern", "up")),
+                rate_beats=float(orig.params.get("rate_beats", 0.25)),
+                octaves=int(orig.params.get("octaves", 1)),
+                gate=float(orig.params.get("gate", 0.85)),
+                seed=int(orig.params.get("seed", 42)),
+                name=str(node.name or node.payload.get("name", "")),
+            )
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "phrase.apply_rhythm":
+            h_node = graph.get(orig.inputs["harmony"][0])
+            r_node = graph.get(orig.inputs["rhythm"][0])
+            payload = apply_rhythm_to_phrase(
+                h_node.payload,
+                r_node.payload,
+                mode=str(orig.params.get("mode", "chord")),
+                octaves=int(orig.params.get("octaves", 1)),
+                gate=float(orig.params.get("gate", 0.9)),
+                seed=int(orig.params.get("seed", 42)),
+                name=str(node.name or node.payload.get("name", "")),
+            )
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "phrase.merge":
+            srcs = [graph.get(pid).payload for pid in orig.inputs.get("phrases", ())]
+            bars_p = orig.params.get("bars")
+            payload = merge_phrases(
+                srcs,
+                bars=float(bars_p) if bars_p is not None else None,
+                dedupe=bool(orig.params.get("dedupe", True)),
+                name=str(node.name or node.payload.get("name", "")),
+            )
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "phrase.concat":
+            srcs = [graph.get(pid).payload for pid in orig.inputs.get("phrases", ())]
+            payload = concat_phrases(srcs, name=str(node.name or node.payload.get("name", "")))
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "phrase.harmonize":
+            src = graph.get(orig.inputs["phrase"][0])
+            key_id = orig.inputs["key"][0] if "key" in orig.inputs else None
+            key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
+            payload = harmonize_phrase(
+                src.payload,
+                degree=int(orig.params.get("degree", 3)),
+                key=key_str,
+                include_source=bool(orig.params.get("include_source", False)),
+                velocity_scale=float(orig.params.get("velocity_scale", 0.88)),
+                name=str(node.name or node.payload.get("name", "")),
+            )
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "phrase.humanize":
+            src = graph.get(orig.inputs["phrase"][0])
+            payload = humanize_phrase(
+                src.payload,
+                timing_beats=float(orig.params.get("timing_beats", 0.02)),
+                vel_jitter=int(orig.params.get("vel_jitter", 10)),
+                seed=int(orig.params.get("seed", 42)),
+                name=str(node.name or node.payload.get("name", "")),
+            )
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "phrase.repeat":
+            src = graph.get(orig.inputs["phrase"][0])
+            payload = repeat_phrase(
+                src.payload,
+                times=int(orig.params.get("times", 2)),
+                name=str(node.name or node.payload.get("name", "")),
+            )
             graph.recompute_stale(node_id, payload)
             return True, ()
 

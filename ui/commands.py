@@ -511,6 +511,258 @@ class CommandBus:
             sign = "+" if semi >= 0 else ""
             return f"Transposed {pid} ({sign}{semi}st) -> {new_id}", res, True, canon
 
+        # ---- Composable Procedural Phrase Algebra (`SPEC-020` / `WRK-016`) ----
+        if v == "phrase.chords":
+            prog = kw.get("progression") or (" ".join(args) if args else "")
+            prog_nid = self._resolve_node_ref(kw["progression_node_id"]) if kw.get("progression_node_id") else None
+            if not prog and not prog_nid:
+                raise ValueError("Usage: phrase.chords \"Am | F | C | G\" [bars=4] [voicing=close] [octave=3]")
+            bars = float(kw.get("bars", "4"))
+            voicing = str(kw.get("voicing", "close"))
+            octave = int(kw.get("octave", "3"))
+            vel = int(kw.get("velocity", kw.get("vel", "84")))
+            gate = float(kw.get("gate", "0.95"))
+            key_nid = self._resolve_node_ref(kw["key_id"]) if kw.get("key_id") else None
+            res = c.command_procedural_phrase("chords", {
+                "progression": prog if not prog_nid else None,
+                "progression_node_id": prog_nid,
+                "key_node_id": key_nid,
+                "bars": bars,
+                "voicing": voicing,
+                "octave": octave,
+                "velocity": vel,
+                "gate": gate,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", new_id)
+            canon = format_command(
+                "phrase.chords",
+                prog or prog_nid,
+                bars=int(bars) if bars.is_integer() else bars,
+                voicing=voicing,
+                octave=octave,
+                name=kw.get("name"),
+            )
+            return f"Chords `{prog or prog_nid}` -> {new_id}", res, True, canon
+
+        if v == "phrase.euclidean":
+            k_val = int(kw.get("k", args[0] if len(args) >= 1 else "5"))
+            n_val = int(kw.get("n", args[1] if len(args) >= 2 else "8"))
+            rot = int(kw.get("rot", kw.get("rotation", args[2] if len(args) >= 3 else "0")))
+            step = float(kw.get("step", kw.get("step_beats", "0.25")))
+            bars = float(kw.get("bars", "4"))
+            pitch = int(kw.get("pitch", "60"))
+            swing = float(kw.get("swing", "0"))
+            gate = float(kw.get("gate", "0.8"))
+            res = c.command_procedural_phrase("euclidean", {
+                "k": k_val,
+                "n": n_val,
+                "rotation": rot,
+                "step_beats": step,
+                "bars": bars,
+                "pitch": pitch,
+                "swing": swing,
+                "gate": gate,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", new_id)
+            canon = format_command(
+                "phrase.euclidean",
+                k_val,
+                n_val,
+                rot=rot,
+                step=step,
+                bars=int(bars) if bars.is_integer() else bars,
+                pitch=pitch,
+                swing=swing if swing else None,
+                name=kw.get("name"),
+            )
+            return f"Euclidean E({k_val},{n_val}) -> {new_id}", res, True, canon
+
+        if v == "phrase.arpeggiate":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.arpeggiate <phrase_id> [pattern=up] [rate=0.25] [octaves=1]")
+            pid = self._resolve_node_ref(args[0])
+            pat = str(kw.get("pattern", args[1] if len(args) >= 2 else "up"))
+            rate = float(kw.get("rate", kw.get("rate_beats", "0.25")))
+            octaves = int(kw.get("octaves", "1"))
+            gate = float(kw.get("gate", "0.85"))
+            seed = int(kw.get("seed", "42"))
+            rep_id = self._resolve_node_ref(kw["replace_id"]) if kw.get("replace_id") else None
+            res = c.command_procedural_phrase("arpeggiate", {
+                "phrase_id": pid,
+                "pattern": pat,
+                "rate_beats": rate,
+                "octaves": octaves,
+                "gate": gate,
+                "seed": seed,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command(
+                "phrase.arpeggiate",
+                pid,
+                pattern=pat,
+                rate=rate,
+                octaves=octaves,
+                gate=gate,
+                replace_id=rep_id,
+                name=kw.get("name"),
+            )
+            return f"Arpeggiated {pid} ({pat}) -> {new_id}", res, True, canon
+
+        if v == "phrase.apply_rhythm":
+            if len(args) < 2:
+                raise ValueError("Usage: phrase.apply_rhythm <harmony_id> <rhythm_id> [mode=chord] [octaves=1]")
+            hid = self._resolve_node_ref(args[0])
+            rid = self._resolve_node_ref(args[1])
+            mode = str(kw.get("mode", args[2] if len(args) >= 3 else "chord"))
+            octaves = int(kw.get("octaves", "1"))
+            gate = float(kw.get("gate", "0.9"))
+            seed = int(kw.get("seed", "42"))
+            res = c.command_procedural_phrase("apply_rhythm", {
+                "harmony_id": hid,
+                "rhythm_id": rid,
+                "mode": mode,
+                "octaves": octaves,
+                "gate": gate,
+                "seed": seed,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", new_id)
+            canon = format_command(
+                "phrase.apply_rhythm",
+                hid,
+                rid,
+                mode=mode,
+                octaves=octaves,
+                gate=gate,
+                name=kw.get("name"),
+            )
+            return f"Applied rhythm {rid} to {hid} ({mode}) -> {new_id}", res, True, canon
+
+        if v == "phrase.merge":
+            if len(args) < 2:
+                raise ValueError("Usage: phrase.merge <phrase_id1> <phrase_id2> [phrase_id3 ...] [name=...]")
+            pids = [self._resolve_node_ref(a) for a in args]
+            bars_val = float(kw["bars"]) if kw.get("bars") is not None else None
+            dedupe = _as_bool(kw.get("dedupe"), True)
+            res = c.command_procedural_phrase("merge", {
+                "phrase_ids": pids,
+                "bars": bars_val,
+                "dedupe": dedupe,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", new_id)
+            canon = format_command("phrase.merge", *pids, bars=bars_val, dedupe=dedupe, name=kw.get("name"))
+            return f"Merged {len(pids)} phrases -> {new_id}", res, True, canon
+
+        if v == "phrase.concat":
+            if len(args) < 2:
+                raise ValueError("Usage: phrase.concat <phrase_id1> <phrase_id2> [phrase_id3 ...] [name=...]")
+            pids = [self._resolve_node_ref(a) for a in args]
+            res = c.command_procedural_phrase("concat", {
+                "phrase_ids": pids,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", new_id)
+            canon = format_command("phrase.concat", *pids, name=kw.get("name"))
+            return f"Concatenated {len(pids)} phrases -> {new_id}", res, True, canon
+
+        if v == "phrase.harmonize":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.harmonize <phrase_id> [degree=3] [include_source=true]")
+            pid = self._resolve_node_ref(args[0])
+            deg = int(kw.get("degree", args[1] if len(args) >= 2 else "3"))
+            inc = _as_bool(kw.get("include_source"), False)
+            vscale = float(kw.get("velocity_scale", "0.88"))
+            rep_id = self._resolve_node_ref(kw["replace_id"]) if kw.get("replace_id") else None
+            res = c.command_procedural_phrase("harmonize", {
+                "phrase_id": pid,
+                "degree": deg,
+                "include_source": inc,
+                "velocity_scale": vscale,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command(
+                "phrase.harmonize",
+                pid,
+                degree=deg,
+                include_source=inc,
+                replace_id=rep_id,
+                name=kw.get("name"),
+            )
+            sign = "+" if deg > 0 else ""
+            return f"Harmonized {pid} ({sign}{deg}) -> {new_id}", res, True, canon
+
+        if v == "phrase.humanize":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.humanize <phrase_id> [timing=0.02] [vel=10] [seed=42]")
+            pid = self._resolve_node_ref(args[0])
+            tb = float(kw.get("timing", kw.get("timing_beats", "0.02")))
+            vj = int(kw.get("vel", kw.get("vel_jitter", "10")))
+            seed = int(kw.get("seed", "42"))
+            rep_id = self._resolve_node_ref(kw["replace_id"]) if kw.get("replace_id") else None
+            res = c.command_procedural_phrase("humanize", {
+                "phrase_id": pid,
+                "timing_beats": tb,
+                "vel_jitter": vj,
+                "seed": seed,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command(
+                "phrase.humanize",
+                pid,
+                timing=tb,
+                vel=vj,
+                seed=seed,
+                replace_id=rep_id,
+                name=kw.get("name"),
+            )
+            return f"Humanized {pid} -> {new_id}", res, True, canon
+
+        if v == "phrase.repeat":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.repeat <phrase_id> [times=2]")
+            pid = self._resolve_node_ref(args[0])
+            times = int(kw.get("times", args[1] if len(args) >= 2 else "2"))
+            rep_id = self._resolve_node_ref(kw["replace_id"]) if kw.get("replace_id") else None
+            res = c.command_procedural_phrase("repeat", {
+                "phrase_id": pid,
+                "times": times,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command("phrase.repeat", pid, times=times, replace_id=rep_id, name=kw.get("name"))
+            return f"Repeated {pid} ×{times} -> {new_id}", res, True, canon
+
         if v == "key.detect":
             if len(args) < 1:
                 raise ValueError("Usage: key.detect <phrase_id> [bind=true]")

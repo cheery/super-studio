@@ -243,9 +243,9 @@ def test_bug023_outliner_wheel_scroll_bug024_piano_roll_hscroll_and_text_drag_se
             assert p is not None
             assert studio.run_command(f"focus {p.id} open_editor=true").ok
             ui.apply(studio.notebook.build_update_messages())
-            # `phrase_rename` is at x = content_x + 6 + 160 + 5 = 212 + 171 = 383..487, y = 87..115
-            # Drag from near left edge to right edge across "AlphaBeta" and type "Gamma"
-            ui.drag((387.0, 101.0), (482.0, 101.0), steps=6)
+            # Drag from near left edge to right edge of `phrase_rename` across "AlphaBeta" and type "Gamma"
+            ren_rect = next(w.rect for w in studio.notebook._widgets if w.id == "phrase_rename" and w.rect is not None)
+            ui.drag((ren_rect[0] + 4.0, ren_rect[1] + ren_rect[3] * 0.5), (ren_rect[0] + ren_rect[2] - 4.0, ren_rect[1] + ren_rect[3] * 0.5), steps=6)
             assert ui.inspect()["focused_widget"] == "phrase_rename"
             ui.type_text("Gamma")
             ui.key("Enter")

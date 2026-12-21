@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-023` complete! Every channel, send, Master LUFS, and FX parameter is directly editable in the Mixer console.)*
+*(Queue open — `WRK-016` complete! Composable procedural phrase algebra (`chords`, `euclidean`, `arpeggiate`, `apply_rhythm`, `merge`, `concat`, `harmonize`, `humanize`, `repeat`) live in DAG & Gesso `ƒ Gen` modal.)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -29,15 +29,16 @@
 - **Because:** Real composing in `/tmp/oma-biisi` showed that although the DAG makes phrase reuse clean, editing notes inside a phrase still lacks fast everyday musical operations: shifting notes/phrases ±1 octave (e.g., into Baritone or Basso Profundo) or ±1 semitone, marquee/Shift multi-note selection with group drag & copy/paste/duplicate, quick chord/arpeggio entry, and alternate Step Sequencer & Staff notation views over the same canonical `phrase` notes.
 - **Postcondition:** Piano Roll supports ±12 / ±1 transpose buttons & shortcuts, marquee + Shift-click multi-selection with group move & `Ctrl+C`/`Ctrl+V`/`Ctrl+D` copy/paste/duplicate, 1-click chord/arpeggio palette, and toggleable Piano Roll / Step Sequencer / Musical Staff views over the exact same canonical `phrase` node with full Undo/Redo (`node --check`, UI API tests, and `tools/gate.py` 7/7 green).
 
-### WRK-016: Procedural Preset & Euclidean Rhythm Phrase Generators (DAG-Derived & Thawable)
-- **Because:** Hand-drawing repetitive rhythms, walking basslines, arpeggios, and drum patterns is slow, and Super Studio's Provenance DAG already supports live parametric derivations and explicit `thaw()` editing — making generative preset phrases (Bjorklund Euclidean rhythm generator `E(k, n, rot)`, chord-progression arpeggiator, bassline/comping presets) a natural first-class DAG superpower.
-- **Postcondition:** Pure-Python generators in `core/`/`engine/` produce deterministic derived `phrase` nodes from editable `Decimal`/chord parameters (`E(k, n, rot)`, swing, velocity accents, scale/chord voicing) with instant UI creation, live parameter re-derivation, and 1-click `Thaw` into manual Piano Roll editing (`pytest` + `tools/gate.py` 7/7 green).
-
 ### WRK-024: Parametric Voice Sample Synthesizer & Timbre Designer (Inventing Non-Existing SVS Voices)
 - **Because:** Zero-shot SVS 2.0 voices currently rely on pre-recorded human reference clips (`models/voices/` or user `.wav`/`.flac` drops), limiting musicians to existing singers; building a dedicated voice-sample synthesizer / latent timbre designer that generates or finely sculpts synthetic dry 4–10 s vocal reference clips (formant shift / vocal tract length, tessitura, breathiness, grit/rasp, brightness/nasality, vibrato, and latent timbre interpolation/morphing between voices) lets musicians invent completely new, non-existing SVS voices with reproducible DAG parameters.
 - **Postcondition:** Parametric `voice_designer` / reference-sample synthesizer node produces deterministic, clean 44.1/48 kHz dry reference clips (and/or sculpted `ZeroShotTimbreEncoder` embeddings) directly from editable DAG sliders (`formant_shift`, `pitch_bias`, `breathiness`, `grit`, `brightness`, `morph_weights`), wired straight into the Voice Editor so invented singers render seamlessly in `finnish_svs` with full provenance and Undo/Redo.
 
 ## Done
+
+### WRK-016: Composable Procedural Phrase Algebra (Chords, Euclidean Rhythms, Arpeggiator, Rhythm-Gating, Harmonizer & Multi-Phrase Merge)
+- **Because:** Hand-drawing repetitive chord voicings, arpeggios, basslines, and rhythmic grooves slows down songwriting, while monolithic generators fight Super Studio's Provenance DAG; modeling procedural generators and combinators as pure composable `phrase` derivations (including `phrase.merge` / `phrase.concat` into one single `phrase` object plus 1-click `Thaw`) lets procedural and handmade phrases compose seamlessly.
+- **Spec:** `specs/020-composable-procedural-phrase-algebra.md`
+- **Postcondition:** Shipped pure zero-dep `core/procedural.py` (`parse_key_signature`, `parse_chord_symbol` letter + Roman numerals + slash bass + 6 voicings, `bjorklund_pattern`, `generate_chord_phrase`, `generate_euclidean_phrase`, `arpeggiate_phrase`, `apply_rhythm_to_phrase`, `merge_phrases`, `concat_phrases`, `harmonize_phrase`, `humanize_phrase`, `repeat_phrase`), live DAG derivations & topological recompute in `engine/runner.py` + `ui/server.py`, 9 `CommandBus` verbs in `ui/commands.py`, and Gesso `ƒ Gen` Composable Phrase Modal (on native `z_layer=10`/`layer=10`) + Phrase context-menu actions in `ui/gesso_app.py`; verified `77 passed` (`tests/test_procedural_phrases.py` + full suite), visually inspected `compose_modal.png` & `composed_piano_phrase.png`, and confirmed `tools/gate.py` 7/7 green.
 
 ### WRK-023: Complete Mixer Console — Selected Channel Inspector, Full Sends/Pre-Post, Master LUFS & All-Param Reorderable FX Rack
 - **Because:** Musicians still lacked direct Mixer UI controls for channel rename, routing `channel_key`, exact typed dB/pan (and double-click resets), Master `target_lufs`, multi-send routing (`+ Send`, `PRE`/`POST`, `×`), channel delete, FX module reordering (`<`/`>`), `COMP` `attack_ms`/`release_ms`/sidechain, and `CHORUS` `depth_ms`.

@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-027: Derived nodes (derived phrases & decimals) miss the Delete button in `NodeContextMenu`
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Right-clicking a derived `phrase` or derived `decimal` node omitted the `× Delete` action in `NodeContextMenu`.
+- **Root cause:** Two defects in `ui/gesso_app.py`: (1) `NodeContextMenu` capped visible buttons and click handlers at `10` (`items[:10]` / `range(10)`), silently clipping `× Delete Phrase` off the bottom once derived phrases reached 11+ items; (2) the `decimal` branch of `_build_context_menu_items` omitted a `× Delete Node` action entirely (and the fallback `else` branch lacked `cascade=True` when downstream deps existed). Raised the menu slot capacity to `16` with compact `28 px` row spacing when `> 10` items and added cascade-aware `× Delete Node` across `decimal` and all other kinds.
+- **Verification:** Verified `test_bug027_derived_nodes_have_delete_in_context_menu` in `tests/test_procedural_phrases.py` (clickable `× Delete` verified for both derived phrases and derived decimals) + `tools/gate.py` 7/7 green.
+
 ### BUG-026: Cyan Piano Roll playhead bar draws across non-Phrase editors (e.g. Voice Editor) during playback
 - **Status:** fixed (2026-12-21)
 - **Symptom:** Starting playback while in the Voice Editor (or Take / Value / Mixer editor) rendered the vertical cyan Piano Roll playhead bar across the active editor panel.

@@ -231,6 +231,19 @@ class GessoStudioApp:
         self.show_hidden_nodes: bool = False
         self.show_transcript: bool = False
         self.show_help: bool = False
+        self.show_compose: bool = False
+        self._comp_chords: str = "Am | F | C | G"
+        self._comp_voicing: str = "close"
+        self._comp_euc_k: str = "5"
+        self._comp_euc_n: str = "8"
+        self._comp_euc_rot: str = "0"
+        self._comp_euc_step: str = "0.5"
+        self._comp_arp_pat: str = "up"
+        self._comp_arp_rate: str = "0.25"
+        self._comp_arp_oct: str = "1"
+        self._comp_harm_deg: str = "3"
+        self._comp_partner_id: str = ""
+        self._comp_rhythm_mode: str = "chord"
         self._cmd_input: str = ""
 
         # Floating universal right-click NodeContextMenu state
@@ -870,6 +883,11 @@ class GessoStudioApp:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid, rebind_tags=True), 0x22C55E))
                 items.append(("↻ Recompute", format_command("node.recompute", nid), 0x0EA5E9))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
+            deps = self.controller.graph.downstream(nid, recursive=True)
+            if deps:
+                items.append((f"× Delete Node (+{len(deps)} deps)", format_command("node.delete", nid, cascade=True), 0xEF4444))
+            else:
+                items.append(("× Delete Node", format_command("node.delete", nid), 0xEF4444))
         elif node.kind == "phrase":
             items.append(("♪ Open Editor", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
             items.append((
@@ -882,6 +900,17 @@ class GessoStudioApp:
                 format_command("phrase.transpose", nid, semitones=12, replace_id=nid),
                 0xA855F7,
             ))
+            items.append((
+                "Arpeggiate (Up 1/16)",
+                format_command("phrase.arpeggiate", nid, pattern="up", rate=0.25),
+                0x0EA5E9,
+            ))
+            items.append((
+                "Harmonize (+3rd Layer)",
+                format_command("phrase.harmonize", nid, degree=3, include_source=True),
+                0x22C55E,
+            ))
+            items.append(("Repeat ×2", format_command("phrase.repeat", nid, times=2), 0x6366F1))
             items.append(("Detect Key → #key", format_command("key.detect", nid, bind=True), 0x818CF8))
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid), 0xF59E0B))
@@ -901,7 +930,11 @@ class GessoStudioApp:
             if node.is_thawed:
                 items.append(("Detach Origin", format_command("node.detach", nid), 0x818CF8))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
-            items.append(("× Delete Node", format_command("node.delete", nid), 0xEF4444))
+            deps = self.controller.graph.downstream(nid, recursive=True)
+            if deps:
+                items.append((f"× Delete Node (+{len(deps)} deps)", format_command("node.delete", nid, cascade=True), 0xEF4444))
+            else:
+                items.append(("× Delete Node", format_command("node.delete", nid), 0xEF4444))
         return items
 
     def _replaceable_named_nodes(self, node: Node) -> list[tuple[str, str]]:
@@ -937,14 +970,17 @@ class GessoStudioApp:
         actions_y = 118.0 if replace_opts else 86.0
         vw, vh = self._logical_viewport()
         mw = 326.0
-        mh = actions_y + len(items) * 32.0 + 8.0
+        vis_items = items[:16]
+        row_step = 28.0 if len(vis_items) > 10 else 32.0
+        mh = actions_y + len(vis_items) * row_step + 8.0
         mx = max(8.0, min(screen_x, vw - mw - 8.0))
         my = max(44.0, min(screen_y, vh - mh - 42.0))
         self._context_menu = {
             "node_id": node_id,
-            "items": items,
+            "items": vis_items,
             "replace_opts": replace_opts,
             "actions_y": actions_y,
+            "row_step": row_step,
             "rect": (mx, my, mw, mh),
         }
 
@@ -1511,11 +1547,193 @@ class GessoStudioApp:
         @nb.on_click("btn_toggle_help")
         def _on_toggle_help(_ctx: Any) -> None:
             self._context_menu = None
+            self.show_compose = False
             self.show_help = not self.show_help
 
         @nb.on_click("btn_close_help")
         def _on_close_help(_ctx: Any) -> None:
             self.show_help = False
+
+        # Composable Procedural Phrase Modal (`SPEC-020` / `WRK-016`)
+        @nb.on_click("btn_open_compose")
+        def _on_open_compose(_ctx: Any) -> None:
+            self._context_menu = None
+            self.show_help = False
+            self.show_compose = not self.show_compose
+
+        @nb.on_click("btn_close_compose")
+        def _on_close_compose(_ctx: Any) -> None:
+            self.show_compose = False
+
+        @nb.on_change("compose_chords_in")
+        def _on_comp_chords(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._comp_chords = str(ev.get("value", ""))
+
+        @nb.on_change("compose_voicing_sel")
+        def _on_comp_voicing(ctx: Any) -> None:
+            self._comp_voicing = str(ctx.value("compose_voicing_sel"))
+
+        @nb.on_change("compose_euc_k")
+        def _on_comp_k(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._comp_euc_k = str(ev.get("value", ""))
+
+        @nb.on_change("compose_euc_n")
+        def _on_comp_n(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._comp_euc_n = str(ev.get("value", ""))
+
+        @nb.on_change("compose_euc_rot")
+        def _on_comp_rot(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._comp_euc_rot = str(ev.get("value", ""))
+
+        @nb.on_change("compose_euc_step")
+        def _on_comp_step(ctx: Any) -> None:
+            self._comp_euc_step = str(ctx.value("compose_euc_step"))
+
+        @nb.on_change("compose_arp_pat")
+        def _on_comp_arp_pat(ctx: Any) -> None:
+            self._comp_arp_pat = str(ctx.value("compose_arp_pat"))
+
+        @nb.on_change("compose_arp_rate")
+        def _on_comp_arp_rate(ctx: Any) -> None:
+            self._comp_arp_rate = str(ctx.value("compose_arp_rate"))
+
+        @nb.on_change("compose_arp_oct")
+        def _on_comp_arp_oct(ctx: Any) -> None:
+            self._comp_arp_oct = str(ctx.value("compose_arp_oct"))
+
+        @nb.on_change("compose_harm_deg")
+        def _on_comp_harm_deg(ctx: Any) -> None:
+            self._comp_harm_deg = str(ctx.value("compose_harm_deg"))
+
+        @nb.on_change("compose_partner_sel")
+        def _on_comp_partner(ctx: Any) -> None:
+            self._comp_partner_id = str(ctx.value("compose_partner_sel"))
+
+        @nb.on_change("compose_rhythm_mode")
+        def _on_comp_rmode(ctx: Any) -> None:
+            self._comp_rhythm_mode = str(ctx.value("compose_rhythm_mode"))
+
+        @nb.on_click("btn_gen_chords")
+        def _on_gen_chords(ctx: Any) -> None:
+            prog = self._comp_chords.strip() or "Am | F | C | G"
+            active = self._active_phrase()
+            bars = float(Decimal(str(active.payload.get("length_bars", 4)))) if active else 4.0
+            res = self.run_command(
+                format_command("phrase.chords", prog, bars=int(bars) if bars.is_integer() else bars, voicing=self._comp_voicing),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_gen_euclid")
+        def _on_gen_euclid(ctx: Any) -> None:
+            try:
+                k_val = int(self._comp_euc_k.strip() or "5")
+                n_val = int(self._comp_euc_n.strip() or "8")
+                rot_val = int(self._comp_euc_rot.strip() or "0")
+                step_val = float(self._comp_euc_step or "0.5")
+            except ValueError:
+                self.status_message = "k, n, rot must be integers"
+                return
+            res = self.run_command(
+                format_command("phrase.euclidean", k_val, n_val, rot=rot_val, step=step_val, bars=1),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_arp")
+        def _on_do_arp(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            res = self.run_command(
+                format_command(
+                    "phrase.arpeggiate",
+                    phrase.id,
+                    pattern=self._comp_arp_pat,
+                    rate=float(self._comp_arp_rate or "0.25"),
+                    octaves=int(self._comp_arp_oct or "1"),
+                ),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_harm_layer")
+        def _on_do_harm_layer(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            res = self.run_command(
+                format_command("phrase.harmonize", phrase.id, degree=int(self._comp_harm_deg or "3"), include_source=True),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_harm_only")
+        def _on_do_harm_only(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            res = self.run_command(
+                format_command("phrase.harmonize", phrase.id, degree=int(self._comp_harm_deg or "3"), include_source=False),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_humanize")
+        def _on_do_humanize(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            res = self.run_command(format_command("phrase.humanize", phrase.id, timing=0.02, vel=10), ctx=ctx)
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_repeat")
+        def _on_do_repeat(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            res = self.run_command(format_command("phrase.repeat", phrase.id, times=2), ctx=ctx)
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_merge")
+        def _on_do_merge(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            partner = self._comp_partner_id
+            if phrase is None or not partner or partner not in self.controller.graph:
+                return
+            res = self.run_command(format_command("phrase.merge", phrase.id, partner), ctx=ctx)
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_apply_rhythm")
+        def _on_do_apply_rhythm(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            partner = self._comp_partner_id
+            if phrase is None or not partner or partner not in self.controller.graph:
+                return
+            res = self.run_command(
+                format_command("phrase.apply_rhythm", phrase.id, partner, mode=self._comp_rhythm_mode),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_concat")
+        def _on_do_concat(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            partner = self._comp_partner_id
+            if phrase is None or not partner or partner not in self.controller.graph:
+                return
+            res = self.run_command(format_command("phrase.concat", phrase.id, partner), ctx=ctx)
+            if res.ok:
+                self.show_compose = False
 
         @nb.on_change("cmd_bar")
         def _on_cmd_bar(ctx: Any, ev: dict[str, Any]) -> None:
@@ -2243,8 +2461,8 @@ class GessoStudioApp:
                 self._context_menu = None
                 self.run_command(format_command("node.replace", old_id, new_id), ctx=ctx)
 
-        # Register up to 10 universal NodeContextMenu action button handlers
-        for _i in range(10):
+        # Register up to 16 universal NodeContextMenu action button handlers (`BUG-027`)
+        for _i in range(16):
             def _make_ctx_handler(idx: int) -> Any:
                 def _handler(ctx: Any) -> None:
                     menu = self._context_menu
@@ -2274,9 +2492,12 @@ class GessoStudioApp:
             sx, sy = float(scr[0]), float(scr[1])
             clicks = int(ev.get("clicks", 1))
 
-            # Clicking backdrop closes open context menu or help card cleanly
+            # Clicking backdrop closes open context menu, compose modal, or help card cleanly
             if rid == "ctx_backdrop":
                 self._context_menu = None
+                return
+            if rid == "compose_backdrop":
+                self.show_compose = False
                 return
             if rid == "help_backdrop":
                 self.show_help = False
@@ -2724,6 +2945,8 @@ class GessoStudioApp:
             if key == "Escape":
                 if self._context_menu is not None:
                     self._context_menu = None
+                elif self.show_compose:
+                    self.show_compose = False
                 elif self.show_help:
                     self.show_help = False
                 elif self.show_transcript:
@@ -2734,6 +2957,7 @@ class GessoStudioApp:
 
             if key in ("F1", "?"):
                 self._context_menu = None
+                self.show_compose = False
                 self.show_help = not self.show_help
                 return
 
@@ -3019,6 +3243,8 @@ class GessoStudioApp:
         # 3 & 4. Floating Modal Popovers via Gesso native `z_layer=10` / `layer=10` (`SPEC-021`)
         if self._context_menu is not None:
             self._render_context_menu(ctx, vw, vh)
+        elif self.show_compose:
+            self._render_compose_modal(ctx, vw, vh)
         elif self.show_help:
             self._render_help_card(ctx, vw, vh)
         else:
@@ -3056,7 +3282,7 @@ class GessoStudioApp:
                     ("Space / Del", "Play melody · delete selected notes"),
                     ("Right-Click Text", "Lyrics DAG menu · Ctrl+B Outliner"),
                 ],
-                "bpm 128 · phrase.set_bars <id> 8 · note.transpose",
+                "bpm 128 · phrase.chords \"Am | F | C | G\" · phrase.merge",
             )
         if kind == "voice":
             return (
@@ -3161,6 +3387,177 @@ class GessoStudioApp:
             hx + 12.0, fy + 18.0,
             self._trunc(cmds, hw - 24.0, 9.5, mono=True),
             font_size=9.5, mono=True, color=C.from_hex(0xFBBF24),
+        )
+        ctx.patch_overlay("modal_popover", ov, z_layer=10)
+
+    def _render_compose_modal(self, ctx: Any, vw: float, vh: float) -> None:
+        """Compact Composable Procedural Phrase Modal on Gesso native `z_layer=10` (`SPEC-020` / `WRK-016`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        ov = self.gesso.ScreenCanvas()
+        C = self.gesso.Color
+
+        cx, _cw = self._content_bounds(vw)
+        mw, mh = 516.0, 360.0
+        mx = max(12.0, min(vw - mw - 12.0, cx + 64.0))
+        my = max(54.0, min(vh - mh - 46.0, 122.0))
+
+        # Modal layer=10 backdrop automatically occludes all lower-layer widgets & hit regions
+        sc.hit_region("compose_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
+
+        ov.rounded_rect(
+            mx, my, mw, mh, corner_radius=9,
+            fill=C(11, 17, 32, 252), border_width=1.4, border_color=C.from_hex(0x38BDF8),
+        )
+        ov.text(
+            mx + 14.0, my + 10.0,
+            "ƒ Procedural Phrase Composer (Composable DAG)",
+            font_size=12.5, bold=True, color=C.from_hex(0x38BDF8),
+        )
+        nb.button(
+            "btn_close_compose", "×",
+            accent=C.from_hex(0x475569),
+            rect=(mx + mw - 34.0, my + 7.0, 24.0, 22.0),
+            layer=10,
+        )
+        ov.rounded_rect(mx + 10.0, my + 35.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+
+        # --- Section 1: Create Source Phrase ---
+        ov.text(mx + 14.0, my + 42.0, "1. CREATE SOURCE PHRASE (live DAG inputs)", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+
+        # Chords row
+        ov.text(mx + 14.0, my + 65.0, "Chords", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
+        nb.text_input(
+            "compose_chords_in", "",
+            value=self._comp_chords,
+            placeholder="Am | F | C | G  or  i | VI | III | VII",
+            rect=(mx + 64.0, my + 58.0, 224.0, 26.0),
+            layer=10,
+        )
+        nb.dropdown(
+            "compose_voicing_sel", "",
+            [("close", "Close"), ("open", "Open"), ("drop2", "Drop2"), ("shell", "Shell"), ("power", "Power"), ("spread", "Spread")],
+            value=self._comp_voicing,
+            rect=(mx + 294.0, my + 58.0, 108.0, 26.0),
+            layer=10,
+        )
+        nb.button(
+            "btn_gen_chords", "✦ Chords",
+            accent=C.from_hex(0x38BDF8),
+            rect=(mx + 408.0, my + 58.0, 94.0, 26.0),
+            layer=10,
+        )
+
+        # Euclidean row
+        ov.text(mx + 14.0, my + 98.0, "Euclid", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
+        ov.text(mx + 66.0, my + 98.0, "k", font_size=10.0, mono=True, color=C.from_hex(0x7DD3FC))
+        nb.text_input("compose_euc_k", "", value=self._comp_euc_k, placeholder="5", rect=(mx + 78.0, my + 91.0, 42.0, 26.0), layer=10)
+        ov.text(mx + 128.0, my + 98.0, "n", font_size=10.0, mono=True, color=C.from_hex(0x7DD3FC))
+        nb.text_input("compose_euc_n", "", value=self._comp_euc_n, placeholder="8", rect=(mx + 140.0, my + 91.0, 42.0, 26.0), layer=10)
+        ov.text(mx + 190.0, my + 98.0, "rot", font_size=10.0, mono=True, color=C.from_hex(0x7DD3FC))
+        nb.text_input("compose_euc_rot", "", value=self._comp_euc_rot, placeholder="0", rect=(mx + 216.0, my + 91.0, 42.0, 26.0), layer=10)
+        nb.dropdown(
+            "compose_euc_step", "",
+            [("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4")],
+            value=self._comp_euc_step,
+            rect=(mx + 266.0, my + 91.0, 136.0, 26.0),
+            layer=10,
+        )
+        nb.button(
+            "btn_gen_euclid", "✦ Rhythm",
+            accent=C.from_hex(0xA855F7),
+            rect=(mx + 408.0, my + 91.0, 94.0, 26.0),
+            layer=10,
+        )
+
+        ov.rounded_rect(mx + 10.0, my + 126.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+
+        # --- Section 2: Transform Active Phrase ---
+        active = self._active_phrase()
+        act_name = self._trunc(_display_name(active) if active else "(none)", 230.0, 9.5, mono=True, bold=True)
+        ov.text(mx + 14.0, my + 134.0, f"2. TRANSFORM ACTIVE PHRASE: {act_name}", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+
+        # Arpeggiate row
+        ov.text(mx + 14.0, my + 158.0, "Arp", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
+        nb.dropdown(
+            "compose_arp_pat", "",
+            [("up", "Up"), ("down", "Down"), ("updown", "Up-Down"), ("downup", "Down-Up"), ("chord", "Chord"), ("random", "Random")],
+            value=self._comp_arp_pat,
+            rect=(mx + 64.0, my + 151.0, 128.0, 26.0),
+            layer=10,
+        )
+        nb.dropdown(
+            "compose_arp_rate", "",
+            [("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4")],
+            value=self._comp_arp_rate,
+            rect=(mx + 198.0, my + 151.0, 92.0, 26.0),
+            layer=10,
+        )
+        nb.dropdown(
+            "compose_arp_oct", "",
+            [("1", "1 oct"), ("2", "2 oct"), ("3", "3 oct")],
+            value=self._comp_arp_oct,
+            rect=(mx + 296.0, my + 151.0, 96.0, 26.0),
+            layer=10,
+        )
+        nb.button(
+            "btn_do_arp", "Arpeggiate",
+            accent=C.from_hex(0x0EA5E9),
+            rect=(mx + 398.0, my + 151.0, 104.0, 26.0),
+            layer=10,
+        )
+
+        # Harmonize / Humanize / Repeat row
+        nb.dropdown(
+            "compose_harm_deg", "",
+            [("3", "+3rd"), ("-3", "-3rd"), ("5", "+5th"), ("6", "+6th"), ("-6", "-6th")],
+            value=self._comp_harm_deg,
+            rect=(mx + 14.0, my + 185.0, 86.0, 26.0),
+            layer=10,
+        )
+        nb.button("btn_do_harm_layer", "Harm (1 Phrase)", accent=C.from_hex(0x22C55E), rect=(mx + 106.0, my + 185.0, 124.0, 26.0), layer=10)
+        nb.button("btn_do_harm_only", "Harm Voice", accent=C.from_hex(0x0D9488), rect=(mx + 236.0, my + 185.0, 94.0, 26.0), layer=10)
+        nb.button("btn_do_humanize", "Humanize", accent=C.from_hex(0xF59E0B), rect=(mx + 336.0, my + 185.0, 96.0, 26.0), layer=10)
+        nb.button("btn_do_repeat", "×2", accent=C.from_hex(0x6366F1), rect=(mx + 438.0, my + 185.0, 64.0, 26.0), layer=10)
+
+        ov.rounded_rect(mx + 10.0, my + 221.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+
+        # --- Section 3: Compose 2 Phrases Into One ---
+        ov.text(mx + 14.0, my + 229.0, "3. COMPOSE INTO ONE PHRASE (active + second phrase)", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+
+        phrases = self._phrases()
+        partner_opts = [(p.id, self._trunc(_display_name(p), 210.0, 10.5)) for p in phrases]
+        if partner_opts:
+            if not self._comp_partner_id or not any(k == self._comp_partner_id for k, _ in partner_opts):
+                # Default to a different phrase from active when possible
+                other = next((p.id for p in phrases if active is None or p.id != active.id), phrases[0].id)
+                self._comp_partner_id = other
+
+        ov.text(mx + 14.0, my + 253.0, "With", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
+        nb.dropdown(
+            "compose_partner_sel", "",
+            partner_opts or [("", "(none)")],
+            value=self._comp_partner_id,
+            rect=(mx + 56.0, my + 246.0, 276.0, 26.0),
+            layer=10,
+        )
+        nb.dropdown(
+            "compose_rhythm_mode", "",
+            [("chord", "Mode: Chord"), ("arp_up", "Mode: Arp Up"), ("arp_down", "Mode: Arp Dn"), ("bass", "Mode: Bass"), ("bass_oct", "Mode: Bass-8")],
+            value=self._comp_rhythm_mode,
+            rect=(mx + 338.0, my + 246.0, 164.0, 26.0),
+            layer=10,
+        )
+
+        nb.button("btn_do_merge", "⊕ Merge into 1 Phrase", accent=C.from_hex(0x22C55E), rect=(mx + 14.0, my + 280.0, 184.0, 28.0), layer=10)
+        nb.button("btn_do_apply_rhythm", "⚡ Apply Rhythm", accent=C.from_hex(0x38BDF8), rect=(mx + 204.0, my + 280.0, 154.0, 28.0), layer=10)
+        nb.button("btn_do_concat", "→ Concat", accent=C.from_hex(0x818CF8), rect=(mx + 364.0, my + 280.0, 138.0, 28.0), layer=10)
+
+        ov.rounded_rect(mx + 10.0, my + 318.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+        ov.text(
+            mx + 14.0, my + 328.0,
+            "All outputs are live DAG phrases · edit upstream params + ↻ Recompute · or click Thaw.",
+            font_size=9.5, mono=True, color=C.from_hex(0x94A3B8),
         )
         ctx.patch_overlay("modal_popover", ov, z_layer=10)
 
@@ -3321,17 +3718,19 @@ class GessoStudioApp:
         ov.rounded_rect(mx + 8, my + actions_y - 4.0, mw - 16, 1.0, fill=C.from_hex(0x1E293B))
 
         iy = my + actions_y
-        for idx, (label, cmd_line, accent_hex) in enumerate(items[:10]):
+        row_step = float(menu.get("row_step", 32.0))
+        btn_h = 24.0 if row_step < 30.0 else 27.0
+        for idx, (label, cmd_line, accent_hex) in enumerate(items[:16]):
             verb_hint = cmd_line.split(" ")[0]
             btn_text = f"{label}   [{verb_hint}]"
             nb.button(
                 f"ctx_item_{idx}",
                 btn_text,
                 accent=C.from_hex(accent_hex),
-                rect=(mx + 8.0, iy, mw - 16.0, 27.0),
+                rect=(mx + 8.0, iy, mw - 16.0, btn_h),
                 layer=10,
             )
-            iy += 32.0
+            iy += row_step
         ctx.patch_overlay("modal_popover", ov, z_layer=10)
 
     # --- Revolver Chamber Strip + Provenance Lineage Bar (`SPEC-016`) ---
@@ -4816,10 +5215,11 @@ class GessoStudioApp:
             (p.id, (_display_name(p)[:14] + "…") if len(_display_name(p)) > 15 else _display_name(p))
             for p in self._phrases()
         ]
-        p_w = 160.0 if compact else 200.0
-        ren_w = 104.0 if compact else 128.0
-        new_w = 64.0 if compact else 76.0
-        key_w = 66.0 if compact else 84.0
+        p_w = 144.0 if compact else 190.0
+        ren_w = 92.0 if compact else 120.0
+        new_w = 54.0 if compact else 72.0
+        key_w = 48.0 if compact else 76.0
+        gen_w = 62.0 if compact else 74.0
         p_sel_rect = (cx + 6.0, 87.0, p_w, 28.0)
         nb.dropdown("phrase_sel", "Phrase", phrase_opts, value=phrase.id if phrase else "", rect=p_sel_rect)
         if phrase is not None:
@@ -4833,14 +5233,16 @@ class GessoStudioApp:
         )
         new_x = p_ren_rect[0] + ren_w + 5.0
         key_x = new_x + new_w + 5.0
+        gen_x = key_x + key_w + 5.0
         for wid, lbl, acc, rect in [
             ("btn_new_phrase", "+ Phrase" if not compact else "+ New", 0x38BDF8, (new_x, 87.0, new_w, 28.0)),
             ("btn_detect_key", "Key→#key" if not compact else "Key", 0x818CF8, (key_x, 87.0, key_w, 28.0)),
+            ("btn_open_compose", "ƒ Gen", 0x0284C7 if self.show_compose else 0x0EA5E9, (gen_x, 87.0, gen_w, 28.0)),
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         if phrase is not None and not phrase.is_editable:
-            thaw_r = (key_x + key_w + 5.0, 87.0, 68.0 if compact else 84.0, 28.0)
+            thaw_r = (gen_x + gen_w + 5.0, 87.0, 56.0 if compact else 80.0, 28.0)
             nb.button("btn_thaw_phrase", "Thaw" if compact else "Thaw Copy", accent=C.from_hex(0xF59E0B), rect=thaw_r)
 
         voice_opts = [

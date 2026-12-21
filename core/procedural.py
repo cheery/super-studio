@@ -1,0 +1,903 @@
+"""Pure-Python Composable Procedural Phrase Algebra (`core/procedural.py`).
+
+Zero third-party, UI, engine, or GPU/ML imports (`G06-core-boundary` clean).
+Every generator and combinator produces a canonical `phrase` payload dict so
+procedural and handmade phrases compose seamlessly in `ProvenanceGraph` and
+can be merged into a single polyphonic `phrase` or 1-click `Thaw`ed for editing.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+import random
+import re
+from typing import Any, Mapping, Sequence
+
+
+NOTE_TO_PC: dict[str, int] = {
+    "C": 0,
+    "C#": 1,
+    "DB": 1,
+    "D": 2,
+    "D#": 3,
+    "EB": 3,
+    "E": 4,
+    "FB": 4,
+    "E#": 5,
+    "F": 5,
+    "F#": 6,
+    "GB": 6,
+    "G": 7,
+    "G#": 8,
+    "AB": 8,
+    "A": 9,
+    "A#": 10,
+    "BB": 10,
+    "B": 11,
+    "CB": 11,
+    "B#": 0,
+}
+
+SCALE_INTERVALS: dict[str, tuple[int, ...]] = {
+    "major": (0, 2, 4, 5, 7, 9, 11),
+    "minor": (0, 2, 3, 5, 7, 8, 10),
+    "dorian": (0, 2, 3, 5, 7, 9, 10),
+    "mixolydian": (0, 2, 4, 5, 7, 9, 10),
+    "lydian": (0, 2, 4, 6, 7, 9, 11),
+    "phrygian": (0, 1, 3, 5, 7, 8, 10),
+    "locrian": (0, 1, 3, 5, 6, 8, 10),
+}
+
+CHORD_QUALITIES: dict[str, tuple[int, ...]] = {
+    "": (0, 4, 7),
+    "maj": (0, 4, 7),
+    "M": (0, 4, 7),
+    "m": (0, 3, 7),
+    "min": (0, 3, 7),
+    "-": (0, 3, 7),
+    "7": (0, 4, 7, 10),
+    "dom7": (0, 4, 7, 10),
+    "maj7": (0, 4, 7, 11),
+    "M7": (0, 4, 7, 11),
+    "Δ": (0, 4, 7, 11),
+    "Δ7": (0, 4, 7, 11),
+    "m7": (0, 3, 7, 10),
+    "min7": (0, 3, 7, 10),
+    "-7": (0, 3, 7, 10),
+    "mM7": (0, 3, 7, 11),
+    "mmaj7": (0, 3, 7, 11),
+    "dim": (0, 3, 6),
+    "°": (0, 3, 6),
+    "o": (0, 3, 6),
+    "dim7": (0, 3, 6, 9),
+    "°7": (0, 3, 6, 9),
+    "o7": (0, 3, 6, 9),
+    "m7b5": (0, 3, 6, 10),
+    "ø": (0, 3, 6, 10),
+    "ø7": (0, 3, 6, 10),
+    "aug": (0, 4, 8),
+    "+": (0, 4, 8),
+    "sus2": (0, 2, 7),
+    "sus4": (0, 5, 7),
+    "sus": (0, 5, 7),
+    "7sus4": (0, 5, 7, 10),
+    "5": (0, 7),
+    "6": (0, 4, 7, 9),
+    "m6": (0, 3, 7, 9),
+    "add9": (0, 4, 7, 14),
+    "madd9": (0, 3, 7, 14),
+    "9": (0, 4, 7, 10, 14),
+    "maj9": (0, 4, 7, 11, 14),
+    "m9": (0, 3, 7, 10, 14),
+}
+
+ROMAN_DEGREE: dict[str, int] = {
+    "I": 0,
+    "II": 1,
+    "III": 2,
+    "IV": 3,
+    "V": 4,
+    "VI": 5,
+    "VII": 6,
+}
+
+VALID_VOICINGS = ("close", "open", "drop2", "shell", "power", "spread")
+VALID_ARP_PATTERNS = ("up", "down", "updown", "downup", "chord", "random")
+VALID_RHYTHM_MODES = ("chord", "arp_up", "arp_down", "arp_updown", "bass", "bass_oct")
+
+_KEY_RE = re.compile(r"^\s*([A-Ga-g])([#b]?)\s*(.*)$")
+_ROMAN_RE = re.compile(r"^([#b]?)(VII|VI|IV|V|III|II|I|vii|vi|iv|v|iii|ii|i)(.*)$")
+_LETTER_CHORD_RE = re.compile(r"^([A-Ga-g])([#b]?)(.*)$")
+
+
+def _dec(val: float | Decimal) -> Decimal:
+    return Decimal(str(round(float(val), 4)))
+
+
+def _clamp_pitch(p: int) -> int:
+    return max(0, min(127, int(p)))
+
+
+def _clamp_vel(v: int | float) -> int:
+    return max(1, min(127, int(round(v))))
+
+
+def _make_note(
+    pitch: int,
+    start_beat: float,
+    dur_beats: float,
+    velocity: int = 90,
+    syllable: str = "",
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "pitch": _clamp_pitch(pitch),
+        "start_beat": _dec(max(0.0, start_beat)),
+        "dur_beats": _dec(max(0.03125, dur_beats)),
+        "velocity": _clamp_vel(velocity),
+    }
+    if syllable:
+        out["syllable"] = syllable
+    return out
+
+
+def _note_start(nt: Mapping[str, Any]) -> float:
+    return float(Decimal(str(nt.get("start_beat", 0))))
+
+
+def _note_dur(nt: Mapping[str, Any]) -> float:
+    return float(Decimal(str(nt.get("dur_beats", nt.get("duration_beats", 0.5)))))
+
+
+def _note_vel(nt: Mapping[str, Any]) -> int:
+    return _clamp_vel(int(nt.get("velocity", 90)))
+
+
+def _phrase_bars(payload: Mapping[str, Any]) -> float:
+    return max(0.25, float(Decimal(str(payload.get("length_bars", 4)))))
+
+
+# ---------------------------------------------------------------------------
+# Key & Chord Symbol Engine
+# ---------------------------------------------------------------------------
+
+
+def parse_key_signature(key: str) -> tuple[int, str]:
+    """Parse a key string like `'C# major'`, `'A minor'`, `'Dm'`, or `'Bb dorian'` into `(root_pc, mode)`."""
+    raw = (key or "C major").strip()
+    m = _KEY_RE.match(raw)
+    if not m:
+        raise ValueError(f"Cannot parse key signature `{key}`")
+    root_name = (m.group(1) + m.group(2)).upper()
+    if root_name not in NOTE_TO_PC:
+        raise ValueError(f"Unknown key root `{root_name}` in `{key}`")
+    root_pc = NOTE_TO_PC[root_name]
+    rest = m.group(3).strip().lower()
+    if not rest or rest in ("maj", "major"):
+        mode = "major"
+    elif rest in ("m", "min", "minor"):
+        mode = "minor"
+    elif rest in SCALE_INTERVALS:
+        mode = rest
+    else:
+        raise ValueError(f"Unsupported key mode `{rest}` in `{key}`")
+    return root_pc, mode
+
+
+def _apply_voicing(pitches: list[int], voicing: str) -> list[int]:
+    if not pitches:
+        return []
+    v = (voicing or "close").strip().lower()
+    if v not in VALID_VOICINGS:
+        raise ValueError(f"Unsupported voicing `{voicing}` (expected one of {', '.join(VALID_VOICINGS)})")
+    pts = sorted(pitches)
+    if v == "close":
+        return [_clamp_pitch(p) for p in pts]
+    if v == "open":
+        if len(pts) >= 3:
+            pts[1] += 12
+        return sorted({_clamp_pitch(p) for p in pts})
+    if v == "drop2":
+        if len(pts) >= 3:
+            pts[-2] -= 12
+        return sorted({_clamp_pitch(p) for p in pts})
+    if v == "shell":
+        if len(pts) >= 4:
+            return [_clamp_pitch(pts[0]), _clamp_pitch(pts[1]), _clamp_pitch(pts[3])]
+        if len(pts) == 3:
+            return [_clamp_pitch(pts[0]), _clamp_pitch(pts[1]), _clamp_pitch(pts[2])]
+        return [_clamp_pitch(p) for p in pts]
+    if v == "power":
+        root = pts[0]
+        fifth = root + 7
+        return sorted({_clamp_pitch(root), _clamp_pitch(fifth), _clamp_pitch(root + 12)})
+    # spread: drop root an octave and keep upper voices bright
+    root = pts[0]
+    upper = [p for p in pts[1:]]
+    if not upper:
+        return sorted({_clamp_pitch(root - 12), _clamp_pitch(root)})
+    return sorted({_clamp_pitch(root - 12), *(_clamp_pitch(p) for p in upper)})
+
+
+def parse_chord_symbol(
+    token: str,
+    *,
+    key: str = "C major",
+    octave: int = 3,
+    voicing: str = "close",
+) -> list[int]:
+    """Parse a letter chord (`Am7`, `F#m`, `C/E`) or Roman numeral (`i`, `VI`, `V7`) into MIDI pitches."""
+    raw = token.strip()
+    if not raw or raw.lower() in ("_", ".", "-", "nc", "n.c.", "rest"):
+        return []
+    if not (0 <= int(octave) <= 8):
+        raise ValueError(f"Chord octave must be in [0, 8], got {octave}")
+
+    # Optional slash bass (`C/E`, `Am7/G`)
+    bass_pc: int | None = None
+    chord_part = raw
+    if "/" in raw:
+        chord_part, bass_part = raw.split("/", 1)
+        chord_part = chord_part.strip()
+        bass_part = bass_part.strip()
+        bm = _LETTER_CHORD_RE.match(bass_part)
+        if not bm or bm.group(3):
+            raise ValueError(f"Invalid slash bass `{bass_part}` in chord `{token}`")
+        bname = (bm.group(1) + bm.group(2)).upper()
+        if bname not in NOTE_TO_PC:
+            raise ValueError(f"Unknown slash bass `{bass_part}` in chord `{token}`")
+        bass_pc = NOTE_TO_PC[bname]
+
+    root_pc: int
+    intervals: tuple[int, ...]
+
+    rm = _ROMAN_RE.match(chord_part)
+    if rm:
+        acc, numeral, suffix = rm.group(1), rm.group(2), rm.group(3).strip()
+        key_pc, mode = parse_key_signature(key)
+        scale = SCALE_INTERVALS[mode]
+        deg = ROMAN_DEGREE[numeral.upper()]
+        acc_semi = 1 if acc == "#" else (-1 if acc == "b" else 0)
+        root_pc = (key_pc + scale[deg] + acc_semi) % 12
+        is_lower = numeral.islower()
+
+        if suffix:
+            if suffix in CHORD_QUALITIES:
+                # For minor numeral with `7` (e.g. `ii7`, `vi7`), make it m7 unless explicitly maj/dim
+                if is_lower and suffix == "7":
+                    intervals = CHORD_QUALITIES["m7"]
+                elif is_lower and suffix == "9":
+                    intervals = CHORD_QUALITIES["m9"]
+                elif is_lower and suffix == "6":
+                    intervals = CHORD_QUALITIES["m6"]
+                else:
+                    intervals = CHORD_QUALITIES[suffix]
+            else:
+                raise ValueError(f"Unsupported chord quality `{suffix}` in Roman chord `{token}`")
+        else:
+            # Diatonic triad if unmodified; uppercase/lowercase explicitly sets major/minor when borrowed
+            third_iv = (scale[(deg + 2) % 7] - scale[deg]) % 12
+            fifth_iv = (scale[(deg + 4) % 7] - scale[deg]) % 12
+            if is_lower and third_iv == 4:
+                third_iv = 3
+            elif (not is_lower) and third_iv == 3:
+                third_iv = 4
+            intervals = (0, third_iv, fifth_iv)
+    else:
+        lm = _LETTER_CHORD_RE.match(chord_part)
+        if not lm:
+            raise ValueError(f"Cannot parse chord symbol `{token}`")
+        rname = (lm.group(1) + lm.group(2)).upper()
+        if rname not in NOTE_TO_PC:
+            raise ValueError(f"Unknown chord root `{rname}` in `{token}`")
+        root_pc = NOTE_TO_PC[rname]
+        qual = lm.group(3).strip()
+        if qual not in CHORD_QUALITIES:
+            raise ValueError(f"Unsupported chord quality `{qual}` in `{token}`")
+        intervals = CHORD_QUALITIES[qual]
+
+    base_midi = (int(octave) + 1) * 12 + root_pc
+    pitches = _apply_voicing([base_midi + iv for iv in intervals], voicing)
+    if bass_pc is not None and pitches:
+        lowest = pitches[0]
+        # Place slash bass cleanly below the lowest chord tone
+        bass_midi = lowest - ((lowest - bass_pc) % 12 or 12)
+        pitches = sorted({_clamp_pitch(bass_midi), *pitches})
+    return pitches
+
+
+def parse_progression(progression: str, total_bars: float) -> list[tuple[float, float, str]]:
+    """Parse pipe-separated bar chords (`'Am | F | C | G'` or `'Am F | C G'`) tiled across `total_bars`."""
+    bars = float(total_bars)
+    if bars <= 0:
+        raise ValueError(f"total_bars must be > 0, got {total_bars}")
+    raw = (progression or "").strip()
+    if not raw:
+        raise ValueError("Chord progression string must not be empty")
+
+    raw_bars = [seg.strip() for seg in raw.split("|") if seg.strip()] if "|" in raw else [raw]
+    if not raw_bars:
+        raise ValueError("Chord progression contains no bars")
+
+    # If no pipe was given and there are multiple whitespace tokens, treat each token as 1 bar
+    if "|" not in raw:
+        toks = raw.split()
+        if len(toks) > 1:
+            raw_bars = toks
+
+    events: list[tuple[float, float, str]] = []
+    total_beats = bars * 4.0
+    bar_idx = 0
+    cur_beat = 0.0
+    while cur_beat < total_beats - 1e-6:
+        bar_str = raw_bars[bar_idx % len(raw_bars)]
+        bar_tokens = bar_str.split()
+        bar_len = min(4.0, total_beats - cur_beat)
+        slot_dur = bar_len / max(1, len(bar_tokens))
+        for i, tok in enumerate(bar_tokens):
+            st = cur_beat + i * slot_dur
+            if st < total_beats - 1e-6:
+                events.append((st, min(slot_dur, total_beats - st), tok))
+        cur_beat += 4.0
+        bar_idx += 1
+    return events
+
+
+# ---------------------------------------------------------------------------
+# Generators (Sources -> canonical `phrase` payload)
+# ---------------------------------------------------------------------------
+
+
+def generate_chord_phrase(
+    progression: str,
+    *,
+    key: str = "C major",
+    bars: float = 4.0,
+    octave: int = 3,
+    voicing: str = "close",
+    velocity: int = 84,
+    gate: float = 0.95,
+    name: str = "",
+) -> dict[str, Any]:
+    """Generate a canonical block-chord `phrase` payload from a chord progression."""
+    total_bars = float(bars)
+    if total_bars <= 0 or total_bars > 64:
+        raise ValueError(f"bars must be in (0, 64], got {bars}")
+    g_ratio = max(0.1, min(1.0, float(gate)))
+    slots = parse_progression(progression, total_bars)
+    notes: list[dict[str, Any]] = []
+    for st, dur, tok in slots:
+        pitches = parse_chord_symbol(tok, key=key, octave=octave, voicing=voicing)
+        ndur = max(0.0625, dur * g_ratio)
+        for p in pitches:
+            notes.append(_make_note(p, st, ndur, velocity=velocity))
+    notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    return {
+        "name": name or f"Chords ({progression.strip()[:24]})",
+        "length_bars": _dec(total_bars),
+        "language": "",
+        "lyrics_text": "",
+        "notes": notes,
+    }
+
+
+def bjorklund_pattern(k: int, n: int, rotation: int = 0) -> list[int]:
+    """Classic Bjorklund Euclidean rhythm generator `E(k, n, rotation)`."""
+    ki = int(k)
+    ni = int(n)
+    if ni < 1 or ni > 128:
+        raise ValueError(f"Euclidean steps `n` must be in [1, 128], got {n}")
+    if ki < 0 or ki > ni:
+        raise ValueError(f"Euclidean pulses `k` must be in [0, {ni}], got {k}")
+    if ki == 0:
+        return [0] * ni
+    if ki == ni:
+        return [1] * ni
+
+    groups: list[list[int]] = [[1] for _ in range(ki)] + [[0] for _ in range(ni - ki)]
+    num_ones = ki
+    num_rem = ni - ki
+    while num_rem > 1:
+        pair_count = min(num_ones, num_rem)
+        new_groups: list[list[int]] = []
+        for i in range(pair_count):
+            new_groups.append(groups[i] + groups[num_ones + i])
+        if num_ones > pair_count:
+            leftover = groups[pair_count:num_ones]
+            new_groups.extend(leftover)
+            num_ones = pair_count
+            num_rem = len(leftover)
+        else:
+            leftover = groups[num_ones + pair_count :]
+            new_groups.extend(leftover)
+            num_ones = pair_count
+            num_rem = len(leftover)
+        groups = new_groups
+
+    pattern = [bit for grp in groups for bit in grp]
+    rot = int(rotation) % ni
+    if rot:
+        pattern = pattern[-rot:] + pattern[:-rot]
+    return pattern
+
+
+def generate_euclidean_phrase(
+    k: int,
+    n: int,
+    *,
+    rotation: int = 0,
+    step_beats: float = 0.25,
+    bars: float = 4.0,
+    pitch: int = 60,
+    velocity: int = 92,
+    accent_velocity: int = 116,
+    accent_every: int = 4,
+    swing: float = 0.0,
+    gate: float = 0.8,
+    name: str = "",
+) -> dict[str, Any]:
+    """Generate a canonical Euclidean rhythm `phrase` payload (`E(k, n, rot)`)."""
+    step = float(step_beats)
+    if step <= 0 or step > 4.0:
+        raise ValueError(f"step_beats must be in (0, 4.0], got {step_beats}")
+    total_bars = float(bars)
+    if total_bars <= 0 or total_bars > 64:
+        raise ValueError(f"bars must be in (0, 64], got {bars}")
+    sw = max(0.0, min(0.45, float(swing)))
+    g_ratio = max(0.1, min(1.0, float(gate)))
+    pat = bjorklund_pattern(k, n, rotation=rotation)
+
+    total_beats = total_bars * 4.0
+    total_steps = int(round(total_beats / step))
+    notes: list[dict[str, Any]] = []
+    for s_idx in range(total_steps):
+        if not pat[s_idx % len(pat)]:
+            continue
+        st = s_idx * step
+        if s_idx % 2 == 1 and sw > 0.0:
+            st += step * sw
+        if st >= total_beats - 1e-6:
+            break
+        dur = min(step * g_ratio, total_beats - st)
+        vel = accent_velocity if (accent_every > 0 and s_idx % int(accent_every) == 0) else velocity
+        notes.append(_make_note(pitch, st, dur, velocity=vel))
+
+    return {
+        "name": name or f"Euclidean E({int(k)},{int(n)})",
+        "length_bars": _dec(total_bars),
+        "language": "",
+        "lyrics_text": "",
+        "notes": notes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Combinators (`phrase` [+ `phrase`] -> canonical `phrase` payload)
+# ---------------------------------------------------------------------------
+
+
+def _active_pitches_at(
+    notes: Sequence[Mapping[str, Any]],
+    beat: float,
+    period_beats: float,
+) -> tuple[list[int], int]:
+    """Sample all active pitches (and mean velocity) at `beat` modulo `period_beats`."""
+    if not notes or period_beats <= 0:
+        return [], 90
+    t = beat % period_beats
+    active: list[tuple[int, int]] = []
+    for nt in notes:
+        st = _note_start(nt)
+        en = st + _note_dur(nt)
+        if st - 1e-6 <= t < en - 1e-6:
+            active.append((int(nt["pitch"]), _note_vel(nt)))
+    if not active:
+        return [], 90
+    pitches = sorted({p for p, _ in active})
+    avg_vel = int(round(sum(v for _, v in active) / len(active)))
+    return pitches, _clamp_vel(avg_vel)
+
+
+def _expand_octaves(pitches: Sequence[int], octaves: int) -> list[int]:
+    oct_n = max(1, min(4, int(octaves)))
+    out: list[int] = []
+    for oc in range(oct_n):
+        for p in pitches:
+            cand = _clamp_pitch(p + 12 * oc)
+            if cand not in out:
+                out.append(cand)
+    return sorted(out)
+
+
+def _select_arp_pitch(
+    pool: Sequence[int],
+    step_idx: int,
+    pattern: str,
+    rng: random.Random,
+) -> int:
+    if not pool:
+        raise ValueError("Empty pitch pool")
+    if len(pool) == 1:
+        return pool[0]
+    pat = pattern.strip().lower()
+    if pat == "up":
+        return pool[step_idx % len(pool)]
+    if pat == "down":
+        return pool[-(step_idx % len(pool)) - 1]
+    if pat == "updown":
+        seq = list(pool) + list(reversed(pool[1:-1]))
+        return seq[step_idx % len(seq)]
+    if pat == "downup":
+        rev = list(reversed(pool))
+        seq = rev + list(pool[1:-1])
+        return seq[step_idx % len(seq)]
+    if pat == "random":
+        return rng.choice(pool)
+    return pool[step_idx % len(pool)]
+
+
+def arpeggiate_phrase(
+    src_payload: Mapping[str, Any],
+    *,
+    pattern: str = "up",
+    rate_beats: float = 0.25,
+    octaves: int = 1,
+    gate: float = 0.85,
+    seed: int = 42,
+    name: str = "",
+) -> dict[str, Any]:
+    """Turn any chord/polyphonic `phrase` (procedural or hand-drawn) into an arpeggio `phrase`."""
+    pat = (pattern or "up").strip().lower()
+    if pat not in VALID_ARP_PATTERNS:
+        raise ValueError(f"Unsupported arp pattern `{pattern}` (expected one of {', '.join(VALID_ARP_PATTERNS)})")
+    rate = float(rate_beats)
+    if rate <= 0 or rate > 4.0:
+        raise ValueError(f"rate_beats must be in (0, 4.0], got {rate_beats}")
+    g_ratio = max(0.1, min(1.0, float(gate)))
+    bars = _phrase_bars(src_payload)
+    total_beats = bars * 4.0
+    src_notes = list(src_payload.get("notes") or ())
+    rng = random.Random(int(seed))
+
+    notes: list[dict[str, Any]] = []
+    step_count = int(round(total_beats / rate))
+    arp_idx = 0
+    for s in range(step_count):
+        t = s * rate
+        if t >= total_beats - 1e-6:
+            break
+        active, avg_vel = _active_pitches_at(src_notes, t, total_beats)
+        if not active:
+            continue
+        pool = _expand_octaves(active, octaves)
+        dur = min(rate * g_ratio, total_beats - t)
+        if pat == "chord":
+            for p in pool:
+                notes.append(_make_note(p, t, dur, velocity=avg_vel))
+        else:
+            p = _select_arp_pitch(pool, arp_idx, pat, rng)
+            notes.append(_make_note(p, t, dur, velocity=avg_vel))
+            arp_idx += 1
+
+    base_name = str(src_payload.get("name") or "Phrase")
+    return {
+        "name": name or f"{base_name} (Arp {pat})",
+        "length_bars": _dec(bars),
+        "language": "",
+        "lyrics_text": "",
+        "notes": notes,
+    }
+
+
+def apply_rhythm_to_phrase(
+    harmony_payload: Mapping[str, Any],
+    rhythm_payload: Mapping[str, Any],
+    *,
+    mode: str = "chord",
+    octaves: int = 1,
+    gate: float = 0.9,
+    seed: int = 42,
+    name: str = "",
+) -> dict[str, Any]:
+    """Gate/drive a harmony `phrase` with a rhythm `phrase` (wrapping whichever is shorter)."""
+    m = (mode or "chord").strip().lower()
+    if m not in VALID_RHYTHM_MODES:
+        raise ValueError(f"Unsupported rhythm mode `{mode}` (expected one of {', '.join(VALID_RHYTHM_MODES)})")
+    g_ratio = max(0.1, min(1.0, float(gate)))
+
+    h_bars = _phrase_bars(harmony_payload)
+    r_bars = _phrase_bars(rhythm_payload)
+    out_bars = max(h_bars, r_bars)
+    h_period = h_bars * 4.0
+    r_period = r_bars * 4.0
+    total_beats = out_bars * 4.0
+
+    h_notes = list(harmony_payload.get("notes") or ())
+    r_notes = list(rhythm_payload.get("notes") or ())
+    if not r_notes or not h_notes:
+        return {
+            "name": name or f"{harmony_payload.get('name', 'Harmony')} × Rhythm",
+            "length_bars": _dec(out_bars),
+            "language": "",
+            "lyrics_text": "",
+            "notes": [],
+        }
+
+    # Collapse simultaneous rhythm hits into distinct rhythmic onset slots (max velocity, max dur)
+    slot_map: dict[int, tuple[float, float, int]] = {}
+    for rn in r_notes:
+        st = _note_start(rn)
+        dur = _note_dur(rn)
+        vel = _note_vel(rn)
+        key_i = int(round(st * 1000))
+        if key_i not in slot_map or vel > slot_map[key_i][2]:
+            slot_map[key_i] = (st, dur, vel)
+    rhythm_slots = sorted(slot_map.values(), key=lambda x: x[0])
+
+    # Tile rhythm slots across total_beats
+    tiled_hits: list[tuple[float, float, int]] = []
+    rep = 0
+    while rep * r_period < total_beats - 1e-6:
+        offset = rep * r_period
+        for st, dur, vel in rhythm_slots:
+            t = offset + st
+            if t < total_beats - 1e-6:
+                tiled_hits.append((t, min(dur, total_beats - t), vel))
+        rep += 1
+
+    rng = random.Random(int(seed))
+    notes: list[dict[str, Any]] = []
+    step_idx = 0
+    for t, dur, vel in tiled_hits:
+        active, _avg = _active_pitches_at(h_notes, t, h_period)
+        if not active:
+            continue
+        ndur = max(0.0625, min(dur * g_ratio, total_beats - t))
+        if m == "chord":
+            for p in active:
+                notes.append(_make_note(p, t, ndur, velocity=vel))
+        elif m == "bass":
+            notes.append(_make_note(active[0], t, ndur, velocity=vel))
+        elif m == "bass_oct":
+            notes.append(_make_note(_clamp_pitch(active[0] - 12), t, ndur, velocity=vel))
+        else:
+            arp_pat = m[4:] if m.startswith("arp_") else "up"
+            pool = _expand_octaves(active, octaves)
+            p = _select_arp_pitch(pool, step_idx, arp_pat, rng)
+            notes.append(_make_note(p, t, ndur, velocity=vel))
+            step_idx += 1
+
+    notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    h_name = str(harmony_payload.get("name") or "Harmony")
+    return {
+        "name": name or f"{h_name} × {m}",
+        "length_bars": _dec(out_bars),
+        "language": "",
+        "lyrics_text": "",
+        "notes": notes,
+    }
+
+
+def merge_phrases(
+    payloads: Sequence[Mapping[str, Any]],
+    *,
+    bars: float | None = None,
+    dedupe: bool = True,
+    name: str = "",
+) -> dict[str, Any]:
+    """Compose 2+ phrases into ONE single canonical `phrase` object (polyphonic merge)."""
+    if len(payloads) < 2:
+        raise ValueError(f"`phrase.merge` requires at least 2 phrases (got {len(payloads)})")
+    out_bars = float(bars) if bars is not None else max(_phrase_bars(p) for p in payloads)
+    if out_bars <= 0 or out_bars > 64:
+        raise ValueError(f"bars must be in (0, 64], got {out_bars}")
+    total_beats = out_bars * 4.0
+
+    merged: list[dict[str, Any]] = []
+    for pl in payloads:
+        for nt in pl.get("notes") or ():
+            st = _note_start(nt)
+            if st >= total_beats - 1e-6:
+                continue
+            dur = min(_note_dur(nt), total_beats - st)
+            merged.append(
+                _make_note(
+                    int(nt["pitch"]),
+                    st,
+                    dur,
+                    velocity=_note_vel(nt),
+                    syllable=str(nt.get("syllable", "")),
+                )
+            )
+
+    if dedupe:
+        best: dict[tuple[int, int], dict[str, Any]] = {}
+        for nt in merged:
+            k = (int(round(_note_start(nt) * 10000)), int(nt["pitch"]))
+            prev = best.get(k)
+            if prev is None or _note_vel(nt) > _note_vel(prev):
+                best[k] = nt
+            elif _note_vel(nt) == _note_vel(prev) and _note_dur(nt) > _note_dur(prev):
+                best[k] = nt
+        merged = list(best.values())
+
+    merged.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+
+    # Preserve non-empty lyrics if exactly one (or first) source carries lyrics
+    lyrics = ""
+    lang = ""
+    for pl in payloads:
+        lt = str(pl.get("lyrics_text", "")).strip()
+        if lt:
+            lyrics = lt
+            lang = str(pl.get("language", ""))
+            break
+
+    first_name = str(payloads[0].get("name") or "Phrase")
+    return {
+        "name": name or f"{first_name} + {len(payloads) - 1} merged",
+        "length_bars": _dec(out_bars),
+        "language": lang,
+        "lyrics_text": lyrics,
+        "notes": merged,
+    }
+
+
+def concat_phrases(
+    payloads: Sequence[Mapping[str, Any]],
+    *,
+    name: str = "",
+) -> dict[str, Any]:
+    """Chain 2+ phrases sequentially into one longer canonical `phrase`."""
+    if len(payloads) < 2:
+        raise ValueError(f"`phrase.concat` requires at least 2 phrases (got {len(payloads)})")
+
+    notes: list[dict[str, Any]] = []
+    lyrics_parts: list[str] = []
+    lang = ""
+    total_bars = 0.0
+    beat_offset = 0.0
+
+    for pl in payloads:
+        pb = _phrase_bars(pl)
+        for nt in pl.get("notes") or ():
+            notes.append(
+                _make_note(
+                    int(nt["pitch"]),
+                    beat_offset + _note_start(nt),
+                    _note_dur(nt),
+                    velocity=_note_vel(nt),
+                    syllable=str(nt.get("syllable", "")),
+                )
+            )
+        lt = str(pl.get("lyrics_text", "")).strip()
+        if lt:
+            lyrics_parts.append(lt)
+            if not lang:
+                lang = str(pl.get("language", ""))
+        total_bars += pb
+        beat_offset += pb * 4.0
+
+    notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    first_name = str(payloads[0].get("name") or "Phrase")
+    return {
+        "name": name or f"{first_name} ({len(payloads)} sections)",
+        "length_bars": _dec(total_bars),
+        "language": lang,
+        "lyrics_text": "\n".join(lyrics_parts),
+        "notes": notes,
+    }
+
+
+def _diatonic_shift(pitch: int, degree: int, root_pc: int, scale: tuple[int, ...]) -> int:
+    """Shift `pitch` by `degree` musical interval (`+3` = +2 scale steps, `-3` = -2 scale steps, `+1`/`0` = unison)."""
+    d = int(degree)
+    if d == 0 or abs(d) == 1:
+        return _clamp_pitch(pitch)
+    steps = (d - 1) if d > 0 else (d + 1)
+    # Build sorted scale pitches across MIDI 0..127
+    scale_notes = [m for m in range(128) if ((m - root_pc) % 12) in scale]
+    # Find nearest scale note index
+    nearest_idx = min(range(len(scale_notes)), key=lambda i: (abs(scale_notes[i] - pitch), i))
+    target_idx = max(0, min(len(scale_notes) - 1, nearest_idx + steps))
+    return scale_notes[target_idx]
+
+
+def harmonize_phrase(
+    src_payload: Mapping[str, Any],
+    *,
+    degree: int = 3,
+    key: str = "C major",
+    include_source: bool = False,
+    velocity_scale: float = 0.88,
+    name: str = "",
+) -> dict[str, Any]:
+    """Diatonically harmonize a `phrase` locked to `key`; optionally layer with original in one `phrase`."""
+    deg = int(degree)
+    if deg == 0 or not (-15 <= deg <= 15):
+        raise ValueError(f"Harmony degree must be non-zero in [-15, 15], got {degree}")
+    root_pc, mode = parse_key_signature(key)
+    scale = SCALE_INTERVALS[mode]
+    vscale = max(0.2, min(1.5, float(velocity_scale)))
+    bars = _phrase_bars(src_payload)
+
+    harm_notes: list[dict[str, Any]] = []
+    for nt in src_payload.get("notes") or ():
+        p = int(nt["pitch"])
+        hp = _diatonic_shift(p, deg, root_pc, scale)
+        harm_notes.append(
+            _make_note(
+                hp,
+                _note_start(nt),
+                _note_dur(nt),
+                velocity=_clamp_vel(_note_vel(nt) * vscale),
+                syllable=str(nt.get("syllable", "")),
+            )
+        )
+
+    sign = "+" if deg > 0 else ""
+    base_name = str(src_payload.get("name") or "Phrase")
+    out_payload = {
+        "name": name or f"{base_name} (Harm {sign}{deg})",
+        "length_bars": _dec(bars),
+        "language": str(src_payload.get("language", "")),
+        "lyrics_text": str(src_payload.get("lyrics_text", "")),
+        "notes": harm_notes,
+    }
+    if include_source:
+        return merge_phrases([src_payload, out_payload], bars=bars, name=out_payload["name"])
+    return out_payload
+
+
+def humanize_phrase(
+    src_payload: Mapping[str, Any],
+    *,
+    timing_beats: float = 0.02,
+    vel_jitter: int = 10,
+    seed: int = 42,
+    name: str = "",
+) -> dict[str, Any]:
+    """Apply deterministic seeded micro-timing & velocity humanization to a `phrase`."""
+    tb = max(0.0, min(0.25, float(timing_beats)))
+    vj = max(0, min(40, int(vel_jitter)))
+    bars = _phrase_bars(src_payload)
+    total_beats = bars * 4.0
+    rng = random.Random(int(seed))
+
+    notes: list[dict[str, Any]] = []
+    for nt in src_payload.get("notes") or ():
+        st = _note_start(nt) + (rng.uniform(-tb, tb) if tb > 0 else 0.0)
+        st = max(0.0, min(total_beats - 0.03125, st))
+        dur = min(_note_dur(nt), total_beats - st)
+        vel = _note_vel(nt) + (rng.randint(-vj, vj) if vj > 0 else 0)
+        notes.append(
+            _make_note(
+                int(nt["pitch"]),
+                st,
+                dur,
+                velocity=vel,
+                syllable=str(nt.get("syllable", "")),
+            )
+        )
+
+    notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    base_name = str(src_payload.get("name") or "Phrase")
+    return {
+        "name": name or f"{base_name} (Humanized)",
+        "length_bars": _dec(bars),
+        "language": str(src_payload.get("language", "")),
+        "lyrics_text": str(src_payload.get("lyrics_text", "")),
+        "notes": notes,
+    }
+
+
+def repeat_phrase(
+    src_payload: Mapping[str, Any],
+    *,
+    times: int = 2,
+    name: str = "",
+) -> dict[str, Any]:
+    """Repeat a `phrase` `times` (`2..16`) sequentially into one longer `phrase`."""
+    t = int(times)
+    if not (2 <= t <= 16):
+        raise ValueError(f"repeat `times` must be in [2, 16], got {times}")
+    base_name = str(src_payload.get("name") or "Phrase")
+    return concat_phrases([src_payload] * t, name=name or f"{base_name} (×{t})")

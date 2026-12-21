@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 023: Ship Gesso `WRK-023` Native Modal Layering & `WRK-016` Composable Procedural Phrase Algebra (`SPEC-020`)
+
+### Decisions
+
+- **DEC-031**: Implement procedural songwriting tools as a pure zero-dep **Composable Phrase Algebra** (`core/procedural.py` + `StudioRunner` derivations + `CommandBus` verbs + Gesso `ƒ Gen` modal on native `z_layer=10` / `layer=10`) where sources (`phrase.chords`, `phrase.euclidean`) and combinators (`phrase.arpeggiate`, `phrase.apply_rhythm`, `phrase.merge`, `phrase.concat`, `phrase.harmonize`, `phrase.humanize`, `phrase.repeat`) all speak canonical `phrase` nodes with live upstream `text`/`decimal` reactivity and 1-click `Thaw`.
+  - **Why:** Composing multiple procedural and handmade parts into ONE single polyphonic `phrase` (`phrase.merge`) matches how real polyphonic instruments (e.g. Stem Synth Piano) render, keeps `core/` 100% pure and offline-testable (`G06-core-boundary`), and lets upstream chord/rhythm parameter edits cascade via `↻ Recompute` while `Thaw` preserves full handmade freedom for *"Itse tehty"*.
+  - **Rejected:** Monolithic black-box generator dialogs that dump static notes without DAG provenance or separate bespoke node kinds per generator that cannot compose with hand-drawn Piano Roll phrases.
+  - **Reversibility:** High (every procedural output is an ordinary canonical `phrase` node; `Thaw` detaches into standard editable notes anytime).
+
+### Kaizen
+
+- **Learned:** Shipping native `layer`/`z_layer` modal layering and `gesso.truncate_text` in `~/gesso` (`WRK-023`) paid off immediately: we deleted 118 manual `_widget_occluded` / `_context_menu is None` workarounds in `ui/gesso_app.py` and built the entire `ƒ Gen` modal cleanly on `z_layer=10` with zero bleed-through or cut-out holes.
+- **Mistakes & mechanism:** Tightening `phrase_sel` width from `160` to `144` to fit `ƒ Gen` on the toolbar shifted `phrase_rename` 16 px left, failing a hardcoded drag coordinate in `tests/test_revolver_and_editors.py` (`AlGamma` instead of `Gamma`) -> switched the test to read `phrase_rename`'s live widget rect dynamically so toolbar refinements never cause brittle pixel failures; verified all 77 tests + `tools/gate.py` 7/7 green + visual inspection of `compose_modal.png` & `composed_piano_phrase.png`.
+- **Next:** Dogfood the full studio workflow (including `ƒ Gen` composable phrases) while writing *"Itse tehty"*, or pull `WRK-024` (Parametric Voice Sample Synthesizer & Timbre Designer) next!
+
 ## 2026-12-21 — Session 022: Ship `WRK-023` Complete Mixer Console — Selected Channel / Master Inspector, Full Sends & All-Parameter Reorderable FX Rack (`SPEC-019`)
 
 ### Decisions
@@ -152,18 +167,3 @@
 - **Learned:** Downloading & ear-checking live 5k/10k/15k/20k checkpoints mid-training caught `BUG-014` (post-coda onsets crushed to 12–23 ms in `svs_planner.py` — fixing it instantly slashed step-15k mean CER from `22.1%` → `12.6%` with zero retraining) and confirmed the full 40k run (`1h 49m` on `L40S`, ~$3.63) reached **`mean_cer = 8.12%`** (`kaunis_yö_alto = 4.0%`, `katkarapu_soprano = 8.96%`, `musta_joulu = 11.39%`, held-out GT timing `0%` CER) and **`96.19%` exact pitch** with **`0.8–2.5 s`** render latency. Ear-checks also confirmed `v1`'s clean dry stems vs. 4B ACE-Step, while identifying a slight "spoken" timbre edge because `v1` trained on 83% speech + 17% synthetic singing and 0% real human singing (`GTSinger`).
 - **Mistakes & mechanism:** Early `svs_planner.py` onset anticipation fell back to a 15 ms stub whenever a syllable followed a coda consonant (`BUG-014`), and `best/model.pt` inside the live container used the pre-fix planner's CER -> added regression test `test_bug014_coda_followed_by_onset_never_crushes_consonants`, verified `step_035000.pt` vs. `step_040000.pt` with the fixed `learned` planner (`8.65%` vs. `8.12%` CER), and downloaded `step_040000.pt` to `./models/finnish_svs_v1.pt` (`16 passed`, `node --check` OK, `tools/gate.py` 7/7 + `--self-test` green).
 - **Next:** Ear-check `step 40,000` FLACs (`./eval_svs_v1_40k_learned/`) and render *"Yön Kirkas Kaiku"* via `tools/generate_svs_showcase.py --render ab --bounce`; optionally run a short `v2` musicality fine-tune (~45 min, ~$1.50) mixing 50% real 48 kHz human singing (`/vol/gtsinger`) + 35% Finnish gold singing + 15% Finnish speech to eliminate the slight spoken edge and close `WRK-006`.
-
-## 2026-12-20 — Session 013: Ship `WRK-005b` Stage 5 Finnish Singing Distillation (1,129 Clips, 3.25 h, 1.44% CER) & Approve/Build `WRK-006` ~78.9M SVS Core
-
-### Decisions
-
-- **DEC-017**: Build `WRK-006` as a unified **~78.9M Conditional Flow-Matching hybrid ConvNeXt+RoPE DiT** (`engine/svs_model.py`, `d_model=512`, `n_layers=14`, SwiGLU, bottlenecked AdaLN-Zero) with built-in zero-shot reference timbre conditioning (global AdaLN vector + 16-token Perceiver cross-attention) targeting frozen pretrained **`nvidia/bigvgan_v2_44khz_128band_512x`** (`86.13 Hz` 128-band Slaney log-mel) and deterministic singing-physics score-to-frame planning (`engine/svs_planner.py`).
-  - **Why:** Unifies Finnish SVS and zero-shot SVC into one compact `< 1 GB` VRAM model that renders in `< 3 s` locally on Arc XPU/CPU with zero vocoder training spend, zero custom CUDA kernels, and exact Finnish vowel-length / ambisyllabic geminate control (`specs/009-finnish-flow-matching-svs.md`).
-  - **Rejected:** Training two separate 80M+100M diffusion models for SVS and SVC (doubles Modal GPU cost and inference complexity) or training a custom neural vocoder from scratch (unnecessary when BigVGAN-v2 44.1 kHz 128-band is MIT-licensed and singing-grade).
-  - **Reversibility:** High (BigVGAN-v2 can optionally be fine-tuned later for ~$3 without changing the SVS DiT, and an optional ~2M pitch/duration variance predictor can layer cleanly on top of `svs_planner.py`).
-
-### Kaizen
-
-- **Learned:** Enforcing strict 1:1 Finnish syllable-to-note melodies (`T04`) + `[Chorus]` (`T01`) + space-insensitive Finnish compound CER in `engine/training/distill.py` raised Stage 5 XL's distillation acceptance rate from `37.5%` on the 8-clip pilot to **`75.27%` (`1,129 / 1,500`, `3.25 h`, `mean_cer=1.44%`, `mean_fcpe_oct_fold=0.8300`, `mean_align_score=0.9169`)** across all 8 personas in **18m 23s wall-clock (~1.41 L40S GPU-hrs ≈ $2.81)**. Combined with `WRK-005a` (`$0.23`), `daw-instrument-vol` now holds **19.58 h** of aligned IPA + 100 Hz F0 Finnish vocals for ~$3.04 total.
-- **Mistakes & mechanism:** Two of the 30 distillation shards (`005` and `025`) slowed down (`421–665 s` vs `~140 s` typical) due to uncapped Whisper decoding on a few sustained singing clips -> added `max_new_tokens=160` to `self.whisper(...)` in `engine/training/modal_distill.py` and verified `svs_planner.py` + `svs_model.py` (`78,895,649` params, finite OT-CFM backward + 4-step midpoint CFG sampling + BigVGAN mel extractor).
-- **Next:** Build `engine/training/modal_svs_train.py` (data loader over `/vol/aligned/finnish_vocal_hq` + `/vol/aligned/finnish_distill_stage5` + optional `/vol/gtsinger`, BigVGAN-v2 mel caching + OT-CFM training + periodic Whisper CER & FCPE pitch eval on *Musta Joulu* / *Katkarapukonsertto*), run a 5-min Modal smoke test, and launch `WRK-006` SVS training!
