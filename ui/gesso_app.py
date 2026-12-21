@@ -61,7 +61,7 @@ from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
 from engine.voice_designer import VOICE_DESIGNER_PRESETS, list_voice_library
 from engine.wasm_cartridge import WasmCartridge, discover_cartridges
-from .commands import CommandBus, CommandResult, FX_MODULE_DEFAULTS, forced_role_for_engine, format_command
+from .commands import AUTOMATION_PRESETS, CommandBus, CommandResult, FX_MODULE_DEFAULTS, forced_role_for_engine, format_command
 from .server import StudioApp
 
 
@@ -324,14 +324,20 @@ class GessoStudioApp:
         self.tr_scroll_y: float = 0.0
         self._tr_rect: tuple[float, float, float, float] = (212.0, 124.0, 1050.0, 460.0)
         self._tr_selected_lane_id: str | None = None
-        self._tr_selected_clip_id: str | None = None
-        self._tr_selected_auto_id: str | None = None
+        self._tr_selected_clip_ids: set[str] = set()
+        self._tr_selected_auto_ids: set[str] = set()
+        self._tr_clipboard: dict[str, Any] | None = None
+        self._tr_marquee: dict[str, float] | None = None
         self._tr_clip_src_id: str = ""
         self._tr_drag: dict[str, Any] | None = None
         self._tr_hscroll_drag: bool = False
         self._tr_vscroll_drag: bool = False
         self._tr_meter_bar_str: str = "5"
         self._tr_meter_change_ts: str = "3/4"
+        self._tr_auto_preset: str = "fade_in"
+        self._curve_rect: tuple[float, float, float, float] = (212.0, 124.0, 1020.0, 460.0)
+        self._curve_selected_pt: int | None = None
+        self._curve_drag: dict[str, Any] | None = None
         self._waveform_cache: dict[str, list[float]] = {}
         self._anchor_cache_key: tuple[int, str | None, str | None, int] | None = None
         self._anchor_cache_val: tuple[str | None, bool] = (None, False)
@@ -410,6 +416,22 @@ class GessoStudioApp:
     @selected_note_index.setter
     def selected_note_index(self, idx: int | None) -> None:
         self.selected_note_indices = set() if idx is None else {int(idx)}
+
+    @property
+    def _tr_selected_clip_id(self) -> str | None:
+        return min(self._tr_selected_clip_ids) if self._tr_selected_clip_ids else None
+
+    @_tr_selected_clip_id.setter
+    def _tr_selected_clip_id(self, cid: str | None) -> None:
+        self._tr_selected_clip_ids = set() if not cid else {str(cid)}
+
+    @property
+    def _tr_selected_auto_id(self) -> str | None:
+        return min(self._tr_selected_auto_ids) if self._tr_selected_auto_ids else None
+
+    @_tr_selected_auto_id.setter
+    def _tr_selected_auto_id(self, aid: str | None) -> None:
+        self._tr_selected_auto_ids = set() if not aid else {str(aid)}
 
     # --- Revolver Selection Properties (compatible with callers & tests) ---
 
@@ -2801,6 +2823,12 @@ class GessoStudioApp:
             if res.ok and res.data.get("clip_id"):
                 self._tr_selected_clip_id = str(res.data["clip_id"])
 
+        @nb.on_change("tr_auto_preset_sel")
+        def _on_tr_auto_preset_sel(ctx: Any) -> None:
+            val = str(ctx.value("tr_auto_preset_sel")).strip().lower()
+            if val in AUTOMATION_PRESETS:
+                self._tr_auto_preset = val
+
         @nb.on_click("btn_tr_add_auto")
         def _on_tr_add_auto(ctx: Any) -> None:
             tr = self._active_track()
@@ -2812,15 +2840,86 @@ class GessoStudioApp:
                 lane_obj = lanes[-1]
             ch = str(lane_obj.get("default_channel", "master")) if lane_obj else "master"
             lid = str(lane_obj.get("lane_id", "lane_auto")) if lane_obj else "lane_auto"
-            # Find first non-overlapping 4-beat slot for `(ch, gain_db)`
+            pkey = self._tr_auto_preset if self._tr_auto_preset in AUTOMATION_PRESETS else "fade_in"
+            param = str(AUTOMATION_PRESETS[pkey]["param"])
+            # Find first non-overlapping 4-beat slot for `(ch, param)`
             next_b = 0.0
             for au in tr.payload.get("automations") or ():
-                if au.get("channel") == ch and au.get("param") == "gain_db":
+                if au.get("channel") == ch and au.get("param") == param:
                     next_b = max(next_b, float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)))
-            self.run_command(
-                format_command("track.add_auto", tr.id, channel=ch, param="gain_db", beat=next_b, dur=4, lane=lid, **{"from": -12, "to": 0}),
+            res = self.run_command(
+                format_command("track.add_auto_preset", tr.id, preset=pkey, lane=lid, beat=next_b, dur=4, channel=ch),
                 ctx=ctx,
             )
+            if res.ok and res.data.get("auto_id"):
+                self._tr_selected_auto_id = str(res.data["auto_id"])
+                self._tr_selected_clip_id = None
+
+        @nb.on_click("btn_tr_edit_curve")
+        def _on_tr_edit_curve(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not self._tr_selected_auto_id:
+                return
+            au = next((a for a in (tr.payload.get("automations") or ()) if a.get("auto_id") == self._tr_selected_auto_id), None)
+            if au and au.get("curve_node_id") and str(au["curve_node_id"]) in self.controller.graph:
+                self._curve_selected_pt = 0
+                self.run_command(format_command("view.focus", str(au["curve_node_id"]), open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_copy")
+        def _on_tr_copy(ctx: Any) -> None:
+            self._track_copy_selected(ctx)
+
+        @nb.on_click("btn_tr_paste")
+        def _on_tr_paste(ctx: Any) -> None:
+            self._track_paste_clipboard(ctx)
+
+        @nb.on_click("btn_tr_dup")
+        def _on_tr_dup(ctx: Any) -> None:
+            self._track_duplicate_selected(ctx)
+
+        # --- Interactive GPU `curve` Kind Editor Handlers (`SPEC-028`) ---
+
+        @nb.on_change("curve_rename")
+        def _on_curve_rename(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            focal = self._focal_node()
+            val = str(ev.get("value", "")).strip()
+            if focal is not None and focal.kind == "curve" and val:
+                self.run_command(format_command("node.rename", focal.id, val), ctx=ctx)
+
+        def _make_cv_preset(pk: str) -> Any:
+            def _h(ctx: Any) -> None:
+                focal = self._focal_node()
+                if focal is not None and focal.kind == "curve" and focal.is_editable:
+                    self._curve_selected_pt = 0
+                    self.run_command(format_command("curve.apply_preset", focal.id, preset=pk), ctx=ctx)
+            return _h
+
+        for _cpk in AUTOMATION_PRESETS:
+            nb.on_click(f"btn_cv_pre_{_cpk}")(_make_cv_preset(_cpk))
+
+        @nb.on_click("btn_cv_tog_interp")
+        def _on_cv_tog_interp(ctx: Any) -> None:
+            focal = self._focal_node()
+            if focal is not None and focal.kind == "curve" and focal.is_editable and self._curve_selected_pt is not None:
+                self.run_command(format_command("curve.toggle_interp", focal.id, idx=self._curve_selected_pt), ctx=ctx)
+
+        @nb.on_click("btn_cv_del_pt")
+        def _on_cv_del_pt(ctx: Any) -> None:
+            focal = self._focal_node()
+            if focal is not None and focal.kind == "curve" and focal.is_editable and self._curve_selected_pt is not None:
+                idx = self._curve_selected_pt
+                res = self.run_command(format_command("curve.delete_point", focal.id, idx=idx), ctx=ctx)
+                if res.ok:
+                    pts = focal.payload.get("points") or []
+                    self._curve_selected_pt = max(0, min(idx - 1, len(pts) - 2)) if len(pts) > 1 else None
+
+        @nb.on_click("btn_cv_back_track")
+        def _on_cv_back_track(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None:
+                self.run_command(format_command("view.focus", tr.id, open_editor=True), ctx=ctx, toast=False)
 
         @nb.on_click("btn_tr_render")
         def _on_tr_render(ctx: Any) -> None:
@@ -3507,12 +3606,21 @@ class GessoStudioApp:
                     self._tr_vscroll_from_local_y(float(loc[1]))
                 return
 
+            if rid == "curve_canvas":
+                self._context_menu = None
+                loc = ev.get("local")
+                if not isinstance(loc, list) or len(loc) < 2:
+                    return
+                self._handle_curve_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
+                return
+
             if rid == "track_timeline":
                 self._context_menu = None
                 loc = ev.get("local")
                 if not isinstance(loc, list) or len(loc) < 2:
                     return
-                self._handle_track_pointer_down(ctx, float(loc[0]), float(loc[1]), btn, sx, sy)
+                shift_h = bool((ev.get("modifiers") or {}).get("shift"))
+                self._handle_track_pointer_down(ctx, float(loc[0]), float(loc[1]), btn, sx, sy, shift_held=shift_h)
                 return
 
             if rid.startswith("mix_sel:"):
@@ -3863,6 +3971,18 @@ class GessoStudioApp:
                             self._mixer_drag["last_val"] = pan
                             self.run_command(format_command("mixer.set_pan", tid, pan), ctx=ctx, toast=False)
                 return
+            if self._curve_drag and ev.get("dragging") and ev.get("region_id") == "curve_canvas":
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 2:
+                    self._handle_curve_pointer_move(ctx, float(loc[0]), float(loc[1]))
+                return
+            if self._tr_marquee and ev.get("dragging") and ev.get("region_id") == "track_timeline":
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 2:
+                    self._tr_marquee["x1"] = float(loc[0])
+                    self._tr_marquee["y1"] = float(loc[1])
+                    self._update_track_marquee_selection()
+                return
             if self._tr_drag and ev.get("dragging") and ev.get("region_id") == "track_timeline":
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 2:
@@ -3966,9 +4086,11 @@ class GessoStudioApp:
             self._pr_hscroll_drag = False
             self._pr_marquee = None
             self._tr_drag = None
+            self._tr_marquee = None
             self._tr_hscroll_drag = False
             self._tr_vscroll_drag = False
             self._mixer_drag = None
+            self._curve_drag = None
 
         @nb.on_event("wheel")
         def _on_wheel(ctx: Any, ev: dict[str, Any]) -> None:
@@ -3998,6 +4120,14 @@ class GessoStudioApp:
             if rid == "track_vscroll":
                 self._set_tr_scroll_y(self.tr_scroll_y - dy * 48.0)
                 return
+            if rid == "curve_canvas":
+                self._context_menu = None
+                loc = ev.get("local")
+                if not isinstance(loc, list) or len(loc) < 2:
+                    return
+                self._handle_curve_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
+                return
+
             if rid == "track_timeline":
                 mods = ev.get("modifiers") or {}
                 if mods.get("ctrl"):
@@ -4117,6 +4247,9 @@ class GessoStudioApp:
                 focal = self._focal_node()
                 if focal is not None and focal.kind == "phrase":
                     self.selected_note_indices = set(range(len(focal.payload.get("notes") or [])))
+                elif focal is not None and focal.kind == "track":
+                    self._tr_selected_clip_ids = {str(cl["clip_id"]) for cl in (focal.payload.get("clips") or ())}
+                    self._tr_selected_auto_ids = {str(au["auto_id"]) for au in (focal.payload.get("automations") or ())}
                 return
 
             if ctrl and key.lower() == "c" and self.view_mode == "editor":
@@ -4136,6 +4269,8 @@ class GessoStudioApp:
                             for n in sel
                         ]
                         ctx.toast(f"Copied {len(sel)} note(s)")
+                elif focal is not None and focal.kind == "track":
+                    self._track_copy_selected(ctx)
                 return
 
             if ctrl and key.lower() == "v" and self.view_mode == "editor":
@@ -4153,6 +4288,8 @@ class GessoStudioApp:
                     )
                     if res.ok and res.data.get("indices"):
                         self.selected_note_indices = set(int(i) for i in res.data["indices"])
+                elif focal is not None and focal.kind == "track" and focal.is_editable:
+                    self._track_paste_clipboard(ctx)
                 return
 
             if ctrl and key.lower() == "d" and self.view_mode == "editor":
@@ -4178,24 +4315,8 @@ class GessoStudioApp:
                         )
                         if res.ok and res.data.get("indices"):
                             self.selected_note_indices = set(int(i) for i in res.data["indices"])
-                elif focal is not None and focal.kind == "track" and focal.is_editable and self._tr_selected_clip_id:
-                    clips = focal.payload.get("clips") or []
-                    cl = next((c for c in clips if c.get("clip_id") == self._tr_selected_clip_id), None)
-                    if cl is not None:
-                        end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
-                        res = self.run_command(
-                            format_command(
-                                "track.add_clip",
-                                focal.id,
-                                str(cl["source_node_id"]),
-                                lane=str(cl.get("lane_id", "")),
-                                beat=end_b,
-                                channel=str(cl.get("channel", "")),
-                            ),
-                            ctx=ctx,
-                        )
-                        if res.ok and res.data.get("clip_id"):
-                            self._tr_selected_clip_id = str(res.data["clip_id"])
+                elif focal is not None and focal.kind == "track" and focal.is_editable:
+                    self._track_duplicate_selected(ctx)
                 return
 
             if key in ("ArrowUp", "ArrowDown") and self.view_mode == "editor":
@@ -4221,14 +4342,24 @@ class GessoStudioApp:
                             ctx=ctx,
                         )
                 elif focal is not None and focal.kind == "track" and focal.is_editable:
-                    if self._tr_selected_clip_id:
-                        cid = self._tr_selected_clip_id
-                        self._tr_selected_clip_id = None
-                        self.run_command(format_command("track.delete_clip", focal.id, clip_id=cid), ctx=ctx)
-                    elif self._tr_selected_auto_id:
-                        aid = self._tr_selected_auto_id
-                        self._tr_selected_auto_id = None
-                        self.run_command(format_command("track.delete_auto", focal.id, auto_id=aid), ctx=ctx)
+                    cids = sorted(self._tr_selected_clip_ids)
+                    aids = sorted(self._tr_selected_auto_ids)
+                    self._tr_selected_clip_ids.clear()
+                    self._tr_selected_auto_ids.clear()
+                    if len(cids) + len(aids) > 1:
+                        self.run_command(
+                            format_command(
+                                "track.delete_many",
+                                focal.id,
+                                clips=",".join(cids) if cids else None,
+                                autos=",".join(aids) if aids else None,
+                            ),
+                            ctx=ctx,
+                        )
+                    elif len(cids) == 1:
+                        self.run_command(format_command("track.delete_clip", focal.id, clip_id=cids[0]), ctx=ctx)
+                    elif len(aids) == 1:
+                        self.run_command(format_command("track.delete_auto", focal.id, auto_id=aids[0]), ctx=ctx)
 
         @nb.render
         def _render(ctx: Any) -> Any:
@@ -5243,6 +5374,8 @@ class GessoStudioApp:
             self._render_mixer_editor(ctx, vw, vh, focal)
         elif focal.kind in ("decimal", "text"):
             self._render_value_editor(ctx, vw, vh, focal)
+        elif focal.kind == "curve":
+            self._render_curve_editor(ctx, vw, vh, focal)
         else:
             self._render_generic_node_editor(ctx, vw, vh, focal)
 
@@ -5717,6 +5850,229 @@ class GessoStudioApp:
                 sc.hit_region(f"crumb:{rn.id}", *rr, capture_drag=False, cursor="pointer")
                 y += 34.0
 
+    # --- Interactive GPU `curve` Kind Editor (`SPEC-028`) ---
+
+    @staticmethod
+    def _curve_domain(node: Node) -> tuple[float, float, float]:
+        """Return `(max_beat, v_min, v_max)` for displaying/editing a `curve` node."""
+        pts = list(node.payload.get("points") or ())
+        unit = str(node.payload.get("unit") or "").strip().lower()
+        max_b = max(4.0, max((float(pt.get("beat", 0.0)) for pt in pts), default=4.0))
+        if unit == "db":
+            v_min, v_max = -24.0, 6.0
+        elif unit == "pan":
+            v_min, v_max = -1.0, 1.0
+        elif unit in ("norm", "prob", "ratio"):
+            v_min, v_max = 0.0, 1.0
+        else:
+            vals = [float(pt.get("value", 0.0)) for pt in pts] or [0.0, 1.0]
+            v_min, v_max = min(vals) - 1.0, max(vals) + 1.0
+        for pt in pts:
+            v = float(pt.get("value", 0.0))
+            if v < v_min:
+                v_min = math.floor(v - 1.0)
+            if v > v_max:
+                v_max = math.ceil(v + 1.0)
+        if v_max <= v_min + 1e-4:
+            v_max = v_min + 1.0
+        return max_b, v_min, v_max
+
+    def _curve_local_to_bv(self, node: Node, lx: float, ly: float) -> tuple[float, float]:
+        _cx, _cy, cw, ch = self._curve_rect
+        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 26.0
+        plot_w = max(40.0, cw - pad_l - pad_r)
+        plot_h = max(40.0, ch - pad_t - pad_b)
+        max_b, v_min, v_max = self._curve_domain(node)
+        fx = max(0.0, min(1.0, (lx - pad_l) / plot_w))
+        fy = max(0.0, min(1.0, 1.0 - (ly - pad_t) / plot_h))
+        beat = round((fx * max_b) * 4.0) / 4.0
+        raw_v = v_min + fy * (v_max - v_min)
+        step_v = 0.5 if (v_max - v_min) > 4.0 else 0.05
+        val = round(raw_v / step_v) * step_v
+        return max(0.0, beat), round(val, 3)
+
+    def _curve_bv_to_local(self, node: Node, beat: float, value: float) -> tuple[float, float]:
+        _cx, _cy, cw, ch = self._curve_rect
+        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 26.0
+        plot_w = max(40.0, cw - pad_l - pad_r)
+        plot_h = max(40.0, ch - pad_t - pad_b)
+        max_b, v_min, v_max = self._curve_domain(node)
+        x = pad_l + (max(0.0, min(max_b, beat)) / max(0.01, max_b)) * plot_w
+        y = pad_t + (1.0 - (value - v_min) / max(1e-4, v_max - v_min)) * plot_h
+        return x, y
+
+    def _handle_curve_pointer_down(self, ctx: Any, lx: float, ly: float, btn: str) -> None:
+        focal = self._focal_node()
+        if focal is None or focal.kind != "curve" or not focal.is_editable:
+            return
+        pts = list(focal.payload.get("points") or ())
+        hit_idx: int | None = None
+        best_d = 12.0
+        for i, pt in enumerate(pts):
+            px_i, py_i = self._curve_bv_to_local(focal, float(pt.get("beat", 0.0)), float(pt.get("value", 0.0)))
+            d = math.hypot(lx - px_i, ly - py_i)
+            if d <= best_d:
+                best_d = d
+                hit_idx = i
+
+        if btn == "right":
+            if hit_idx is not None:
+                res = self.run_command(format_command("curve.delete_point", focal.id, idx=hit_idx), ctx=ctx)
+                if res.ok:
+                    self._curve_selected_pt = max(0, hit_idx - 1) if len(pts) > 1 else None
+            return
+
+        if btn != "left":
+            return
+
+        if hit_idx is not None:
+            self._curve_selected_pt = hit_idx
+            pt = pts[hit_idx]
+            self._curve_drag = {
+                "curve_id": focal.id,
+                "idx": hit_idx,
+                "last_b": float(pt.get("beat", 0.0)),
+                "last_v": float(pt.get("value", 0.0)),
+            }
+            return
+
+        # Left-click empty grid: add breakpoint!
+        beat, val = self._curve_local_to_bv(focal, lx, ly)
+        res = self.run_command(format_command("curve.add_point", focal.id, beat=beat, value=val), ctx=ctx, toast=False)
+        if res.ok:
+            new_idx = int(res.data.get("index", len(pts)))
+            self._curve_selected_pt = new_idx
+            self._curve_drag = {"curve_id": focal.id, "idx": new_idx, "last_b": beat, "last_v": val}
+
+    def _handle_curve_pointer_move(self, ctx: Any, lx: float, ly: float) -> None:
+        if not self._curve_drag:
+            return
+        cid = str(self._curve_drag["curve_id"])
+        if cid not in self.controller.graph:
+            return
+        cn = self.controller.graph.get(cid)
+        if cn.kind != "curve" or not cn.is_editable:
+            return
+        beat, val = self._curve_local_to_bv(cn, lx, ly)
+        if abs(beat - float(self._curve_drag["last_b"])) > 1e-4 or abs(val - float(self._curve_drag["last_v"])) > 1e-4:
+            idx = int(self._curve_drag["idx"])
+            res = self.run_command(format_command("curve.move_point", cid, idx=idx, beat=beat, value=val), ctx=ctx, toast=False)
+            if res.ok:
+                new_idx = int(res.data.get("index", idx))
+                self._curve_drag["idx"] = new_idx
+                self._curve_drag["last_b"] = beat
+                self._curve_drag["last_v"] = val
+                self._curve_selected_pt = new_idx
+
+    def _render_curve_editor(self, ctx: Any, vw: float, vh: float, node: Node) -> None:
+        """Interactive GPU Breakpoint Curve Editor (`SPEC-028`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        cx, cw = self._content_bounds(vw)
+
+        # Toolbar: Name + 6 1-click Presets + Point Interp / Del + Back to Track
+        sc.rounded_rect(
+            cx, 84, cw, 34, corner_radius=7,
+            fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        nb.button("btn_cv_back_track", "← Track", accent=C.from_hex(0x334155), rect=(cx + 6.0, 87.0, 66.0, 28.0))
+        nb.text_input("curve_rename", "", value=_display_name(node), placeholder="Curve name...", rect=(cx + 78.0, 87.0, 148.0, 28.0))
+        bx = cx + 232.0
+        short_lbls = {"fade_in": "Fade In", "fade_out": "Fade Out", "boost": "Boost", "duck": "Duck", "pan_lr": "Pan L→R", "pan_rl": "Pan R→L"}
+        for pkey, pspec in AUTOMATION_PRESETS.items():
+            pw_b = 68.0 if cw >= 980.0 else 58.0
+            if bx + pw_b < vw - 170.0:
+                nb.button(f"btn_cv_pre_{pkey}", short_lbls.get(pkey, str(pspec["label"])), accent=C.from_hex(0x4F46E5), rect=(bx, 87.0, pw_b, 28.0))
+                bx += pw_b + 4.0
+
+        pts = list(node.payload.get("points") or ())
+        sel_pt = pts[self._curve_selected_pt] if (self._curve_selected_pt is not None and 0 <= self._curve_selected_pt < len(pts)) else None
+        cur_interp = str(sel_pt.get("interp", "linear")).upper() if sel_pt is not None else "LIN"
+        nb.button("btn_cv_tog_interp", f"Mode: {cur_interp}", accent=C.from_hex(0x0284C7), rect=(vw - 166.0, 87.0, 84.0, 28.0))
+        nb.button("btn_cv_del_pt", "× Del Pt", accent=C.from_hex(0xDC2626 if len(pts) > 1 else 0x334155), rect=(vw - 78.0, 87.0, 66.0, 28.0))
+
+        # Main Breakpoint Canvas Card
+        gx, gy, gw = cx, 124.0, cw
+        gh = max(240.0, vh - gy - 62.0)
+        self._curve_rect = (gx, gy + 28.0, gw, gh - 28.0)
+        sc.rounded_rect(gx, gy, gw, gh, corner_radius=8, fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x334155))
+        sc.rounded_rect(gx, gy, gw, 28.0, corner_radius=0, fill=C.from_hex(0x111827))
+        unit = str(node.payload.get("unit") or "norm")
+        sel_txt = (
+            f" · Selected #{self._curve_selected_pt}: beat={float(sel_pt['beat']):g}, val={float(sel_pt['value']):g} {unit} ({cur_interp})"
+            if sel_pt is not None
+            else ""
+        )
+        sc.text(
+            gx + 12.0, gy + 7.0,
+            f"Curve Editor · {_display_name(node)} ({len(pts)} pts · {unit}){sel_txt} · Click=Add · Drag=Move · Right-Click=Delete",
+            font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0), max_width=gw - 24.0,
+        )
+
+        # Plot grid & axes
+        ccx, ccy, ccw, cch = self._curve_rect
+        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 26.0
+        plot_x = ccx + pad_l
+        plot_y = ccy + pad_t
+        plot_w = max(40.0, ccw - pad_l - pad_r)
+        plot_h = max(40.0, cch - pad_t - pad_b)
+        max_b, v_min, v_max = self._curve_domain(node)
+
+        sc.rounded_rect(plot_x, plot_y, plot_w, plot_h, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x1E293B))
+
+        # Horizontal value gridlines
+        n_rows = 6
+        for ri in range(n_rows + 1):
+            frac = ri / float(n_rows)
+            val = v_max - frac * (v_max - v_min)
+            yy = plot_y + frac * plot_h
+            is_zero = abs(val) < 0.05
+            sc.rounded_rect(plot_x, yy, plot_w, 1.4 if is_zero else 1.0, fill=C.from_hex(0x475569 if is_zero else 0x172033))
+            sc.text(ccx + 6.0, yy - 5.0, f"{val:+.1f}" if abs(v_max - v_min) <= 4.0 else f"{val:+.0f}", font_size=9.5, mono=True, color=C.from_hex(0xCBD5E1 if is_zero else 0x64748B))
+
+        # Vertical beat gridlines
+        n_beats_i = max(1, int(math.ceil(max_b)))
+        beat_step_g = 1 if n_beats_i <= 16 else (2 if n_beats_i <= 32 else 4)
+        for bi in range(0, n_beats_i + 1, beat_step_g):
+            xx = plot_x + (float(bi) / max(0.01, max_b)) * plot_w
+            sc.rounded_rect(xx, plot_y, 1.2 if bi % 4 == 0 else 1.0, plot_h, fill=C.from_hex(0x334155 if bi % 4 == 0 else 0x172033))
+            sc.text(xx - 4.0, plot_y + plot_h + 6.0, f"{bi}b", font_size=9.0, mono=True, color=C.from_hex(0x64748B))
+
+        # Curve polyline (honoring `linear` & `step`)
+        poly: list[tuple[float, float]] = []
+        screen_pts: list[tuple[float, float, int]] = []
+        for i, pt in enumerate(pts):
+            lx_p, ly_p = self._curve_bv_to_local(node, float(pt.get("beat", 0.0)), float(pt.get("value", 0.0)))
+            sx_p, sy_p = ccx + lx_p, ccy + ly_p
+            if i > 0 and str(pts[i - 1].get("interp", "linear")).lower() == "step":
+                poly.append((sx_p, poly[-1][1]))
+            poly.append((sx_p, sy_p))
+            screen_pts.append((sx_p, sy_p, i))
+        if len(poly) >= 2:
+            sc.polyline(poly, stroke_width=2.8, color=C.from_hex(0xA855F7))
+
+        # Breakpoint diamond handles
+        for sx_p, sy_p, i in screen_pts:
+            is_sel = i == self._curve_selected_pt
+            is_step = str(pts[i].get("interp", "linear")).lower() == "step"
+            r_pt = 7.0 if is_sel else 5.5
+            fill_c = 0x38BDF8 if is_sel else (0xF59E0B if is_step else 0xE9D5FF)
+            sc.polygon(
+                [(sx_p, sy_p - r_pt), (sx_p + r_pt, sy_p), (sx_p, sy_p + r_pt), (sx_p - r_pt, sy_p)],
+                fill=C.from_hex(fill_c),
+                stroke_width=1.6,
+                stroke_color=C.from_hex(0xF8FAFC),
+            )
+            if is_sel:
+                sc.text(
+                    sx_p + 10.0, sy_p - 12.0,
+                    f"({float(pts[i]['beat']):g}b, {float(pts[i]['value']):g})",
+                    font_size=9.5, mono=True, bold=True, color=C.from_hex(0x38BDF8),
+                )
+
+        sc.hit_region("curve_canvas", ccx, ccy, ccw, cch, capture_drag=True, cursor="crosshair")
+
     # --- Phrase Multi-Select & Track Arrangement Helpers (`SPEC-017` + `SPEC-018`) ---
 
     def _transpose_active_phrase_notes(self, ctx: Any, semitones: int) -> None:
@@ -5767,18 +6123,46 @@ class GessoStudioApp:
             self._waveform_cache[sha] = []
             return []
 
-    def _clip_duration_beats(self, clip: Mapping[str, Any]) -> float:
+    def _clip_timing_beats(self, clip: Mapping[str, Any]) -> tuple[float, float, float]:
+        """Return `(lead_in_beats, core_beats, tail_beats)` for a Track clip (`SPEC-027`)."""
         g = self.controller.graph
-        src_id = str(clip.get("source_node_id", ""))
+        src_id = str(clip.get("source_node_id") or clip.get("realization_id") or "")
+        bpm = self._get_bpm()
+        b_per_sec = max(30.0, bpm) / 60.0
         if src_id in g:
             src = g.get(src_id)
             if src.kind == "realization":
-                dur_s = float(src.payload.get("core_duration_sec") or src.payload.get("duration_sec") or 0.0)
-                if dur_s > 0.0:
-                    return max(1.0, dur_s * self._get_bpm() / 60.0)
+                total_s = float(src.payload.get("duration_sec") or src.payload.get("core_duration_sec") or 0.0)
+                lead_s = float(src.payload.get("lead_in_sec") or 0.0)
+                tail_s = float(src.payload.get("tail_sec") or 0.0)
+                trim_s = float(clip.get("trim_start_sec") or 0.0)
+                raw_te = clip.get("trim_end_sec")
+                if total_s > 0.0:
+                    eff_end = float(raw_te) if raw_te is not None else total_s
+                    eff_total = max(0.05, eff_end - trim_s)
+                    eff_lead = max(0.0, min(eff_total - 0.05, lead_s - trim_s))
+                    eff_tail = 0.0 if raw_te is not None else max(0.0, min(tail_s, eff_total - eff_lead - 0.05))
+                    core_s = max(0.05, eff_total - eff_lead - eff_tail)
+                    return eff_lead * b_per_sec, core_s * b_per_sec, eff_tail * b_per_sec
             elif src.kind == "track":
-                return max(4.0, float(src.payload.get("length_bars", 4.0)) * 4.0)
-        return 4.0
+                bpb = beats_per_bar(str(src.payload.get("time_sig") or "4/4"))
+                return 0.0, max(bpb, float(src.payload.get("length_bars", 4.0)) * bpb), 0.0
+        return 0.0, 4.0, 0.0
+
+    def _clip_duration_beats(self, clip: Mapping[str, Any]) -> float:
+        _lead_b, core_b, tail_b = self._clip_timing_beats(clip)
+        return max(0.5, core_b + tail_b)
+
+    def _clip_display_label(self, clip: Mapping[str, Any]) -> str:
+        """Resolve live display label for a Track clip (auto-tracks upstream renames with zero staleness)."""
+        g = self.controller.graph
+        src_id = str(clip.get("source_node_id") or clip.get("realization_id") or "")
+        raw_lbl = str(clip.get("label") or "").strip()
+        if src_id in g:
+            src = g.get(src_id)
+            if not raw_lbl or src.is_derived:
+                return _display_name(src)
+        return raw_lbl or src_id
 
     def _tr_total_beats(self, track: Node | None = None) -> float:
         tr = track if track is not None else self._active_track()
@@ -5853,8 +6237,175 @@ class GessoStudioApp:
         ratio = max(0.0, min(1.0, (lx - 2.0 - thumb_w * 0.5) / max_travel))
         self.tr_left_beat = ratio * max_left
 
+    def _track_collect_selected_payload(self, tr: Node) -> tuple[dict[str, Any] | None, float]:
+        """Serialize currently selected clips & automations relative to earliest `start_beat`; return `(payload, max_end_beat)`."""
+        g = self.controller.graph
+        sel_clips = [dict(cl) for cl in (tr.payload.get("clips") or ()) if str(cl.get("clip_id")) in self._tr_selected_clip_ids]
+        sel_autos = [dict(au) for au in (tr.payload.get("automations") or ()) if str(au.get("auto_id")) in self._tr_selected_auto_ids]
+        if not sel_clips and not sel_autos:
+            return None, 0.0
+        min_b = min(
+            [float(cl.get("start_beat", 0.0)) for cl in sel_clips]
+            + [float(au.get("start_beat", 0.0)) for au in sel_autos]
+        )
+        max_e = max(
+            [float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl) for cl in sel_clips]
+            + [float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)) for au in sel_autos]
+        )
+        clip_entries = [
+            {
+                "source_node_id": str(cl.get("source_node_id") or cl.get("realization_id") or ""),
+                "lane_id": str(cl.get("lane_id") or ""),
+                "rel_beat": round(float(cl.get("start_beat", 0.0)) - min_b, 4),
+                "channel": str(cl.get("channel") or ""),
+                "gain_db": float(cl.get("gain_db", 0.0)),
+                "trim_start_sec": float(cl.get("trim_start_sec", 0.0)),
+                **({"trim_end_sec": float(cl["trim_end_sec"])} if cl.get("trim_end_sec") is not None else {}),
+                "label": str(cl.get("label") or ""),
+            }
+            for cl in sel_clips
+        ]
+        auto_entries: list[dict[str, Any]] = []
+        for au in sel_autos:
+            cnid = str(au.get("curve_node_id") or "")
+            pts = list(g.get(cnid).payload.get("points") or ()) if (cnid in g and g.get(cnid).kind == "curve") else []
+            unit = str(g.get(cnid).payload.get("unit") or "") if (cnid in g and g.get(cnid).kind == "curve") else ""
+            auto_entries.append(
+                {
+                    "lane_id": str(au.get("lane_id") or ""),
+                    "rel_beat": round(float(au.get("start_beat", 0.0)) - min_b, 4),
+                    "channel": str(au.get("channel") or "master"),
+                    "param": str(au.get("param") or "gain_db"),
+                    "duration_beats": float(au.get("duration_beats", 4.0)),
+                    "label": str(au.get("label") or ""),
+                    "points": [{"beat": float(pt.get("beat", 0.0)), "value": float(pt.get("value", 0.0)), "interp": str(pt.get("interp", "linear"))} for pt in pts],
+                    "unit": unit,
+                }
+            )
+        return {"clips": clip_entries, "autos": auto_entries}, max_e
+
+    def _track_copy_selected(self, ctx: Any) -> None:
+        tr = self._active_track()
+        if tr is None:
+            return
+        payload, _ = self._track_collect_selected_payload(tr)
+        if not payload:
+            return
+        self._tr_clipboard = payload
+        cnt = len(payload["clips"]) + len(payload["autos"])
+        try:
+            ctx.toast(f"Copied {cnt} track item(s)")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _non_overlapping_paste_offset(tr: Node, payload: Mapping[str, Any], start_offset: float) -> float:
+        """Advance `start_offset` if any pasted automation would overlap an existing same-(channel,param) automation."""
+        autos_in = list(payload.get("autos") or ())
+        existing = list(tr.payload.get("automations") or ())
+        if not autos_in or not existing:
+            return start_offset
+        off = float(start_offset)
+        for _ in range(32):
+            bumped = False
+            for pa in autos_in:
+                ch = str(pa.get("channel") or "master").strip().lower()
+                pm = str(pa.get("param") or "gain_db").strip().lower()
+                s0 = off + float(pa.get("rel_beat", 0.0))
+                s1 = s0 + float(pa.get("duration_beats", 4.0))
+                for ex in existing:
+                    if str(ex.get("channel") or "").strip().lower() != ch or str(ex.get("param") or "").strip().lower() != pm:
+                        continue
+                    e0 = float(ex.get("start_beat", 0.0))
+                    e1 = e0 + float(ex.get("duration_beats", 4.0))
+                    if s0 < e1 - 1e-6 and s1 > e0 + 1e-6:
+                        off = math.ceil(e1 - float(pa.get("rel_beat", 0.0)))
+                        bumped = True
+                        break
+                if bumped:
+                    break
+            if not bumped:
+                break
+        return max(0.0, off)
+
+    def _track_paste_clipboard(self, ctx: Any, *, offset_beat: float | None = None) -> None:
+        tr = self._active_track()
+        if tr is None or not tr.is_editable or not self._tr_clipboard:
+            return
+        if offset_beat is None:
+            _p, sel_end = self._track_collect_selected_payload(tr)
+            if sel_end > 0.0:
+                offset_beat = math.ceil(sel_end)
+            else:
+                all_ends = [float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl) for cl in (tr.payload.get("clips") or ())]
+                all_ends += [float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)) for au in (tr.payload.get("automations") or ())]
+                offset_beat = math.ceil(max(all_ends)) if all_ends else 0.0
+        offset_beat = self._non_overlapping_paste_offset(tr, self._tr_clipboard, float(offset_beat))
+        res = self.run_command(
+            format_command("track.paste_items", tr.id, items_json=json.dumps(self._tr_clipboard), offset_beat=offset_beat),
+            ctx=ctx,
+        )
+        if res.ok:
+            self._tr_selected_clip_ids = set(str(x) for x in (res.data.get("clip_ids") or ()))
+            self._tr_selected_auto_ids = set(str(x) for x in (res.data.get("auto_ids") or ()))
+
+    def _track_duplicate_selected(self, ctx: Any) -> None:
+        tr = self._active_track()
+        if tr is None or not tr.is_editable:
+            return
+        payload, max_e = self._track_collect_selected_payload(tr)
+        if not payload:
+            return
+        safe_off = self._non_overlapping_paste_offset(tr, payload, max_e)
+        res = self.run_command(
+            format_command("track.paste_items", tr.id, items_json=json.dumps(payload), offset_beat=safe_off),
+            ctx=ctx,
+        )
+        if res.ok:
+            self._tr_selected_clip_ids = set(str(x) for x in (res.data.get("clip_ids") or ()))
+            self._tr_selected_auto_ids = set(str(x) for x in (res.data.get("auto_ids") or ()))
+
+    def _update_track_marquee_selection(self) -> None:
+        m = self._tr_marquee
+        tr = self._active_track()
+        if m is None or tr is None:
+            return
+        lanes = list(tr.payload.get("lanes") or [])
+        if not lanes:
+            return
+        lane_h = self._tr_lane_h(tr)
+        x0, x1 = min(m["x0"], m["x1"]), max(m["x0"], m["x1"])
+        y0, y1 = min(m["y0"], m["y1"]), max(m["y0"], m["y1"])
+        b0 = self.tr_left_beat + (x0 - TR_LANE_W) / max(10.0, self.tr_px_per_beat)
+        b1 = self.tr_left_beat + (x1 - TR_LANE_W) / max(10.0, self.tr_px_per_beat)
+        lane_idx_map = {str(ln["lane_id"]): i for i, ln in enumerate(lanes)}
+        sel_c: set[str] = set()
+        sel_a: set[str] = set()
+        for cl in tr.payload.get("clips") or ():
+            li = lane_idx_map.get(str(cl.get("lane_id")), -1)
+            if li < 0:
+                continue
+            ly0 = li * lane_h - self.tr_scroll_y
+            ly1 = ly0 + lane_h
+            sb = float(cl.get("start_beat", 0.0))
+            lead_b, core_b, tail_b = self._clip_timing_beats(cl)
+            if (sb + core_b + tail_b) >= b0 and (sb - lead_b) <= b1 and ly1 >= y0 and ly0 <= y1:
+                sel_c.add(str(cl["clip_id"]))
+        for au in tr.payload.get("automations") or ():
+            li = lane_idx_map.get(str(au.get("lane_id")), -1)
+            if li < 0:
+                continue
+            ly0 = li * lane_h - self.tr_scroll_y
+            ly1 = ly0 + lane_h
+            sb = float(au.get("start_beat", 0.0))
+            db = float(au.get("duration_beats", 4.0))
+            if (sb + db) >= b0 and sb <= b1 and ly1 >= y0 and ly0 <= y1:
+                sel_a.add(str(au["auto_id"]))
+        self._tr_selected_clip_ids = sel_c
+        self._tr_selected_auto_ids = sel_a
+
     def _handle_track_pointer_down(
-        self, ctx: Any, lx: float, ly: float, btn: str, sx: float, sy: float
+        self, ctx: Any, lx: float, ly: float, btn: str, sx: float, sy: float, *, shift_held: bool = False
     ) -> None:
         tr = self._active_track()
         if tr is None:
@@ -5885,42 +6436,99 @@ class GessoStudioApp:
             if str(cl.get("lane_id")) != lane_id:
                 continue
             sb = float(cl.get("start_beat", 0.0))
-            db = self._clip_duration_beats(cl)
-            if sb <= beat <= sb + db:
+            lead_b, core_b, tail_b = self._clip_timing_beats(cl)
+            if sb - lead_b <= beat <= sb + core_b + tail_b:
                 cid = str(cl.get("clip_id"))
-                self._tr_selected_clip_id = cid
                 self._tr_selected_lane_id = lane_id
+                if shift_held and btn == "left":
+                    if cid in self._tr_selected_clip_ids:
+                        self._tr_selected_clip_ids.discard(cid)
+                    else:
+                        self._tr_selected_clip_ids.add(cid)
+                    return
+                if cid not in self._tr_selected_clip_ids:
+                    self._tr_selected_clip_ids = {cid}
+                    self._tr_selected_auto_ids.clear()
                 if btn == "right":
                     src_id = str(cl.get("source_node_id", ""))
                     self.open_context_menu(src_id if src_id in self.controller.graph else tr.id, sx, sy)
                 elif btn == "left" and tr.is_editable:
-                    self._tr_drag = {
-                        "clip_id": cid,
-                        "orig_beat": sb,
-                        "start_beat": beat,
-                        "last_beat": sb,
-                        "last_lane": lane_id,
-                    }
+                    total_sel = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)
+                    if total_sel > 1:
+                        self._tr_drag = {
+                            "kind": "move_group",
+                            "clips": sorted(self._tr_selected_clip_ids),
+                            "autos": sorted(self._tr_selected_auto_ids),
+                            "start_beat": beat,
+                            "start_lane_idx": lane_idx,
+                            "applied_db": 0.0,
+                            "applied_dl": 0,
+                        }
+                    else:
+                        self._tr_drag = {
+                            "kind": "clip",
+                            "clip_id": cid,
+                            "orig_beat": sb,
+                            "start_beat": beat,
+                            "last_beat": sb,
+                            "last_lane": lane_id,
+                        }
                 return
 
-        # Hit-test automation blocks on this lane
+        # Hit-test automation blocks on this lane (supports dragging across beats AND across lanes — `WRK-033`!)
         for au in reversed(list(tr.payload.get("automations") or ())):
             if str(au.get("lane_id")) != lane_id:
                 continue
             sb = float(au.get("start_beat", 0.0))
             db = float(au.get("duration_beats", 4.0))
             if sb <= beat <= sb + db:
-                self._tr_selected_auto_id = str(au.get("auto_id"))
-                self._tr_selected_clip_id = None
+                aid = str(au.get("auto_id"))
                 self._tr_selected_lane_id = lane_id
+                if shift_held and btn == "left":
+                    if aid in self._tr_selected_auto_ids:
+                        self._tr_selected_auto_ids.discard(aid)
+                    else:
+                        self._tr_selected_auto_ids.add(aid)
+                    return
+                if aid not in self._tr_selected_auto_ids:
+                    self._tr_selected_auto_ids = {aid}
+                    self._tr_selected_clip_ids.clear()
                 if btn == "right":
                     cnid = str(au.get("curve_node_id", ""))
                     self.open_context_menu(cnid if cnid in self.controller.graph else tr.id, sx, sy)
+                elif btn == "left" and tr.is_editable:
+                    total_sel = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)
+                    if total_sel > 1:
+                        self._tr_drag = {
+                            "kind": "move_group",
+                            "clips": sorted(self._tr_selected_clip_ids),
+                            "autos": sorted(self._tr_selected_auto_ids),
+                            "start_beat": beat,
+                            "start_lane_idx": lane_idx,
+                            "applied_db": 0.0,
+                            "applied_dl": 0,
+                        }
+                    else:
+                        self._tr_drag = {
+                            "kind": "auto",
+                            "auto_id": aid,
+                            "orig_beat": sb,
+                            "start_beat": beat,
+                            "last_beat": sb,
+                            "last_lane": lane_id,
+                        }
                 return
 
+        # Shift+Drag on empty grid starts Track marquee multi-selection box!
+        if btn == "left" and shift_held:
+            self._tr_marquee = {"x0": lx, "y0": ly, "x1": lx, "y1": ly}
+            self._tr_selected_clip_ids.clear()
+            self._tr_selected_auto_ids.clear()
+            return
+
         self._tr_selected_lane_id = lane_id
-        self._tr_selected_clip_id = None
-        self._tr_selected_auto_id = None
+        self._tr_selected_clip_ids.clear()
+        self._tr_selected_auto_ids.clear()
         if btn == "right":
             self.open_context_menu(tr.id, sx, sy)
 
@@ -5933,7 +6541,8 @@ class GessoStudioApp:
             return
         lane_h = self._tr_lane_h(tr)
         lane_idx = max(0, min(len(lanes) - 1, int((max(0.0, ly) + self.tr_scroll_y) // lane_h)))
-        if self._tr_drag.get("kind") == "lane":
+        kind = str(self._tr_drag.get("kind") or "clip")
+        if kind == "lane":
             if lane_idx != int(self._tr_drag["last_idx"]):
                 self._tr_drag["last_idx"] = lane_idx
                 self.run_command(
@@ -5942,18 +6551,50 @@ class GessoStudioApp:
                     toast=False,
                 )
             return
-        new_lane = str(lanes[lane_idx]["lane_id"])
         beat = max(0.0, self.tr_left_beat + (lx - TR_LANE_W) / max(10.0, self.tr_px_per_beat))
+        if kind == "move_group":
+            raw_db = round((beat - float(self._tr_drag["start_beat"])) * 2.0) / 2.0
+            raw_dl = lane_idx - int(self._tr_drag["start_lane_idx"])
+            step_db = raw_db - float(self._tr_drag["applied_db"])
+            step_dl = raw_dl - int(self._tr_drag["applied_dl"])
+            if abs(step_db) > 1e-6 or step_dl != 0:
+                res = self.run_command(
+                    format_command(
+                        "track.move_many",
+                        tr.id,
+                        clips=",".join(self._tr_drag["clips"]) if self._tr_drag["clips"] else None,
+                        autos=",".join(self._tr_drag["autos"]) if self._tr_drag["autos"] else None,
+                        dbeat=step_db,
+                        dlane=step_dl,
+                    ),
+                    ctx=ctx,
+                    toast=False,
+                )
+                if res.ok:
+                    self._tr_drag["applied_db"] = raw_db
+                    self._tr_drag["applied_dl"] = raw_dl
+            return
+        new_lane = str(lanes[lane_idx]["lane_id"])
         delta_b = beat - float(self._tr_drag["start_beat"])
         new_beat = max(0.0, round((float(self._tr_drag["orig_beat"]) + delta_b) * 2.0) / 2.0)
         if abs(new_beat - float(self._tr_drag["last_beat"])) > 1e-6 or new_lane != str(self._tr_drag["last_lane"]):
-            self._tr_drag["last_beat"] = new_beat
-            self._tr_drag["last_lane"] = new_lane
-            self.run_command(
-                format_command("track.move_clip", tr.id, clip_id=self._tr_drag["clip_id"], beat=new_beat, lane=new_lane),
-                ctx=ctx,
-                toast=False,
-            )
+            if kind == "auto":
+                res = self.run_command(
+                    format_command("track.move_auto", tr.id, auto_id=self._tr_drag["auto_id"], beat=new_beat, lane=new_lane),
+                    ctx=ctx,
+                    toast=False,
+                )
+                if res.ok:
+                    self._tr_drag["last_beat"] = new_beat
+                    self._tr_drag["last_lane"] = new_lane
+            else:
+                self._tr_drag["last_beat"] = new_beat
+                self._tr_drag["last_lane"] = new_lane
+                self.run_command(
+                    format_command("track.move_clip", tr.id, clip_id=self._tr_drag["clip_id"], beat=new_beat, lane=new_lane),
+                    ctx=ctx,
+                    toast=False,
+                )
 
     def _render_track_editor(self, ctx: Any, vw: float, vh: float, track: Node) -> None:
         """GPU Multi-Lane Track Arrangement Timeline (`SPEC-017`)."""
@@ -6001,16 +6642,20 @@ class GessoStudioApp:
         if not self._tr_clip_src_id or not any(k == self._tr_clip_src_id for k, _ in src_opts):
             self._tr_clip_src_id = self.selected_realization_id if (self.selected_realization_id and any(k == self.selected_realization_id for k, _ in src_opts)) else src_opts[-1][0]
 
-        render_r = (vw - 102.0, 87.0, 90.0, 28.0)
-        play_tr_r = (render_r[0] - 86.0, 87.0, 80.0, 28.0)
-        auto_r = (play_tr_r[0] - 64.0, 87.0, 58.0, 28.0)
-        place_r = (auto_r[0] - 68.0, 87.0, 62.0, 28.0)
-        src_w = max(116.0, min(184.0, place_r[0] - bx - 10.0))
-        src_r = (place_r[0] - src_w - 6.0, 87.0, src_w, 28.0)
+        render_r = (vw - 96.0, 87.0, 84.0, 28.0)
+        play_tr_r = (render_r[0] - 80.0, 87.0, 74.0, 28.0)
+        auto_r = (play_tr_r[0] - 60.0, 87.0, 54.0, 28.0)
+        pre_w = 88.0 if compact else 98.0
+        pre_r = (auto_r[0] - pre_w - 4.0, 87.0, pre_w, 28.0)
+        place_r = (pre_r[0] - 62.0, 87.0, 56.0, 28.0)
+        src_w = max(92.0, min(156.0, place_r[0] - bx - 8.0))
+        src_r = (place_r[0] - src_w - 5.0, 87.0, src_w, 28.0)
         nb.dropdown("track_clip_src_sel", "", src_opts, value=self._tr_clip_src_id, rect=src_r)
+        pre_opts = [(k, str(v["label"])) for k, v in AUTOMATION_PRESETS.items()]
+        nb.dropdown("tr_auto_preset_sel", "", pre_opts, value=self._tr_auto_preset, rect=pre_r)
         for wid, lbl, acc, rect in [
             ("btn_tr_add_clip", "+ Clip", 0x0284C7, place_r),
-            ("btn_tr_add_auto", "+ Fade", 0x818CF8, auto_r),
+            ("btn_tr_add_auto", "+ Auto", 0x818CF8, auto_r),
             ("btn_play_track", "■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Track", 0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E, play_tr_r),
             ("btn_tr_render", "✦ Render", 0xA855F7, render_r),
         ]:
@@ -6174,26 +6819,33 @@ class GessoStudioApp:
                     fill=C.from_hex(0xA855F7 if is_mid_change else 0x334155),
                 )
 
-        # Draw clips
+        # Draw clips (with distinct translucent Lead-In `esihäntä` and Tail `häntä` regions + boundary markers!)
         palette = [0x0284C7, 0x059669, 0x7C3AED, 0xD97706, 0x0EA5E9]
         wf_col = C(240, 249, 255, 115)
+        wf_tail_col = C(226, 232, 240, 62)
         for idx, cl in enumerate(clips):
             lid = str(cl.get("lane_id", ""))
             if lid not in lane_y_map:
                 continue
             ly = lane_y_map[lid]
             sb = float(cl.get("start_beat", 0.0))
-            db = self._clip_duration_beats(cl)
-            cx0 = grid_x + (sb - self.tr_left_beat) * self.tr_px_per_beat
-            cw0 = max(24.0, db * self.tr_px_per_beat)
-            if cx0 + cw0 < grid_x or cx0 > grid_right:
+            lead_b, core_b, tail_b = self._clip_timing_beats(cl)
+            db = core_b + tail_b
+            cx_core = grid_x + (sb - self.tr_left_beat) * self.tr_px_per_beat
+            cw_lead = lead_b * self.tr_px_per_beat
+            cw_core = max(18.0, core_b * self.tr_px_per_beat)
+            cw_tail = tail_b * self.tr_px_per_beat
+            cx_lead = cx_core - cw_lead
+            cx_core_end = cx_core + cw_core
+            cx_tail_end = cx_core_end + cw_tail
+            if cx_tail_end < grid_x or cx_lead > grid_right:
                 continue
-            src_id = str(cl.get("source_node_id", ""))
+            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
             q_st = self.render_node_status(src_id) if src_id else None
             q_pos = self.render_queue_position(src_id) if q_st == "queued" else -1
             is_pending = src_id in g and g.get(src_id).kind == "realization" and bool(g.get(src_id).payload.get("pending"))
             stale = src_id in g and g.is_stale(src_id)
-            is_sel = str(cl.get("clip_id")) == self._tr_selected_clip_id
+            is_sel = str(cl.get("clip_id")) in self._tr_selected_clip_ids
             if q_st == "rendering":
                 col, bdr_col = 0x6D28D9, 0xE9D5FF
             elif q_st == "queued":
@@ -6205,52 +6857,89 @@ class GessoStudioApp:
             else:
                 col, bdr_col = palette[idx % len(palette)], 0x7DD3FC
             ch0 = max(24.0, lane_h - 18.0)
+
+            # 1) Translucent Lead-In ("esihäntä") before musical downbeat `sb`
+            if cw_lead >= 2.0:
+                sc.rounded_rect(
+                    cx_lead, ly + 11.0, cw_lead + 3.0, max(16.0, ch0 - 6.0), corner_radius=4.0,
+                    fill=C(13, 148, 136, 78),
+                    border_width=1.0,
+                    border_color=C.from_hex(0x2DD4BF),
+                )
+
+            # 2) Translucent Tail ("häntä") after musical core end
+            if cw_tail >= 2.0:
+                sc.rounded_rect(
+                    cx_core_end - 3.0, ly + 11.0, cw_tail + 3.0, max(16.0, ch0 - 6.0), corner_radius=4.0,
+                    fill=C(100, 116, 139, 76),
+                    border_width=1.0,
+                    border_color=C.from_hex(0xF59E0B),
+                )
+
+            # 3) Solid Musical Core Body `[cx_core, cx_core_end]`
             sc.rounded_rect(
-                cx0, ly + 8.0, cw0, ch0, corner_radius=6.0,
+                cx_core, ly + 8.0, cw_core, ch0, corner_radius=6.0,
                 fill=C.from_hex(col),
                 border_width=2.0 if (is_sel or q_st) else 1.0,
                 border_color=C.from_hex(0xF8FAFC if is_sel else bdr_col),
             )
-            # Peak waveform silhouette inside clip (`SPEC-018` + viewport bar culling `BUG-029`)
-            if src_id in g and g.get(src_id).kind == "realization" and cw0 >= 48.0:
+
+            # Peak waveform silhouette across full audio span (`[cx_lead, cx_tail_end]`), dimmed in lead-in & tail!
+            full_w = max(1.0, cx_tail_end - cx_lead)
+            if src_id in g and g.get(src_id).kind == "realization" and full_w >= 48.0:
                 sha = str(g.get(src_id).payload.get("audio_sha256", ""))
                 peaks = self._get_clip_peaks(sha)
                 if peaks:
-                    n_bars = min(len(peaks), max(8, int((cw0 - 12.0) // 6.0)))
-                    bar_step = (cw0 - 12.0) / max(1, n_bars)
+                    n_bars = min(len(peaks), max(8, int((full_w - 8.0) // 6.0)))
+                    bar_step = (full_w - 8.0) / max(1, n_bars)
                     bar_w = max(1.5, bar_step - 1.5)
                     wf_top = ly + 32.0
                     wf_h = max(10.0, ch0 - 30.0)
                     wf_mid = wf_top + wf_h * 0.5
-                    base_x = cx0 + 6.0
+                    base_x = cx_lead + 4.0
                     bi_start = max(0, int(math.floor((grid_x - base_x) / max(1e-6, bar_step))))
                     bi_end = min(n_bars, int(math.ceil((grid_right - base_x) / max(1e-6, bar_step))) + 1)
                     n_peaks = len(peaks)
                     for bi in range(bi_start, bi_end):
+                        bx_p = base_x + bi * bar_step
+                        in_core = cx_core <= bx_p <= cx_core_end
                         pk = peaks[(bi * n_peaks) // n_bars]
                         bh = max(2.0, wf_h * 0.85 * pk)
                         sc.rounded_rect(
-                            base_x + bi * bar_step,
+                            bx_p,
                             wf_mid - bh * 0.5,
                             bar_w,
                             bh,
-                            fill=wf_col,
+                            fill=wf_col if in_core else wf_tail_col,
                         )
-            cl_lbl = str(cl.get("label") or src_id)
-            if len(cl_lbl) > max(6, int(cw0 // 7)):
-                cl_lbl = cl_lbl[: max(5, int(cw0 // 7) - 1)] + "…"
-            sc.text(cx0 + 7.0, ly + 12.0, cl_lbl, font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC))
-            if cw0 >= 58.0:
+
+            # 4) Crisp vertical boundary markers for Lead-In downbeat & Tail start!
+            if cw_lead >= 2.0 and grid_x <= cx_core <= grid_right:
+                sc.rounded_rect(cx_core - 1.0, ly + 6.0, 2.0, ch0 + 4.0, fill=C.from_hex(0x2DD4BF))
+                if cw_lead >= 26.0:
+                    lead_s_disp = lead_b * 60.0 / max(30.0, self._get_bpm())
+                    sc.text(cx_lead + 4.0, ly + 14.0, f"-{lead_s_disp:.1f}s", font_size=8.5, mono=True, color=C.from_hex(0x99F6E4))
+            if cw_tail >= 2.0 and grid_x <= cx_core_end <= grid_right:
+                sc.rounded_rect(cx_core_end - 1.0, ly + 6.0, 2.0, ch0 + 4.0, fill=C.from_hex(0xFBBF24))
+                if cw_tail >= 30.0:
+                    tail_s_disp = tail_b * 60.0 / max(30.0, self._get_bpm())
+                    sc.text(cx_core_end + 4.0, ly + 14.0, f"+{tail_s_disp:.1f}s", font_size=8.5, mono=True, color=C.from_hex(0xFDE68A))
+
+            cl_lbl = self._clip_display_label(cl)
+            if len(cl_lbl) > max(6, int(cw_core // 7)):
+                cl_lbl = cl_lbl[: max(5, int(cw_core // 7) - 1)] + "…"
+            sc.text(cx_core + 7.0, ly + 12.0, cl_lbl, font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC))
+            if cw_core >= 58.0:
                 sub_t = (
                     "◌ RENDERING..."
                     if q_st == "rendering"
                     else (
                         f"↻ QUEUED #{q_pos}"
                         if q_st == "queued"
-                        else ("○ EMPTY" if is_pending else f"{db:.1f}b · {cl.get('channel', '')}")
+                        else ("○ EMPTY" if is_pending else f"{core_b:.1f}b · {cl.get('channel', '')}")
                     )
                 )
-                sc.text(cx0 + 7.0, ly + 26.0, sub_t, font_size=9.0, mono=True, color=C.from_hex(0xE0F2FE))
+                sc.text(cx_core + 7.0, ly + 26.0, sub_t, font_size=9.0, mono=True, color=C.from_hex(0xE0F2FE))
 
         # Draw automation blocks with sloped ramp preview & selection state (`SPEC-018`)
         for au in autos:
@@ -6265,7 +6954,7 @@ class GessoStudioApp:
             if ax0 + aw0 < grid_x or ax0 > grid_right:
                 continue
             ah0 = max(24.0, lane_h - 18.0)
-            is_sel_au = str(au.get("auto_id")) == self._tr_selected_auto_id
+            is_sel_au = str(au.get("auto_id")) in self._tr_selected_auto_ids
             sc.rounded_rect(
                 ax0, ly + 8.0, aw0, ah0, corner_radius=5.0,
                 fill=C(49, 24, 89, 220),
@@ -6273,23 +6962,43 @@ class GessoStudioApp:
                 border_color=C.from_hex(0xF8FAFC if is_sel_au else 0xA855F7),
             )
             sc.text(ax0 + 6.0, ly + 12.0, str(au.get("label") or f"{au.get('channel')}.{au.get('param')}")[:20], font_size=9.5, mono=True, bold=True, color=C.from_hex(0xE9D5FF))
-            # Render sloped ramp silhouette from curve points
+            # Render real multi-breakpoint automation curve polyline inside block (`SPEC-028`)
             cnid = str(au.get("curve_node_id") or "")
-            pts = list(g.get(cnid).payload.get("points") or ()) if (cnid in g and g.get(cnid).kind == "curve") else []
-            v0 = float(pts[0].get("value", -12.0)) if pts else -12.0
-            v1 = float(pts[-1].get("value", 0.0)) if len(pts) >= 2 else v0
-            lo_v, hi_v = min(v0, v1), max(v0, v1)
-            span_v = max(1e-4, hi_v - lo_v)
-            n_seg = 10
-            seg_w = max(2.0, (aw0 - 12.0) / n_seg)
-            ramp_top = ly + 28.0
-            ramp_h = max(8.0, ah0 - 26.0)
-            for si in range(n_seg):
-                t = (si + 0.5) / n_seg
-                val = v0 + (v1 - v0) * t
-                frac = 0.5 if abs(hi_v - lo_v) < 1e-4 else (val - lo_v) / span_v
-                bh = max(2.0, ramp_h * (0.15 + 0.85 * frac))
-                sc.rounded_rect(ax0 + 6.0 + si * seg_w, ramp_top + ramp_h - bh, max(1.5, seg_w - 1.5), bh, fill=C(192, 132, 252, 180))
+            pts = sorted(
+                list(g.get(cnid).payload.get("points") or ()) if (cnid in g and g.get(cnid).kind == "curve") else [],
+                key=lambda pt: float(pt.get("beat", 0.0)),
+            )
+            ramp_top = ly + 26.0
+            ramp_h = max(10.0, ah0 - 24.0)
+            if pts:
+                vals = [float(pt.get("value", 0.0)) for pt in pts]
+                lo_v, hi_v = min(vals), max(vals)
+                if abs(hi_v - lo_v) < 1e-4:
+                    lo_v, hi_v = lo_v - 1.0, hi_v + 1.0
+                span_v = hi_v - lo_v
+                c_dur = max(0.01, float(db))
+                poly_pts: list[tuple[float, float]] = []
+                for pi, pt in enumerate(pts):
+                    pb = max(0.0, min(c_dur, float(pt.get("beat", 0.0))))
+                    pv = float(pt.get("value", 0.0))
+                    px_p = ax0 + 6.0 + (pb / c_dur) * max(4.0, aw0 - 12.0)
+                    py_p = ramp_top + ramp_h * (1.0 - (pv - lo_v) / span_v)
+                    if pi > 0 and str(pts[pi - 1].get("interp", "linear")).lower() == "step":
+                        poly_pts.append((px_p, poly_pts[-1][1]))
+                    poly_pts.append((px_p, py_p))
+                if len(poly_pts) >= 2:
+                    sc.polyline(poly_pts, stroke_width=2.0, color=C.from_hex(0xD8B4FE))
+                for px_p, py_p in poly_pts:
+                    sc.rounded_rect(px_p - 2.0, py_p - 2.0, 4.0, 4.0, corner_radius=2.0, fill=C.from_hex(0xF5D0FE))
+        if self._tr_marquee is not None:
+            mx0 = tx + min(self._tr_marquee["x0"], self._tr_marquee["x1"])
+            my0 = view_top + min(self._tr_marquee["y0"], self._tr_marquee["y1"])
+            mw0 = abs(self._tr_marquee["x1"] - self._tr_marquee["x0"])
+            mh0 = abs(self._tr_marquee["y1"] - self._tr_marquee["y0"])
+            sc.rounded_rect(
+                mx0, my0, max(2.0, mw0), max(2.0, mh0), corner_radius=3.0,
+                fill=C(56, 189, 248, 48), border_width=1.2, border_color=C.from_hex(0x38BDF8),
+            )
         sc.pop_clip()
         sc.pop_clip()
 
@@ -6346,6 +7055,20 @@ class GessoStudioApp:
                 lx_b += bw_b + 4.0
             sc.rounded_rect(lx_b + 2.0, bar_y + 5.0, 1.0, 22.0, fill=C.from_hex(0x334155))
             lx_b += 10.0
+
+        sel_count = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)
+        if track.is_editable and (sel_count > 0 or self._tr_clipboard):
+            for wid, lbl, acc, bw_c, enabled_c in [
+                ("btn_tr_copy", "Copy", 0x334155, 44.0, sel_count > 0),
+                ("btn_tr_paste", "Paste", 0x0284C7, 46.0, self._tr_clipboard is not None),
+                ("btn_tr_dup", "Dup", 0x4F46E5, 38.0, sel_count > 0),
+            ]:
+                if enabled_c and lx_b + bw_c < tx + tw - 190.0:
+                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=(lx_b, bar_y + 3.0, bw_c, 26.0))
+                    lx_b += bw_c + 4.0
+        if self._tr_selected_auto_id and lx_b + 86.0 < tx + tw - 110.0:
+            nb.button("btn_tr_edit_curve", "✎ Curve", accent=C.from_hex(0x7C3AED), rect=(lx_b, bar_y + 3.0, 74.0, 26.0))
+            lx_b += 78.0
 
         take_rem_w = (tx + tw - 110.0) - lx_b
         if self.selected_realization_id and self.selected_realization_id in g:

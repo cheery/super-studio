@@ -2,6 +2,25 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 030: Ship `WRK-031` Label Propagation & Clip Tails (`SPEC-027`), `WRK-028` Automation Presets & GPU Curve Editor (`SPEC-028`), and `WRK-033` Track Multi-Select, Copy/Paste & Cross-Lane Auto Drag (`SPEC-029`)
+
+### Decisions
+
+- **DEC-041**: Propagate upstream `rename_node()` changes topologically to unnamed & auto-named derived nodes inside `core/graph.py` (without changing `content_hash` or triggering staleness, preserving explicit custom user names in 1 atomic Undo step) and resolve live Track clip display labels + distinct translucent `lead_in_sec` (`-X.Xs` + cyan downbeat bar) and `tail_sec` (`+X.Xs` + amber core-end bar) regions in `ui/gesso_app.py` (`specs/027-label-propagation-and-clip-tails.md`).
+  - **Why:** Keeps derived takes, transposed phrases, FX clips, and placed Track clips immediately in sync with upstream renames while preserving zero false staleness, and makes pickup/reverb tails visually explicit on the arrangement grid.
+  - **Rejected:** Mutating `track.payload["clips"][i]["label"]` on every upstream phrase rename (would falsely mark arranged mixes stale) or hiding tails inside one uniform clip box.
+  - **Reversibility:** High (zero schema break; `lead_in_sec`/`tail_sec` already canonical on `realization`).
+- **DEC-042**: Ship 6 one-click `AUTOMATION_PRESETS` (`Fade In`, `Fade Out`, `Boost`, `Duck / Dip`, `Pan L→R`, `Pan R→L`) + a dedicated interactive GPU `curve` Kind Editor (`specs/028-automation-presets-and-curve-editor.md`), paired with Track multi-select (`Shift+Click`, `Shift+Drag` marquee, `Ctrl+A`), group drag, `Copy`/`Paste`/`Dup` (cloning independent `curve` nodes and auto-advancing past automation overlaps), and cross-lane automation dragging (`specs/029-track-multiselect-copy-paste-and-auto-drag.md`).
+  - **Why:** Combines the instant 1-click musical ergonomics of the legacy HTML presets with full interactive breakpoint precision and multi-clip/multi-automation arranging.
+  - **Rejected:** Keeping automation locked to a single `-12→0 dB` fade or sharing one `curve` node across pasted automation blocks (which would cause edits on one copy to unexpectedly alter the original).
+  - **Reversibility:** High (pure `CommandBus` + UI layer over canonical `curve` and `track` nodes).
+
+### Kaizen
+
+- **Learned:** (1) Checking `audio.render.*` vs `render.*` command prefixes in `core/graph.py` immediately caught that `StudioRunner` names audio renders `audio.render.<engine_id>`. (2) Auto-advancing `offset_beat` past conflicting same-`(channel, param)` automations on `Ctrl+D`/`Ctrl+V` prevents frustrating `OverlappingAutomationError` failures during rapid multi-item arranging while preserving strict overlap validation on explicit `track.move_auto`.
+- **Mistakes & mechanism:** Visual PNG inspection of `/tmp/curve_editor_spec028.png` caught slightly clipped preset button labels at `56 px` (`Fade Ou`, `Duck / D`) -> widened preset buttons to `68 px` with crisp short labels and re-verified zero clipping across both `/tmp/curve_editor_spec028.png` and `/tmp/track_spec029_multiselect.png`; full `pytest -q tests` (`172 passed, 9 skipped`) + `tools/gate.py` 7/7 green.
+- **Next:** Ready to commit `WRK-031` + `WRK-028` + `WRK-033`, or pull `WRK-029` (Live MIDI Controller Input) / `WRK-030` (Expanded Gestate WASM Cartridge Library) next!
+
 ## 2026-12-21 — Session 029: Ship `WRK-032` Composable Stackable Note Shells ("Nuottikuoret") & Lead-In/Tail-Out Note Slides (`SPEC-026`)
 
 ### Decisions
@@ -149,18 +168,3 @@
 - **Learned:** Reading `engine/native/studio_audio_slots.c` lines 302–313 before wiring live automation avoided a double-gain mistake (`auto_gain` multiplies `ch->smooth_gain` and `auto_pan` adds to `ch->smooth_pan`), letting live automation curves and live console faders compose naturally on the very first run.
 - **Mistakes & mechanism:** None in this slice — all 4 `SPEC-018` headless tests passed on the first run (`4.47 s`), including real C PCM RMS verification (`late_rms > early_rms * 6.0`), and golden PNGs (`track_ergonomics.png`, `mixer_ergonomics.png`) confirmed zero clipping or overlap across all 4 FX cards and Send bars.
 - **Next:** Live Wayland dogfooding of multi-note Phrase editing, live Track automation + waveforms, and Mixer Sends / multi-knob FX / `⬇ Export WAV` on `/tmp/super-studio-gesso-test`!
-
-## 2026-12-21 — Session 020: Ship `WRK-021` GPU Track Arrangement Timeline (`▤ Track`), Mixer Console + Bottom FX Rack (`⊞ Mixer`), Live Multi-Track Gestate Playback & Playhead Guard (`BUG-026`)
-
-### Decisions
-
-- **DEC-028**: Implement the remaining two Revolver chambers — **`▤ Track` Arrangement Timeline** (`_render_track_editor`) and **`⊞ Mixer` Console + Bottom Horizontal FX Rack** (`_render_mixer_editor`, unified across `mix_board`, `mix_channel`, and `fx_chain` focal kinds) — directly inside `ui/gesso_app.py` and `ui/commands.py` (`specs/017-track-timeline-and-mixer-editors.md`), wired to Gestate `LiveAudioEngine` for zero-GIL multi-track playback and `< 10 ms` live fader/pan/mute/solo control writes.
-  - **Why:** Completes the full Compose → Voice/Clone → Render → Arrange → Mix & FX workflow natively inside the Revolver-First Gesso UI with zero browser/DOM code, while preserving universal right-click `NodeContextMenu` on clips, automation curves, channels, gain/pan decimal nodes, and FX chains.
-  - **Rejected:** Leaving Track/Mixer in the legacy HTML UI or splitting `mix_channel`/`fx_chain` into separate dead-end pages that hide the surrounding console context.
-  - **Reversibility:** High (every gesture executes through typed `track.*`/`mixer.*`/`fx.*` `CommandBus` verbs over existing `StudioApp` primitives).
-
-### Kaizen
-
-- **Learned:** Scoping transport and render overlays strictly by `focal.kind` (`BUG-026`: Piano Roll playhead only on `phrase`, Track playhead only on `track`, live VU meters only on Mixer) prevents overlay leakage across Revolver rotations cleanly.
-- **Mistakes & mechanism:** Initially wrote `"muted"` instead of canonical `"mute"` (matching `core/kinds.py:_normalize_mix_channel`) in `mixer.toggle_mute` -> caught immediately by the `ProvenanceGraph.load_json()` round-trip assertion in `test_spec017_example_3`, fixed across `ui/commands.py` and `ui/gesso_app.py`, visually verified `track_editor.png` and `mixer_editor.png`, and confirmed `63 passed` + `tools/gate.py` 7/7 green.
-- **Next:** Live Wayland dogfooding of the full 5-chamber Revolver DAW (`Phrase` → `Voice` → `Take` → `Track` → `Mixer + FX Rack`) on `/tmp/super-studio-gesso-test`, commit `WRK-021`, then tackle Composer Phrase Ergonomics (`WRK-015`: multi-select, copy/paste, octave transpose, chord palette) or next-gen audio features!

@@ -139,9 +139,91 @@ class ProvenanceGraph:
         self._ensure_read_cache()
         return self._owners_index.get(node_id, ())
 
+    @staticmethod
+    def _node_display_name(node: Node) -> str:
+        if node.name:
+            return node.name
+        if node.label:
+            return node.label
+        if isinstance(node.payload, dict) and node.payload.get("name"):
+            return str(node.payload["name"])
+        return node.id
+
+    def _compute_derived_auto_label(self, node: Node, *, old_root_disp: str = "", new_root_disp: str = "") -> str | None:
+        """Compute canonical auto-generated display label for a derived node (`SPEC-027`)."""
+        if not isinstance(node.origin, Derivation):
+            return None
+        orig = node.origin
+        cmd = orig.command
+        inp = orig.inputs
+        params = orig.params
+
+        def _first_disp(key: str) -> str | None:
+            ids = inp.get(key)
+            if not ids:
+                return None
+            nid = ids[0]
+            if nid not in self._nodes:
+                return None
+            return self._node_display_name(self._nodes[nid])
+
+        if cmd.startswith("audio.render.") or cmd.startswith("render."):
+            v_disp = _first_disp("voice")
+            p_disp = _first_disp("phrase")
+            if v_disp and p_disp:
+                return f"{v_disp} ({p_disp})"
+        elif cmd == "phrase.transpose":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                semi = int(params.get("semitones", 0))
+                sign = "+" if semi >= 0 else ""
+                return f"{s_disp} ({sign}{semi}st)"
+        elif cmd == "decimal.transform":
+            s_disp = _first_disp("value")
+            if s_disp:
+                op = str(params.get("op", "scale")).lower()
+                if op == "scale" and "factor" in params:
+                    return f"{s_disp} (×{params['factor']})"
+                if op == "offset" and "delta" in params:
+                    d_s = str(params["delta"])
+                    sign = "" if d_s.startswith("-") else "+"
+                    return f"{s_disp} ({sign}{d_s})"
+        elif cmd == "arrangement.render":
+            t_disp = _first_disp("track")
+            m_disp = _first_disp("mixer") or "Dry"
+            if t_disp:
+                return f"{t_disp} × {m_disp}"
+        elif cmd == "track.bounce":
+            t_disp = _first_disp("track")
+            if t_disp:
+                return f"Bounce: {t_disp}"
+        elif cmd == "fx.apply":
+            s_disp = _first_disp("source")
+            if s_disp:
+                return f"FX: {s_disp}"
+        elif cmd == "mix.bounce":
+            b_disp = _first_disp("board")
+            if b_disp:
+                return f"Mix: {b_disp}"
+        elif cmd == "phrase.repeat":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                times = int(params.get("times", 2))
+                return f"{s_disp} ×{times}"
+        elif cmd in ("phrase.arpeggiate", "phrase.harmonize", "phrase.humanize"):
+            if old_root_disp and new_root_disp:
+                cur = node.label or node.name
+                if cur.startswith(old_root_disp + " "):
+                    return new_root_disp + cur[len(old_root_disp) :]
+                if cur.startswith(old_root_disp + " ("):
+                    return new_root_disp + cur[len(old_root_disp) :]
+        return None
+
     def rename_node(self, node_id: str, new_name: str) -> Node:
         """Set or clear a node's documentation `name` (never changing `id` or `content_hash`).
 
+        Automatically propagates updated auto-generated labels to unnamed/auto-named downstream
+        derived nodes in topological order while preserving explicit custom user names (`SPEC-027`).
         Clearing `name` to `""` makes a node private/unnamed, which is rejected with
         `NodeInUseError` if multiple owners currently share it.
         """
@@ -154,6 +236,19 @@ class ProvenanceGraph:
                 f"Cannot clear name on shared node `{node_id}` (`{existing.name}`): "
                 f"referenced by {len(self.owner_ids(node_id))} owners."
             )
+
+        old_disp = self._node_display_name(existing)
+        ds_ids = self.downstream(node_id)
+        # Snapshot old auto-labels BEFORE applying the rename so we can detect auto-named vs custom-named nodes
+        old_auto_by_id: dict[str, str] = {}
+        for did in ds_ids:
+            dn = self._nodes.get(did)
+            if dn is not None and isinstance(dn.origin, Derivation):
+                oa = self._compute_derived_auto_label(dn)
+                if oa is not None:
+                    old_auto_by_id[did] = oa
+
+        new_label = cleaned if (cleaned and (not existing.label or existing.label == old_disp)) else existing.label
         renamed = Node(
             id=existing.id,
             kind=existing.kind,
@@ -161,11 +256,47 @@ class ProvenanceGraph:
             content_hash=existing.content_hash,
             origin=existing.origin,
             name=cleaned,
-            label=existing.label,
+            label=new_label,
             metadata=deepcopy(existing.metadata),
         )
         self._push_undo()
         self._nodes[node_id] = renamed
+
+        # Propagate auto-generated labels downstream in topological order (zero content_hash/staleness churn!)
+        new_disp = self._node_display_name(renamed)
+        for did in ds_ids:
+            dn = self._nodes.get(did)
+            if dn is None or not isinstance(dn.origin, Derivation):
+                continue
+            new_auto = self._compute_derived_auto_label(dn, old_root_disp=old_disp, new_root_disp=new_disp)
+            if not new_auto:
+                continue
+            old_auto = old_auto_by_id.get(did)
+            # Preserve explicit custom user names; update unnamed derived nodes & auto-named derived nodes
+            if not dn.name:
+                if dn.label != new_auto:
+                    self._nodes[did] = Node(
+                        id=dn.id,
+                        kind=dn.kind,
+                        payload=deepcopy(dn.payload),
+                        content_hash=dn.content_hash,
+                        origin=dn.origin,
+                        name="",
+                        label=new_auto,
+                        metadata=deepcopy(dn.metadata),
+                    )
+            elif old_auto and dn.name == old_auto:
+                if dn.name != new_auto or dn.label != new_auto:
+                    self._nodes[did] = Node(
+                        id=dn.id,
+                        kind=dn.kind,
+                        payload=deepcopy(dn.payload),
+                        content_hash=dn.content_hash,
+                        origin=dn.origin,
+                        name=new_auto,
+                        label=new_auto,
+                        metadata=deepcopy(dn.metadata),
+                    )
         return renamed
 
     # ------------------------------------------------------------------

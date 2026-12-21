@@ -43,6 +43,45 @@ FX_MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
     "limiter": {"type": "limiter", "enabled": True, "ceiling_db": -1.0},
 }
 
+AUTOMATION_PRESETS: dict[str, dict[str, Any]] = {
+    "fade_in": {
+        "label": "Fade In",
+        "param": "gain_db",
+        "unit": "dB",
+        "points": [(0.0, -18.0), (1.0, 0.0)],
+    },
+    "fade_out": {
+        "label": "Fade Out",
+        "param": "gain_db",
+        "unit": "dB",
+        "points": [(0.0, 0.0), (1.0, -18.0)],
+    },
+    "boost": {
+        "label": "Boost",
+        "param": "gain_db",
+        "unit": "dB",
+        "points": [(0.0, 0.0), (0.25, 3.0), (0.75, 3.0), (1.0, 0.0)],
+    },
+    "duck": {
+        "label": "Duck / Dip",
+        "param": "gain_db",
+        "unit": "dB",
+        "points": [(0.0, 0.0), (0.20, -6.0), (0.80, -6.0), (1.0, 0.0)],
+    },
+    "pan_lr": {
+        "label": "Pan L→R",
+        "param": "pan",
+        "unit": "pan",
+        "points": [(0.0, -0.8), (1.0, 0.8)],
+    },
+    "pan_rl": {
+        "label": "Pan R→L",
+        "param": "pan",
+        "unit": "pan",
+        "points": [(0.0, 0.8), (1.0, -0.8)],
+    },
+}
+
 
 def _parse_indices(raw: str) -> list[int]:
     out: list[int] = []
@@ -1622,7 +1661,7 @@ class CommandBus:
                 "lane_id": lane_id,
                 "start_beat": start_beat,
                 "channel": channel,
-                "label": kw.get("label") or src.name or src.label or src_id,
+                "label": kw.get("label", ""),
             })
             tp["clips"] = clips
             res = c.update_node(tid, {"payload": tp})
@@ -1643,14 +1682,239 @@ class CommandBus:
             if "beat" in kw:
                 target["start_beat"] = max(0.0, float(kw["beat"]))
             if "lane" in kw:
+                old_ch = str(target.get("channel") or "")
                 target["lane_id"] = kw["lane"]
                 lane_obj = next((ln for ln in (tp.get("lanes") or []) if ln.get("lane_id") == kw["lane"]), None)
                 if lane_obj and lane_obj.get("default_channel"):
-                    target["channel"] = str(lane_obj["default_channel"])
+                    new_ch = str(lane_obj["default_channel"])
+                    target["channel"] = new_ch
+                    cur_lbl = str(target.get("label") or "")
+                    if old_ch and new_ch != old_ch:
+                        if cur_lbl.startswith(old_ch + " · "):
+                            target["label"] = new_ch + cur_lbl[len(old_ch) :]
+                        elif cur_lbl.startswith(old_ch + "."):
+                            target["label"] = new_ch + cur_lbl[len(old_ch) :]
             tp["clips"] = clips
             res = c.update_node(tid, {"payload": tp})
             canon = format_command("track.move_clip", tid, clip_id=cid, beat=target.get("start_beat"), lane=target.get("lane_id"))
             return f"Moved clip {cid} -> beat {float(target['start_beat']):g}", res, True, canon
+
+        if v == "track.move_auto":
+            if len(args) < 1 or "auto_id" not in kw:
+                raise ValueError("Usage: track.move_auto <track_id> auto_id=<id> [beat=<f>] [lane=<lane_id>]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            tp = tr.payload_copy()
+            aid = kw["auto_id"]
+            autos = [dict(a) for a in (tp.get("automations") or [])]
+            target = next((a for a in autos if a.get("auto_id") == aid), None)
+            if target is None:
+                raise LookupError(f"Automation `{aid}` not found on track `{tid}`")
+            if "beat" in kw:
+                target["start_beat"] = max(0.0, float(kw["beat"]))
+            if "lane" in kw:
+                old_ch = str(target.get("channel") or "")
+                target["lane_id"] = kw["lane"]
+                lane_obj = next((ln for ln in (tp.get("lanes") or []) if ln.get("lane_id") == kw["lane"]), None)
+                if lane_obj and lane_obj.get("default_channel"):
+                    new_ch = str(lane_obj["default_channel"])
+                    target["channel"] = new_ch
+                    cur_lbl = str(target.get("label") or "")
+                    if old_ch and new_ch != old_ch:
+                        if cur_lbl.startswith(old_ch + " · "):
+                            target["label"] = new_ch + cur_lbl[len(old_ch) :]
+                        elif cur_lbl.startswith(old_ch + "."):
+                            target["label"] = new_ch + cur_lbl[len(old_ch) :]
+            tp["automations"] = autos
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.move_auto", tid, auto_id=aid, beat=target.get("start_beat"), lane=target.get("lane_id"))
+            return f"Moved auto {aid} -> beat {float(target['start_beat']):g} ({target.get('channel')})", res, True, canon
+
+        if v == "track.move_many":
+            if len(args) < 1:
+                raise ValueError("Usage: track.move_many <track_id> [clips=c1,c2] [autos=a1,a2] dbeat=<f> [dlane=<int>]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            cids = {s.strip() for s in kw.get("clips", "").split(",") if s.strip()}
+            aids = {s.strip() for s in kw.get("autos", "").split(",") if s.strip()}
+            if not cids and not aids:
+                raise ValueError("No clip or automation IDs specified")
+            dbeat = float(kw.get("dbeat", "0"))
+            dlane = int(kw.get("dlane", "0"))
+            tp = tr.payload_copy()
+            lanes = list(tp.get("lanes") or [])
+            lane_order = [str(ln["lane_id"]) for ln in lanes]
+            lane_ch = {str(ln["lane_id"]): str(ln.get("default_channel") or "") for ln in lanes}
+            clips = [dict(cl) for cl in (tp.get("clips") or [])]
+            autos = [dict(a) for a in (tp.get("automations") or [])]
+
+            sel_beats: list[float] = []
+            for cl in clips:
+                if cl.get("clip_id") in cids:
+                    sel_beats.append(float(cl.get("start_beat", 0.0)))
+            for au in autos:
+                if au.get("auto_id") in aids:
+                    sel_beats.append(float(au.get("start_beat", 0.0)))
+            if not sel_beats:
+                raise LookupError("No matching items found to move")
+            eff_db = max(-min(sel_beats), dbeat)
+
+            def _shift_lane(cur_lid: str) -> tuple[str, str]:
+                if not lane_order or dlane == 0 or cur_lid not in lane_order:
+                    return cur_lid, lane_ch.get(cur_lid, "")
+                ni = max(0, min(len(lane_order) - 1, lane_order.index(cur_lid) + dlane))
+                nl = lane_order[ni]
+                return nl, lane_ch.get(nl, "")
+
+            for cl in clips:
+                if cl.get("clip_id") in cids:
+                    cl["start_beat"] = max(0.0, round((float(cl.get("start_beat", 0.0)) + eff_db) * 4.0) / 4.0)
+                    nl, nch = _shift_lane(str(cl.get("lane_id", "")))
+                    cl["lane_id"] = nl
+                    if dlane != 0 and nch:
+                        cl["channel"] = nch
+            for au in autos:
+                if au.get("auto_id") in aids:
+                    au["start_beat"] = max(0.0, round((float(au.get("start_beat", 0.0)) + eff_db) * 4.0) / 4.0)
+                    nl, nch = _shift_lane(str(au.get("lane_id", "")))
+                    au["lane_id"] = nl
+                    if dlane != 0 and nch:
+                        au["channel"] = nch
+            tp["clips"] = clips
+            tp["automations"] = autos
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command(
+                "track.move_many",
+                tid,
+                clips=",".join(sorted(cids)) if cids else None,
+                autos=",".join(sorted(aids)) if aids else None,
+                dbeat=eff_db,
+                dlane=dlane,
+            )
+            return f"Moved {len(cids) + len(aids)} item(s)", res, True, canon
+
+        if v == "track.delete_many":
+            if len(args) < 1:
+                raise ValueError("Usage: track.delete_many <track_id> [clips=c1,c2] [autos=a1,a2]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            cids = {s.strip() for s in kw.get("clips", "").split(",") if s.strip()}
+            aids = {s.strip() for s in kw.get("autos", "").split(",") if s.strip()}
+            if not cids and not aids:
+                raise ValueError("No clip or automation IDs specified")
+            tp = tr.payload_copy()
+            before_c = list(tp.get("clips") or [])
+            before_a = list(tp.get("automations") or [])
+            after_c = [cl for cl in before_c if cl.get("clip_id") not in cids]
+            after_a = [au for au in before_a if au.get("auto_id") not in aids]
+            removed = (len(before_c) - len(after_c)) + (len(before_a) - len(after_a))
+            if removed == 0:
+                raise LookupError("No matching clips/automations found to delete")
+            tp["clips"] = after_c
+            tp["automations"] = after_a
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command(
+                "track.delete_many",
+                tid,
+                clips=",".join(sorted(cids)) if cids else None,
+                autos=",".join(sorted(aids)) if aids else None,
+            )
+            return f"Deleted {removed} item(s)", res, True, canon
+
+        if v == "track.paste_items":
+            if len(args) < 1 or "items_json" not in kw:
+                raise ValueError("Usage: track.paste_items <track_id> items_json=<json> [offset_beat=0]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            raw_items = json.loads(kw["items_json"])
+            if not isinstance(raw_items, dict):
+                raise ValueError("items_json must be a JSON object with `clips` and/or `autos`")
+            offset_b = max(0.0, float(kw.get("offset_beat", "0")))
+            tp = tr.payload_copy()
+            lanes = list(tp.get("lanes") or [])
+            default_lane = str(lanes[0]["lane_id"]) if lanes else "lane_1"
+            clips = [dict(cl) for cl in (tp.get("clips") or [])]
+            autos = [dict(a) for a in (tp.get("automations") or [])]
+
+            new_cids: list[str] = []
+            for cl in raw_items.get("clips") or ():
+                src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+                if not src_id or src_id not in g:
+                    continue
+                cid_new = f"clip_{len(clips) + 1}_{src_id[-4:]}"
+                while any(x.get("clip_id") == cid_new for x in clips):
+                    cid_new += "x"
+                lid = str(cl.get("lane_id") or default_lane)
+                sb = max(0.0, round((offset_b + float(cl.get("rel_beat", 0.0))) * 4.0) / 4.0)
+                clips.append(
+                    {
+                        "clip_id": cid_new,
+                        "source_node_id": src_id,
+                        "lane_id": lid,
+                        "start_beat": sb,
+                        "channel": str(cl.get("channel") or "piano"),
+                        "gain_db": cl.get("gain_db", 0),
+                        "trim_start_sec": cl.get("trim_start_sec", 0),
+                        **({"trim_end_sec": cl["trim_end_sec"]} if cl.get("trim_end_sec") is not None else {}),
+                        "label": str(cl.get("label") or ""),
+                    }
+                )
+                new_cids.append(cid_new)
+
+            new_aids: list[str] = []
+            created_curves: list[str] = []
+            for au in raw_items.get("autos") or ():
+                pts = list(au.get("points") or [{"beat": 0, "value": -12}, {"beat": 4, "value": 0}])
+                param = str(au.get("param") or "gain_db")
+                unit = str(au.get("unit") or ("dB" if param == "gain_db" else "pan"))
+                cv_lbl = str(au.get("label") or f"{au.get('channel', 'master')}.{param}")
+                cv_res = c.create_node(
+                    {
+                        "kind": "curve",
+                        "name": "",
+                        "label": cv_lbl,
+                        "payload": {"points": pts, "target_param": param, "interpolation": "linear", "unit": unit},
+                    }
+                )
+                new_cv_id = str(cv_res["node"]["id"])
+                created_curves.append(new_cv_id)
+                aid_new = f"auto_{len(autos) + 1}_{new_cv_id[-4:]}"
+                while any(x.get("auto_id") == aid_new for x in autos):
+                    aid_new += "x"
+                sb = max(0.0, round((offset_b + float(au.get("rel_beat", 0.0))) * 4.0) / 4.0)
+                autos.append(
+                    {
+                        "auto_id": aid_new,
+                        "curve_node_id": new_cv_id,
+                        "lane_id": str(au.get("lane_id") or default_lane),
+                        "channel": str(au.get("channel") or "master"),
+                        "param": param,
+                        "start_beat": sb,
+                        "duration_beats": float(au.get("duration_beats", 4.0)),
+                        "label": cv_lbl,
+                    }
+                )
+                new_aids.append(aid_new)
+
+            tp["clips"] = clips
+            tp["automations"] = autos
+            try:
+                res = c.update_node(tid, {"payload": tp})
+            except Exception:
+                for cvid in created_curves:
+                    if cvid in g:
+                        c.delete_node(cvid)
+                raise
+            canon = format_command("track.paste_items", tid, items_json=kw["items_json"], offset_beat=offset_b)
+            return f"Pasted {len(new_cids)} clip(s) & {len(new_aids)} auto(s)", {"clip_ids": new_cids, "auto_ids": new_aids, **res}, True, canon
 
         if v == "track.delete_clip":
             if len(args) < 1 or "clip_id" not in kw:
@@ -1691,6 +1955,147 @@ class CommandBus:
             res = c.command_add_automation(body)
             canon = format_command("track.add_auto", tid, channel=channel, param=param, beat=beat, dur=dur, **{"from": v0, "to": v1})
             return f"Added {channel}.{param} automation @ beat {beat:g}", res, True, canon
+
+        if v == "track.add_auto_preset":
+            if len(args) < 1 or "preset" not in kw:
+                raise ValueError(
+                    f"Usage: track.add_auto_preset <track_id> preset={'|'.join(AUTOMATION_PRESETS)} [lane=...] [beat=0] [dur=4] [channel=...]"
+                )
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            pkey = str(kw["preset"]).strip().lower()
+            if pkey not in AUTOMATION_PRESETS:
+                raise ValueError(f"Unknown automation preset `{pkey}` (valid: {', '.join(AUTOMATION_PRESETS)})")
+            spec = AUTOMATION_PRESETS[pkey]
+            lanes = list(tr.payload.get("lanes") or [])
+            lane_id = kw.get("lane") or (lanes[0]["lane_id"] if lanes else "lane_1")
+            lane_obj = next((ln for ln in lanes if ln.get("lane_id") == lane_id), None)
+            channel = kw.get("channel") or (str(lane_obj.get("default_channel", "")) if lane_obj else "") or "master"
+            beat = max(0.0, float(kw.get("beat", "0")))
+            dur = max(0.5, float(kw.get("dur", "4")))
+            pts = [{"beat": round(f * dur, 4), "value": val, "interp": "linear"} for f, val in spec["points"]]
+            body = {
+                "track_id": tid,
+                "lane_id": lane_id,
+                "channel": channel,
+                "param": spec["param"],
+                "start_beat": beat,
+                "duration_beats": dur,
+                "points": pts,
+                "label": f"{channel} · {spec['label']}",
+            }
+            res = c.command_add_automation(body)
+            autos_now = res.get("track", {}).get("payload", {}).get("automations") or []
+            auto_id_out = str(autos_now[-1]["auto_id"]) if autos_now else ""
+            curve_id_out = str(res.get("curve", {}).get("id", ""))
+            canon = format_command("track.add_auto_preset", tid, preset=pkey, lane=lane_id, beat=beat, dur=dur, channel=channel)
+            return f"Added {spec['label']} on {channel} @ beat {beat:g}", {"auto_id": auto_id_out, "curve_id": curve_id_out, **res}, True, canon
+
+        if v == "curve.add_point":
+            if len(args) < 1 or "beat" not in kw or "value" not in kw:
+                raise ValueError("Usage: curve.add_point <curve_id> beat=<f> value=<f> [interp=linear|step]")
+            cid = self._resolve_node_ref(args[0])
+            cn = g.get(cid)
+            if cn.kind != "curve":
+                raise TypeError(f"Expected `curve` node, got `{cn.kind}` ({cid})")
+            beat = max(0.0, round(float(kw["beat"]), 4))
+            val = round(float(kw["value"]), 4)
+            interp = str(kw.get("interp", "linear")).strip().lower()
+            if interp not in ("linear", "step"):
+                raise ValueError(f"interp must be 'linear' or 'step', got {interp!r}")
+            cp = cn.payload_copy()
+            pts = [dict(pt) for pt in (cp.get("points") or [])]
+            pts.append({"beat": beat, "value": val, "interp": interp})
+            pts.sort(key=lambda x: float(x["beat"]))
+            new_idx = next((i for i, pt in enumerate(pts) if abs(float(pt["beat"]) - beat) < 1e-4 and abs(float(pt["value"]) - val) < 1e-4), len(pts) - 1)
+            cp["points"] = pts
+            res = c.update_node(cid, {"payload": cp})
+            canon = format_command("curve.add_point", cid, beat=beat, value=val, interp=interp)
+            return f"Added curve point ({beat:g}, {val:g})", {"index": new_idx, **res}, True, canon
+
+        if v == "curve.move_point":
+            if len(args) < 1 or "idx" not in kw:
+                raise ValueError("Usage: curve.move_point <curve_id> idx=<i> [beat=<f>] [value=<f>]")
+            cid = self._resolve_node_ref(args[0])
+            cn = g.get(cid)
+            if cn.kind != "curve":
+                raise TypeError(f"Expected `curve` node, got `{cn.kind}` ({cid})")
+            idx = int(kw["idx"])
+            cp = cn.payload_copy()
+            pts = [dict(pt) for pt in (cp.get("points") or [])]
+            if not (0 <= idx < len(pts)):
+                raise IndexError(f"Curve point index {idx} out of range (0..{len(pts) - 1})")
+            if "beat" in kw:
+                pts[idx]["beat"] = max(0.0, round(float(kw["beat"]), 4))
+            if "value" in kw:
+                pts[idx]["value"] = round(float(kw["value"]), 4)
+            target_pt = pts[idx]
+            pts.sort(key=lambda x: float(x["beat"]))
+            new_idx = pts.index(target_pt)
+            cp["points"] = pts
+            res = c.update_node(cid, {"payload": cp})
+            canon = format_command("curve.move_point", cid, idx=idx, beat=target_pt["beat"], value=target_pt["value"])
+            return f"Moved point #{idx} -> ({float(target_pt['beat']):g}, {float(target_pt['value']):g})", {"index": new_idx, **res}, True, canon
+
+        if v == "curve.delete_point":
+            if len(args) < 1 or "idx" not in kw:
+                raise ValueError("Usage: curve.delete_point <curve_id> idx=<i>")
+            cid = self._resolve_node_ref(args[0])
+            cn = g.get(cid)
+            if cn.kind != "curve":
+                raise TypeError(f"Expected `curve` node, got `{cn.kind}` ({cid})")
+            idx = int(kw["idx"])
+            cp = cn.payload_copy()
+            pts = [dict(pt) for pt in (cp.get("points") or [])]
+            if len(pts) <= 1:
+                raise ValueError("Cannot delete the last remaining curve breakpoint")
+            if not (0 <= idx < len(pts)):
+                raise IndexError(f"Curve point index {idx} out of range")
+            pts.pop(idx)
+            cp["points"] = pts
+            res = c.update_node(cid, {"payload": cp})
+            return f"Deleted curve point #{idx}", res, True, format_command("curve.delete_point", cid, idx=idx)
+
+        if v == "curve.toggle_interp":
+            if len(args) < 1 or "idx" not in kw:
+                raise ValueError("Usage: curve.toggle_interp <curve_id> idx=<i>")
+            cid = self._resolve_node_ref(args[0])
+            cn = g.get(cid)
+            if cn.kind != "curve":
+                raise TypeError(f"Expected `curve` node, got `{cn.kind}` ({cid})")
+            idx = int(kw["idx"])
+            cp = cn.payload_copy()
+            pts = [dict(pt) for pt in (cp.get("points") or [])]
+            if not (0 <= idx < len(pts)):
+                raise IndexError(f"Curve point index {idx} out of range")
+            cur_i = str(pts[idx].get("interp", "linear")).lower()
+            nxt_i = "step" if cur_i == "linear" else "linear"
+            pts[idx]["interp"] = nxt_i
+            cp["points"] = pts
+            res = c.update_node(cid, {"payload": cp})
+            return f"Point #{idx} interp = {nxt_i}", res, True, format_command("curve.toggle_interp", cid, idx=idx)
+
+        if v == "curve.apply_preset":
+            if len(args) < 1 or "preset" not in kw:
+                raise ValueError(f"Usage: curve.apply_preset <curve_id> preset={'|'.join(AUTOMATION_PRESETS)} [dur=...]")
+            cid = self._resolve_node_ref(args[0])
+            cn = g.get(cid)
+            if cn.kind != "curve":
+                raise TypeError(f"Expected `curve` node, got `{cn.kind}` ({cid})")
+            pkey = str(kw["preset"]).strip().lower()
+            if pkey not in AUTOMATION_PRESETS:
+                raise ValueError(f"Unknown automation preset `{pkey}` (valid: {', '.join(AUTOMATION_PRESETS)})")
+            spec = AUTOMATION_PRESETS[pkey]
+            cp = cn.payload_copy()
+            cur_pts = list(cp.get("points") or [])
+            default_dur = max((float(pt.get("beat", 0.0)) for pt in cur_pts), default=4.0)
+            dur = max(0.5, float(kw["dur"])) if "dur" in kw else max(1.0, default_dur)
+            cp["points"] = [{"beat": round(f * dur, 4), "value": val, "interp": "linear"} for f, val in spec["points"]]
+            cp["unit"] = spec["unit"]
+            res = c.update_node(cid, {"payload": cp})
+            return f"Applied `{spec['label']}` preset to {cid}", res, True, format_command("curve.apply_preset", cid, preset=pkey, dur=dur)
 
         if v == "track.render":
             if len(args) < 1:

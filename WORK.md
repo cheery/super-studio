@@ -4,17 +4,9 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-032` Composable Stackable Note Shells & Lead-In/Tail-Out Note Slides complete!)*
+*(Queue open — `WRK-031`, `WRK-028`, and `WRK-033` all complete!)*
 
 ## Next (Ordered Roadmap)
-
-### WRK-031: Derived Node Label Propagation on Upstream Rename & Track Clip Lead-In/Tail Markers
-- **Because:** Renaming a source `phrase`, `voice`, or `track` currently leaves downstream auto-labeled derived nodes (e.g., takes labeled `"Voice (Phrase)"`, derived phrases) showing stale old names, and clips on the Track Timeline do not visually indicate where their `lead_in_sec` (esihäntä) and `tail_sec` (häntä) start and end relative to the clip's core musical body.
-- **Postcondition:** Renaming a node propagates updated auto-generated labels onto unnamed downstream derived nodes (preserving any explicit user-given `name`) with full Undo/Redo, and Track Timeline clip rendering draws distinct translucent lead-in (`lead_in_sec`) and tail (`tail_sec`) regions with crisp core-boundary vertical markers (`core_start`/`core_end`), verified by unit + headless UI tests, visual PNG inspection, and `tools/gate.py` 7/7 green.
-
-### WRK-028: Interactive `curve` Automation & Gesture Curve Editor + 1-Click Automation Presets
-- **Because:** `curve` nodes currently only support a single fixed `+ Fade` or raw CLI commands, missing both the beloved HTML-UI 1-click automation presets (`Fade In`, `Fade Out`, `Boost`, `Duck / Dip`, `Pan Sweep L→R`, `Pan Sweep R→L`) and direct hand-editing of breakpoints for Track automation and `GestureController v1` / WASM synth / future SVS v3 expression curves (`amplitude`, `brightness`, `noisiness`).
-- **Postcondition:** 1-click Automation Preset picker (`Fade In -18→0 dB`, `Fade Out 0→-18 dB`, `Boost 0→+3→0 dB`, `Duck/Dip 0→-6→0 dB`, `Pan L→R`, `Pan R→L` + beat/len controls) in Track Editor PLUS a dedicated interactive GPU `curve` Kind Editor (click-add/drag/right-click-delete breakpoints, `linear`/`step` toggle, value/beat readouts, zoom) backed by typed `curve.*` `CommandBus` verbs, verified by headless UI tests, visual PNG inspection, and `tools/gate.py` 7/7 green.
 
 ### WRK-029: Live MIDI Controller Input & Recording into Canonical `phrase` Nodes
 - **Because:** Entering expressive melodies, chords, and drum grooves by mouse click alone is slower than playing a physical MIDI keyboard/pad controller, and live MIDI capture also establishes the input pipeline for `WRK-012` (Streaming MIDI-to-Score Partituuri Transcriber).
@@ -37,6 +29,21 @@
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ## Done
+
+### WRK-033: Track Timeline Multi-Select, Copy/Paste/Duplicate & Cross-Lane Automation Drag (`SPEC-029`)
+- **Because:** Arranging multi-section songs on the Track Timeline previously supported only single-clip drag, lacked multi-selection and Copy/Paste/Duplicate, and did not allow dragging automation blocks across beats or lanes.
+- **Spec:** `specs/029-track-multiselect-copy-paste-and-auto-drag.md`
+- **Postcondition:** Shipped `track.{move_auto,move_many,delete_many,paste_items}` in `ui/commands.py` (cloning fresh independent `curve` nodes for pasted automations and retargeting `channel` + label prefix on cross-lane drag), plus Shift+Click / Shift+Drag marquee multi-selection, multi-item group drag, `Ctrl+A`/`Ctrl+C`/`Ctrl+V`/`Ctrl+D`/`Delete`, non-overlapping auto-bump paste offset, and Track bottom-bar `Copy`/`Paste`/`Dup` buttons in `ui/gesso_app.py`; verified `tests/test_track_multiselect_and_auto_drag.py`, visual PNG inspection of `/tmp/track_spec029_multiselect.png`, full `pytest -q tests` (`172 passed, 9 skipped`), and `tools/gate.py` 7/7 green.
+
+### WRK-028: Interactive `curve` Automation & Gesture Curve Editor + 1-Click Automation Presets (`SPEC-028`)
+- **Because:** `curve` nodes previously supported only a single fixed `+ Fade` or raw CLI commands, lacking 1-click automation presets and direct interactive breakpoint editing.
+- **Spec:** `specs/028-automation-presets-and-curve-editor.md`
+- **Postcondition:** Shipped 6 one-click `AUTOMATION_PRESETS` (`Fade In`, `Fade Out`, `Boost`, `Duck / Dip`, `Pan L→R`, `Pan R→L`) with `track.add_auto_preset` and `curve.{add_point,move_point,delete_point,toggle_interp,apply_preset}` in `ui/commands.py`, Track Editor preset dropdown + multi-point evaluated automation polylines + `✎ Edit Curve` button, and a full interactive GPU `curve` Kind Editor (click-add, drag-move, right-click-delete, `Lin/Step` toggle, 6 preset buttons) in `ui/gesso_app.py`; verified `tests/test_curve_editor_and_presets.py`, visual PNG inspection of `/tmp/curve_editor_spec028.png`, and `tools/gate.py` 7/7 green.
+
+### WRK-031: Derived Node & Track Clip Label Propagation on Upstream Rename + Track Clip Lead-In/Tail Markers (`SPEC-027`)
+- **Because:** Renaming a source `phrase`, `voice`, or `track` previously left downstream auto-labeled derived nodes (`audio.render.*`, `phrase.transpose`, `fx.apply`, etc.) and Track clips showing stale old names, and clips on the Track Timeline did not visually indicate `lead_in_sec` (esihäntä) or `tail_sec` (häntä) boundaries.
+- **Spec:** `specs/027-label-propagation-and-clip-tails.md`
+- **Postcondition:** Shipped topological downstream auto-label propagation inside `ProvenanceGraph.rename_node()` (`core/graph.py`, preserving explicit custom user names with zero `content_hash`/staleness churn and 1-step Undo/Redo), live upstream clip label resolution in `ui/{commands,gesso_app}.py`, and distinct translucent Track clip lead-in (`-X.Xs` + cyan downbeat bar) & tail (`+X.Xs` + amber core-end bar) rendering with full-span dimmed tail waveforms in `ui/gesso_app.py`; verified `tests/test_label_propagation_and_clip_tails.py`, visual PNG inspection of `/tmp/track_clip_tails_and_labels.png`, and `tools/gate.py` 7/7 green.
 
 ### WRK-032: Composable Stackable Note Shells ("Nuottikuoret") & Lead-In/Tail-Out Note Slides (`SPEC-026`)
 - **Because:** Expressive lines (gothic violins, vocals, solo leads) needed per-note lead-in/tail-out pitch slides plus stackable articulations (`vibrato`, `tremolo`, `volume`, `swell`, `accent`, `staccato`) without cluttering ordinary Piano Roll notes with accidental slide handles.
