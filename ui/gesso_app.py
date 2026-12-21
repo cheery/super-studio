@@ -176,12 +176,6 @@ def _note_dur(nt: Mapping[str, Any]) -> float:
     return float(nt.get("dur_beats", nt.get("duration_beats", 0.5)))
 
 
-def _rects_intersect(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
-    ax, ay, aw, ah = a
-    bx, by, bw, bh = b
-    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
-
-
 class GessoStudioApp:
     """Command-oriented Canvas-First Super Studio desktop UI on Gesso v3 + Gestate Audio."""
 
@@ -2889,20 +2883,22 @@ class GessoStudioApp:
         def _render(ctx: Any) -> Any:
             return self._render_studio(ctx)
 
-    # --- Widget Registration Helper (respects floating NodeContextMenu occlusion) ---
+    # --- Layout & Text Metrics Helpers (Gesso SPEC-021 native modal layers & text metrics) ---
 
     def _help_card_rect(self, vw: float) -> tuple[float, float, float, float]:
         hw, hh = 416.0, 296.0
         return (max(12.0, vw - hw - 12.0), 50.0, hw, hh)
 
-    def _widget_occluded(self, rect: tuple[float, float, float, float]) -> bool:
-        if self._context_menu is not None and _rects_intersect(rect, self._context_menu["rect"]):
-            return True
-        if self.show_help:
-            vw, _vh = self._logical_viewport()
-            if _rects_intersect(rect, self._help_card_rect(vw)):
-                return True
-        return False
+    def _trunc(
+        self,
+        text: str,
+        max_width: float,
+        font_size: float = 11.0,
+        *,
+        mono: bool = False,
+        bold: bool = False,
+    ) -> str:
+        return str(self.gesso.truncate_text(text, max_width, font_size, mono=mono, bold=bold))
 
     # --- Rendering (Topbar + Canvas Home / Focused Editor + Command Bar + NodeContextMenu) ---
 
@@ -2923,13 +2919,12 @@ class GessoStudioApp:
         sc.text(130, 17, self.status_message[:14], font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
 
         dag_btn_rect = (182.0, 11.0, 58.0, 28.0)
-        if not self._widget_occluded(dag_btn_rect):
-            nb.button(
-                "btn_toggle_outliner",
-                "☰ DAG",
-                accent=C.from_hex(0x0284C7 if self.show_outliner else 0x475569),
-                rect=dag_btn_rect,
-            )
+        nb.button(
+            "btn_toggle_outliner",
+            "☰ DAG",
+            accent=C.from_hex(0x0284C7 if self.show_outliner else 0x475569),
+            rect=dag_btn_rect,
+        )
 
         focal = self._focal_node()
         ed_kind_lbl = {
@@ -2942,13 +2937,12 @@ class GessoStudioApp:
             "mix_board": "⊞ Mixer",
         }.get(focal.kind if focal else "", "♪ Editor")
         mode_rect = (246.0, 9.0, 188.0, 32.0)
-        if not self._widget_occluded(mode_rect):
-            nb.segmented_tabs(
-                "mode_tabs",
-                [("editor", ed_kind_lbl), ("canvas", "☍ Lineage")],
-                value=self.view_mode,
-                rect=mode_rect,
-            )
+        nb.segmented_tabs(
+            "mode_tabs",
+            [("editor", ed_kind_lbl), ("canvas", "☍ Lineage")],
+            value=self.view_mode,
+            rect=mode_rect,
+        )
 
         # #bpm chip (right-clickable -> NodeContextMenu! Shows ƒ badge if derived!)
         bpm_node = self._bpm_node()
@@ -2967,15 +2961,14 @@ class GessoStudioApp:
             color=C.from_hex(0xFBBF24 if bpm_derived else 0x94A3B8),
         )
         bpm_input_rect = (500.0, 11.0, 62.0, 28.0)
-        if not self._widget_occluded(bpm_input_rect):
-            nb.text_input(
-                "bpm_input",
-                "",
-                value=f"{self._get_bpm():.0f}",
-                placeholder="120",
-                rect=bpm_input_rect,
-            )
-        if bpm_node is not None and self._context_menu is None:
+        nb.text_input(
+            "bpm_input",
+            "",
+            value=f"{self._get_bpm():.0f}",
+            placeholder="120",
+            rect=bpm_input_rect,
+        )
+        if bpm_node is not None:
             sc.hit_region(f"node:{bpm_node.id}", *bpm_box, capture_drag=False, cursor="pointer")
 
         # #key chip (right-clickable -> NodeContextMenu!)
@@ -2995,27 +2988,23 @@ class GessoStudioApp:
             font_size=10.5, mono=True,
             color=C.from_hex(0xC7D2FE if key_derived else 0xE2E8F0),
         )
-        if key_node is not None and self._context_menu is None:
+        if key_node is not None:
             sc.hit_region(f"node:{key_node.id}", *key_box, capture_drag=False, cursor="pointer")
 
         play_rect = (720.0, 11.0, 86.0, 28.0)
-        if not self._widget_occluded(play_rect):
-            nb.button(
-                "btn_play",
-                "■ Stop" if self.is_playing else "▶ Play",
-                accent=C.from_hex(0xEF4444 if self.is_playing else 0x22C55E),
-                rect=play_rect,
-            )
+        nb.button(
+            "btn_play",
+            "■ Stop" if self.is_playing else "▶ Play",
+            accent=C.from_hex(0xEF4444 if self.is_playing else 0x22C55E),
+            rect=play_rect,
+        )
 
         help_rect = (vw - 210.0, 11.0, 28.0, 28.0)
         undo_rect = (vw - 176.0, 11.0, 78.0, 28.0)
         redo_rect = (vw - 92.0, 11.0, 78.0, 28.0)
-        if not self._widget_occluded(help_rect):
-            nb.button("btn_toggle_help", "?", accent=C.from_hex(0x0284C7 if self.show_help else 0x334155), rect=help_rect)
-        if not self._widget_occluded(undo_rect):
-            nb.button("btn_undo", "↶ Undo", accent=C.from_hex(0x64748B), rect=undo_rect)
-        if not self._widget_occluded(redo_rect):
-            nb.button("btn_redo", "↷ Redo", accent=C.from_hex(0x64748B), rect=redo_rect)
+        nb.button("btn_toggle_help", "?", accent=C.from_hex(0x0284C7 if self.show_help else 0x334155), rect=help_rect)
+        nb.button("btn_undo", "↶ Undo", accent=C.from_hex(0x64748B), rect=undo_rect)
+        nb.button("btn_redo", "↷ Redo", accent=C.from_hex(0x64748B), rect=redo_rect)
 
         ws = None
         if self.view_mode == "canvas":
@@ -3027,13 +3016,13 @@ class GessoStudioApp:
         # 2. Persistent Bottom Command Bar + Optional Transcript Drawer (`SPEC-015` §4.3)
         self._render_command_bar(ctx, vw, vh)
 
-        # 3. Compact In-Context Help Card (`?` / `F1` — strictly bounded height!)
-        if self.show_help and self._context_menu is None:
-            self._render_help_card(ctx, vw, vh)
-
-        # 4. Universal Floating NodeContextMenu (rendered last so it sits cleanly on top)
+        # 3 & 4. Floating Modal Popovers via Gesso native `z_layer=10` / `layer=10` (`SPEC-021`)
         if self._context_menu is not None:
             self._render_context_menu(ctx, vw, vh)
+        elif self.show_help:
+            self._render_help_card(ctx, vw, vh)
+        else:
+            ctx.patch_overlay("modal_popover", [], z_layer=10)
 
         return ws
 
@@ -3124,32 +3113,56 @@ class GessoStudioApp:
     def _render_help_card(self, ctx: Any, vw: float, vh: float) -> None:
         nb = self.notebook
         sc = ctx.screen
+        ov = self.gesso.ScreenCanvas()
         C = self.gesso.Color
         hx, hy, hw, hh = self._help_card_rect(vw)
         title, rows, cmds = self._context_help_content()
 
-        # Backdrop click closes popover cleanly
-        sc.hit_region("help_backdrop", 0.0, 0.0, vw, vh, capture_drag=False)
+        # Modal layer=10 backdrop automatically occludes all lower-layer widgets & hit regions (`SPEC-021`)
+        sc.hit_region("help_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
 
-        sc.rounded_rect(
+        ov.rounded_rect(
             hx, hy, hw, hh, corner_radius=8,
             fill=C(11, 17, 32, 250), border_width=1.4, border_color=C.from_hex(0x38BDF8),
         )
-        sc.text(hx + 12.0, hy + 9.0, f"?  {title}", font_size=12.0, bold=True, color=C.from_hex(0x38BDF8))
-        nb.button("btn_close_help", "×", accent=C.from_hex(0x475569), rect=(hx + hw - 32.0, hy + 6.0, 24.0, 22.0))
-        sc.rounded_rect(hx + 8.0, hy + 33.0, hw - 16.0, 1.0, fill=C.from_hex(0x1E293B))
+        ov.text(
+            hx + 12.0, hy + 9.0,
+            self._trunc(f"?  {title}", hw - 52.0, 12.0, bold=True),
+            font_size=12.0, bold=True, color=C.from_hex(0x38BDF8),
+        )
+        nb.button(
+            "btn_close_help",
+            "×",
+            accent=C.from_hex(0x475569),
+            rect=(hx + hw - 32.0, hy + 6.0, 24.0, 22.0),
+            layer=10,
+        )
+        ov.rounded_rect(hx + 8.0, hy + 33.0, hw - 16.0, 1.0, fill=C.from_hex(0x1E293B))
 
         ry = hy + 42.0
         for key_lbl, desc in rows[:8]:
-            sc.text(hx + 12.0, ry, key_lbl[:19], font_size=10.0, mono=True, bold=True, color=C.from_hex(0x7DD3FC))
-            sc.text(hx + 148.0, ry, desc[:38], font_size=10.0, color=C.from_hex(0xE2E8F0))
+            ov.text(
+                hx + 12.0, ry,
+                self._trunc(key_lbl, 128.0, 10.0, mono=True, bold=True),
+                font_size=10.0, mono=True, bold=True, color=C.from_hex(0x7DD3FC),
+            )
+            ov.text(
+                hx + 148.0, ry,
+                self._trunc(desc, hw - 160.0, 10.0),
+                font_size=10.0, color=C.from_hex(0xE2E8F0),
+            )
             ry += 24.0
 
         # Compact CLI examples footer
         fy = hy + hh - 46.0
-        sc.rounded_rect(hx + 8.0, fy - 4.0, hw - 16.0, 1.0, fill=C.from_hex(0x1E293B))
-        sc.text(hx + 12.0, fy + 2.0, "Command Bar (>):", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
-        sc.text(hx + 12.0, fy + 18.0, cmds[:56], font_size=9.5, mono=True, color=C.from_hex(0xFBBF24))
+        ov.rounded_rect(hx + 8.0, fy - 4.0, hw - 16.0, 1.0, fill=C.from_hex(0x1E293B))
+        ov.text(hx + 12.0, fy + 2.0, "Command Bar (>):", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+        ov.text(
+            hx + 12.0, fy + 18.0,
+            self._trunc(cmds, hw - 24.0, 9.5, mono=True),
+            font_size=9.5, mono=True, color=C.from_hex(0xFBBF24),
+        )
+        ctx.patch_overlay("modal_popover", ov, z_layer=10)
 
     def _render_command_bar(self, ctx: Any, vw: float, vh: float) -> None:
         nb = self.notebook
@@ -3201,40 +3214,40 @@ class GessoStudioApp:
         log_rect = (bar_right - log_w - 6.0, by + 1.0, log_w, 28.0)
         run_rect = (log_rect[0] - run_w - 6.0, by + 1.0, run_w, 28.0)
         cmd_rect = (30.0, by + 1.0, max(160.0, run_rect[0] - 36.0), 28.0)
-        if not self._widget_occluded(cmd_rect):
-            nb.text_input(
-                "cmd_bar",
-                "",
-                value=self._cmd_input,
-                placeholder="Type command (e.g. bpm 128 · phrase.transpose phrase_piano semitones=-12 · undo) + Enter",
-                rect=cmd_rect,
-            )
-        if not self._widget_occluded(run_rect):
-            nb.button("btn_cmd_run", "Run", accent=C.from_hex(0x0284C7), rect=run_rect)
-        if not self._widget_occluded(log_rect):
-            lbl = "Hide Log" if self.show_transcript else f"Log ({len(self.bus.transcript)})"
-            nb.button("btn_toggle_log", lbl, accent=C.from_hex(0x475569), rect=log_rect)
+        nb.text_input(
+            "cmd_bar",
+            "",
+            value=self._cmd_input,
+            placeholder="Type command (e.g. bpm 128 · phrase.transpose phrase_piano semitones=-12 · undo) + Enter",
+            rect=cmd_rect,
+        )
+        nb.button("btn_cmd_run", "Run", accent=C.from_hex(0x0284C7), rect=run_rect)
+        lbl = "Hide Log" if self.show_transcript else f"Log ({len(self.bus.transcript)})"
+        nb.button("btn_toggle_log", lbl, accent=C.from_hex(0x475569), rect=log_rect)
 
     def _render_context_menu(self, ctx: Any, vw: float, vh: float) -> None:
         menu = self._context_menu
         if not menu:
+            ctx.patch_overlay("modal_popover", [], z_layer=10)
             return
         nid = str(menu["node_id"])
         if nid not in self.controller.graph:
             self._context_menu = None
+            ctx.patch_overlay("modal_popover", [], z_layer=10)
             return
         node = self.controller.graph.get(nid)
         items: list[tuple[str, str, int]] = menu["items"]
         mx, my, mw, mh = menu["rect"]
         nb = self.notebook
         sc = ctx.screen
+        ov = self.gesso.ScreenCanvas()
         C = self.gesso.Color
 
-        # Backdrop catch-all hit_region closes menu when clicking outside
-        sc.hit_region("ctx_backdrop", 0.0, 0.0, vw, vh, capture_drag=False)
+        # Modal layer=10 backdrop automatically occludes all lower-layer widgets & hit regions (`SPEC-021`)
+        sc.hit_region("ctx_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
 
-        # Menu container
-        sc.rounded_rect(
+        # Menu container painted in z_layer=10 overlay cleanly above all base widgets
+        ov.rounded_rect(
             mx, my, mw, mh, corner_radius=8,
             fill=C(11, 17, 32, 250), border_width=1.4, border_color=C.from_hex(0x38BDF8),
         )
@@ -3249,18 +3262,22 @@ class GessoStudioApp:
             if status_tag == "STALE"
             else (0xF59E0B if status_tag == "DERIVED" else (0x818CF8 if status_tag == "THAWED" else 0x22C55E))
         )
-        sc.text(mx + 12, my + 8, _display_name(node)[:24], font_size=12.0, bold=True, color=C.from_hex(0xF8FAFC))
-        sc.rounded_rect(mx + mw - 76, my + 7, 66, 18, corner_radius=4, fill=C.from_hex(status_col))
-        sc.text(mx + mw - 70, my + 10, status_tag, font_size=9.5, mono=True, bold=True, color=C.from_hex(0x0B1020))
+        ov.text(
+            mx + 12, my + 8,
+            self._trunc(_display_name(node), mw - 96.0, 12.0, bold=True),
+            font_size=12.0, bold=True, color=C.from_hex(0xF8FAFC),
+        )
+        ov.rounded_rect(mx + mw - 76, my + 7, 66, 18, corner_radius=4, fill=C.from_hex(status_col))
+        ov.text(mx + mw - 70, my + 10, status_tag, font_size=9.5, mono=True, bold=True, color=C.from_hex(0x0B1020))
 
         tags = self.controller.graph.tags_for_node(nid)
         tag_str = f" · #{', #'.join(tags)}" if tags else ""
-        sc.text(
+        ov.text(
             mx + 12, my + 28,
-            f"{node.kind} · {nid}{tag_str}"[:42],
+            self._trunc(f"{node.kind} · {nid}{tag_str}", mw - 24.0, 10.0, mono=True),
             font_size=10.0, mono=True, color=C.from_hex(0x94A3B8),
         )
-        sc.rounded_rect(mx + 8, my + 44, mw - 16, 1.0, fill=C.from_hex(0x1E293B))
+        ov.rounded_rect(mx + 8, my + 44, mw - 16, 1.0, fill=C.from_hex(0x1E293B))
 
         # Inline Name input + Save button (name/share or rename any node in place!)
         nb.text_input(
@@ -3269,12 +3286,14 @@ class GessoStudioApp:
             value=self._ctx_rename_val,
             placeholder="Name to share...",
             rect=(mx + 8.0, my + 50.0, mw - 80.0, 26.0),
+            layer=10,
         )
         nb.button(
             "btn_ctx_rename_save",
             "Save",
             accent=C.from_hex(0x0284C7),
             rect=(mx + mw - 66.0, my + 50.0, 58.0, 26.0),
+            layer=10,
         )
 
         # Optional "Replace with Named" dropdown + apply button (same-kind cycle-safe named nodes)
@@ -3288,16 +3307,18 @@ class GessoStudioApp:
                 replace_opts,
                 value=self._ctx_replace_target,
                 rect=(mx + 8.0, my + 82.0, mw - 86.0, 26.0),
+                layer=10,
             )
             nb.button(
                 "btn_ctx_replace_apply",
                 "⇄ Use",
                 accent=C.from_hex(0x38BDF8),
                 rect=(mx + mw - 72.0, my + 82.0, 64.0, 26.0),
+                layer=10,
             )
 
         actions_y = float(menu.get("actions_y", 86.0))
-        sc.rounded_rect(mx + 8, my + actions_y - 4.0, mw - 16, 1.0, fill=C.from_hex(0x1E293B))
+        ov.rounded_rect(mx + 8, my + actions_y - 4.0, mw - 16, 1.0, fill=C.from_hex(0x1E293B))
 
         iy = my + actions_y
         for idx, (label, cmd_line, accent_hex) in enumerate(items[:10]):
@@ -3308,8 +3329,10 @@ class GessoStudioApp:
                 btn_text,
                 accent=C.from_hex(accent_hex),
                 rect=(mx + 8.0, iy, mw - 16.0, 27.0),
+                layer=10,
             )
             iy += 32.0
+        ctx.patch_overlay("modal_popover", ov, z_layer=10)
 
     # --- Revolver Chamber Strip + Provenance Lineage Bar (`SPEC-016`) ---
 
@@ -3324,8 +3347,7 @@ class GessoStudioApp:
             fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(0x1E293B),
         )
         back_rect = (16.0, 52.0, 82.0, 26.0)
-        if not self._widget_occluded(back_rect):
-            nb.button("btn_back_canvas", "☍ Lineage", accent=C.from_hex(0x334155), rect=back_rect)
+        nb.button("btn_back_canvas", "☍ Lineage", accent=C.from_hex(0x334155), rect=back_rect)
 
         cx = 104.0
         # Revolver chambers: each kind remembers its own chambered node; left-click rotates, right-click opens menu!
@@ -3350,7 +3372,7 @@ class GessoStudioApp:
                 fill=C.from_hex(fill_hex), border_width=1.2 if is_active else 1.0, border_color=C.from_hex(bdr_hex),
             )
             sc.text(cx + 8, 59, lbl, font_size=10.5, mono=True, bold=is_active, color=C.from_hex(txt_hex))
-            if self._context_menu is None and (has_any or chamber_node is not None):
+            if (has_any or chamber_node is not None):
                 sc.hit_region(f"revolver:{kind}", cx, 53, cw, 24, capture_drag=False, cursor="pointer")
             cx += cw + 5.0
 
@@ -3386,8 +3408,7 @@ class GessoStudioApp:
                 font_size=10.0, mono=True, bold=active,
                 color=C.from_hex(0xF8FAFC if active else 0xCBD5E1),
             )
-            if self._context_menu is None:
-                sc.hit_region(f"crumb:{nid}", cx, 53, cw, 24, capture_drag=False, cursor="pointer")
+            sc.hit_region(f"crumb:{nid}", cx, 53, cw, 24, capture_drag=False, cursor="pointer")
             cx += cw + 5.0
 
         for uid in up_ids[:1]:
@@ -3427,8 +3448,7 @@ class GessoStudioApp:
             ("btn_prune_unused", f"×{unused_n}", 0x64748B, (ox + 112.0, oy + 5.0, 34.0, 22.0)),
             ("btn_outliner_hidden", "Hid", 0x0284C7 if self.show_hidden_nodes else 0x334155, (ox + 150.0, oy + 5.0, 36.0, 22.0)),
         ]:
-            if not self._widget_occluded(rect):
-                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         sc.rounded_rect(ox + 8, oy + 31, ow - 16, 1.0, fill=C.from_hex(0x1E293B))
 
@@ -3463,8 +3483,7 @@ class GessoStudioApp:
         max_scroll = max(0, len(flat_rows) - max_vis)
         self._outliner_scroll = max(0, min(self._outliner_scroll, max_scroll))
 
-        if self._context_menu is None:
-            sc.hit_region("outliner_scroll", ox, list_y, ow, list_h, capture_drag=False, capture_wheel=True)
+        sc.hit_region("outliner_scroll", ox, list_y, ow, list_h, capture_drag=False, capture_wheel=True)
 
         sb_w = 6.0 if max_scroll > 0 else 0.0
         row_w = ow - 12.0 - sb_w
@@ -3491,14 +3510,13 @@ class GessoStudioApp:
                 pre_col = 0xEF4444 if stale else (0xFBBF24 if node.is_derived else (0x38BDF8 if is_focal else 0x64748B))
                 sc.text(ox + 10, ry + 5, prefix, font_size=10.0, mono=True, bold=True, color=C.from_hex(pre_col))
                 raw_n = _display_name(node)
-                shown = (raw_n[:17] + "…") if len(raw_n) > 18 else raw_n
+                shown = self._trunc(raw_n, row_w - 22.0, 10.0, mono=True, bold=is_focal)
                 sc.text(
                     ox + 22, ry + 5, shown,
                     font_size=10.0, mono=True, bold=is_focal,
                     color=C.from_hex(0xF8FAFC if is_focal else 0xCBD5E1),
                 )
-                if self._context_menu is None:
-                    sc.hit_region(f"outliner:{node.id}", ox + 6, ry + 1, row_w, row_h - 3, capture_drag=False, cursor="pointer")
+                sc.hit_region(f"outliner:{node.id}", ox + 6, ry + 1, row_w, row_h - 3, capture_drag=False, cursor="pointer")
             ry += row_h
         sc.pop_clip()
 
@@ -3559,18 +3577,14 @@ class GessoStudioApp:
             for v in self._voices()
         ]
         v_sel_r = (cx + 6.0, 87.0, 198.0, 28.0)
-        if not self._widget_occluded(v_sel_r):
-            nb.dropdown("voice_ed_sel", "Voice", v_opts, value=voice.id, rect=v_sel_r)
-        if self._context_menu is None:
-            sc.hit_region(f"node:{voice.id}", *v_sel_r, capture_drag=False)
+        nb.dropdown("voice_ed_sel", "Voice", v_opts, value=voice.id, rect=v_sel_r)
+        sc.hit_region(f"node:{voice.id}", *v_sel_r, capture_drag=False)
 
         v_ren_r = (cx + 210.0, 87.0, 146.0, 28.0)
-        if not self._widget_occluded(v_ren_r):
-            nb.text_input("voice_ed_rename", "", value=_display_name(voice), placeholder="Rename voice...", rect=v_ren_r)
+        nb.text_input("voice_ed_rename", "", value=_display_name(voice), placeholder="Rename voice...", rect=v_ren_r)
 
         new_v_r = (cx + 362.0, 87.0, 76.0, 28.0)
-        if not self._widget_occluded(new_v_r):
-            nb.button("btn_new_voice", "+ Voice", accent=C.from_hex(0x38BDF8), rect=new_v_r)
+        nb.button("btn_new_voice", "+ Voice", accent=C.from_hex(0x38BDF8), rect=new_v_r)
 
         # Right side: Test Guide & Test Render against chambered Phrase + Seed
         seed_node = self._ensure_seed_node()
@@ -3583,10 +3597,8 @@ class GessoStudioApp:
         )
         sc.text(vw - 288.0, 95.0, "ƒ#" if seed_derived else "#", font_size=10.0, mono=True, color=C.from_hex(0xFBBF24 if seed_derived else 0x94A3B8))
         seed_r = (vw - 268.0, 87.0, 48.0, 28.0)
-        if not self._widget_occluded(seed_r):
-            nb.text_input("seed_input", "", value=str(self.seed_value), rect=seed_r)
-        if self._context_menu is None:
-            sc.hit_region(f"node:{seed_node.id}", *seed_box, capture_drag=False, cursor="pointer")
+        nb.text_input("seed_input", "", value=str(self.seed_value), rect=seed_r)
+        sc.hit_region(f"node:{seed_node.id}", *seed_box, capture_drag=False, cursor="pointer")
 
         for wid, lbl, acc, rect in [
             ("btn_roll_seed", "Rnd", 0x64748B, (vw - 212.0, 87.0, 38.0, 28.0)),
@@ -3598,8 +3610,7 @@ class GessoStudioApp:
                 (vw - 88.0, 87.0, 76.0, 28.0),
             ),
         ]:
-            if not self._widget_occluded(rect):
-                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         # Left Panel: Voice Profile, Engine, Model & Zero-Shot Reference Audio Drop Zone
         lx = cx
@@ -3624,19 +3635,18 @@ class GessoStudioApp:
         # 1. Engine FIRST (drives Model/Instrument choices and auto-forces Role when obvious)
         sc.text(lx + 14, ly + 46, "Engine", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
         eng_r = (lx + 110.0, ly + 40.0, min(296.0, lw - 126.0), 28.0)
-        if not self._widget_occluded(eng_r):
-            nb.dropdown(
-                "voice_engine_sel",
-                "",
-                [
-                    ("finnish_svs", "Finnish SVS 2.0 (78.9M)"),
-                    ("stem_synth", "Stem Synth v1 (58.5M)"),
-                    ("acestep", "ACE-Step 1.5 Dual-LoRA"),
-                    ("guide_synth", "Guide Synth (Instant)"),
-                ],
-                value=eng,
-                rect=eng_r,
-            )
+        nb.dropdown(
+            "voice_engine_sel",
+            "",
+            [
+                ("finnish_svs", "Finnish SVS 2.0 (78.9M)"),
+                ("stem_synth", "Stem Synth v1 (58.5M)"),
+                ("acestep", "ACE-Step 1.5 Dual-LoRA"),
+                ("guide_synth", "Guide Synth (Instant)"),
+            ],
+            value=eng,
+            rect=eng_r,
+        )
 
         # 2. Instrument (for Stem Synth) or Model (for SVS / ACE-Step / Guide)
         if eng == "stem_synth":
@@ -3648,8 +3658,7 @@ class GessoStudioApp:
             )
             inst_opts = [(ic, ic.replace("_", " ").title()) for ic in STEM_INSTRUMENTS]
             inst_r = (lx + 110.0, ly + 80.0, min(220.0, lw - 210.0), 28.0)
-            if not self._widget_occluded(inst_r):
-                nb.dropdown("voice_stem_inst_sel", "", inst_opts, value=cur_inst, rect=inst_r)
+            nb.dropdown("voice_stem_inst_sel", "", inst_opts, value=cur_inst, rect=inst_r)
             sc.text(
                 inst_r[0] + inst_r[2] + 10.0, ly + 88,
                 f"{DEFAULT_STEM_MODEL_REF}.pt",
@@ -3670,8 +3679,7 @@ class GessoStudioApp:
             if model_ref and not any(k == model_ref for k, _ in model_opts):
                 model_opts.insert(0, (model_ref, model_ref))
             mod_r = (lx + 110.0, ly + 80.0, min(320.0, lw - 126.0), 28.0)
-            if not self._widget_occluded(mod_r):
-                nb.dropdown("voice_model_sel", "", model_opts, value=model_ref or model_opts[0][0], rect=mod_r)
+            nb.dropdown("voice_model_sel", "", model_opts, value=model_ref or model_opts[0][0], rect=mod_r)
 
         # 3. Role BELOW Engine/Model (auto-forced & locked whenever Engine/Model makes it obvious!)
         sc.text(lx + 14, ly + 126, "Role", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
@@ -3692,8 +3700,7 @@ class GessoStudioApp:
                 color=C.from_hex(0xFBBF24 if is_voc else 0x7DD3FC),
             )
         else:
-            if not self._widget_occluded(role_r):
-                nb.segmented_tabs("voice_role_tabs", [("vocal", "Vocal"), ("instrument", "Instrument")], value=role, rect=role_r)
+            nb.segmented_tabs("voice_role_tabs", [("vocal", "Vocal"), ("instrument", "Instrument")], value=role, rect=role_r)
 
         # Reference Audio Drop Zone (`file_drop` enabled!)
         ref_y = ly + 168.0
@@ -3703,11 +3710,9 @@ class GessoStudioApp:
         )
         sc.text(lx + 24, ref_y + 10, "Zero-Shot Timbre Reference Audio (Drop .WAV / .FLAC anywhere)", font_size=11.0, bold=True, color=C.from_hex(0x38BDF8))
         ref_in_r = (lx + 24.0, ref_y + 36.0, lw - 122.0, 28.0)
-        if not self._widget_occluded(ref_in_r):
-            nb.text_input("voice_ref_input", "", value=self._voice_ref_buf, placeholder="/path/to/singer_or_instrument.wav", rect=ref_in_r)
+        nb.text_input("voice_ref_input", "", value=self._voice_ref_buf, placeholder="/path/to/singer_or_instrument.wav", rect=ref_in_r)
         ref_btn_r = (lx + lw - 92.0, ref_y + 36.0, 68.0, 28.0)
-        if not self._widget_occluded(ref_btn_r):
-            nb.button("btn_voice_ref_apply", "Apply", accent=C.from_hex(0x0284C7), rect=ref_btn_r)
+        nb.button("btn_voice_ref_apply", "Apply", accent=C.from_hex(0x0284C7), rect=ref_btn_r)
         sc.text(
             lx + 24, ref_y + 76,
             f"Active ref: {Path(ref_path).name}" if ref_path else "Active ref: (none — using default model timbre)",
@@ -3734,8 +3739,7 @@ class GessoStudioApp:
                 font_size=10.5, mono=True, color=C.from_hex(0x38BDF8),
             )
             pt_r = (lx + lw - 208.0, tp_y + 32.0, 92.0, 28.0)
-            if not self._widget_occluded(pt_r):
-                nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x22C55E), rect=pt_r)
+            nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x22C55E), rect=pt_r)
         else:
             sc.text(
                 lx + 24, tp_y + 36,
@@ -3743,8 +3747,7 @@ class GessoStudioApp:
                 font_size=10.5, mono=True, color=C.from_hex(0x94A3B8),
             )
         ep_r = (lx + lw - 110.0, tp_y + 32.0, 86.0, 28.0)
-        if not self._widget_occluded(ep_r):
-            nb.button("btn_voice_edit_phrase", "♪ Phrase", accent=C.from_hex(0x475569), rect=ep_r)
+        nb.button("btn_voice_edit_phrase", "♪ Phrase", accent=C.from_hex(0x475569), rect=ep_r)
 
         # Right Panel: Live Caption Editor (bound to upstream `caption_node_id`!)
         rx = lx + lw + 12.0
@@ -3757,22 +3760,20 @@ class GessoStudioApp:
         cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id
         sc.text(rx + 14, ly + 12, "Timbre / Performance Caption", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
         # BUG-022 fix: cover BOTH header AND caption TextArea so right-click works anywhere inside the box!
-        if self._context_menu is None:
-            sc.hit_region(f"node:{cap_target}", rx, ly, rw, lh, capture_drag=False)
+        sc.hit_region(f"node:{cap_target}", rx, ly, rw, lh, capture_drag=False)
         sc.text(
             rx + 14, ly + 32,
             f"Node: {cap_nid} (right-click header for DAG menu)" if cap_nid else "Inline voice caption",
             font_size=10.0, mono=True, color=C.from_hex(0x64748B),
         )
         cap_r = (rx + 12.0, ly + 52.0, rw - 24.0, max(160.0, lh - 120.0))
-        if not self._widget_occluded(cap_r):
-            nb.text_area(
-                "voice_caption_area",
-                "",
-                value=self._voice_caption_text(voice),
-                placeholder="Describe timbre, mic placement, and style...",
-                rect=cap_r,
-            )
+        nb.text_area(
+            "voice_caption_area",
+            "",
+            value=self._voice_caption_text(voice),
+            placeholder="Describe timbre, mic placement, and style...",
+            rect=cap_r,
+        )
 
     def _render_realization_editor(self, ctx: Any, vw: float, vh: float, real: Node) -> None:
         """Kind Editor for `realization` (Take) nodes (`SPEC-016` §2)."""
@@ -3806,8 +3807,7 @@ class GessoStudioApp:
             ("btn_insp_delete", "× Delete Take", 0xEF4444, 118.0),
         ]:
             r = (bx, by, bw, 30.0)
-            if not self._widget_occluded(r):
-                nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
             bx += bw + 10.0
 
         # Clickable Provenance Inputs Card
@@ -3822,8 +3822,7 @@ class GessoStudioApp:
                     row_r = (px + 18.0, cy, min(520.0, pw - 36.0), 30.0)
                     sc.rounded_rect(*row_r, corner_radius=6, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155))
                     sc.text(px + 28, cy + 8, f"{slot:<10} ->  {_display_name(un)} ({un.kind} · {un.id})", font_size=11.0, mono=True, color=C.from_hex(0xE2E8F0))
-                    if self._context_menu is None:
-                        sc.hit_region(f"crumb:{un.id}", *row_r, capture_drag=False, cursor="pointer")
+                    sc.hit_region(f"crumb:{un.id}", *row_r, capture_drag=False, cursor="pointer")
                     cy += 38.0
 
     def _render_value_editor(self, ctx: Any, vw: float, vh: float, node: Node) -> None:
@@ -3856,16 +3855,13 @@ class GessoStudioApp:
         if node.is_editable:
             in_h = 28.0 if node.kind == "decimal" else 110.0
             in_r = (px + 18.0, y, min(420.0, pw - 130.0), in_h)
-            if not self._widget_occluded(in_r):
-                if node.kind == "decimal":
-                    nb.text_input("val_editor_input", "", value=self._val_edit_buf, placeholder="Value...", rect=in_r)
-                else:
-                    nb.text_area("val_editor_input", "", value=self._val_edit_buf, placeholder="Text value...", rect=in_r)
-            if self._context_menu is None:
-                sc.hit_region(f"node:{node.id}", *in_r, capture_drag=False)
+            if node.kind == "decimal":
+                nb.text_input("val_editor_input", "", value=self._val_edit_buf, placeholder="Value...", rect=in_r)
+            else:
+                nb.text_area("val_editor_input", "", value=self._val_edit_buf, placeholder="Text value...", rect=in_r)
+            sc.hit_region(f"node:{node.id}", *in_r, capture_drag=False)
             ap_r = (px + min(420.0, pw - 130.0) + 28.0, y, 86.0, 28.0)
-            if not self._widget_occluded(ap_r):
-                nb.button("btn_val_apply", "Apply", accent=C.from_hex(0x22C55E), rect=ap_r)
+            nb.button("btn_val_apply", "Apply", accent=C.from_hex(0x22C55E), rect=ap_r)
             y += in_h + 18.0
         else:
             cmd_txt = node.origin.command if (node.origin is not None and hasattr(node.origin, "command")) else "derived"
@@ -3879,8 +3875,7 @@ class GessoStudioApp:
                 ("btn_insp_recompute", "↻ Recompute", 0x0EA5E9),
             ]):
                 r = (px + 18.0 + idx * 158.0, y, 148.0, 28.0)
-                if not self._widget_occluded(r):
-                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
             y += 42.0
 
         if node.kind == "decimal":
@@ -3893,8 +3888,7 @@ class GessoStudioApp:
                 ("btn_val_minus10", "- 10 & Replace", 0x38BDF8),
             ]):
                 r = (px + 18.0 + idx * 140.0, y, 130.0, 28.0)
-                if not self._widget_occluded(r):
-                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
             y += 44.0
 
         # Clickable upstream & downstream links
@@ -3909,8 +3903,7 @@ class GessoStudioApp:
                 rr = (px + 18.0, y, min(480.0, pw - 36.0), 28.0)
                 sc.rounded_rect(*rr, corner_radius=5, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155))
                 sc.text(px + 28, y + 7, f"{_display_name(rn)} ({rn.kind} · {rn.id})", font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0))
-                if self._context_menu is None:
-                    sc.hit_region(f"crumb:{rn.id}", *rr, capture_drag=False, cursor="pointer")
+                sc.hit_region(f"crumb:{rn.id}", *rr, capture_drag=False, cursor="pointer")
                 y += 34.0
 
     # --- Phrase Multi-Select & Track Arrangement Helpers (`SPEC-017` + `SPEC-018`) ---
@@ -4129,14 +4122,11 @@ class GessoStudioApp:
         t_sel_w = 156.0 if compact else 188.0
         t_ren_w = 104.0 if compact else 126.0
         t_sel_r = (cx + 6.0, 87.0, t_sel_w, 28.0)
-        if not self._widget_occluded(t_sel_r):
-            nb.dropdown("track_sel", "Track", tr_opts, value=track.id, rect=t_sel_r)
-        if self._context_menu is None:
-            sc.hit_region(f"node:{track.id}", *t_sel_r, capture_drag=False)
+        nb.dropdown("track_sel", "Track", tr_opts, value=track.id, rect=t_sel_r)
+        sc.hit_region(f"node:{track.id}", *t_sel_r, capture_drag=False)
 
         t_ren_r = (t_sel_r[0] + t_sel_w + 5.0, 87.0, t_ren_w, 28.0)
-        if not self._widget_occluded(t_ren_r):
-            nb.text_input("track_rename", "", value=_display_name(track), placeholder="Track name...", rect=t_ren_r)
+        nb.text_input("track_rename", "", value=_display_name(track), placeholder="Track name...", rect=t_ren_r)
 
         bx = t_ren_r[0] + t_ren_w + 5.0
         for wid, lbl, acc, w in [
@@ -4144,8 +4134,7 @@ class GessoStudioApp:
             ("btn_tr_add_lane", "+ Lane", 0x64748B, 60.0),
         ]:
             r = (bx, 87.0, w, 28.0)
-            if not self._widget_occluded(r):
-                nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
             bx += w + 5.0
 
         # Right side: Take picker + Place Clip + Fade Auto + Play Track + Render Mix
@@ -4165,16 +4154,14 @@ class GessoStudioApp:
         place_r = (auto_r[0] - 68.0, 87.0, 62.0, 28.0)
         src_w = max(116.0, min(184.0, place_r[0] - bx - 10.0))
         src_r = (place_r[0] - src_w - 6.0, 87.0, src_w, 28.0)
-        if not self._widget_occluded(src_r):
-            nb.dropdown("track_clip_src_sel", "", src_opts, value=self._tr_clip_src_id, rect=src_r)
+        nb.dropdown("track_clip_src_sel", "", src_opts, value=self._tr_clip_src_id, rect=src_r)
         for wid, lbl, acc, rect in [
             ("btn_tr_add_clip", "+ Clip", 0x0284C7, place_r),
             ("btn_tr_add_auto", "+ Fade", 0x818CF8, auto_r),
             ("btn_play_track", "■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Track", 0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E, play_tr_r),
             ("btn_tr_render", "✦ Render", 0xA855F7, render_r),
         ]:
-            if not self._widget_occluded(rect):
-                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         # --- Multi-Lane Timeline Card ---
         tx, ty, tw = cx, 124.0, cw
@@ -4204,15 +4191,13 @@ class GessoStudioApp:
             ("btn_tr_bars_dec", "−b", (tx + tw - 196.0, ty + 3.0, 28.0, 22.0)),
             ("btn_tr_bars_inc", "+b", (tx + tw - 164.0, ty + 3.0, 28.0, 22.0)),
         ]:
-            if not self._widget_occluded(rect):
-                nb.button(wid, lbl, accent=C.from_hex(0x334155), rect=rect)
+            nb.button(wid, lbl, accent=C.from_hex(0x334155), rect=rect)
         sc.text(tx + tw - 130, ty + 8, f"{self.tr_px_per_beat:.0f}px", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
         for wid, lbl, rect in [
             ("btn_tr_zoom_out", "−", (tx + tw - 92.0, ty + 3.0, 40.0, 22.0)),
             ("btn_tr_zoom_in", "+", (tx + tw - 48.0, ty + 3.0, 40.0, 22.0)),
         ]:
-            if not self._widget_occluded(rect):
-                nb.button(wid, lbl, accent=C.from_hex(0x475569), rect=rect)
+            nb.button(wid, lbl, accent=C.from_hex(0x475569), rect=rect)
 
         grid_x = tx + TR_LANE_W
         grid_w = max(40.0, tw - TR_LANE_W)
@@ -4360,9 +4345,8 @@ class GessoStudioApp:
         thumb_x = grid_x + 2.0 + (0.0 if max_left <= 1e-6 else (self.tr_left_beat / max_left) * max_travel)
         sc.rounded_rect(thumb_x, hs_y + 2.0, thumb_w, TR_HSCROLL_H - 4.0, corner_radius=3.0, fill=C.from_hex(0x38BDF8 if (self._tr_hscroll_drag or max_left > 1e-6) else 0x1E293B))
 
-        if self._context_menu is None:
-            sc.hit_region("track_timeline", tx, ty + TR_HEADER_H, tw, grid_h, capture_drag=True, capture_wheel=True, cursor="pointer")
-            sc.hit_region("track_hscroll", grid_x, hs_y, grid_w, TR_HSCROLL_H, capture_drag=True, capture_wheel=True, cursor="pointer")
+        sc.hit_region("track_timeline", tx, ty + TR_HEADER_H, tw, grid_h, capture_drag=True, capture_wheel=True, cursor="pointer")
+        sc.hit_region("track_hscroll", grid_x, hs_y, grid_w, TR_HSCROLL_H, capture_drag=True, capture_wheel=True, cursor="pointer")
 
         # Bottom Arrangement Mix Bar
         bar_y = ty + th + 6.0
@@ -4372,10 +4356,8 @@ class GessoStudioApp:
             dur_s = float(rn.payload.get("duration_sec", 0.0))
             sc.text(tx + 12, bar_y + 9, f"Active Take / Mix: {_display_name(rn)} ({dur_s:.1f}s) · click + Clip to place or ✦ Render for full mix", font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0))
             pt_r = (tx + tw - 106.0, bar_y + 2.0, 96.0, 28.0)
-            if not self._widget_occluded(pt_r):
-                nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
-            if self._context_menu is None:
-                sc.hit_region(f"node:{rn.id}", tx, bar_y, tw - 112.0, 32.0, capture_drag=False)
+            nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
+            sc.hit_region(f"node:{rn.id}", tx, bar_y, tw - 112.0, 32.0, capture_drag=False)
         else:
             sc.text(tx + 12, bar_y + 9, "Tip: Select a lane on the left, click + Clip to place takes, drag clips across beats/lanes, then click ✦ Render.", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
 
@@ -4435,10 +4417,8 @@ class GessoStudioApp:
         sc.rounded_rect(cx, 84, cw, 34, corner_radius=7, fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B))
         bd_opts = [(b.id, _display_name(b)[:18]) for b in self._mix_boards()]
         bd_r = (cx + 6.0, 87.0, 184.0, 28.0)
-        if not self._widget_occluded(bd_r):
-            nb.dropdown("mix_board_sel", "Mixer", bd_opts, value=board.id, rect=bd_r)
-        if self._context_menu is None:
-            sc.hit_region(f"node:{board.id}", *bd_r, capture_drag=False)
+        nb.dropdown("mix_board_sel", "Mixer", bd_opts, value=board.id, rect=bd_r)
+        sc.hit_region(f"node:{board.id}", *bd_r, capture_drag=False)
 
         for wid, lbl, acc, rect in [
             ("btn_mix_add_ch", "+ Channel", 0x38BDF8, (cx + 196.0, 87.0, 84.0, 28.0)),
@@ -4447,8 +4427,7 @@ class GessoStudioApp:
             ("btn_mix_bounce", "Bounce", 0x64748B, (vw - 204.0, 87.0, 74.0, 28.0)),
             ("btn_export_master", "⬇ Export WAV", 0x16A34A, (vw - 124.0, 87.0, 112.0, 28.0)),
         ]:
-            if not self._widget_occluded(rect):
-                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         if self._last_export_summary and cw > 760.0:
             sc.text(cx + 290.0, 95.0, self._last_export_summary[:38], font_size=9.5, mono=True, color=C.from_hex(0x4ADE80))
@@ -4484,8 +4463,7 @@ class GessoStudioApp:
                 ("btn_mix_strip_prev", "‹", (cx + console_w - master_w - 56.0, body_y + 4.0, 20.0, 20.0)),
                 ("btn_mix_strip_next", "›", (cx + console_w - master_w - 32.0, body_y + 4.0, 20.0, 20.0)),
             ]:
-                if not self._widget_occluded(rect):
-                    nb.button(wid, lbl, accent=C.from_hex(0x334155), rect=rect)
+                nb.button(wid, lbl, accent=C.from_hex(0x334155), rect=rect)
 
         def _draw_strip(node: Node, sx: float, sw: float, *, is_master: bool = False, slot_idx: int = -1) -> None:
             sel_key = "__master__" if is_master else node.id
@@ -4505,8 +4483,7 @@ class GessoStudioApp:
             sc.text(sx + 8.0, sy + 7.0, title, font_size=11.0, bold=True, color=C.from_hex(0xE9D5FF if is_master else 0xF8FAFC))
             sub = f"LUFS {self._resolve_decimal_param(node, 'target_lufs_node_id', 'target_lufs', -14.0):.0f}" if is_master else str(node.payload.get("channel_key", ""))[:14]
             sc.text(sx + 8.0, sy + 21.0, sub, font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
-            if self._context_menu is None:
-                sc.hit_region(f"mix_sel:{sel_key}", sx + 2, sy + 2, sw - 4, hdr_h, capture_drag=False, cursor="pointer")
+            sc.hit_region(f"mix_sel:{sel_key}", sx + 2, sy + 2, sw - 4, hdr_h, capture_drag=False, cursor="pointer")
 
             # Vertical GPU Fader + Stereo VU Meter Track
             db = self._channel_gain_db(node)
@@ -4526,8 +4503,7 @@ class GessoStudioApp:
             sc.rounded_rect(fader_x + 14.0, thumb_y + 6.0, 6.0, max(2.0, fader_y + fader_h - (thumb_y + 6.0)), corner_radius=3.0, fill=C.from_hex(0xA855F7 if is_master else 0x0284C7))
             sc.rounded_rect(fader_x + 4.0, thumb_y, 26.0, 12.0, corner_radius=3.0, fill=C.from_hex(0xE2E8F0), border_width=1.0, border_color=C.from_hex(0x38BDF8))
             self._mixer_fader_rects[node.id] = (fader_x, fader_y, fader_w, fader_h)
-            if self._context_menu is None:
-                sc.hit_region(f"fader:{node.id}", fader_x, fader_y, fader_w, fader_h, capture_drag=True, cursor="pointer")
+            sc.hit_region(f"fader:{node.id}", fader_x, fader_y, fader_w, fader_h, capture_drag=True, cursor="pointer")
 
             # Live VU Meter column right beside fader
             meter_x = sx + sw - 38.0
@@ -4542,7 +4518,7 @@ class GessoStudioApp:
             g_der = bool(gnid and gnid in g and g.get(gnid).is_derived)
             sc.rounded_rect(sx + 8.0, db_y, sw - 16.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x1E1B12 if g_der else 0x0A101E), border_width=1.0, border_color=C.from_hex(0xF59E0B if g_der else 0x1E293B))
             sc.text(sx + 16.0, db_y + 4.0, f"{'ƒ ' if g_der else ''}{db:+.1f} dB", font_size=10.0, mono=True, bold=True, color=C.from_hex(0xFBBF24 if g_der else 0x38BDF8))
-            if self._context_menu is None and gnid and gnid in g:
+            if gnid and gnid in g:
                 sc.hit_region(f"node:{gnid}", sx + 8.0, db_y, sw - 16.0, 20.0, capture_drag=False, cursor="pointer")
 
             if not is_master:
@@ -4556,8 +4532,7 @@ class GessoStudioApp:
                 px_k = pan_x + ((pan + 1.0) * 0.5) * (pan_w - 10.0)
                 sc.rounded_rect(px_k, pan_y + 2.0, 10.0, 12.0, corner_radius=3.0, fill=C.from_hex(0x38BDF8))
                 self._mixer_pan_rects[node.id] = (pan_x, pan_y, pan_w, 16.0)
-                if self._context_menu is None:
-                    sc.hit_region(f"pan:{node.id}", pan_x, pan_y, pan_w, 16.0, capture_drag=True, cursor="pointer")
+                sc.hit_region(f"pan:{node.id}", pan_x, pan_y, pan_w, 16.0, capture_drag=True, cursor="pointer")
 
                 # Mute / Solo buttons
                 ms_y = pan_y + 21.0
@@ -4567,10 +4542,8 @@ class GessoStudioApp:
                 mr = (sx + 8.0, ms_y, bw, 22.0)
                 sr_r = (sx + 14.0 + bw, ms_y, bw, 22.0)
                 if 0 <= slot_idx < 8:
-                    if not self._widget_occluded(mr):
-                        nb.button(f"btn_mix_mute_{slot_idx}", "M", accent=C.from_hex(0xEF4444 if is_m else 0x334155), rect=mr)
-                    if not self._widget_occluded(sr_r):
-                        nb.button(f"btn_mix_solo_{slot_idx}", "S", accent=C.from_hex(0xF59E0B if is_s else 0x334155), rect=sr_r)
+                    nb.button(f"btn_mix_mute_{slot_idx}", "M", accent=C.from_hex(0xEF4444 if is_m else 0x334155), rect=mr)
+                    nb.button(f"btn_mix_solo_{slot_idx}", "S", accent=C.from_hex(0xF59E0B if is_s else 0x334155), rect=sr_r)
 
                 # Interactive Send level mini-bar (`SPEC-018`)
                 if sends_list:
@@ -4588,8 +4561,7 @@ class GessoStudioApp:
                     sc.rounded_rect(snd_x + 1.0, snd_y + 1.0, fill_sw, 14.0, corner_radius=3.0, fill=C(124, 58, 237, 175))
                     sc.text(snd_x + 5.0, snd_y + 2.5, f"→{tgt_lbl} {lvl0:.2f}", font_size=8.5, mono=True, color=C.from_hex(0xF8FAFC))
                     self._mixer_send_rects[(node.id, sid0)] = (snd_x, snd_y, snd_w, 16.0)
-                    if self._context_menu is None:
-                        sc.hit_region(f"send:{node.id}:{sid0}", snd_x, snd_y, snd_w, 16.0, capture_drag=True, cursor="pointer")
+                    sc.hit_region(f"send:{node.id}:{sid0}", snd_x, snd_y, snd_w, 16.0, capture_drag=True, cursor="pointer")
 
         sx = cx + 8.0
         for idx, cid in enumerate(vis_ch_ids):
@@ -4614,15 +4586,13 @@ class GessoStudioApp:
         )
         if not is_owner_master:
             del_r = (ix + insp_w - 58.0, iy + 5.0, 50.0, 22.0)
-            if not self._widget_occluded(del_r):
-                nb.button("btn_mix_del_ch", "× Del", accent=C.from_hex(0xDC2626), rect=del_r)
+            nb.button("btn_mix_del_ch", "× Del", accent=C.from_hex(0xDC2626), rect=del_r)
 
         ry = iy + 34.0
         # 1. Name
         sc.text(ix + 10.0, ry + 5.0, "Name", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
         nr = (ix + 54.0, ry, insp_w - 64.0, 24.0)
-        if not self._widget_occluded(nr):
-            nb.text_input("mix_ch_name", "", value=_display_name(owner_node), rect=nr)
+        nb.text_input("mix_ch_name", "", value=_display_name(owner_node), rect=nr)
         ry += 29.0
 
         # 2. Routing Key (channel) or Target LUFS (master)
@@ -4630,32 +4600,27 @@ class GessoStudioApp:
             lufs_v = self._resolve_decimal_param(board, "target_lufs_node_id", "target_lufs", -14.0)
             sc.text(ix + 10.0, ry + 5.0, "LUFS", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
             lr = (ix + 54.0, ry, 74.0, 24.0)
-            if not self._widget_occluded(lr):
-                nb.text_input("mix_master_lufs_in", "", value=f"{lufs_v:.1f}", rect=lr)
+            nb.text_input("mix_master_lufs_in", "", value=f"{lufs_v:.1f}", rect=lr)
             for wid, lbl, rect in [
                 ("btn_mix_lufs_dec", "−1", (ix + 134.0, ry, 34.0, 24.0)),
                 ("btn_mix_lufs_inc", "+1", (ix + 172.0, ry, 34.0, 24.0)),
             ]:
-                if not self._widget_occluded(rect):
-                    nb.button(wid, lbl, accent=C.from_hex(0x334155), rect=rect)
+                nb.button(wid, lbl, accent=C.from_hex(0x334155), rect=rect)
             ry += 29.0
         else:
             sc.text(ix + 10.0, ry + 5.0, "Key", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
             kr = (ix + 54.0, ry, insp_w - 64.0, 24.0)
-            if not self._widget_occluded(kr):
-                nb.text_input("mix_ch_key", "", value=str(owner_node.payload.get("channel_key", "")), rect=kr)
+            nb.text_input("mix_ch_key", "", value=str(owner_node.payload.get("channel_key", "")), rect=kr)
             ry += 29.0
 
         # 3. Precision Gain (dB) + Unity 0 dB reset
         cur_db = self._channel_gain_db(owner_node)
         sc.text(ix + 10.0, ry + 5.0, "Gain", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
         gr = (ix + 54.0, ry, 74.0, 24.0)
-        if not self._widget_occluded(gr):
-            nb.text_input("mix_ch_gain_in", "", value=f"{cur_db:.1f}", rect=gr)
+        nb.text_input("mix_ch_gain_in", "", value=f"{cur_db:.1f}", rect=gr)
         sc.text(ix + 132.0, ry + 5.0, "dB", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
         z_r = (ix + 154.0, ry, 44.0, 24.0)
-        if not self._widget_occluded(z_r):
-            nb.button("btn_mix_gain_zero", "0 dB", accent=C.from_hex(0x334155), rect=z_r)
+        nb.button("btn_mix_gain_zero", "0 dB", accent=C.from_hex(0x334155), rect=z_r)
         ry += 29.0
 
         if not is_owner_master:
@@ -4663,11 +4628,9 @@ class GessoStudioApp:
             cur_pan = self._channel_pan(owner_node)
             sc.text(ix + 10.0, ry + 5.0, "Pan", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
             pr_in = (ix + 54.0, ry, 74.0, 24.0)
-            if not self._widget_occluded(pr_in):
-                nb.text_input("mix_ch_pan_in", "", value=f"{cur_pan:.2f}", rect=pr_in)
+            nb.text_input("mix_ch_pan_in", "", value=f"{cur_pan:.2f}", rect=pr_in)
             c_r = (ix + 154.0, ry, 44.0, 24.0)
-            if not self._widget_occluded(c_r):
-                nb.button("btn_mix_pan_center", "Ctr", accent=C.from_hex(0x334155), rect=c_r)
+            nb.button("btn_mix_pan_center", "Ctr", accent=C.from_hex(0x334155), rect=c_r)
             ry += 30.0
 
             # 5. Full Sends Routing (PRE/POST, level bar, remove + Add Send target picker)
@@ -4693,15 +4656,12 @@ class GessoStudioApp:
                 sc.rounded_rect(sb_x + 1.0, ry + 1.0, max(2.0, (sb_w - 2.0) * max(0.0, min(1.0, lvl))), 18.0, corner_radius=3.0, fill=C(124, 58, 237, 175))
                 sc.text(sb_x + 5.0, ry + 4.0, f"→{tgt_lbl} {lvl:.2f}", font_size=9.0, mono=True, color=C.from_hex(0xF8FAFC))
                 self._mixer_send_rects[(owner_node.id, sid)] = (sb_x, ry, sb_w, 20.0)
-                if self._context_menu is None:
-                    sc.hit_region(f"send:{owner_node.id}:{sid}", sb_x, ry, sb_w, 20.0, capture_drag=True, cursor="pointer")
+                sc.hit_region(f"send:{owner_node.id}:{sid}", sb_x, ry, sb_w, 20.0, capture_drag=True, cursor="pointer")
 
                 pre_r = (sb_x + sb_w + 4.0, ry, 42.0, 20.0)
                 rm_sr = (sb_x + sb_w + 50.0, ry, 24.0, 20.0)
-                if not self._widget_occluded(pre_r):
-                    nb.button(f"btn_send_pre_{si}", "PRE" if is_pre else "PST", accent=C.from_hex(0x0284C7 if is_pre else 0x334155), rect=pre_r)
-                if not self._widget_occluded(rm_sr):
-                    nb.button(f"btn_send_rm_{si}", "×", accent=C.from_hex(0x64748B), rect=rm_sr)
+                nb.button(f"btn_send_pre_{si}", "PRE" if is_pre else "PST", accent=C.from_hex(0x0284C7 if is_pre else 0x334155), rect=pre_r)
+                nb.button(f"btn_send_rm_{si}", "×", accent=C.from_hex(0x64748B), rect=rm_sr)
                 ry += 24.0
 
             # Add Send row at bottom of Inspector
@@ -4717,10 +4677,8 @@ class GessoStudioApp:
                 add_y = iy + deck_h - 30.0
                 s_dd_r = (ix + 10.0, add_y, insp_w - 86.0, 24.0)
                 s_btn_r = (ix + insp_w - 70.0, add_y, 60.0, 24.0)
-                if not self._widget_occluded(s_dd_r):
-                    nb.dropdown("mix_send_target_sel", "", send_cands, value=self._mix_send_target_id, rect=s_dd_r)
-                if not self._widget_occluded(s_btn_r):
-                    nb.button("btn_mix_add_send", "+ Send", accent=C.from_hex(0x7C3AED), rect=s_btn_r)
+                nb.dropdown("mix_send_target_sel", "", send_cands, value=self._mix_send_target_id, rect=s_dd_r)
+                nb.button("btn_mix_add_send", "+ Send", accent=C.from_hex(0x7C3AED), rect=s_btn_r)
         else:
             sc.text(ix + 10.0, ry + 8.0, "Tip: Double-click any fader\nfor 0.0 dB or pan for Ctr.\nRight-click dB for DAG menu.", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
 
@@ -4733,7 +4691,7 @@ class GessoStudioApp:
 
         fx_title = f"FX Rack · {_display_name(owner_node)} → {_display_name(fx_node)}" if fx_node is not None else f"FX Rack · {_display_name(owner_node)} (no FX chain)"
         sc.text(cx + 12, fx_y + 10, fx_title[:68], font_size=12.0, bold=True, color=C.from_hex(0x38BDF8))
-        if fx_node is not None and self._context_menu is None:
+        if fx_node is not None:
             sc.hit_region(f"node:{fx_node.id}", cx + 8, fx_y + 4, min(460.0, cw - 240.0), 28.0, capture_drag=False, cursor="pointer")
 
         if fx_node is not None:
@@ -4741,18 +4699,15 @@ class GessoStudioApp:
             add_opts = [(k, k.upper()) for k in sorted(FX_MODULE_DEFAULTS.keys())]
             add_dd_r = (cx + cw - 394.0, fx_y + 6.0, 108.0, 26.0)
             add_btn_r = (cx + cw - 280.0, fx_y + 6.0, 56.0, 26.0)
-            if not self._widget_occluded(add_dd_r):
-                nb.dropdown("fx_add_sel", "", add_opts, value=self._fx_add_type, rect=add_dd_r)
-            if not self._widget_occluded(add_btn_r):
-                nb.button("btn_fx_add", "+ FX", accent=C.from_hex(0x0284C7), rect=add_btn_r)
+            nb.dropdown("fx_add_sel", "", add_opts, value=self._fx_add_type, rect=add_dd_r)
+            nb.button("btn_fx_add", "+ FX", accent=C.from_hex(0x0284C7), rect=add_btn_r)
 
             preset_opts = [(k, k.replace("_", " ").title()) for k in sorted(FX_ROLE_PRESETS.keys())]
             cur_preset = str(fx_node.payload.get("preset", ""))
             if cur_preset and not any(k == cur_preset for k, _ in preset_opts):
                 preset_opts.insert(0, (cur_preset, cur_preset))
             pr_r = (cx + cw - 216.0, fx_y + 6.0, 204.0, 26.0)
-            if not self._widget_occluded(pr_r):
-                nb.dropdown("fx_preset_sel", "Preset", preset_opts, value=cur_preset or preset_opts[0][0], rect=pr_r)
+            nb.dropdown("fx_preset_sel", "Preset", preset_opts, value=cur_preset or preset_opts[0][0], rect=pr_r)
 
             mods = list(fx_node.payload.get("modules") or [])
             card_y = fx_y + 38.0
@@ -4776,18 +4731,14 @@ class GessoStudioApp:
                     # Reorder (`<`/`>`), Bypass (`ON`/`BYP`), and Remove (`×`) buttons in card header
                     if mi > 0:
                         l_r = (mx_c + card_w - 122.0, card_y + 4.0, 22.0, 20.0)
-                        if not self._widget_occluded(l_r):
-                            nb.button(f"btn_fx_left_{mi}", "<", accent=C.from_hex(0x334155), rect=l_r)
+                        nb.button(f"btn_fx_left_{mi}", "<", accent=C.from_hex(0x334155), rect=l_r)
                     if mi < len(mods) - 1:
                         r_r = (mx_c + card_w - 98.0, card_y + 4.0, 22.0, 20.0)
-                        if not self._widget_occluded(r_r):
-                            nb.button(f"btn_fx_right_{mi}", ">", accent=C.from_hex(0x334155), rect=r_r)
+                        nb.button(f"btn_fx_right_{mi}", ">", accent=C.from_hex(0x334155), rect=r_r)
                     tog_r = (mx_c + card_w - 72.0, card_y + 4.0, 38.0, 20.0)
                     rm_r = (mx_c + card_w - 30.0, card_y + 4.0, 24.0, 20.0)
-                    if not self._widget_occluded(tog_r):
-                        nb.button(f"btn_fx_tog_{mi}", "ON" if enabled else "BYP", accent=C.from_hex(0x16A34A if enabled else 0x475569), rect=tog_r)
-                    if not self._widget_occluded(rm_r):
-                        nb.button(f"btn_fx_rm_{mi}", "×", accent=C.from_hex(0x64748B), rect=rm_r)
+                    nb.button(f"btn_fx_tog_{mi}", "ON" if enabled else "BYP", accent=C.from_hex(0x16A34A if enabled else 0x475569), rect=tog_r)
+                    nb.button(f"btn_fx_rm_{mi}", "×", accent=C.from_hex(0x64748B), rect=rm_r)
 
                     # Render ALL DSP parameters (up to 4 rows) + Sidechain selector on COMP (`SPEC-019`)
                     specs = FX_MODULE_PARAMS.get(mtype) or []
@@ -4797,18 +4748,15 @@ class GessoStudioApp:
                         sc.text(mx_c + 8.0, row_y + 2.5, f"{slbl} {val:g}{unit}", font_size=9.5, mono=True, color=C.from_hex(0xCBD5E1 if enabled else 0x475569))
                         dec_r = (mx_c + card_w - 54.0, row_y, 22.0, 18.0)
                         inc_r = (mx_c + card_w - 28.0, row_y, 22.0, 18.0)
-                        if not self._widget_occluded(dec_r):
-                            nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x334155), rect=dec_r)
-                        if not self._widget_occluded(inc_r):
-                            nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x334155), rect=inc_r)
+                        nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x334155), rect=dec_r)
+                        nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x334155), rect=inc_r)
                         row_y += 21.0
 
                     if mtype == "comp" and row_y + 20.0 <= card_y + card_h - 2.0:
                         sc_id = str(m.get("sidechain_node_id") or "")
                         sc_lbl = _display_name(g.get(sc_id)).replace("Mix: ", "")[:10] if (sc_id and sc_id in g) else "None"
                         sc_r = (mx_c + 8.0, card_y + card_h - 23.0, card_w - 16.0, 19.0)
-                        if not self._widget_occluded(sc_r):
-                            nb.button(f"btn_fx_sc_{mi}", f"SC: {sc_lbl}", accent=C.from_hex(0x7C3AED if sc_id else 0x1E293B), rect=sc_r)
+                        nb.button(f"btn_fx_sc_{mi}", f"SC: {sc_lbl}", accent=C.from_hex(0x7C3AED if sc_id else 0x1E293B), rect=sc_r)
 
                     if mi < n_show - 1:
                         sc.text(mx_c + card_w + 3.0, card_y + card_h * 0.45, "→", font_size=11.5, color=C.from_hex(0x475569))
@@ -4833,8 +4781,7 @@ class GessoStudioApp:
             font_size=11.0, mono=True, color=C.from_hex(0x94A3B8),
         )
         menu_r = (px + 18.0, py + 76.0, 160.0, 28.0)
-        if not self._widget_occluded(menu_r):
-            nb.button("btn_insp_ctx_menu", "⋮ Node Actions Menu", accent=C.from_hex(0x818CF8), rect=menu_r)
+        nb.button("btn_insp_ctx_menu", "⋮ Node Actions Menu", accent=C.from_hex(0x818CF8), rect=menu_r)
 
         y = py + 122.0
         deps = list(g.upstream(node.id, recursive=False, include_structural=True))
@@ -4848,8 +4795,7 @@ class GessoStudioApp:
                 rr = (px + 18.0, y, min(520.0, pw - 36.0), 28.0)
                 sc.rounded_rect(*rr, corner_radius=5, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155))
                 sc.text(px + 28, y + 7, f"{_display_name(un)} ({un.kind} · {un.id})", font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0))
-                if self._context_menu is None:
-                    sc.hit_region(f"crumb:{un.id}", *rr, capture_drag=False, cursor="pointer")
+                sc.hit_region(f"crumb:{un.id}", *rr, capture_drag=False, cursor="pointer")
                 y += 34.0
 
     def _render_phrase_editor(self, ctx: Any, vw: float, vh: float) -> None:
@@ -4875,31 +4821,27 @@ class GessoStudioApp:
         new_w = 64.0 if compact else 76.0
         key_w = 66.0 if compact else 84.0
         p_sel_rect = (cx + 6.0, 87.0, p_w, 28.0)
-        if not self._widget_occluded(p_sel_rect):
-            nb.dropdown("phrase_sel", "Phrase", phrase_opts, value=phrase.id if phrase else "", rect=p_sel_rect)
-        if phrase is not None and self._context_menu is None:
+        nb.dropdown("phrase_sel", "Phrase", phrase_opts, value=phrase.id if phrase else "", rect=p_sel_rect)
+        if phrase is not None:
             sc.hit_region(f"node:{phrase.id}", *p_sel_rect, capture_drag=False)
 
         p_ren_rect = (p_sel_rect[0] + p_w + 5.0, 87.0, ren_w, 28.0)
-        if not self._widget_occluded(p_ren_rect):
-            nb.text_input(
-                "phrase_rename", "",
-                value=_display_name(phrase) if phrase else "",
-                placeholder="Rename...", rect=p_ren_rect,
-            )
+        nb.text_input(
+            "phrase_rename", "",
+            value=_display_name(phrase) if phrase else "",
+            placeholder="Rename...", rect=p_ren_rect,
+        )
         new_x = p_ren_rect[0] + ren_w + 5.0
         key_x = new_x + new_w + 5.0
         for wid, lbl, acc, rect in [
             ("btn_new_phrase", "+ Phrase" if not compact else "+ New", 0x38BDF8, (new_x, 87.0, new_w, 28.0)),
             ("btn_detect_key", "Key→#key" if not compact else "Key", 0x818CF8, (key_x, 87.0, key_w, 28.0)),
         ]:
-            if not self._widget_occluded(rect):
-                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         if phrase is not None and not phrase.is_editable:
             thaw_r = (key_x + key_w + 5.0, 87.0, 68.0 if compact else 84.0, 28.0)
-            if not self._widget_occluded(thaw_r):
-                nb.button("btn_thaw_phrase", "Thaw" if compact else "Thaw Copy", accent=C.from_hex(0xF59E0B), rect=thaw_r)
+            nb.button("btn_thaw_phrase", "Thaw" if compact else "Thaw Copy", accent=C.from_hex(0xF59E0B), rect=thaw_r)
 
         voice_opts = [
             (v.id, (_display_name(v)[:16] + "…") if len(_display_name(v)) > 17 else _display_name(v))
@@ -4908,18 +4850,16 @@ class GessoStudioApp:
         v_w = 166.0 if compact else 196.0
         snap_w = 74.0 if compact else 86.0
         v_rect = (vw - 298.0 - snap_w - 6.0 - v_w, 87.0, v_w, 28.0)
-        if not self._widget_occluded(v_rect):
-            nb.dropdown("voice_sel", "Voice", voice_opts, value=voice.id if voice else "", rect=v_rect)
-        if voice is not None and self._context_menu is None:
+        nb.dropdown("voice_sel", "Voice", voice_opts, value=voice.id if voice else "", rect=v_rect)
+        if voice is not None:
             sc.hit_region(f"node:{voice.id}", *v_rect, capture_drag=False)
 
         snap_r = (vw - 298.0 - snap_w, 87.0, snap_w, 28.0)
-        if not self._widget_occluded(snap_r):
-            nb.dropdown(
-                "snap_sel", "Snap" if not compact else "",
-                [("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4"), ("2.0", "1/2")],
-                value=f"{self.snap_beats}", rect=snap_r,
-            )
+        nb.dropdown(
+            "snap_sel", "Snap" if not compact else "",
+            [("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4"), ("2.0", "1/2")],
+            value=f"{self.snap_beats}", rect=snap_r,
+        )
         seed_node = self._ensure_seed_node()
         seed_derived = seed_node.is_derived
         seed_box = (vw - 292.0, 86.0, 74.0, 30.0)
@@ -4936,10 +4876,8 @@ class GessoStudioApp:
             color=C.from_hex(0xFBBF24 if seed_derived else 0x94A3B8),
         )
         seed_r = (vw - 268.0, 87.0, 48.0, 28.0)
-        if not self._widget_occluded(seed_r):
-            nb.text_input("seed_input", "", value=str(self.seed_value), rect=seed_r)
-        if self._context_menu is None:
-            sc.hit_region(f"node:{seed_node.id}", *seed_box, capture_drag=False, cursor="pointer")
+        nb.text_input("seed_input", "", value=str(self.seed_value), rect=seed_r)
+        sc.hit_region(f"node:{seed_node.id}", *seed_box, capture_drag=False, cursor="pointer")
         for wid, lbl, acc, rect in [
             ("btn_roll_seed", "Rnd", 0x64748B, (vw - 212.0, 87.0, 38.0, 28.0)),
             ("btn_preview_guide", "⚡ Guide", 0x22C55E, (vw - 168.0, 87.0, 74.0, 28.0)),
@@ -4950,8 +4888,7 @@ class GessoStudioApp:
                 (vw - 88.0, 87.0, 76.0, 28.0),
             ),
         ]:
-            if not self._widget_occluded(rect):
-                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         # --- Piano Roll Card ---
         px, py, pw, ph = self._pr_geometry(vw, vh)
@@ -4978,8 +4915,7 @@ class GessoStudioApp:
                 ("btn_pr_bars_dec", "−b", 0x334155, (px + pw - 198.0, py + 3.0, 26.0, 22.0)),
                 ("btn_pr_bars_inc", "+b", 0x334155, (px + pw - 168.0, py + 3.0, 26.0, 22.0)),
             ]:
-                if not self._widget_occluded(rect):
-                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         sc.text(
             px + pw - 134, py + 8,
@@ -4988,10 +4924,8 @@ class GessoStudioApp:
         )
         z_out_r = (px + pw - 92.0, py + 3.0, 40.0, 22.0)
         z_in_r = (px + pw - 48.0, py + 3.0, 40.0, 22.0)
-        if not self._widget_occluded(z_out_r):
-            nb.button("btn_pr_zoom_out", "−", accent=C.from_hex(0x475569), rect=z_out_r)
-        if not self._widget_occluded(z_in_r):
-            nb.button("btn_pr_zoom_in", "+", accent=C.from_hex(0x475569), rect=z_in_r)
+        nb.button("btn_pr_zoom_out", "−", accent=C.from_hex(0x475569), rect=z_out_r)
+        nb.button("btn_pr_zoom_in", "+", accent=C.from_hex(0x475569), rect=z_in_r)
 
         # Clip inner grid + notes cleanly (reserving bottom `PR_HSCROLL_H` for horizontal scrollbar — `BUG-024`)
         total_beats = self._pr_total_beats()
@@ -5130,15 +5064,14 @@ class GessoStudioApp:
             fill=C.from_hex(thumb_col),
         )
 
-        if self._context_menu is None:
-            sc.hit_region(
-                "piano_roll", px, py + PR_HEADER_H, pw, grid_h,
-                capture_drag=True, capture_wheel=True, cursor="crosshair",
-            )
-            sc.hit_region(
-                "piano_roll_hscroll", grid_x, hs_y, grid_w, PR_HSCROLL_H,
-                capture_drag=True, capture_wheel=True, cursor="pointer",
-            )
+        sc.hit_region(
+            "piano_roll", px, py + PR_HEADER_H, pw, grid_h,
+            capture_drag=True, capture_wheel=True, cursor="crosshair",
+        )
+        sc.hit_region(
+            "piano_roll_hscroll", grid_x, hs_y, grid_w, PR_HSCROLL_H,
+            capture_drag=True, capture_wheel=True, cursor="pointer",
+        )
 
         # --- Bottom Realization Take Bar (right-clickable!) ---
         bar_y = py + ph + 6.0
@@ -5158,10 +5091,8 @@ class GessoStudioApp:
                 font_size=11.0, mono=True, color=C.from_hex(0x38BDF8 if self._anchor_hit else 0xE2E8F0),
             )
             pt_r = (px + pw - 106.0, bar_y + 2.0, 96.0, 28.0)
-            if not self._widget_occluded(pt_r):
-                nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
-            if self._context_menu is None:
-                sc.hit_region(f"node:{rn.id}", px, bar_y, pw - 112.0, 32.0, capture_drag=False)
+            nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
+            sc.hit_region(f"node:{rn.id}", px, bar_y, pw - 112.0, 32.0, capture_drag=False)
         else:
             sc.text(
                 px + 12, bar_y + 9,
@@ -5183,7 +5114,7 @@ class GessoStudioApp:
         lyr_target_id = str(phrase.payload.get("lyrics_node_id") or (phrase.id if phrase else ""))
         ta_h = max(126.0, ph * 0.42)
         # BUG-022 fix: cover BOTH header AND the full Lyrics TextArea so right-click works anywhere inside the box!
-        if lyr_target_id and lyr_target_id in self.controller.graph and self._context_menu is None:
+        if lyr_target_id and lyr_target_id in self.controller.graph:
             sc.hit_region(f"node:{lyr_target_id}", rx, py, rw, 36.0 + ta_h, capture_drag=False)
 
         is_overflow = "overflow" in report.status.lower()
@@ -5201,13 +5132,12 @@ class GessoStudioApp:
         )
 
         ta_r = (rx + 10.0, py + 36.0, rw - 20.0, ta_h)
-        if not self._widget_occluded(ta_r):
-            nb.text_area(
-                "lyrics_area", "",
-                value=lyrics_text,
-                placeholder="[Chorus]\nKirjoita suomenkieliset lyriikat...",
-                rect=ta_r,
-            )
+        nb.text_area(
+            "lyrics_area", "",
+            value=lyrics_text,
+            placeholder="[Chorus]\nKirjoita suomenkieliset lyriikat...",
+            rect=ta_r,
+        )
 
         info_y = py + 44 + ta_h
         sc.text(
@@ -5249,8 +5179,7 @@ class GessoStudioApp:
                 f"Engine: {voice.payload.get('engine_id', '?')} · {voice.payload.get('model_ref', '')}",
                 font_size=10.5, mono=True, color=C.from_hex(0x94A3B8), max_width=rw - 36,
             )
-            if self._context_menu is None:
-                sc.hit_region(f"node:{voice.id}", rx + 10, vy, rw - 20, 62.0, capture_drag=False)
+            sc.hit_region(f"node:{voice.id}", rx + 10, vy, rw - 20, 62.0, capture_drag=False)
 
     # --- Scoped Local Lineage View (with optional Full Graph toggle — `WRK-020`) ---
 
@@ -5272,21 +5201,18 @@ class GessoStudioApp:
             ("btn_refresh_stale", f"↻ Stale ({len(state['active_stale_nodes'])})", 0xA855F7, (144.0, 56.0, 108.0, 28.0)),
             ("btn_prune_unused", f"× Prune ({len(state['unused_takes'])})", 0x64748B, (258.0, 56.0, 102.0, 28.0)),
         ]:
-            if not self._widget_occluded(rect):
-                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         all_r = (368.0, 56.0, 154.0, 28.0)
-        if not self._widget_occluded(all_r):
-            nb.toggle("chk_lineage_all", "Full Graph", value=self.lineage_show_all, rect=all_r)
+        nb.toggle("chk_lineage_all", "Full Graph", value=self.lineage_show_all, rect=all_r)
 
         hid_r = (530.0, 56.0, 178.0, 28.0)
-        if not self._widget_occluded(hid_r):
-            nb.toggle(
-                "chk_show_hidden",
-                f"Hidden ({state['unnamed_count']})",
-                value=self.show_hidden_nodes,
-                rect=hid_r,
-            )
+        nb.toggle(
+            "chk_show_hidden",
+            f"Hidden ({state['unnamed_count']})",
+            value=self.show_hidden_nodes,
+            rect=hid_r,
+        )
 
         # Native Gesso `Workspace` of semantic-zoom DAG cards (scoped to focal node's connected lineage by default!)
         ws = self.gesso.Workspace()
@@ -5363,8 +5289,7 @@ class GessoStudioApp:
                 ws.add_metric(cidx, "HASH", n.content_hash[:8], C.from_hex(0x94A3B8))
 
                 # World-space hit_region enables right-clicking ANY card at any zoom/pan!
-                if self._context_menu is None:
-                    sc.hit_region(f"card:{n.id}", x, y, 300.0, 225.0, space="world", capture_drag=False, cursor="pointer")
+                sc.hit_region(f"card:{n.id}", x, y, 300.0, 225.0, space="world", capture_drag=False, cursor="pointer")
 
         # Draw unmistakable world-space selection halo + tag around the active node card (`BUG-020`)
         sel_ov = self.gesso.ScreenCanvas()
@@ -5422,8 +5347,7 @@ class GessoStudioApp:
         if sel is None:
             sc.text(ix + 12, iy + 38, "Click any card to inspect.", font_size=11.0, color=C.from_hex(0x94A3B8))
         else:
-            if self._context_menu is None:
-                sc.hit_region(f"node:{sel.id}", ix, iy, iw, 34.0, capture_drag=False)
+            sc.hit_region(f"node:{sel.id}", ix, iy, iw, 34.0, capture_drag=False)
             sel_title = _display_name(sel)
             if len(sel_title) > 30:
                 sel_title = sel_title[:29] + "…"
@@ -5457,8 +5381,7 @@ class GessoStudioApp:
                 if by + 30.0 > iy + ih - 6.0:
                     break
                 r = (ix + 12.0, by, iw - 24.0, 28.0)
-                if not self._widget_occluded(r):
-                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
                 by += 34.0
 
         return ws
