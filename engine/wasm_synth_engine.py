@@ -393,7 +393,7 @@ class WasmSynthEngine:
             "warm_hit": bool(worker_res.get("warm_hit", False)),
             "warnings": warnings,
         }
-        if not cart.drum_map and guide_notes:
+        if not bool(p.get("skip_eval", False)) and not cart.drum_map and guide_notes:
             try:
                 guide_audio = render_notes_to_guide(
                     guide_notes,

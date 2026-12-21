@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-039: Recomputing a Stale `audio.render.*` Take Ignores Updated `voice.payload["default_params"]` (WASM Knobs, Intensity, Expression, Instrument, Steps)
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Updating any parameter in `voice.payload["default_params"]` (such as WASM cartridge `knobs`, `gesture_style`, `intensity`, `expression_strength`, Stem `instrument`, or ACE-Step `steps`) marked downstream takes `STALE`, but recomputing the take (sync or async) rendered identical audio using the old frozen parameters from initial creation.
+- **Root cause:** Both `StudioRunner._recompute_single_stale()` and `StudioRunner.snapshot_async_recompute()` in `engine/runner.py` passed `dict(orig.params.get("params") or {})` directly to `RenderRequest` without overlaying the upstream `voice.payload["default_params"]` (or clearing frozen `knobs` after `reset_knobs=True`). Added `StudioRunner._merge_recompute_voice_params()` to both sync and async recompute paths (and resolved renamed `voice_name` via `_node_disp`).
+- **Verification:** `test_wasm_live_auto_recompute_updates_track_and_respects_toggle_and_gpu_safety` in `tests/test_wasm_live_preview.py` proves `audio_sha256` actually changes after tweaking `knob.shimmer=0.95` and recomputing (`4 passed in 5.04s`), plus `tools/gate.py` 7/7 green.
+
 ### BUG-038: Pressing Play in Track View on Large Projects Freezes UI for ~30s with No Loading Indicator
 - **Status:** fixed (2026-12-21)
 - **Symptom:** Clicking `▶ Track` / `▶ Play` on a multi-channel 2+ minute Track project (`/home/henri/super-studio-projects/skies_symphonic`, 12 channels × 56 bars) froze the UI for ~29.5 s before playback began, with no visual feedback that playback was preparing; stopping and pressing Play again also took ~1.2 s even with zero edits.

@@ -26,6 +26,10 @@
   - **Why:** Cold Track Play on `skies_symphonic` dropped from `29.58 s` → `2.62 s` (`11.3×` faster, plus instant `0 ms` UI response showing `⏳ Loading`), warm Stop→Play dropped from `1,189 ms` → `0.32 ms` (`3,700×` faster), and offline Track/Master WAV bounces inherit the exact same DSP speedup.
   - **Rejected:** Dropping FX parity in live preview (would break WYSIWYG mix fidelity) or leaving synchronous UI-thread preparation.
   - **Reversibility:** High (pure-NumPy/Python fallbacks preserved in `engine/mixer_dsp.py`; headless tests keep deterministic synchronous start; verified by `test_bug038_fast_dsp_warm_track_resume_and_async_loading_play` + 27 mixer/audio tests).
+- **DEC-048**: Ship `WRK-036` Live WASM Cartridge Preview, Audition & Auto-Recompute (`specs/031-live-wasm-preview-and-auto-recompute.md`) and fix `BUG-039` (`StudioRunner._merge_recompute_voice_params()` in `engine/runner.py`): chambering any `wasm_synth` Voice now drives Piano Roll / Step Sequencer live `▶ Play` playback AND `⚡ WASM` guide renders straight through that WASM cartridge (`skip_eval=True`, bounded `_wasm_preview_cache`), Voice Editor adds `♪ Audition` (melodic/drum/bass test motifs without mutating the DAG) and `⚡ Live` (default ON, 180 ms debounced auto-recompute of Track-placed/in-use/selected stale `wasm_synth` takes only — never GPU engines), and recomputing stale takes now properly overlays live `voice.payload["default_params"]`.
+  - **Why:** Turns Gestate WASM cartridges into tactile, live-playable instruments right inside Piano Roll, Step Sequencer, Voice Editor, and looping Track mixes; testing `WRK-036` also surfaced and fixed `BUG-039` where recompute had silently ignored edited `voice.default_params`.
+  - **Rejected:** Auto-recomputing GPU engines (`acestep`/`finnish_svs`) on parameter edits (would block XPU for 15–30s) or keeping Piano Roll hard-locked to the 3-harmonic synth when a WASM cartridge is selected.
+  - **Reversibility:** High (`⚡ Live` is 1-click toggleable, non-WASM voices keep the exact `AuditionSynthSlot` path, verified by `tests/test_wasm_live_preview.py` + visual PNG check of `/tmp/wasm_live_voice_editor.png`).
 
 ### Kaizen
 

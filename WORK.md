@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-035` Live External Project Sync & Smooth Hot-Reload complete!)*
+*(Queue open — `WRK-036` Live WASM Cartridge Preview, Audition & Auto-Recompute complete!)*
 
 ## Next (Ordered Roadmap)
 
@@ -29,6 +29,11 @@
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ## Done
+
+### WRK-036: Live WASM Cartridge Preview, Audition & Auto-Recompute (`SPEC-031`)
+- **Because:** Tweaking Gestate WASM cartridge knobs previously only marked takes `STALE` without updating audio, Piano Roll playback always used the generic 3-harmonic synth even when a WASM cartridge was chambered, and Voice Editor lacked a 1-click `♪ Audition` button for WASM cartridges.
+- **Spec:** `specs/031-live-wasm-preview-and-auto-recompute.md`
+- **Postcondition:** Shipped `skip_eval=True` preview path in `engine/wasm_synth_engine.py`, fixed `BUG-039` (`_merge_recompute_voice_params` in `engine/runner.py` so recomputing stale takes honors updated `voice.default_params` / WASM knobs), wired chambered WASM cartridge live playback directly into Piano Roll / Step Sequencer (`play_mode == "melody"`) & `⚡ WASM` guide render, and added Voice Editor `♪ Audition` (melodic/drum test motifs) + `⚡ Live` 180 ms debounced auto-recompute of in-use/Track-placed/selected stale `wasm_synth` takes (hot-swapping live Track/Take playback) in `ui/gesso_app.py`; verified `tests/test_wasm_live_preview.py` (4 passed), visual PNG inspection of `/tmp/wasm_live_voice_editor.png`, regression suites, and `tools/gate.py` 7/7 green.
 
 ### WRK-035: Live External Project Sync & Smooth Hot-Reload (`SPEC-030`)
 - **Because:** Editing a project's `studio.json` externally (by an AI assistant, generator script, or collaborator) while Super Studio is open previously left the open editor showing stale state until restarted.

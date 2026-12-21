@@ -2368,14 +2368,14 @@ class StudioRunner:
             seed = int(graph.get(orig.inputs["seed"][0]).as_decimal()) if "seed" in orig.inputs else int(orig.params.get("seed", 42))
             section_name = str(orig.params.get("section_name", ""))
             sample_rate = int(orig.params.get("sample_rate", 48000))
-            render_params = dict(orig.params.get("params") or {})
+            render_params = self._merge_recompute_voice_params(orig.params.get("params"), voice)
 
             req = RenderRequest(
                 phrase_notes=tuple(phrase.payload["notes"]),
                 length_bars=float(Decimal(phrase.payload["length_bars"])),
                 bpm=bpm,
                 key=key,
-                voice_name=str(voice.payload["name"]),
+                voice_name=self._node_disp(voice),
                 voice_role=voice_role,
                 caption=self._resolve_voice_caption(graph, voice),
                 model_ref=str(voice.payload.get("model_ref", "")),
@@ -2706,6 +2706,19 @@ class StudioRunner:
         )
         return node, False
 
+    @staticmethod
+    def _merge_recompute_voice_params(
+        frozen_params: Mapping[str, Any] | None,
+        voice: Node,
+    ) -> dict[str, Any]:
+        """Overlay live `voice.payload["default_params"]` onto `orig.params["params"]` during recompute (`BUG-039`)."""
+        merged = dict(frozen_params or {})
+        v_dp = dict(voice.payload.get("default_params") or {})
+        merged.update(v_dp)
+        if "knobs" not in v_dp and "knobs" in merged:
+            merged.pop("knobs", None)
+        return merged
+
     def snapshot_async_recompute(
         self,
         graph: ProvenanceGraph,
@@ -2757,14 +2770,14 @@ class StudioRunner:
             seed = int(graph.get(orig.inputs["seed"][0]).as_decimal()) if "seed" in orig.inputs else int(orig.params.get("seed", 42))
             section_name = str(orig.params.get("section_name", ""))
             sample_rate = int(orig.params.get("sample_rate", 48000))
-            render_params = dict(orig.params.get("params") or {})
+            render_params = self._merge_recompute_voice_params(orig.params.get("params"), voice)
 
             req = RenderRequest(
                 phrase_notes=tuple(phrase.payload["notes"]),
                 length_bars=float(Decimal(phrase.payload["length_bars"])),
                 bpm=bpm,
                 key=key,
-                voice_name=str(voice.payload["name"]),
+                voice_name=self._node_disp(voice),
                 voice_role=voice_role,
                 caption=self._resolve_voice_caption(graph, voice),
                 model_ref=str(voice.payload.get("model_ref", "")),

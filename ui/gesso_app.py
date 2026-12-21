@@ -58,7 +58,7 @@ from engine.gesture_schema import GESTURE_STYLES
 from engine.guide_synth import render_notes_to_guide
 from engine.live_audio import LiveAudioEngine
 from engine.mixer_dsp import FX_ROLE_PRESETS, apply_gain_and_pan, evaluate_automation_samples, process_fx_chain
-from engine.protocol import AudioEngine, phrase_notes_to_guide_notes
+from engine.protocol import AudioEngine, RenderRequest, phrase_notes_to_guide_notes
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
 from engine.voice_designer import VOICE_DESIGNER_PRESETS, list_voice_library
@@ -306,12 +306,17 @@ class GessoStudioApp:
         self._play_loading: bool = False
         self._play_req_seq: int = 0
         self.play_mode: str = "melody"  # "melody" | "realization" | "track"
-        self._live_melody_sig: tuple[str, str, float] | None = None
+        self._live_melody_sig: tuple[Any, ...] | None = None
         self._live_track_sig: tuple[Any, ...] | None = None
         self._warm_track_sig: tuple[Any, ...] | None = None
         self._live_realization_sig: tuple[str, str] | None = None
         self._live_pcm_cache: dict[tuple[str, int], np.ndarray] = {}
         self._live_fx_cache: dict[tuple[Any, ...], np.ndarray] = {}
+        self.wasm_live_auto_recompute: bool = True
+        self._wasm_live_dirty_voice_id: str | None = None
+        self._wasm_live_dirty_at: float = 0.0
+        self._wasm_live_debounce_sec: float = 0.18
+        self._wasm_preview_cache: dict[tuple[Any, ...], np.ndarray] = {}
         self.status_message: str = "Saved"
         self._q_lock = threading.Lock()
         self._queued_node_ids: list[str] = []
@@ -542,6 +547,10 @@ class GessoStudioApp:
             else:
                 self.status_message = "Saved"
             if res.verb not in ("transport.play", "transport.stop"):
+                if res.verb == "voice.update" and isinstance(res.data, Mapping):
+                    nd = res.data.get("node")
+                    if isinstance(nd, Mapping) and str(nd.get("id", "")):
+                        self._schedule_wasm_live_recompute(str(nd["id"]))
                 self._sync_live_audio_if_needed(verb="external.reload" if res.verb == "project.reload" else res.verb)
         else:
             self.status_message = "Error"
@@ -1317,10 +1326,189 @@ class GessoStudioApp:
 
     # --- Audio Playback & Live Overlay ---
 
-    def _active_melody_live_sig(self) -> tuple[str, str, float] | None:
+    def _active_wasm_voice(self) -> tuple[Node, WasmCartridge] | None:
+        """Return `(voice, cartridge)` if the currently chambered Voice is a valid `wasm_synth` cartridge (`SPEC-031`)."""
+        v = self._active_voice()
+        if v is None or str(v.payload.get("engine_id", "")) != "wasm_synth":
+            return None
+        cart = self._active_wasm_cartridge(v)
+        if cart is None:
+            return None
+        return v, cart
+
+    def _render_wasm_preview_pcm(
+        self,
+        voice: Node,
+        cart: WasmCartridge,
+        raw_notes: Sequence[Mapping[str, Any]],
+        *,
+        length_bars: float,
+        bpm: float,
+        bpb: float,
+        sample_rate: int,
+    ) -> np.ndarray | None:
+        """Fast low-latency WASM cartridge preview (`skip_eval=True`) with bounded LRU caching (`SPEC-031`)."""
+        eng = self.controller.runner._engines.get("wasm_synth")
+        if eng is None or not raw_notes:
+            return None
+        notes_list = [dict(nt) for nt in raw_notes]
+        cache_key = (
+            voice.id,
+            voice.content_hash,
+            cart.wasm_sha256,
+            json.dumps(notes_list, sort_keys=True),
+            round(float(length_bars), 4),
+            round(float(bpm), 4),
+            round(float(bpb), 4),
+            int(sample_rate),
+        )
+        cached = self._wasm_preview_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        dp = dict(voice.payload.get("default_params") or {})
+        dp["skip_eval"] = True
+        req = RenderRequest(
+            phrase_notes=notes_list,
+            length_bars=float(length_bars),
+            beats_per_bar=float(bpb),
+            bpm=float(bpm),
+            key=self._get_key(),
+            voice_name=_display_name(voice),
+            voice_role=str(voice.payload.get("role", "instrument")),
+            caption="",
+            model_ref=cart.id,
+            seed=int(self.seed_value),
+            sample_rate=int(sample_rate),
+            params=dp,
+        )
+        try:
+            res = eng.render(req)
+            pcm = ensure_stereo_f32(res.audio)
+        except Exception:
+            return None
+        if len(self._wasm_preview_cache) >= 16:
+            self._wasm_preview_cache.pop(next(iter(self._wasm_preview_cache)))
+        self._wasm_preview_cache[cache_key] = pcm
+        return pcm
+
+    def _audition_wasm_cartridge(self, voice: Node | None = None) -> bool:
+        """Render & play a short deterministic test motif directly through the active WASM cartridge (`SPEC-031`)."""
+        v = voice if voice is not None else self._active_voice()
+        if v is None or str(v.payload.get("engine_id", "")) != "wasm_synth":
+            return False
+        cart = self._active_wasm_cartridge(v)
+        if cart is None or self.audio is None:
+            return False
+        if cart.drum_map:
+            pitches = sorted(int(k) for k in cart.drum_map.keys())
+            kick = 36 if 36 in cart.drum_map else pitches[0]
+            snare = 38 if 38 in cart.drum_map else (pitches[1] if len(pitches) > 1 else kick)
+            hat = 42 if 42 in cart.drum_map else (pitches[2] if len(pitches) > 2 else kick)
+            crash = 49 if 49 in cart.drum_map else (pitches[-1] if pitches else kick)
+            motif = [
+                {"start_beat": 0.0, "dur_beats": 0.5, "pitch": kick, "velocity": 118},
+                {"start_beat": 0.0, "dur_beats": 0.25, "pitch": hat, "velocity": 86},
+                {"start_beat": 0.5, "dur_beats": 0.25, "pitch": hat, "velocity": 76},
+                {"start_beat": 1.0, "dur_beats": 0.5, "pitch": snare, "velocity": 115},
+                {"start_beat": 1.0, "dur_beats": 0.25, "pitch": hat, "velocity": 84},
+                {"start_beat": 1.5, "dur_beats": 0.25, "pitch": hat, "velocity": 78},
+                {"start_beat": 2.0, "dur_beats": 0.5, "pitch": kick, "velocity": 116},
+                {"start_beat": 2.5, "dur_beats": 0.5, "pitch": kick, "velocity": 100},
+                {"start_beat": 3.0, "dur_beats": 0.75, "pitch": snare, "velocity": 118},
+                {"start_beat": 3.0, "dur_beats": 1.0, "pitch": crash, "velocity": 110},
+            ]
+            aud_bpm = 116.0
+        elif "membrane" in cart.id.lower() or "bass" in cart.id.lower() or "timpani" in _display_name(v).lower():
+            motif = [
+                {"start_beat": 0.0, "dur_beats": 1.0, "pitch": 48, "velocity": 112},
+                {"start_beat": 1.0, "dur_beats": 1.0, "pitch": 43, "velocity": 104},
+                {"start_beat": 2.0, "dur_beats": 1.0, "pitch": 48, "velocity": 116},
+                {"start_beat": 3.0, "dur_beats": 1.0, "pitch": 55, "velocity": 120},
+            ]
+            aud_bpm = 112.0
+        else:
+            motif = [
+                {"start_beat": 0.0, "dur_beats": 0.9, "pitch": 60, "velocity": 100},
+                {"start_beat": 1.0, "dur_beats": 0.9, "pitch": 64, "velocity": 104},
+                {"start_beat": 2.0, "dur_beats": 0.9, "pitch": 67, "velocity": 108},
+                {"start_beat": 3.0, "dur_beats": 1.0, "pitch": 72, "velocity": 112},
+            ]
+            aud_bpm = 124.0
+        pcm = self._render_wasm_preview_pcm(
+            v, cart, motif, length_bars=1.0, bpm=aud_bpm, bpb=4.0, sample_rate=self.audio.sample_rate
+        )
+        if pcm is None or len(pcm) == 0:
+            return False
+        self._warm_track_sig = None
+        self.audio.publish_scene(channels=[{"key": "wasm_audition", "audio": pcm}], start_frame=0)
+        self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
+        self.audio.set_loop(0, len(pcm))
+        self.audio.seek(0)
+        self.audio.advancing = True
+        self.audio.playing = True
+        self.play_mode = "realization"
+        self.is_playing = True
+        self._sync_shell_policy()
+        self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+        return True
+
+    def _schedule_wasm_live_recompute(self, voice_id: str) -> None:
+        """Schedule a 180 ms debounced auto-recompute for active stale WASM takes of `voice_id` (`SPEC-031`)."""
+        if not self.wasm_live_auto_recompute:
+            return
+        g = self.controller.graph
+        if voice_id not in g:
+            return
+        vn = g.get(voice_id)
+        if vn.kind != "voice" or str(vn.payload.get("engine_id", "")) != "wasm_synth":
+            return
+        self._wasm_live_dirty_voice_id = voice_id
+        self._wasm_live_dirty_at = time.monotonic()
+
+    def flush_wasm_live_recompute(self, *, force: bool = False) -> list[str]:
+        """Enqueue stale in-use/anchored `wasm_synth` takes after debounce (never touches GPU engines, `SPEC-031`)."""
+        vid = self._wasm_live_dirty_voice_id
+        if not vid:
+            return []
+        if not force and (time.monotonic() - self._wasm_live_dirty_at) < self._wasm_live_debounce_sec:
+            return []
+        self._wasm_live_dirty_voice_id = None
+        if not self.wasm_live_auto_recompute:
+            return []
+        targets: list[str] = []
+        with self.controller._lock:
+            g = self.controller.graph
+            if vid not in g:
+                return []
+            vn = g.get(vid)
+            if vn.kind != "voice" or str(vn.payload.get("engine_id", "")) != "wasm_synth":
+                return []
+            in_use = self.controller.runner.compute_in_use_ids(g)
+            sel_rid = self.selected_realization_id
+            for nid in g.downstream(vid, recursive=False):
+                if nid not in g:
+                    continue
+                dn = g.get(nid)
+                if dn.kind != "realization" or not dn.is_derived:
+                    continue
+                if getattr(dn.origin, "command", "") != "audio.render.wasm_synth":
+                    continue
+                if not g.is_stale(nid):
+                    continue
+                if nid in in_use or bool(g.owner_ids(nid)) or nid == sel_rid:
+                    targets.append(nid)
+        if targets:
+            self._hook_enqueue_nodes(targets)
+        return targets
+
+    def _active_melody_live_sig(self) -> tuple[Any, ...] | None:
         phrase = self._active_phrase()
         if phrase is None:
             return None
+        wv_pair = self._active_wasm_voice()
+        if wv_pair is not None:
+            wv, cart = wv_pair
+            return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), wv.id, wv.content_hash, cart.wasm_sha256)
         return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4))
 
     def _active_track_live_sig(self) -> tuple[Any, ...] | None:
@@ -1447,6 +1635,38 @@ class GessoStudioApp:
                 cur_pos = cur_pos % loop_frames
                 need_seek = True
             target_frame = cur_pos
+
+        # If the chambered Voice is a Gestate WASM cartridge (`SPEC-031`), render live straight through
+        # that cartridge (~40-200 ms, cached) so Piano Roll & Step Sequencer play the real instrument!
+        wv_pair = self._active_wasm_voice()
+        if wv_pair is not None and raw_notes:
+            wv, cart = wv_pair
+            pcm = self._render_wasm_preview_pcm(
+                wv,
+                cart,
+                raw_notes,
+                length_bars=length_bars,
+                bpm=bpm,
+                bpb=bpb,
+                sample_rate=self.audio.sample_rate,
+            )
+            if pcm is not None and len(pcm) > 0:
+                self.audio.publish_scene(
+                    channels=[{"key": "melody_wasm", "audio": pcm}],
+                    start_frame=target_frame if need_seek else None,
+                )
+                self.audio.set_loop(0, loop_frames)
+                if need_seek:
+                    self.audio.seek(target_frame)
+                self._live_melody_sig = (
+                    phrase.id,
+                    phrase.content_hash,
+                    round(bpm, 4),
+                    wv.id,
+                    wv.content_hash,
+                    cart.wasm_sha256,
+                )
+                return
 
         # If any note wears composable Note Shells (`slide`, `vibrato`, `tremolo`, `volume`, `swell`, `accent`, `staccato`),
         # render via instant (<15 ms) shell-aware guide synth so Piano Roll Space playback plays exact slides & shells!
@@ -2946,7 +3166,10 @@ class GessoStudioApp:
 
         @nb.on_click("btn_preview_guide")
         def _on_preview_guide(_ctx: Any) -> None:
-            self.enqueue_render(engine_id="guide_synth", async_mode=False)
+            if self._active_wasm_voice() is not None:
+                self.enqueue_render(engine_id="wasm_synth", async_mode=False)
+            else:
+                self.enqueue_render(engine_id="guide_synth", async_mode=False)
 
         @nb.on_click("btn_render_voice")
         def _on_render_voice(_ctx: Any) -> None:
@@ -3065,6 +3288,21 @@ class GessoStudioApp:
             v = self._active_voice()
             if v is not None and v.is_editable:
                 self.run_command(format_command("voice.update", v.id, reset_knobs=True), ctx=ctx)
+
+        @nb.on_click("btn_wasm_audition")
+        def _on_wasm_audition(ctx: Any) -> None:
+            ok = self._audition_wasm_cartridge()
+            if not ok:
+                ctx.toast("No WASM cartridge active")
+
+        @nb.on_click("btn_wasm_live_toggle")
+        def _on_wasm_live_toggle(ctx: Any) -> None:
+            self.wasm_live_auto_recompute = not self.wasm_live_auto_recompute
+            ctx.toast(f"WASM Live Auto-Recompute: {'ON' if self.wasm_live_auto_recompute else 'OFF'}")
+            if self.wasm_live_auto_recompute:
+                v = self._active_voice()
+                if v is not None and str(v.payload.get("engine_id", "")) == "wasm_synth":
+                    self._schedule_wasm_live_recompute(v.id)
 
         for _ki in range(8):
             def _make_wasm_knob_handler(idx: int) -> Any:
@@ -5874,9 +6112,10 @@ class GessoStudioApp:
         sc.hit_region(f"node:{seed_node.id}", *seed_box, capture_drag=False, cursor="pointer")
 
         q_cnt = self.render_queue_count()
+        guide_lbl = "⚡ WASM" if self._active_wasm_voice() is not None else "⚡ Guide"
         for wid, lbl, acc, rect in [
             ("btn_roll_seed", "Rnd", 0x64748B, (vw - 212.0, 87.0, 38.0, 28.0)),
-            ("btn_preview_guide", "⚡ Guide", 0x22C55E, (vw - 168.0, 87.0, 74.0, 28.0)),
+            ("btn_preview_guide", guide_lbl, 0x10B981 if guide_lbl == "⚡ WASM" else 0x22C55E, (vw - 168.0, 87.0, 74.0, 28.0)),
             (
                 "btn_render_voice",
                 f"✦ +Q ({q_cnt})" if q_cnt > 0 else "✦ Render",
@@ -6085,8 +6324,23 @@ class GessoStudioApp:
             fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
         )
         if eng == "wasm_synth" and active_cart is not None:
-            sc.text(rx + 14, ly + 12, f"Cartridge Knobs · {active_cart.id}", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
-            nb.button("btn_wasm_reset_knobs", "Reset", accent=C.from_hex(0x475569), rect=(rx + rw - 68.0, ly + 8.0, 56.0, 24.0))
+            btn_reset_r = (rx + rw - 58.0, ly + 8.0, 46.0, 24.0)
+            btn_live_r = (btn_reset_r[0] - 60.0, ly + 8.0, 56.0, 24.0)
+            btn_aud_r = (btn_live_r[0] - 78.0, ly + 8.0, 74.0, 24.0)
+            title_max_w = max(48.0, btn_aud_r[0] - (rx + 14.0) - 6.0)
+            sc.text(
+                rx + 14, ly + 12,
+                self._trunc(f"Knobs · {active_cart.id}", title_max_w, 12.0, bold=True),
+                font_size=12.0, bold=True, color=C.from_hex(0xF8FAFC),
+            )
+            nb.button("btn_wasm_audition", "♪ Audition", accent=C.from_hex(0x0284C7), rect=btn_aud_r)
+            nb.button(
+                "btn_wasm_live_toggle",
+                "⚡ Live" if self.wasm_live_auto_recompute else "○ Live",
+                accent=C.from_hex(0x10B981 if self.wasm_live_auto_recompute else 0x475569),
+                rect=btn_live_r,
+            )
+            nb.button("btn_wasm_reset_knobs", "Reset", accent=C.from_hex(0x475569), rect=btn_reset_r)
             sc.text(
                 rx + 14, ly + 32,
                 f"Author: {active_cart.author} · v{active_cart.version} · Sandboxed V8 WASM",
@@ -8464,9 +8718,10 @@ class GessoStudioApp:
         nb.text_input("seed_input", "", value=str(self.seed_value), rect=seed_r)
         sc.hit_region(f"node:{seed_node.id}", *seed_box, capture_drag=False, cursor="pointer")
         q_cnt = self.render_queue_count()
+        guide_lbl = "⚡ WASM" if self._active_wasm_voice() is not None else "⚡ Guide"
         for wid, lbl, acc, rect in [
             ("btn_roll_seed", "Rnd", 0x64748B, (vw - 212.0, 87.0, 38.0, 28.0)),
-            ("btn_preview_guide", "⚡ Guide", 0x22C55E, (vw - 168.0, 87.0, 74.0, 28.0)),
+            ("btn_preview_guide", guide_lbl, 0x10B981 if guide_lbl == "⚡ WASM" else 0x22C55E, (vw - 168.0, 87.0, 74.0, 28.0)),
             (
                 "btn_render_voice",
                 f"✦ +Q ({q_cnt})" if q_cnt > 0 else "✦ Render",
@@ -8994,6 +9249,11 @@ class GessoStudioApp:
                 self.notebook.push_overlay("live_transport", self._build_transport_overlay(meters))
             if self.render_busy and (tick % 3 == 0):
                 self.notebook.push_overlay("live_render", self._build_render_overlay())
+            if self._wasm_live_dirty_voice_id is not None:
+                try:
+                    self.flush_wasm_live_recompute()
+                except Exception:
+                    pass
             if self._auto_sync_external:
                 now = time.monotonic()
                 if now - self._last_external_sync_check >= self._external_sync_interval_sec:
