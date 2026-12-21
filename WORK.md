@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-017-p1` done; ready for `WRK-017-p2` Gesso Studio vertical slice `python3 -m ui --gesso`.)*
+*(Queue open — `WRK-017-p2` complete; ready for Phase 3 Lenses 2/3/4 or Wayland dogfooding `python3 -m ui --gesso`.)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -34,6 +34,11 @@
 - **Postcondition:** Pure-Python generators in `core/`/`engine/` produce deterministic derived `phrase` nodes from editable `Decimal`/chord parameters (`E(k, n, rot)`, swing, velocity accents, scale/chord voicing) with instant UI creation, live parameter re-derivation, and 1-click `Thaw` into manual Piano Roll editing (`pytest` + `tools/gate.py` 7/7 green).
 
 ## Done
+
+### WRK-017-p2: Gesso Studio Vertical Slice (`python3 -m ui --gesso`: Topbar + Lens 1 Composer + Lens 5 Provenance Graph)
+- **Because:** Proving the native Gesso Protocol v3 + Gestate zero-GIL audio architecture end-to-end on the two highest-value lenses (Composer Piano Roll/Finnish Lyrics + Provenance Graph) eliminates DOM/focus/drag regressions (`BUG-003/004/012/013/017`) and establishes deterministic `HeadlessSession` UI testing before porting Lenses 2/3/4 (`specs/014-gesso-studio-ui-and-gestate-audio.md`).
+- **Spec:** `specs/014-gesso-studio-ui-and-gestate-audio.md`
+- **Postcondition:** Shipped `ui/gesso_app.py` + `python3 -m ui --gesso` + `tests/test_gesso_studio_headless.py` (Topbar, Lens 1 GPU Piano Roll `C2..E6` with click-add/move/edge-resize/right-click delete/instant audition + multi-line Finnish Lyrics `TextArea` + live syllable/IPA guard + `Guide`/`Render` + live `Space` playback & 30 Hz playhead/VU `patch_overlay`, and Lens 5 `drape-core` Provenance Graph with semantic-zoom cards, Bezier wires, `Show hidden`, `Refresh Active Stale`, `Prune Unused`, and Node Inspector with `Thaw`/`Detach`); verified `8/8 passed in 3.27s` across `tests/test_gesso_studio_headless.py` + `tests/test_live_audio.py`, visual PNG inspection of both Lens 1 and Lens 5 (`lens1_composer.png`, `lens5_provenance_graph.png`), and `tools/gate.py` 7/7 green.
 
 ### WRK-017-p1: Native Zero-GIL Live Audio Engine (`engine/live_audio.py` + `studio_audio_slots.c` on Gestate `host.c`) + Gesso `SPEC-020` Phase 0
 - **Because:** Moving Super Studio off browser HTML/WebAudio onto a headlessly-testable Gesso desktop UI required (1) Gesso Protocol v3 (`ShellPolicy`, `screen_commands`, named `HitRegion`s, reusable `TextEditBuffer`/multi-line `TextArea`/`Dropdown`/`SegmentedTabs`/`ScrollArea`, coalesced `patch_overlay`, and display-free `HeadlessSession`) and (2) a native zero-GIL real-time audio engine reusing `~/gestate/gestate/host.c` with headless PCM/tap verification.
