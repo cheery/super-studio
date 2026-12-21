@@ -37,7 +37,7 @@ import numpy as np
 
 from core import Node
 from core.procedural import SCALE_INTERVALS, parse_key_signature
-from engine.audio_io import ensure_stereo_f32, read_audio_file
+from engine.audio_io import ensure_stereo_f32, read_audio_file, read_audio_peaks
 from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
 from engine.gesture_schema import GESTURE_STYLES
 from engine.live_audio import LiveAudioEngine
@@ -103,6 +103,7 @@ OUTLINER_W = 192.0
 TR_LANE_W = 136.0
 TR_HEADER_H = 28.0
 TR_HSCROLL_H = 12.0
+TR_VSCROLL_W = 10.0
 TR_ZOOM_MIN = 14.0
 TR_ZOOM_MAX = 96.0
 FX_MODULE_PARAMS: dict[str, list[tuple[str, str, str, float, float, float]]] = {
@@ -295,9 +296,10 @@ class GessoStudioApp:
         self._pr_rect: tuple[float, float, float, float] = (12.0, 124.0, 840.0, 510.0)
         self._last_render_error: str | None = None
 
-        # Track Arrangement Timeline state (`SPEC-017` + `SPEC-018`)
+        # Track Arrangement Timeline state (`SPEC-017` + `SPEC-018` + `BUG-029`)
         self.tr_px_per_beat: float = 34.0
         self.tr_left_beat: float = 0.0
+        self.tr_scroll_y: float = 0.0
         self._tr_rect: tuple[float, float, float, float] = (212.0, 124.0, 1050.0, 460.0)
         self._tr_selected_lane_id: str | None = None
         self._tr_selected_clip_id: str | None = None
@@ -305,7 +307,10 @@ class GessoStudioApp:
         self._tr_clip_src_id: str = ""
         self._tr_drag: dict[str, Any] | None = None
         self._tr_hscroll_drag: bool = False
+        self._tr_vscroll_drag: bool = False
         self._waveform_cache: dict[str, list[float]] = {}
+        self._anchor_cache_key: tuple[int, str | None, str | None, int] | None = None
+        self._anchor_cache_val: tuple[str | None, bool] = (None, False)
 
         # Mixer Console + Horizontal FX Rack state (`SPEC-017` + `SPEC-018` + `SPEC-019`)
         self.selected_mixer_channel_id: str | None = None
@@ -685,12 +690,19 @@ class GessoStudioApp:
         if not self.selected_phrase_id or not self.selected_voice_id:
             self.selected_realization_id = None
             self._anchor_hit = False
+            self._anchor_cache_key = None
             return
         g = self.controller.graph
         if self.selected_phrase_id not in g or self.selected_voice_id not in g:
             self.selected_realization_id = None
             self._anchor_hit = False
+            self._anchor_cache_key = None
             return
+        cache_key = (g.version, self.selected_phrase_id, self.selected_voice_id, self.seed_value)
+        if self._anchor_cache_key == cache_key:
+            self.selected_realization_id, self._anchor_hit = self._anchor_cache_val
+            return
+        self._anchor_cache_key = cache_key
         anchored = self.controller.resolve_render_anchor(
             self.selected_phrase_id, self.selected_voice_id, seed=self.seed_value
         )
@@ -700,6 +712,7 @@ class GessoStudioApp:
         else:
             self.selected_realization_id = None
             self._anchor_hit = False
+        self._anchor_cache_val = (self.selected_realization_id, self._anchor_hit)
 
     def _set_show_hidden(self, val: bool | None) -> None:
         self.show_hidden_nodes = (not self.show_hidden_nodes) if val is None else bool(val)
@@ -2892,6 +2905,14 @@ class GessoStudioApp:
                     self._tr_hscroll_from_local_x(float(loc[0]))
                 return
 
+            if rid == "track_vscroll":
+                self._context_menu = None
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 2:
+                    self._tr_vscroll_drag = True
+                    self._tr_vscroll_from_local_y(float(loc[1]))
+                return
+
             if rid == "track_timeline":
                 self._context_menu = None
                 loc = ev.get("local")
@@ -3169,6 +3190,11 @@ class GessoStudioApp:
                 if isinstance(loc, list) and len(loc) >= 1:
                     self._tr_hscroll_from_local_x(float(loc[0]))
                 return
+            if self._tr_vscroll_drag and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 2:
+                    self._tr_vscroll_from_local_y(float(loc[1]))
+                return
             if self._mixer_drag and ev.get("dragging"):
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 2:
@@ -3260,6 +3286,7 @@ class GessoStudioApp:
             self._pr_marquee = None
             self._tr_drag = None
             self._tr_hscroll_drag = False
+            self._tr_vscroll_drag = False
             self._mixer_drag = None
 
         @nb.on_event("wheel")
@@ -3287,14 +3314,25 @@ class GessoStudioApp:
                 delta_h = -dx if abs(dx) > 1e-6 else -dy
                 self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
                 return
+            if rid == "track_vscroll":
+                self._set_tr_scroll_y(self.tr_scroll_y - dy * 48.0)
+                return
             if rid == "track_timeline":
                 mods = ev.get("modifiers") or {}
                 if mods.get("ctrl"):
                     self.tr_px_per_beat = max(TR_ZOOM_MIN, min(TR_ZOOM_MAX, round(self.tr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
                     self._set_tr_left_beat(self.tr_left_beat)
                 else:
-                    delta_h = -dx if abs(dx) > 1e-6 else -dy
-                    self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
+                    scr = ev.get("screen")
+                    on_lane_rail = isinstance(scr, list) and len(scr) >= 1 and float(scr[0]) < (self._tr_rect[0] + TR_LANE_W)
+                    if on_lane_rail or mods.get("shift"):
+                        self._set_tr_scroll_y(self.tr_scroll_y - dy * 48.0)
+                    elif abs(dx) > 1e-6:
+                        self._set_tr_left_beat(self.tr_left_beat - dx * 2.0)
+                        if abs(dy) > 1e-6 and self._tr_max_scroll_y() > 1e-6:
+                            self._set_tr_scroll_y(self.tr_scroll_y - dy * 36.0)
+                    else:
+                        self._set_tr_left_beat(self.tr_left_beat - dy * 2.0)
                 return
             if rid == "step_grid":
                 mods = ev.get("modifiers") or {}
@@ -5006,21 +5044,14 @@ class GessoStudioApp:
         if cached is not None:
             return cached
         if not self.controller.blob_store.has(sha):
+            self._waveform_cache[sha] = []
             return []
         try:
-            pcm, _sr = read_audio_file(self.controller.blob_store.path_for(sha))
-            mono = np.mean(np.abs(ensure_stereo_f32(pcm)), axis=1)
-            if len(mono) < bins:
-                peaks = [float(np.max(mono))] * bins if len(mono) else []
-            else:
-                stride = len(mono) // bins
-                trimmed = mono[: stride * bins].reshape(bins, stride)
-                raw = np.max(trimmed, axis=1)
-                mx = float(np.max(raw)) or 1.0
-                peaks = [max(0.08, min(1.0, float(v) / mx)) for v in raw]
+            peaks = read_audio_peaks(self.controller.blob_store.path_for(sha), bins=bins)
             self._waveform_cache[sha] = peaks
             return peaks
         except Exception:
+            self._waveform_cache[sha] = []
             return []
 
     def _clip_duration_beats(self, clip: Mapping[str, Any]) -> float:
@@ -5047,19 +5078,55 @@ class GessoStudioApp:
                     total = math.ceil(end_b / 4.0) * 4.0
         return total
 
-    def _tr_visible_beats(self) -> float:
-        _tx, _ty, tw, _th = self._tr_rect
-        return max(40.0, tw - TR_LANE_W) / max(10.0, self.tr_px_per_beat)
+    def _tr_grid_h(self) -> float:
+        _tx, _ty, _tw, th = self._tr_rect
+        return max(60.0, th - TR_HEADER_H - TR_HSCROLL_H)
 
-    def _set_tr_left_beat(self, val: float) -> None:
-        max_left = max(0.0, self._tr_total_beats() - self._tr_visible_beats())
+    def _tr_lane_h(self, track: Node) -> float:
+        grid_h = self._tr_grid_h()
+        n_lanes = max(1, len(track.payload.get("lanes") or []))
+        return max(54.0, min(96.0, grid_h / n_lanes))
+
+    def _tr_max_scroll_y(self, track: Node | None = None) -> float:
+        tr = track if track is not None else self._active_track()
+        if tr is None:
+            return 0.0
+        n_lanes = max(1, len(tr.payload.get("lanes") or []))
+        return max(0.0, n_lanes * self._tr_lane_h(tr) - self._tr_grid_h())
+
+    def _set_tr_scroll_y(self, val: float, track: Node | None = None) -> None:
+        max_y = self._tr_max_scroll_y(track)
+        self.tr_scroll_y = max(0.0, min(max_y, float(val)))
+
+    def _tr_vscroll_from_local_y(self, ly: float) -> None:
+        tr = self._active_track()
+        grid_h = self._tr_grid_h()
+        max_y = self._tr_max_scroll_y(tr)
+        if max_y <= 1e-6 or tr is None:
+            self.tr_scroll_y = 0.0
+            return
+        total_h = max(grid_h, max(1, len(tr.payload.get("lanes") or [])) * self._tr_lane_h(tr))
+        thumb_h = max(24.0, (grid_h - 4.0) * min(1.0, grid_h / max(1.0, total_h)))
+        max_travel = max(1.0, (grid_h - 4.0) - thumb_h)
+        ratio = max(0.0, min(1.0, (ly - 2.0 - thumb_h * 0.5) / max_travel))
+        self.tr_scroll_y = ratio * max_y
+
+    def _tr_visible_beats(self, track: Node | None = None) -> float:
+        _tx, _ty, tw, _th = self._tr_rect
+        vscroll_w = TR_VSCROLL_W if self._tr_max_scroll_y(track) > 1e-6 else 0.0
+        return max(40.0, tw - TR_LANE_W - vscroll_w) / max(10.0, self.tr_px_per_beat)
+
+    def _set_tr_left_beat(self, val: float, track: Node | None = None) -> None:
+        max_left = max(0.0, self._tr_total_beats(track) - self._tr_visible_beats(track))
         self.tr_left_beat = max(0.0, min(max_left, float(val)))
 
     def _tr_hscroll_from_local_x(self, lx: float) -> None:
         _tx, _ty, tw, _th = self._tr_rect
-        grid_w = max(40.0, tw - TR_LANE_W)
-        total_b = self._tr_total_beats()
-        vis_b = self._tr_visible_beats()
+        tr = self._active_track()
+        vscroll_w = TR_VSCROLL_W if self._tr_max_scroll_y(tr) > 1e-6 else 0.0
+        grid_w = max(40.0, tw - TR_LANE_W - vscroll_w)
+        total_b = self._tr_total_beats(tr)
+        vis_b = self._tr_visible_beats(tr)
         max_left = max(0.0, total_b - vis_b)
         if max_left <= 1e-6:
             self.tr_left_beat = 0.0
@@ -5068,12 +5135,6 @@ class GessoStudioApp:
         max_travel = max(1.0, (grid_w - 4.0) - thumb_w)
         ratio = max(0.0, min(1.0, (lx - 2.0 - thumb_w * 0.5) / max_travel))
         self.tr_left_beat = ratio * max_left
-
-    def _tr_lane_h(self, track: Node) -> float:
-        _tx, _ty, _tw, th = self._tr_rect
-        grid_h = max(60.0, th - TR_HEADER_H - TR_HSCROLL_H)
-        n_lanes = max(1, len(track.payload.get("lanes") or []))
-        return max(54.0, min(96.0, grid_h / n_lanes))
 
     def _handle_track_pointer_down(
         self, ctx: Any, lx: float, ly: float, btn: str, sx: float, sy: float
@@ -5085,7 +5146,7 @@ class GessoStudioApp:
         if not lanes:
             return
         lane_h = self._tr_lane_h(tr)
-        lane_idx = max(0, min(len(lanes) - 1, int(ly // lane_h)))
+        lane_idx = max(0, min(len(lanes) - 1, int((max(0.0, ly) + self.tr_scroll_y) // lane_h)))
         lane_id = str(lanes[lane_idx]["lane_id"])
 
         # Left lane header click selects target lane
@@ -5148,7 +5209,7 @@ class GessoStudioApp:
         if not lanes:
             return
         lane_h = self._tr_lane_h(tr)
-        lane_idx = max(0, min(len(lanes) - 1, int(max(0.0, ly) // lane_h)))
+        lane_idx = max(0, min(len(lanes) - 1, int((max(0.0, ly) + self.tr_scroll_y) // lane_h)))
         new_lane = str(lanes[lane_idx]["lane_id"])
         beat = max(0.0, self.tr_left_beat + (lx - TR_LANE_W) / max(10.0, self.tr_px_per_beat))
         delta_b = beat - float(self._tr_drag["start_beat"])
@@ -5240,7 +5301,8 @@ class GessoStudioApp:
             self._tr_selected_lane_id = str(lanes[0]["lane_id"])
 
         total_beats = self._tr_total_beats(track)
-        self._set_tr_left_beat(self.tr_left_beat)
+        self._set_tr_scroll_y(self.tr_scroll_y, track)
+        self._set_tr_left_beat(self.tr_left_beat, track)
         sc.text(
             tx + 10, ty + 7,
             f"Arrangement Timeline · {len(lanes)} lanes · {len(clips)} clips · {len(autos)} auto · {int(total_beats // 4)} bars",
@@ -5259,17 +5321,25 @@ class GessoStudioApp:
         ]:
             nb.button(wid, lbl, accent=C.from_hex(0x475569), rect=rect)
 
-        grid_x = tx + TR_LANE_W
-        grid_w = max(40.0, tw - TR_LANE_W)
-        grid_h = max(60.0, th - TR_HEADER_H - TR_HSCROLL_H)
+        grid_h = self._tr_grid_h()
         lane_h = self._tr_lane_h(track)
+        max_scroll_y = self._tr_max_scroll_y(track)
+        has_vscroll = max_scroll_y > 1e-6
+        vscroll_w = TR_VSCROLL_W if has_vscroll else 0.0
+        grid_x = tx + TR_LANE_W
+        grid_w = max(40.0, tw - TR_LANE_W - vscroll_w)
+        grid_right = grid_x + grid_w
+        view_top = ty + TR_HEADER_H
+        view_bot = view_top + grid_h
 
-        sc.push_clip(tx + 1, ty + TR_HEADER_H, tw - 2, grid_h)
-        # Lane rows & left headers
+        sc.push_clip(tx + 1, view_top, tw - 2 - vscroll_w, grid_h)
+        # Lane rows & left headers (culled to vertical viewport)
         lane_y_map: dict[str, float] = {}
         for idx, ln in enumerate(lanes):
             lid = str(ln["lane_id"])
-            ly = ty + TR_HEADER_H + idx * lane_h
+            ly = view_top + idx * lane_h - self.tr_scroll_y
+            if ly + lane_h < view_top or ly > view_bot:
+                continue
             lane_y_map[lid] = ly
             is_sel_lane = lid == self._tr_selected_lane_id
             sc.rounded_rect(
@@ -5286,24 +5356,25 @@ class GessoStudioApp:
             )
 
         # Clipped beat grid, clips & automation ramps
-        sc.push_clip(grid_x, ty + TR_HEADER_H, grid_w - 1, grid_h)
+        sc.push_clip(grid_x, view_top, grid_w - 1, grid_h)
         b = float(max(0, int(math.floor(self.tr_left_beat))))
         while b <= total_beats + 0.01:
             bx_l = grid_x + (b - self.tr_left_beat) * self.tr_px_per_beat
-            if bx_l > tx + tw:
+            if bx_l > grid_right:
                 break
             if bx_l >= grid_x - 2.0:
                 is_bar = abs(b % 4.0) < 1e-6
                 sc.rounded_rect(
-                    bx_l, ty + TR_HEADER_H, 1.5 if is_bar else 1.0, grid_h,
+                    bx_l, view_top, 1.5 if is_bar else 1.0, grid_h,
                     fill=C.from_hex(0x334155 if is_bar else 0x172033),
                 )
                 if is_bar:
-                    sc.text(bx_l + 3.0, ty + TR_HEADER_H + 2.0, f"B{int(b // 4) + 1}", font_size=9.0, mono=True, color=C.from_hex(0x64748B))
+                    sc.text(bx_l + 3.0, view_top + 2.0, f"B{int(b // 4) + 1}", font_size=9.0, mono=True, color=C.from_hex(0x64748B))
             b += 1.0
 
         # Draw clips
         palette = [0x0284C7, 0x059669, 0x7C3AED, 0xD97706, 0x0EA5E9]
+        wf_col = C(240, 249, 255, 115)
         for idx, cl in enumerate(clips):
             lid = str(cl.get("lane_id", ""))
             if lid not in lane_y_map:
@@ -5313,7 +5384,7 @@ class GessoStudioApp:
             db = self._clip_duration_beats(cl)
             cx0 = grid_x + (sb - self.tr_left_beat) * self.tr_px_per_beat
             cw0 = max(24.0, db * self.tr_px_per_beat)
-            if cx0 + cw0 < grid_x or cx0 > tx + tw:
+            if cx0 + cw0 < grid_x or cx0 > grid_right:
                 continue
             src_id = str(cl.get("source_node_id", ""))
             stale = src_id in g and g.is_stale(src_id)
@@ -5326,25 +5397,30 @@ class GessoStudioApp:
                 border_width=2.0 if is_sel else 1.0,
                 border_color=C.from_hex(0xF8FAFC if is_sel else 0x7DD3FC),
             )
-            # Peak waveform silhouette inside clip (`SPEC-018`)
+            # Peak waveform silhouette inside clip (`SPEC-018` + viewport bar culling `BUG-029`)
             if src_id in g and g.get(src_id).kind == "realization" and cw0 >= 48.0:
                 sha = str(g.get(src_id).payload.get("audio_sha256", ""))
                 peaks = self._get_clip_peaks(sha)
                 if peaks:
-                    n_bars = min(len(peaks), max(8, int((cw0 - 12.0) // 4.0)))
+                    n_bars = min(len(peaks), max(8, int((cw0 - 12.0) // 6.0)))
                     bar_step = (cw0 - 12.0) / max(1, n_bars)
+                    bar_w = max(1.5, bar_step - 1.5)
                     wf_top = ly + 32.0
                     wf_h = max(10.0, ch0 - 30.0)
                     wf_mid = wf_top + wf_h * 0.5
-                    for bi in range(n_bars):
-                        pk = peaks[int(bi * len(peaks) / n_bars)]
+                    base_x = cx0 + 6.0
+                    bi_start = max(0, int(math.floor((grid_x - base_x) / max(1e-6, bar_step))))
+                    bi_end = min(n_bars, int(math.ceil((grid_right - base_x) / max(1e-6, bar_step))) + 1)
+                    n_peaks = len(peaks)
+                    for bi in range(bi_start, bi_end):
+                        pk = peaks[(bi * n_peaks) // n_bars]
                         bh = max(2.0, wf_h * 0.85 * pk)
                         sc.rounded_rect(
-                            cx0 + 6.0 + bi * bar_step,
+                            base_x + bi * bar_step,
                             wf_mid - bh * 0.5,
-                            max(1.5, bar_step - 1.5),
+                            bar_w,
                             bh,
-                            fill=C(240, 249, 255, 115),
+                            fill=wf_col,
                         )
             cl_lbl = str(cl.get("label") or src_id)
             if len(cl_lbl) > max(6, int(cw0 // 7)):
@@ -5363,7 +5439,7 @@ class GessoStudioApp:
             db = float(au.get("duration_beats", 4.0))
             ax0 = grid_x + (sb - self.tr_left_beat) * self.tr_px_per_beat
             aw0 = max(28.0, db * self.tr_px_per_beat)
-            if ax0 + aw0 < grid_x or ax0 > tx + tw:
+            if ax0 + aw0 < grid_x or ax0 > grid_right:
                 continue
             ah0 = max(24.0, lane_h - 18.0)
             is_sel_au = str(au.get("auto_id")) == self._tr_selected_auto_id
@@ -5394,18 +5470,32 @@ class GessoStudioApp:
         sc.pop_clip()
         sc.pop_clip()
 
+        # Optional right-edge vertical scrollbar (`track_vscroll`) when lanes overflow viewport
+        if has_vscroll:
+            vs_x = tx + tw - TR_VSCROLL_W - 1.0
+            sc.rounded_rect(vs_x, view_top, TR_VSCROLL_W, grid_h, fill=C.from_hex(0x0A101E))
+            total_h = max(grid_h, len(lanes) * lane_h)
+            thumb_h = max(24.0, (grid_h - 4.0) * min(1.0, grid_h / max(1.0, total_h)))
+            max_v_travel = max(0.0, (grid_h - 4.0) - thumb_h)
+            thumb_y = view_top + 2.0 + (self.tr_scroll_y / max_scroll_y) * max_v_travel
+            sc.rounded_rect(
+                vs_x + 2.0, thumb_y, TR_VSCROLL_W - 4.0, thumb_h, corner_radius=3.0,
+                fill=C.from_hex(0x38BDF8 if self._tr_vscroll_drag else 0x64748B),
+            )
+            sc.hit_region("track_vscroll", vs_x, view_top, TR_VSCROLL_W, grid_h, capture_drag=True, capture_wheel=True, cursor="pointer")
+
         # Bottom horizontal scrollbar (`track_hscroll`)
-        hs_y = ty + TR_HEADER_H + grid_h
+        hs_y = view_top + grid_h
         sc.rounded_rect(tx + 1, hs_y, tw - 2, TR_HSCROLL_H, fill=C.from_hex(0x0A101E))
         sc.text(tx + 8, hs_y + 1, f"b{self.tr_left_beat:.1f}", font_size=8.5, mono=True, color=C.from_hex(0x64748B))
-        vis_b = self._tr_visible_beats()
+        vis_b = self._tr_visible_beats(track)
         max_left = max(0.0, total_beats - vis_b)
         thumb_w = max(28.0, (grid_w - 4.0) * min(1.0, vis_b / max(0.01, total_beats)))
         max_travel = max(0.0, (grid_w - 4.0) - thumb_w)
         thumb_x = grid_x + 2.0 + (0.0 if max_left <= 1e-6 else (self.tr_left_beat / max_left) * max_travel)
         sc.rounded_rect(thumb_x, hs_y + 2.0, thumb_w, TR_HSCROLL_H - 4.0, corner_radius=3.0, fill=C.from_hex(0x38BDF8 if (self._tr_hscroll_drag or max_left > 1e-6) else 0x1E293B))
 
-        sc.hit_region("track_timeline", tx, ty + TR_HEADER_H, tw, grid_h, capture_drag=True, capture_wheel=True, cursor="pointer")
+        sc.hit_region("track_timeline", tx, view_top, tw - vscroll_w, grid_h, capture_drag=True, capture_wheel=True, cursor="pointer")
         sc.hit_region("track_hscroll", grid_x, hs_y, grid_w, TR_HSCROLL_H, capture_drag=True, capture_wheel=True, cursor="pointer")
 
         # Bottom Arrangement Mix Bar

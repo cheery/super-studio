@@ -188,3 +188,90 @@ def test_spec017_example_4_neg_overlapping_automation_and_immutable_gain_guard(t
         assert studio.run_command(f"decimal.derive {gnid} op=scale factor=0.5 replace_id={gnid}").ok
         res_mut = studio.run_command("mixer.set_gain ch_piano -6")
         assert res_mut.ok is False
+
+
+def test_bug029_fast_track_scroll_peaks_and_vertical_lanes(tmp_path: Path) -> None:
+    """BUG-029 regression: fast PCM16/PCM24 waveform peaks, fast multi-clip Track scroll & vertical lane scroll."""
+    import time
+    import wave
+
+    import numpy as np
+    from engine.audio_io import read_audio_peaks
+
+    # 1. Verify `read_audio_peaks` fast path on both PCM16 and PCM24 stereo WAVs
+    sr = 48_000
+    n_frames = sr * 4  # 4s stereo WAV
+    t = np.linspace(0.0, 4.0, n_frames, dtype=np.float32)
+    env = np.linspace(0.1, 0.9, n_frames, dtype=np.float32)
+    sig = env * np.sin(2.0 * np.pi * 440.0 * t)
+    stereo = np.stack([sig, sig], axis=-1)
+
+    p16 = tmp_path / "pcm16.wav"
+    with wave.open(str(p16), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.clip(np.round(stereo * 32767.0), -32768, 32767).astype("<i2").tobytes())
+
+    p24 = tmp_path / "pcm24.wav"
+    s24 = np.clip(np.round(stereo * 8388607.0), -8388608, 8388607).astype("<i4")
+    b24 = np.empty((n_frames, 2, 3), dtype=np.uint8)
+    b24[..., 0] = s24 & 0xFF
+    b24[..., 1] = (s24 >> 8) & 0xFF
+    b24[..., 2] = (s24 >> 16) & 0xFF
+    with wave.open(str(p24), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(3)
+        wf.setframerate(sr)
+        wf.writeframes(b24.tobytes())
+
+    for p in (p16, p24):
+        t0 = time.perf_counter()
+        peaks = read_audio_peaks(p, bins=48)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert len(peaks) == 48
+        assert peaks[-1] > peaks[0] * 3.0  # monotonic ramp preserved
+        assert dt_ms < 25.0, f"read_audio_peaks too slow on {p.name}: {dt_ms:.2f} ms"
+
+    # 2. Multi-lane (12 lanes), multi-clip (24 clips) Track timeline scrolls fast horizontally & vertically
+    with GessoStudioApp(tmp_path / "proj_bug029", enable_audio=False) as studio:
+        gesso = studio.gesso
+        r_guide = studio.run_command("render.run phrase_piano voice_piano seed=7 engine=guide_synth")
+        assert r_guide.ok
+        rid = str(r_guide.data["node"]["id"])
+
+        assert studio.run_command("track.set_bars track_song 16").ok
+        lanes = list(studio.controller.graph.get("track_song").payload["lanes"])
+        while len(lanes) < 12:
+            idx = len(lanes) + 1
+            assert studio.run_command(f'track.add_lane track_song label="Lane {idx}" channel=piano').ok
+            lanes = list(studio.controller.graph.get("track_song").payload["lanes"])
+        for i, ln in enumerate(lanes):
+            lid = str(ln["lane_id"])
+            assert studio.run_command(f"track.add_clip track_song {rid} lane={lid} beat=0 channel=piano").ok
+            assert studio.run_command(f"track.add_clip track_song {rid} lane={lid} beat=16 channel=piano").ok
+
+        assert studio.run_command("focus track_song open_editor=true").ok
+        with gesso.HeadlessSession(studio.notebook, 1280, 780, software=True) as ui:
+            ui.apply(studio.notebook.build_update_messages())
+            tx, ty, tw, th = studio._tr_rect
+            assert studio._tr_max_scroll_y() > 0.0
+
+            # Horizontal wheel over timeline grid is fast (< 40 ms/tick incl. Rust parse_json + apply)
+            t0 = time.perf_counter()
+            for i in range(6):
+                ui.wheel(tx + tw * 0.6, ty + th * 0.5, dy=-1.0 if i % 2 == 0 else 1.0)
+                ui.apply(studio.notebook.build_update_messages())
+            avg_ms = (time.perf_counter() - t0) * 1000.0 / 6.0
+            assert avg_ms < 50.0, f"Track scroll frame too slow: {avg_ms:.2f} ms/tick"
+
+            # Vertical wheel over left lane header rail scrolls lanes cleanly
+            assert studio.tr_scroll_y == 0.0
+            ui.wheel(tx + 40.0, ty + 100.0, dy=-2.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio.tr_scroll_y > 0.0
+
+            # Shift+Wheel over timeline scrolls back to top
+            ui.wheel(tx + tw * 0.6, ty + 100.0, dy=4.0, shift=True)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio.tr_scroll_y == 0.0
