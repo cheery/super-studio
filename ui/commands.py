@@ -9,13 +9,38 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 import json
+import math
+from pathlib import Path
 import re
 from typing import Any, Callable, Mapping
 
+import numpy as np
+
+from engine.audio_io import ensure_stereo_f32, read_audio_file, write_audio_file
 from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INST_TO_ID, resolve_stem_instrument
 from .server import StudioApp
+
+FX_MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "hpf": {"type": "hpf", "enabled": True, "freq_hz": 80.0},
+    "eq3": {"type": "eq3", "enabled": True, "low_db": 0.0, "mid_db": 0.0, "high_db": 0.0},
+    "comp": {"type": "comp", "enabled": True, "threshold_db": -16.0, "ratio": 3.0, "attack_ms": 12.0, "release_ms": 140.0},
+    "drive": {"type": "drive", "enabled": True, "amount": 0.25},
+    "chorus": {"type": "chorus", "enabled": True, "wet": 0.25, "rate_hz": 1.2},
+    "delay": {"type": "delay", "enabled": True, "wet": 0.22, "time_ms": 375.0, "feedback": 0.35},
+    "room": {"type": "room", "enabled": True, "wet": 0.22, "decay_sec": 1.6},
+    "limiter": {"type": "limiter", "enabled": True, "ceiling_db": -1.0},
+}
+
+
+def _parse_indices(raw: str) -> list[int]:
+    out: list[int] = []
+    for part in raw.split(","):
+        s = part.strip()
+        if s:
+            out.append(int(s))
+    return sorted(set(out))
 
 _SIMPLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-:#/@+]+$")
 _LEGACY_STEM_INST_ALIASES = frozenset(STEM_INST_TO_ID) | frozenset({"piano_ballad", "upright_bass", "strings_ensemble"})
@@ -597,6 +622,101 @@ class CommandBus:
             canon = format_command("note.delete", pid, idx=idx)
             return f"Deleted note #{idx}", res, True, canon
 
+        if v == "phrase.set_bars":
+            if len(args) < 2:
+                raise ValueError("Usage: phrase.set_bars <phrase_id> <bars>")
+            pid = self._resolve_node_ref(args[0])
+            bars = float(args[1])
+            if not (1.0 <= bars <= 64.0):
+                raise ValueError(f"Phrase length_bars must be in [1, 64], got {bars}")
+            phrase = g.get(pid)
+            p = phrase.payload_copy()
+            p["length_bars"] = int(bars) if bars.is_integer() else bars
+            res = c.update_node(pid, {"payload": p})
+            return f"Phrase length = {p['length_bars']} bars", res, True, format_command("phrase.set_bars", pid, p["length_bars"])
+
+        if v == "note.move_many":
+            if len(args) < 1 or "indices" not in kw:
+                raise ValueError("Usage: note.move_many <phrase_id> indices=0,1 dbeat=1.0 dpitch=0")
+            pid = self._resolve_node_ref(args[0])
+            idxs = _parse_indices(kw["indices"])
+            dbeat = float(kw.get("dbeat", "0"))
+            dpitch = int(kw.get("dpitch", "0"))
+            phrase = g.get(pid)
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            if not idxs:
+                raise ValueError("No note indices specified")
+            min_b = min(float(notes[i].get("start_beat", 0.0)) for i in idxs if 0 <= i < len(notes))
+            eff_db = max(-min_b, dbeat)
+            for i in idxs:
+                if 0 <= i < len(notes):
+                    notes[i]["start_beat"] = max(0.0, round((float(notes[i].get("start_beat", 0.0)) + eff_db) * 16.0) / 16.0)
+                    notes[i]["pitch"] = max(0, min(127, int(notes[i].get("pitch", 60)) + dpitch))
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.move_many", pid, indices=",".join(str(i) for i in idxs), dbeat=eff_db, dpitch=dpitch)
+            return f"Moved {len(idxs)} note(s)", res, True, canon
+
+        if v == "note.delete_many":
+            if len(args) < 1 or "indices" not in kw:
+                raise ValueError("Usage: note.delete_many <phrase_id> indices=0,1")
+            pid = self._resolve_node_ref(args[0])
+            idxs = _parse_indices(kw["indices"])
+            phrase = g.get(pid)
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            idx_set = {i for i in idxs if 0 <= i < len(notes)}
+            if not idx_set:
+                raise IndexError("No valid note indices to delete")
+            p["notes"] = [n for i, n in enumerate(notes) if i not in idx_set]
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.delete_many", pid, indices=",".join(str(i) for i in sorted(idx_set)))
+            return f"Deleted {len(idx_set)} note(s)", res, True, canon
+
+        if v == "note.transpose":
+            if len(args) < 1 or "semitones" not in kw:
+                raise ValueError("Usage: note.transpose <phrase_id> semitones=12 [indices=0,1]")
+            pid = self._resolve_node_ref(args[0])
+            semi = int(kw["semitones"])
+            phrase = g.get(pid)
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            target_idxs = _parse_indices(kw["indices"]) if kw.get("indices") else list(range(len(notes)))
+            for i in target_idxs:
+                if 0 <= i < len(notes):
+                    notes[i]["pitch"] = max(0, min(127, int(notes[i].get("pitch", 60)) + semi))
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            sign = "+" if semi >= 0 else ""
+            canon = format_command("note.transpose", pid, semitones=semi, indices=kw.get("indices"))
+            return f"Transposed {len(target_idxs)} note(s) by {sign}{semi}st", res, True, canon
+
+        if v == "note.paste":
+            if len(args) < 1 or "notes_json" not in kw:
+                raise ValueError("Usage: note.paste <phrase_id> notes_json=<json> [offset_beat=0]")
+            pid = self._resolve_node_ref(args[0])
+            raw_list = json.loads(kw["notes_json"])
+            if not isinstance(raw_list, list) or not raw_list:
+                raise ValueError("`notes_json` must be a non-empty JSON list of note dicts")
+            offset_b = float(kw.get("offset_beat", "0"))
+            phrase = g.get(pid)
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            start_idx = len(notes)
+            for item in raw_list:
+                nt = dict(item)
+                nt["start_beat"] = max(0.0, float(nt.get("start_beat", 0.0)) + offset_b)
+                nt["dur_beats"] = max(0.0625, float(nt.get("dur_beats", nt.get("duration_beats", 0.5))))
+                nt["pitch"] = max(0, min(127, int(nt.get("pitch", 60))))
+                nt["velocity"] = max(1, min(127, int(nt.get("velocity", 96))))
+                notes.append(nt)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            new_idxs = list(range(start_idx, len(notes)))
+            canon = format_command("note.paste", pid, notes_json=kw["notes_json"], offset_beat=offset_b)
+            return f"Pasted {len(new_idxs)} note(s)", {"indices": new_idxs, **res}, True, canon
+
         if v == "lyrics.set":
             if len(args) < 2:
                 raise ValueError("Usage: lyrics.set <phrase_id> <text>")
@@ -895,6 +1015,39 @@ class CommandBus:
             canon = format_command("track.render", tid, mixer=mid)
             return f"Rendered arrangement {res['node']['id']}", res, not bool(res.get("cache_hit")), canon
 
+        if v == "track.set_bars":
+            if len(args) < 2:
+                raise ValueError("Usage: track.set_bars <track_id> <bars>")
+            tid = self._resolve_node_ref(args[0])
+            bars = float(args[1])
+            if not (1.0 <= bars <= 128.0):
+                raise ValueError(f"Track length_bars must be in [1, 128], got {bars}")
+            tr = g.get(tid)
+            tp = tr.payload_copy()
+            tp["length_bars"] = int(bars) if bars.is_integer() else bars
+            res = c.update_node(tid, {"payload": tp})
+            return f"Track length = {tp['length_bars']} bars", res, True, format_command("track.set_bars", tid, tp["length_bars"])
+
+        if v == "track.delete_auto":
+            if len(args) < 1 or "auto_id" not in kw:
+                raise ValueError("Usage: track.delete_auto <track_id> auto_id=<id>")
+            tid = self._resolve_node_ref(args[0])
+            aid = kw["auto_id"]
+            tr = g.get(tid)
+            tp = tr.payload_copy()
+            autos = list(tp.get("automations") or [])
+            removed = next((a for a in autos if a.get("auto_id") == aid), None)
+            if removed is None:
+                raise LookupError(f"Automation `{aid}` not found on track `{tid}`")
+            tp["automations"] = [a for a in autos if a.get("auto_id") != aid]
+            res = c.update_node(tid, {"payload": tp})
+            cnid = str(removed.get("curve_node_id") or "")
+            if cnid and cnid in g:
+                cn = g.get(cnid)
+                if not cn.is_named and not g.owner_ids(cnid) and not g.tags_for_node(cnid):
+                    c.delete_node(cnid)
+            return f"Deleted automation {aid}", res, True, format_command("track.delete_auto", tid, auto_id=aid)
+
         # ---- Mixer & FX Rack Commands (`SPEC-017`) ----
         if v == "mixer.create_channel":
             if len(args) < 1:
@@ -1026,6 +1179,115 @@ class CommandBus:
             fp["modules"] = mods
             res = c.update_node(fid, {"payload": fp})
             return f"FX {mods[idx].get('type', '?').upper()}.{key} = {val:g}", res, True, format_command("fx.set_param", fid, idx=idx, key=key, value=val)
+
+        if v == "mixer.set_send":
+            if len(args) < 1 or "send_id" not in kw or "level" not in kw:
+                raise ValueError("Usage: mixer.set_send <channel_id> send_id=<id> level=<0..1.5>")
+            cid = self._resolve_node_ref(args[0])
+            sid = kw["send_id"]
+            lvl = max(0.0, min(1.5, round(float(kw["level"]), 2)))
+            ch = g.get(cid)
+            if ch.kind != "mix_channel":
+                raise TypeError(f"Expected `mix_channel`, got `{ch.kind}` ({cid})")
+            sends = list(ch.payload.get("sends") or []) if isinstance(ch.payload.get("sends"), list) else []
+            target_s = next((s for s in sends if s.get("send_id") == sid), None)
+            if target_s is None:
+                raise LookupError(f"Send `{sid}` not found on channel `{cid}`")
+            lnid = target_s.get("level_node_id")
+            if lnid and str(lnid) in g:
+                ln = g.get(str(lnid))
+                if not ln.is_editable:
+                    raise ValueError(f"Send level node `{ln.id}` is derived/immutable — thaw it first")
+                res = c.update_node(ln.id, {"payload": {"value": Decimal(str(lvl)), "unit": "send"}})
+            else:
+                cp = ch.payload_copy()
+                for s in cp["sends"]:
+                    if s.get("send_id") == sid:
+                        s["level"] = Decimal(str(lvl))
+                res = c.update_node(cid, {"payload": cp})
+            return f"Send {sid} = {lvl:.2f}", res, True, format_command("mixer.set_send", cid, send_id=sid, level=lvl)
+
+        if v == "fx.add_module":
+            if len(args) < 1 or "type" not in kw:
+                raise ValueError("Usage: fx.add_module <fx_chain_id> type=<hpf|eq3|comp|drive|chorus|delay|room|limiter>")
+            fid = self._resolve_node_ref(args[0])
+            mtype = kw["type"].strip().lower()
+            if mtype not in FX_MODULE_DEFAULTS:
+                raise ValueError(f"Unknown FX module type `{mtype}` (valid: {', '.join(sorted(FX_MODULE_DEFAULTS))})")
+            fn = g.get(fid)
+            fp = fn.payload_copy()
+            mods = [dict(m) for m in (fp.get("modules") or [])]
+            mods.append(dict(FX_MODULE_DEFAULTS[mtype]))
+            fp["modules"] = mods
+            res = c.update_node(fid, {"payload": fp})
+            return f"Added {mtype.upper()} to {fn.name or fid}", res, True, format_command("fx.add_module", fid, type=mtype)
+
+        if v == "fx.remove_module":
+            if len(args) < 1 or "idx" not in kw:
+                raise ValueError("Usage: fx.remove_module <fx_chain_id> idx=<int>")
+            fid = self._resolve_node_ref(args[0])
+            idx = int(kw["idx"])
+            fn = g.get(fid)
+            fp = fn.payload_copy()
+            mods = [dict(m) for m in (fp.get("modules") or [])]
+            if not (0 <= idx < len(mods)):
+                raise IndexError(f"FX module index {idx} out of range")
+            removed = mods.pop(idx)
+            fp["modules"] = mods
+            res = c.update_node(fid, {"payload": fp})
+            return f"Removed {str(removed.get('type', '?')).upper()}", res, True, format_command("fx.remove_module", fid, idx=idx)
+
+        if v == "export.master":
+            tid = self._resolve_node_ref(kw["track"]) if kw.get("track") else None
+            mid = self._resolve_node_ref(kw["mixer"]) if kw.get("mixer") else None
+            if mid is None:
+                m_tag = g.get_tag_node("project.master")
+                mid = m_tag.id if m_tag is not None and m_tag.kind == "mix_board" else None
+            # Prefer rendering active track against master mixer; fall back to latest realization if track empty
+            out_node: dict[str, Any] | None = None
+            if tid is None:
+                tracks = g.nodes(kind="track")
+                tid = next((t.id for t in tracks if t.payload.get("clips")), tracks[0].id if tracks else None)
+            if tid and tid in g and g.get(tid).payload.get("clips"):
+                r = c.command_render_arrangement({"track_id": tid, "mixer_id": mid})
+                out_node = r["node"]
+                self._call_hook("on_rendered", r)
+            elif mid and mid in g:
+                # Check if any channel has direct placements
+                bd = g.get(mid)
+                has_pl = any(g.get(str(cid)).payload.get("placements") for cid in (bd.payload.get("channel_ids") or ()) if str(cid) in g)
+                if has_pl:
+                    r = c.command_bounce_mix({"board_id": mid})
+                    out_node = r["node"]
+                    self._call_hook("on_rendered", r)
+            if out_node is None:
+                reals = g.nodes(kind="realization")
+                if not reals:
+                    raise ValueError("Nothing to export — place clips on a track or render a take first")
+                out_node = {"id": reals[-1].id, "payload": reals[-1].payload}
+
+            sha = str(out_node["payload"]["audio_sha256"])
+            pcm, sr = read_audio_file(c.blob_store.path_for(sha), target_sr=48000)
+            pcm = ensure_stereo_f32(pcm)
+            peak = float(np.max(np.abs(pcm))) if len(pcm) else 0.0
+            rms = float(np.sqrt(np.mean(np.square(pcm.astype(np.float64))))) if len(pcm) else 0.0
+            peak_dbfs = round(20.0 * math.log10(max(1e-9, peak)), 2)
+            rms_db = round(20.0 * math.log10(max(1e-9, rms)), 2)
+            dur_sec = round(len(pcm) / float(sr), 3)
+
+            raw_path = kw.get("path", "").strip()
+            out_path = Path(raw_path).expanduser() if raw_path else (c.project_dir / "exports" / f"{c.project_dir.name}_master.wav")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            write_audio_file(out_path, pcm, sr)
+            data = {
+                "path": str(out_path.resolve()),
+                "duration_sec": dur_sec,
+                "peak_dbfs": peak_dbfs,
+                "rms_db": rms_db,
+                "source_node_id": out_node["id"],
+            }
+            canon = format_command("export.master", path=str(out_path))
+            return f"Exported {out_path.name} ({dur_sec:.1f}s · peak {peak_dbfs:+.1f} dBFS · RMS {rms_db:+.1f} dB)", data, False, canon
 
         # ---- Engine & Graph ----
         if v == "render.run":

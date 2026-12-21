@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 021: Ship `WRK-022` Studio Ergonomics Across Phrase (`WRK-015`), Track Live Automation & Waveforms, and Mixer Sends / Multi-Knob FX / Master WAV Export (`SPEC-018`)
+
+### Decisions
+
+- **DEC-029**: Evaluate Track `curve` automation nodes directly into Gestate's per-frame C `auto_gain` (relative linear multiplier `10^((curve_db - base_db)/20)`) and `auto_pan` (additive offset `curve_pan - base_pan`) buffers inside `GessoStudioApp._sync_audio_for_track()` using `engine.mixer_dsp.evaluate_automation_samples()`.
+  - **Why:** Reuses the exact offline automation evaluator already powering `render(Track, Mixer)` while composing multiplicatively/additively with live `< 10 ms` C fader/pan drags in `studio_audio_slots.c` — so fade-ins and pan sweeps are audible live on `Space` with zero Python in the audio callback.
+  - **Rejected:** Re-rendering full mix WAVs on every automation edit or leaving automation silent during live playback.
+  - **Reversibility:** High (pure scene-publish wiring in `ui/gesso_app.py`; zero changes to `core/` or `studio_audio_slots.c`).
+
+### Kaizen
+
+- **Learned:** Reading `engine/native/studio_audio_slots.c` lines 302–313 before wiring live automation avoided a double-gain mistake (`auto_gain` multiplies `ch->smooth_gain` and `auto_pan` adds to `ch->smooth_pan`), letting live automation curves and live console faders compose naturally on the very first run.
+- **Mistakes & mechanism:** None in this slice — all 4 `SPEC-018` headless tests passed on the first run (`4.47 s`), including real C PCM RMS verification (`late_rms > early_rms * 6.0`), and golden PNGs (`track_ergonomics.png`, `mixer_ergonomics.png`) confirmed zero clipping or overlap across all 4 FX cards and Send bars.
+- **Next:** Live Wayland dogfooding of multi-note Phrase editing, live Track automation + waveforms, and Mixer Sends / multi-knob FX / `⬇ Export WAV` on `/tmp/super-studio-gesso-test`!
+
 ## 2026-12-21 — Session 020: Ship `WRK-021` GPU Track Arrangement Timeline (`▤ Track`), Mixer Console + Bottom FX Rack (`⊞ Mixer`), Live Multi-Track Gestate Playback & Playhead Guard (`BUG-026`)
 
 ### Decisions
@@ -152,18 +167,3 @@
 - **Learned:** Running a 10-clip Modal smoke test (`--limit 10`, ~$0.01) before the full 6,920-clip batch immediately exposed real CTC spike physics: `MMS_FA` emits crisp 1-frame (20 ms) spikes separated by blanks, so `collapsed_ratio` must be computed *post-expansion* and `max_intra_word_gap_sec=0.28s` / `min_sil_sec=0.08s` prevents spurious `<sil>` splits inside stretched diphthongs (`"ei"`, 141 ms). Sharding across 4× `L4` aligned all **6,920 clips (16.34 h)** in **5m 33s wall-clock (~18.2 GPU-min, ~$0.23)** with **6,915/6,920 (`99.93%`) passing QC** and **`mean_ok_align_score = 0.9425`** across 46 Finnish IPA phonemes.
 - **Mistakes & mechanism:** Resampling peak-normalized clips with `torchaudio.functional.resample` produced +0.07–1.0 dB inter-sample overshoot (`~1.008–1.12`), triggering harmless `torchfcpe` `MelModule` warning prints -> added `.clamp(-1.0, 1.0)` after resampling in `engine/training/modal_align.py` and added regression test `test_pos02c_realistic_mms_fa_1frame_ctc_spikes_and_stretched_diphthong` in `tests/test_alignment.py` (`6 passed`, `tools/gate.py` 7/7 + `--self-test` green).
 - **Next:** Proceed to `WRK-005b` (optional 500–1,000 clip Stage 5 Finnish singing distillation — on Modal or locally overnight on Intel Arc XPU) and align `/vol/gtsinger` (or jump into `specs/009` for `WRK-006` ~80M Finnish Flow-Matching SVS).
-
-## 2026-12-20 — Session 011: Cross-Lens Entity Selection Persistence, Phrase Rename/Delete & Collapsible Phrase Renders Drawer
-
-### Decisions
-
-- **DEC-015**: Centralize UI entity selection in `selectEntity(nodeId)` (backed by `sessionStorage` per `project_dir`) so selecting a realization, phrase, voice, track, channel, or curve synchronizes focus across all 5 lenses (`Composer`, `Voices`, `Tracks`, `Mixer`, `Provenance Graph`), and wire inline Phrase renaming in Composer directly to `PATCH /api/nodes/<id>/name` (`Node.name`) instead of mutating `phrase.payload.name`.
-  - **Why:** Selecting a phrase's realization in Composer (or via the new collapsible bottom Phrase Renders drawer) should persist when switching to Tracks, Mixer, Voices, or Provenance Graph; renaming via `Node.name` preserves `content_hash` so renaming a phrase is undoable and never marks existing rendered audio `STALE`.
-  - **Rejected:** Keeping independent per-lens selection pointers (`selectedPhraseId` / `selectedNodeId` / latest-only realization bar) which broke mental continuity across views, or editing `phrase.payload.name` via `PUT` (spurious `STALE` invalidation of every rendered take).
-  - **Reversibility:** High (pure frontend selection state + additive `Node.name` preference in `engine/runner.py` realization labels).
-
-### Kaizen
-
-- **Learned:** Checking `core/graph.py`'s `rename_node()` before wiring the Composer rename input revealed that `app.js` was displaying `p.payload.name` in `composerPhraseSelect` and `vTestPhraseSel` instead of `p.name || p.payload.name`; unifying display helpers (`phraseDisplayName`, `voiceDisplayName`, `nodeDisplayName`) made zero-stale renaming work seamlessly across every lens.
-- **Mistakes & mechanism:** Early realization bar logic unconditionally picked the last realization for a phrase+voice, making it impossible to inspect or keep an older take selected across lenses -> replaced with explicit `state.selectedRealizationId` + `selectEntity()` + collapsible bottom Phrase Renders drawer (collapsed by default) and verified with `test_phrase_rename_zero_stale_delete_cascade_and_ui_controls` (`75 passed`, `node --check` OK, `tools/gate.py` 7/7).
-- **Next:** Interactive UI dogfooding of cross-lens selection, phrase rename/delete, and the collapsible Phrase Renders drawer in the browser; in January, begin `WRK-005` on Modal (`daw-instrument-vol`).

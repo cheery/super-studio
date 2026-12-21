@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-021` complete! All 5 Revolver chambers (`Phrase`, `Voice`, `Take`, `Track`, `Mixer + FX Rack`) are live on Gesso v3 + Gestate Audio.)*
+*(Queue open — `WRK-022` complete across Phrase, Track & Mixer ergonomics!)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -34,6 +34,11 @@
 - **Postcondition:** Pure-Python generators in `core/`/`engine/` produce deterministic derived `phrase` nodes from editable `Decimal`/chord parameters (`E(k, n, rot)`, swing, velocity accents, scale/chord voicing) with instant UI creation, live parameter re-derivation, and 1-click `Thaw` into manual Piano Roll editing (`pytest` + `tools/gate.py` 7/7 green).
 
 ## Done
+
+### WRK-022: Studio Ergonomics Across Phrase (`WRK-015`), Track Live Automation & Waveforms, and Mixer Sends / Full FX Rack / Master Export
+- **Because:** Real composing, arranging, and mixing across all 5 Revolver chambers still needed multi-note editing/transpose/bars on Phrase, live `curve` automation playback/waveforms/bars on Track, and Send sliders/multi-knob FX/Master WAV export on Mixer.
+- **Spec:** `specs/018-studio-ergonomics-phrase-track-mixer.md`
+- **Postcondition:** Shipped 11 new `CommandBus` verbs in `ui/commands.py` (`phrase.set_bars`, `note.{move_many,delete_many,transpose,paste}`, `track.{set_bars,delete_auto}`, `mixer.set_send`, `fx.{add_module,remove_module}`, `export.master`) and upgraded all 3 editors in `ui/gesso_app.py` (Phrase multi-select + marquee + group drag + `Ctrl+A/C/V/D` + `±12`/`±1` transpose + bar length; Track live C Gestate `auto_gain`/`auto_pan` playback + 48-bin clip waveform silhouettes + sloped automation ramps + `Ctrl+D` duplicate + delete auto + bar length; Mixer draggable Send mini-bars + multi-knob FX Rack with `+ FX`/`×` + 1-click `⬇ Export WAV`); verified `68 passed` (`tests/test_studio_ergonomics.py` + full suite), visually inspected `track_ergonomics.png` & `mixer_ergonomics.png`, and confirmed `tools/gate.py` 7/7 green.
 
 ### WRK-021: Revolver Track Arrangement Timeline (`▤ Track`), Mixer Console + Horizontal FX Rack (`⊞ Mixer`), Live Multi-Track Gestate Playback & Playhead Guard (`BUG-026`)
 - **Because:** The `▤ Track` and `⊞ Mixer` Revolver chambers still showed generic read-only summaries, leaving arrangement and mixing unavailable in the native Gesso UI, while the Piano Roll playhead leaked into non-Phrase editors (`BUG-026`).
