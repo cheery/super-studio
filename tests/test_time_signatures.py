@@ -124,9 +124,17 @@ def test_spec025_pos02_and_neg01_mid_track_meter_changes_and_validation(tmp_path
             msgs = studio.notebook.build_update_messages()
             ui.apply(msgs)
             doc = next(m["doc"] for m in msgs if "doc" in m)
-            texts = " | ".join(str(c.get("text", "")) for c in doc["screen_commands"] if c.get("type") == "text")
+            text_cmds = [c for c in doc["screen_commands"] if c.get("type") == "text"]
+            texts = " | ".join(str(c.get("text", "")) for c in text_cmds)
             assert "B5 3/4" in texts
             assert "B9 7/8" in texts
+            # BUG-031: Bar/meter flag pills must sit strictly inside the dedicated top ruler strip above Lane 0!
+            from ui.gesso_app import TR_HEADER_H, TR_RULER_H
+            _tx, ty, _tw, _th = studio._tr_rect
+            lanes_top = ty + TR_HEADER_H + TR_RULER_H
+            for lbl in ("B5 3/4", "B9 7/8"):
+                cmd = next(c for c in text_cmds if c.get("text") == lbl)
+                assert float(cmd["y"]) + 10.0 <= lanes_top, f"Meter flag {lbl} overlaps Lane 0 ({cmd['y']} vs {lanes_top})"
             (snap_dir / "track_mid_meter_changes.png").write_bytes(ui.render_png())
 
         # Remove meter change + Undo restores it

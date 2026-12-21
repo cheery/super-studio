@@ -116,6 +116,7 @@ PR_ZOOM_MAX = 120.0
 OUTLINER_W = 192.0
 TR_LANE_W = 136.0
 TR_HEADER_H = 28.0
+TR_RULER_H = 18.0
 TR_HSCROLL_H = 12.0
 TR_VSCROLL_W = 10.0
 TR_ZOOM_MIN = 14.0
@@ -5796,7 +5797,7 @@ class GessoStudioApp:
 
     def _tr_grid_h(self) -> float:
         _tx, _ty, _tw, th = self._tr_rect
-        return max(60.0, th - TR_HEADER_H - TR_HSCROLL_H)
+        return max(60.0, th - TR_HEADER_H - TR_RULER_H - TR_HSCROLL_H)
 
     def _tr_lane_h(self, track: Node) -> float:
         grid_h = self._tr_grid_h()
@@ -6083,11 +6084,48 @@ class GessoStudioApp:
         grid_x = tx + TR_LANE_W
         grid_w = max(40.0, tw - TR_LANE_W - vscroll_w)
         grid_right = grid_x + grid_w
-        view_top = ty + TR_HEADER_H
+        ruler_top = ty + TR_HEADER_H
+        view_top = ruler_top + TR_RULER_H
         view_bot = view_top + grid_h
 
+        # Compute variable-meter bar grid once for BOTH the dedicated top Bar/Meter Ruler (`BUG-031`) and lanes
+        min_bpb = min(
+            [beats_per_bar(base_ts)] + [beats_per_bar(m.get("time_sig", "4/4")) for m in meter_changes]
+        )
+        grid_bars_n = max(length_bars_tr, int(math.ceil(total_beats / max(0.5, min_bpb))) + 1)
+        bar_grid = compute_track_bar_grid(grid_bars_n, base_ts, meter_changes)
+
+        # Dedicated top Bar & Meter Ruler strip (`TR_RULER_H = 18 px`) — ALWAYS above lanes & clips (`BUG-031`)!
+        sc.rounded_rect(tx + 1, ruler_top, tw - 2, TR_RULER_H, corner_radius=0, fill=C.from_hex(0x0D1526))
+        sc.rounded_rect(tx + 1, view_top - 1.0, tw - 2, 1.0, fill=C.from_hex(0x334155))
+        sc.text(tx + 9, ruler_top + 4.0, f"Lanes · {base_ts}", font_size=9.0, mono=True, color=C.from_hex(0x64748B))
+        sc.push_clip(grid_x, ruler_top, grid_w - 1, TR_RULER_H)
+        for bg in bar_grid:
+            b_start = float(bg["start_beat"])
+            if b_start > total_beats + 0.01:
+                break
+            bx_bar = grid_x + (b_start - self.tr_left_beat) * self.tr_px_per_beat
+            if bx_bar > grid_right:
+                break
+            if bx_bar < grid_x - 60.0:
+                continue
+            is_mid_change = bool(bg["is_change"]) and int(bg["bar"]) > 1
+            if bx_bar >= grid_x - 2.0:
+                sc.rounded_rect(
+                    bx_bar, ruler_top, 2.0 if is_mid_change else 1.5, TR_RULER_H,
+                    fill=C.from_hex(0xA855F7 if is_mid_change else 0x334155),
+                )
+            bar_lbl = f"B{bg['bar']} {bg['time_sig']}" if bg["is_change"] else f"B{bg['bar']}"
+            if is_mid_change:
+                pill_w = max(44.0, len(bar_lbl) * 6.2 + 8.0)
+                sc.rounded_rect(bx_bar + 2.0, ruler_top + 2.0, pill_w, 14.0, corner_radius=3.0, fill=C.from_hex(0x6B21A8))
+                sc.text(bx_bar + 5.0, ruler_top + 3.5, bar_lbl, font_size=9.0, mono=True, bold=True, color=C.from_hex(0xF3E8FF))
+            else:
+                sc.text(bx_bar + 4.0, ruler_top + 3.5, bar_lbl, font_size=9.0, mono=True, color=C.from_hex(0x94A3B8 if bg["is_change"] else 0x64748B))
+        sc.pop_clip()
+
         sc.push_clip(tx + 1, view_top, tw - 2 - vscroll_w, grid_h)
-        # Lane rows & left headers (culled to vertical viewport)
+        # Lane rows & left headers (culled to vertical viewport, strictly below Bar/Meter Ruler)
         lane_y_map: dict[str, float] = {}
         for idx, ln in enumerate(lanes):
             lid = str(ln["lane_id"])
@@ -6111,11 +6149,6 @@ class GessoStudioApp:
 
         # Clipped variable-meter beat grid, clips & automation ramps (`WRK-027`)
         sc.push_clip(grid_x, view_top, grid_w - 1, grid_h)
-        min_bpb = min(
-            [beats_per_bar(base_ts)] + [beats_per_bar(m.get("time_sig", "4/4")) for m in meter_changes]
-        )
-        grid_bars_n = max(length_bars_tr, int(math.ceil(total_beats / max(0.5, min_bpb))) + 1)
-        bar_grid = compute_track_bar_grid(grid_bars_n, base_ts, meter_changes)
         for bg in bar_grid:
             b_start = float(bg["start_beat"])
             b_dur = float(bg["dur_beats"])
@@ -6129,7 +6162,6 @@ class GessoStudioApp:
             if b_end_x < grid_x - 2.0:
                 continue
             is_mid_change = bool(bg["is_change"]) and int(bg["bar"]) > 1
-            # Inner beat subdivision lines first so meter pills render cleanly on top
             sub_b = b_step
             while sub_b < b_dur - 1e-4:
                 bx_s = grid_x + (b_start + sub_b - self.tr_left_beat) * self.tr_px_per_beat
@@ -6141,13 +6173,6 @@ class GessoStudioApp:
                     bx_bar, view_top, 2.0 if is_mid_change else 1.5, grid_h,
                     fill=C.from_hex(0xA855F7 if is_mid_change else 0x334155),
                 )
-                bar_lbl = f"B{bg['bar']} {bg['time_sig']}" if bg["is_change"] else f"B{bg['bar']}"
-                if is_mid_change:
-                    pill_w = max(44.0, len(bar_lbl) * 6.2 + 8.0)
-                    sc.rounded_rect(bx_bar + 2.0, view_top + 1.0, pill_w, 13.0, corner_radius=3.0, fill=C.from_hex(0x581C87))
-                    sc.text(bx_bar + 5.0, view_top + 2.0, bar_lbl, font_size=9.0, mono=True, bold=True, color=C.from_hex(0xE9D5FF))
-                else:
-                    sc.text(bx_bar + 3.0, view_top + 2.0, bar_lbl, font_size=9.0, mono=True, color=C.from_hex(0x94A3B8 if bg["is_change"] else 0x64748B))
 
         # Draw clips
         palette = [0x0284C7, 0x059669, 0x7C3AED, 0xD97706, 0x0EA5E9]

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from core import ProvenanceGraph
-from ui.gesso_app import GessoStudioApp, TR_HEADER_H, TR_LANE_W
+from ui.gesso_app import GessoStudioApp, TR_HEADER_H, TR_LANE_W, TR_RULER_H
 
 
 def _maybe_dump(name: str, png: bytes) -> None:
@@ -95,7 +95,7 @@ def test_spec017_example_2_track_timeline_clips_drag_automation_live_audio_and_r
 
             # Drag piano clip (lane 0, beat 0) right by +2.0 beats via `ui.drag`!
             start_x = tx + TR_LANE_W + 1.0 * studio.tr_px_per_beat
-            start_y = ty + TR_HEADER_H + lane_h * 0.5
+            start_y = ty + TR_HEADER_H + TR_RULER_H + lane_h * 0.5
             end_x = start_x + 2.0 * studio.tr_px_per_beat
             ui.drag((start_x, start_y), (end_x, start_y), steps=5)
 

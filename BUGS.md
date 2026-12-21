@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-031: Track Timeline bar numbers and mid-track time-signature flag pills (`B5 3/4`) are overlapped/covered by Lane 0 clips and vertical lane scrolling
+- **Status:** fixed (2026-12-21)
+- **Symptom:** On the Track Arrangement Timeline, bar labels (`B1 4/4`) and purple mid-track time-signature flags (`B5 3/4`) were rendered inside the top of Lane 0 before clips/automations, causing clips on the top lane (and scrolled lanes) to cover the time-signature flags.
+- **Root cause:** `GessoStudioApp._render_track_editor()` drew bar labels and meter-change pills at `view_top + 1.0` inside the same vertical band as Lane 0 (`ly = view_top`), and before drawing clips (`ly + 8.0`). Added a dedicated pinned `TR_RULER_H = 18.0 px` Bar & Meter Ruler strip (`ty + TR_HEADER_H .. view_top`) strictly above the clipped scrollable lanes area (`view_top = ty + TR_HEADER_H + TR_RULER_H`) in `ui/gesso_app.py`, keeping all bar labels and purple meter-change flag pills permanently visible above lanes, clips, and vertical scrolling.
+- **Verification:** Added strict ruler-bounds assertion (`y + 10.0 <= lanes_top`) in `tests/test_time_signatures.py`, updated `tests/test_lane_and_channel_reorder.py` & `tests/test_track_and_mixer_editors.py` (`10 passed`), visually inspected `/tmp/super-studio-spec025-golden/track_mid_meter_changes.png` (`B5 3/4` & `B9 7/8` cleanly seated in dedicated ruler above Lane 0), and confirmed `tools/gate.py` 7/7 green.
+
 ### BUG-030: Exported WAV loses ~7 dB of bass/low-end relative to live playback because `mixer_dsp` drive/compressor lack gain compensation and live track playback bypasses FX chains
 - **Status:** fixed (2026-12-21)
 - **Symptom:** Exporting a track as WAV (`export.master`, e.g. `/home/henri/super-studio-projects/test2/exports/test2_master.wav`) sounded noticeably weaker in bass and low-end (`<100 Hz` vs `250–2k Hz` shifted by `-7.3 dB` against bass) compared to pressing `▶ Track` / `▶ Play Mix` in the Studio UI.

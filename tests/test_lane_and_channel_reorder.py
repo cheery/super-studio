@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from core import ProvenanceGraph
-from ui.gesso_app import GessoStudioApp, TR_HEADER_H
+from ui.gesso_app import GessoStudioApp, TR_HEADER_H, TR_RULER_H
 
 
 def test_spec024_pos01_track_lane_update_move_delete_and_undo(tmp_path: Path) -> None:
@@ -60,7 +60,7 @@ def test_spec024_pos01_track_lane_update_move_delete_and_undo(tmp_path: Path) ->
             # Drag top lane (`lane_vocal`, index 0) down onto lane 1 -> reorders back to `[lane_piano, lane_vocal, ...]`!
             tx, ty, _tw, _th = studio._tr_rect
             lh = studio._tr_lane_h(g.get("track_song"))
-            ui.drag((tx + 40.0, ty + TR_HEADER_H + lh * 0.5), (tx + 40.0, ty + TR_HEADER_H + lh * 1.5), steps=4)
+            ui.drag((tx + 40.0, ty + TR_HEADER_H + TR_RULER_H + lh * 0.5), (tx + 40.0, ty + TR_HEADER_H + TR_RULER_H + lh * 1.5), steps=4)
             ui.apply(studio.notebook.build_update_messages())
             assert [ln["lane_id"] for ln in g.get("track_song").payload["lanes"]][:2] == ["lane_piano", "lane_vocal"]
 
