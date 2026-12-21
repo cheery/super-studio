@@ -30,6 +30,7 @@ class RenderRequest:
     params: dict[str, Any] = field(default_factory=dict)
     reference_audio_path: Path | None = None
     prefix_audio_path: Path | None = None
+    beats_per_bar: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -89,7 +90,10 @@ class GuideSynthEngine:
 
     def render(self, request: RenderRequest) -> RenderResult:
         guide_notes, core_dur = phrase_notes_to_guide_notes(
-            request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
+            request.phrase_notes,
+            bpm=request.bpm,
+            length_bars=request.length_bars,
+            beats_per_bar=request.beats_per_bar,
         )
         tail_sec = max(0.0, float((request.params or {}).get("tail_sec", 0.0)))
         total_dur = core_dur + tail_sec

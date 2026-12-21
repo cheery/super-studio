@@ -16,6 +16,7 @@ from typing import Any, Callable, Mapping
 
 import numpy as np
 
+from core import beats_per_bar, canonical_time_sig
 from engine.audio_io import ensure_stereo_f32, read_audio_file, write_audio_file
 from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
@@ -898,13 +899,14 @@ class CommandBus:
             pitch = int(kw.get("pitch", "36"))
             bar_filter = int(kw["bar"]) if "bar" in kw else None
             p = phrase.payload_copy()
+            bpb = beats_per_bar(p.get("time_sig", "4/4"))
             orig_notes = [dict(n) for n in (p.get("notes") or [])]
             kept: list[dict[str, Any]] = []
             removed = 0
             for n in orig_notes:
                 npitch = int(n.get("pitch", -1))
                 nbeat = float(Decimal(str(n.get("start_beat", 0))))
-                in_bar = True if bar_filter is None else (bar_filter * 4.0 - 1e-4 <= nbeat < (bar_filter + 1) * 4.0 - 1e-4)
+                in_bar = True if bar_filter is None else (bar_filter * bpb - 1e-4 <= nbeat < (bar_filter + 1) * bpb - 1e-4)
                 if npitch == pitch and in_bar:
                     removed += 1
                 else:
@@ -978,6 +980,24 @@ class CommandBus:
             p["length_bars"] = int(bars) if bars.is_integer() else bars
             res = c.update_node(pid, {"payload": p})
             return f"Phrase length = {p['length_bars']} bars", res, True, format_command("phrase.set_bars", pid, p["length_bars"])
+
+        if v == "phrase.set_meter":
+            if len(args) < 2:
+                raise ValueError("Usage: phrase.set_meter <phrase_id> <num/den>")
+            pid = self._resolve_node_ref(args[0])
+            ts = canonical_time_sig(args[1])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            if not phrase.is_editable:
+                raise ValueError(f"Phrase `{pid}` is derived/immutable — thaw it first")
+            p = phrase.payload_copy()
+            if ts == "4/4":
+                p.pop("time_sig", None)
+            else:
+                p["time_sig"] = ts
+            res = c.update_node(pid, {"payload": p})
+            return f"Phrase meter = {ts}", res, True, format_command("phrase.set_meter", pid, ts)
 
         if v == "note.move_many":
             if len(args) < 1 or "indices" not in kw:
@@ -1344,6 +1364,122 @@ class CommandBus:
             canon = format_command("track.add_lane", tid, label=lbl, channel=ch)
             return f"Added lane {lbl} to {tr.name or tid}", res, True, canon
 
+        if v == "track.update_lane":
+            if len(args) < 1 or "lane_id" not in kw:
+                raise ValueError("Usage: track.update_lane <track_id> lane_id=<id> [label=<str>] [channel=<key>] [update_clips=true]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
+            lid = str(kw["lane_id"])
+            tp = tr.payload_copy()
+            lanes = [dict(ln) for ln in (tp.get("lanes") or [])]
+            target = next((ln for ln in lanes if str(ln.get("lane_id")) == lid), None)
+            if target is None:
+                raise LookupError(f"Lane `{lid}` not found on track `{tid}`")
+            old_ch = str(target.get("default_channel", ""))
+            if "label" in kw and str(kw["label"]).strip():
+                target["label"] = str(kw["label"]).strip()
+            new_ch = old_ch
+            if "channel" in kw and str(kw["channel"]).strip():
+                new_ch = str(kw["channel"]).strip().lower().replace(" ", "_")
+                target["default_channel"] = new_ch
+            upd_clips = _as_bool(kw.get("update_clips"), True)
+            if upd_clips and new_ch != old_ch:
+                clips = [dict(cl) for cl in (tp.get("clips") or [])]
+                for cl in clips:
+                    if str(cl.get("lane_id")) == lid and str(cl.get("channel", "")) == old_ch:
+                        cl["channel"] = new_ch
+                tp["clips"] = clips
+            tp["lanes"] = lanes
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.update_lane", tid, lane_id=lid, label=target["label"], channel=new_ch)
+            return f"Updated lane {target['label']} (ch: {new_ch})", res, True, canon
+
+        if v == "track.move_lane":
+            if len(args) < 1 or "lane_id" not in kw:
+                raise ValueError("Usage: track.move_lane <track_id> lane_id=<id> [dir=up|down] [index=<int>]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
+            lid = str(kw["lane_id"])
+            tp = tr.payload_copy()
+            lanes = [dict(ln) for ln in (tp.get("lanes") or [])]
+            cur_idx = next((i for i, ln in enumerate(lanes) if str(ln.get("lane_id")) == lid), -1)
+            if cur_idx < 0:
+                raise LookupError(f"Lane `{lid}` not found on track `{tid}`")
+            if "index" in kw:
+                new_idx = max(0, min(len(lanes) - 1, int(kw["index"])))
+            else:
+                direction = str(kw.get("dir", "")).strip().lower()
+                if direction in ("up", "-1", "left"):
+                    new_idx = max(0, cur_idx - 1)
+                elif direction in ("down", "1", "+1", "right"):
+                    new_idx = min(len(lanes) - 1, cur_idx + 1)
+                else:
+                    raise ValueError("Specify dir=up|down or index=<int>")
+            if new_idx == cur_idx:
+                return f"Lane {lid} already at position {cur_idx + 1}", {"node": {"id": tid}}, False, format_command("track.move_lane", tid, lane_id=lid, index=new_idx)
+            item = lanes.pop(cur_idx)
+            lanes.insert(new_idx, item)
+            tp["lanes"] = lanes
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.move_lane", tid, lane_id=lid, index=new_idx)
+            return f"Moved lane {item.get('label', lid)} -> #{new_idx + 1}", res, True, canon
+
+        if v == "track.delete_lane":
+            if len(args) < 1 or "lane_id" not in kw:
+                raise ValueError("Usage: track.delete_lane <track_id> lane_id=<id> [reassign=false] [force=false]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
+            lid = str(kw["lane_id"])
+            tp = tr.payload_copy()
+            lanes = [dict(ln) for ln in (tp.get("lanes") or [])]
+            if len(lanes) <= 1:
+                raise ValueError("Track must keep at least 1 lane")
+            cur_idx = next((i for i, ln in enumerate(lanes) if str(ln.get("lane_id")) == lid), -1)
+            if cur_idx < 0:
+                raise LookupError(f"Lane `{lid}` not found on track `{tid}`")
+            clips = [dict(cl) for cl in (tp.get("clips") or [])]
+            autos = [dict(au) for au in (tp.get("automations") or [])]
+            lane_clips = [cl for cl in clips if str(cl.get("lane_id")) == lid]
+            lane_autos = [au for au in autos if str(au.get("lane_id")) == lid]
+            reassign = _as_bool(kw.get("reassign"), False)
+            force = _as_bool(kw.get("force"), False)
+            if (lane_clips or lane_autos) and not (reassign or force):
+                raise ValueError(
+                    f"Lane `{lid}` has {len(lane_clips)} clip(s) and {len(lane_autos)} automation(s) — pass reassign=true or force=true"
+                )
+            removed = lanes.pop(cur_idx)
+            fallback_lid = str(lanes[max(0, cur_idx - 1)]["lane_id"])
+            if reassign:
+                for cl in clips:
+                    if str(cl.get("lane_id")) == lid:
+                        cl["lane_id"] = fallback_lid
+                for au in autos:
+                    if str(au.get("lane_id")) == lid:
+                        au["lane_id"] = fallback_lid
+            elif force:
+                clips = [cl for cl in clips if str(cl.get("lane_id")) != lid]
+                autos = [au for au in autos if str(au.get("lane_id")) != lid]
+            tp["lanes"] = lanes
+            tp["clips"] = clips
+            tp["automations"] = autos
+            res = c.update_node(tid, {"payload": tp})
+            moved_n = len(lane_clips) + len(lane_autos)
+            extra = f" (moved {moved_n} item(s) -> {fallback_lid})" if (reassign and moved_n) else ""
+            canon = format_command("track.delete_lane", tid, lane_id=lid, reassign=reassign if reassign else None, force=force if force else None)
+            return f"Deleted lane {removed.get('label', lid)}{extra}", {"fallback_lane_id": fallback_lid, **res}, True, canon
+
         if v == "track.add_clip":
             if len(args) < 2:
                 raise ValueError("Usage: track.add_clip <track_id> <source_id> [lane=...] [beat=0] [channel=...]")
@@ -1473,6 +1609,59 @@ class CommandBus:
             res = c.update_node(tid, {"payload": tp})
             return f"Track length = {tp['length_bars']} bars", res, True, format_command("track.set_bars", tid, tp["length_bars"])
 
+        if v == "track.set_meter":
+            if len(args) < 2:
+                raise ValueError("Usage: track.set_meter <track_id> <num/den> [bar=1]")
+            tid = self._resolve_node_ref(args[0])
+            ts = canonical_time_sig(args[1])
+            bar_no = int(kw.get("bar", "1"))
+            if bar_no < 1:
+                raise ValueError(f"Bar number must be >= 1, got {bar_no}")
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
+            tp = tr.payload_copy()
+            if bar_no == 1:
+                if ts == "4/4":
+                    tp.pop("time_sig", None)
+                else:
+                    tp["time_sig"] = ts
+            else:
+                mcs = [dict(m) for m in (tp.get("meter_changes") or []) if int(m.get("bar", 0)) != bar_no]
+                mcs.append({"bar": bar_no, "time_sig": ts})
+                mcs.sort(key=lambda m: int(m["bar"]))
+                tp["meter_changes"] = mcs
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.set_meter", tid, ts, bar=bar_no if bar_no > 1 else None)
+            where = f" @ B{bar_no}" if bar_no > 1 else ""
+            return f"Track meter = {ts}{where}", res, True, canon
+
+        if v == "track.remove_meter":
+            if len(args) < 1 or "bar" not in kw:
+                raise ValueError("Usage: track.remove_meter <track_id> bar=<int>")
+            tid = self._resolve_node_ref(args[0])
+            bar_no = int(kw["bar"])
+            if bar_no < 2:
+                raise ValueError("Cannot remove base meter at bar 1; use `track.set_meter <id> 4/4` instead")
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
+            tp = tr.payload_copy()
+            before = list(tp.get("meter_changes") or [])
+            after = [dict(m) for m in before if int(m.get("bar", 0)) != bar_no]
+            if len(after) == len(before):
+                raise LookupError(f"No meter change at bar {bar_no} on track `{tid}`")
+            if after:
+                tp["meter_changes"] = after
+            else:
+                tp.pop("meter_changes", None)
+            res = c.update_node(tid, {"payload": tp})
+            return f"Removed meter change @ B{bar_no}", res, True, format_command("track.remove_meter", tid, bar=bar_no)
+
         if v == "track.delete_auto":
             if len(args) < 1 or "auto_id" not in kw:
                 raise ValueError("Usage: track.delete_auto <track_id> auto_id=<id>")
@@ -1513,6 +1702,42 @@ class CommandBus:
             res = c.command_delete_channel({"channel_id": cid})
             self._call_hook("on_node_deleted", cid)
             return f"Deleted mixer channel {cid}", res, True, format_command("mixer.delete_channel", cid)
+
+        if v == "mixer.move_channel":
+            if len(args) < 2:
+                raise ValueError("Usage: mixer.move_channel <board_id> <channel_id> [dir=left|right] [index=<int>]")
+            bid = self._resolve_node_ref(args[0])
+            cid = self._resolve_node_ref(args[1])
+            bd = g.get(bid)
+            if bd.kind != "mix_board":
+                raise TypeError(f"Expected `mix_board`, got `{bd.kind}` ({bid})")
+            if not bd.is_editable:
+                raise ValueError(f"Mix board `{bid}` is derived/immutable — thaw it first")
+            bp = bd.payload_copy()
+            ch_ids = [str(x) for x in (bp.get("channel_ids") or [])]
+            if cid not in ch_ids:
+                raise LookupError(f"Channel `{cid}` not on mix board `{bid}`")
+            cur_idx = ch_ids.index(cid)
+            if "index" in kw:
+                new_idx = max(0, min(len(ch_ids) - 1, int(kw["index"])))
+            else:
+                direction = str(kw.get("dir", "")).strip().lower()
+                if direction in ("left", "up", "-1"):
+                    new_idx = max(0, cur_idx - 1)
+                elif direction in ("right", "down", "1", "+1"):
+                    new_idx = min(len(ch_ids) - 1, cur_idx + 1)
+                else:
+                    raise ValueError("Specify dir=left|right or index=<int>")
+            if new_idx == cur_idx:
+                return f"Channel {cid} already at slot {cur_idx + 1}", {"index": new_idx}, False, format_command("mixer.move_channel", bid, cid, index=new_idx)
+            ch_ids.pop(cur_idx)
+            ch_ids.insert(new_idx, cid)
+            bp["channel_ids"] = ch_ids
+            res = c.update_node(bid, {"payload": bp})
+            ch_n = g.get(cid) if cid in g else None
+            ch_lbl = (ch_n.name or ch_n.label or cid) if ch_n else cid
+            canon = format_command("mixer.move_channel", bid, cid, index=new_idx)
+            return f"Moved channel {ch_lbl} -> #{new_idx + 1}", {"index": new_idx, **res}, True, canon
 
         if v == "mixer.set_gain":
             if len(args) < 2:

@@ -4,9 +4,25 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-025` Non-Blocking Render & Recompute Queue + Empty Take Placeholders complete!)*
+*(Queue open — `WRK-026` Lane & Channel Controls + `WRK-027` Time Signatures & Mid-Track Meter Changes both complete!)*
 
-## Next (Ordered Next-Generation Roadmap)
+## Next (Ordered Roadmap)
+
+### WRK-031: Derived Node Label Propagation on Upstream Rename & Track Clip Lead-In/Tail Markers
+- **Because:** Renaming a source `phrase`, `voice`, or `track` currently leaves downstream auto-labeled derived nodes (e.g., takes labeled `"Voice (Phrase)"`, derived phrases) showing stale old names, and clips on the Track Timeline do not visually indicate where their `lead_in_sec` (esihäntä) and `tail_sec` (häntä) start and end relative to the clip's core musical body.
+- **Postcondition:** Renaming a node propagates updated auto-generated labels onto unnamed downstream derived nodes (preserving any explicit user-given `name`) with full Undo/Redo, and Track Timeline clip rendering draws distinct translucent lead-in (`lead_in_sec`) and tail (`tail_sec`) regions with crisp core-boundary vertical markers (`core_start`/`core_end`), verified by unit + headless UI tests, visual PNG inspection, and `tools/gate.py` 7/7 green.
+
+### WRK-028: Interactive `curve` Automation & Gesture Curve Editor + 1-Click Automation Presets
+- **Because:** `curve` nodes currently only support a single fixed `+ Fade` or raw CLI commands, missing both the beloved HTML-UI 1-click automation presets (`Fade In`, `Fade Out`, `Boost`, `Duck / Dip`, `Pan Sweep L→R`, `Pan Sweep R→L`) and direct hand-editing of breakpoints for Track automation and `GestureController v1` / WASM synth / future SVS v3 expression curves (`amplitude`, `brightness`, `noisiness`).
+- **Postcondition:** 1-click Automation Preset picker (`Fade In -18→0 dB`, `Fade Out 0→-18 dB`, `Boost 0→+3→0 dB`, `Duck/Dip 0→-6→0 dB`, `Pan L→R`, `Pan R→L` + beat/len controls) in Track Editor PLUS a dedicated interactive GPU `curve` Kind Editor (click-add/drag/right-click-delete breakpoints, `linear`/`step` toggle, value/beat readouts, zoom) backed by typed `curve.*` `CommandBus` verbs, verified by headless UI tests, visual PNG inspection, and `tools/gate.py` 7/7 green.
+
+### WRK-029: Live MIDI Controller Input & Recording into Canonical `phrase` Nodes
+- **Because:** Entering expressive melodies, chords, and drum grooves by mouse click alone is slower than playing a physical MIDI keyboard/pad controller, and live MIDI capture also establishes the input pipeline for `WRK-012` (Streaming MIDI-to-Score Partituuri Transcriber).
+- **Postcondition:** Zero-heavy-dependency Linux ALSA/MIDI input listener wired to instant live auditioning (Gestate `AuditionSynthSlot` / active WASM cartridge) and record-into-`phrase` with Undo/Redo and optional snap quantization, verified by mock MIDI event stream tests + `tools/gate.py` 7/7 green.
+
+### WRK-030: Expanded Portable Gestate WASM Synth Cartridge Library
+- **Because:** `WRK-014` shipped 3 starter cartridges (`gestate_violin_v1`, `gestate_polysaw_v1`, `gestate_drums_v1`), leaving common zero-GPU sketching voices (analog/FM bass, electric piano, lush pad/strings, pluck) dependent on heavier neural models.
+- **Postcondition:** Exported and verified additional portable `.wasm` / `.sswasm.zip` Gestate cartridges with curated named gesture & knob bindings discoverable out-of-the-box in the Voice Editor, ear-checked and passing `tests/test_wasm_cartridge.py` + `tools/gate.py` 7/7 green.
 
 ### WRK-007-full: [Modal — Month 3] Expressive Neural Drums & Percussion + Cross-Element Context-Conditioned Stem Synth (~200–300M)
 - **Because:** `WRK-007-light` covered 12 pitched instruments with zero drums/percussion (not even a triangle!), yet expressive drumming (ghost notes, hi-hat sizzle/openness, rimshots, brush/cymbal swells, percussion, and band-locked groove micro-timing) is central to cohesive full-band music; training dedicated neural drums & percussion from `daw-instrument-vol:/vol/slakh2100/train` (`is_drum: true` dry studio kits + GM percussion including triangle/tambourine/shaker) plus cross-element groove/harmony context conditioning (piano/bass/drums listening to each other & vocals) completes the full local Super-Instrument 2.0 band without 4B models (optionally paired with a lightweight local GM drum/percussion sketch engine for instant zero-GPU prototyping).
@@ -21,6 +37,16 @@
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ## Done
+
+### WRK-027: Phrase Time Signatures & Mid-Track Time-Signature Changes (`SPEC-025`)
+- **Because:** Composing in `3/4`, `6/8`, `5/4`, `7/8`, `12/8`, or changing meter mid-song previously fought hardcoded `4.0` beats/bar grids across Phrases, Step Sequencer, playback loops, renderers, and Track Timelines.
+- **Spec:** `specs/025-time-signatures-and-track-meter-map.md`
+- **Postcondition:** Shipped canonical meter math & validation (`parse_time_signature`, `beats_per_bar`, `beat_subdivision`, `steps_per_bar`, `compute_track_bar_grid`, `track_total_beats_from_grid`) plus hash-compatible optional `time_sig` on `phrase`/`track` and `meter_changes: [{bar, time_sig}]` on `track` in `core/{kinds,__init__}.py`; wired `RenderRequest.beats_per_bar` through `engine/{protocol,runner}.py`; added `phrase.set_meter`, `track.{set_meter,remove_meter}`, and meter-aware `step.clear_row` in `ui/commands.py`; and shipped Phrase meter selector + adaptive Piano Roll / Step Sequencer grids (`3/4`→12, `7/8`→14, `5/4`→20 steps/bar) + Track base meter selector & mid-track `@B` meter-change controls + variable-width barlines (`B5 3/4`, `B9 7/8`) in `ui/gesso_app.py`; verified `tests/test_time_signatures.py`, visual PNG inspection of `phrase_34_piano.png`, `phrase_78_steps.png`, and `track_mid_meter_changes.png`, full `pytest` suite, and `tools/gate.py` 7/7 green.
+
+### WRK-026: Track Lane Editing & Reordering + Mixer Channel Strip Reordering (`SPEC-024`)
+- **Because:** Multi-stem tracks (`10+` lanes) and mixer boards previously had append-only lanes and fixed channel order with no way to rename, re-route, delete, or reorder lanes/channels.
+- **Spec:** `specs/024-track-lane-and-mixer-reordering.md`
+- **Postcondition:** Shipped `track.{update_lane,move_lane,delete_lane}` (with clip channel auto-update & safe `reassign=true` / last-lane guard) and `mixer.move_channel` in `ui/commands.py`, plus the Selected Lane Inspector bar (`Name`, `Ch`, `↑`, `↓`, `× Del`) + lane-header vertical drag-reorder in Track Editor and Channel Inspector `<`/`>` buttons + strip-header horizontal drag-reorder in Mixer Console (`ui/gesso_app.py`); verified `tests/test_lane_and_channel_reorder.py`, visually inspected `track_lane_editor.png` & `mixer_channel_reorder.png`, and confirmed `tools/gate.py` 7/7 green.
 
 ### WRK-025: Non-Blocking Render & Recompute Queue, Queued/Rendering Node States & Empty Take Placeholders (`SPEC-023`)
 - **Because:** Long-running audio renders and `↻ Recompute` / `Refresh Stale` / `Track Render` operations previously froze the UI thread (or held `StudioApp._lock` across 5–25 s GPU inference), new takes had no node in the DAG until completion, and queued/rendering stale nodes had no visual queue indicator.

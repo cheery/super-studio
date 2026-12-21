@@ -19,6 +19,7 @@ from core import (
     ProvenanceGraph,
     apply_rhythm_to_phrase,
     arpeggiate_phrase,
+    beats_per_bar,
     concat_phrases,
     generate_chord_phrase,
     generate_euclidean_phrase,
@@ -26,6 +27,7 @@ from core import (
     humanize_phrase,
     merge_phrases,
     repeat_phrase,
+    track_total_beats_from_grid,
 )
 
 from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
@@ -1089,6 +1091,7 @@ class StudioRunner:
             params=merged_params,
             reference_audio_path=ref_path,
             prefix_audio_path=prefix_path,
+            beats_per_bar=beats_per_bar(phrase.payload.get("time_sig", "4/4")),
         )
         res = engine.render(req)
         sha, audio_path = self.blob_store.put_audio(res.audio, res.sample_rate)
@@ -2372,6 +2375,7 @@ class StudioRunner:
                 params=render_params,
                 reference_audio_path=ref_path,
                 prefix_audio_path=prefix_path,
+                beats_per_bar=beats_per_bar(phrase.payload.get("time_sig", "4/4")),
             )
             res = engine.render(req)
             sha, _ = self.blob_store.put_audio(res.audio, res.sample_rate)
@@ -2591,7 +2595,8 @@ class StudioRunner:
         if anchored is not None:
             return anchored, True
 
-        est_dur = round(max(0.5, float(Decimal(phrase.payload["length_bars"])) * 4.0 * 60.0 / max(1.0, bpm)), 4)
+        bpb = beats_per_bar(phrase.payload.get("time_sig", "4/4"))
+        est_dur = round(max(0.5, float(Decimal(phrase.payload["length_bars"])) * bpb * 60.0 / max(1.0, bpm)), 4)
         placeholder_payload = {
             "audio_sha256": "",
             "pending": True,
@@ -2657,7 +2662,12 @@ class StudioRunner:
             return existing, False
 
         mixer_label = mixer_node.payload["name"] if mixer_node else "Dry"
-        est_dur = round(max(1.0, float(Decimal(track.payload.get("length_bars", "8"))) * 4.0 * 60.0 / max(1.0, bpm)), 4)
+        tr_beats = track_total_beats_from_grid(
+            float(Decimal(track.payload.get("length_bars", "8"))),
+            str(track.payload.get("time_sig", "4/4")),
+            track.payload.get("meter_changes") or (),
+        )
+        est_dur = round(max(1.0, tr_beats * 60.0 / max(1.0, bpm)), 4)
         placeholder_payload = {
             "audio_sha256": "",
             "pending": True,
@@ -2753,6 +2763,7 @@ class StudioRunner:
                 params=render_params,
                 reference_audio_path=ref_path,
                 prefix_audio_path=prefix_path,
+                beats_per_bar=beats_per_bar(phrase.payload.get("time_sig", "4/4")),
             )
 
             def _work_render() -> tuple[dict[str, Any], tuple[str, ...]]:

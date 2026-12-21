@@ -35,13 +35,21 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from core import Node
+from core import (
+    Node,
+    TIME_SIG_PRESETS,
+    beat_subdivision,
+    beats_per_bar,
+    compute_track_bar_grid,
+    steps_per_bar,
+    track_total_beats_from_grid,
+)
 from core.procedural import SCALE_INTERVALS, parse_key_signature
 from engine.audio_io import ensure_stereo_f32, read_audio_file, read_audio_peaks
 from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
 from engine.gesture_schema import GESTURE_STYLES
 from engine.live_audio import LiveAudioEngine
-from engine.mixer_dsp import FX_ROLE_PRESETS, evaluate_automation_samples
+from engine.mixer_dsp import FX_ROLE_PRESETS, apply_gain_and_pan, evaluate_automation_samples, process_fx_chain
 from engine.protocol import AudioEngine
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
@@ -285,6 +293,7 @@ class GessoStudioApp:
 
         self.is_playing: bool = False
         self.play_mode: str = "melody"  # "melody" | "realization"
+        self._live_fx_cache: dict[tuple[Any, ...], np.ndarray] = {}
         self.status_message: str = "Saved"
         self._q_lock = threading.Lock()
         self._queued_node_ids: list[str] = []
@@ -313,6 +322,8 @@ class GessoStudioApp:
         self._tr_drag: dict[str, Any] | None = None
         self._tr_hscroll_drag: bool = False
         self._tr_vscroll_drag: bool = False
+        self._tr_meter_bar_str: str = "5"
+        self._tr_meter_change_ts: str = "3/4"
         self._waveform_cache: dict[str, list[float]] = {}
         self._anchor_cache_key: tuple[int, str | None, str | None, int] | None = None
         self._anchor_cache_val: tuple[str | None, bool] = (None, False)
@@ -480,6 +491,15 @@ class GessoStudioApp:
         self._ensure_selections()
         if res.ok:
             self.status_message = "Saved" if res.verb not in ("transport.play", "transport.stop") else res.summary
+            if (
+                self.is_playing
+                and self.play_mode == "track"
+                and (
+                    res.verb.startswith("fx.")
+                    or res.verb in ("mixer.set_send", "mixer.add_send", "mixer.remove_send")
+                )
+            ):
+                self._sync_audio_for_track(preserve_position=True)
         else:
             self.status_message = "Error"
         if toast:
@@ -902,6 +922,15 @@ class GessoStudioApp:
     def _channel_pan(self, node: Node) -> float:
         return self._resolve_decimal_param(node, "pan_node_id", "pan", 0.0)
 
+    def _channel_fx_modules(self, node: Node | None) -> list[dict[str, Any]]:
+        if node is None:
+            return []
+        g = self.controller.graph
+        fx_id = str(node.payload.get("fx_chain_node_id") or "")
+        if fx_id and fx_id in g and g.get(fx_id).kind == "fx_chain":
+            return list(g.get(fx_id).payload.get("modules") or ())
+        return list(node.payload.get("fx") or ())
+
     def _hook_mixer_live_update(self, node_id: str, field: str, value: Any) -> None:
         """Push tactile `< 10 ms` fader/pan/mute/solo changes straight to Gestate `LiveAudioEngine`."""
         if self.audio is None or node_id not in self.controller.graph:
@@ -1152,12 +1181,13 @@ class GessoStudioApp:
         ]
         bpm = self._get_bpm()
         length_bars = float(phrase.payload.get("length_bars", 4.0))
-        loop_sec = length_bars * 4.0 * 60.0 / max(30.0, bpm)
+        bpb = self._phrase_bpb(phrase)
+        loop_sec = length_bars * bpb * 60.0 / max(30.0, bpm)
         self.audio.publish_scene(notes=norm_notes, bpm=bpm, start_frame=0)
         self.audio.set_loop(0, int(round(loop_sec * self.audio.sample_rate)))
 
-    def _sync_audio_for_track(self) -> bool:
-        """Publish all clips on the active Track onto Gestate `LiveAudioEngine` channels with live Mixer settings."""
+    def _sync_audio_for_track(self, *, preserve_position: bool = False) -> bool:
+        """Publish all Track clips onto Gestate `LiveAudioEngine` channels with FX chains, Sends & live Mixer settings."""
         if self.audio is None:
             return False
         track = self._active_track()
@@ -1167,24 +1197,26 @@ class GessoStudioApp:
         bpm = self._get_bpm()
         sr = self.audio.sample_rate
         sec_per_beat = 60.0 / max(30.0, bpm)
-        length_bars = float(track.payload.get("length_bars", 8.0))
-        total_frames = max(sr, int(round(length_bars * 4.0 * sec_per_beat * sr)))
+        total_frames = max(sr, int(round(self._tr_total_beats(track) * sec_per_beat * sr)))
 
         board = self._active_mix_board()
         ch_nodes_by_key: dict[str, Node] = {}
+        ch_nodes_by_id: dict[str, Node] = {}
         if board is not None:
             self.audio.set_master_gain_db(self._channel_gain_db(board))
             for cid in board.payload.get("channel_ids") or ():
                 if str(cid) in g:
                     cn = g.get(str(cid))
+                    ch_nodes_by_id[cn.id] = cn
                     ck = str(cn.payload.get("channel_key") or cn.id)
                     ch_nodes_by_key[ck] = cn
 
-        # Accumulate placed realization clips per channel key
+        # Accumulate placed realization clips per channel key (honoring trim, clip gain & lead-in alignment)
         ch_bufs: dict[str, np.ndarray] = {}
+        ch_clip_sigs: dict[str, list[tuple[Any, ...]]] = {}
         max_end_frame = total_frames
         for cl in track.payload.get("clips") or ():
-            src_id = str(cl.get("source_node_id", ""))
+            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
             if src_id not in g:
                 continue
             src = g.get(src_id)
@@ -1195,8 +1227,26 @@ class GessoStudioApp:
                 continue
             pcm, _ = read_audio_file(self.controller.blob_store.path_for(sha), target_sr=sr)
             pcm = ensure_stereo_f32(pcm)
-            start_f = max(0, int(round(float(cl.get("start_beat", 0.0)) * sec_per_beat * sr)))
-            end_f = start_f + len(pcm)
+            trim_start_s = float(Decimal(str(cl.get("trim_start_sec", "0"))))
+            trim_start = max(0, int(round(trim_start_s * sr)))
+            raw_te = cl.get("trim_end_sec")
+            trim_end = int(round(float(Decimal(str(raw_te))) * sr)) if raw_te is not None else len(pcm)
+            seg = pcm[trim_start : min(len(pcm), max(trim_start, trim_end))]
+            if len(seg) == 0:
+                continue
+            clip_gdb = float(Decimal(str(cl.get("gain_db", "0"))))
+            if abs(clip_gdb) > 1e-6:
+                seg = (seg.astype(np.float64) * (10.0 ** (clip_gdb / 20.0))).astype(np.float32)
+            lead_in_s = float(Decimal(str(src.payload.get("lead_in_sec", "0"))))
+            eff_lead = max(0.0, lead_in_s - trim_start_s)
+            start_s = float(Decimal(str(cl.get("start_beat", "0")))) * sec_per_beat - eff_lead
+            start_f = int(round(start_s * sr))
+            if start_f < 0:
+                seg = seg[-start_f:]
+                start_f = 0
+            if len(seg) == 0:
+                continue
+            end_f = start_f + len(seg)
             max_end_frame = max(max_end_frame, end_f)
             ck = str(cl.get("channel") or "main")
             buf = ch_bufs.get(ck)
@@ -1206,11 +1256,124 @@ class GessoStudioApp:
                 padded = np.zeros((end_f, 2), dtype=np.float32)
                 padded[: len(buf)] = buf
                 buf = padded
-            buf[start_f:end_f] += pcm
+            buf[start_f:end_f] += seg
             ch_bufs[ck] = buf
+            ch_clip_sigs.setdefault(ck, []).append((sha, start_f, len(seg), round(clip_gdb, 3)))
 
         if not ch_bufs:
             return False
+
+        # Run each channel's FX chain (single source of truth in `engine/mixer_dsp.py`, cached per channel)
+        # so live playback matches offline WAV export (WYSIWYG), while live gain/pan/mute/solo stay <10 ms in C!
+        proc_bufs: dict[str, np.ndarray] = {}
+        send_inbox: dict[str, list[tuple[np.ndarray, tuple[Any, ...]]]] = {}
+        for ck, raw_buf in ch_bufs.items():
+            cn = ch_nodes_by_key.get(ck)
+            mods = self._channel_fx_modules(cn)
+            fx_json = json.dumps(mods, sort_keys=True) if mods else ""
+            if mods:
+                sc_bufs: dict[str, np.ndarray] = {}
+                sc_sig_parts: list[tuple[str, str]] = []
+                for mod in mods:
+                    if not mod.get("enabled", True):
+                        continue
+                    sc_id = str(mod.get("sidechain_node_id") or "").strip()
+                    if sc_id and sc_id in g and sc_id not in sc_bufs:
+                        sc_node = g.get(sc_id)
+                        if sc_node.kind == "realization":
+                            sc_sha = str(sc_node.payload.get("audio_sha256", ""))
+                            if sc_sha and self.controller.blob_store.has(sc_sha):
+                                sc_pcm, _ = read_audio_file(self.controller.blob_store.path_for(sc_sha), target_sr=sr)
+                                sc_bufs[sc_id] = ensure_stereo_f32(sc_pcm)
+                                sc_sig_parts.append((sc_id, sc_sha))
+                        elif sc_node.kind == "mix_channel":
+                            sc_ck = str(sc_node.payload.get("channel_key") or sc_node.id)
+                            if sc_ck in ch_bufs:
+                                sc_bufs[sc_id] = ch_bufs[sc_ck]
+                                sc_sig_parts.append((sc_id, f"ch:{sc_ck}:{tuple(ch_clip_sigs.get(sc_ck, ()))}"))
+                fx_key = (
+                    "ch",
+                    ck,
+                    tuple(ch_clip_sigs.get(ck, ())),
+                    fx_json,
+                    tuple(sc_sig_parts),
+                    sr,
+                )
+                cached = self._live_fx_cache.get(fx_key)
+                if cached is not None:
+                    p_buf = cached
+                else:
+                    p_buf, _ = process_fx_chain(raw_buf, sr, mods, extend_tail=True, sidechain_buffers=sc_bufs)
+                    if len(self._live_fx_cache) >= 32:
+                        self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
+                    self._live_fx_cache[fx_key] = p_buf
+            else:
+                p_buf = raw_buf
+            proc_bufs[ck] = p_buf
+            max_end_frame = max(max_end_frame, len(p_buf))
+
+            # Accumulate channel Sends (e.g. Studio Room reverb send) into target return channels
+            if cn is not None and not bool(cn.payload.get("mute", False)):
+                sends = cn.payload.get("sends")
+                if isinstance(sends, list) and sends:
+                    base_db = self._channel_gain_db(cn)
+                    base_pan = self._channel_pan(cn)
+                    post_sig: np.ndarray | None = None
+                    for s in sends:
+                        tgt_id = str(s.get("target_channel_id") or "")
+                        if not tgt_id or tgt_id not in ch_nodes_by_id:
+                            continue
+                        lvl_nid = s.get("level_node_id")
+                        if lvl_nid and str(lvl_nid) in g and g.get(str(lvl_nid)).kind == "decimal":
+                            lvl = float(g.get(str(lvl_nid)).as_decimal())
+                        else:
+                            lvl = float(Decimal(str(s.get("level", "0"))))
+                        if lvl <= 1e-4:
+                            continue
+                        if s.get("pre_fader"):
+                            src_sig = p_buf
+                            s_sig = (ck, tuple(ch_clip_sigs.get(ck, ())), fx_json, "pre", round(lvl, 4))
+                        else:
+                            if post_sig is None:
+                                post_sig = apply_gain_and_pan(p_buf, base_db, base_pan)
+                            src_sig = post_sig
+                            s_sig = (ck, tuple(ch_clip_sigs.get(ck, ())), fx_json, round(base_db, 2), round(base_pan, 3), round(lvl, 4))
+                        send_inbox.setdefault(tgt_id, []).append(((src_sig.astype(np.float64) * lvl).astype(np.float32), s_sig))
+
+        # Render Send-return channels (e.g. `ch_room`) through their own FX chain and expose as live channels
+        for tgt_id, items in send_inbox.items():
+            tgt_cn = ch_nodes_by_id.get(tgt_id)
+            if tgt_cn is None or not items:
+                continue
+            tgt_ck = str(tgt_cn.payload.get("channel_key") or tgt_cn.id)
+            if tgt_ck in proc_bufs:
+                continue
+            s_len = max(len(arr) for arr, _ in items)
+            tgt_mods = self._channel_fx_modules(tgt_cn)
+            send_key = (
+                "send",
+                tgt_id,
+                tuple(sig for _, sig in items),
+                json.dumps(tgt_mods, sort_keys=True),
+                sr,
+            )
+            cached_send = self._live_fx_cache.get(send_key)
+            if cached_send is not None:
+                s_proc = cached_send
+            else:
+                raw_send = np.zeros((s_len, 2), dtype=np.float64)
+                for arr, _ in items:
+                    raw_send[: len(arr)] += arr.astype(np.float64)
+                raw_send_f32 = raw_send.astype(np.float32)
+                if tgt_mods:
+                    s_proc, _ = process_fx_chain(raw_send_f32, sr, tgt_mods, extend_tail=True)
+                else:
+                    s_proc = raw_send_f32
+                if len(self._live_fx_cache) >= 32:
+                    self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
+                self._live_fx_cache[send_key] = s_proc
+            proc_bufs[tgt_ck] = s_proc
+            max_end_frame = max(max_end_frame, len(s_proc))
 
         # Collect per-channel & master automation curves (`SPEC-018`) for live zero-GIL Gestate playback!
         auto_segs: dict[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] = {}
@@ -1241,7 +1404,7 @@ class GessoStudioApp:
             master_auto_mult = np.power(10.0, (m_db - m_base_db) / 20.0).astype(np.float32)
 
         channels_spec: list[dict[str, Any]] = []
-        for ck, buf in ch_bufs.items():
+        for ck, buf in proc_bufs.items():
             cn = ch_nodes_by_key.get(ck)
             base_db = self._channel_gain_db(cn) if cn is not None else 0.0
             base_pan = self._channel_pan(cn) if cn is not None else 0.0
@@ -1289,7 +1452,7 @@ class GessoStudioApp:
             if ap_arr is not None:
                 ch_entry["auto_pan"] = ap_arr
             channels_spec.append(ch_entry)
-        self.audio.publish_scene(channels=channels_spec, start_frame=0)
+        self.audio.publish_scene(channels=channels_spec, start_frame=None if preserve_position else 0)
         self.audio.set_loop(0, max_end_frame)
         return True
 
@@ -1413,11 +1576,14 @@ class GessoStudioApp:
             if focal.kind == "phrase":
                 if self.phrase_view_mode == "steps":
                     gx, gy, gw, gh = self._step_grid_rect
-                    cur_bar = int(beat // 4.0)
+                    ts = self._phrase_time_sig(focal)
+                    bpb = beats_per_bar(ts)
+                    n_steps = steps_per_bar(ts)
+                    cur_bar = int(beat // max(0.25, bpb))
                     if cur_bar == self.step_bar_idx and gw > 16.0:
-                        step_idx = int((beat - cur_bar * 4.0) / 0.25)
-                        if 0 <= step_idx < 16:
-                            cw_step = gw / 16.0
+                        step_idx = int((beat - cur_bar * bpb) / 0.25)
+                        if 0 <= step_idx < n_steps:
+                            cw_step = gw / float(n_steps)
                             ov.rounded_rect(
                                 gx + step_idx * cw_step + 1.0,
                                 gy,
@@ -1661,15 +1827,25 @@ class GessoStudioApp:
         _px, _py, _pw, ph = self._pr_rect
         return max(40.0, ph - PR_HEADER_H - PR_HSCROLL_H)
 
+    @staticmethod
+    def _phrase_time_sig(phrase: Node | None) -> str:
+        if phrase is None:
+            return "4/4"
+        return str(phrase.payload.get("time_sig") or "4/4")
+
+    def _phrase_bpb(self, phrase: Node | None) -> float:
+        return beats_per_bar(self._phrase_time_sig(phrase))
+
     def _pr_total_beats(self) -> float:
         phrase = self._active_phrase()
         length_bars = float(phrase.payload.get("length_bars", 4.0)) if phrase else 4.0
-        total = max(4.0, length_bars * 4.0)
+        bpb = self._phrase_bpb(phrase)
+        total = max(bpb, length_bars * bpb)
         if phrase is not None:
             for nt in phrase.payload.get("notes") or []:
                 end_b = float(nt.get("start_beat", 0.0)) + _note_dur(nt)
                 if end_b > total:
-                    total = math.ceil(end_b / 4.0) * 4.0
+                    total = math.ceil(end_b / bpb) * bpb
         return total
 
     def _pr_visible_beats(self) -> float:
@@ -2480,6 +2656,49 @@ class GessoStudioApp:
                 n = len(tr.payload.get("lanes") or []) + 1
                 self.run_command(format_command("track.add_lane", tr.id, label=f"Lane {n}", channel="piano"), ctx=ctx)
 
+        @nb.on_change("tr_lane_label_in")
+        def _on_tr_lane_label(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            lid = self._tr_selected_lane_id
+            val = str(ev.get("value", "")).strip()
+            if tr is not None and tr.is_editable and lid and val:
+                self.run_command(format_command("track.update_lane", tr.id, lane_id=lid, label=val), ctx=ctx)
+
+        @nb.on_change("tr_lane_ch_in")
+        def _on_tr_lane_ch(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            lid = self._tr_selected_lane_id
+            val = str(ev.get("value", "")).strip()
+            if tr is not None and tr.is_editable and lid and val:
+                self.run_command(format_command("track.update_lane", tr.id, lane_id=lid, channel=val), ctx=ctx)
+
+        @nb.on_click("btn_tr_lane_up")
+        def _on_tr_lane_up(ctx: Any) -> None:
+            tr = self._active_track()
+            lid = self._tr_selected_lane_id
+            if tr is not None and tr.is_editable and lid:
+                self.run_command(format_command("track.move_lane", tr.id, lane_id=lid, dir="up"), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_lane_down")
+        def _on_tr_lane_down(ctx: Any) -> None:
+            tr = self._active_track()
+            lid = self._tr_selected_lane_id
+            if tr is not None and tr.is_editable and lid:
+                self.run_command(format_command("track.move_lane", tr.id, lane_id=lid, dir="down"), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_lane_del")
+        def _on_tr_lane_del(ctx: Any) -> None:
+            tr = self._active_track()
+            lid = self._tr_selected_lane_id
+            if tr is not None and tr.is_editable and lid:
+                res = self.run_command(format_command("track.delete_lane", tr.id, lane_id=lid, reassign=True), ctx=ctx)
+                if res.ok and res.data.get("fallback_lane_id"):
+                    self._tr_selected_lane_id = str(res.data["fallback_lane_id"])
+
         @nb.on_change("track_clip_src_sel")
         def _on_tr_clip_src_sel(ctx: Any) -> None:
             self._tr_clip_src_id = str(ctx.value("track_clip_src_sel"))
@@ -2576,6 +2795,52 @@ class GessoStudioApp:
             if p is not None and p.is_editable:
                 cur = int(round(float(p.payload.get("length_bars", 4))))
                 self.run_command(format_command("phrase.set_bars", p.id, min(64, cur + 1)), ctx=ctx, toast=False)
+
+        @nb.on_change("phrase_meter_sel")
+        def _on_phrase_meter_sel(ctx: Any) -> None:
+            p = self._active_phrase()
+            ts = str(ctx.value("phrase_meter_sel")).strip()
+            if p is not None and p.is_editable and ts and ts != self._phrase_time_sig(p):
+                self.run_command(format_command("phrase.set_meter", p.id, ts), ctx=ctx)
+
+        @nb.on_change("track_meter_sel")
+        def _on_track_meter_sel(ctx: Any) -> None:
+            tr = self._active_track()
+            ts = str(ctx.value("track_meter_sel")).strip()
+            if tr is not None and tr.is_editable and ts and ts != str(tr.payload.get("time_sig") or "4/4"):
+                self.run_command(format_command("track.set_meter", tr.id, ts), ctx=ctx)
+
+        @nb.on_change("tr_meter_bar_in")
+        def _on_tr_meter_bar_in(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._tr_meter_bar_str = str(ev.get("value", "5")).strip()
+
+        @nb.on_change("tr_meter_change_sel")
+        def _on_tr_meter_change_sel(ctx: Any) -> None:
+            self._tr_meter_change_ts = str(ctx.value("tr_meter_change_sel")).strip() or "3/4"
+
+        @nb.on_click("btn_tr_add_meter")
+        def _on_tr_add_meter(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not tr.is_editable:
+                return
+            try:
+                bar_no = int(self._tr_meter_bar_str)
+            except ValueError:
+                ctx.toast("Bar must be an integer >= 1")
+                return
+            self.run_command(format_command("track.set_meter", tr.id, self._tr_meter_change_ts, bar=bar_no), ctx=ctx)
+
+        @nb.on_click("btn_tr_rm_meter")
+        def _on_tr_rm_meter(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not tr.is_editable:
+                return
+            try:
+                bar_no = int(self._tr_meter_bar_str)
+            except ValueError:
+                ctx.toast("Bar must be an integer >= 2")
+                return
+            self.run_command(format_command("track.remove_meter", tr.id, bar=bar_no), ctx=ctx)
 
         @nb.on_click("btn_pr_oct_down")
         def _on_pr_oct_down(ctx: Any) -> None:
@@ -2692,6 +2957,28 @@ class GessoStudioApp:
             if owner is not None and owner.kind == "mix_channel":
                 self.selected_mixer_channel_id = None
                 self.run_command(format_command("mixer.delete_channel", owner.id), ctx=ctx)
+
+        @nb.on_click("btn_mix_ch_left")
+        def _on_mix_ch_left(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            owner = _selected_mix_owner()
+            if bd is not None and owner is not None and owner.kind == "mix_channel":
+                res = self.run_command(format_command("mixer.move_channel", bd.id, owner.id, dir="left"), ctx=ctx, toast=False)
+                if res.ok and "index" in res.data:
+                    idx = int(res.data["index"])
+                    if idx < self._mixer_strip_scroll:
+                        self._mixer_strip_scroll = idx
+
+        @nb.on_click("btn_mix_ch_right")
+        def _on_mix_ch_right(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            owner = _selected_mix_owner()
+            if bd is not None and owner is not None and owner.kind == "mix_channel":
+                res = self.run_command(format_command("mixer.move_channel", bd.id, owner.id, dir="right"), ctx=ctx, toast=False)
+                if res.ok and "index" in res.data:
+                    idx = int(res.data["index"])
+                    if idx >= self._mixer_strip_scroll + max(1, len(self._mixer_channel_slots)):
+                        self._mixer_strip_scroll = max(0, idx - max(1, len(self._mixer_channel_slots)) + 1)
 
         @nb.on_change("mix_ch_gain_in")
         def _on_mix_ch_gain_in(ctx: Any, ev: dict[str, Any]) -> None:
@@ -3089,6 +3376,18 @@ class GessoStudioApp:
                         self.open_context_menu(actual, sx, sy)
                 elif btn == "left":
                     self.selected_mixer_channel_id = target_id
+                    bd = self._active_mix_board()
+                    if target_id != "__master__" and bd is not None and bd.is_editable:
+                        ch_ids = [str(x) for x in (bd.payload.get("channel_ids") or [])]
+                        if target_id in ch_ids:
+                            self._mixer_drag = {
+                                "kind": "channel_reorder",
+                                "board_id": bd.id,
+                                "channel_id": target_id,
+                                "start_x": sx,
+                                "orig_idx": ch_ids.index(target_id),
+                                "last_idx": ch_ids.index(target_id),
+                            }
                 return
 
             if rid.startswith("fader:"):
@@ -3175,19 +3474,23 @@ class GessoStudioApp:
                 lx, ly = float(loc[0]), float(loc[1])
                 col_w = max(8.0, self._step_col_w)
                 row_h = max(8.0, self._step_row_h)
+                ts = self._phrase_time_sig(phrase)
+                bpb = beats_per_bar(ts)
+                n_steps = steps_per_bar(ts)
+                sub_steps = max(1, int(round(beat_subdivision(ts) / 0.25)))
                 step_idx = int(lx // col_w)
                 row_idx = int(ly // row_h)
-                if not (0 <= step_idx < 16 and 0 <= row_idx < len(lanes)):
+                if not (0 <= step_idx < n_steps and 0 <= row_idx < len(lanes)):
                     return
                 pitch = int(lanes[row_idx][0])
-                beat = round(self.step_bar_idx * 4.0 + step_idx * 0.25, 4)
+                beat = round(self.step_bar_idx * bpb + step_idx * 0.25, 4)
                 if not phrase.is_editable:
                     self.toast = "Derived phrase is read-only — click Thaw first"
                     return
                 if btn == "right":
                     self.run_command(format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, cycle=False), ctx=ctx, toast=False)
                 elif btn == "left":
-                    def_vel = 114 if (step_idx % 4 == 0) else 104
+                    def_vel = 114 if (step_idx % sub_steps == 0) else 104
                     res = self.run_command(
                         format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, dur=0.25, vel=def_vel, cycle=True),
                         ctx=ctx,
@@ -3355,6 +3658,22 @@ class GessoStudioApp:
                     self._tr_vscroll_from_local_y(float(loc[1]))
                 return
             if self._mixer_drag and ev.get("dragging"):
+                if self._mixer_drag["kind"] == "channel_reorder":
+                    scr = ev.get("screen")
+                    if isinstance(scr, list) and len(scr) >= 1:
+                        delta_slots = int(round((float(scr[0]) - float(self._mixer_drag["start_x"])) / 137.0))
+                        bd = self.controller.graph.get(str(self._mixer_drag["board_id"])) if str(self._mixer_drag["board_id"]) in self.controller.graph else None
+                        if bd is not None and bd.is_editable:
+                            ch_ids = list(bd.payload.get("channel_ids") or [])
+                            new_idx = max(0, min(len(ch_ids) - 1, int(self._mixer_drag["orig_idx"]) + delta_slots))
+                            if new_idx != int(self._mixer_drag["last_idx"]):
+                                self._mixer_drag["last_idx"] = new_idx
+                                self.run_command(
+                                    format_command("mixer.move_channel", bd.id, str(self._mixer_drag["channel_id"]), index=new_idx),
+                                    ctx=ctx,
+                                    toast=False,
+                                )
+                    return
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 2:
                     tid = str(self._mixer_drag["target_id"])
@@ -5261,12 +5580,16 @@ class GessoStudioApp:
     def _tr_total_beats(self, track: Node | None = None) -> float:
         tr = track if track is not None else self._active_track()
         bars = float(tr.payload.get("length_bars", 8.0)) if tr is not None else 8.0
-        total = max(16.0, bars * 4.0)
+        base_ts = str(tr.payload.get("time_sig") or "4/4") if tr is not None else "4/4"
+        mcs = (tr.payload.get("meter_changes") or ()) if tr is not None else ()
+        total = max(12.0, track_total_beats_from_grid(bars, base_ts, mcs))
         if tr is not None:
+            last_bpb = beats_per_bar(mcs[-1]["time_sig"]) if mcs else beats_per_bar(base_ts)
             for cl in tr.payload.get("clips") or ():
                 end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
                 if end_b > total:
-                    total = math.ceil(end_b / 4.0) * 4.0
+                    extra_bars = math.ceil((end_b - total) / max(0.5, last_bpb))
+                    total += extra_bars * last_bpb
         return total
 
     def _tr_grid_h(self) -> float:
@@ -5340,11 +5663,17 @@ class GessoStudioApp:
         lane_idx = max(0, min(len(lanes) - 1, int((max(0.0, ly) + self.tr_scroll_y) // lane_h)))
         lane_id = str(lanes[lane_idx]["lane_id"])
 
-        # Left lane header click selects target lane
+        # Left lane header click selects target lane (left-drag reorders lanes vertically — `WRK-026`)
         if lx < TR_LANE_W:
             self._tr_selected_lane_id = lane_id
             if btn == "right":
                 self.open_context_menu(tr.id, sx, sy)
+            elif btn == "left" and tr.is_editable and len(lanes) > 1:
+                self._tr_drag = {
+                    "kind": "lane",
+                    "lane_id": lane_id,
+                    "last_idx": lane_idx,
+                }
             return
 
         beat = max(0.0, self.tr_left_beat + (lx - TR_LANE_W) / max(10.0, self.tr_px_per_beat))
@@ -5401,6 +5730,15 @@ class GessoStudioApp:
             return
         lane_h = self._tr_lane_h(tr)
         lane_idx = max(0, min(len(lanes) - 1, int((max(0.0, ly) + self.tr_scroll_y) // lane_h)))
+        if self._tr_drag.get("kind") == "lane":
+            if lane_idx != int(self._tr_drag["last_idx"]):
+                self._tr_drag["last_idx"] = lane_idx
+                self.run_command(
+                    format_command("track.move_lane", tr.id, lane_id=str(self._tr_drag["lane_id"]), index=lane_idx),
+                    ctx=ctx,
+                    toast=False,
+                )
+            return
         new_lane = str(lanes[lane_idx]["lane_id"])
         beat = max(0.0, self.tr_left_beat + (lx - TR_LANE_W) / max(10.0, self.tr_px_per_beat))
         delta_b = beat - float(self._tr_drag["start_beat"])
@@ -5492,14 +5830,37 @@ class GessoStudioApp:
             self._tr_selected_lane_id = str(lanes[0]["lane_id"])
 
         total_beats = self._tr_total_beats(track)
+        base_ts = str(track.payload.get("time_sig") or "4/4")
+        meter_changes = list(track.payload.get("meter_changes") or ())
+        length_bars_tr = max(1, int(round(float(track.payload.get("length_bars", 8.0)))))
         self._set_tr_scroll_y(self.tr_scroll_y, track)
         self._set_tr_left_beat(self.tr_left_beat, track)
-        sc.text(
-            tx + 10, ty + 7,
-            f"Arrangement Timeline · {len(lanes)} lanes · {len(clips)} clips · {len(autos)} auto · {int(total_beats // 4)} bars",
-            font_size=11.5, bold=True, color=C.from_hex(0xE2E8F0),
+
+        # Header left summary + Time Signature & Mid-Track Meter Change controls (`WRK-027`)
+        meter_opts = [(ts, ts) for ts in TIME_SIG_PRESETS]
+        if base_ts not in TIME_SIG_PRESETS:
+            meter_opts.insert(0, (base_ts, base_ts))
+        mc_note = f" +{len(meter_changes)}Δ" if meter_changes else ""
+        hdr_title = self._trunc(
+            f"Arrangement · {len(lanes)}L · {len(clips)}c · {length_bars_tr}b{mc_note}",
+            max(120.0, tw - 486.0), 11.0, bold=True,
         )
-        sc.text(tx + tw - 224, ty + 8, f"{int(total_beats // 4)}b", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+        sc.text(tx + 10, ty + 7, hdr_title, font_size=11.0, bold=True, color=C.from_hex(0xE2E8F0))
+
+        # Base meter + Mid-track meter change bar picker (`@B5 3/4 +M ×M`)
+        mx_ctrl = tx + tw - 468.0
+        if tw >= 720.0:
+            nb.dropdown("track_meter_sel", "", meter_opts, value=base_ts, rect=(mx_ctrl, ty + 3.0, 56.0, 22.0))
+            sc.text(mx_ctrl + 62.0, ty + 8.0, "@B", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+            nb.text_input("tr_meter_bar_in", "", value=self._tr_meter_bar_str, rect=(mx_ctrl + 78.0, ty + 3.0, 34.0, 22.0))
+            mc_opts = [(ts, ts) for ts in TIME_SIG_PRESETS]
+            if self._tr_meter_change_ts not in TIME_SIG_PRESETS:
+                mc_opts.insert(0, (self._tr_meter_change_ts, self._tr_meter_change_ts))
+            nb.dropdown("tr_meter_change_sel", "", mc_opts, value=self._tr_meter_change_ts, rect=(mx_ctrl + 115.0, ty + 3.0, 56.0, 22.0))
+            nb.button("btn_tr_add_meter", "+M", accent=C.from_hex(0x7C3AED), rect=(mx_ctrl + 174.0, ty + 3.0, 28.0, 22.0))
+            nb.button("btn_tr_rm_meter", "×M", accent=C.from_hex(0x475569), rect=(mx_ctrl + 205.0, ty + 3.0, 28.0, 22.0))
+
+        sc.text(tx + tw - 224, ty + 8, f"{length_bars_tr}b", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
         for wid, lbl, rect in [
             ("btn_tr_bars_dec", "−b", (tx + tw - 196.0, ty + 3.0, 28.0, 22.0)),
             ("btn_tr_bars_inc", "+b", (tx + tw - 164.0, ty + 3.0, 28.0, 22.0)),
@@ -5546,22 +5907,45 @@ class GessoStudioApp:
                 fill=C.from_hex(0x0E1729 if idx % 2 == 0 else 0x0A111F),
             )
 
-        # Clipped beat grid, clips & automation ramps
+        # Clipped variable-meter beat grid, clips & automation ramps (`WRK-027`)
         sc.push_clip(grid_x, view_top, grid_w - 1, grid_h)
-        b = float(max(0, int(math.floor(self.tr_left_beat))))
-        while b <= total_beats + 0.01:
-            bx_l = grid_x + (b - self.tr_left_beat) * self.tr_px_per_beat
-            if bx_l > grid_right:
+        min_bpb = min(
+            [beats_per_bar(base_ts)] + [beats_per_bar(m.get("time_sig", "4/4")) for m in meter_changes]
+        )
+        grid_bars_n = max(length_bars_tr, int(math.ceil(total_beats / max(0.5, min_bpb))) + 1)
+        bar_grid = compute_track_bar_grid(grid_bars_n, base_ts, meter_changes)
+        for bg in bar_grid:
+            b_start = float(bg["start_beat"])
+            b_dur = float(bg["dur_beats"])
+            b_step = float(bg["beat_step"])
+            if b_start > total_beats + 0.01:
                 break
-            if bx_l >= grid_x - 2.0:
-                is_bar = abs(b % 4.0) < 1e-6
+            bx_bar = grid_x + (b_start - self.tr_left_beat) * self.tr_px_per_beat
+            if bx_bar > grid_right:
+                break
+            b_end_x = grid_x + (b_start + b_dur - self.tr_left_beat) * self.tr_px_per_beat
+            if b_end_x < grid_x - 2.0:
+                continue
+            is_mid_change = bool(bg["is_change"]) and int(bg["bar"]) > 1
+            # Inner beat subdivision lines first so meter pills render cleanly on top
+            sub_b = b_step
+            while sub_b < b_dur - 1e-4:
+                bx_s = grid_x + (b_start + sub_b - self.tr_left_beat) * self.tr_px_per_beat
+                if grid_x <= bx_s <= grid_right:
+                    sc.rounded_rect(bx_s, view_top, 1.0, grid_h, fill=C.from_hex(0x172033))
+                sub_b += b_step
+            if bx_bar >= grid_x - 2.0:
                 sc.rounded_rect(
-                    bx_l, view_top, 1.5 if is_bar else 1.0, grid_h,
-                    fill=C.from_hex(0x334155 if is_bar else 0x172033),
+                    bx_bar, view_top, 2.0 if is_mid_change else 1.5, grid_h,
+                    fill=C.from_hex(0xA855F7 if is_mid_change else 0x334155),
                 )
-                if is_bar:
-                    sc.text(bx_l + 3.0, view_top + 2.0, f"B{int(b // 4) + 1}", font_size=9.0, mono=True, color=C.from_hex(0x64748B))
-            b += 1.0
+                bar_lbl = f"B{bg['bar']} {bg['time_sig']}" if bg["is_change"] else f"B{bg['bar']}"
+                if is_mid_change:
+                    pill_w = max(44.0, len(bar_lbl) * 6.2 + 8.0)
+                    sc.rounded_rect(bx_bar + 2.0, view_top + 1.0, pill_w, 13.0, corner_radius=3.0, fill=C.from_hex(0x581C87))
+                    sc.text(bx_bar + 5.0, view_top + 2.0, bar_lbl, font_size=9.0, mono=True, bold=True, color=C.from_hex(0xE9D5FF))
+                else:
+                    sc.text(bx_bar + 3.0, view_top + 2.0, bar_lbl, font_size=9.0, mono=True, color=C.from_hex(0x94A3B8 if bg["is_change"] else 0x64748B))
 
         # Draw clips
         palette = [0x0284C7, 0x059669, 0x7C3AED, 0xD97706, 0x0EA5E9]
@@ -5710,18 +6094,45 @@ class GessoStudioApp:
         sc.hit_region("track_timeline", tx, view_top, tw - vscroll_w, grid_h, capture_drag=True, capture_wheel=True, cursor="pointer")
         sc.hit_region("track_hscroll", grid_x, hs_y, grid_w, TR_HSCROLL_H, capture_drag=True, capture_wheel=True, cursor="pointer")
 
-        # Bottom Arrangement Mix Bar
+        # Bottom Selected Lane Editor + Active Take Bar (`WRK-026`)
         bar_y = ty + th + 6.0
         sc.rounded_rect(tx, bar_y, tw, 32.0, corner_radius=6, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        sel_lane_obj = next((ln for ln in lanes if str(ln.get("lane_id")) == self._tr_selected_lane_id), None)
+        lx_b = tx + 8.0
+        if sel_lane_obj is not None and track.is_editable:
+            sc.text(lx_b, bar_y + 9.0, "Lane", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+            lx_b += 34.0
+            ln_in_w = 132.0 if not compact else 108.0
+            nb.text_input("tr_lane_label_in", "", value=str(sel_lane_obj.get("label", "")), rect=(lx_b, bar_y + 3.0, ln_in_w, 26.0))
+            lx_b += ln_in_w + 8.0
+            sc.text(lx_b, bar_y + 9.0, "Ch", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+            lx_b += 20.0
+            ch_in_w = 96.0 if not compact else 80.0
+            nb.text_input("tr_lane_ch_in", "", value=str(sel_lane_obj.get("default_channel", "")), rect=(lx_b, bar_y + 3.0, ch_in_w, 26.0))
+            lx_b += ch_in_w + 6.0
+            for wid, lbl, acc, bw_b in [
+                ("btn_tr_lane_up", "↑", 0x334155, 26.0),
+                ("btn_tr_lane_down", "↓", 0x334155, 26.0),
+                ("btn_tr_lane_del", "× Del", 0xDC2626 if len(lanes) > 1 else 0x334155, 50.0),
+            ]:
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=(lx_b, bar_y + 3.0, bw_b, 26.0))
+                lx_b += bw_b + 4.0
+            sc.rounded_rect(lx_b + 2.0, bar_y + 5.0, 1.0, 22.0, fill=C.from_hex(0x334155))
+            lx_b += 10.0
+
+        take_rem_w = (tx + tw - 110.0) - lx_b
         if self.selected_realization_id and self.selected_realization_id in g:
             rn = g.get(self.selected_realization_id)
             dur_s = float(rn.payload.get("duration_sec", 0.0))
-            sc.text(tx + 12, bar_y + 9, f"Active Take / Mix: {_display_name(rn)} ({dur_s:.1f}s) · click + Clip to place or ✦ Render for full mix", font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0))
-            pt_r = (tx + tw - 106.0, bar_y + 2.0, 96.0, 28.0)
+            take_txt = self._trunc(f"Take: {_display_name(rn)} ({dur_s:.1f}s)", max(60.0, take_rem_w), 10.0, mono=True)
+            sc.text(lx_b, bar_y + 9.0, take_txt, font_size=10.0, mono=True, color=C.from_hex(0xE2E8F0))
+            pt_r = (tx + tw - 102.0, bar_y + 3.0, 94.0, 26.0)
             nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
-            sc.hit_region(f"node:{rn.id}", tx, bar_y, tw - 112.0, 32.0, capture_drag=False)
-        else:
-            sc.text(tx + 12, bar_y + 9, "Tip: Select a lane on the left, click + Clip to place takes, drag clips across beats/lanes, then click ✦ Render.", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+            if take_rem_w > 20.0:
+                sc.hit_region(f"node:{rn.id}", lx_b, bar_y, take_rem_w, 32.0, capture_drag=False)
+        elif take_rem_w > 80.0:
+            tip_txt = self._trunc("Drag lane headers or use ↑/↓ to reorder · + Clip to place", take_rem_w + 90.0, 10.0, mono=True)
+            sc.text(lx_b, bar_y + 9.0, tip_txt, font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
 
     # --- Mixer Console + Bottom Horizontal FX Rack Helpers & Renderer (`SPEC-017`) ---
 
@@ -5845,7 +6256,7 @@ class GessoStudioApp:
             sc.text(sx + 8.0, sy + 7.0, title, font_size=11.0, bold=True, color=C.from_hex(0xE9D5FF if is_master else 0xF8FAFC))
             sub = f"LUFS {self._resolve_decimal_param(node, 'target_lufs_node_id', 'target_lufs', -14.0):.0f}" if is_master else str(node.payload.get("channel_key", ""))[:14]
             sc.text(sx + 8.0, sy + 21.0, sub, font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
-            sc.hit_region(f"mix_sel:{sel_key}", sx + 2, sy + 2, sw - 4, hdr_h, capture_drag=False, cursor="pointer")
+            sc.hit_region(f"mix_sel:{sel_key}", sx + 2, sy + 2, sw - 4, hdr_h, capture_drag=(not is_master), cursor="pointer")
 
             # Vertical GPU Fader + Stereo VU Meter Track
             db = self._channel_gain_db(node)
@@ -5947,8 +6358,12 @@ class GessoStudioApp:
             font_size=11.5, bold=True, color=C.from_hex(0xE9D5FF if is_owner_master else 0x38BDF8),
         )
         if not is_owner_master:
-            del_r = (ix + insp_w - 58.0, iy + 5.0, 50.0, 22.0)
-            nb.button("btn_mix_del_ch", "× Del", accent=C.from_hex(0xDC2626), rect=del_r)
+            for wid, lbl, acc, rect in [
+                ("btn_mix_ch_left", "<", 0x334155, (ix + insp_w - 110.0, iy + 5.0, 22.0, 22.0)),
+                ("btn_mix_ch_right", ">", 0x334155, (ix + insp_w - 84.0, iy + 5.0, 22.0, 22.0)),
+                ("btn_mix_del_ch", "× Del", 0xDC2626, (ix + insp_w - 58.0, iy + 5.0, 50.0, 22.0)),
+            ]:
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         ry = iy + 34.0
         # 1. Name
@@ -6251,7 +6666,11 @@ class GessoStudioApp:
         nb.button("btn_pr_bars_dec", "−b", accent=C.from_hex(0x334155), rect=(px + pw - 58.0, py + 3.0, 25.0, 22.0))
         nb.button("btn_pr_bars_inc", "+b", accent=C.from_hex(0x334155), rect=(px + pw - 30.0, py + 3.0, 25.0, 22.0))
 
-        # Grid geometry
+        # Grid geometry (adaptive steps/bar from Phrase `time_sig` — `WRK-027`)
+        ts = self._phrase_time_sig(phrase)
+        bpb = beats_per_bar(ts)
+        n_steps = steps_per_bar(ts)
+        sub_steps = max(1, int(round(beat_subdivision(ts) / 0.25)))
         rail_w = 118.0
         col_hdr_h = 20.0
         footer_h = 20.0
@@ -6260,38 +6679,38 @@ class GessoStudioApp:
         gw = max(160.0, pw - rail_w - 8.0)
         gh = max(140.0, ph - PR_HEADER_H - col_hdr_h - footer_h - 4.0)
         n_rows = max(1, len(lanes))
-        col_w = gw / 16.0
+        col_w = gw / float(n_steps)
         row_h = gh / n_rows
         self._step_grid_rect = (gx, gy, gw, gh)
         self._step_col_w = col_w
         self._step_row_h = row_h
 
         # Index active notes in the current bar by `(pitch, step_idx)` -> velocity
-        bar_start = self.step_bar_idx * 4.0
+        bar_start = self.step_bar_idx * bpb
         active_cells: dict[tuple[int, int], int] = {}
         for nt in notes:
             st = float(nt.get("start_beat", 0.0))
-            if bar_start - 0.04 <= st < bar_start + 4.0 - 0.04:
+            if bar_start - 0.04 <= st < bar_start + bpb - 0.04:
                 s_idx = int(round((st - bar_start) / 0.25))
-                if 0 <= s_idx < 16:
+                if 0 <= s_idx < n_steps:
                     p_int = int(nt.get("pitch", 60))
                     v_int = int(nt.get("velocity", 104))
                     active_cells[(p_int, s_idx)] = max(active_cells.get((p_int, s_idx), 0), v_int)
 
-        # Column header numbers (`1 · · · 2 · · · 3 · · · 4 · · ·`)
+        # Column header numbers (`1 · · · 2 · · · ...`)
         sc.rounded_rect(px + 1, py + PR_HEADER_H, pw - 2, col_hdr_h, fill=C.from_hex(0x0D1526))
         sc.text(px + 10, py + PR_HEADER_H + 4, "KIT PIECE" if eff_mode == "kit" else f"SCALE ({self._get_key()})", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
-        for s_i in range(16):
+        for s_i in range(n_steps):
             cx_s = gx + s_i * col_w
-            is_beat = (s_i % 4 == 0)
-            lbl_s = str(s_i // 4 + 1) if is_beat else "·"
+            is_beat = (s_i % sub_steps == 0)
+            lbl_s = str(s_i // sub_steps + 1) if is_beat else "·"
             sc.text(
-                cx_s + col_w * 0.38, py + PR_HEADER_H + 4,
+                cx_s + col_w * 0.34, py + PR_HEADER_H + 4,
                 lbl_s, font_size=10.0, mono=True, bold=is_beat,
                 color=C.from_hex(0xE2E8F0 if is_beat else 0x475569),
             )
 
-        # Rows & 16 Step Pads
+        # Rows & adaptive Step Pads
         for r_idx, (pitch, label, accent_hex) in enumerate(lanes):
             ry = gy + r_idx * row_h
             sc.rounded_rect(
@@ -6309,9 +6728,9 @@ class GessoStudioApp:
             sc.text(clr_x + 4.0, ry + max(4.0, (row_h - 12.0) * 0.5), "×", font_size=10.5, mono=True, color=C.from_hex(0x64748B))
             sc.hit_region(f"step_clear:{r_idx}", clr_x, ry + 2.0, 18.0, max(12.0, row_h - 4.0), cursor="pointer")
 
-            for s_i in range(16):
+            for s_i in range(n_steps):
                 sx = gx + s_i * col_w
-                grp_alt = ((s_i // 4) % 2 == 0)
+                grp_alt = ((s_i // sub_steps) % 2 == 0)
                 pad_x = sx + 2.0
                 pad_y = ry + 3.0
                 pad_w = max(8.0, col_w - 4.0)
@@ -6402,23 +6821,28 @@ class GessoStudioApp:
             sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=row_col)
 
         sc.push_clip(grid_x, py + PR_HEADER_H, grid_w - 1, grid_h)
-        b = float(max(0, int(math.floor(self.pr_left_beat))))
-        while b <= total_beats + 0.01:
-            bx = grid_x + (b - self.pr_left_beat) * self.pr_px_per_beat
-            if bx > px + pw:
+        ts = self._phrase_time_sig(phrase)
+        bpb = beats_per_bar(ts)
+        b_step = beat_subdivision(ts)
+        bar_idx = max(0, int(math.floor(self.pr_left_beat / max(0.25, bpb))))
+        while True:
+            b_start = bar_idx * bpb
+            if b_start > total_beats + 0.01:
                 break
-            if bx >= grid_x - 2.0:
-                is_bar = abs(b % 4.0) < 1e-6
-                sc.rounded_rect(
-                    bx, py + PR_HEADER_H, 1.5 if is_bar else 1.0, grid_h,
-                    fill=C.from_hex(0x334155 if is_bar else 0x1E293B),
-                )
-                if is_bar:
-                    sc.text(
-                        bx + 3.0, py + PR_HEADER_H + 2.0,
-                        f"B{int(b // 4) + 1}", font_size=9.0, mono=True, color=C.from_hex(0x64748B),
-                    )
-            b += 1.0
+            bx_bar = grid_x + (b_start - self.pr_left_beat) * self.pr_px_per_beat
+            if bx_bar > px + pw:
+                break
+            if bx_bar >= grid_x - 2.0:
+                sc.rounded_rect(bx_bar, py + PR_HEADER_H, 1.5, grid_h, fill=C.from_hex(0x334155))
+                b_lbl = f"B1 {ts}" if bar_idx == 0 else f"B{bar_idx + 1}"
+                sc.text(bx_bar + 3.0, py + PR_HEADER_H + 2.0, b_lbl, font_size=9.0, mono=True, color=C.from_hex(0x64748B))
+            sub = b_step
+            while sub < bpb - 1e-4:
+                bx_s = grid_x + (b_start + sub - self.pr_left_beat) * self.pr_px_per_beat
+                if grid_x <= bx_s <= px + pw:
+                    sc.rounded_rect(bx_s, py + PR_HEADER_H, 1.0, grid_h, fill=C.from_hex(0x1E293B))
+                sub += b_step
+            bar_idx += 1
 
         sorted_note_order = sorted(
             range(len(notes)),
@@ -6619,29 +7043,34 @@ class GessoStudioApp:
         report = align_lyrics_to_notes(lyrics_text, notes)
         derived_mark = " · ƒ DERIVED" if (phrase is not None and phrase.is_derived) else ""
 
-        # View Mode Toggle: Piano Roll | Step Sequencer (`SPEC-022` / `WRK-015`)
+        # View Mode Toggle: Piano Roll | Step Sequencer (`SPEC-022`) + Meter Selector (`WRK-027`)
         nb.segmented_tabs(
             "phrase_view_tabs",
             [("piano", "Piano"), ("steps", "Steps")],
             value=self.phrase_view_mode,
             rect=(px + 6.0, py + 3.0, 108.0, 22.0),
         )
+        pr_ts = self._phrase_time_sig(phrase)
+        pr_m_opts = [(ts, ts) for ts in TIME_SIG_PRESETS]
+        if pr_ts not in TIME_SIG_PRESETS:
+            pr_m_opts.insert(0, (pr_ts, pr_ts))
+        nb.dropdown("phrase_meter_sel", "", pr_m_opts, value=pr_ts, rect=(px + 118.0, py + 3.0, 56.0, 22.0))
 
         if self.phrase_view_mode == "steps":
             sc.text(
-                px + 122, py + 7,
-                self._trunc(f"Steps · {len(notes)} notes · {length_bars:.0f}b{derived_mark}", max(100.0, pw - 446.0), 11.0),
-                font_size=11.0, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
+                px + 180, py + 7,
+                self._trunc(f"{len(notes)}n · {length_bars:.0f}b{derived_mark}", max(70.0, pw - 504.0), 10.5),
+                font_size=10.5, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
             )
             self._render_step_sequencer_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars)
         else:
             sc.text(
-                px + 122, py + 7,
+                px + 180, py + 7,
                 self._trunc(
-                    f"Piano ({midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)}) · {len(notes)} notes · {length_bars:.0f}b{derived_mark}",
-                    max(120.0, pw - 406.0), 11.0,
+                    f"{midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)} · {len(notes)}n · {length_bars:.0f}b{derived_mark}",
+                    max(80.0, pw - 464.0), 10.5,
                 ),
-                font_size=11.0, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
+                font_size=10.5, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
             )
 
             # Compact Piano Roll Octave Transpose (`-8va`/`+8va`), Bar Length (`−b`/`+b`), and Zoom (`−`/`+`)

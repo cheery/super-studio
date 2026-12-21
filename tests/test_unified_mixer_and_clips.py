@@ -318,3 +318,85 @@ def test_pos05_sidechain_compressor_ducks_pad_and_propagates_stale(tmp_path: Pat
     rms_second = float(np.sqrt(np.mean(ducked[int(0.60 * sr) : int(0.95 * sr)] ** 2)))
     assert rms_first < rms_second * 0.65
 
+
+# ---------------------------------------------------------------------------
+# BUG-030: Gain-Compensated Drive & Compressor + Live Track FX Parity
+# ---------------------------------------------------------------------------
+
+
+def test_bug030_drive_and_comp_gain_staging_and_live_track_fx_parity(tmp_path: Path) -> None:
+    from engine.mixer_dsp import process_fx_chain
+    from ui.gesso_app import GessoStudioApp
+
+    sr = 48000
+
+    # 1. `warm_piano` drive (amount=0.15) MUST NOT cause a +5 dB loudness jump!
+    piano_sig = _make_tone(sr, 0.5, freq_hz=440.0, amp=0.18)
+    in_rms = float(np.sqrt(np.mean(piano_sig.astype(np.float64) ** 2)))
+    driven, _ = process_fx_chain(piano_sig, sr, FX_ROLE_PRESETS["warm_piano"], extend_tail=False)
+    out_rms = float(np.sqrt(np.mean(driven.astype(np.float64) ** 2)))
+    delta_db = 20.0 * np.log10(max(1e-9, out_rms) / max(1e-9, in_rms))
+    assert -1.5 <= delta_db <= 1.0, f"warm_piano shifted loudness by {delta_db:+.2f} dB"
+
+    # 2. `bass` preset (HPF + EQ + RMS Comp with auto-makeup) preserves bass loudness even on peaky bass!
+    t = np.arange(sr, dtype=np.float64) / sr
+    # Plucky bass with high crest factor (peaks ~0.9, RMS ~-18 dB)
+    env = np.exp(-8.0 * (t % 0.25))
+    bass_mono = (0.9 * env * (0.8 * np.sin(2 * np.pi * 65.0 * t) + 0.2 * np.sin(2 * np.pi * 130.0 * t))).astype(np.float32)
+    bass_sig = np.stack([bass_mono, bass_mono], axis=-1)
+    bass_in_rms = float(np.sqrt(np.mean(bass_sig.astype(np.float64) ** 2)))
+    bass_out, _ = process_fx_chain(bass_sig, sr, FX_ROLE_PRESETS["bass"], extend_tail=False)
+    bass_out_rms = float(np.sqrt(np.mean(bass_out.astype(np.float64) ** 2)))
+    bass_delta_db = 20.0 * np.log10(max(1e-9, bass_out_rms) / max(1e-9, bass_in_rms))
+    assert -1.0 <= bass_delta_db <= 2.5, f"bass preset shifted loudness by {bass_delta_db:+.2f} dB"
+
+    # 3. Live Track playback (`_sync_audio_for_track`) applies channel FX chains (WYSIWYG with export!)
+    app = GessoStudioApp(tmp_path / "proj", enable_audio=True, start_audio_device=False, audio_fade_in=False)
+    try:
+        g = app.controller.graph
+        # Put a pure 60 Hz sub-bass tone on `piano` channel and set an aggressive 400 Hz HPF on `ch_piano`
+        sub_sha, _ = app.controller.blob_store.put_audio(_make_tone(sr, 0.5, freq_hz=60.0, amp=0.5), sr)
+        sub_clip = g.create_node(
+            "realization",
+            {"audio_sha256": sub_sha, "sample_rate": sr, "duration_sec": Decimal("0.5")},
+            name="Sub 60Hz",
+        )
+        tr = app._active_track()
+        assert tr is not None
+        tp = tr.payload_copy()
+        tp["clips"] = [
+            {
+                "clip_id": "c_sub",
+                "source_node_id": sub_clip.id,
+                "realization_id": sub_clip.id,
+                "channel": "piano",
+                "start_beat": "0",
+                "gain_db": "0",
+            }
+        ]
+        g.update_node(tr.id, tp)
+
+        ch_piano = g.get("ch_piano")
+        fx_id = str(ch_piano.payload["fx_chain_node_id"])
+        g.update_node(fx_id, {"modules": [{"type": "hpf", "enabled": True, "freq_hz": 400.0}], "preset": ""})
+
+        assert app._sync_audio_for_track() is True
+        assert app.audio is not None
+        app.audio.seek(0)
+        app.audio.playing = True
+        app.audio.advancing = True
+        buf = app.audio.fill(8192)
+        # 400 Hz HPF must heavily attenuate 60 Hz in LIVE playback (would be ~0.35 RMS if dry!)
+        live_rms = float(np.sqrt(np.mean(buf[2048:].astype(np.float64) ** 2)))
+        assert live_rms < 0.03, f"Expected HPF-attenuated live playback (<0.03), got RMS={live_rms:.4f}"
+
+        # Bypassing HPF immediately restores the full 60 Hz tone in live playback!
+        g.update_node(fx_id, {"modules": [{"type": "hpf", "enabled": False, "freq_hz": 400.0}], "preset": ""})
+        assert app._sync_audio_for_track() is True
+        app.audio.seek(0)
+        buf_dry = app.audio.fill(8192)
+        dry_rms = float(np.sqrt(np.mean(buf_dry[2048:].astype(np.float64) ** 2)))
+        assert dry_rms > 0.20, f"Expected full 60 Hz signal when HPF bypassed (>0.20), got RMS={dry_rms:.4f}"
+    finally:
+        app.close()
+

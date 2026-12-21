@@ -17,7 +17,19 @@ from .errors import (
 )
 from .graph import ProvenanceGraph, SCHEMA_VERSION
 from .hashing import canonical_decimal_str, canonical_json, sha256_hex
-from .kinds import KindSpec, NodeKindRegistry, default_kind_registry
+from .kinds import (
+    KindSpec,
+    NodeKindRegistry,
+    TIME_SIG_PRESETS,
+    beat_subdivision,
+    beats_per_bar,
+    canonical_time_sig,
+    compute_track_bar_grid,
+    default_kind_registry,
+    parse_time_signature,
+    steps_per_bar,
+    track_total_beats_from_grid,
+)
 from .models import (
     Derivation,
     Node,
@@ -64,6 +76,7 @@ __all__ = [
     "PayloadValidationError",
     "ProvenanceGraph",
     "SCHEMA_VERSION",
+    "TIME_SIG_PRESETS",
     "ThawOrigin",
     "UnknownNodeKindError",
     "VALID_ARP_PATTERNS",
@@ -71,12 +84,16 @@ __all__ = [
     "VALID_VOICINGS",
     "apply_rhythm_to_phrase",
     "arpeggiate_phrase",
+    "beat_subdivision",
+    "beats_per_bar",
     "bjorklund_pattern",
     "canonical_decimal_str",
     "canonical_json",
+    "canonical_time_sig",
     "compute_content_hash",
     "compute_invocation_hash",
     "compute_recipe_hash",
+    "compute_track_bar_grid",
     "concat_phrases",
     "default_kind_registry",
     "generate_chord_phrase",
@@ -87,6 +104,9 @@ __all__ = [
     "parse_chord_symbol",
     "parse_key_signature",
     "parse_progression",
+    "parse_time_signature",
     "repeat_phrase",
     "sha256_hex",
+    "steps_per_bar",
+    "track_total_beats_from_grid",
 ]

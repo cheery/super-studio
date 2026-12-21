@@ -2,6 +2,30 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 028: Ship `WRK-026` Track Lane & Mixer Channel Reordering (`SPEC-024`) and `WRK-027` Phrase Time Signatures & Mid-Track Meter Changes (`SPEC-025`)
+
+### Decisions
+
+- **DEC-037**: Implement Track lane editing/reordering (`track.{update_lane,move_lane,delete_lane}` with clip channel auto-update & safe `reassign=true` / last-lane guard) and Mixer channel reordering (`mixer.move_channel`) with both explicit inspector buttons (`↑`/`↓`, `<`/`>`, `× Del`) AND direct drag-to-reorder on lane/channel headers (`specs/024-track-lane-and-mixer-reordering.md`).
+  - **Why:** Gives immediate 1-click precision and tactile drag ergonomics while enforcing Zero Silent Data Loss (relocating clips/automations to an adjacent surviving lane on delete rather than silently dropping them, with full Undo/Redo).
+  - **Rejected:** Silent clip deletion when deleting a lane or forcing users to edit raw `studio.json` to reorder strips.
+  - **Reversibility:** High (pure `CommandBus` + UI layer over existing canonical `track.lanes` and `mix_board.channel_ids`).
+- **DEC-038**: Represent meters in canonical quarter-note beat space (`beats_per_bar = num * 4 / den`) with optional `time_sig` on `phrase`/`track` (omitted when `"4/4"` for 100% legacy hash parity) and sorted `meter_changes: [{bar, time_sig}]` on `track` evaluated via pure `compute_track_bar_grid()` (`specs/025-time-signatures-and-track-meter-map.md`).
+  - **Why:** Keeping quarter-note beats as the universal time axis means clips, notes, automations, and BPM never shift semantics when changing meter, while `phrase` Piano Roll, Step Sequencer (`steps_per_bar`), melody loop playback, `RenderRequest.beats_per_bar`, and variable-width Track barlines (`B1 4/4` → `B5 3/4` → `B9 7/8`) adapt seamlessly with zero breaking schema migration.
+  - **Rejected:** Re-indexing beats in bar-relative tuples (breaks clip/note portability across meter changes) or hardcoding 16 steps/bar in Step Sequencer.
+  - **Reversibility:** High (additive optional fields, omitted for `4/4` projects).
+
+- **DEC-039**: Gain-stage `engine/mixer_dsp.py` (`_apply_drive` unity-RMS compensation, `_apply_compressor` true RMS block detector + energy-weighted auto-makeup skipped for sidechain ducking, exact NumPy FFT biquad cascade fallback) and run cached per-channel FX chains + Sends inside `ui/gesso_app.py::_sync_audio_for_track()` with live `fx.*` / `mixer.*send*` hot-swap (`BUG-030`).
+  - **Why:** Eliminates the `~7.3 dB` bass/low-end drop on WAV export (`warm_piano` drive boosted `+4.7 dB` while peak-detected bass/drum compressors cut `-2.8` to `-6.7 dB` with no makeup), aligns Live Playback (`▶ Play Mix`) tonal balance with `⬇ Export WAV` within `0.2 dB` (WYSIWYG), and cuts offline/live FX rendering time ~3× without requiring `scipy`.
+  - **Rejected:** Hardcoding extra bass boost in `FX_ROLE_PRESETS["bass"]` (masks the root gain-staging & live/export divergence bugs) or keeping live playback dry.
+  - **Reversibility:** High (explicit `makeup_db` overrides auto-makeup; `scipy.signal.lfilter` remains primary when installed).
+
+### Kaizen
+
+- **Learned:** (1) Omitting default canonical fields (`pending=False`, `time_sig="4/4"`, empty `meter_changes`) inside `core/kinds.py` normalizers lets new studio capabilities ship with zero content-hash churn across existing projects and tests. (2) Measuring per-FX-module RMS & band tilt directly on real user projects (`test2`) pinpointed both the `+4.7 dB` uncompensated `drive` jump and `-6.7 dB` uncompensated peak-detector compressor loss in minutes.
+- **Mistakes & mechanism:** Visual PNG inspection of `track_mid_meter_changes.png` caught inner beat lines drawing over meter header pills (`WRK-027`); in `BUG-030` initial verification, calling `audio.seek(b32)` before the first `fill()` after `publish_scene(..., start_frame=0)` got reset by the pending slot install, caught immediately by checking beats 0..32 vs 32..64 RMS. Verified `pytest -q tests` (`164 passed, 9 skipped`) + `tools/gate.py` 7/7 green.
+- **Next:** Ready to commit `WRK-026` + `WRK-027` + `BUG-030` (or pull `WRK-028` Interactive `curve` Editor + HTML-style 1-Click Automation Presets next!).
+
 ## 2026-12-21 — Session 027: Ship `WRK-025` Non-Blocking Render & Recompute Queue, Queued/Rendering Node States & Empty Take Placeholders (`SPEC-023`)
 
 ### Decisions
@@ -144,22 +168,3 @@
 - **Learned:** (1) Live Wayland dogfooding surfaced real ergonomic gaps invisible in unit tests (`BUG-022` `TextArea` right-click coverage, `BUG-023` non-wheel hit regions blocking wheel-capturing containers in `~/gesso`, `BUG-024` Piano Roll horizontal scroll + scrollbar, `BUG-025` Stem Synth `model_ref` vs `default_params["instrument"]`, and mouse-drag/double/triple-click text selection in Gesso). (2) Always visually inspect golden PNGs for glyph coverage — catching the `🔒` tofu glyph in `voice_editor_stem.png` took 2 seconds and replaced it cleanly with `◆`.
 - **Mistakes & mechanism:** Initially wrote Stem Synth instrument names into `voice.payload["model_ref"]` in `ui/gesso_app.py` and `ui/commands.py` instead of `model_ref="stem_synth_v1"` + `default_params["instrument"]` -> fixed in both UI/commands and added legacy fallback in `engine/stem_engine.py`, verified with a real Arc XPU render on a copy of `/tmp/super-studio-gesso-test` (`oct_fold=0.9685` in `6.4 s`) plus `test_bug025_stem_synth_model_ref_and_engine_forces_role` (`59 passed`, `tools/gate.py` 7/7 green).
 - **Next:** Dogfood the updated Revolver-First Voice + Piano Roll workflow live, then build the GPU **Track Arrangement Timeline** and **Mixer + FX Rack** directly inside the Revolver Editor dispatch!
-
-## 2026-12-21 — Session 018: Ship `WRK-018` Command-Oriented Canvas-First DAG UI, Universal Right-Click `NodeContextMenu` & `Mutable → Derived` Replacement (`SPEC-015`)
-
-### Decisions
-
-- **DEC-024**: Add atomic **`ProvenanceGraph.replace_node(old_id, new_id, *, delete_old=False, exclude_ids=())`** in `core/graph.py` (paired with `rewrite_structural_refs` in `core/kinds.py` and pure-Python `decimal.transform` / `phrase.transpose` live derivations in `engine/runner.py`) as the exact inverse of `thaw()`.
-  - **Why:** Users start by typing a concrete number (`120` BPM) or drawing a melody, and later want to upgrade that node in place to a live formula (`× 0.5`, `+ 10`, `phrase.transpose -12`) without manually rewiring downstream tags, clips, or derivations. Preserving recorded `recipe_hash` on rewritten downstream `Derivation`s makes transitive staleness fire automatically, while pre-commit 3-color DFS rejects cycles (`CycleError`) with zero partial mutation (`exclude_ids=(derived.id,)` enables acyclic `old -> derived -> downstream` self-wrapping for "Derive & Replace").
-  - **Rejected:** Mutating a source node's `origin` in place (breaks node-ID immutability and confuses Undo/history) or forcing users to rebind tags and downstream inputs manually after deriving.
-  - **Reversibility:** High (`replace_node` is a single undoable DAG primitive and purely additive).
-- **DEC-025**: Route every Gesso studio UI gesture through a single typed 1-line command bus (**`ui/commands.py`**, `.ss` transcript export & deterministic replay) and replace the separate `"5 · Provenance Graph"` tab with a **Canvas-First DAG home** + **Focused Editor with Provenance Breadcrumb Bar** + **Universal Right-Click `NodeContextMenu`** (`ui/gesso_app.py`).
-  - **Why:** Treating the live DAG canvas as home (and keeping clickable/right-clickable upstream→active→downstream breadcrumb chips + right-click `NodeContextMenu` on `#bpm`, `#key`, Phrase, Voice, Lyrics, Take, and Canvas cards) makes provenance a first-class creative tool instead of a hidden debug screen, while compiling every gesture into a parseable 1-line command gives users a live Command Bar, transparent `.ss` GUI transcripts, and replayable regression tests.
-  - **Rejected:** Keeping provenance isolated in a 5th tab or wiring UI buttons directly to ad-hoc controller calls without a unified command log.
-  - **Reversibility:** High (every view action is a thin `CommandBus` verb; `initial_view="editor"` or mode switcher still enters the focused editor in one click).
-
-### Kaizen
-
-- **Learned:** (1) Checking `gesso/crates/gesso-window/src/notebook.rs` before implementing right-click menus immediately clarified Gesso v3's exact z-order & hit-testing (`Left` hits widgets first, `Right` falls through to `hit_regions` cleanly, and rendering context-menu items as real `nb.button`s with occlusion skipping for underlying widgets + a catch-all `ctx_backdrop` hit region gives native hover highlights and zero bleed-through with zero Rust changes). (2) Visual inspection of the 3 headless golden PNGs (`canvas_home.png`, `node_context_menu.png`, `focused_composer.png`) immediately caught 3 real layout defects that assertions missed: `MINIMAP` overlapping the Canvas bottom Command Bar's `Run`/`Log` buttons, multi-subcolumn Canvas cards overlapping adjacent depth columns, and long derived phrase names wrapping inside the 28px dropdown.
-- **Mistakes & mechanism:** First `canvas_home.png` placed `col * 370 + sub_col * 330` (causing `col=0, sub_col=1` to collide with `col=1`) and ran the bottom Command Bar across the full viewport width right under Gesso's bottom-right `MINIMAP` -> fixed both via cumulative column width offsets and `right_pad = 244.0` on Canvas view, truncated dropdown display labels cleanly, re-ran `46 passed in 3.76s`, and re-inspected all 3 golden PNGs to confirm zero overlap/clipping (`tools/gate.py` 7/7 green).
-- **Next:** Henri live-tests `python3 -m ui --gesso --project /tmp/super-studio-gesso-test` on Wayland to evaluate Canvas-First + Universal Right-Click `NodeContextMenu` + Command Bar + smooth Piano Roll scroll/zoom feel before porting Voices, Tracks & Automation, and Mixer + FX Rack.

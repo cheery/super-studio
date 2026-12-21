@@ -9,7 +9,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
 from .errors import OverlappingAutomationError, PayloadValidationError, UnknownNodeKindError
 from .hashing import canonical_decimal_str, normalize_json_value
@@ -24,6 +24,124 @@ class KindSpec:
     name: str
     normalizer: NormalizerFn
     description: str = ""
+
+
+TIME_SIG_PRESETS: tuple[str, ...] = (
+    "4/4",
+    "3/4",
+    "6/8",
+    "2/4",
+    "5/4",
+    "7/8",
+    "5/8",
+    "9/8",
+    "12/8",
+)
+
+_VALID_METER_DENS = frozenset({1, 2, 4, 8, 16})
+
+
+def parse_time_signature(raw: Any) -> tuple[int, int]:
+    """Parse and validate a musical time signature like `'4/4'`, `'3/4'`, `'7/8'`."""
+    s = str(raw or "4/4").strip()
+    if "/" not in s:
+        raise PayloadValidationError(f"Time signature must be '<num>/<den>' (e.g. '3/4'), got {raw!r}")
+    parts = s.split("/")
+    if len(parts) != 2:
+        raise PayloadValidationError(f"Invalid time signature: {raw!r}")
+    try:
+        num = int(parts[0].strip())
+        den = int(parts[1].strip())
+    except ValueError as exc:
+        raise PayloadValidationError(f"Invalid time signature numbers: {raw!r}") from exc
+    if not (1 <= num <= 32):
+        raise PayloadValidationError(f"Time signature numerator must be in [1, 32], got {num}")
+    if den not in _VALID_METER_DENS:
+        raise PayloadValidationError(f"Time signature denominator must be one of {sorted(_VALID_METER_DENS)}, got {den}")
+    return num, den
+
+
+def canonical_time_sig(raw: Any) -> str:
+    num, den = parse_time_signature(raw)
+    return f"{num}/{den}"
+
+
+def beats_per_bar(time_sig: Any = "4/4") -> float:
+    """Return quarter-note beats per bar (`4/4` -> 4.0, `3/4` -> 3.0, `6/8` -> 3.0, `7/8` -> 3.5)."""
+    num, den = parse_time_signature(time_sig)
+    return float(num) * (4.0 / float(den))
+
+
+def beat_subdivision(time_sig: Any = "4/4") -> float:
+    """Return quarter-note spacing between primary beat lines (`4/4` -> 1.0, `7/8` -> 0.5)."""
+    _num, den = parse_time_signature(time_sig)
+    return 4.0 / float(den)
+
+
+def steps_per_bar(time_sig: Any = "4/4", step_beats: float = 0.25) -> int:
+    """Return number of step-sequencer columns per bar (`4/4` -> 16, `3/4` -> 12, `7/8` -> 14, `5/4` -> 20)."""
+    return max(1, int(round(beats_per_bar(time_sig) / max(1e-4, float(step_beats)))))
+
+
+def compute_track_bar_grid(
+    total_bars: int,
+    base_time_sig: str = "4/4",
+    meter_changes: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Build deterministic 1-indexed bar geometry supporting mid-track time-signature changes (`SPEC-025`)."""
+    n_bars = max(1, int(total_bars))
+    cur_ts = canonical_time_sig(base_time_sig or "4/4")
+    changes_by_bar: dict[int, str] = {}
+    for mc in meter_changes or ():
+        try:
+            b = int(mc.get("bar", 0))
+            ts = canonical_time_sig(mc.get("time_sig", "4/4"))
+            if b == 1:
+                cur_ts = ts
+            elif b >= 2:
+                changes_by_bar[b] = ts
+        except (ValueError, TypeError, PayloadValidationError):
+            continue
+    out: list[dict[str, Any]] = []
+    beat_pos = 0.0
+    for bar_no in range(1, n_bars + 1):
+        is_change = bar_no == 1
+        if bar_no in changes_by_bar:
+            new_ts = changes_by_bar[bar_no]
+            if new_ts != cur_ts:
+                cur_ts = new_ts
+                is_change = True
+            else:
+                is_change = True
+        bpb = beats_per_bar(cur_ts)
+        out.append(
+            {
+                "bar": bar_no,
+                "start_beat": round(beat_pos, 6),
+                "dur_beats": bpb,
+                "time_sig": cur_ts,
+                "beat_step": beat_subdivision(cur_ts),
+                "is_change": is_change,
+            }
+        )
+        beat_pos += bpb
+    return out
+
+
+def track_total_beats_from_grid(
+    total_bars: float,
+    base_time_sig: str = "4/4",
+    meter_changes: Sequence[Mapping[str, Any]] = (),
+) -> float:
+    """Return total quarter-note beats spanned by `total_bars` honoring mid-track `meter_changes`."""
+    full_bars = max(1, int(total_bars))
+    frac = max(0.0, float(total_bars) - float(full_bars))
+    grid = compute_track_bar_grid(full_bars + (1 if frac > 1e-6 else 0), base_time_sig, meter_changes)
+    if frac <= 1e-6:
+        last = grid[full_bars - 1]
+        return float(last["start_beat"]) + float(last["dur_beats"])
+    last = grid[full_bars]
+    return float(last["start_beat"]) + float(last["dur_beats"]) * frac
 
 
 def _require_dict(kind: str, payload: Any) -> dict[str, Any]:
@@ -143,6 +261,10 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
     }
     if d.get("lyrics_node_id") is not None and str(d["lyrics_node_id"]).strip():
         out["lyrics_node_id"] = _require_str("phrase", "lyrics_node_id", d["lyrics_node_id"], allow_empty=False)
+    if d.get("time_sig") is not None and str(d["time_sig"]).strip():
+        ts = canonical_time_sig(d["time_sig"])
+        if ts != "4/4":
+            out["time_sig"] = ts
     return out
 
 
@@ -444,6 +566,31 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
         out["lanes"] = lanes
     if automations:
         out["automations"] = automations
+    if d.get("time_sig") is not None and str(d["time_sig"]).strip():
+        ts = canonical_time_sig(d["time_sig"])
+        if ts != "4/4":
+            out["time_sig"] = ts
+    raw_mc = d.get("meter_changes")
+    if raw_mc is not None:
+        if not isinstance(raw_mc, list):
+            raise PayloadValidationError("`track.meter_changes` must be a list of {bar, time_sig} dicts")
+        mc_by_bar: dict[int, str] = {}
+        for idx, mc in enumerate(raw_mc):
+            if not isinstance(mc, dict):
+                raise PayloadValidationError(f"`track.meter_changes[{idx}]` must be a dict")
+            b = mc.get("bar")
+            if isinstance(b, bool) or not isinstance(b, int) or b < 1:
+                raise PayloadValidationError(f"`track.meter_changes[{idx}].bar` must be int >= 1, got {b!r}")
+            ts = canonical_time_sig(mc.get("time_sig", "4/4"))
+            if b == 1:
+                if ts != "4/4":
+                    out["time_sig"] = ts
+                else:
+                    out.pop("time_sig", None)
+            else:
+                mc_by_bar[b] = ts
+        if mc_by_bar:
+            out["meter_changes"] = [{"bar": b, "time_sig": mc_by_bar[b]} for b in sorted(mc_by_bar.keys())]
     return out
 
 

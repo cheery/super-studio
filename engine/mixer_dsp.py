@@ -63,46 +63,24 @@ FX_ROLE_PRESETS: dict[str, list[dict[str, Any]]] = {
 }
 
 
-def _apply_biquad(audio: np.ndarray, b0: float, b1: float, b2: float, a1: float, a2: float) -> np.ndarray:
-    """Fast vectorized-per-channel biquad filter using scipy if present, else pure-NumPy fallback."""
-    try:
-        from scipy.signal import lfilter  # type: ignore
-
-        return lfilter([b0, b1, b2], [1.0, a1, a2], audio, axis=0)
-    except Exception:
-        out = np.empty_like(audio, dtype=np.float64)
-        for ch in range(audio.shape[1]):
-            x = audio[:, ch]
-            y = np.empty_like(x, dtype=np.float64)
-            z1 = 0.0
-            z2 = 0.0
-            for i in range(len(x)):
-                xi = float(x[i])
-                yi = b0 * xi + z1
-                z1 = b1 * xi - a1 * yi + z2
-                z2 = b2 * xi - a2 * yi
-                y[i] = yi
-            out[:, ch] = y
-        return out
-
-
-def _biquad_highpass(audio: np.ndarray, sr: int, freq_hz: float, q: float = 0.7071) -> np.ndarray:
+def _biquad_coeffs_highpass(sr: int, freq_hz: float, q: float = 0.7071) -> tuple[float, float, float, float, float]:
     fc = max(10.0, min(0.45 * sr, float(freq_hz)))
     w0 = 2.0 * math.pi * fc / sr
     cos_w0 = math.cos(w0)
     alpha = math.sin(w0) / (2.0 * q)
     a0 = 1.0 + alpha
-    b0 = ((1.0 + cos_w0) / 2.0) / a0
-    b1 = (-(1.0 + cos_w0)) / a0
-    b2 = ((1.0 + cos_w0) / 2.0) / a0
-    a1 = (-2.0 * cos_w0) / a0
-    a2 = (1.0 - alpha) / a0
-    return _apply_biquad(audio, b0, b1, b2, a1, a2)
+    return (
+        ((1.0 + cos_w0) / 2.0) / a0,
+        (-(1.0 + cos_w0)) / a0,
+        ((1.0 + cos_w0) / 2.0) / a0,
+        (-2.0 * cos_w0) / a0,
+        (1.0 - alpha) / a0,
+    )
 
 
-def _biquad_shelf(audio: np.ndarray, sr: int, freq_hz: float, gain_db: float, *, high: bool) -> np.ndarray:
+def _biquad_coeffs_shelf(sr: int, freq_hz: float, gain_db: float, *, high: bool) -> tuple[float, float, float, float, float] | None:
     if abs(gain_db) < 1e-3:
-        return audio
+        return None
     A = 10.0 ** (float(gain_db) / 40.0)
     fc = max(20.0, min(0.45 * sr, float(freq_hz)))
     w0 = 2.0 * math.pi * fc / sr
@@ -111,35 +89,86 @@ def _biquad_shelf(audio: np.ndarray, sr: int, freq_hz: float, gain_db: float, *,
     two_sqrt_a_alpha = 2.0 * math.sqrt(A) * alpha
     if not high:
         a0 = (A + 1.0) + (A - 1.0) * cos_w0 + two_sqrt_a_alpha
-        b0 = A * ((A + 1.0) - (A - 1.0) * cos_w0 + two_sqrt_a_alpha) / a0
-        b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cos_w0) / a0
-        b2 = A * ((A + 1.0) - (A - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0
-        a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cos_w0) / a0
-        a2 = ((A + 1.0) + (A - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0
-    else:
-        a0 = (A + 1.0) - (A - 1.0) * cos_w0 + two_sqrt_a_alpha
-        b0 = A * ((A + 1.0) + (A - 1.0) * cos_w0 + two_sqrt_a_alpha) / a0
-        b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cos_w0) / a0
-        b2 = A * ((A + 1.0) + (A - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0
-        a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cos_w0) / a0
-        a2 = ((A + 1.0) - (A - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0
-    return _apply_biquad(audio, b0, b1, b2, a1, a2)
+        return (
+            A * ((A + 1.0) - (A - 1.0) * cos_w0 + two_sqrt_a_alpha) / a0,
+            2.0 * A * ((A - 1.0) - (A + 1.0) * cos_w0) / a0,
+            A * ((A + 1.0) - (A - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
+            -2.0 * ((A - 1.0) + (A + 1.0) * cos_w0) / a0,
+            ((A + 1.0) + (A - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
+        )
+    a0 = (A + 1.0) - (A - 1.0) * cos_w0 + two_sqrt_a_alpha
+    return (
+        A * ((A + 1.0) + (A - 1.0) * cos_w0 + two_sqrt_a_alpha) / a0,
+        -2.0 * A * ((A - 1.0) + (A + 1.0) * cos_w0) / a0,
+        A * ((A + 1.0) + (A - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
+        2.0 * ((A - 1.0) - (A + 1.0) * cos_w0) / a0,
+        ((A + 1.0) - (A - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
+    )
 
 
-def _biquad_peaking(audio: np.ndarray, sr: int, freq_hz: float, gain_db: float, q: float = 1.0) -> np.ndarray:
+def _biquad_coeffs_peaking(sr: int, freq_hz: float, gain_db: float, q: float = 1.0) -> tuple[float, float, float, float, float] | None:
     if abs(gain_db) < 1e-3:
-        return audio
+        return None
     A = 10.0 ** (float(gain_db) / 40.0)
     w0 = 2.0 * math.pi * max(20.0, min(0.45 * sr, float(freq_hz))) / sr
     cos_w0 = math.cos(w0)
     alpha = math.sin(w0) / (2.0 * q)
     a0 = 1.0 + alpha / A
-    b0 = (1.0 + alpha * A) / a0
-    b1 = (-2.0 * cos_w0) / a0
-    b2 = (1.0 - alpha * A) / a0
-    a1 = (-2.0 * cos_w0) / a0
-    a2 = (1.0 - alpha / A) / a0
-    return _apply_biquad(audio, b0, b1, b2, a1, a2)
+    return (
+        (1.0 + alpha * A) / a0,
+        (-2.0 * cos_w0) / a0,
+        (1.0 - alpha * A) / a0,
+        (-2.0 * cos_w0) / a0,
+        (1.0 - alpha / A) / a0,
+    )
+
+
+def _apply_biquad_cascade(
+    audio: np.ndarray,
+    sections: Sequence[tuple[float, float, float, float, float]],
+) -> np.ndarray:
+    """Apply one or more 2nd-order IIR biquad sections using scipy if available, else fast exact FFT convolution."""
+    if not sections or len(audio) == 0:
+        return audio
+    try:
+        from scipy.signal import lfilter  # type: ignore
+
+        out = audio
+        for b0, b1, b2, a1, a2 in sections:
+            out = lfilter([b0, b1, b2], [1.0, a1, a2], out, axis=0)
+        return out
+    except Exception:
+        n = len(audio)
+        # Zero-pad past biquad impulse tail (>= 8192 samples ~= 170 ms at 48 kHz -> < -180 dB wrap)
+        pad = min(16384, max(8192, n))
+        fft_n = 1 << (n + pad - 1).bit_length()
+        w = 2.0 * math.pi * np.fft.rfftfreq(fft_n)
+        z1 = np.exp(-1j * w)
+        z2 = z1 * z1
+        H = np.ones_like(z1, dtype=np.complex128)
+        for b0, b1, b2, a1, a2 in sections:
+            H *= (b0 + b1 * z1 + b2 * z2) / (1.0 + a1 * z1 + a2 * z2)
+        X = np.fft.rfft(audio, n=fft_n, axis=0)
+        return np.fft.irfft(X * H[:, None], n=fft_n, axis=0)[:n]
+
+
+def _apply_biquad(audio: np.ndarray, b0: float, b1: float, b2: float, a1: float, a2: float) -> np.ndarray:
+    """Fast vectorized-per-channel biquad filter using scipy if present, else exact NumPy FFT transfer function."""
+    return _apply_biquad_cascade(audio, ((b0, b1, b2, a1, a2),))
+
+
+def _biquad_highpass(audio: np.ndarray, sr: int, freq_hz: float, q: float = 0.7071) -> np.ndarray:
+    return _apply_biquad_cascade(audio, (_biquad_coeffs_highpass(sr, freq_hz, q=q),))
+
+
+def _biquad_shelf(audio: np.ndarray, sr: int, freq_hz: float, gain_db: float, *, high: bool) -> np.ndarray:
+    c = _biquad_coeffs_shelf(sr, freq_hz, gain_db, high=high)
+    return audio if c is None else _apply_biquad_cascade(audio, (c,))
+
+
+def _biquad_peaking(audio: np.ndarray, sr: int, freq_hz: float, gain_db: float, q: float = 1.0) -> np.ndarray:
+    c = _biquad_coeffs_peaking(sr, freq_hz, gain_db, q=q)
+    return audio if c is None else _apply_biquad_cascade(audio, (c,))
 
 
 def _apply_compressor(
@@ -150,13 +179,14 @@ def _apply_compressor(
     attack_ms: float,
     release_ms: float,
     *,
+    makeup_db: float | None = None,
     sidechain_audio: np.ndarray | None = None,
 ) -> np.ndarray:
     ratio = max(1.0, float(ratio))
     if ratio <= 1.01:
         return audio
-    # Block-level smooth envelope (1 ms hops) for speed and zero zipper noise.
-    # When `sidechain_audio` is provided, compute gain reduction from the sidechain detector!
+    # Block-level smooth RMS envelope (1 ms hops) for musical dynamic control and zero zipper noise.
+    # When `sidechain_audio` is provided, compute gain reduction from the sidechain detector (no auto-makeup!).
     hop = max(1, int(round(0.001 * sr)))
     n = len(audio)
     if sidechain_audio is not None and len(sidechain_audio) > 0:
@@ -165,19 +195,19 @@ def _apply_compressor(
             sc = np.pad(sc, ((0, n - len(sc)), (0, 0)))
         else:
             sc = sc[:n]
-        detector = np.max(np.abs(sc), axis=1)
+        det_sq = np.mean(sc * sc, axis=1)
     else:
-        detector = np.max(np.abs(audio), axis=1)
+        det_sq = np.mean(audio * audio, axis=1)
     n_blocks = max(1, (n + hop - 1) // hop)
-    padded = np.pad(detector, (0, n_blocks * hop - n))
-    block_peak = padded.reshape(n_blocks, hop).max(axis=1)
+    padded = np.pad(det_sq, (0, n_blocks * hop - n))
+    block_rms = np.sqrt(np.maximum(padded.reshape(n_blocks, hop).mean(axis=1), 0.0))
 
     atk_coeff = math.exp(-1.0 / max(0.5, float(attack_ms)))
     rel_coeff = math.exp(-1.0 / max(1.0, float(release_ms)))
     env = np.empty(n_blocks, dtype=np.float64)
     cur = 0.0
     for i in range(n_blocks):
-        v = float(block_peak[i])
+        v = float(block_rms[i])
         cur = atk_coeff * cur + (1.0 - atk_coeff) * v if v > cur else rel_coeff * cur + (1.0 - rel_coeff) * v
         env[i] = cur
 
@@ -186,7 +216,26 @@ def _apply_compressor(
     gr_db = over * (1.0 - 1.0 / ratio)
     gain_blocks = 10.0 ** (-gr_db / 20.0)
     gain_samples = np.repeat(gain_blocks, hop)[:n]
-    return audio * gain_samples[:, None]
+    out = audio * gain_samples[:, None]
+
+    # Apply explicit makeup_db, or energy-weighted auto-makeup for self-compression so turning
+    # on a compressor tightens dynamics without dropping bass/drum channel loudness by 3-7 dB.
+    if sidechain_audio is None:
+        if makeup_db is not None:
+            mk = float(makeup_db)
+        else:
+            in_rms = float(np.sqrt(np.mean(audio * audio)))
+            out_rms = float(np.sqrt(np.mean(out * out)))
+            if in_rms > 1e-6 and out_rms > 1e-6 and out_rms < in_rms:
+                loss_db = 20.0 * math.log10(in_rms / out_rms)
+                mk = min(6.0, loss_db * 0.85)
+            else:
+                mk = 0.0
+        if abs(mk) > 1e-4:
+            out = out * (10.0 ** (mk / 20.0))
+    elif makeup_db is not None and abs(float(makeup_db)) > 1e-4:
+        out = out * (10.0 ** (float(makeup_db) / 20.0))
+    return out
 
 
 def _apply_drive(audio: np.ndarray, amount: float) -> np.ndarray:
@@ -194,7 +243,13 @@ def _apply_drive(audio: np.ndarray, amount: float) -> np.ndarray:
     if amt <= 1e-4:
         return audio
     pre = 1.0 + amt * 5.0
-    return np.tanh(audio * pre) / math.tanh(pre)
+    sat = np.tanh(audio * pre) / math.tanh(pre)
+    # Unity-RMS gain-staging compensation: keep harmonic warmth without a +5..+13 dB loudness jump!
+    in_rms = float(np.sqrt(np.mean(audio * audio)))
+    out_rms = float(np.sqrt(np.mean(sat * sat)))
+    if in_rms > 1e-6 and out_rms > 1e-6:
+        sat = sat * min(1.0, in_rms / out_rms)
+    return sat
 
 
 def _apply_chorus(audio: np.ndarray, sr: int, depth_ms: float = 6.0, rate_hz: float = 0.8, wet: float = 0.3) -> np.ndarray:
@@ -319,12 +374,21 @@ def process_fx_chain(
         if mtype == "hpf":
             arr = _biquad_highpass(arr, sample_rate, float(mod.get("freq_hz", 80.0)))
         elif mtype == "eq3":
-            arr = _biquad_shelf(arr, sample_rate, 180.0, float(mod.get("low_db", 0.0)), high=False)
-            arr = _biquad_peaking(arr, sample_rate, 1200.0, float(mod.get("mid_db", 0.0)), q=1.0)
-            arr = _biquad_shelf(arr, sample_rate, 5500.0, float(mod.get("high_db", 0.0)), high=True)
+            eq_sections = [
+                c
+                for c in (
+                    _biquad_coeffs_shelf(sample_rate, 180.0, float(mod.get("low_db", 0.0)), high=False),
+                    _biquad_coeffs_peaking(sample_rate, 1200.0, float(mod.get("mid_db", 0.0)), q=1.0),
+                    _biquad_coeffs_shelf(sample_rate, 5500.0, float(mod.get("high_db", 0.0)), high=True),
+                )
+                if c is not None
+            ]
+            if eq_sections:
+                arr = _apply_biquad_cascade(arr, eq_sections)
         elif mtype == "comp":
             sc_id = str(mod.get("sidechain_node_id") or "")
             sc_buf = sc_map.get(sc_id) if sc_id else None
+            raw_mk = mod.get("makeup_db")
             arr = _apply_compressor(
                 arr,
                 sample_rate,
@@ -332,6 +396,7 @@ def process_fx_chain(
                 ratio=float(mod.get("ratio", 3.0)),
                 attack_ms=float(mod.get("attack_ms", 12.0)),
                 release_ms=float(mod.get("release_ms", 140.0)),
+                makeup_db=float(raw_mk) if raw_mk is not None else None,
                 sidechain_audio=sc_buf,
             )
         elif mtype == "drive":
