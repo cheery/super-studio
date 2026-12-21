@@ -1,0 +1,139 @@
+# @id: gestate_triangle_v1
+# @name: Gestate Physical Steel Triangle (4-Voice)
+# @style: keyboard_synth
+# @tail_sec: 3.6
+# @drum_map: {"79":"Half-Mute","80":"Muted Triangle","81":"Open Triangle","82":"Bright Apex"}
+# Physical-modeling orchestral bent steel triangle:
+#   1. Hardened steel / brass beater impact (`beater` knob shapes 0.4 ms metallic click)
+#   2. Free-free bent circular steel rod inharmonic bending modes (1.86 kHz..13.5 kHz silver halo)
+#   3. Asymmetric 60-degree bend mode-splitting doublets (`shimmer` knob creates living acoustic swirl)
+#   4. Hand-damping articulation per GM key (80 = Muted, 79 = Half-Mute, 81 = Open, 82 = Bright Apex)
+
+Key := Key Int Int
+
+voices hit 4 triVoice : Sig Float
+
+# ── User Knobs ───────────────────────────────────────────────────────────
+sizeChan : Chan Float
+sizeChan = chan
+triSize : Sig Float
+triSize = 0.48 ::: mkSig (wait sizeChan)
+
+shimmerChan : Chan Float
+shimmerChan = chan
+shimmer : Sig Float
+shimmer = 0.62 ::: mkSig (wait shimmerChan)
+
+ringChan : Chan Float
+ringChan = chan
+ringKnob : Sig Float
+ringKnob = 0.65 ::: mkSig (wait ringChan)
+
+beaterChan : Chan Float
+beaterChan = chan
+beater : Sig Float
+beater = 0.58 ::: mkSig (wait beaterChan)
+
+# ── Helpers ──────────────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+keyOf : Key -> Int
+keyOf q = case q of
+    Key k v -> k
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.06 1.0 (toFloat v / 127.0)
+
+# Pitch scaling: GM 79/80/81 sit on classic 8-inch orchestral reference, 82 is bright apex;
+# any other MIDI key maps gently across 5"..10" orchestral triangle pitches for melodic play!
+keyPitchScale : Int -> Float
+keyPitchScale k = case k of
+    79 -> 1.00
+    80 -> 1.03
+    81 -> 1.00
+    82 -> 1.18
+    _ -> clamp 0.62 1.65 (keyHz k / 523.25)
+
+# Articulation flags (80 = tight finger mute, 79 = half mute, 81/82/other = open ring)
+isMute : Int -> Float
+isMute k = case k of
+    80 -> 1.0
+    _ -> 0.0
+
+isHalf : Int -> Float
+isHalf k = case k of
+    79 -> 1.0
+    _ -> 0.0
+
+isOpen : Int -> Float
+isOpen k = case k of
+    80 -> 0.0
+    79 -> 0.0
+    _ -> 1.0
+
+szMul : Sig Float
+szMul = 1.38 - 0.62 * !unit triSize
+
+shimAmt : Sig Float
+shimAmt = !unit shimmer
+
+ringAmt : Sig Float
+ringAmt = !unit ringKnob
+
+decMul : Sig Float
+decMul = 0.40 + 1.15 * ringAmt
+
+beatAmt : Sig Float
+beatAmt = !unit beater
+
+nA : Sig Float
+nA = white 19
+
+nB : Sig Float
+nB = white 73
+
+# Crisp steel/brass beater strike: sub-millisecond bright metal ping + upper-band impulse
+strike : Sig Gate -> Sig Float
+strike g = (0.52 + 0.52 * beatAmt) * highpassSvf (3800.0 + 4200.0 * beatAmt) 0.18 nA * ((1.0 - beatAmt) * perc 420.0 g + beatAmt * perc 920.0 g)
+         + 0.42 * bandpassSvf (2400.0 + 2600.0 * beatAmt) 0.30 nB * perc 140.0 g
+
+# Articulation decay scaling: muted hits choke cleanly in ~55 ms, open hits shimmer 3-4 s
+artEnv : Sig Gate -> Sig Int -> Sig Float
+artEnv g k = !isMute k * perc 24.0 g + !isHalf k * perc 5.5 g + !isOpen k * ((1.0 - ringAmt) * perc 1.25 g + ringAmt * perc 0.36 g)
+
+# Mode decay multiplier per articulation (muted chokes resonator tail too!)
+artDec : Sig Int -> Sig Float
+artDec k = (!isMute k * 0.09 + !isHalf k * 0.28 + !isOpen k * 1.0) * decMul
+
+# Asymmetric bent-rod doublet: in-plane & out-of-plane split modes (+4..22 cents living silver beat!)
+detA : Sig Float
+detA = 1.0022 + 0.0105 * shimAmt
+
+steelPair : Sig Float -> Sig Float -> Sig Float -> Sig Float
+steelPair hz d exc = 0.54 * resonate (map (x => clamp 600.0 16500.0 x) hz) d exc
+                   + 0.46 * resonate (map (x => clamp 600.0 16500.0 x) (hz * detA)) (d * 0.88) exc
+
+# Concert bent steel rod inharmonic bending & coupled torsional modes (1.86 kHz .. 12.9 kHz silver halo)
+triVoice : Sig Gate -> Sig Key -> Sig Float
+triVoice g s = !velOf s * artEnv g (!keyOf s) * (
+    0.26 * strike g
+    + 0.17 * steelPair (!keyPitchScale (!keyOf s) * szMul * 1862.0) (3.3 * artDec (!keyOf s)) (strike g)
+    + 0.23 * steelPair (!keyPitchScale (!keyOf s) * szMul * 2741.0) (3.7 * artDec (!keyOf s)) (strike g)
+    + 0.25 * steelPair (!keyPitchScale (!keyOf s) * szMul * 3918.0) (3.4 * artDec (!keyOf s)) (strike g)
+    + 0.24 * steelPair (!keyPitchScale (!keyOf s) * szMul * 5486.0) (2.8 * artDec (!keyOf s)) (strike g)
+    + (0.19 + 0.14 * beatAmt) * steelPair (!keyPitchScale (!keyOf s) * szMul * 7319.0) (2.2 * artDec (!keyOf s)) (strike g)
+    + (0.14 + 0.15 * beatAmt) * resonate (map (x => clamp 1000.0 17500.0 x) (!keyPitchScale (!keyOf s) * szMul * 9640.0)) (1.6 * artDec (!keyOf s)) (strike g)
+    + (0.10 + 0.13 * beatAmt) * resonate (map (x => clamp 1200.0 18500.0 x) (!keyPitchScale (!keyOf s) * szMul * 12410.0)) (1.1 * artDec (!keyOf s)) (strike g))
+
+# Subtle 2-stage prime allpass dispersion gives physical steel-rod metallic bloom without washing out attack
+disp : Sig Float
+disp = 0.80 * hit + 0.20 * allpass 0.00211 0.56 (allpass 0.00137 0.52 hit)
+
+# Pure crystalline high-pass polish + smooth gentle dynamics control so fast rolls stay glassy (zero grit!)
+clean : Sig Float
+clean = dcBlock (compress (Comp 0.34 2.6 0.002 0.18) (highpassSvf 1100.0 0.18 (0.72 * disp)))
+
+sound : Sig Float
+sound = brickwall 0.88 (0.86 * clean + 0.18 * reverb 1.9 0.22 clean)

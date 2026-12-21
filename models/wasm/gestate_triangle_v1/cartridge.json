@@ -1,0 +1,130 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_triangle_v1",
+  "name": "Gestate Physical Steel Triangle (4-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 3.6,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "017e570be726ff20cfcf371229708774f8d552d8bd5d7a534f45271956e27391",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 199440,
+    "slot_count": 20,
+    "slot_types": [
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 6,
+      "id": "tri_size",
+      "label": "Tri Size",
+      "default": 0.48,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "shimmer",
+      "label": "Shimmer",
+      "default": 0.62,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "ring_knob",
+      "label": "Ring Knob",
+      "default": 0.65,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "beater",
+      "label": "Beater",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "hit": [
+        [
+          0,
+          1,
+          2,
+          3
+        ],
+        [
+          8,
+          9,
+          10,
+          11
+        ],
+        [
+          12,
+          13,
+          14,
+          15
+        ],
+        [
+          16,
+          17,
+          18,
+          19
+        ]
+      ]
+    }
+  },
+  "drum_map": {
+    "79": "Half-Mute",
+    "80": "Muted Triangle",
+    "81": "Open Triangle",
+    "82": "Bright Apex"
+  }
+}
