@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-020` complete; ready for live Wayland testing `python3 -m ui --gesso --project /tmp/super-studio-gesso-test`, git commit, and porting Track Timeline & Mixer/FX Rack into the Revolver Editor dispatch.)*
+*(Queue open — `WRK-021` complete! All 5 Revolver chambers (`Phrase`, `Voice`, `Take`, `Track`, `Mixer + FX Rack`) are live on Gesso v3 + Gestate Audio.)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -34,6 +34,11 @@
 - **Postcondition:** Pure-Python generators in `core/`/`engine/` produce deterministic derived `phrase` nodes from editable `Decimal`/chord parameters (`E(k, n, rot)`, swing, velocity accents, scale/chord voicing) with instant UI creation, live parameter re-derivation, and 1-click `Thaw` into manual Piano Roll editing (`pytest` + `tools/gate.py` 7/7 green).
 
 ## Done
+
+### WRK-021: Revolver Track Arrangement Timeline (`▤ Track`), Mixer Console + Horizontal FX Rack (`⊞ Mixer`), Live Multi-Track Gestate Playback & Playhead Guard (`BUG-026`)
+- **Because:** The `▤ Track` and `⊞ Mixer` Revolver chambers still showed generic read-only summaries, leaving arrangement and mixing unavailable in the native Gesso UI, while the Piano Roll playhead leaked into non-Phrase editors (`BUG-026`).
+- **Spec:** `specs/017-track-timeline-and-mixer-editors.md`
+- **Postcondition:** Shipped `track.*`, `mixer.*`, and `fx.*` commands in `ui/commands.py`, full interactive GPU **Track Arrangement Timeline** (`_render_track_editor`) and **Mixer Console + Bottom Horizontal FX Rack** (`_render_mixer_editor`) with zero-GIL Gestate multi-track playback & live fader/pan/mute/solo control block updates in `ui/gesso_app.py`, and scoped playhead/VU overlays by `focal.kind` (`BUG-026`); verified `63 passed` (`tests/test_track_and_mixer_editors.py` + full suite), visually inspected `track_editor.png` and `mixer_editor.png`, and confirmed `tools/gate.py` 7/7 green.
 
 ### WRK-020: Revolver-First Studio, Collapsible Left DAG Outliner Rail, Scoped Local Lineage View & TextArea Right-Click (`BUG-022`)
 - **Because:** With Revolver Selection working smoothly, launching into a full-project 2D card Canvas felt unwieldy and forced panning across dozens of unrelated cards; launching Revolver-First with a collapsible Left DAG Outliner Rail plus a scoped *Local Lineage* view makes provenance fast and effortless, while fixing right-click context menus inside Lyrics/Caption `TextArea`s (`BUG-022`).

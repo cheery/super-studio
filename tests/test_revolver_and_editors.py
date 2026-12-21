@@ -329,3 +329,26 @@ def test_bug025_stem_synth_model_ref_and_engine_forces_role(tmp_path: Path) -> N
             png = ui.render_png()
             assert png.startswith(b"\x89PNG\r\n\x1a\n")
             _maybe_dump("voice_editor_stem.png", png)
+
+
+def test_piano_roll_full_0_127_range_and_syllable_labels(tmp_path: Path) -> None:
+    """Verify Piano Roll scrolls across the full 0..127 MIDI range and renders Finnish syllable labels on vocal notes."""
+    from ui.gesso_app import MAX_PITCH, MIN_PITCH
+
+    assert MIN_PITCH == 0 and MAX_PITCH == 127
+    with GessoStudioApp(tmp_path / "proj_full_range", enable_audio=False) as studio:
+        assert studio.run_command("focus phrase_vocal open_editor=true").ok
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            png_voc = ui.render_png()
+            assert png_voc.startswith(b"\x89PNG\r\n\x1a\n")
+            _maybe_dump("vocal_syllables.png", png_voc)
+
+            # Scroll all the way up to pitch 127 (G9) and all the way down to bottom row = 0 (C-1)!
+            px, py, _pw, _ph = studio._pr_rect
+            for _ in range(90):
+                ui.wheel(px + 200.0, py + 120.0, dy=1.0)
+            assert studio.pr_top_pitch == 127
+            for _ in range(180):
+                ui.wheel(px + 200.0, py + 120.0, dy=-1.0)
+            assert studio.pr_top_pitch - VISIBLE_PITCH_ROWS + 1 == 0

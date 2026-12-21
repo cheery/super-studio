@@ -32,10 +32,13 @@ import threading
 import time
 from typing import Any, Mapping
 
+import numpy as np
+
 from core import Node
-from engine.audio_io import read_audio_file
+from engine.audio_io import ensure_stereo_f32, read_audio_file
 from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
 from engine.live_audio import LiveAudioEngine
+from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.protocol import AudioEngine
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
@@ -81,8 +84,8 @@ BLACK_PCS = {1, 3, 6, 8, 10}
 MAJOR_INTERVALS = {0, 2, 4, 5, 7, 9, 11}
 MINOR_INTERVALS = {0, 2, 3, 5, 7, 8, 10}
 
-MIN_PITCH = 36  # C2 (baritone / bass / cello friendly — BUG-017)
-MAX_PITCH = 88  # E6
+MIN_PITCH = 0  # C-1 (full 0..127 MIDI range)
+MAX_PITCH = 127  # G9
 DEFAULT_VIEW_TOP_PITCH = 76  # E5
 VISIBLE_PITCH_ROWS = 24
 KEY_RAIL_W = 52.0
@@ -92,6 +95,22 @@ PR_WHEEL_THRESHOLD = 0.65
 PR_ZOOM_MIN = 24.0
 PR_ZOOM_MAX = 120.0
 OUTLINER_W = 192.0
+TR_LANE_W = 136.0
+TR_HEADER_H = 28.0
+TR_HSCROLL_H = 12.0
+TR_ZOOM_MIN = 14.0
+TR_ZOOM_MAX = 96.0
+FX_PRIMARY_PARAM: dict[str, tuple[str, str, float, float, float]] = {
+    # module_type -> (param_key, unit_suffix, step, min_v, max_v)
+    "hpf": ("freq_hz", "Hz", 15.0, 20.0, 400.0),
+    "eq3": ("mid_db", "dB", 1.0, -12.0, 12.0),
+    "comp": ("threshold_db", "dB", 2.0, -40.0, 0.0),
+    "drive": ("amount", "", 0.05, 0.0, 1.0),
+    "chorus": ("wet", "", 0.05, 0.0, 1.0),
+    "delay": ("wet", "", 0.05, 0.0, 1.0),
+    "room": ("wet", "", 0.05, 0.0, 1.0),
+    "limiter": ("ceiling_db", "dB", 0.5, -6.0, 0.0),
+}
 
 
 def midi_name(pitch: int) -> str:
@@ -215,6 +234,25 @@ class GessoStudioApp:
         self._pr_rect: tuple[float, float, float, float] = (12.0, 124.0, 840.0, 510.0)
         self._last_render_error: str | None = None
 
+        # Track Arrangement Timeline state (`SPEC-017`)
+        self.tr_px_per_beat: float = 34.0
+        self.tr_left_beat: float = 0.0
+        self._tr_rect: tuple[float, float, float, float] = (212.0, 124.0, 1050.0, 460.0)
+        self._tr_selected_lane_id: str | None = None
+        self._tr_selected_clip_id: str | None = None
+        self._tr_clip_src_id: str = ""
+        self._tr_drag: dict[str, Any] | None = None
+        self._tr_hscroll_drag: bool = False
+
+        # Mixer Console + Horizontal FX Rack state (`SPEC-017`)
+        self.selected_mixer_channel_id: str | None = None
+        self._mixer_channel_slots: list[str] = []
+        self._mixer_meter_rects: dict[str, tuple[float, float, float, float]] = {}
+        self._mixer_fader_rects: dict[str, tuple[float, float, float, float]] = {}
+        self._mixer_pan_rects: dict[str, tuple[float, float, float, float]] = {}
+        self._mixer_drag: dict[str, Any] | None = None
+        self._fx_active_chain_id: str | None = None
+
         # Serialized background render queue (enforces Trap T06: max 1 GPU render at a time)
         self._render_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._render_thread = threading.Thread(
@@ -235,6 +273,7 @@ class GessoStudioApp:
                 "on_node_deleted": self._hook_node_deleted,
                 "on_graph_changed": self._ensure_selections,
                 "on_rendered": self._hook_rendered,
+                "on_mixer_live_update": self._hook_mixer_live_update,
                 "enqueue_render": self._hook_enqueue_render,
                 "transport_play": lambda mode="melody": self._start_playback(mode=mode),
                 "transport_stop": self.stop_playback,
@@ -626,6 +665,70 @@ class GessoStudioApp:
     def _voices(self) -> list[Node]:
         return list(self.controller.graph.nodes(kind="voice"))
 
+    def _tracks(self) -> list[Node]:
+        return list(self.controller.graph.nodes(kind="track"))
+
+    def _mix_boards(self) -> list[Node]:
+        return list(self.controller.graph.nodes(kind="mix_board"))
+
+    def _active_track(self) -> Node | None:
+        self._ensure_selections()
+        focal = self._focal_node()
+        if focal is not None and focal.kind == "track":
+            return focal
+        tid = self.selection_by_kind.get("track")
+        if tid and tid in self.controller.graph:
+            return self.controller.graph.get(tid)
+        ts = self._tracks()
+        return ts[0] if ts else None
+
+    def _active_mix_board(self) -> Node | None:
+        self._ensure_selections()
+        focal = self._focal_node()
+        if focal is not None and focal.kind == "mix_board":
+            return focal
+        bid = self.selection_by_kind.get("mix_board")
+        if bid and bid in self.controller.graph:
+            return self.controller.graph.get(bid)
+        master = self.controller.graph.get_tag_node("project.master")
+        if master is not None and master.kind == "mix_board":
+            return master
+        bds = self._mix_boards()
+        return bds[0] if bds else None
+
+    def _resolve_decimal_param(self, node: Node, ref_key: str, fallback_key: str, default: float) -> float:
+        g = self.controller.graph
+        nid = node.payload.get(ref_key)
+        if nid and str(nid) in g and g.get(str(nid)).kind == "decimal":
+            return float(g.get(str(nid)).as_decimal())
+        raw = node.payload.get(fallback_key)
+        return float(raw) if raw is not None else float(default)
+
+    def _channel_gain_db(self, node: Node) -> float:
+        return self._resolve_decimal_param(node, "gain_node_id", "gain_db", 0.0)
+
+    def _channel_pan(self, node: Node) -> float:
+        return self._resolve_decimal_param(node, "pan_node_id", "pan", 0.0)
+
+    def _hook_mixer_live_update(self, node_id: str, field: str, value: Any) -> None:
+        """Push tactile `< 10 ms` fader/pan/mute/solo changes straight to Gestate `LiveAudioEngine`."""
+        if self.audio is None or node_id not in self.controller.graph:
+            return
+        node = self.controller.graph.get(node_id)
+        if node.kind == "mix_board" and field == "gain_db":
+            self.audio.set_master_gain_db(float(value))
+            return
+        if node.kind == "mix_channel":
+            ch_key = str(node.payload.get("channel_key") or node.id)
+            if field == "gain_db":
+                self.audio.set_channel_gain_db(ch_key, float(value))
+            elif field == "pan":
+                self.audio.set_channel_pan(ch_key, float(value))
+            elif field in ("mute", "muted"):
+                self.audio.set_channel_mute(ch_key, bool(value))
+            elif field == "solo":
+                self.audio.set_channel_solo(ch_key, bool(value))
+
     def _bpm_node(self) -> Node | None:
         return self.controller.graph.get_tag_node("project.bpm")
 
@@ -838,10 +941,95 @@ class GessoStudioApp:
         self.audio.publish_scene(notes=norm_notes, bpm=bpm, start_frame=0)
         self.audio.set_loop(0, int(round(loop_sec * self.audio.sample_rate)))
 
+    def _sync_audio_for_track(self) -> bool:
+        """Publish all clips on the active Track onto Gestate `LiveAudioEngine` channels with live Mixer settings."""
+        if self.audio is None:
+            return False
+        track = self._active_track()
+        if track is None:
+            return False
+        g = self.controller.graph
+        bpm = self._get_bpm()
+        sr = self.audio.sample_rate
+        sec_per_beat = 60.0 / max(30.0, bpm)
+        length_bars = float(track.payload.get("length_bars", 8.0))
+        total_frames = max(sr, int(round(length_bars * 4.0 * sec_per_beat * sr)))
+
+        board = self._active_mix_board()
+        ch_nodes_by_key: dict[str, Node] = {}
+        if board is not None:
+            self.audio.set_master_gain_db(self._channel_gain_db(board))
+            for cid in board.payload.get("channel_ids") or ():
+                if str(cid) in g:
+                    cn = g.get(str(cid))
+                    ck = str(cn.payload.get("channel_key") or cn.id)
+                    ch_nodes_by_key[ck] = cn
+
+        # Accumulate placed realization clips per channel key
+        ch_bufs: dict[str, np.ndarray] = {}
+        max_end_frame = total_frames
+        for cl in track.payload.get("clips") or ():
+            src_id = str(cl.get("source_node_id", ""))
+            if src_id not in g:
+                continue
+            src = g.get(src_id)
+            if src.kind != "realization":
+                continue
+            sha = str(src.payload.get("audio_sha256", ""))
+            if not self.controller.blob_store.has(sha):
+                continue
+            pcm, _ = read_audio_file(self.controller.blob_store.path_for(sha), target_sr=sr)
+            pcm = ensure_stereo_f32(pcm)
+            start_f = max(0, int(round(float(cl.get("start_beat", 0.0)) * sec_per_beat * sr)))
+            end_f = start_f + len(pcm)
+            max_end_frame = max(max_end_frame, end_f)
+            ck = str(cl.get("channel") or "main")
+            buf = ch_bufs.get(ck)
+            if buf is None:
+                buf = np.zeros((end_f, 2), dtype=np.float32)
+            elif len(buf) < end_f:
+                padded = np.zeros((end_f, 2), dtype=np.float32)
+                padded[: len(buf)] = buf
+                buf = padded
+            buf[start_f:end_f] += pcm
+            ch_bufs[ck] = buf
+
+        if not ch_bufs:
+            return False
+
+        channels_spec: list[dict[str, Any]] = []
+        for ck, buf in ch_bufs.items():
+            cn = ch_nodes_by_key.get(ck)
+            channels_spec.append({
+                "key": ck,
+                "audio": buf,
+                "gain_db": self._channel_gain_db(cn) if cn is not None else 0.0,
+                "pan": self._channel_pan(cn) if cn is not None else 0.0,
+                "muted": bool(cn.payload.get("mute", False)) if cn is not None else False,
+                "solo": bool(cn.payload.get("solo", False)) if cn is not None else False,
+            })
+        self.audio.publish_scene(channels=channels_spec, start_frame=0)
+        self.audio.set_loop(0, max_end_frame)
+        return True
+
     def _start_playback(self, *, mode: str = "melody") -> None:
         self.play_mode = mode
         if self.audio is not None:
-            if mode == "realization" and self.selected_realization_id:
+            if mode == "track":
+                if not self._sync_audio_for_track():
+                    # Fall back to active realization or melody if track has no placed clips yet
+                    if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
+                        rn = self.controller.graph.get(self.selected_realization_id)
+                        sha = str(rn.payload.get("audio_sha256", ""))
+                        if self.controller.blob_store.has(sha):
+                            pcm, _sr = read_audio_file(self.controller.blob_store.path_for(sha))
+                            self.audio.publish_scene(channels=[{"key": "take", "audio": pcm}], start_frame=0)
+                            self.audio.set_loop(0, len(pcm))
+                        else:
+                            self._sync_audio_for_melody()
+                    else:
+                        self._sync_audio_for_melody()
+            elif mode == "realization" and self.selected_realization_id:
                 rn = self.controller.graph.get(self.selected_realization_id)
                 sha = str(rn.payload.get("audio_sha256", ""))
                 if self.controller.blob_store.has(sha):
@@ -892,19 +1080,50 @@ class GessoStudioApp:
         bpm = self._get_bpm()
         beat = pos_sec * bpm / 60.0
 
-        if self.view_mode == "editor":
-            px, py, pw, ph = self._pr_rect
-            grid_x = px + KEY_RAIL_W
-            grid_w = max(40.0, pw - KEY_RAIL_W)
-            hx = grid_x + (beat - self.pr_left_beat) * self.pr_px_per_beat
-            if grid_x <= hx <= grid_x + grid_w:
-                ov.rounded_rect(
-                    hx - 1.5,
-                    py + PR_HEADER_H,
-                    3.0,
-                    self._pr_grid_h(),
-                    fill=self.gesso.Color.from_hex(0x22D3EE),
-                )
+        # BUG-026 fix: scope vertical cyan playhead strictly to the active timeline editor!
+        focal = self._focal_node()
+        if self.view_mode == "editor" and focal is not None:
+            if focal.kind == "phrase":
+                px, py, pw, ph = self._pr_rect
+                grid_x = px + KEY_RAIL_W
+                grid_w = max(40.0, pw - KEY_RAIL_W)
+                hx = grid_x + (beat - self.pr_left_beat) * self.pr_px_per_beat
+                if grid_x <= hx <= grid_x + grid_w:
+                    ov.rounded_rect(
+                        hx - 1.5,
+                        py + PR_HEADER_H,
+                        3.0,
+                        self._pr_grid_h(),
+                        fill=self.gesso.Color.from_hex(0x22D3EE),
+                    )
+            elif focal.kind == "track":
+                tx, ty, tw, th = self._tr_rect
+                grid_x = tx + TR_LANE_W
+                grid_w = max(40.0, tw - TR_LANE_W)
+                hx = grid_x + (beat - self.tr_left_beat) * self.tr_px_per_beat
+                if grid_x <= hx <= grid_x + grid_w:
+                    ov.rounded_rect(
+                        hx - 1.5,
+                        ty + TR_HEADER_H,
+                        3.0,
+                        max(40.0, th - TR_HEADER_H - TR_HSCROLL_H),
+                        fill=self.gesso.Color.from_hex(0x22D3EE),
+                    )
+            elif focal.kind in ("mix_board", "mix_channel", "fx_chain"):
+                ch_peaks = m.get("channel_peaks") or {}
+                for ch_key, (mx, my, mw, mh) in self._mixer_meter_rects.items():
+                    if ch_key == "__master__":
+                        lv = peak
+                    else:
+                        pair = ch_peaks.get(ch_key)
+                        lv = max(float(pair[0]), float(pair[1])) if isinstance(pair, (list, tuple)) and len(pair) >= 2 else 0.0
+                    lv = max(0.0, min(1.0, lv))
+                    if lv > 0.005:
+                        fh = max(2.0, (mh - 2.0) * lv)
+                        ov.rounded_rect(
+                            mx + 1.0, my + mh - 1.0 - fh, max(2.0, mw - 2.0), fh, corner_radius=2.0,
+                            fill=self.gesso.Color.from_hex(0xEF4444 if lv > 0.92 else 0x22C55E),
+                        )
 
         vw, _vh = self._logical_viewport()
         meter_x = min(vw - 296.0, 816.0)
@@ -953,8 +1172,9 @@ class GessoStudioApp:
             font_size=10.0, mono=True, bold=True, color=C.from_hex(0xE9D5FF),
         )
 
-        # 2. Editor Take Bar sweeping progress bar so focus stays right near Piano Roll
-        if self.view_mode == "editor":
+        # 2. Editor Take Bar sweeping progress bar ONLY when Phrase Editor is open (`BUG-026`)
+        focal = self._focal_node()
+        if self.view_mode == "editor" and focal is not None and focal.kind == "phrase":
             px, py, pw, ph = self._pr_rect
             bar_y = py + ph + 6.0
             ov.rounded_rect(
@@ -1159,7 +1379,18 @@ class GessoStudioApp:
 
         @nb.on_click("btn_play")
         def _on_btn_play(_ctx: Any) -> None:
-            self.toggle_playback(mode="melody")
+            focal = self._focal_node()
+            if focal is not None and focal.kind in ("track", "mix_board", "mix_channel", "fx_chain"):
+                mode = "track"
+            elif focal is not None and focal.kind == "realization":
+                mode = "realization"
+            else:
+                mode = "melody"
+            self.toggle_playback(mode=mode)
+
+        @nb.on_click("btn_play_track")
+        def _on_btn_play_track(_ctx: Any) -> None:
+            self.toggle_playback(mode="track")
 
         @nb.on_click("btn_play_take")
         def _on_btn_play_take(_ctx: Any) -> None:
@@ -1411,6 +1642,181 @@ class GessoStudioApp:
             if f is not None and f.kind == "decimal":
                 self.run_command(format_command("decimal.derive", f.id, op="offset", delta="-10", replace_id=f.id), ctx=ctx)
 
+        # --- Track Arrangement Timeline Handlers (`SPEC-017`) ---
+
+        @nb.on_change("track_sel")
+        def _on_track_sel(ctx: Any) -> None:
+            tid = str(ctx.value("track_sel"))
+            if tid in self.controller.graph:
+                self._tr_selected_clip_id = None
+                self.run_command(format_command("view.focus", tid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("track_rename")
+        def _on_track_rename(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            if tr is not None:
+                self.run_command(format_command("node.rename", tr.id, str(ev.get("value", "")).strip()), ctx=ctx)
+
+        @nb.on_click("btn_new_track")
+        def _on_new_track(ctx: Any) -> None:
+            n = len(self._tracks()) + 1
+            res = self.run_command(format_command("track.create", name=f"Arrangement {n}", bars=8), ctx=ctx)
+            if res.ok and res.data.get("node"):
+                self.run_command(format_command("view.focus", str(res.data["node"]["id"]), open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_add_lane")
+        def _on_tr_add_lane(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and tr.is_editable:
+                n = len(tr.payload.get("lanes") or []) + 1
+                self.run_command(format_command("track.add_lane", tr.id, label=f"Lane {n}", channel="piano"), ctx=ctx)
+
+        @nb.on_change("track_clip_src_sel")
+        def _on_tr_clip_src_sel(ctx: Any) -> None:
+            self._tr_clip_src_id = str(ctx.value("track_clip_src_sel"))
+
+        @nb.on_click("btn_tr_add_clip")
+        def _on_tr_add_clip(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not tr.is_editable:
+                return
+            src_id = self._tr_clip_src_id or (self.selected_realization_id or "")
+            if not src_id or src_id not in self.controller.graph:
+                reals = list(self.controller.graph.nodes(kind="realization"))
+                src_id = reals[-1].id if reals else ""
+            if not src_id:
+                ctx.toast("Render a take first (⚡ Guide or ✦ Render)")
+                return
+            lanes = list(tr.payload.get("lanes") or [])
+            lane_id = self._tr_selected_lane_id or (lanes[0]["lane_id"] if lanes else "lane_1")
+            # Place after last clip on that lane (or beat 0)
+            next_beat = 0.0
+            for cl in tr.payload.get("clips") or ():
+                if cl.get("lane_id") == lane_id:
+                    end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
+                    next_beat = max(next_beat, math.ceil(end_b))
+            res = self.run_command(format_command("track.add_clip", tr.id, src_id, lane=lane_id, beat=next_beat), ctx=ctx)
+            if res.ok and res.data.get("clip_id"):
+                self._tr_selected_clip_id = str(res.data["clip_id"])
+
+        @nb.on_click("btn_tr_add_auto")
+        def _on_tr_add_auto(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not tr.is_editable:
+                return
+            lanes = list(tr.payload.get("lanes") or [])
+            lane_obj = next((ln for ln in lanes if ln.get("lane_id") == self._tr_selected_lane_id), None)
+            if lane_obj is None and lanes:
+                lane_obj = lanes[-1]
+            ch = str(lane_obj.get("default_channel", "master")) if lane_obj else "master"
+            lid = str(lane_obj.get("lane_id", "lane_auto")) if lane_obj else "lane_auto"
+            # Find first non-overlapping 4-beat slot for `(ch, gain_db)`
+            next_b = 0.0
+            for au in tr.payload.get("automations") or ():
+                if au.get("channel") == ch and au.get("param") == "gain_db":
+                    next_b = max(next_b, float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)))
+            self.run_command(
+                format_command("track.add_auto", tr.id, channel=ch, param="gain_db", beat=next_b, dur=4, lane=lid, **{"from": -12, "to": 0}),
+                ctx=ctx,
+            )
+
+        @nb.on_click("btn_tr_render")
+        def _on_tr_render(ctx: Any) -> None:
+            tr = self._active_track()
+            bd = self._active_mix_board()
+            if tr is not None:
+                self.run_command(format_command("track.render", tr.id, mixer=bd.id if bd else None), ctx=ctx)
+
+        @nb.on_click("btn_tr_zoom_out")
+        def _on_tr_zoom_out(_ctx: Any) -> None:
+            self.tr_px_per_beat = max(TR_ZOOM_MIN, round(self.tr_px_per_beat * 0.8))
+            self._set_tr_left_beat(self.tr_left_beat)
+
+        @nb.on_click("btn_tr_zoom_in")
+        def _on_tr_zoom_in(_ctx: Any) -> None:
+            self.tr_px_per_beat = min(TR_ZOOM_MAX, round(self.tr_px_per_beat * 1.25))
+            self._set_tr_left_beat(self.tr_left_beat)
+
+        # --- Mixer Console & Bottom FX Rack Handlers (`SPEC-017`) ---
+
+        @nb.on_change("mix_board_sel")
+        def _on_mix_board_sel(ctx: Any) -> None:
+            bid = str(ctx.value("mix_board_sel"))
+            if bid in self.controller.graph:
+                self.run_command(format_command("view.focus", bid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_mix_add_ch")
+        def _on_mix_add_ch(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            if bd is not None and bd.is_editable:
+                n = len(bd.payload.get("channel_ids") or []) + 1
+                res = self.run_command(format_command("mixer.create_channel", bd.id, name=f"Channel {n}"), ctx=ctx)
+                if res.ok and res.data.get("node"):
+                    self.selected_mixer_channel_id = str(res.data["node"]["id"])
+
+        @nb.on_click("btn_mix_bounce")
+        def _on_mix_bounce(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            if bd is not None:
+                self.run_command(format_command("mixer.bounce", bd.id), ctx=ctx)
+
+        for _mi in range(8):
+            def _make_mute_h(slot_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    if 0 <= slot_idx < len(self._mixer_channel_slots):
+                        self.run_command(format_command("mixer.toggle_mute", self._mixer_channel_slots[slot_idx]), ctx=ctx, toast=False)
+                return _h
+
+            def _make_solo_h(slot_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    if 0 <= slot_idx < len(self._mixer_channel_slots):
+                        self.run_command(format_command("mixer.toggle_solo", self._mixer_channel_slots[slot_idx]), ctx=ctx, toast=False)
+                return _h
+
+            nb.on_click(f"btn_mix_mute_{_mi}")(_make_mute_h(_mi))
+            nb.on_click(f"btn_mix_solo_{_mi}")(_make_solo_h(_mi))
+
+        @nb.on_change("fx_preset_sel")
+        def _on_fx_preset_sel(ctx: Any) -> None:
+            fid = self._fx_active_chain_id
+            preset = str(ctx.value("fx_preset_sel")).strip()
+            if fid and fid in self.controller.graph and preset in FX_ROLE_PRESETS:
+                self.run_command(format_command("fx.apply_preset", fid, preset), ctx=ctx)
+
+        for _fi in range(6):
+            def _make_fx_tog(mod_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if fid and fid in self.controller.graph:
+                        self.run_command(format_command("fx.toggle_module", fid, idx=mod_idx), ctx=ctx, toast=False)
+                return _h
+
+            def _make_fx_step(mod_idx: int, direction: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if not fid or fid not in self.controller.graph:
+                        return
+                    fn = self.controller.graph.get(fid)
+                    mods = fn.payload.get("modules") or []
+                    if not (0 <= mod_idx < len(mods)):
+                        return
+                    m = mods[mod_idx]
+                    mtype = str(m.get("type", "")).lower()
+                    spec = FX_PRIMARY_PARAM.get(mtype)
+                    if spec is None:
+                        return
+                    pkey, _unit, step, lo, hi = spec
+                    cur = float(m.get(pkey, 0.0))
+                    nxt = max(lo, min(hi, round(cur + direction * step, 3)))
+                    self.run_command(format_command("fx.set_param", fid, idx=mod_idx, key=pkey, value=nxt), ctx=ctx, toast=False)
+                return _h
+
+            nb.on_click(f"btn_fx_tog_{_fi}")(_make_fx_tog(_fi))
+            nb.on_click(f"btn_fx_dec_{_fi}")(_make_fx_step(_fi, -1))
+            nb.on_click(f"btn_fx_inc_{_fi}")(_make_fx_step(_fi, +1))
+
         @nb.on_event("file_drop")
         def _on_file_drop(ctx: Any, ev: dict[str, Any]) -> None:
             paths = ev.get("paths") or []
@@ -1601,6 +2007,73 @@ class GessoStudioApp:
                     self._hscroll_from_local_x(float(loc[0]))
                 return
 
+            if rid == "track_hscroll":
+                self._context_menu = None
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 1:
+                    self._tr_hscroll_drag = True
+                    self._tr_hscroll_from_local_x(float(loc[0]))
+                return
+
+            if rid == "track_timeline":
+                self._context_menu = None
+                loc = ev.get("local")
+                if not isinstance(loc, list) or len(loc) < 2:
+                    return
+                self._handle_track_pointer_down(ctx, float(loc[0]), float(loc[1]), btn, sx, sy)
+                return
+
+            if rid.startswith("mix_sel:"):
+                self._context_menu = None
+                target_id = rid[len("mix_sel:") :]
+                if btn == "right":
+                    actual = (self._active_mix_board().id if self._active_mix_board() else "") if target_id == "__master__" else target_id
+                    if actual in self.controller.graph:
+                        self.open_context_menu(actual, sx, sy)
+                elif btn == "left":
+                    self.selected_mixer_channel_id = target_id
+                return
+
+            if rid.startswith("fader:"):
+                self._context_menu = None
+                target_id = rid[len("fader:") :]
+                if target_id not in self.controller.graph:
+                    return
+                node = self.controller.graph.get(target_id)
+                if btn == "right":
+                    gnid = str(node.payload.get("gain_node_id") or target_id)
+                    if gnid in self.controller.graph:
+                        self.open_context_menu(gnid, sx, sy)
+                    return
+                loc = ev.get("local")
+                rect = self._mixer_fader_rects.get(target_id)
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 2 and rect is not None:
+                    self.selected_mixer_channel_id = "__master__" if node.kind == "mix_board" else target_id
+                    db = self._fader_local_y_to_db(float(loc[1]), rect[3])
+                    self._mixer_drag = {"kind": "fader", "target_id": target_id, "h": rect[3], "last_val": db}
+                    self.run_command(format_command("mixer.set_gain", target_id, db), ctx=ctx, toast=False)
+                return
+
+            if rid.startswith("pan:"):
+                self._context_menu = None
+                target_id = rid[len("pan:") :]
+                if target_id not in self.controller.graph:
+                    return
+                node = self.controller.graph.get(target_id)
+                if btn == "right":
+                    pnid = str(node.payload.get("pan_node_id") or target_id)
+                    if pnid in self.controller.graph:
+                        self.open_context_menu(pnid, sx, sy)
+                    return
+                loc = ev.get("local")
+                rect = self._mixer_pan_rects.get(target_id)
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 1 and rect is not None:
+                    self.selected_mixer_channel_id = target_id
+                    pan = self._pan_local_x_to_val(float(loc[0]), rect[2])
+                    self._mixer_drag = {"kind": "pan", "target_id": target_id, "w": rect[2], "last_val": pan}
+                    self.run_command(format_command("mixer.set_pan", target_id, pan), ctx=ctx, toast=False)
+                return
+
             if rid != "piano_roll":
                 self._context_menu = None
                 return
@@ -1692,6 +2165,31 @@ class GessoStudioApp:
                 if isinstance(loc, list) and len(loc) >= 1:
                     self._hscroll_from_local_x(float(loc[0]))
                 return
+            if self._tr_hscroll_drag and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 1:
+                    self._tr_hscroll_from_local_x(float(loc[0]))
+                return
+            if self._mixer_drag and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 2:
+                    tid = str(self._mixer_drag["target_id"])
+                    if self._mixer_drag["kind"] == "fader":
+                        db = self._fader_local_y_to_db(float(loc[1]), float(self._mixer_drag["h"]))
+                        if abs(db - float(self._mixer_drag["last_val"])) >= 0.4:
+                            self._mixer_drag["last_val"] = db
+                            self.run_command(format_command("mixer.set_gain", tid, db), ctx=ctx, toast=False)
+                    else:
+                        pan = self._pan_local_x_to_val(float(loc[0]), float(self._mixer_drag["w"]))
+                        if abs(pan - float(self._mixer_drag["last_val"])) >= 0.04:
+                            self._mixer_drag["last_val"] = pan
+                            self.run_command(format_command("mixer.set_pan", tid, pan), ctx=ctx, toast=False)
+                return
+            if self._tr_drag and ev.get("dragging") and ev.get("region_id") == "track_timeline":
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 2:
+                    self._handle_track_pointer_move(ctx, float(loc[0]), float(loc[1]))
+                return
             if not ev.get("dragging") or ev.get("region_id") != "piano_roll" or not self._pr_drag:
                 return
             loc = ev.get("local")
@@ -1729,6 +2227,9 @@ class GessoStudioApp:
         def _on_pointer_up(_ctx: Any, _ev: dict[str, Any]) -> None:
             self._pr_drag = None
             self._pr_hscroll_drag = False
+            self._tr_drag = None
+            self._tr_hscroll_drag = False
+            self._mixer_drag = None
 
         @nb.on_event("wheel")
         def _on_wheel(ctx: Any, ev: dict[str, Any]) -> None:
@@ -1750,6 +2251,19 @@ class GessoStudioApp:
             if rid == "piano_roll_hscroll":
                 delta_h = -dx if abs(dx) > 1e-6 else -dy
                 self._set_pr_left_beat(self.pr_left_beat + delta_h * 1.5)
+                return
+            if rid == "track_hscroll":
+                delta_h = -dx if abs(dx) > 1e-6 else -dy
+                self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
+                return
+            if rid == "track_timeline":
+                mods = ev.get("modifiers") or {}
+                if mods.get("ctrl"):
+                    self.tr_px_per_beat = max(TR_ZOOM_MIN, min(TR_ZOOM_MAX, round(self.tr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
+                    self._set_tr_left_beat(self.tr_left_beat)
+                else:
+                    delta_h = -dx if abs(dx) > 1e-6 else -dy
+                    self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
                 return
             if rid != "piano_roll":
                 return
@@ -1807,7 +2321,12 @@ class GessoStudioApp:
 
             if key == "Space":
                 focal = self._focal_node()
-                mode = "realization" if (focal is not None and focal.kind == "realization") else "melody"
+                if focal is not None and focal.kind in ("track", "mix_board", "mix_channel", "fx_chain"):
+                    mode = "track"
+                elif focal is not None and focal.kind == "realization":
+                    mode = "realization"
+                else:
+                    mode = "melody"
                 self.toggle_playback(mode=mode)
                 return
 
@@ -1819,6 +2338,10 @@ class GessoStudioApp:
                         idx = self.selected_note_index
                         self.selected_note_index = None
                         self.run_command(format_command("note.delete", focal.id, idx=idx), ctx=ctx)
+                elif focal is not None and focal.kind == "track" and focal.is_editable and self._tr_selected_clip_id:
+                    cid = self._tr_selected_clip_id
+                    self._tr_selected_clip_id = None
+                    self.run_command(format_command("track.delete_clip", focal.id, clip_id=cid), ctx=ctx)
 
         @nb.render
         def _render(ctx: Any) -> Any:
@@ -2333,6 +2856,10 @@ class GessoStudioApp:
             self._render_voice_editor(ctx, vw, vh, focal)
         elif focal.kind == "realization":
             self._render_realization_editor(ctx, vw, vh, focal)
+        elif focal.kind == "track":
+            self._render_track_editor(ctx, vw, vh, focal)
+        elif focal.kind in ("mix_board", "mix_channel", "fx_chain"):
+            self._render_mixer_editor(ctx, vw, vh, focal)
         elif focal.kind in ("decimal", "text"):
             self._render_value_editor(ctx, vw, vh, focal)
         else:
@@ -2716,6 +3243,610 @@ class GessoStudioApp:
                     sc.hit_region(f"crumb:{rn.id}", *rr, capture_drag=False, cursor="pointer")
                 y += 34.0
 
+    # --- Track Arrangement Timeline Helpers & Renderer (`SPEC-017`) ---
+
+    def _clip_duration_beats(self, clip: Mapping[str, Any]) -> float:
+        g = self.controller.graph
+        src_id = str(clip.get("source_node_id", ""))
+        if src_id in g:
+            src = g.get(src_id)
+            if src.kind == "realization":
+                dur_s = float(src.payload.get("core_duration_sec") or src.payload.get("duration_sec") or 0.0)
+                if dur_s > 0.0:
+                    return max(1.0, dur_s * self._get_bpm() / 60.0)
+            elif src.kind == "track":
+                return max(4.0, float(src.payload.get("length_bars", 4.0)) * 4.0)
+        return 4.0
+
+    def _tr_total_beats(self, track: Node | None = None) -> float:
+        tr = track if track is not None else self._active_track()
+        bars = float(tr.payload.get("length_bars", 8.0)) if tr is not None else 8.0
+        total = max(16.0, bars * 4.0)
+        if tr is not None:
+            for cl in tr.payload.get("clips") or ():
+                end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
+                if end_b > total:
+                    total = math.ceil(end_b / 4.0) * 4.0
+        return total
+
+    def _tr_visible_beats(self) -> float:
+        _tx, _ty, tw, _th = self._tr_rect
+        return max(40.0, tw - TR_LANE_W) / max(10.0, self.tr_px_per_beat)
+
+    def _set_tr_left_beat(self, val: float) -> None:
+        max_left = max(0.0, self._tr_total_beats() - self._tr_visible_beats())
+        self.tr_left_beat = max(0.0, min(max_left, float(val)))
+
+    def _tr_hscroll_from_local_x(self, lx: float) -> None:
+        _tx, _ty, tw, _th = self._tr_rect
+        grid_w = max(40.0, tw - TR_LANE_W)
+        total_b = self._tr_total_beats()
+        vis_b = self._tr_visible_beats()
+        max_left = max(0.0, total_b - vis_b)
+        if max_left <= 1e-6:
+            self.tr_left_beat = 0.0
+            return
+        thumb_w = max(28.0, (grid_w - 4.0) * min(1.0, vis_b / max(0.01, total_b)))
+        max_travel = max(1.0, (grid_w - 4.0) - thumb_w)
+        ratio = max(0.0, min(1.0, (lx - 2.0 - thumb_w * 0.5) / max_travel))
+        self.tr_left_beat = ratio * max_left
+
+    def _tr_lane_h(self, track: Node) -> float:
+        _tx, _ty, _tw, th = self._tr_rect
+        grid_h = max(60.0, th - TR_HEADER_H - TR_HSCROLL_H)
+        n_lanes = max(1, len(track.payload.get("lanes") or []))
+        return max(54.0, min(96.0, grid_h / n_lanes))
+
+    def _handle_track_pointer_down(
+        self, ctx: Any, lx: float, ly: float, btn: str, sx: float, sy: float
+    ) -> None:
+        tr = self._active_track()
+        if tr is None:
+            return
+        lanes = list(tr.payload.get("lanes") or [])
+        if not lanes:
+            return
+        lane_h = self._tr_lane_h(tr)
+        lane_idx = max(0, min(len(lanes) - 1, int(ly // lane_h)))
+        lane_id = str(lanes[lane_idx]["lane_id"])
+
+        # Left lane header click selects target lane
+        if lx < TR_LANE_W:
+            self._tr_selected_lane_id = lane_id
+            if btn == "right":
+                self.open_context_menu(tr.id, sx, sy)
+            return
+
+        beat = max(0.0, self.tr_left_beat + (lx - TR_LANE_W) / max(10.0, self.tr_px_per_beat))
+        # Hit-test clips on this lane
+        for cl in reversed(list(tr.payload.get("clips") or ())):
+            if str(cl.get("lane_id")) != lane_id:
+                continue
+            sb = float(cl.get("start_beat", 0.0))
+            db = self._clip_duration_beats(cl)
+            if sb <= beat <= sb + db:
+                cid = str(cl.get("clip_id"))
+                self._tr_selected_clip_id = cid
+                self._tr_selected_lane_id = lane_id
+                if btn == "right":
+                    src_id = str(cl.get("source_node_id", ""))
+                    self.open_context_menu(src_id if src_id in self.controller.graph else tr.id, sx, sy)
+                elif btn == "left" and tr.is_editable:
+                    self._tr_drag = {
+                        "clip_id": cid,
+                        "orig_beat": sb,
+                        "start_beat": beat,
+                        "last_beat": sb,
+                        "last_lane": lane_id,
+                    }
+                return
+
+        # Hit-test automation blocks on this lane
+        for au in reversed(list(tr.payload.get("automations") or ())):
+            if str(au.get("lane_id")) != lane_id:
+                continue
+            sb = float(au.get("start_beat", 0.0))
+            db = float(au.get("duration_beats", 4.0))
+            if sb <= beat <= sb + db:
+                if btn == "right":
+                    cnid = str(au.get("curve_node_id", ""))
+                    self.open_context_menu(cnid if cnid in self.controller.graph else tr.id, sx, sy)
+                return
+
+        self._tr_selected_lane_id = lane_id
+        self._tr_selected_clip_id = None
+        if btn == "right":
+            self.open_context_menu(tr.id, sx, sy)
+
+    def _handle_track_pointer_move(self, ctx: Any, lx: float, ly: float) -> None:
+        tr = self._active_track()
+        if tr is None or not tr.is_editable or not self._tr_drag:
+            return
+        lanes = list(tr.payload.get("lanes") or [])
+        if not lanes:
+            return
+        lane_h = self._tr_lane_h(tr)
+        lane_idx = max(0, min(len(lanes) - 1, int(max(0.0, ly) // lane_h)))
+        new_lane = str(lanes[lane_idx]["lane_id"])
+        beat = max(0.0, self.tr_left_beat + (lx - TR_LANE_W) / max(10.0, self.tr_px_per_beat))
+        delta_b = beat - float(self._tr_drag["start_beat"])
+        new_beat = max(0.0, round((float(self._tr_drag["orig_beat"]) + delta_b) * 2.0) / 2.0)
+        if abs(new_beat - float(self._tr_drag["last_beat"])) > 1e-6 or new_lane != str(self._tr_drag["last_lane"]):
+            self._tr_drag["last_beat"] = new_beat
+            self._tr_drag["last_lane"] = new_lane
+            self.run_command(
+                format_command("track.move_clip", tr.id, clip_id=self._tr_drag["clip_id"], beat=new_beat, lane=new_lane),
+                ctx=ctx,
+                toast=False,
+            )
+
+    def _render_track_editor(self, ctx: Any, vw: float, vh: float, track: Node) -> None:
+        """GPU Multi-Lane Track Arrangement Timeline (`SPEC-017`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+
+        cx, cw = self._content_bounds(vw)
+        compact = cw < 1100.0
+        sc.rounded_rect(
+            cx, 84, cw, 34, corner_radius=7,
+            fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        tr_opts = [
+            (t.id, (_display_name(t)[:15] + "…") if len(_display_name(t)) > 16 else _display_name(t))
+            for t in self._tracks()
+        ]
+        t_sel_w = 156.0 if compact else 188.0
+        t_ren_w = 104.0 if compact else 126.0
+        t_sel_r = (cx + 6.0, 87.0, t_sel_w, 28.0)
+        if not self._widget_occluded(t_sel_r):
+            nb.dropdown("track_sel", "Track", tr_opts, value=track.id, rect=t_sel_r)
+        if self._context_menu is None:
+            sc.hit_region(f"node:{track.id}", *t_sel_r, capture_drag=False)
+
+        t_ren_r = (t_sel_r[0] + t_sel_w + 5.0, 87.0, t_ren_w, 28.0)
+        if not self._widget_occluded(t_ren_r):
+            nb.text_input("track_rename", "", value=_display_name(track), placeholder="Track name...", rect=t_ren_r)
+
+        bx = t_ren_r[0] + t_ren_w + 5.0
+        for wid, lbl, acc, w in [
+            ("btn_new_track", "+ Track", 0x38BDF8, 66.0),
+            ("btn_tr_add_lane", "+ Lane", 0x64748B, 60.0),
+        ]:
+            r = (bx, 87.0, w, 28.0)
+            if not self._widget_occluded(r):
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+            bx += w + 5.0
+
+        # Right side: Take picker + Place Clip + Fade Auto + Play Track + Render Mix
+        reals = list(g.nodes(kind="realization"))
+        src_opts = [
+            (n.id, (_display_name(n)[:15] + "…") if len(_display_name(n)) > 16 else _display_name(n))
+            for n in reals
+        ]
+        if not src_opts:
+            src_opts = [("", "(No takes yet)")]
+        if not self._tr_clip_src_id or not any(k == self._tr_clip_src_id for k, _ in src_opts):
+            self._tr_clip_src_id = self.selected_realization_id if (self.selected_realization_id and any(k == self.selected_realization_id for k, _ in src_opts)) else src_opts[-1][0]
+
+        render_r = (vw - 102.0, 87.0, 90.0, 28.0)
+        play_tr_r = (render_r[0] - 86.0, 87.0, 80.0, 28.0)
+        auto_r = (play_tr_r[0] - 64.0, 87.0, 58.0, 28.0)
+        place_r = (auto_r[0] - 68.0, 87.0, 62.0, 28.0)
+        src_w = max(116.0, min(184.0, place_r[0] - bx - 10.0))
+        src_r = (place_r[0] - src_w - 6.0, 87.0, src_w, 28.0)
+        if not self._widget_occluded(src_r):
+            nb.dropdown("track_clip_src_sel", "", src_opts, value=self._tr_clip_src_id, rect=src_r)
+        for wid, lbl, acc, rect in [
+            ("btn_tr_add_clip", "+ Clip", 0x0284C7, place_r),
+            ("btn_tr_add_auto", "+ Fade", 0x818CF8, auto_r),
+            ("btn_play_track", "■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Track", 0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E, play_tr_r),
+            ("btn_tr_render", "✦ Render", 0xA855F7, render_r),
+        ]:
+            if not self._widget_occluded(rect):
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+
+        # --- Multi-Lane Timeline Card ---
+        tx, ty, tw = cx, 124.0, cw
+        th = max(230.0, vh - ty - 84.0)
+        self._tr_rect = (tx, ty, tw, th)
+        sc.rounded_rect(
+            tx, ty, tw, th, corner_radius=8,
+            fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        sc.rounded_rect(tx, ty, tw, TR_HEADER_H, fill=C.from_hex(0x111827))
+
+        lanes = list(track.payload.get("lanes") or [])
+        clips = list(track.payload.get("clips") or [])
+        autos = list(track.payload.get("automations") or [])
+        if lanes and (not self._tr_selected_lane_id or not any(ln.get("lane_id") == self._tr_selected_lane_id for ln in lanes)):
+            self._tr_selected_lane_id = str(lanes[0]["lane_id"])
+
+        total_beats = self._tr_total_beats(track)
+        self._set_tr_left_beat(self.tr_left_beat)
+        sc.text(
+            tx + 10, ty + 7,
+            f"Arrangement Timeline · {len(lanes)} lanes · {len(clips)} clips · {len(autos)} auto · {int(total_beats // 4)} bars",
+            font_size=11.5, bold=True, color=C.from_hex(0xE2E8F0),
+        )
+        sc.text(tx + tw - 134, ty + 8, f"{self.tr_px_per_beat:.0f}px", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+        for wid, lbl, rect in [
+            ("btn_tr_zoom_out", "−", (tx + tw - 92.0, ty + 3.0, 40.0, 22.0)),
+            ("btn_tr_zoom_in", "+", (tx + tw - 48.0, ty + 3.0, 40.0, 22.0)),
+        ]:
+            if not self._widget_occluded(rect):
+                nb.button(wid, lbl, accent=C.from_hex(0x475569), rect=rect)
+
+        grid_x = tx + TR_LANE_W
+        grid_w = max(40.0, tw - TR_LANE_W)
+        grid_h = max(60.0, th - TR_HEADER_H - TR_HSCROLL_H)
+        lane_h = self._tr_lane_h(track)
+
+        sc.push_clip(tx + 1, ty + TR_HEADER_H, tw - 2, grid_h)
+        # Lane rows & left headers
+        lane_y_map: dict[str, float] = {}
+        for idx, ln in enumerate(lanes):
+            lid = str(ln["lane_id"])
+            ly = ty + TR_HEADER_H + idx * lane_h
+            lane_y_map[lid] = ly
+            is_sel_lane = lid == self._tr_selected_lane_id
+            sc.rounded_rect(
+                tx + 1, ly, TR_LANE_W - 2, lane_h - 2,
+                fill=C.from_hex(0x16243D if is_sel_lane else 0x111827),
+                border_width=1.0 if is_sel_lane else 0.5,
+                border_color=C.from_hex(0x38BDF8 if is_sel_lane else 0x1E293B),
+            )
+            sc.text(tx + 9, ly + 10, str(ln.get("label", lid))[:15], font_size=11.0, bold=True, color=C.from_hex(0xF8FAFC if is_sel_lane else 0xCBD5E1))
+            sc.text(tx + 9, ly + 28, f"ch: {ln.get('default_channel', 'main')[:12]}", font_size=9.5, mono=True, color=C.from_hex(0x38BDF8 if is_sel_lane else 0x64748B))
+            sc.rounded_rect(
+                grid_x, ly, grid_w, lane_h - 2,
+                fill=C.from_hex(0x0E1729 if idx % 2 == 0 else 0x0A111F),
+            )
+
+        # Clipped beat grid, clips & automation ramps
+        sc.push_clip(grid_x, ty + TR_HEADER_H, grid_w - 1, grid_h)
+        b = float(max(0, int(math.floor(self.tr_left_beat))))
+        while b <= total_beats + 0.01:
+            bx_l = grid_x + (b - self.tr_left_beat) * self.tr_px_per_beat
+            if bx_l > tx + tw:
+                break
+            if bx_l >= grid_x - 2.0:
+                is_bar = abs(b % 4.0) < 1e-6
+                sc.rounded_rect(
+                    bx_l, ty + TR_HEADER_H, 1.5 if is_bar else 1.0, grid_h,
+                    fill=C.from_hex(0x334155 if is_bar else 0x172033),
+                )
+                if is_bar:
+                    sc.text(bx_l + 3.0, ty + TR_HEADER_H + 2.0, f"B{int(b // 4) + 1}", font_size=9.0, mono=True, color=C.from_hex(0x64748B))
+            b += 1.0
+
+        # Draw clips
+        palette = [0x0284C7, 0x059669, 0x7C3AED, 0xD97706, 0x0EA5E9]
+        for idx, cl in enumerate(clips):
+            lid = str(cl.get("lane_id", ""))
+            if lid not in lane_y_map:
+                continue
+            ly = lane_y_map[lid]
+            sb = float(cl.get("start_beat", 0.0))
+            db = self._clip_duration_beats(cl)
+            cx0 = grid_x + (sb - self.tr_left_beat) * self.tr_px_per_beat
+            cw0 = max(24.0, db * self.tr_px_per_beat)
+            if cx0 + cw0 < grid_x or cx0 > tx + tw:
+                continue
+            src_id = str(cl.get("source_node_id", ""))
+            stale = src_id in g and g.is_stale(src_id)
+            is_sel = str(cl.get("clip_id")) == self._tr_selected_clip_id
+            col = 0xB45309 if stale else palette[idx % len(palette)]
+            sc.rounded_rect(
+                cx0, ly + 8.0, cw0, max(24.0, lane_h - 18.0), corner_radius=6.0,
+                fill=C.from_hex(col),
+                border_width=2.0 if is_sel else 1.0,
+                border_color=C.from_hex(0xF8FAFC if is_sel else 0x7DD3FC),
+            )
+            cl_lbl = str(cl.get("label") or src_id)
+            if len(cl_lbl) > max(6, int(cw0 // 7)):
+                cl_lbl = cl_lbl[: max(5, int(cw0 // 7) - 1)] + "…"
+            sc.text(cx0 + 7.0, ly + 14.0, cl_lbl, font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC))
+            if cw0 >= 58.0:
+                sc.text(cx0 + 7.0, ly + 31.0, f"{db:.1f}b · {cl.get('channel', '')}", font_size=9.0, mono=True, color=C.from_hex(0xE0F2FE))
+
+        # Draw automation blocks with miniature ramp preview
+        for au in autos:
+            lid = str(au.get("lane_id", ""))
+            if lid not in lane_y_map:
+                continue
+            ly = lane_y_map[lid]
+            sb = float(au.get("start_beat", 0.0))
+            db = float(au.get("duration_beats", 4.0))
+            ax0 = grid_x + (sb - self.tr_left_beat) * self.tr_px_per_beat
+            aw0 = max(28.0, db * self.tr_px_per_beat)
+            if ax0 + aw0 < grid_x or ax0 > tx + tw:
+                continue
+            ah0 = max(24.0, lane_h - 18.0)
+            sc.rounded_rect(
+                ax0, ly + 8.0, aw0, ah0, corner_radius=5.0,
+                fill=C(49, 24, 89, 210), border_width=1.2, border_color=C.from_hex(0xA855F7),
+            )
+            sc.text(ax0 + 6.0, ly + 13.0, str(au.get("label") or f"{au.get('channel')}.{au.get('param')}")[:20], font_size=9.5, mono=True, bold=True, color=C.from_hex(0xE9D5FF))
+            # Draw stylized ramp indicator inside bottom of block
+            sc.rounded_rect(ax0 + 6.0, ly + ah0 - 3.0, aw0 - 12.0, 2.0, fill=C.from_hex(0xC084FC))
+        sc.pop_clip()
+        sc.pop_clip()
+
+        # Bottom horizontal scrollbar (`track_hscroll`)
+        hs_y = ty + TR_HEADER_H + grid_h
+        sc.rounded_rect(tx + 1, hs_y, tw - 2, TR_HSCROLL_H, fill=C.from_hex(0x0A101E))
+        sc.text(tx + 8, hs_y + 1, f"b{self.tr_left_beat:.1f}", font_size=8.5, mono=True, color=C.from_hex(0x64748B))
+        vis_b = self._tr_visible_beats()
+        max_left = max(0.0, total_beats - vis_b)
+        thumb_w = max(28.0, (grid_w - 4.0) * min(1.0, vis_b / max(0.01, total_beats)))
+        max_travel = max(0.0, (grid_w - 4.0) - thumb_w)
+        thumb_x = grid_x + 2.0 + (0.0 if max_left <= 1e-6 else (self.tr_left_beat / max_left) * max_travel)
+        sc.rounded_rect(thumb_x, hs_y + 2.0, thumb_w, TR_HSCROLL_H - 4.0, corner_radius=3.0, fill=C.from_hex(0x38BDF8 if (self._tr_hscroll_drag or max_left > 1e-6) else 0x1E293B))
+
+        if self._context_menu is None:
+            sc.hit_region("track_timeline", tx, ty + TR_HEADER_H, tw, grid_h, capture_drag=True, capture_wheel=True, cursor="pointer")
+            sc.hit_region("track_hscroll", grid_x, hs_y, grid_w, TR_HSCROLL_H, capture_drag=True, capture_wheel=True, cursor="pointer")
+
+        # Bottom Arrangement Mix Bar
+        bar_y = ty + th + 6.0
+        sc.rounded_rect(tx, bar_y, tw, 32.0, corner_radius=6, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        if self.selected_realization_id and self.selected_realization_id in g:
+            rn = g.get(self.selected_realization_id)
+            dur_s = float(rn.payload.get("duration_sec", 0.0))
+            sc.text(tx + 12, bar_y + 9, f"Active Take / Mix: {_display_name(rn)} ({dur_s:.1f}s) · click + Clip to place or ✦ Render for full mix", font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0))
+            pt_r = (tx + tw - 106.0, bar_y + 2.0, 96.0, 28.0)
+            if not self._widget_occluded(pt_r):
+                nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
+            if self._context_menu is None:
+                sc.hit_region(f"node:{rn.id}", tx, bar_y, tw - 112.0, 32.0, capture_drag=False)
+        else:
+            sc.text(tx + 12, bar_y + 9, "Tip: Select a lane on the left, click + Clip to place takes, drag clips across beats/lanes, then click ✦ Render.", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+
+    # --- Mixer Console + Bottom Horizontal FX Rack Helpers & Renderer (`SPEC-017`) ---
+
+    @staticmethod
+    def _fader_local_y_to_db(ly: float, height: float) -> float:
+        ratio = 1.0 - max(0.0, min(1.0, ly / max(1.0, height)))
+        return round(-48.0 + ratio * 54.0, 1)  # -48 dB .. +6 dB
+
+    @staticmethod
+    def _db_to_fader_ratio(db: float) -> float:
+        return max(0.0, min(1.0, (float(db) + 48.0) / 54.0))
+
+    @staticmethod
+    def _pan_local_x_to_val(lx: float, width: float) -> float:
+        ratio = max(0.0, min(1.0, lx / max(1.0, width)))
+        return round(-1.0 + ratio * 2.0, 2)
+
+    def _render_mixer_editor(self, ctx: Any, vw: float, vh: float, focal: Node) -> None:
+        """GPU Multi-Channel Mixing Console + Bottom Horizontal FX Rack (`SPEC-017`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+
+        # Resolve MixBoard + active selected channel / FX chain cleanly from any mixer-family focal node
+        board = self._active_mix_board()
+        if focal.kind == "mix_board":
+            board = focal
+        elif focal.kind == "mix_channel":
+            self.selected_mixer_channel_id = focal.id
+            for bd in self._mix_boards():
+                if focal.id in (bd.payload.get("channel_ids") or ()):
+                    board = bd
+                    break
+        elif focal.kind == "fx_chain":
+            # Select whichever channel (or master) owns this fx_chain
+            for ch in g.nodes(kind="mix_channel"):
+                if ch.payload.get("fx_chain_node_id") == focal.id:
+                    self.selected_mixer_channel_id = ch.id
+                    break
+            else:
+                if board is not None and board.payload.get("fx_chain_node_id") == focal.id:
+                    self.selected_mixer_channel_id = "__master__"
+
+        if board is None:
+            self._render_generic_node_editor(ctx, vw, vh, focal)
+            return
+
+        ch_ids = [str(cid) for cid in (board.payload.get("channel_ids") or ()) if str(cid) in g]
+        if self.selected_mixer_channel_id != "__master__" and self.selected_mixer_channel_id not in ch_ids:
+            self.selected_mixer_channel_id = ch_ids[0] if ch_ids else "__master__"
+
+        cx, cw = self._content_bounds(vw)
+        # Top Mixer Toolbar
+        sc.rounded_rect(cx, 84, cw, 34, corner_radius=7, fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        bd_opts = [(b.id, _display_name(b)[:18]) for b in self._mix_boards()]
+        bd_r = (cx + 6.0, 87.0, 184.0, 28.0)
+        if not self._widget_occluded(bd_r):
+            nb.dropdown("mix_board_sel", "Mixer", bd_opts, value=board.id, rect=bd_r)
+        if self._context_menu is None:
+            sc.hit_region(f"node:{board.id}", *bd_r, capture_drag=False)
+
+        for wid, lbl, acc, rect in [
+            ("btn_mix_add_ch", "+ Channel", 0x38BDF8, (cx + 196.0, 87.0, 84.0, 28.0)),
+            ("btn_play_track", "■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Play Mix", 0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E, (vw - 294.0, 87.0, 88.0, 28.0)),
+            ("btn_tr_render", "✦ Render Track", 0xA855F7, (vw - 200.0, 87.0, 96.0, 28.0)),
+            ("btn_mix_bounce", "Bounce", 0x64748B, (vw - 98.0, 87.0, 86.0, 28.0)),
+        ]:
+            if not self._widget_occluded(rect):
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+
+        # Layout split: Upper Console (~59%) + Lower Horizontal FX Rack (~39%)
+        body_y = 124.0
+        body_h = max(320.0, vh - body_y - 46.0)
+        fx_h = max(144.0, min(186.0, body_h * 0.36))
+        deck_h = max(180.0, body_h - fx_h - 10.0)
+
+        sc.rounded_rect(cx, body_y, cw, deck_h, corner_radius=8, fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x334155))
+
+        self._mixer_channel_slots = []
+        self._mixer_meter_rects = {}
+        self._mixer_fader_rects = {}
+        self._mixer_pan_rects = {}
+
+        master_w = 148.0
+        strip_w = 138.0
+        gap = 8.0
+        max_ch = min(8, max(1, int((cw - master_w - 24.0) // (strip_w + gap))))
+
+        def _draw_strip(node: Node, sx: float, sw: float, *, is_master: bool = False, slot_idx: int = -1) -> None:
+            sel_key = "__master__" if is_master else node.id
+            is_sel = self.selected_mixer_channel_id == sel_key
+            sy = body_y + 8.0
+            sh = deck_h - 16.0
+            sc.rounded_rect(
+                sx, sy, sw, sh, corner_radius=7.0,
+                fill=C.from_hex(0x132036 if is_sel else (0x161B2E if is_master else 0x0F172A)),
+                border_width=1.4 if is_sel else 1.0,
+                border_color=C.from_hex(0x38BDF8 if is_sel else (0xA855F7 if is_master else 0x1E293B)),
+            )
+            # Strip header (left-click selects FX Rack, right-click opens NodeContextMenu!)
+            hdr_h = 34.0
+            raw_t = "MASTER BUS" if is_master else _display_name(node).replace("Mix: ", "")
+            title = (raw_t[:13] + "…") if len(raw_t) > 14 else raw_t
+            sc.text(sx + 8.0, sy + 7.0, title, font_size=11.0, bold=True, color=C.from_hex(0xE9D5FF if is_master else 0xF8FAFC))
+            sub = f"LUFS {self._resolve_decimal_param(node, 'target_lufs_node_id', 'target_lufs', -14.0):.0f}" if is_master else str(node.payload.get("channel_key", ""))[:14]
+            sc.text(sx + 8.0, sy + 21.0, sub, font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
+            if self._context_menu is None:
+                sc.hit_region(f"mix_sel:{sel_key}", sx + 2, sy + 2, sw - 4, hdr_h, capture_drag=False, cursor="pointer")
+
+            # Vertical GPU Fader + Stereo VU Meter Track
+            db = self._channel_gain_db(node)
+            fader_y = sy + 42.0
+            fader_h = max(72.0, sh - (124.0 if not is_master else 86.0))
+            fader_x = sx + 22.0
+            fader_w = 34.0
+            sc.rounded_rect(fader_x + 13.0, fader_y, 8.0, fader_h, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x1E293B))
+            # 0 dB unity tick
+            zero_y = fader_y + (1.0 - self._db_to_fader_ratio(0.0)) * fader_h
+            sc.rounded_rect(fader_x + 4.0, zero_y, 26.0, 1.5, fill=C.from_hex(0x475569))
+            # Active fill + thumb
+            ratio = self._db_to_fader_ratio(db)
+            thumb_y = fader_y + (1.0 - ratio) * (fader_h - 12.0)
+            sc.rounded_rect(fader_x + 14.0, thumb_y + 6.0, 6.0, max(2.0, fader_y + fader_h - (thumb_y + 6.0)), corner_radius=3.0, fill=C.from_hex(0xA855F7 if is_master else 0x0284C7))
+            sc.rounded_rect(fader_x + 4.0, thumb_y, 26.0, 12.0, corner_radius=3.0, fill=C.from_hex(0xE2E8F0), border_width=1.0, border_color=C.from_hex(0x38BDF8))
+            self._mixer_fader_rects[node.id] = (fader_x, fader_y, fader_w, fader_h)
+            if self._context_menu is None:
+                sc.hit_region(f"fader:{node.id}", fader_x, fader_y, fader_w, fader_h, capture_drag=True, cursor="pointer")
+
+            # Live VU Meter column right beside fader
+            meter_x = sx + sw - 38.0
+            meter_w = 14.0
+            sc.rounded_rect(meter_x, fader_y, meter_w, fader_h, corner_radius=3.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x1E293B))
+            m_key = "__master__" if is_master else str(node.payload.get("channel_key") or node.id)
+            self._mixer_meter_rects[m_key] = (meter_x, fader_y, meter_w, fader_h)
+
+            # Right-clickable dB value pill
+            db_y = fader_y + fader_h + 6.0
+            gnid = str(node.payload.get("gain_node_id") or "")
+            g_der = bool(gnid and gnid in g and g.get(gnid).is_derived)
+            sc.rounded_rect(sx + 8.0, db_y, sw - 16.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x1E1B12 if g_der else 0x0A101E), border_width=1.0, border_color=C.from_hex(0xF59E0B if g_der else 0x1E293B))
+            sc.text(sx + 16.0, db_y + 4.0, f"{'ƒ ' if g_der else ''}{db:+.1f} dB", font_size=10.0, mono=True, bold=True, color=C.from_hex(0xFBBF24 if g_der else 0x38BDF8))
+            if self._context_menu is None and gnid and gnid in g:
+                sc.hit_region(f"node:{gnid}", sx + 8.0, db_y, sw - 16.0, 20.0, capture_drag=False, cursor="pointer")
+
+            if not is_master:
+                # Draggable Pan slider
+                pan = self._channel_pan(node)
+                pan_y = db_y + 25.0
+                pan_x = sx + 8.0
+                pan_w = sw - 16.0
+                sc.rounded_rect(pan_x, pan_y, pan_w, 16.0, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x1E293B))
+                sc.rounded_rect(pan_x + pan_w * 0.5 - 0.5, pan_y + 2.0, 1.0, 12.0, fill=C.from_hex(0x475569))
+                px_k = pan_x + ((pan + 1.0) * 0.5) * (pan_w - 10.0)
+                sc.rounded_rect(px_k, pan_y + 2.0, 10.0, 12.0, corner_radius=3.0, fill=C.from_hex(0x38BDF8))
+                self._mixer_pan_rects[node.id] = (pan_x, pan_y, pan_w, 16.0)
+                if self._context_menu is None:
+                    sc.hit_region(f"pan:{node.id}", pan_x, pan_y, pan_w, 16.0, capture_drag=True, cursor="pointer")
+
+                # Mute / Solo buttons
+                ms_y = pan_y + 21.0
+                is_m = bool(node.payload.get("mute", False))
+                is_s = bool(node.payload.get("solo", False))
+                bw = (sw - 22.0) * 0.5
+                mr = (sx + 8.0, ms_y, bw, 22.0)
+                sr_r = (sx + 14.0 + bw, ms_y, bw, 22.0)
+                if 0 <= slot_idx < 8:
+                    if not self._widget_occluded(mr):
+                        nb.button(f"btn_mix_mute_{slot_idx}", "M", accent=C.from_hex(0xEF4444 if is_m else 0x334155), rect=mr)
+                    if not self._widget_occluded(sr_r):
+                        nb.button(f"btn_mix_solo_{slot_idx}", "S", accent=C.from_hex(0xF59E0B if is_s else 0x334155), rect=sr_r)
+
+        sx = cx + 10.0
+        for idx, cid in enumerate(ch_ids[:max_ch]):
+            self._mixer_channel_slots.append(cid)
+            _draw_strip(g.get(cid), sx, strip_w, is_master=False, slot_idx=idx)
+            sx += strip_w + gap
+
+        # Pinned Master Bus strip on the right
+        _draw_strip(board, cx + cw - master_w - 10.0, master_w, is_master=True)
+
+        # --- Lower Panel: Horizontal FX Rack for Selected Channel or Master ---
+        fx_y = body_y + deck_h + 10.0
+        sc.rounded_rect(cx, fx_y, cw, fx_h, corner_radius=8, fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155))
+        owner_node = board if self.selected_mixer_channel_id == "__master__" else (g.get(self.selected_mixer_channel_id) if self.selected_mixer_channel_id in g else board)
+        fx_id = str(owner_node.payload.get("fx_chain_node_id") or "")
+        fx_node = g.get(fx_id) if (fx_id and fx_id in g) else None
+        self._fx_active_chain_id = fx_node.id if fx_node is not None else None
+
+        fx_title = f"FX Rack · {_display_name(owner_node)} → {_display_name(fx_node)}" if fx_node is not None else f"FX Rack · {_display_name(owner_node)} (no FX chain)"
+        sc.text(cx + 12, fx_y + 10, fx_title[:68], font_size=12.0, bold=True, color=C.from_hex(0x38BDF8))
+        if fx_node is not None and self._context_menu is None:
+            sc.hit_region(f"node:{fx_node.id}", cx + 8, fx_y + 4, min(460.0, cw - 240.0), 28.0, capture_drag=False, cursor="pointer")
+
+        if fx_node is not None:
+            preset_opts = [(k, k.replace("_", " ").title()) for k in sorted(FX_ROLE_PRESETS.keys())]
+            cur_preset = str(fx_node.payload.get("preset", ""))
+            if cur_preset and not any(k == cur_preset for k, _ in preset_opts):
+                preset_opts.insert(0, (cur_preset, cur_preset))
+            pr_r = (cx + cw - 216.0, fx_y + 6.0, 204.0, 26.0)
+            if not self._widget_occluded(pr_r):
+                nb.dropdown("fx_preset_sel", "Preset", preset_opts, value=cur_preset or preset_opts[0][0], rect=pr_r)
+
+            mods = list(fx_node.payload.get("modules") or [])
+            card_y = fx_y + 38.0
+            card_h = max(84.0, fx_h - 48.0)
+            if not mods:
+                sc.text(cx + 16, card_y + 24, "Empty FX Rack — pick a Preset on the right to load a signal chain.", font_size=11.0, mono=True, color=C.from_hex(0x64748B))
+            else:
+                n_show = min(6, len(mods))
+                card_w = max(118.0, min(186.0, (cw - 24.0 - (n_show - 1) * 18.0) / n_show))
+                mx_c = cx + 12.0
+                for mi, m in enumerate(mods[:n_show]):
+                    mtype = str(m.get("type", "?")).lower()
+                    enabled = bool(m.get("enabled", True))
+                    sc.rounded_rect(
+                        mx_c, card_y, card_w, card_h, corner_radius=6.0,
+                        fill=C.from_hex(0x132036 if enabled else 0x0B101D),
+                        border_width=1.1,
+                        border_color=C.from_hex(0x38BDF8 if enabled else 0x1E293B),
+                    )
+                    sc.text(mx_c + 8.0, card_y + 8.0, mtype.upper(), font_size=11.5, bold=True, color=C.from_hex(0xF8FAFC if enabled else 0x64748B))
+                    tog_r = (mx_c + card_w - 50.0, card_y + 5.0, 42.0, 22.0)
+                    if not self._widget_occluded(tog_r):
+                        nb.button(f"btn_fx_tog_{mi}", "ON" if enabled else "BYP", accent=C.from_hex(0x16A34A if enabled else 0x475569), rect=tog_r)
+
+                    spec = FX_PRIMARY_PARAM.get(mtype)
+                    if spec is not None:
+                        pkey, unit, _step, _lo, _hi = spec
+                        val = float(m.get(pkey, 0.0))
+                        sc.text(mx_c + 8.0, card_y + 36.0, f"{pkey}: {val:g}{unit}", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1 if enabled else 0x475569))
+                        step_y = card_y + card_h - 28.0
+                        sw_b = (card_w - 22.0) * 0.5
+                        dec_r = (mx_c + 8.0, step_y, sw_b, 22.0)
+                        inc_r = (mx_c + 14.0 + sw_b, step_y, sw_b, 22.0)
+                        if not self._widget_occluded(dec_r):
+                            nb.button(f"btn_fx_dec_{mi}", "−", accent=C.from_hex(0x334155), rect=dec_r)
+                        if not self._widget_occluded(inc_r):
+                            nb.button(f"btn_fx_inc_{mi}", "+", accent=C.from_hex(0x334155), rect=inc_r)
+
+                    if mi < n_show - 1:
+                        sc.text(mx_c + card_w + 4.0, card_y + card_h * 0.45, "→", font_size=12.0, color=C.from_hex(0x475569))
+                    mx_c += card_w + 18.0
+
     def _render_generic_node_editor(self, ctx: Any, vw: float, vh: float, node: Node) -> None:
         """Clean Revolver summary editor for `track` / `mix_board` / `mix_channel` / `fx_chain` / `curve`."""
         nb = self.notebook
@@ -2938,6 +4069,22 @@ class GessoStudioApp:
                     )
             b += 1.0
 
+        lyrics_text = self._phrase_lyrics(phrase) if phrase else ""
+        report = align_lyrics_to_notes(lyrics_text, notes)
+        sorted_note_order = sorted(
+            range(len(notes)),
+            key=lambda i: (float(notes[i].get("start_beat", 0.0)), int(notes[i].get("pitch", 60))),
+        )
+        syl_by_note_idx: dict[int, tuple[str, bool]] = {}
+        for rank, orig_idx in enumerate(sorted_note_order):
+            if rank < len(report.pairs):
+                pr = report.pairs[rank]
+                syl_by_note_idx[orig_idx] = (pr.syllable, pr.is_melisma_extension)
+            else:
+                explicit_syl = str(notes[orig_idx].get("syllable", "")).strip()
+                if explicit_syl:
+                    syl_by_note_idx[orig_idx] = (explicit_syl, False)
+
         for idx, nt in enumerate(notes):
             pitch = int(nt.get("pitch", 60))
             row = self.pr_top_pitch - pitch
@@ -2957,7 +4104,19 @@ class GessoStudioApp:
                 border_width=1.6 if is_sel else 1.0,
                 border_color=C.from_hex(0xF8FAFC if is_sel else 0x7DD3FC),
             )
-            if nw >= 28.0:
+            syl_info = syl_by_note_idx.get(idx)
+            if syl_info is not None and nw >= 20.0:
+                syl_raw, is_mel = syl_info
+                syl_txt = f"~{syl_raw}" if is_mel else syl_raw
+                full_lbl = f"{syl_txt} · {midi_name(pitch)}" if nw >= 68.0 else syl_txt
+                max_ch = max(2, int((nw - 6.0) // 6.2))
+                shown_lbl = full_lbl if len(full_lbl) <= max_ch else full_lbl[: max(1, max_ch - 1)] + "…"
+                sc.text(
+                    nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
+                    shown_lbl, font_size=10.0, mono=True, bold=True,
+                    color=C.from_hex(0xE2E8F0 if is_mel else 0xFEF08A),
+                )
+            elif nw >= 28.0:
                 sc.text(
                     nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
                     midi_name(pitch), font_size=10.0, mono=True, bold=True,
@@ -3031,8 +4190,6 @@ class GessoStudioApp:
             rx, py, rw, ph + 38.0, corner_radius=8,
             fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
         )
-        lyrics_text = self._phrase_lyrics(phrase) if phrase else ""
-        report = align_lyrics_to_notes(lyrics_text, notes)
         syls = syllabify_text(lyrics_text)
         ipa = text_to_ipa(lyrics_text)
 

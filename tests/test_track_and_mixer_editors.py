@@ -1,0 +1,190 @@
+"""Headless end-to-end tests for Track Arrangement Timeline, Mixer + FX Rack, and BUG-026 (`SPEC-017` / `WRK-021`)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from core import ProvenanceGraph
+from ui.gesso_app import GessoStudioApp, TR_HEADER_H, TR_LANE_W
+
+
+def _maybe_dump(name: str, png: bytes) -> None:
+    if os.environ.get("SUPER_STUDIO_DUMP_GOLDEN") == "1":
+        out = Path("/tmp/super-studio-spec017-golden")
+        out.mkdir(parents=True, exist_ok=True)
+        (out / name).write_bytes(png)
+
+
+def _has_cyan_playhead(ov: object) -> bool:
+    """Return True if the ScreenCanvas overlay contains the vertical `#22D3EE` playhead rect."""
+    for cmd in ov.commands:  # type: ignore[attr-defined]
+        if cmd.get("kind") == "rounded_rect" or cmd.get("type") == "rounded_rect":
+            fill = cmd.get("fill")
+            if isinstance(fill, (list, tuple)) and len(fill) >= 3 and fill[0] == 34 and fill[1] == 211 and fill[2] == 238:
+                return True
+            if isinstance(fill, str) and "22d3ee" in fill.lower():
+                return True
+    return False
+
+
+def test_bug026_playhead_scoped_strictly_to_active_timeline_editor(tmp_path: Path) -> None:
+    """POS Example 1 (`BUG-026`): Playhead bar NEVER leaks onto Voice / Value / Mixer editors, only Phrase & Track."""
+    with GessoStudioApp(
+        tmp_path / "proj_bug026",
+        enable_audio=True,
+        start_audio_device=False,
+        audio_fade_in=False,
+    ) as studio:
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # 1. Start playback in Voice Editor -> ZERO vertical cyan playhead!
+            assert studio.run_command("focus voice_vocal open_editor=true").ok
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio.run_command("transport.play melody").ok
+            ov_voice = studio._build_transport_overlay({"position_sec": 0.5, "master_peak": 0.3})
+            assert _has_cyan_playhead(ov_voice) is False
+
+            # 2. Rotate to Phrase Editor -> cyan playhead draws inside Piano Roll!
+            assert studio.run_command("focus phrase_piano open_editor=true").ok
+            ui.apply(studio.notebook.build_update_messages())
+            ov_phrase = studio._build_transport_overlay({"position_sec": 0.5, "master_peak": 0.3})
+            assert _has_cyan_playhead(ov_phrase) is True
+
+            # 3. Rotate to Track Editor -> cyan playhead draws inside Track Timeline!
+            assert studio.run_command("focus track_song open_editor=true").ok
+            ui.apply(studio.notebook.build_update_messages())
+            ov_track = studio._build_transport_overlay({"position_sec": 0.5, "master_peak": 0.3})
+            assert _has_cyan_playhead(ov_track) is True
+
+            # 4. Rotate to Mixer Editor -> ZERO vertical cyan playhead!
+            assert studio.run_command("focus mix_master open_editor=true").ok
+            ui.apply(studio.notebook.build_update_messages())
+            ov_mixer = studio._build_transport_overlay({"position_sec": 0.5, "master_peak": 0.3})
+            assert _has_cyan_playhead(ov_mixer) is False
+
+            assert studio.run_command("transport.stop").ok
+
+
+def test_spec017_example_2_track_timeline_clips_drag_automation_live_audio_and_render(tmp_path: Path) -> None:
+    """POS Example 2: Place takes on Track Timeline, drag clip across beats, add automation, play live audio & render mix."""
+    with GessoStudioApp(
+        tmp_path / "proj_track",
+        enable_audio=True,
+        start_audio_device=False,
+        audio_fade_in=False,
+    ) as studio:
+        # Render two fast guide takes so clips have real audio blobs
+        r_p = studio.run_command("render.run phrase_piano voice_piano seed=42 engine=guide_synth")
+        r_v = studio.run_command("render.run phrase_vocal voice_vocal seed=42 engine=guide_synth")
+        assert r_p.ok and r_v.ok
+        pid_take = str(r_p.data["node"]["id"])
+        vid_take = str(r_v.data["node"]["id"])
+
+        # Open Track Arrangement Editor on `track_song`
+        assert studio.run_command("focus track_song open_editor=true").ok
+        assert studio.run_command(f"track.add_clip track_song {pid_take} lane=lane_piano beat=0").ok
+        assert studio.run_command(f"track.add_clip track_song {vid_take} lane=lane_vocal beat=4").ok
+        assert studio.run_command("track.add_auto track_song channel=lead_vocal param=gain_db beat=0 dur=4 from=-12 to=0 lane=lane_auto").ok
+
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            tx, ty, _tw, _th = studio._tr_rect
+            lane_h = studio._tr_lane_h(studio.controller.graph.get("track_song"))
+
+            # Drag piano clip (lane 0, beat 0) right by +2.0 beats via `ui.drag`!
+            start_x = tx + TR_LANE_W + 1.0 * studio.tr_px_per_beat
+            start_y = ty + TR_HEADER_H + lane_h * 0.5
+            end_x = start_x + 2.0 * studio.tr_px_per_beat
+            ui.drag((start_x, start_y), (end_x, start_y), steps=5)
+
+            reloaded = ProvenanceGraph.load_json(tmp_path / "proj_track" / "studio.json")
+            clips = reloaded.get("track_song").payload["clips"]
+            assert float(clips[0]["start_beat"]) == pytest.approx(2.0)
+
+            # Start live multi-track playback through Gestate `LiveAudioEngine` -> non-silent PCM!
+            assert studio.run_command("transport.play track").ok
+            meters = studio.step_playback_headless(frames=96000)
+            assert meters["master_peak"] > 0.01
+            assert studio.run_command("transport.stop").ok
+
+            # Render full Track against `#project.master` MixBoard -> derives real mixed Realization!
+            mix_res = studio.run_command("track.render track_song")
+            assert mix_res.ok
+            mix_node_id = str(mix_res.data["node"]["id"])
+            assert studio.controller.graph.get(mix_node_id).kind == "realization"
+
+            ui.apply(studio.notebook.build_update_messages())
+            png = ui.render_png()
+            assert png.startswith(b"\x89PNG\r\n\x1a\n")
+            _maybe_dump("track_editor.png", png)
+
+
+def test_spec017_example_3_mixer_faders_pan_mute_fx_rack_and_context_menu(tmp_path: Path) -> None:
+    """POS Example 3: Drag GPU vertical fader & pan, toggle Mute, inspect & tweak bottom Horizontal FX Rack, right-click gain node."""
+    with GessoStudioApp(
+        tmp_path / "proj_mixer",
+        enable_audio=True,
+        start_audio_device=False,
+        audio_fade_in=False,
+    ) as studio:
+        assert studio.run_command("focus mix_master open_editor=true").ok
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # 1. Drag `ch_piano` vertical fader down near bottom -> gain_db drops sharply!
+            fx, fy, fw, fh = studio._mixer_fader_rects["ch_piano"]
+            ui.drag((fx + fw * 0.5, fy + fh * 0.25), (fx + fw * 0.5, fy + fh * 0.75), steps=5)
+            new_db = studio._channel_gain_db(studio.controller.graph.get("ch_piano"))
+            assert new_db < -15.0
+
+            # 2. Drag `ch_piano` pan bar to the right -> pan becomes positive!
+            px, py, pw, ph = studio._mixer_pan_rects["ch_piano"]
+            ui.drag((px + pw * 0.4, py + ph * 0.5), (px + pw * 0.85, py + ph * 0.5), steps=4)
+            new_pan = studio._channel_pan(studio.controller.graph.get("ch_piano"))
+            assert new_pan > 0.3
+
+            # 3. Toggle Mute on `ch_piano` -> persists to studio.json!
+            assert studio.run_command("mixer.toggle_mute ch_piano").ok
+            reloaded = ProvenanceGraph.load_json(tmp_path / "proj_mixer" / "studio.json")
+            assert reloaded.get("ch_piano").payload["mute"] is True
+
+            # 4. Select `ch_vocal` strip -> bottom FX Rack switches to `Suomen Laulu FX`; toggle module 0 bypass!
+            studio.selected_mixer_channel_id = "ch_vocal"
+            ui.apply(studio.notebook.build_update_messages())
+            fx_id = str(studio.controller.graph.get("ch_vocal").payload["fx_chain_node_id"])
+            assert studio._fx_active_chain_id == fx_id
+            was_en = bool(studio.controller.graph.get(fx_id).payload["modules"][0]["enabled"])
+            assert studio.run_command(f"fx.toggle_module {fx_id} idx=0").ok
+            assert bool(studio.controller.graph.get(fx_id).payload["modules"][0]["enabled"]) is (not was_en)
+
+            # 5. Step primary param on module 0 & right-click `ch_piano` fader -> opens NodeContextMenu on its `gain_node_id`!
+            assert studio.run_command(f"fx.set_param {fx_id} idx=0 key=freq_hz value=120").ok
+            assert float(studio.controller.graph.get(fx_id).payload["modules"][0]["freq_hz"]) == pytest.approx(120.0)
+            ui.apply(studio.notebook.build_update_messages())
+            png = ui.render_png()
+            assert png.startswith(b"\x89PNG\r\n\x1a\n")
+            _maybe_dump("mixer_editor.png", png)
+
+            ui.click(fx + fw * 0.5, fy + fh * 0.5, button="right")
+            assert studio._context_menu is not None
+            assert studio._context_menu["node_id"] == studio.controller.graph.get("ch_piano").payload["gain_node_id"]
+
+
+def test_spec017_example_4_neg_overlapping_automation_and_immutable_gain_guard(tmp_path: Path) -> None:
+    """NEG Example 4: Overlapping automation rejects cleanly without orphan curves; derived gain node blocks direct overwrite."""
+    with GessoStudioApp(tmp_path / "proj_neg17", enable_audio=False) as studio:
+        curves_before = len(studio.controller.graph.nodes(kind="curve"))
+        assert studio.run_command("track.add_auto track_song channel=piano param=gain_db beat=0 dur=4 from=-12 to=0").ok
+        assert len(studio.controller.graph.nodes(kind="curve")) == curves_before + 1
+
+        # Overlapping `(piano, gain_db)` at beat 2..6 MUST fail and leave ZERO orphan curve!
+        res = studio.run_command("track.add_auto track_song channel=piano param=gain_db beat=2 dur=4 from=-6 to=0")
+        assert res.ok is False
+        assert len(studio.controller.graph.nodes(kind="curve")) == curves_before + 1
+
+        # Derive `ch_piano`'s gain node (`× 0.5 & Replace`), then `mixer.set_gain` rejects cleanly!
+        gnid = str(studio.controller.graph.get("ch_piano").payload["gain_node_id"])
+        assert studio.run_command(f"decimal.derive {gnid} op=scale factor=0.5 replace_id={gnid}").ok
+        res_mut = studio.run_command("mixer.set_gain ch_piano -6")
+        assert res_mut.ok is False

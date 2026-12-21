@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 020: Ship `WRK-021` GPU Track Arrangement Timeline (`▤ Track`), Mixer Console + Bottom FX Rack (`⊞ Mixer`), Live Multi-Track Gestate Playback & Playhead Guard (`BUG-026`)
+
+### Decisions
+
+- **DEC-028**: Implement the remaining two Revolver chambers — **`▤ Track` Arrangement Timeline** (`_render_track_editor`) and **`⊞ Mixer` Console + Bottom Horizontal FX Rack** (`_render_mixer_editor`, unified across `mix_board`, `mix_channel`, and `fx_chain` focal kinds) — directly inside `ui/gesso_app.py` and `ui/commands.py` (`specs/017-track-timeline-and-mixer-editors.md`), wired to Gestate `LiveAudioEngine` for zero-GIL multi-track playback and `< 10 ms` live fader/pan/mute/solo control writes.
+  - **Why:** Completes the full Compose → Voice/Clone → Render → Arrange → Mix & FX workflow natively inside the Revolver-First Gesso UI with zero browser/DOM code, while preserving universal right-click `NodeContextMenu` on clips, automation curves, channels, gain/pan decimal nodes, and FX chains.
+  - **Rejected:** Leaving Track/Mixer in the legacy HTML UI or splitting `mix_channel`/`fx_chain` into separate dead-end pages that hide the surrounding console context.
+  - **Reversibility:** High (every gesture executes through typed `track.*`/`mixer.*`/`fx.*` `CommandBus` verbs over existing `StudioApp` primitives).
+
+### Kaizen
+
+- **Learned:** Scoping transport and render overlays strictly by `focal.kind` (`BUG-026`: Piano Roll playhead only on `phrase`, Track playhead only on `track`, live VU meters only on Mixer) prevents overlay leakage across Revolver rotations cleanly.
+- **Mistakes & mechanism:** Initially wrote `"muted"` instead of canonical `"mute"` (matching `core/kinds.py:_normalize_mix_channel`) in `mixer.toggle_mute` -> caught immediately by the `ProvenanceGraph.load_json()` round-trip assertion in `test_spec017_example_3`, fixed across `ui/commands.py` and `ui/gesso_app.py`, visually verified `track_editor.png` and `mixer_editor.png`, and confirmed `63 passed` + `tools/gate.py` 7/7 green.
+- **Next:** Live Wayland dogfooding of the full 5-chamber Revolver DAW (`Phrase` → `Voice` → `Take` → `Track` → `Mixer + FX Rack`) on `/tmp/super-studio-gesso-test`, commit `WRK-021`, then tackle Composer Phrase Ergonomics (`WRK-015`: multi-select, copy/paste, octave transpose, chord palette) or next-gen audio features!
+
 ## 2026-12-21 — Session 019: Ship `WRK-019` Revolver Selection & Kind Editors (`SPEC-016`), `WRK-020` Revolver-First DAG Outliner & Local Lineage, `BUG-022..025` & Engine→Role Auto-Forcing
 
 ### Decisions
@@ -152,18 +167,3 @@
 - **Learned:** Checking `core/graph.py`'s `rename_node()` before wiring the Composer rename input revealed that `app.js` was displaying `p.payload.name` in `composerPhraseSelect` and `vTestPhraseSel` instead of `p.name || p.payload.name`; unifying display helpers (`phraseDisplayName`, `voiceDisplayName`, `nodeDisplayName`) made zero-stale renaming work seamlessly across every lens.
 - **Mistakes & mechanism:** Early realization bar logic unconditionally picked the last realization for a phrase+voice, making it impossible to inspect or keep an older take selected across lenses -> replaced with explicit `state.selectedRealizationId` + `selectEntity()` + collapsible bottom Phrase Renders drawer (collapsed by default) and verified with `test_phrase_rename_zero_stale_delete_cascade_and_ui_controls` (`75 passed`, `node --check` OK, `tools/gate.py` 7/7).
 - **Next:** Interactive UI dogfooding of cross-lens selection, phrase rename/delete, and the collapsible Phrase Renders drawer in the browser; in January, begin `WRK-005` on Modal (`daw-instrument-vol`).
-
-## 2026-12-19 — Session 010: Fix `BUG-007`..`BUG-010` (Exact LoRA Prompt, 4B XL Instrument Default, Clean Mixer & Live WebAudio Automation)
-
-### Decisions
-
-- **DEC-014**: Unify Lens 3 (`Play (Space)`) and Topbar (`Play Mix`) onto a single live **`WebAudioMixer.playTrackAgainstMixer(trackNode, boardNode)`** engine that routes flattened Track clips (and nested Tracks) through live `channel_key` strips, Sends, FX, and `AudioParam.setValueCurveAtTime` automation curves, and completely remove legacy `"Direct source"` overrides from Mixer strips.
-  - **Why:** Users expect to hear `gain_db`/`pan` automation curves and Mixer FX immediately on `Space` without waiting for an offline render, and leaving legacy `"Direct source"` dropdowns on Mixer strips caused silent playback failures and double-routing confusion.
-  - **Rejected:** Keeping separate `TrackAudioPlayer` (raw clips, no automation) and `WebAudioMixer` (`source_node_id` only) engines (caused divergent sound between live preview and offline `Render Track × Mixer`).
-  - **Reversibility:** High (backend `mix_channel.source_node_id` remains supported in `core/` and `engine/` for API callers while UI stays cleanly Track-against-Mixer).
-
-### Kaizen
-
-- **Learned:** Never launch a second local ACE-Step XPU diagnostic subprocess while the user's Super Studio server already holds the warm worker in 28 GB Intel Arc VRAM (`T06` applies across processes, not just threads!). Always inspect saved `studio.json` + code first. Also: LoRA conditioning strings like `SUPER_INSTRUMENT_INSTRUCTION` must be single-sourced and verified by a unit test so paraphrasing can never silently drift from training data.
-- **Mistakes & mechanism:** Two paraphrased copies of `SUPER_INSTRUMENT_INSTRUCTION` drifted from `~/daw`'s exact training string (`BUG-007`), and `Direct source` + split WebAudio players broke live Track-against-Mixer playback (`BUG-008`/`BUG-009`) -> unified `SUPER_INSTRUMENT_INSTRUCTION` in `engine/__init__.py` with regression test `test_bug007_exact_lora_training_instruction_and_starter_caption`, removed `Direct source`, and wired live WebAudio automation scheduling (`73 passed`, `node --check` OK, `tools/gate.py` 7/7).
-- **Next:** User restarts Super Studio server and ear-checks piano rendering (`stage2_turbo_super` / `stage2_xl_super`) + live `Fade In` automation playback in `/tmp/super-studio-demo3` (or fresh demo4); in January, begin `WRK-005` on Modal (`daw-instrument-vol`).

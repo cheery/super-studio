@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-026: Cyan Piano Roll playhead bar draws across non-Phrase editors (e.g. Voice Editor) during playback
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Starting playback while in the Voice Editor (or Take / Value / Mixer editor) rendered the vertical cyan Piano Roll playhead bar across the active editor panel.
+- **Root cause:** `GessoStudioApp._build_transport_overlay` (and `_build_render_overlay`) checked only `self.view_mode == "editor"` without checking `focal.kind`, drawing the Piano Roll playhead over `self._pr_rect` regardless of which Kind Editor was open. Scoped `_build_transport_overlay` strictly by `focal.kind`: `"phrase"` draws inside `_pr_rect`, `"track"` draws inside `_tr_rect`, `"mix_board"`/`"mix_channel"`/`"fx_chain"` draws live per-channel VU peak bars, and all other kinds draw only the Topbar peak meter.
+- **Verification:** Verified `test_bug026_playhead_scoped_strictly_to_active_timeline_editor` in `tests/test_track_and_mixer_editors.py` (0 cyan playhead on Voice & Mixer, present on Phrase & Track), full suite `63 passed`, and `tools/gate.py` 7/7 green.
+
 ### BUG-025: Stem Synth fails to render from Gesso Voice Editor because instrument class names are written to `model_ref` instead of `stem_synth_v1` + `default_params["instrument"]`
 - **Status:** fixed (2026-12-21)
 - **Symptom:** Selecting `Stem Synth v1 (58.5M)` in the Gesso Voice Editor (e.g. `Voice 3` in `/tmp/super-studio-gesso-test`) and clicking `✦ Render` failed with `FileNotFoundError: Finnish SVS checkpoint 'cello' not found`.

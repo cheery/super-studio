@@ -12,6 +12,7 @@ import json
 import re
 from typing import Any, Callable, Mapping
 
+from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INST_TO_ID, resolve_stem_instrument
 from .server import StudioApp
@@ -742,6 +743,289 @@ class CommandBus:
                 res = c.update_node(vid, {"payload": vp})
             canon = format_command("voice.set_caption", vid, text)
             return f"Updated caption on {voice.name or vid}", res, True, canon
+
+        # ---- Track Arrangement Commands (`SPEC-017`) ----
+        if v == "track.create":
+            name = kw.get("name") or (args[0] if args else f"Track {len(g.nodes(kind='track')) + 1}")
+            bars = float(kw.get("bars", "8"))
+            res = c.create_node({
+                "kind": "track",
+                "node_id": kw.get("node_id"),
+                "name": name,
+                "label": f"Track: {name}",
+                "payload": {
+                    "name": name,
+                    "length_bars": bars,
+                    "lanes": [
+                        {"lane_id": "lane_1", "label": "Lane 1", "default_channel": "piano"},
+                        {"lane_id": "lane_2", "label": "Lane 2", "default_channel": "lead_vocal"},
+                    ],
+                    "clips": [],
+                    "automations": [],
+                },
+            })
+            tid = str(res["node"]["id"])
+            self._call_hook("on_node_selected", tid)
+            canon = format_command("track.create", name=name, bars=bars, node_id=tid)
+            return f"Created track {name} ({tid})", res, True, canon
+
+        if v == "track.add_lane":
+            if len(args) < 1:
+                raise ValueError("Usage: track.add_lane <track_id> label=<str> [channel=<key>]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            tp = tr.payload_copy()
+            lanes = list(tp.get("lanes") or [])
+            idx = len(lanes) + 1
+            lid = kw.get("lane_id") or f"lane_{idx}"
+            lbl = kw.get("label") or f"Lane {idx}"
+            ch = kw.get("channel") or "piano"
+            lanes.append({"lane_id": lid, "label": lbl, "default_channel": ch})
+            tp["lanes"] = lanes
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.add_lane", tid, label=lbl, channel=ch)
+            return f"Added lane {lbl} to {tr.name or tid}", res, True, canon
+
+        if v == "track.add_clip":
+            if len(args) < 2:
+                raise ValueError("Usage: track.add_clip <track_id> <source_id> [lane=...] [beat=0] [channel=...]")
+            tid = self._resolve_node_ref(args[0])
+            src_id = self._resolve_node_ref(args[1])
+            tr = g.get(tid)
+            src = g.get(src_id)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if src.kind not in ("realization", "track"):
+                raise TypeError(f"Clip source must be `realization` or `track`, got `{src.kind}` ({src_id})")
+            tp = tr.payload_copy()
+            lanes = list(tp.get("lanes") or [])
+            lane_id = kw.get("lane") or (lanes[0]["lane_id"] if lanes else "lane_1")
+            lane_obj = next((ln for ln in lanes if ln.get("lane_id") == lane_id), None)
+            channel = kw.get("channel") or (str(lane_obj.get("default_channel", "")) if lane_obj else "") or "piano"
+            start_beat = max(0.0, float(kw.get("beat", "0")))
+            clips = list(tp.get("clips") or [])
+            clip_id = kw.get("clip_id") or f"clip_{len(clips) + 1}_{src_id[-4:]}"
+            while any(cl.get("clip_id") == clip_id for cl in clips):
+                clip_id += "x"
+            clips.append({
+                "clip_id": clip_id,
+                "source_node_id": src_id,
+                "lane_id": lane_id,
+                "start_beat": start_beat,
+                "channel": channel,
+                "label": kw.get("label") or src.name or src.label or src_id,
+            })
+            tp["clips"] = clips
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.add_clip", tid, src_id, lane=lane_id, beat=start_beat, channel=channel)
+            return f"Placed {src.name or src_id} @ beat {start_beat:g}", {"clip_id": clip_id, **res}, True, canon
+
+        if v == "track.move_clip":
+            if len(args) < 1 or "clip_id" not in kw:
+                raise ValueError("Usage: track.move_clip <track_id> clip_id=<id> [beat=...] [lane=...]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            tp = tr.payload_copy()
+            cid = kw["clip_id"]
+            clips = [dict(cl) for cl in (tp.get("clips") or [])]
+            target = next((cl for cl in clips if cl.get("clip_id") == cid), None)
+            if target is None:
+                raise LookupError(f"Clip `{cid}` not found on track `{tid}`")
+            if "beat" in kw:
+                target["start_beat"] = max(0.0, float(kw["beat"]))
+            if "lane" in kw:
+                target["lane_id"] = kw["lane"]
+                lane_obj = next((ln for ln in (tp.get("lanes") or []) if ln.get("lane_id") == kw["lane"]), None)
+                if lane_obj and lane_obj.get("default_channel"):
+                    target["channel"] = str(lane_obj["default_channel"])
+            tp["clips"] = clips
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.move_clip", tid, clip_id=cid, beat=target.get("start_beat"), lane=target.get("lane_id"))
+            return f"Moved clip {cid} -> beat {float(target['start_beat']):g}", res, True, canon
+
+        if v == "track.delete_clip":
+            if len(args) < 1 or "clip_id" not in kw:
+                raise ValueError("Usage: track.delete_clip <track_id> clip_id=<id>")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            tp = tr.payload_copy()
+            cid = kw["clip_id"]
+            before = list(tp.get("clips") or [])
+            after = [cl for cl in before if cl.get("clip_id") != cid]
+            if len(after) == len(before):
+                raise LookupError(f"Clip `{cid}` not found on track `{tid}`")
+            tp["clips"] = after
+            res = c.update_node(tid, {"payload": tp})
+            return f"Deleted clip {cid}", res, True, format_command("track.delete_clip", tid, clip_id=cid)
+
+        if v == "track.add_auto":
+            if len(args) < 1:
+                raise ValueError("Usage: track.add_auto <track_id> channel=<key> param=gain_db|pan beat=0 dur=4 [from=-12] [to=0]")
+            tid = self._resolve_node_ref(args[0])
+            channel = kw.get("channel", "master")
+            param = kw.get("param", "gain_db")
+            beat = max(0.0, float(kw.get("beat", "0")))
+            dur = max(0.5, float(kw.get("dur", "4")))
+            v0 = float(kw.get("from", "-12" if param == "gain_db" else "-0.5"))
+            v1 = float(kw.get("to", "0" if param == "gain_db" else "0.5"))
+            body: dict[str, Any] = {
+                "track_id": tid,
+                "channel": channel,
+                "param": param,
+                "start_beat": beat,
+                "duration_beats": dur,
+                "points": [{"beat": 0, "value": v0}, {"beat": dur, "value": v1}],
+                "label": f"{channel}.{param} ({v0:g}→{v1:g})",
+            }
+            if kw.get("lane"):
+                body["lane_id"] = kw["lane"]
+            res = c.command_add_automation(body)
+            canon = format_command("track.add_auto", tid, channel=channel, param=param, beat=beat, dur=dur, **{"from": v0, "to": v1})
+            return f"Added {channel}.{param} automation @ beat {beat:g}", res, True, canon
+
+        if v == "track.render":
+            if len(args) < 1:
+                raise ValueError("Usage: track.render <track_id> [mixer=<board_id>]")
+            tid = self._resolve_node_ref(args[0])
+            mid = self._resolve_node_ref(kw["mixer"]) if kw.get("mixer") else None
+            res = c.command_render_arrangement({"track_id": tid, "mixer_id": mid})
+            self._call_hook("on_rendered", res)
+            canon = format_command("track.render", tid, mixer=mid)
+            return f"Rendered arrangement {res['node']['id']}", res, not bool(res.get("cache_hit")), canon
+
+        # ---- Mixer & FX Rack Commands (`SPEC-017`) ----
+        if v == "mixer.create_channel":
+            if len(args) < 1:
+                raise ValueError("Usage: mixer.create_channel <board_id> name=<str> [preset=...]")
+            bid = self._resolve_node_ref(args[0])
+            name = kw.get("name") or f"Channel {len(g.nodes(kind='mix_channel')) + 1}"
+            preset = kw.get("preset", "")
+            res = c.command_create_channel({"board_id": bid, "name": name, "preset": preset})
+            cid = str(res["node"]["id"])
+            self._call_hook("on_graph_changed")
+            canon = format_command("mixer.create_channel", bid, name=name, preset=preset or None)
+            return f"Added mixer channel {name} ({cid})", res, True, canon
+
+        if v == "mixer.delete_channel":
+            if len(args) < 1:
+                raise ValueError("Usage: mixer.delete_channel <channel_id>")
+            cid = self._resolve_node_ref(args[0])
+            res = c.command_delete_channel({"channel_id": cid})
+            self._call_hook("on_node_deleted", cid)
+            return f"Deleted mixer channel {cid}", res, True, format_command("mixer.delete_channel", cid)
+
+        if v == "mixer.set_gain":
+            if len(args) < 2:
+                raise ValueError("Usage: mixer.set_gain <channel_or_board_id> <db>")
+            nid = self._resolve_node_ref(args[0])
+            db = max(-48.0, min(12.0, round(float(args[1]), 1)))
+            node = g.get(nid)
+            if node.kind not in ("mix_channel", "mix_board"):
+                raise TypeError(f"Expected `mix_channel` or `mix_board`, got `{node.kind}` ({nid})")
+            gnid = node.payload.get("gain_node_id")
+            if gnid and str(gnid) in g:
+                gn = g.get(str(gnid))
+                if not gn.is_editable:
+                    raise ValueError(f"Gain node `{gn.id}` is derived/immutable — thaw it first")
+                res = c.update_node(gn.id, {"payload": {"value": Decimal(str(db)), "unit": "dB"}})
+            else:
+                npay = node.payload_copy()
+                npay["gain_db"] = Decimal(str(db))
+                res = c.update_node(nid, {"payload": npay})
+            self._call_hook("on_mixer_live_update", nid, "gain_db", db)
+            return f"Gain {node.name or nid} = {db:+.1f} dB", res, True, format_command("mixer.set_gain", nid, db)
+
+        if v == "mixer.set_pan":
+            if len(args) < 2:
+                raise ValueError("Usage: mixer.set_pan <channel_id> <pan>")
+            nid = self._resolve_node_ref(args[0])
+            pan = max(-1.0, min(1.0, round(float(args[1]), 2)))
+            node = g.get(nid)
+            if node.kind != "mix_channel":
+                raise TypeError(f"Expected `mix_channel`, got `{node.kind}` ({nid})")
+            pnid = node.payload.get("pan_node_id")
+            if pnid and str(pnid) in g:
+                pn = g.get(str(pnid))
+                if not pn.is_editable:
+                    raise ValueError(f"Pan node `{pn.id}` is derived/immutable — thaw it first")
+                res = c.update_node(pn.id, {"payload": {"value": Decimal(str(pan)), "unit": "pan"}})
+            else:
+                npay = node.payload_copy()
+                npay["pan"] = Decimal(str(pan))
+                res = c.update_node(nid, {"payload": npay})
+            self._call_hook("on_mixer_live_update", nid, "pan", pan)
+            return f"Pan {node.name or nid} = {pan:+.2f}", res, True, format_command("mixer.set_pan", nid, pan)
+
+        if v in ("mixer.toggle_mute", "mixer.toggle_solo"):
+            if len(args) < 1:
+                raise ValueError(f"Usage: {v} <channel_id>")
+            nid = self._resolve_node_ref(args[0])
+            node = g.get(nid)
+            if node.kind != "mix_channel":
+                raise TypeError(f"Expected `mix_channel`, got `{node.kind}` ({nid})")
+            field = "mute" if v == "mixer.toggle_mute" else "solo"
+            npay = node.payload_copy()
+            new_val = not bool(npay.get(field, False))
+            npay[field] = new_val
+            res = c.update_node(nid, {"payload": npay})
+            self._call_hook("on_mixer_live_update", nid, field, new_val)
+            return f"{field.title()} {node.name or nid} = {'ON' if new_val else 'OFF'}", res, True, format_command(v, nid)
+
+        if v == "mixer.bounce":
+            if len(args) < 1:
+                raise ValueError("Usage: mixer.bounce <board_id>")
+            bid = self._resolve_node_ref(args[0])
+            res = c.command_bounce_mix({"board_id": bid})
+            self._call_hook("on_rendered", res)
+            return f"Bounced mix {res['node']['id']}", res, not bool(res.get("cache_hit")), format_command("mixer.bounce", bid)
+
+        if v == "fx.apply_preset":
+            if len(args) < 2:
+                raise ValueError("Usage: fx.apply_preset <fx_chain_id> <preset>")
+            fid = self._resolve_node_ref(args[0])
+            preset = args[1].strip()
+            if preset not in FX_ROLE_PRESETS:
+                raise ValueError(f"Unknown FX preset `{preset}` (available: {', '.join(sorted(FX_ROLE_PRESETS))})")
+            fn = g.get(fid)
+            if fn.kind != "fx_chain":
+                raise TypeError(f"Expected `fx_chain`, got `{fn.kind}` ({fid})")
+            res = c.update_node(fid, {"payload": {"modules": [dict(m) for m in FX_ROLE_PRESETS[preset]], "preset": preset}})
+            return f"Applied FX preset `{preset}` to {fn.name or fid}", res, True, format_command("fx.apply_preset", fid, preset)
+
+        if v == "fx.toggle_module":
+            if len(args) < 1 or "idx" not in kw:
+                raise ValueError("Usage: fx.toggle_module <fx_chain_id> idx=<int>")
+            fid = self._resolve_node_ref(args[0])
+            idx = int(kw["idx"])
+            fn = g.get(fid)
+            fp = fn.payload_copy()
+            mods = [dict(m) for m in (fp.get("modules") or [])]
+            if not (0 <= idx < len(mods)):
+                raise IndexError(f"FX module index {idx} out of range")
+            mods[idx]["enabled"] = not bool(mods[idx].get("enabled", True))
+            fp["modules"] = mods
+            res = c.update_node(fid, {"payload": fp})
+            st = "ON" if mods[idx]["enabled"] else "BYP"
+            return f"FX {mods[idx].get('type', '?').upper()} -> {st}", res, True, format_command("fx.toggle_module", fid, idx=idx)
+
+        if v == "fx.set_param":
+            if len(args) < 1 or "idx" not in kw or "key" not in kw or "value" not in kw:
+                raise ValueError("Usage: fx.set_param <fx_chain_id> idx=<int> key=<str> value=<num>")
+            fid = self._resolve_node_ref(args[0])
+            idx = int(kw["idx"])
+            key = kw["key"].strip()
+            val = round(float(kw["value"]), 3)
+            fn = g.get(fid)
+            fp = fn.payload_copy()
+            mods = [dict(m) for m in (fp.get("modules") or [])]
+            if not (0 <= idx < len(mods)):
+                raise IndexError(f"FX module index {idx} out of range")
+            mods[idx][key] = val
+            fp["modules"] = mods
+            res = c.update_node(fid, {"payload": fp})
+            return f"FX {mods[idx].get('type', '?').upper()}.{key} = {val:g}", res, True, format_command("fx.set_param", fid, idx=idx, key=key, value=val)
 
         # ---- Engine & Graph ----
         if v == "render.run":
