@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — ready for `WRK-007-full` next month or UI/songwriting polish.)*
+*(Queue open — `WRK-017-p1` done; ready for `WRK-017-p2` Gesso Studio vertical slice `python3 -m ui --gesso`.)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -34,6 +34,11 @@
 - **Postcondition:** Pure-Python generators in `core/`/`engine/` produce deterministic derived `phrase` nodes from editable `Decimal`/chord parameters (`E(k, n, rot)`, swing, velocity accents, scale/chord voicing) with instant UI creation, live parameter re-derivation, and 1-click `Thaw` into manual Piano Roll editing (`pytest` + `tools/gate.py` 7/7 green).
 
 ## Done
+
+### WRK-017-p1: Native Zero-GIL Live Audio Engine (`engine/live_audio.py` + `studio_audio_slots.c` on Gestate `host.c`) + Gesso `SPEC-020` Phase 0
+- **Because:** Moving Super Studio off browser HTML/WebAudio onto a headlessly-testable Gesso desktop UI required (1) Gesso Protocol v3 (`ShellPolicy`, `screen_commands`, named `HitRegion`s, reusable `TextEditBuffer`/multi-line `TextArea`/`Dropdown`/`SegmentedTabs`/`ScrollArea`, coalesced `patch_overlay`, and display-free `HeadlessSession`) and (2) a native zero-GIL real-time audio engine reusing `~/gestate/gestate/host.c` with headless PCM/tap verification.
+- **Spec:** `specs/014-gesso-studio-ui-and-gestate-audio.md` (+ `~/gesso/specs/020-interactive-app-surface-and-headless-session.md`)
+- **Postcondition:** Shipped `WRK-022` (`SPEC-020`) in `~/gesso` (`79/79` Rust tests, `14/14` Python tests, `0` warnings, `8/8` gates, golden PNG visually inspected) and shipped `engine/native/studio_audio_slots.c` + `engine/live_audio.py` + `tests/test_live_audio.py` in `super-studio` (`5/5` passed in `1.09s`, including automation fade RMS, `< 10 ms` click-free fader/mute/solo, 40 ms `publish()` crossfade, scheduled + held-transport audition synth, `GESTATE_HOST_TAP` sink capture, and end-to-end `gesso.HeadlessSession` + `LiveAudioEngine` cross-repo smoke test; `tools/gate.py` 7/7 green).
 
 ### WRK-011: Neural Expressive Gesture Controller (~5.75M Flow-Matching MIDI → 6-Ch 100 Hz Performance Signals)
 - **Because:** Synthesizers like `gestate` (and modular CV / MPE / physical models) sound mechanical with fixed LFO vibrato and static ADSR envelopes, while real human phrasing couples pitch glides/vibrato, bow/breath amplitude swells, brightness bloom, rosin/breath noise, onset articulation, and voicing pauses jointly; a compact ~5.75M OT-CFM gesture controller trained on real URMP + GTSinger + Slakh2100 solo performances isolates that expressive control into a universal format (`super-studio-gesture/v1`) independent of any specific synth.

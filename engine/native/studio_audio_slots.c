@@ -1,0 +1,422 @@
+/* studio_audio_slots.c — Super Studio zero-GIL real-time audio slots for Gestate's `host.c`.
+ *
+ * Implements the exact `host.c` slot ABI (`render_fn`, `mix_fn`, and `int64_t t` at offset 0
+ * of state) with zero heap allocations, zero locks, and zero Python callbacks in the render
+ * path (`specs/014-gesso-studio-ui-and-gestate-audio.md`).
+ *
+ * Combines two real-time audio duties in one stereo 48 kHz slot:
+ *   1. StemMixerSlot: mixes up to 32 pre-rendered stereo float32 channel buffers (rendered
+ *      off-thread through Super Studio's single `engine/mixer_dsp.py` FX truth) with live
+ *      smoothed gain/pan/mute/solo controls, sample-accurate gain/pan automation arrays,
+ *      and per-channel stereo VU peak readouts.
+ *   2. AuditionSynthSlot: 16-voice polyphonic 3-harmonic warm synth supporting BOTH
+ *      transport-locked scheduled melody playback (Phrase preview) AND lock-free instant
+ *      note auditioning from a SPSC ring while transport is paused (`advancing == 0`).
+ */
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define STUDIO_MAX_CHANNELS 32
+#define STUDIO_MAX_VOICES 16
+#define STUDIO_AUDITION_RING 64
+#define STUDIO_TWO_PI 6.28318530717958647692
+
+typedef struct {
+    double freq_hz;
+    float velocity;
+    float dur_sec;
+} studio_audition_cmd;
+
+/* Lock-free control block allocated once in Python (`Host.control`) and read in C. */
+typedef struct {
+    volatile double master_gain;
+    volatile double ch_gain[STUDIO_MAX_CHANNELS];
+    volatile double ch_pan[STUDIO_MAX_CHANNELS];
+    volatile int32_t ch_mute[STUDIO_MAX_CHANNELS];
+    volatile int32_t ch_solo[STUDIO_MAX_CHANNELS];
+    volatile int32_t any_solo;
+    volatile int32_t mix_enabled;
+    volatile int32_t notes_enabled;
+
+    /* Single-producer (Python) / single-consumer (C audio thread) audition ring. */
+    volatile uint32_t aud_write;
+    volatile uint32_t aud_read;
+    studio_audition_cmd aud_ring[STUDIO_AUDITION_RING];
+} studio_control_block;
+
+typedef struct {
+    const float *pcm;       /* Interleaved stereo float32 (length == frames * 2) */
+    int64_t frames;
+    int64_t offset_frames;  /* Start frame on global timeline (may be negative for lead-in) */
+    const float *auto_gain; /* Optional per-frame linear gain automation (length == auto_len) */
+    const float *auto_pan;  /* Optional per-frame pan offset [-1, +1] (length == auto_len) */
+    int64_t auto_len;
+    double smooth_gain;
+    double smooth_pan;
+    int initialized;
+    volatile float peak_l;
+    volatile float peak_r;
+} studio_channel_buf;
+
+typedef struct {
+    int64_t start_frame;
+    int64_t end_frame;
+    double freq_hz;
+    float velocity;
+} studio_note_event;
+
+typedef struct {
+    int active;
+    int scheduled;          /* 1 = driven by transport note_events; 0 = free-running audition */
+    int note_index;
+    double phase;
+    double phase_inc;
+    float velocity;
+    int64_t age_frames;
+    int64_t release_start;  /* >= 0 once released */
+    int64_t max_frames;     /* Auto-release deadline for free-running audition */
+    float env;
+} studio_voice;
+
+/* IMPORTANT: `int64_t t` MUST remain the first field (offset 0) so `host.c`'s `seek_state`
+ * updates it atomically on seek and loop wrap! */
+typedef struct {
+    int64_t t;
+    int32_t sample_rate;
+    int32_t num_channels;
+    studio_channel_buf channels[STUDIO_MAX_CHANNELS];
+
+    const studio_note_event *notes;
+    int32_t num_notes;
+    int64_t last_sched_t;
+
+    studio_voice voices[STUDIO_MAX_VOICES];
+    double smooth_coeff;
+    double master_smooth;
+} studio_slot_state;
+
+int32_t studio_control_block_size(void) {
+    return (int32_t)sizeof(studio_control_block);
+}
+
+void studio_control_init(studio_control_block *ctrl) {
+    if (!ctrl) return;
+    memset(ctrl, 0, sizeof(*ctrl));
+    ctrl->master_gain = 1.0;
+    ctrl->mix_enabled = 1;
+    ctrl->notes_enabled = 1;
+    for (int i = 0; i < STUDIO_MAX_CHANNELS; i++) {
+        ctrl->ch_gain[i] = 1.0;
+        ctrl->ch_pan[i] = 0.0;
+    }
+}
+
+void studio_control_push_audition(studio_control_block *ctrl, double freq_hz,
+                                  float velocity, float dur_sec) {
+    if (!ctrl || !(freq_hz > 10.0) || !(velocity > 0.0f)) return;
+    uint32_t w = ctrl->aud_write;
+    uint32_t next = (w + 1u) % STUDIO_AUDITION_RING;
+    if (next == ctrl->aud_read) return; /* ring full — drop cleanly */
+    ctrl->aud_ring[w].freq_hz = freq_hz;
+    ctrl->aud_ring[w].velocity = velocity;
+    ctrl->aud_ring[w].dur_sec = dur_sec > 0.02f ? dur_sec : 0.25f;
+    __sync_synchronize();
+    ctrl->aud_write = next;
+}
+
+studio_slot_state *studio_slot_new(int32_t sample_rate) {
+    studio_slot_state *st = (studio_slot_state *)calloc(1, sizeof(*st));
+    if (!st) return NULL;
+    int32_t sr = sample_rate > 8000 ? sample_rate : 48000;
+    st->sample_rate = sr;
+    st->last_sched_t = -1;
+    /* ~5 ms one-pole smoother for click-free live fader/pan drags */
+    st->smooth_coeff = 1.0 - exp(-1.0 / (0.005 * (double)sr));
+    st->master_smooth = 1.0;
+    return st;
+}
+
+void studio_slot_free(studio_slot_state *st) {
+    free(st);
+}
+
+int32_t studio_slot_set_channel(studio_slot_state *st, int32_t ch_idx,
+                                const float *pcm, int64_t frames,
+                                int64_t offset_frames,
+                                const float *auto_gain, const float *auto_pan,
+                                int64_t auto_len) {
+    if (!st || ch_idx < 0 || ch_idx >= STUDIO_MAX_CHANNELS) return -1;
+    studio_channel_buf *ch = &st->channels[ch_idx];
+    ch->pcm = pcm;
+    ch->frames = frames > 0 ? frames : 0;
+    ch->offset_frames = offset_frames;
+    ch->auto_gain = auto_gain;
+    ch->auto_pan = auto_pan;
+    ch->auto_len = auto_len > 0 ? auto_len : 0;
+    ch->initialized = 0;
+    ch->peak_l = 0.0f;
+    ch->peak_r = 0.0f;
+    if (ch_idx + 1 > st->num_channels) {
+        st->num_channels = ch_idx + 1;
+    }
+    return 0;
+}
+
+void studio_slot_set_notes(studio_slot_state *st,
+                           const studio_note_event *notes, int32_t num_notes) {
+    if (!st) return;
+    st->notes = notes;
+    st->num_notes = num_notes > 0 ? num_notes : 0;
+    st->last_sched_t = -1;
+}
+
+void studio_slot_take_channel_peak(studio_slot_state *st, int32_t ch_idx,
+                                   float *out_l, float *out_r) {
+    if (!st || ch_idx < 0 || ch_idx >= STUDIO_MAX_CHANNELS) {
+        if (out_l) *out_l = 0.0f;
+        if (out_r) *out_r = 0.0f;
+        return;
+    }
+    studio_channel_buf *ch = &st->channels[ch_idx];
+    float l = ch->peak_l;
+    float r = ch->peak_r;
+    ch->peak_l = 0.0f;
+    ch->peak_r = 0.0f;
+    if (out_l) *out_l = l;
+    if (out_r) *out_r = r;
+}
+
+static void spawn_voice(studio_slot_state *st, double freq_hz, float vel,
+                        int scheduled, int note_index, int64_t max_frames) {
+    int pick = -1;
+    int64_t oldest_age = -1;
+    for (int i = 0; i < STUDIO_MAX_VOICES; i++) {
+        if (!st->voices[i].active) {
+            pick = i;
+            break;
+        }
+        if (st->voices[i].age_frames > oldest_age) {
+            oldest_age = st->voices[i].age_frames;
+            pick = i;
+        }
+    }
+    if (pick < 0) return;
+    studio_voice *v = &st->voices[pick];
+    v->active = 1;
+    v->scheduled = scheduled;
+    v->note_index = note_index;
+    v->phase = 0.0;
+    v->phase_inc = STUDIO_TWO_PI * freq_hz / (double)st->sample_rate;
+    v->velocity = vel;
+    v->age_frames = 0;
+    v->release_start = -1;
+    v->max_frames = max_frames;
+    v->env = 0.0f;
+}
+
+static inline float soft_limit(float x) {
+    if (!isfinite(x)) return 0.0f;
+    if (x > 0.98f || x < -0.98f) {
+        return tanhf(x);
+    }
+    return x;
+}
+
+static void render_core(studio_slot_state *st, float *out, int64_t n,
+                        studio_control_block *ctrl, int accumulate,
+                        double g0, double g1) {
+    if (!st || !out || n <= 0) return;
+
+    /* 1. Drain any free-running instant audition commands from Python */
+    if (ctrl) {
+        while (ctrl->aud_read != ctrl->aud_write) {
+            uint32_t r = ctrl->aud_read;
+            studio_audition_cmd cmd = ctrl->aud_ring[r];
+            __sync_synchronize();
+            ctrl->aud_read = (r + 1u) % STUDIO_AUDITION_RING;
+            int64_t max_f = (int64_t)(cmd.dur_sec * (float)st->sample_rate);
+            if (max_f < 256) max_f = 256;
+            spawn_voice(st, cmd.freq_hz, cmd.velocity, 0, -1, max_f);
+        }
+    }
+
+    int64_t t0 = st->t;
+    /* Detect seek or loop jump so scheduled voices reset cleanly */
+    if (st->last_sched_t >= 0 && t0 != st->last_sched_t) {
+        for (int i = 0; i < STUDIO_MAX_VOICES; i++) {
+            if (st->voices[i].active && st->voices[i].scheduled) {
+                st->voices[i].active = 0;
+            }
+        }
+    }
+
+    int mix_on = ctrl ? ctrl->mix_enabled : 1;
+    int notes_on = ctrl ? ctrl->notes_enabled : 1;
+    int any_solo = ctrl ? ctrl->any_solo : 0;
+    double target_master = ctrl ? ctrl->master_gain : 1.0;
+    if (target_master < 0.0) target_master = 0.0;
+    if (target_master > 4.0) target_master = 4.0;
+
+    double k_sm = st->smooth_coeff;
+    double inv_n = n > 1 ? 1.0 / (double)n : 1.0;
+
+    /* Attack = 8 ms, release = 80 ms for click-free audition synth */
+    float att_step = 1.0f / (float)(0.008 * (double)st->sample_rate + 1.0);
+    float rel_step = 1.0f / (float)(0.080 * (double)st->sample_rate + 1.0);
+
+    for (int64_t i = 0; i < n; i++) {
+        int64_t cur_t = t0 + i;
+        double sum_l = 0.0;
+        double sum_r = 0.0;
+
+        /* 2. Mix pre-rendered stereo stem channels with live smoothed fader/pan + automation */
+        if (mix_on && st->num_channels > 0) {
+            for (int c = 0; c < st->num_channels; c++) {
+                studio_channel_buf *ch = &st->channels[c];
+                if (!ch->pcm || ch->frames <= 0) continue;
+
+                double t_gain = ctrl ? ctrl->ch_gain[c] : 1.0;
+                double t_pan = ctrl ? ctrl->ch_pan[c] : 0.0;
+                int muted = ctrl ? ctrl->ch_mute[c] : 0;
+                int solo = ctrl ? ctrl->ch_solo[c] : 0;
+                if (muted || (any_solo && !solo)) {
+                    t_gain = 0.0;
+                }
+                if (t_gain < 0.0) t_gain = 0.0;
+                if (t_gain > 4.0) t_gain = 4.0;
+                if (t_pan < -1.0) t_pan = -1.0;
+                if (t_pan > 1.0) t_pan = 1.0;
+
+                if (!ch->initialized) {
+                    ch->smooth_gain = t_gain;
+                    ch->smooth_pan = t_pan;
+                    ch->initialized = 1;
+                } else {
+                    ch->smooth_gain += k_sm * (t_gain - ch->smooth_gain);
+                    ch->smooth_pan += k_sm * (t_pan - ch->smooth_pan);
+                }
+
+                int64_t local = cur_t - ch->offset_frames;
+                if (local < 0 || local >= ch->frames) continue;
+
+                double ag = 1.0;
+                double ap = 0.0;
+                if (ch->auto_gain && cur_t >= 0 && cur_t < ch->auto_len) {
+                    ag = (double)ch->auto_gain[cur_t];
+                }
+                if (ch->auto_pan && cur_t >= 0 && cur_t < ch->auto_len) {
+                    ap = (double)ch->auto_pan[cur_t];
+                }
+
+                double g = ch->smooth_gain * ag;
+                double p = ch->smooth_pan + ap;
+                if (p < -1.0) p = -1.0;
+                if (p > 1.0) p = 1.0;
+
+                /* Constant-power stereo pan law */
+                double angle = (p + 1.0) * 0.7853981633974483; /* pi/4 */
+                double gl = cos(angle) * 1.4142135623730951 * g;
+                double gr = sin(angle) * 1.4142135623730951 * g;
+
+                double sl = (double)ch->pcm[local * 2] * gl;
+                double sr = (double)ch->pcm[local * 2 + 1] * gr;
+                sum_l += sl;
+                sum_r += sr;
+
+                float al = (float)fabs(sl);
+                float ar = (float)fabs(sr);
+                if (al > ch->peak_l) ch->peak_l = al;
+                if (ar > ch->peak_r) ch->peak_r = ar;
+            }
+        }
+
+        /* 3. Trigger scheduled phrase notes at their exact frame */
+        if (notes_on && st->notes && st->num_notes > 0) {
+            for (int32_t k = 0; k < st->num_notes; k++) {
+                if (st->notes[k].start_frame == cur_t) {
+                    spawn_voice(st, st->notes[k].freq_hz, st->notes[k].velocity,
+                                1, k, st->notes[k].end_frame - st->notes[k].start_frame);
+                }
+            }
+        }
+
+        /* 4. Render active polyphonic audition/melody voices */
+        double synth_sum = 0.0;
+        for (int vi = 0; vi < STUDIO_MAX_VOICES; vi++) {
+            studio_voice *v = &st->voices[vi];
+            if (!v->active) continue;
+
+            int should_release = 0;
+            if (v->scheduled && st->notes && v->note_index >= 0 && v->note_index < st->num_notes) {
+                if (cur_t >= st->notes[v->note_index].end_frame) should_release = 1;
+            } else if (v->age_frames >= v->max_frames) {
+                should_release = 1;
+            }
+
+            if (should_release && v->release_start < 0) {
+                v->release_start = v->age_frames;
+            }
+
+            if (v->release_start >= 0) {
+                v->env -= rel_step;
+                if (v->env <= 0.0f) {
+                    v->env = 0.0f;
+                    v->active = 0;
+                    continue;
+                }
+            } else {
+                v->env += att_step;
+                if (v->env > 1.0f) v->env = 1.0f;
+            }
+
+            double ph = v->phase;
+            double osc = sin(ph) + 0.35 * sin(2.0 * ph) + 0.14 * sin(3.0 * ph);
+            /* Gentle acoustic decay during sustain */
+            double decay = exp(-1.6 * (double)v->age_frames / (double)st->sample_rate);
+            synth_sum += osc * 0.22 * (double)v->velocity * (double)v->env * (0.35 + 0.65 * decay);
+
+            v->phase += v->phase_inc;
+            if (v->phase > STUDIO_TWO_PI) v->phase -= STUDIO_TWO_PI;
+            v->age_frames++;
+        }
+        sum_l += synth_sum;
+        sum_r += synth_sum;
+
+        /* 5. Smooth master gain + optional host crossfade ramp */
+        st->master_smooth += k_sm * (target_master - st->master_smooth);
+        double ramp = 1.0;
+        if (accumulate) {
+            double u = (double)i * inv_n;
+            ramp = g0 + (g1 - g0) * u;
+            if (ramp < 0.0) ramp = 0.0;
+            if (ramp > 1.0) ramp = 1.0;
+        }
+        float out_l = soft_limit((float)(sum_l * st->master_smooth * ramp));
+        float out_r = soft_limit((float)(sum_r * st->master_smooth * ramp));
+
+        if (accumulate) {
+            out[i * 2] += out_l;
+            out[i * 2 + 1] += out_r;
+        } else {
+            out[i * 2] = out_l;
+            out[i * 2 + 1] = out_r;
+        }
+    }
+
+    st->t = t0 + n;
+    st->last_sched_t = st->t;
+}
+
+/* Host.c ABI entry point 1: fill stereo interleaved float32 output buffer. */
+void studio_render_block_f32(void *state, float *out, int64_t n, void *control) {
+    render_core((studio_slot_state *)state, out, n, (studio_control_block *)control, 0, 1.0, 1.0);
+}
+
+/* Host.c ABI entry point 2: accumulate ramped stereo interleaved float32 for click-free crossfade. */
+void studio_render_block_mix_f32(void *state, float *out, int64_t n, void *control,
+                                 double g0, double g1) {
+    render_core((studio_slot_state *)state, out, n, (studio_control_block *)control, 1, g0, g1);
+}

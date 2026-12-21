@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 017: Ship Gesso `SPEC-020` (Phase 0 Protocol v3 + `HeadlessSession`) & Super Studio Gestate Zero-GIL Audio Pipeline (`WRK-017-p1`)
+
+### Decisions
+
+- **DEC-022**: Adopt **Gesso Protocol v3 (`~/gesso/specs/020-interactive-app-surface-and-headless-session.md`) + Gestate's zero-GIL C audio host (`~/gestate/gestate/host.c`)** as the foundation for Super Studio's native, headlessly-testable Studio UI (`specs/014-gesso-studio-ui-and-gestate-audio.md`), keeping `core/` strictly pure Python and combining `StemMixerSlot` (32 stereo channels, smoothed fader/pan/mute/solo, per-frame automation, 40 ms `publish()` crossfade, per-channel & master Peak/RMS/8-band meters) and `AuditionSynthSlot` (16-voice scheduled melody + lock-free SPSC audition ring while paused) into one `host.c`-compatible C slot (`engine/native/studio_audio_slots.c` + `engine/live_audio.py`).
+  - **Why:** Eliminates the entire class of HTML/DOM focus & drag bugs (`BUG-003`, `BUG-004`, `BUG-012`, `BUG-013`, `BUG-017`) and JS WebAudio vs. Python DSP drift (`BUG-009`) while unlocking deterministic display-free UI testing (`gesso.HeadlessSession` under `WAYLAND_DISPLAY="" DISPLAY=""`) AND sample-exact audio output testing (`fill()` + `GESTATE_HOST_TAP`) with zero Python/GIL in the audio callback.
+  - **Rejected:** Rebuilding a flexbox/DOM engine inside Gesso (violates Gesso's Charter) or rewriting a new Linux audio host from scratch when `~/gestate/gestate/host.c` already provides lock-free crossfading, ALSA + pipe fallback, transport hold-while-sounding, metering, and `GESTATE_HOST_TAP`.
+  - **Reversibility:** High (legacy `ui/server.py` + `ui/static/` remain untouched during incremental Phase 2–3 cutover; `engine/live_audio.py` is purely additive).
+
+### Kaizen
+
+- **Learned:** Compiling `~/gestate/gestate/host.c` and `engine/native/studio_audio_slots.c` into one `ctypes` `.so` (`clang -O2 -shared -fPIC`) with a `sizeof(studio_control_block)` ABI check at load time worked cleanly on the first compile, and pairing `host.c`'s `advancing=0, playing=1` mode with a lock-free SPSC audition ring lets Piano Roll click-auditioning sound smoothly even while song transport is paused.
+- **Mistakes & mechanism:** First run of `test_stem_mixer_automation_fade_live_fader_mute_solo_and_meters` measured `blk_0db` immediately after `publish_scene()`, catching the 40 ms crossfade from the previously faded-out `-18 dB` slot inside the baseline RMS window (`ratio=0.293` vs expected `0.251`) -> added a 2,400-frame crossfade settle before measuring baseline RMS, bringing all `5/5` tests in `tests/test_live_audio.py` (including the live `gesso.HeadlessSession` + `LiveAudioEngine` cross-repo test) green in `1.09s`.
+- **Next:** Execute `SPEC-014` Phase 2: extract `ui/controller.py` and build the `python3 -m ui --gesso` vertical slice (**Topbar + Lens 1 Composer Piano Roll/Finnish Lyrics + Lens 5 Provenance Graph**) backed by `LiveAudioEngine` and full `gesso.HeadlessSession` `pytest` coverage.
+
 ## 2026-12-20 — Session 016: Ship `WRK-011` (~5.75M Flow-Matching Neural Gesture Controller for `gestate` & Synths), Fix `BUG-016` & `BUG-017`, Voice Upload UI, *Revontulten Kammari* & *Varjojen Katedraali*
 
 ### Decisions
@@ -145,18 +160,3 @@
 - **Learned:** Hiding unnamed (`name == ""`) private parameter/FX nodes by default in the Provenance Graph (with a `Show hidden (N)` toggle) while offering 1-click `🏷` inline naming (`"Mikä tämä on?"`) directly on Volume, Pan, Send, Seed, and FX Rack controls gives the full power of fine-grained reactive nodes with zero visual clutter.
 - **Mistakes & mechanism:** Verified both DSP math (real sidechain ducking energy reduction `rms_first < 0.65 * rms_second` + reverb tail energy) and full HTTP API round-trips (`64 passed in 5.74s`, `node --check` OK, `gate.py` 7/7 in `17.7 ms`).
 - **Next:** Interactive browser testing of the 4-lens studio (`MixBoard` submixes, dynamic `+ Send` slots, modular `+ Add FX` + Sidechain, `Render FX` reverb tails, `Bounce Mix`); in January, begin `WRK-005` on Modal (`daw-instrument-vol`).
-
-## 2026-12-19 — Session 007: Ship Spec 006 Phase 1 (`core/` Named/Unnamed Scope + `AudioClip` Lead-In/Tail + `fx.apply` DSP + Recursive `MixBoard`)
-
-### Decisions
-
-- **DEC-010**: Unify the studio around (1) `Node.name` as pure documentation & visibility/sharing scope (`name == ""` = hidden private node with automatic orphan GC on owner delete; `name != ""` = visible shareable node, never the node's ID), (2) `AudioClip` lead-in ("etuhäntä") & tail ("häntä") geometry preserved through `fx.apply` and `track.bounce`, and (3) recursive `mix_board` (which IS itself a Channel) with unlimited dynamic channel-targeted Sends and `effective_content_hash()` staleness propagation across structural refs.
-  - **Why:** Allows every parameter (`volume`, `pan`, `send_level`, `seed`, `bpm`) and modular `fx_chain` to be a first-class DAG node without visual graph explosion, eliminates artificial "Aux vs. Bus vs. Submix vs. Mixer" type splits, preserves natural pickup fills and reverb/delay tails across clip boundaries, and catches feedback loops mechanically via `CycleError`.
-  - **Rejected:** Hardcoded mixer channel parameters and separate Aux/Bus classes (prevents sharing FX chains or gain nodes and duplicates routing logic).
-  - **Reversibility:** High (all new node kinds `fx_chain`, `mix_board` and `realization` `lead_in_sec`/`tail_sec` fields are strictly additive and backward-compatible).
-
-### Kaizen
-
-- **Learned:** Computing `effective_content_hash(node_id)` recursively over structural refs (`mix_board -> mix_channel -> unnamed Decimal gain_node`) and walking structural refs in `topological_order()` + `is_stale()` makes nested submixes and private parameter nodes trigger exact transitive staleness and topologically-ordered `recompute_all_stale()` with zero special cases.
-- **Mistakes & mechanism:** Explicitly distinguishing `Node.name` (documentation/sharing, excluded from `content_hash`) from `Node.id` (immutable reference) prevents renaming a parameter from spuriously invalidating rendered audio (`test_pos01_named_unnamed_scope_zero_stale_rename_and_private_gc`, `62 passed`).
-- **Next:** Build Spec 006 Phase 2 in `ui/`: wire the new REST endpoints (`rename`, `fx.apply`, `mix.bounce`), hide unnamed nodes by default in the Graph/Outliner (with *"Show hidden"* toggle), add inline *"Mikä tämä on? / Jaa"* naming on parameters/FX chains, dynamic auto-growing `+ Send` slots targeting any channel, and visual lead-in/tail shading on Clips in Tracks.
