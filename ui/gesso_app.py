@@ -31,7 +31,7 @@ import random
 import sys
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -286,7 +286,12 @@ class GessoStudioApp:
         self.is_playing: bool = False
         self.play_mode: str = "melody"  # "melody" | "realization"
         self.status_message: str = "Saved"
-        self.render_busy: bool = False
+        self._q_lock = threading.Lock()
+        self._queued_node_ids: list[str] = []
+        self._rendering_node_id: str | None = None
+        self._render_busy_override: bool = False
+        self._q_idle_ev = threading.Event()
+        self._q_idle_ev.set()
         self.render_status: str = "Idle"
         self._render_started_at: float = 0.0
         self._render_job_desc: str = ""
@@ -349,6 +354,7 @@ class GessoStudioApp:
                 "on_rendered": self._hook_rendered,
                 "on_mixer_live_update": self._hook_mixer_live_update,
                 "enqueue_render": self._hook_enqueue_render,
+                "enqueue_nodes": self._hook_enqueue_nodes,
                 "transport_play": lambda mode="melody": self._start_playback(mode=mode),
                 "transport_stop": self.stop_playback,
                 "view_canvas": self._switch_to_canvas,
@@ -511,6 +517,11 @@ class GessoStudioApp:
         self._ensure_selections()
 
     def _hook_node_deleted(self, node_id: str) -> None:
+        with self._q_lock:
+            if node_id in self._queued_node_ids:
+                self._queued_node_ids.remove(node_id)
+                if self._rendering_node_id is None and not self._queued_node_ids:
+                    self._q_idle_ev.set()
         deleted_focal = self.focal_node_id == node_id
         deleted_kind: str | None = None
         for k, nid in list(self.selection_by_kind.items()):
@@ -541,7 +552,75 @@ class GessoStudioApp:
             if sid in self.controller.graph:
                 self.selected_seed_node_id = sid
         self._anchor_hit = bool(res.get("cache_hit"))
-        self.render_status = "Anchored (cached)" if self._anchor_hit else "Ready"
+        self._anchor_cache_key = None
+        if res.get("queued"):
+            self.render_status = "Queued..."
+        else:
+            self.render_status = "Anchored (cached)" if self._anchor_hit else "Ready"
+
+    @property
+    def render_busy(self) -> bool:
+        """True whenever a node is actively rendering or waiting in the background FIFO queue (`SPEC-023`)."""
+        with self._q_lock:
+            return self._render_busy_override or self._rendering_node_id is not None or bool(self._queued_node_ids)
+
+    @render_busy.setter
+    def render_busy(self, val: bool) -> None:
+        with self._q_lock:
+            self._render_busy_override = bool(val)
+
+    def render_node_status(self, node_id: str) -> str | None:
+        """Return `'rendering'`, `'queued'`, or `None` for `node_id` in the live background queue."""
+        with self._q_lock:
+            if self._rendering_node_id == node_id:
+                return "rendering"
+            if node_id in self._queued_node_ids:
+                return "queued"
+            return None
+
+    def render_queue_position(self, node_id: str) -> int:
+        """Return `0` if actively rendering, `1..N` for queued position, or `-1` if not queued."""
+        with self._q_lock:
+            if self._rendering_node_id == node_id:
+                return 0
+            try:
+                return self._queued_node_ids.index(node_id) + 1
+            except ValueError:
+                return -1
+
+    def render_queue_count(self) -> int:
+        with self._q_lock:
+            return (1 if self._rendering_node_id is not None else 0) + len(self._queued_node_ids)
+
+    def wait_for_render_queue(self, timeout: float = 15.0) -> bool:
+        """Block until the background render queue is completely idle (used in deterministic tests)."""
+        return self._q_idle_ev.wait(timeout=timeout)
+
+    def _hook_enqueue_nodes(self, node_ids: Sequence[str]) -> None:
+        """Enqueue one or more stale/placeholder node IDs onto the serialized background FIFO worker."""
+        added: list[str] = []
+        with self._q_lock:
+            for raw_id in node_ids:
+                nid = str(raw_id)
+                if not nid or nid == self._rendering_node_id or nid in self._queued_node_ids:
+                    continue
+                self._queued_node_ids.append(nid)
+                added.append(nid)
+            if self._rendering_node_id is not None or self._queued_node_ids:
+                self._q_idle_ev.clear()
+            total = (1 if self._rendering_node_id is not None else 0) + len(self._queued_node_ids)
+        if not added:
+            return
+        if not self._render_job_desc:
+            g = self.controller.graph
+            first_n = g.get(added[0]) if added[0] in g else None
+            self._render_job_desc = _display_name(first_n) if first_n is not None else added[0]
+            self._render_started_at = time.monotonic()
+        self.render_status = f"Queued ({total})"
+        self._sync_shell_policy()
+        self.notebook.ctx.patch_overlay("live_render", self._build_render_overlay())
+        for nid in added:
+            self._render_queue.put({"kind": "recompute_node", "node_id": nid})
 
     def _hook_enqueue_render(
         self,
@@ -563,16 +642,10 @@ class GessoStudioApp:
         if not async_mode:
             self._execute_render_job(job, push=False)
             return
-        voice = self.controller.graph.get(voice_id) if voice_id in self.controller.graph else None
-        eng_lbl = engine_id or (str(voice.payload.get("engine_id", "auto")) if voice else "auto")
-        v_lbl = _display_name(voice) if voice else voice_id
-        self.render_busy = True
-        self._render_started_at = time.monotonic()
-        self._render_job_desc = f"{v_lbl} ({eng_lbl})"
-        self.render_status = f"Rendering {self._render_job_desc}..."
-        self._sync_shell_policy()
-        self.notebook.ctx.patch_overlay("live_render", self._build_render_overlay())
-        self._render_queue.put(job)
+        res = self.controller.prepare_render_placeholder(job)
+        self._hook_rendered(res)
+        if not res.get("cache_hit"):
+            self._hook_enqueue_nodes([str(res["node"]["id"])])
 
     def _switch_to_canvas(self) -> None:
         self._context_menu = None
@@ -710,7 +783,36 @@ class GessoStudioApp:
             self.selected_realization_id = anchored.id
             self._anchor_hit = True
         else:
-            self.selected_realization_id = None
+            # Keep pointing at a matching `pending=True` placeholder take for `(phrase, voice, seed)` (`SPEC-023`)
+            cur_rid = self.selected_realization_id
+            keep_id: str | None = None
+            if cur_rid and cur_rid in g:
+                cn = g.get(cur_rid)
+                if cn.kind == "realization" and (bool(cn.payload.get("pending")) or self.render_node_status(cur_rid) is not None):
+                    orig = cn.origin
+                    if orig is not None and hasattr(orig, "inputs"):
+                        if (
+                            orig.inputs.get("phrase") == (self.selected_phrase_id,)
+                            and orig.inputs.get("voice") == (self.selected_voice_id,)
+                        ):
+                            keep_id = cur_rid
+            if keep_id is None:
+                for cand in reversed(g.nodes(kind="realization")):
+                    if not (bool(cand.payload.get("pending")) or self.render_node_status(cand.id) is not None):
+                        continue
+                    orig = cand.origin
+                    if orig is None or not hasattr(orig, "inputs"):
+                        continue
+                    if orig.inputs.get("phrase") != (self.selected_phrase_id,) or orig.inputs.get("voice") != (self.selected_voice_id,):
+                        continue
+                    if "seed" in orig.inputs and orig.inputs["seed"] and orig.inputs["seed"][0] in g:
+                        c_seed = int(g.get(orig.inputs["seed"][0]).as_decimal())
+                    else:
+                        c_seed = int(orig.params.get("seed", 42))
+                    if c_seed == self.seed_value:
+                        keep_id = cand.id
+                        break
+            self.selected_realization_id = keep_id
             self._anchor_hit = False
         self._anchor_cache_val = (self.selected_realization_id, self._anchor_hit)
 
@@ -924,7 +1026,7 @@ class GessoStudioApp:
                 ))
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid, rebind_tags=True), 0x22C55E))
-                items.append(("↻ Recompute", format_command("node.recompute", nid), 0x0EA5E9))
+                items.append(("↻ Recompute", format_command("node.recompute", nid, **{"async": True}), 0x0EA5E9))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
             deps = self.controller.graph.downstream(nid, recursive=True)
             if deps:
@@ -957,7 +1059,7 @@ class GessoStudioApp:
             items.append(("Detect Key → #key", format_command("key.detect", nid, bind=True), 0x818CF8))
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid), 0xF59E0B))
-                items.append(("↻ Recompute", format_command("node.recompute", nid), 0x0EA5E9))
+                items.append(("↻ Recompute", format_command("node.recompute", nid, **{"async": True}), 0x0EA5E9))
             if node.is_thawed:
                 items.append(("Detach Origin", format_command("node.detach", nid), 0x818CF8))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
@@ -969,7 +1071,7 @@ class GessoStudioApp:
         else:
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid, rebind_tags=True), 0xF59E0B))
-                items.append(("↻ Recompute", format_command("node.recompute", nid), 0x0EA5E9))
+                items.append(("↻ Recompute", format_command("node.recompute", nid, **{"async": True}), 0x0EA5E9))
             if node.is_thawed:
                 items.append(("Detach Origin", format_command("node.detach", nid), 0x818CF8))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
@@ -1089,7 +1191,7 @@ class GessoStudioApp:
             if src.kind != "realization":
                 continue
             sha = str(src.payload.get("audio_sha256", ""))
-            if not self.controller.blob_store.has(sha):
+            if not sha or not self.controller.blob_store.has(sha):
                 continue
             pcm, _ = read_audio_file(self.controller.blob_store.path_for(sha), target_sr=sr)
             pcm = ensure_stereo_f32(pcm)
@@ -1200,7 +1302,7 @@ class GessoStudioApp:
                     if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
                         rn = self.controller.graph.get(self.selected_realization_id)
                         sha = str(rn.payload.get("audio_sha256", ""))
-                        if self.controller.blob_store.has(sha):
+                        if sha and self.controller.blob_store.has(sha):
                             pcm, _sr = read_audio_file(self.controller.blob_store.path_for(sha))
                             self.audio.publish_scene(channels=[{"key": "take", "audio": pcm}], start_frame=0)
                             self.audio.set_loop(0, len(pcm))
@@ -1211,7 +1313,7 @@ class GessoStudioApp:
             elif mode == "realization" and self.selected_realization_id:
                 rn = self.controller.graph.get(self.selected_realization_id)
                 sha = str(rn.payload.get("audio_sha256", ""))
-                if self.controller.blob_store.has(sha):
+                if sha and self.controller.blob_store.has(sha):
                     wav_path = self.controller.blob_store.path_for(sha)
                     pcm, _sr = read_audio_file(wav_path)
                     self.audio.publish_scene(channels=[{"key": "take", "audio": pcm}], start_frame=0)
@@ -1409,9 +1511,12 @@ class GessoStudioApp:
             fill=C.from_hex(0x38BDF8),
         )
         desc = self._render_job_desc[:14]
+        with self._q_lock:
+            q_rem = len(self._queued_node_ids)
+        q_suf = f" +{q_rem}q" if q_rem > 0 else ""
         ov.text(
             pill_x + 8.0, 16.0,
-            f"RENDERING {elapsed:.1f}s · {desc}",
+            f"RENDERING {elapsed:.1f}s · {desc}{q_suf}",
             font_size=10.0, mono=True, bold=True, color=C.from_hex(0xE9D5FF),
         )
 
@@ -1458,7 +1563,58 @@ class GessoStudioApp:
             job = self._render_queue.get()
             if job is None:
                 return
-            self._execute_render_job(job, push=True)
+            if job.get("kind") == "recompute_node":
+                self._execute_node_job(str(job["node_id"]))
+            else:
+                self._execute_render_job(job, push=True)
+
+    def _execute_node_job(self, node_id: str) -> None:
+        with self._q_lock:
+            if node_id in self._queued_node_ids:
+                self._queued_node_ids.remove(node_id)
+            self._rendering_node_id = node_id
+            self._q_idle_ev.clear()
+            rem = len(self._queued_node_ids)
+        with self.controller._lock:
+            node = self.controller.graph.get(node_id) if node_id in self.controller.graph else None
+            desc = _display_name(node) if node is not None else node_id
+        self._render_started_at = time.monotonic()
+        self._render_job_desc = desc
+        self.render_status = f"Rendering {desc}..." + (f" (+{rem} queued)" if rem else "")
+        self._sync_shell_policy()
+        self.notebook.push_overlay("live_render", self._build_render_overlay().commands)
+        self.notebook.push_update()
+
+        try:
+            res = self.controller.execute_async_recompute_node(node_id)
+            self._anchor_cache_key = None
+            if not res.get("deleted") and res.get("node"):
+                node_d = res["node"]
+                self._last_render_error = None
+                stale_note = " (edited mid-render → STALE)" if res.get("stale_after_commit") else ""
+                if self.selected_realization_id == node_id:
+                    self.render_status = "Ready" if not stale_note else "Stale (re-edited)"
+                self.notebook.push_toast(f"Ready: {node_d.get('label') or node_d['id']}{stale_note}")
+        except Exception as exc:
+            msg = f"Render failed ({desc}): {exc}"
+            self.render_status = f"Error: {str(exc)[:48]}"
+            self._last_render_error = msg
+            self.notebook.push_toast(msg)
+        finally:
+            with self._q_lock:
+                if self._rendering_node_id == node_id:
+                    self._rendering_node_id = None
+                still_busy = bool(self._queued_node_ids)
+                if not still_busy:
+                    self._q_idle_ev.set()
+            if not still_busy:
+                if self.render_status.startswith(("Rendering", "Queued")):
+                    self.render_status = "Ready"
+                self._sync_shell_policy()
+                self.notebook.push_overlay("live_render", [])
+            else:
+                self.notebook.push_overlay("live_render", self._build_render_overlay().commands)
+            self.notebook.push_update()
 
     def _execute_render_job(self, job: dict[str, Any], *, push: bool) -> None:
         try:
@@ -1482,12 +1638,12 @@ class GessoStudioApp:
             else:
                 self.notebook.ctx.toast(msg)
         finally:
-            self.render_busy = False
             self._sync_shell_policy()
-            if push:
-                self.notebook.push_overlay("live_render", [])
-            else:
-                self.notebook.ctx.patch_overlay("live_render", [])
+            if not self.render_busy:
+                if push:
+                    self.notebook.push_overlay("live_render", [])
+                else:
+                    self.notebook.ctx.patch_overlay("live_render", [])
 
     # --- Piano Roll Coordinate Mapping ---
 
@@ -2378,7 +2534,10 @@ class GessoStudioApp:
             tr = self._active_track()
             bd = self._active_mix_board()
             if tr is not None:
-                self.run_command(format_command("track.render", tr.id, mixer=bd.id if bd else None), ctx=ctx)
+                self.run_command(
+                    format_command("track.render", tr.id, mixer=bd.id if bd else None, **{"async": True}),
+                    ctx=ctx,
+                )
 
         @nb.on_click("btn_tr_zoom_out")
         def _on_tr_zoom_out(_ctx: Any) -> None:
@@ -2719,7 +2878,7 @@ class GessoStudioApp:
 
         @nb.on_click("btn_refresh_stale")
         def _on_refresh_stale(ctx: Any) -> None:
-            self.run_command("graph.refresh_stale active_only=true", ctx=ctx)
+            self.run_command("graph.refresh_stale active_only=true async=true", ctx=ctx)
 
         @nb.on_click("btn_prune_unused")
         def _on_prune_unused(ctx: Any) -> None:
@@ -2754,7 +2913,7 @@ class GessoStudioApp:
         def _on_insp_recompute(ctx: Any) -> None:
             nid = self.selected_entity_id
             if nid and nid in self.controller.graph:
-                self.run_command(format_command("node.recompute", nid), ctx=ctx)
+                self.run_command(format_command("node.recompute", nid, **{"async": True}), ctx=ctx)
 
         @nb.on_click("btn_insp_delete")
         def _on_insp_delete(ctx: Any) -> None:
@@ -3579,6 +3738,8 @@ class GessoStudioApp:
         nb.clear_widgets()
         sc = ctx.screen
         C = self.gesso.Color
+        if self.render_busy:
+            ctx.patch_overlay("live_render", self._build_render_overlay())
 
         # 1. Persistent Topbar
         sc.rounded_rect(
@@ -4360,21 +4521,28 @@ class GessoStudioApp:
             if nid not in g or cx > vw - 120.0:
                 return
             node = g.get(nid)
-            raw_lbl = f"{'ƒ ' if node.is_derived else ''}{_display_name(node)}"
+            q_st = self.render_node_status(nid)
+            q_pre = "◌ " if q_st == "rendering" else ("↻ " if q_st == "queued" else ("ƒ " if node.is_derived else ""))
+            raw_lbl = f"{q_pre}{_display_name(node)}"
             lbl = (raw_lbl[:17] + "…") if len(raw_lbl) > 18 else raw_lbl
             cw = max(68.0, min(168.0, len(lbl) * 6.8 + 18.0))
             if cx + cw > vw - 18.0:
                 return
-            fill_hex = 0x1E3A5F if active else (0x1F1A12 if node.is_derived else 0x111827)
-            bdr_hex = 0x38BDF8 if active else (0xF59E0B if node.is_derived else 0x334155)
+            if q_st == "rendering":
+                fill_hex, bdr_hex = 0x2E1065, 0xC084FC
+            elif q_st == "queued":
+                fill_hex, bdr_hex = 0x172554, 0x38BDF8
+            else:
+                fill_hex = 0x1E3A5F if active else (0x1F1A12 if node.is_derived else 0x111827)
+                bdr_hex = 0x38BDF8 if active else (0xF59E0B if node.is_derived else 0x334155)
             sc.rounded_rect(
                 cx, 53, cw, 24, corner_radius=5,
-                fill=C.from_hex(fill_hex), border_width=1.2 if active else 1.0, border_color=C.from_hex(bdr_hex),
+                fill=C.from_hex(fill_hex), border_width=1.4 if (active or q_st) else 1.0, border_color=C.from_hex(bdr_hex),
             )
             sc.text(
                 cx + 7, 59, lbl,
-                font_size=10.0, mono=True, bold=active,
-                color=C.from_hex(0xF8FAFC if active else 0xCBD5E1),
+                font_size=10.0, mono=True, bold=(active or bool(q_st)),
+                color=C.from_hex(0xE9D5FF if q_st == "rendering" else (0xBAE6FD if q_st == "queued" else (0xF8FAFC if active else 0xCBD5E1))),
             )
             sc.hit_region(f"crumb:{nid}", cx, 53, cw, 24, capture_drag=False, cursor="pointer")
             cx += cw + 5.0
@@ -4492,23 +4660,32 @@ class GessoStudioApp:
             else:
                 is_focal = node.id == self.focal_node_id
                 is_chamber = self.selection_by_kind.get(node.kind) == node.id
+                q_st = self.render_node_status(node.id)
                 stale = g.is_stale(node.id)
-                fill_hex = 0x1E3A5F if is_focal else (0x131D31 if is_chamber else 0x0B1220)
-                bdr_hex = 0x38BDF8 if is_focal else (0x334155 if is_chamber else 0x162033)
+                is_empty_ph = node.kind == "realization" and bool(node.payload.get("pending"))
+                if q_st == "rendering":
+                    fill_hex, bdr_hex = 0x2E1065, 0xC084FC
+                    prefix, pre_col = "◌", 0xC084FC
+                elif q_st == "queued":
+                    fill_hex, bdr_hex = 0x172554, 0x38BDF8
+                    prefix, pre_col = "↻", 0x38BDF8
+                else:
+                    fill_hex = 0x1E3A5F if is_focal else (0x131D31 if is_chamber else 0x0B1220)
+                    bdr_hex = 0x38BDF8 if is_focal else (0x334155 if is_chamber else 0x162033)
+                    prefix = "○" if is_empty_ph else ("!" if stale else ("ƒ" if node.is_derived else ("▸" if is_focal else ("·" if is_chamber else " "))))
+                    pre_col = 0x94A3B8 if is_empty_ph else (0xEF4444 if stale else (0xFBBF24 if node.is_derived else (0x38BDF8 if is_focal else 0x64748B)))
                 sc.rounded_rect(
                     ox + 6, ry + 1, row_w, row_h - 3, corner_radius=4,
-                    fill=C.from_hex(fill_hex), border_width=1.0 if (is_focal or is_chamber) else 0.5,
+                    fill=C.from_hex(fill_hex), border_width=1.2 if (is_focal or is_chamber or q_st) else 0.5,
                     border_color=C.from_hex(bdr_hex),
                 )
-                prefix = "!" if stale else ("ƒ" if node.is_derived else ("▸" if is_focal else ("·" if is_chamber else " ")))
-                pre_col = 0xEF4444 if stale else (0xFBBF24 if node.is_derived else (0x38BDF8 if is_focal else 0x64748B))
                 sc.text(ox + 10, ry + 5, prefix, font_size=10.0, mono=True, bold=True, color=C.from_hex(pre_col))
                 raw_n = _display_name(node)
-                shown = self._trunc(raw_n, row_w - 22.0, 10.0, mono=True, bold=is_focal)
+                shown = self._trunc(raw_n, row_w - 22.0, 10.0, mono=True, bold=(is_focal or bool(q_st)))
                 sc.text(
                     ox + 22, ry + 5, shown,
-                    font_size=10.0, mono=True, bold=is_focal,
-                    color=C.from_hex(0xF8FAFC if is_focal else 0xCBD5E1),
+                    font_size=10.0, mono=True, bold=(is_focal or bool(q_st)),
+                    color=C.from_hex(0xE9D5FF if q_st == "rendering" else (0xBAE6FD if q_st == "queued" else (0xF8FAFC if is_focal else 0xCBD5E1))),
                 )
                 sc.hit_region(f"outliner:{node.id}", ox + 6, ry + 1, row_w, row_h - 3, capture_drag=False, cursor="pointer")
             ry += row_h
@@ -4608,13 +4785,14 @@ class GessoStudioApp:
         nb.text_input("seed_input", "", value=str(self.seed_value), rect=seed_r)
         sc.hit_region(f"node:{seed_node.id}", *seed_box, capture_drag=False, cursor="pointer")
 
+        q_cnt = self.render_queue_count()
         for wid, lbl, acc, rect in [
             ("btn_roll_seed", "Rnd", 0x64748B, (vw - 212.0, 87.0, 38.0, 28.0)),
             ("btn_preview_guide", "⚡ Guide", 0x22C55E, (vw - 168.0, 87.0, 74.0, 28.0)),
             (
                 "btn_render_voice",
-                "◌ Busy..." if self.render_busy else "✦ Render",
-                0xF59E0B if self.render_busy else 0xA855F7,
+                f"✦ +Q ({q_cnt})" if q_cnt > 0 else "✦ Render",
+                0x7C3AED if q_cnt > 0 else 0xA855F7,
                 (vw - 88.0, 87.0, 76.0, 28.0),
             ),
         ]:
@@ -4885,16 +5063,29 @@ class GessoStudioApp:
             px, py, pw, ph, corner_radius=8,
             fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
         )
+        q_st = self.render_node_status(real.id)
+        q_pos = self.render_queue_position(real.id)
+        is_pending = bool(real.payload.get("pending"))
         stale = g.is_stale(real.id)
         dur_s = float(real.payload.get("duration_sec", 0.0))
         sr = int(real.payload.get("sample_rate", 48000))
         eng = str(real.payload.get("metrics", {}).get("engine_id") or "?")
         model = str(real.payload.get("metrics", {}).get("model_ref") or "—")
+        if q_st == "rendering":
+            st_lbl, st_col = "◌ RENDERING...", 0xC084FC
+        elif q_st == "queued":
+            st_lbl, st_col = f"↻ QUEUED (#{q_pos})", 0x38BDF8
+        elif is_pending:
+            st_lbl, st_col = "○ EMPTY (PENDING)", 0x94A3B8
+        elif stale:
+            st_lbl, st_col = "STALE", 0xF59E0B
+        else:
+            st_lbl, st_col = "FRESH", 0x22C55E
         sc.text(px + 18, py + 16, f"Take Inspector · {_display_name(real)}", font_size=15.0, bold=True, color=C.from_hex(0xF8FAFC))
         sc.text(
             px + 18, py + 44,
-            f"ID: {real.id} · Engine: {eng} ({model}) · {dur_s:.2f}s @ {sr} Hz · {'STALE' if stale else 'FRESH'}",
-            font_size=11.5, mono=True, color=C.from_hex(0xF59E0B if stale else 0x22C55E),
+            f"ID: {real.id} · Engine: {eng} ({model}) · {dur_s:.2f}s @ {sr} Hz · {st_lbl}",
+            font_size=11.5, mono=True, color=C.from_hex(st_col),
         )
         by = py + 78.0
         bx = px + 18.0
@@ -5387,15 +5578,27 @@ class GessoStudioApp:
             if cx0 + cw0 < grid_x or cx0 > grid_right:
                 continue
             src_id = str(cl.get("source_node_id", ""))
+            q_st = self.render_node_status(src_id) if src_id else None
+            q_pos = self.render_queue_position(src_id) if q_st == "queued" else -1
+            is_pending = src_id in g and g.get(src_id).kind == "realization" and bool(g.get(src_id).payload.get("pending"))
             stale = src_id in g and g.is_stale(src_id)
             is_sel = str(cl.get("clip_id")) == self._tr_selected_clip_id
-            col = 0xB45309 if stale else palette[idx % len(palette)]
+            if q_st == "rendering":
+                col, bdr_col = 0x6D28D9, 0xE9D5FF
+            elif q_st == "queued":
+                col, bdr_col = 0x1D4ED8, 0x7DD3FC
+            elif is_pending:
+                col, bdr_col = 0x334155, 0x94A3B8
+            elif stale:
+                col, bdr_col = 0xB45309, 0xFCD34D
+            else:
+                col, bdr_col = palette[idx % len(palette)], 0x7DD3FC
             ch0 = max(24.0, lane_h - 18.0)
             sc.rounded_rect(
                 cx0, ly + 8.0, cw0, ch0, corner_radius=6.0,
                 fill=C.from_hex(col),
-                border_width=2.0 if is_sel else 1.0,
-                border_color=C.from_hex(0xF8FAFC if is_sel else 0x7DD3FC),
+                border_width=2.0 if (is_sel or q_st) else 1.0,
+                border_color=C.from_hex(0xF8FAFC if is_sel else bdr_col),
             )
             # Peak waveform silhouette inside clip (`SPEC-018` + viewport bar culling `BUG-029`)
             if src_id in g and g.get(src_id).kind == "realization" and cw0 >= 48.0:
@@ -5427,7 +5630,16 @@ class GessoStudioApp:
                 cl_lbl = cl_lbl[: max(5, int(cw0 // 7) - 1)] + "…"
             sc.text(cx0 + 7.0, ly + 12.0, cl_lbl, font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC))
             if cw0 >= 58.0:
-                sc.text(cx0 + 7.0, ly + 26.0, f"{db:.1f}b · {cl.get('channel', '')}", font_size=9.0, mono=True, color=C.from_hex(0xE0F2FE))
+                sub_t = (
+                    "◌ RENDERING..."
+                    if q_st == "rendering"
+                    else (
+                        f"↻ QUEUED #{q_pos}"
+                        if q_st == "queued"
+                        else ("○ EMPTY" if is_pending else f"{db:.1f}b · {cl.get('channel', '')}")
+                    )
+                )
+                sc.text(cx0 + 7.0, ly + 26.0, sub_t, font_size=9.0, mono=True, color=C.from_hex(0xE0F2FE))
 
         # Draw automation blocks with sloped ramp preview & selection state (`SPEC-018`)
         for au in autos:
@@ -6381,13 +6593,14 @@ class GessoStudioApp:
         seed_r = (vw - 268.0, 87.0, 48.0, 28.0)
         nb.text_input("seed_input", "", value=str(self.seed_value), rect=seed_r)
         sc.hit_region(f"node:{seed_node.id}", *seed_box, capture_drag=False, cursor="pointer")
+        q_cnt = self.render_queue_count()
         for wid, lbl, acc, rect in [
             ("btn_roll_seed", "Rnd", 0x64748B, (vw - 212.0, 87.0, 38.0, 28.0)),
             ("btn_preview_guide", "⚡ Guide", 0x22C55E, (vw - 168.0, 87.0, 74.0, 28.0)),
             (
                 "btn_render_voice",
-                "◌ Busy..." if self.render_busy else "✦ Render",
-                0xF59E0B if self.render_busy else 0xA855F7,
+                f"✦ +Q ({q_cnt})" if q_cnt > 0 else "✦ Render",
+                0x7C3AED if q_cnt > 0 else 0xA855F7,
                 (vw - 88.0, 87.0, 76.0, 28.0),
             ),
         ]:
@@ -6462,12 +6675,24 @@ class GessoStudioApp:
             rn = self.controller.graph.get(self.selected_realization_id)
             dur_s = float(rn.payload.get("duration_sec", 0.0))
             eng_id = str(rn.payload.get("metrics", {}).get("engine_id") or rn.payload.get("engine_id", "?"))
-            stale_txt = " · STALE" if self.controller.graph.is_stale(rn.id) else ""
+            q_st = self.render_node_status(rn.id)
+            q_pos = self.render_queue_position(rn.id)
+            is_pending = bool(rn.payload.get("pending"))
+            if q_st == "rendering":
+                state_txt, bar_col = " · ◌ RENDERING...", 0xC084FC
+            elif q_st == "queued":
+                state_txt, bar_col = f" · ↻ QUEUED #{q_pos}", 0x38BDF8
+            elif is_pending:
+                state_txt, bar_col = " · ○ EMPTY", 0x94A3B8
+            elif self.controller.graph.is_stale(rn.id):
+                state_txt, bar_col = " · STALE", 0xF59E0B
+            else:
+                state_txt, bar_col = "", (0x38BDF8 if self._anchor_hit else 0xE2E8F0)
             prefix = "◆ Anchored:" if self._anchor_hit else "Take:"
             sc.text(
                 px + 12, bar_y + 9,
-                f"{prefix} {_display_name(rn)} ({eng_id}, {dur_s:.1f}s){stale_txt} · {self.render_status}",
-                font_size=11.0, mono=True, color=C.from_hex(0x38BDF8 if self._anchor_hit else 0xE2E8F0),
+                f"{prefix} {_display_name(rn)} ({eng_id}, {dur_s:.1f}s){state_txt} · {self.render_status}",
+                font_size=11.0, mono=True, color=C.from_hex(bar_col),
             )
             pt_r = (px + pw - 106.0, bar_y + 2.0, 96.0, 28.0)
             nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
@@ -6630,15 +6855,19 @@ class GessoStudioApp:
 
         card_idx_by_id: dict[str, int] = {}
         selected_card_rect: tuple[float, float, float, float] | None = None
+        queue_card_halos: list[tuple[float, float, float, float, str, int]] = []
         for col in sorted(by_col.keys()):
             for idx_in_col, n in enumerate(by_col[col]):
                 sub_col = idx_in_col // 3
                 row = idx_in_col % 3
                 x = col_x_start[col] + sub_col * 340.0
                 y = row * 255.0
+                q_st = self.render_node_status(n.id)
+                q_pos = self.render_queue_position(n.id) if q_st == "queued" else -1
+                is_pending = n.kind == "realization" and bool(n.payload.get("pending"))
                 stale = g.is_stale(n.id)
                 is_sel = n.id == self.selected_entity_id
-                status = "fault" if stale else ("frozen" if n.is_derived else "running")
+                status = "running" if q_st else ("fault" if stale else ("frozen" if n.is_derived else "running"))
                 title_txt = f"▸ {_display_name(n)}" if is_sel else _display_name(n)
                 cidx = ws.add_card(
                     n.id,
@@ -6656,7 +6885,15 @@ class GessoStudioApp:
                     ws.add_badge(cidx, "derived")
                 if n.is_thawed:
                     ws.add_badge(cidx, "thawed")
-                if stale:
+                if q_st == "rendering":
+                    ws.add_badge(cidx, "◌ RENDERING")
+                    queue_card_halos.append((x, y, 300.0, 225.0, "rendering", 0))
+                elif q_st == "queued":
+                    ws.add_badge(cidx, f"↻ QUEUED #{q_pos}")
+                    queue_card_halos.append((x, y, 300.0, 225.0, "queued", q_pos))
+                elif is_pending:
+                    ws.add_badge(cidx, "○ EMPTY")
+                elif stale:
                     ws.add_badge(cidx, "STALE")
                 tags = g.tags_for_node(n.id)
                 if tags:
@@ -6670,8 +6907,19 @@ class GessoStudioApp:
                 # World-space hit_region enables right-clicking ANY card at any zoom/pan!
                 sc.hit_region(f"card:{n.id}", x, y, 300.0, 225.0, space="world", capture_drag=False, cursor="pointer")
 
-        # Draw unmistakable world-space selection halo + tag around the active node card (`BUG-020`)
+        # Draw world-space queue/rendering halos (`SPEC-023`) + active selection halo (`BUG-020`)
         sel_ov = self.gesso.ScreenCanvas()
+        for qx, qy, qw, qh, qst, qpos in queue_card_halos:
+            is_ren = qst == "rendering"
+            h_fill = C(192, 132, 252, 34) if is_ren else C(56, 189, 248, 26)
+            h_bdr = C.from_hex(0xC084FC if is_ren else 0x38BDF8)
+            sel_ov.rounded_rect(
+                qx - 5.0, qy - 5.0, qw + 10.0, qh + 10.0,
+                corner_radius=13.0, fill=h_fill, border_width=2.5, border_color=h_bdr,
+            )
+            pill_lbl = "◌ RENDERING" if is_ren else f"↻ QUEUED #{qpos}"
+            sel_ov.rounded_rect(qx + qw - 122.0, qy - 24.0, 114.0, 20.0, corner_radius=5.0, fill=C.from_hex(0x7C3AED if is_ren else 0x0369A1))
+            sel_ov.text(qx + qw - 115.0, qy - 20.0, pill_lbl, font_size=10.5, mono=True, bold=True, color=C.from_hex(0xF8FAFC))
         if selected_card_rect is not None:
             sx, sy, sw, sh = selected_card_rect
             sel_ov.rounded_rect(
@@ -6694,17 +6942,18 @@ class GessoStudioApp:
             )
         ctx.patch_overlay("canvas_selection", sel_ov, space="world")
 
-        # Draw Derivation edges (cyan/amber) + visible structural ref edges (slate-violet)
+        # Draw Derivation edges (violet=rendering, sky=queued, amber=stale, cyan=fresh)
         for n in nodes:
             to_idx = card_idx_by_id.get(n.id)
             if to_idx is None:
                 continue
             deriv_ups = set(g.upstream(n.id, recursive=False))
+            nq = self.render_node_status(n.id)
             for up_id in deriv_ups:
                 from_idx = card_idx_by_id.get(up_id)
                 if from_idx is not None:
-                    ec = C.from_hex(0xF59E0B if g.is_stale(n.id) else 0x38BDF8)
-                    ws.add_edge(from_idx, to_idx, ec, 2.5)
+                    ec_hex = 0xC084FC if nq == "rendering" else (0x38BDF8 if nq == "queued" else (0xF59E0B if g.is_stale(n.id) else 0x38BDF8))
+                    ws.add_edge(from_idx, to_idx, C.from_hex(ec_hex), 2.5)
             for ref_id in g.upstream(n.id, recursive=False, include_structural=True):
                 if ref_id in deriv_ups:
                     continue
@@ -6732,11 +6981,23 @@ class GessoStudioApp:
                 sel_title = sel_title[:29] + "…"
             sc.text(ix + 12, iy + 34, sel_title, font_size=12.0, bold=True)
             sc.text(ix + 12, iy + 54, f"{sel.kind} · {sel.id} · #{sel.content_hash[:8]}", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+            sel_q = self.render_node_status(sel.id)
+            sel_qpos = self.render_queue_position(sel.id) if sel_q == "queued" else -1
+            mode_txt = (
+                "Status: ◌ RENDERING..."
+                if sel_q == "rendering"
+                else (
+                    f"Status: ↻ QUEUED (#{sel_qpos})"
+                    if sel_q == "queued"
+                    else f"Mode: {'mutable' if sel.is_editable else 'derived (immutable)'}"
+                )
+            )
+            mode_col = 0xC084FC if sel_q == "rendering" else (0x38BDF8 if sel_q == "queued" else (0x22C55E if sel.is_editable else 0xF59E0B))
             sc.text(
                 ix + 12, iy + 72,
-                f"Mode: {'mutable' if sel.is_editable else 'derived (immutable)'}",
+                mode_txt,
                 font_size=10.5, mono=True,
-                color=C.from_hex(0x22C55E if sel.is_editable else 0xF59E0B),
+                color=C.from_hex(mode_col),
             )
             tags = g.tags_for_node(sel.id)
             sc.text(

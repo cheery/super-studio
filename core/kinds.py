@@ -244,7 +244,10 @@ def _normalize_sends_field(raw_sends: Any, *, kind_name: str) -> list[dict[str, 
 
 def _normalize_realization(payload: Any) -> dict[str, Any]:
     d = _require_dict("realization", payload)
-    audio_sha256 = _require_str("realization", "audio_sha256", d.get("audio_sha256", ""), allow_empty=False)
+    pending = bool(d.get("pending", False))
+    audio_sha256 = _require_str(
+        "realization", "audio_sha256", d.get("audio_sha256", ""), allow_empty=pending
+    )
     sample_rate = d.get("sample_rate", 48000)
     if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
         raise PayloadValidationError(f"`realization.sample_rate` must be positive int, got {sample_rate!r}")
@@ -270,7 +273,7 @@ def _normalize_realization(payload: Any) -> dict[str, Any]:
     metrics = d.get("metrics", {})
     if not isinstance(metrics, dict):
         raise PayloadValidationError("`realization.metrics` must be a dict")
-    return {
+    out: dict[str, Any] = {
         "audio_sha256": audio_sha256,
         "sample_rate": sample_rate,
         "duration_sec": duration_sec,
@@ -280,6 +283,9 @@ def _normalize_realization(payload: Any) -> dict[str, Any]:
         "section_name": section_name,
         "metrics": normalize_json_value(metrics),
     }
+    if pending:
+        out["pending"] = True
+    return out
 
 
 def _slug_channel_key(text: str) -> str:

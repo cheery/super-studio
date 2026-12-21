@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-014` Gestate WASM Synth Cartridges & `WRK-015` Step Sequencer both complete!)*
+*(Queue open — `WRK-025` Non-Blocking Render & Recompute Queue + Empty Take Placeholders complete!)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -21,6 +21,11 @@
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ## Done
+
+### WRK-025: Non-Blocking Render & Recompute Queue, Queued/Rendering Node States & Empty Take Placeholders (`SPEC-023`)
+- **Because:** Long-running audio renders and `↻ Recompute` / `Refresh Stale` / `Track Render` operations previously froze the UI thread (or held `StudioApp._lock` across 5–25 s GPU inference), new takes had no node in the DAG until completion, and queued/rendering stale nodes had no visual queue indicator.
+- **Spec:** `specs/023-nonblocking-render-queue-and-placeholders.md`
+- **Postcondition:** Shipped `pending=True` empty `realization` placeholders (`audio_sha256=""`, treated as `is_stale() == True` until filled) and snapshot-hash `recompute_stale(..., record_undo=False)` in `core/{kinds,graph}.py`; 3-phase lock-free `prepare_realization_placeholder`, `prepare_arrangement_placeholder`, `snapshot_async_recompute`, `execute_async_job`, and `commit_async_job` in `engine/runner.py` + `ui/server.py`; `async=true` queueing across `render.run`, `node.recompute`, `graph.refresh_stale`, and `track.render` in `ui/commands.py`; and thread-safe FIFO queue tracking + sky-blue `↻ QUEUED` / violet `◌ RENDERING` / `○ EMPTY` visuals across Outliner, Track Clips, Revolver/Breadcrumbs, Take Inspector, Phrase Take Bar, Local Lineage/Canvas, and Topbar (`+Nq`) in `ui/gesso_app.py`; verified `tests/test_render_queue.py` (all 4 `SPEC-023` POS/NEG examples including lock-free concurrent UI edits, mid-render upstream edit staleness, and safe deletion while queued/rendering), visual PNG inspection of `queued_and_rendering_track.png` & `queued_and_rendering_lineage.png`, full `pytest` suite, and `tools/gate.py` 7/7 green.
 
 ### WRK-015: Composer Step Sequencer View over Canonical `phrase` Notes (`SPEC-022`)
 - **Because:** Programming drum grooves (for `gestate_drums_v1` and future neural drums) and rhythmic melodic ostinatos on a vertical chromatic Piano Roll was slower than a 16-step pad matrix with velocity dynamics.

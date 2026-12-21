@@ -983,6 +983,180 @@ class StudioApp:
                 "state": self.get_state(),
             }
 
+    def prepare_render_placeholder(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Phase 1 for async `render.run`: validate & return cache hit or empty `pending=True` placeholder (`SPEC-023`)."""
+        with self._lock:
+            phrase_id = str(body["phrase_id"])
+            voice_id = str(body["voice_id"])
+            seed_node_id = body.get("seed_node_id")
+            if seed_node_id is not None and str(seed_node_id) in self.graph:
+                s_existing = self.graph.get(str(seed_node_id))
+                seed_val = int(s_existing.as_decimal()) if s_existing.kind == "decimal" else int(body.get("seed", 42))
+            else:
+                seed_val = int(body.get("seed", 42))
+            created_seed_id: str | None = None
+
+            # Ship-anchor fast-path BEFORE allocating any new seed node!
+            anchored = self.runner.find_anchored_realization(
+                self.graph,
+                phrase_id,
+                voice_id,
+                seed=seed_val,
+                engine_id=body.get("engine_id"),
+                bpm_node_id=body.get("bpm_node_id"),
+                key_node_id=body.get("key_node_id"),
+                song_map_id=body.get("song_map_id"),
+                lyrics_node_id=body.get("lyrics_node_id"),
+                prefix_realization_id=body.get("prefix_realization_id"),
+                section_name=str(body.get("section_name", "")),
+                params=body.get("params"),
+                sample_rate=int(body.get("sample_rate", 48000)),
+            )
+            if anchored is not None:
+                return {
+                    "node": self._serialize_node(anchored),
+                    "audio_url": f"/api/audio/{anchored.payload['audio_sha256']}.wav",
+                    "cache_hit": True,
+                    "queued": False,
+                    "warnings": [],
+                }
+
+            if seed_node_id is None:
+                for n in self.graph.nodes(kind="realization"):
+                    if not n.is_derived or n.origin is None or not hasattr(n.origin, "inputs"):
+                        continue
+                    inps = n.origin.inputs
+                    if inps.get("phrase") == (phrase_id,) and inps.get("voice") == (voice_id,) and "seed" in inps:
+                        cand_sid = inps["seed"][0]
+                        cand_s = self.graph.get(cand_sid)
+                        if (
+                            cand_s.kind == "decimal"
+                            and int(cand_s.as_decimal()) == seed_val
+                            and len(self.graph.downstream(cand_sid, recursive=False)) <= 1
+                        ):
+                            seed_node_id = cand_sid
+                            break
+                if seed_node_id is None:
+                    s_node = self.graph.create_node(
+                        "decimal",
+                        {"value": Decimal(str(seed_val)), "unit": "seed"},
+                        name="",
+                        label=f"Seed ({seed_val})",
+                    )
+                    seed_node_id = s_node.id
+                    created_seed_id = s_node.id
+
+            try:
+                node, cache_hit = self.runner.prepare_realization_placeholder(
+                    self.graph,
+                    phrase_id,
+                    voice_id,
+                    bpm_node_id=body.get("bpm_node_id"),
+                    key_node_id=body.get("key_node_id"),
+                    song_map_id=body.get("song_map_id"),
+                    lyrics_node_id=body.get("lyrics_node_id"),
+                    seed_node_id=seed_node_id,
+                    prefix_realization_id=body.get("prefix_realization_id"),
+                    section_name=str(body.get("section_name", "")),
+                    seed=seed_val,
+                    params=body.get("params"),
+                    engine_id=body.get("engine_id"),
+                    sample_rate=int(body.get("sample_rate", 48000)),
+                    name=str(body.get("name", "")),
+                    label=str(body.get("label", "")),
+                )
+            except Exception:
+                if created_seed_id and created_seed_id in self.graph and not self.graph.downstream(created_seed_id, recursive=False):
+                    self.graph.delete_node(created_seed_id)
+                raise
+            if cache_hit and created_seed_id and created_seed_id in self.graph and not self.graph.downstream(created_seed_id, recursive=False):
+                self.graph.delete_node(created_seed_id)
+            if not cache_hit:
+                self._save()
+            sha = str(node.payload.get("audio_sha256", ""))
+            return {
+                "node": self._serialize_node(node),
+                "audio_url": f"/api/audio/{sha}.wav" if sha else "",
+                "cache_hit": cache_hit,
+                "queued": not cache_hit,
+                "warnings": [],
+            }
+
+    def prepare_arrangement_placeholder(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Phase 1 for async `track.render`: return cache hit or empty `pending=True` placeholder (`SPEC-023`)."""
+        with self._lock:
+            track_id = str(body["track_id"])
+            mixer_id = body.get("mixer_id")
+            if mixer_id is None:
+                master_node = self.graph.get_tag_node("project.master")
+                mixer_id = master_node.id if master_node is not None and master_node.kind == "mix_board" else None
+            node, cache_hit = self.runner.prepare_arrangement_placeholder(
+                self.graph,
+                track_id,
+                str(mixer_id) if mixer_id else None,
+                bpm_node_id=body.get("bpm_node_id"),
+                sample_rate=int(body.get("sample_rate", 48000)),
+                name=str(body.get("name", "")),
+                label=str(body.get("label", "")),
+            )
+            if not cache_hit:
+                self._save()
+            sha = str(node.payload.get("audio_sha256", ""))
+            return {
+                "node": self._serialize_node(node),
+                "audio_url": f"/api/audio/{sha}.wav" if sha else "",
+                "cache_hit": cache_hit,
+                "queued": not cache_hit,
+                "warnings": [],
+            }
+
+    def plan_stale_recompute(self, *, node_id: str | None = None, active_only: bool = False) -> list[str]:
+        """Return topological list of stale derived node IDs to queue (`SPEC-023`)."""
+        with self._lock:
+            return list(self.runner.plan_stale_recompute_ids(self.graph, node_id=node_id, active_only=active_only))
+
+    def execute_async_recompute_node(self, node_id: str) -> dict[str, Any]:
+        """Lock-free 3-phase recompute for one node: snapshot (<2ms) -> compute (no lock!) -> commit (<1ms)."""
+        with self._lock:
+            job, did_inline, inline_warns = self.runner.snapshot_async_recompute(self.graph, node_id)
+            if job is None:
+                if did_inline:
+                    self._save()
+                node_d = self._serialize_node(self.graph.get(node_id)) if node_id in self.graph else None
+                return {
+                    "node_id": node_id,
+                    "node": node_d,
+                    "refreshed": did_inline,
+                    "warnings": list(inline_warns),
+                    "deleted": node_d is None,
+                    "stale_after_commit": self.graph.is_stale(node_id) if node_id in self.graph else False,
+                }
+
+        # Phase 2: HEAVY AUDIO/DSP COMPUTE RUNS COMPLETELY OUTSIDE `self._lock`!
+        payload, warns = self.runner.execute_async_job(job)
+
+        # Phase 3: Commit in-place with exact snapshotted provenance hashes
+        with self._lock:
+            committed = self.runner.commit_async_job(self.graph, job, payload)
+            if committed is None:
+                return {
+                    "node_id": node_id,
+                    "node": None,
+                    "refreshed": False,
+                    "warnings": list(warns),
+                    "deleted": True,
+                    "stale_after_commit": False,
+                }
+            self._save()
+            return {
+                "node_id": node_id,
+                "node": self._serialize_node(committed),
+                "refreshed": True,
+                "warnings": list(warns),
+                "deleted": False,
+                "stale_after_commit": self.graph.is_stale(committed.id),
+            }
+
     def command_create_voice(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Create a new Super-Instrument `voice` node paired with its private `text` caption node."""
         with self._lock:

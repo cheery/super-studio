@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -51,6 +51,17 @@ class RecomputeReport:
 
     refreshed_ids: tuple[str, ...]
     warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PreparedAsyncJob:
+    """Immutable lock-free compute job snapshotted from `ProvenanceGraph` (`SPEC-023`)."""
+
+    node_id: str
+    command: str
+    recipe_hash: str
+    invocation_hash: str
+    work_fn: Callable[[], tuple[dict[str, Any], tuple[str, ...]]]
 
 
 class StudioRunner:
@@ -1216,7 +1227,10 @@ class StudioRunner:
         prepared: list[tuple[float, float, float, np.ndarray]] = []
         for ev in events:
             r_node = graph.get(str(ev["realization_id"]))
-            audio, _ = self.blob_store.get_audio(str(r_node.payload["audio_sha256"]), target_sr=sample_rate)
+            sha = str(r_node.payload.get("audio_sha256", ""))
+            if not sha or not self.blob_store.has(sha):
+                continue
+            audio, _ = self.blob_store.get_audio(sha, target_sr=sample_rate)
             clip_lead_in = float(Decimal(r_node.payload.get("lead_in_sec", "0")))
             clip_tail = float(Decimal(r_node.payload.get("tail_sec", "0")))
             trim_start_s = float(ev.get("trim_start_sec", 0.0))
@@ -1479,7 +1493,10 @@ class StudioRunner:
                 seen_real.add(rid)
                 unique_real_ids.append(rid)
 
-            audio, _ = self.blob_store.get_audio(str(r_node.payload["audio_sha256"]), target_sr=sample_rate)
+            sha = str(r_node.payload.get("audio_sha256", ""))
+            if not sha or not self.blob_store.has(sha):
+                continue
+            audio, _ = self.blob_store.get_audio(sha, target_sr=sample_rate)
             clip_lead_in = float(Decimal(r_node.payload.get("lead_in_sec", "0")))
             clip_tail = float(Decimal(r_node.payload.get("tail_sec", "0")))
             trim_start_s = float(Decimal(clip.get("trim_start_sec", "0")))
@@ -2442,3 +2459,380 @@ class StudioRunner:
                 refreshed.append(nid)
                 warnings.extend(warns)
         return RecomputeReport(refreshed_ids=tuple(refreshed), warnings=tuple(warnings))
+
+    # ------------------------------------------------------------------
+    # Non-Blocking Async Placeholders & Lock-Free 3-Phase Recompute (`SPEC-023`)
+    # ------------------------------------------------------------------
+
+    def plan_stale_recompute_ids(
+        self,
+        graph: ProvenanceGraph,
+        *,
+        node_id: str | None = None,
+        active_only: bool = False,
+    ) -> tuple[str, ...]:
+        """Return topological list of stale derived node IDs to queue without executing them."""
+        if node_id is not None:
+            node = graph.get(node_id)
+            if not isinstance(node.origin, Derivation):
+                raise ValueError(f"Node `{node_id}` is not a derived node")
+            if not graph.is_stale(node_id):
+                return ()
+            stale_deps = [
+                uid
+                for uid in graph.upstream(node_id, recursive=True, include_structural=True)
+                if graph.is_stale(uid)
+            ]
+            return tuple(graph.topological_order([*stale_deps, node_id]))
+        stale = list(graph.stale_nodes())
+        if active_only:
+            in_use = self.compute_in_use_ids(graph)
+            stale = [nid for nid in stale if nid in in_use]
+        if not stale:
+            return ()
+        return tuple(graph.topological_order(stale))
+
+    def prepare_realization_placeholder(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        voice_id: str,
+        *,
+        bpm_node_id: str | None = None,
+        key_node_id: str | None = None,
+        song_map_id: str | None = None,
+        lyrics_node_id: str | None = None,
+        seed_node_id: str | None = None,
+        prefix_realization_id: str | None = None,
+        section_name: str = "",
+        seed: int = 42,
+        params: Mapping[str, Any] | None = None,
+        engine_id: str | None = None,
+        sample_rate: int = 48000,
+        node_id: str | None = None,
+        name: str = "",
+        label: str = "",
+    ) -> tuple[Node, bool]:
+        """Validate recipe, check cache/anchor, or immediately create an empty `pending=True` placeholder take.
+
+        Returns `(node, cache_hit)`. When `cache_hit` is False, `node` is a canonical `realization`
+        node in `graph` ready to be filled lock-free by `snapshot_async_recompute` / `execute_async_job`.
+        """
+        phrase = graph.get(phrase_id)
+        voice = graph.get(voice_id)
+        if phrase.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{phrase.kind}`")
+        if voice.kind != "voice":
+            raise TypeError(f"Expected `voice` node, got `{voice.kind}`")
+
+        bpm, _key, ctx_inputs = self._resolve_bpm_and_key(
+            graph, bpm_node_id=bpm_node_id, key_node_id=key_node_id, song_map_id=song_map_id
+        )
+        inputs: dict[str, str] = {"phrase": phrase.id, "voice": voice.id, **ctx_inputs}
+        if lyrics_node_id is not None:
+            inputs["lyrics"] = graph.get(lyrics_node_id).id
+        resolved_seed = int(seed)
+        if seed_node_id is not None:
+            s_node = graph.get(seed_node_id)
+            if s_node.kind != "decimal":
+                raise TypeError(f"seed_node_id must point to a `decimal` node, got `{s_node.kind}`")
+            inputs["seed"] = s_node.id
+            resolved_seed = int(s_node.as_decimal())
+        if prefix_realization_id is not None:
+            pref_node = graph.get(prefix_realization_id)
+            if pref_node.kind != "realization":
+                raise TypeError(f"prefix_realization_id must point to `realization`, got `{pref_node.kind}`")
+            inputs["prefix"] = pref_node.id
+
+        lyrics_text = self._extract_canonical_lyrics(graph, phrase, lyrics_node_id)
+        voice_role = str(voice.payload["role"])
+        if voice_role == "vocal" and not lyrics_text:
+            raise EmptyLyricsError(
+                f"Vocal voice `{voice.payload['name']}` requires canonical lyrics on phrase `{phrase.id}` "
+                "or an upstream `text` node in `lyrics_node_id`."
+            )
+
+        target_engine_id = engine_id or str(voice.payload.get("engine_id", "acestep"))
+        engine = self.get_engine(target_engine_id)
+        command = f"audio.render.{engine.engine_id}"
+        merged_params = dict(voice.payload.get("default_params") or {})
+        if params:
+            merged_params.update(params)
+        recipe_params: dict[str, Any] = {
+            "section_name": section_name,
+            "sample_rate": int(sample_rate),
+            "params": merged_params,
+        }
+        if seed_node_id is None:
+            recipe_params["seed"] = resolved_seed
+
+        existing = graph.find_derived(command, inputs, output_key="audio", params=recipe_params)
+        if existing is not None:
+            sha = str(existing.payload.get("audio_sha256", ""))
+            if sha and not existing.payload.get("pending") and self.blob_store.has(sha):
+                return existing, True
+            return existing, False
+
+        anchored = self.find_anchored_realization(
+            graph,
+            phrase.id,
+            voice.id,
+            seed=resolved_seed,
+            engine_id=target_engine_id,
+            bpm_node_id=bpm_node_id,
+            key_node_id=key_node_id,
+            song_map_id=song_map_id,
+            lyrics_node_id=lyrics_node_id,
+            prefix_realization_id=prefix_realization_id,
+            section_name=section_name,
+            params=params,
+            sample_rate=sample_rate,
+        )
+        if anchored is not None:
+            return anchored, True
+
+        est_dur = round(max(0.5, float(Decimal(phrase.payload["length_bars"])) * 4.0 * 60.0 / max(1.0, bpm)), 4)
+        placeholder_payload = {
+            "audio_sha256": "",
+            "pending": True,
+            "sample_rate": int(sample_rate),
+            "duration_sec": Decimal(str(est_dur)),
+            "section_name": section_name,
+            "metrics": {
+                "status": "queued",
+                "engine_id": engine.engine_id,
+                "model_ref": str(voice.payload.get("model_ref", "")),
+            },
+        }
+        default_lbl = label or f"{voice.payload['name']} ({phrase.payload['name']})"
+        node = graph.derive(
+            command,
+            inputs=inputs,
+            kind="realization",
+            payload=placeholder_payload,
+            output_key="audio",
+            params=recipe_params,
+            node_id=node_id,
+            name=name,
+            label=default_lbl,
+        )
+        return node, False
+
+    def prepare_arrangement_placeholder(
+        self,
+        graph: ProvenanceGraph,
+        track_id: str,
+        mixer_id: str | None = None,
+        *,
+        bpm_node_id: str | None = None,
+        sample_rate: int = 48000,
+        node_id: str | None = None,
+        name: str = "",
+        label: str = "",
+    ) -> tuple[Node, bool]:
+        """Validate Track×Mixer arrangement render or immediately create an empty `pending=True` placeholder."""
+        track = graph.get(track_id)
+        if track.kind != "track":
+            raise TypeError(f"Expected `track` node, got `{track.kind}` ({track_id})")
+        mixer_node = graph.get(mixer_id) if mixer_id is not None else None
+        if mixer_node is not None and mixer_node.kind != "mix_board":
+            raise TypeError(f"Expected `mix_board` node, got `{mixer_node.kind}` ({mixer_id})")
+
+        bpm, _key, ctx_inputs = self._resolve_bpm_and_key(
+            graph, bpm_node_id=bpm_node_id, key_node_id=None, song_map_id=None
+        )
+        inputs: dict[str, str] = {"track": track.id}
+        if mixer_node is not None:
+            inputs["mixer"] = mixer_node.id
+        if "bpm" in ctx_inputs:
+            inputs["bpm"] = ctx_inputs["bpm"]
+
+        command = "arrangement.render"
+        recipe_params = {"sample_rate": int(sample_rate)}
+        existing = graph.find_derived(command, inputs, output_key="audio", params=recipe_params)
+        if existing is not None:
+            sha = str(existing.payload.get("audio_sha256", ""))
+            if sha and not existing.payload.get("pending") and self.blob_store.has(sha):
+                return existing, True
+            return existing, False
+
+        mixer_label = mixer_node.payload["name"] if mixer_node else "Dry"
+        est_dur = round(max(1.0, float(Decimal(track.payload.get("length_bars", "8"))) * 4.0 * 60.0 / max(1.0, bpm)), 4)
+        placeholder_payload = {
+            "audio_sha256": "",
+            "pending": True,
+            "sample_rate": int(sample_rate),
+            "duration_sec": Decimal(str(est_dur)),
+            "section_name": f"{track.payload['name']} × {mixer_label}",
+            "metrics": {
+                "status": "queued",
+                "engine_id": "arrangement_render",
+                "model_ref": mixer_label,
+            },
+        }
+        node = graph.derive(
+            command,
+            inputs=inputs,
+            kind="realization",
+            payload=placeholder_payload,
+            output_key="audio",
+            params=recipe_params,
+            node_id=node_id,
+            name=name,
+            label=label or f"{track.payload['name']} × {mixer_label}",
+        )
+        return node, False
+
+    def snapshot_async_recompute(
+        self,
+        graph: ProvenanceGraph,
+        node_id: str,
+    ) -> tuple[PreparedAsyncJob | None, bool, tuple[str, ...]]:
+        """Phase 1 (under lock, `< 2 ms`): prepare a lock-free `PreparedAsyncJob` for slow audio commands,
+        or execute fast pure-CPU derivations (`decimal.transform`, `phrase.*`, `key.detect`) inline.
+
+        Returns `(prepared_job_or_none, did_inline_refresh, inline_warnings)`.
+        """
+        if node_id not in graph:
+            return None, False, ()
+        node = graph.get(node_id)
+        if not isinstance(node.origin, Derivation):
+            raise ValueError(f"Node `{node_id}` is not a derived node and cannot be recomputed")
+        if not graph.is_stale(node_id):
+            return None, False, ()
+
+        orig = node.origin
+        rec_hash, inv_hash = graph.snapshot_derivation_hashes(node_id)
+
+        if orig.command.startswith("audio.render."):
+            engine_id = orig.command[len("audio.render.") :]
+            engine = self.get_engine(engine_id)
+            phrase = graph.get(orig.inputs["phrase"][0])
+            voice = graph.get(orig.inputs["voice"][0])
+            bpm_id = orig.inputs["bpm"][0] if "bpm" in orig.inputs else None
+            key_id = orig.inputs["key"][0] if "key" in orig.inputs else None
+            sm_id = orig.inputs["song_map"][0] if "song_map" in orig.inputs else None
+            lyrics_id = orig.inputs["lyrics"][0] if "lyrics" in orig.inputs else None
+            prefix_id = orig.inputs["prefix"][0] if "prefix" in orig.inputs else None
+
+            bpm, key, _ = self._resolve_bpm_and_key(graph, bpm_node_id=bpm_id, key_node_id=key_id, song_map_id=sm_id)
+            lyrics_text = self._extract_canonical_lyrics(graph, phrase, lyrics_id)
+            voice_role = str(voice.payload["role"])
+            if voice_role == "vocal" and not lyrics_text:
+                raise EmptyLyricsError(
+                    f"Cannot recompute vocal realization `{node_id}`: upstream phrase/lyrics are empty."
+                )
+
+            ref_path = self._resolve_timbre_ref_path(graph, voice)
+            prefix_path: Path | None = None
+            if prefix_id is not None:
+                pref_node = graph.get(prefix_id)
+                pref_sha = str(pref_node.payload.get("audio_sha256", ""))
+                if pref_sha and self.blob_store.has(pref_sha):
+                    prefix_path = self.blob_store.path_for(pref_sha)
+
+            seed = int(graph.get(orig.inputs["seed"][0]).as_decimal()) if "seed" in orig.inputs else int(orig.params.get("seed", 42))
+            section_name = str(orig.params.get("section_name", ""))
+            sample_rate = int(orig.params.get("sample_rate", 48000))
+            render_params = dict(orig.params.get("params") or {})
+
+            req = RenderRequest(
+                phrase_notes=tuple(phrase.payload["notes"]),
+                length_bars=float(Decimal(phrase.payload["length_bars"])),
+                bpm=bpm,
+                key=key,
+                voice_name=str(voice.payload["name"]),
+                voice_role=voice_role,
+                caption=self._resolve_voice_caption(graph, voice),
+                model_ref=str(voice.payload.get("model_ref", "")),
+                lyrics_text=lyrics_text,
+                language=str(phrase.payload.get("language", "fi")),
+                section_name=section_name,
+                seed=seed,
+                sample_rate=sample_rate,
+                params=render_params,
+                reference_audio_path=ref_path,
+                prefix_audio_path=prefix_path,
+            )
+
+            def _work_render() -> tuple[dict[str, Any], tuple[str, ...]]:
+                res = engine.render(req)
+                sha, _ = self.blob_store.put_audio(res.audio, res.sample_rate)
+                payload = {
+                    "audio_sha256": sha,
+                    "sample_rate": res.sample_rate,
+                    "duration_sec": Decimal(str(res.duration_sec)),
+                    "section_name": section_name,
+                    "metrics": {
+                        **res.metrics,
+                        "engine_id": res.engine_id,
+                        "model_ref": res.model_ref,
+                        "warnings": list(res.warnings),
+                    },
+                }
+                return payload, tuple(res.warnings)
+
+            return PreparedAsyncJob(node_id, orig.command, rec_hash, inv_hash, _work_render), False, ()
+
+        if orig.command == "voice.synthesize_ref":
+            params_copy = dict(orig.params)
+            sec_name = str(node.name or node.payload.get("section_name", "Designed Voice"))
+
+            def _work_voice() -> tuple[dict[str, Any], tuple[str, ...]]:
+                audio, sr, metrics = synthesize_voice_sample(params_copy)
+                sha, _ = self.blob_store.put_audio(audio, sr)
+                dur_sec = round(float(len(audio)) / float(sr), 4)
+                payload = {
+                    "audio_sha256": sha,
+                    "sample_rate": sr,
+                    "duration_sec": Decimal(str(dur_sec)),
+                    "section_name": sec_name,
+                    "metrics": {**metrics, "engine_id": "voice_designer"},
+                }
+                return payload, ()
+
+            return PreparedAsyncJob(node_id, orig.command, rec_hash, inv_hash, _work_voice), False, ()
+
+        if orig.command in ("arrangement.render", "track.bounce", "fx.apply", "mix.bounce"):
+            # Snapshot an isolated pure-Python graph copy so DSP synthesis runs 100% lock-free!
+            snap = ProvenanceGraph.from_dict(graph.to_dict())
+
+            def _work_dsp() -> tuple[dict[str, Any], tuple[str, ...]]:
+                did, warns = self._recompute_single_stale(snap, node_id)
+                if not did or node_id not in snap:
+                    return dict(node.payload), warns
+                return snap.get(node_id).payload_copy(), warns
+
+            return PreparedAsyncJob(node_id, orig.command, rec_hash, inv_hash, _work_dsp), False, ()
+
+        # Fast pure-CPU derivations (`decimal.transform`, `phrase.*`, `key.detect`) execute inline (< 1 ms)
+        did, warns = self._recompute_single_stale(graph, node_id)
+        return None, did, warns
+
+    @staticmethod
+    def execute_async_job(job: PreparedAsyncJob) -> tuple[dict[str, Any], tuple[str, ...]]:
+        """Phase 2 (OUTSIDE graph lock): execute heavy audio/DSP computation."""
+        return job.work_fn()
+
+    @staticmethod
+    def commit_async_job(
+        graph: ProvenanceGraph,
+        job: PreparedAsyncJob,
+        payload: Mapping[str, Any],
+    ) -> Node | None:
+        """Phase 3 (under lock, `< 1 ms`): commit filled payload with exact snapshot provenance.
+
+        Returns the refreshed `Node`, or `None` if the node was deleted while rendering.
+        """
+        if job.node_id not in graph:
+            return None
+        existing = graph.get(job.node_id)
+        if not isinstance(existing.origin, Derivation):
+            return None
+        return graph.recompute_stale(
+            job.node_id,
+            payload,
+            recipe_hash=job.recipe_hash,
+            invocation_hash=job.invocation_hash,
+            record_undo=False,
+        )

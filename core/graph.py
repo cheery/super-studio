@@ -934,10 +934,33 @@ class ProvenanceGraph:
             label=src.label if label is None else label,
         )
 
-    def recompute_stale(self, node_id: str, new_payload: Any) -> Node:
+    def snapshot_derivation_hashes(self, node_id: str) -> tuple[str, str]:
+        """Return `(recipe_hash, invocation_hash)` computed from current upstream hashes (`SPEC-023`)."""
+        existing = self.get(node_id)
+        if not isinstance(existing.origin, Derivation):
+            raise ValueError(f"Node `{node_id}` is not a derived node")
+        resolved_hashes = self._resolve_input_hashes(existing.origin.inputs)
+        new_inv = compute_invocation_hash(existing.origin.command, resolved_hashes, existing.origin.params)
+        new_rec = compute_recipe_hash(
+            existing.origin.command, resolved_hashes, existing.origin.output_key, existing.origin.params
+        )
+        return new_rec, new_inv
+
+    def recompute_stale(
+        self,
+        node_id: str,
+        new_payload: Any,
+        *,
+        recipe_hash: str | None = None,
+        invocation_hash: str | None = None,
+        record_undo: bool = True,
+    ) -> Node:
         """Re-materialize a stale derived node in place with updated upstream hashes.
 
         Idempotent no-op if the node is not stale. Raises `ValueError` if not a derived node.
+        When `recipe_hash` and `invocation_hash` are provided (e.g., from an async pre-compute
+        snapshot in `SPEC-023`), those exact hashes are recorded so concurrent upstream edits
+        during background compute preserve accurate staleness.
         """
         existing = self.get(node_id)
         if not isinstance(existing.origin, Derivation):
@@ -946,11 +969,11 @@ class ProvenanceGraph:
             return existing
         norm_payload = self._registry.validate_and_normalize(existing.kind, new_payload)
         self._validate_vocal_lyrics_contract(existing.kind, existing.origin.inputs)
-        resolved_hashes = self._resolve_input_hashes(existing.origin.inputs)
-        new_inv = compute_invocation_hash(existing.origin.command, resolved_hashes, existing.origin.params)
-        new_rec = compute_recipe_hash(
-            existing.origin.command, resolved_hashes, existing.origin.output_key, existing.origin.params
-        )
+        if recipe_hash is not None and invocation_hash is not None:
+            new_rec = str(recipe_hash)
+            new_inv = str(invocation_hash)
+        else:
+            new_rec, new_inv = self.snapshot_derivation_hashes(node_id)
         refreshed = Node(
             id=existing.id,
             kind=existing.kind,
@@ -968,7 +991,10 @@ class ProvenanceGraph:
             label=existing.label,
             metadata=deepcopy(existing.metadata),
         )
-        self._push_undo()
+        if record_undo:
+            self._push_undo()
+        else:
+            self._invalidate_caches()
         self._nodes[node_id] = refreshed
         return refreshed
 
@@ -1077,6 +1103,10 @@ class ProvenanceGraph:
                 memo[nid] = True
                 return True
             if isinstance(cur.origin, Derivation):
+                if cur.kind == "realization" and bool(cur.payload.get("pending", False)):
+                    memo[nid] = True
+                    self._stale_cache[nid] = True
+                    return True
                 for up_id in cur.origin.input_node_ids():
                     if up_id not in self._nodes or _has_stale(up_id):
                         memo[nid] = True

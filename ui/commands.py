@@ -435,8 +435,15 @@ class CommandBus:
 
         if v == "node.recompute":
             if len(args) < 1:
-                raise ValueError("Usage: node.recompute <id>")
+                raise ValueError("Usage: node.recompute <id> [async=true]")
             nid = self._resolve_node_ref(args[0])
+            async_m = _as_bool(kw.get("async"), False)
+            if async_m and "enqueue_nodes" in self.view_hooks:
+                q_ids = c.plan_stale_recompute(node_id=nid)
+                if not q_ids:
+                    return f"{nid} is already fresh", {"queued_ids": [], "queued": False}, False, format_command("node.recompute", nid)
+                self._call_hook("enqueue_nodes", q_ids)
+                return f"Queued recompute ({len(q_ids)} node(s))", {"queued_ids": q_ids, "queued": True}, False, format_command("node.recompute", nid)
             res = c.recompute_node(nid)
             return f"Recomputed {len(res['refreshed_ids'])} node(s)", res, True, format_command("node.recompute", nid)
 
@@ -1436,9 +1443,18 @@ class CommandBus:
 
         if v == "track.render":
             if len(args) < 1:
-                raise ValueError("Usage: track.render <track_id> [mixer=<board_id>]")
+                raise ValueError("Usage: track.render <track_id> [mixer=<board_id>] [async=true]")
             tid = self._resolve_node_ref(args[0])
             mid = self._resolve_node_ref(kw["mixer"]) if kw.get("mixer") else None
+            async_m = _as_bool(kw.get("async"), False)
+            if async_m and "enqueue_nodes" in self.view_hooks:
+                res = c.prepare_arrangement_placeholder({"track_id": tid, "mixer_id": mid})
+                self._call_hook("on_rendered", res)
+                canon = format_command("track.render", tid, mixer=mid)
+                if res.get("cache_hit"):
+                    return f"Anchored arrangement {res['node']['id']}", res, False, canon
+                self._call_hook("enqueue_nodes", [res["node"]["id"]])
+                return f"Queued arrangement {res['node']['id']}", res, True, canon
             res = c.command_render_arrangement({"track_id": tid, "mixer_id": mid})
             self._call_hook("on_rendered", res)
             canon = format_command("track.render", tid, mixer=mid)
@@ -1879,6 +1895,17 @@ class CommandBus:
             seed_nid = self._resolve_node_ref(kw["seed_node_id"]) if kw.get("seed_node_id") else None
             eng = kw.get("engine")
             async_m = _as_bool(kw.get("async"), False)
+            body: dict[str, Any] = {"phrase_id": pid, "voice_id": vid, "seed": seed, "engine_id": eng}
+            if seed_nid:
+                body["seed_node_id"] = seed_nid
+            if async_m and "enqueue_nodes" in self.view_hooks:
+                res = c.prepare_render_placeholder(body)
+                self._call_hook("on_rendered", res)
+                canon = format_command("render.run", pid, vid, seed=seed, engine=eng)
+                if res.get("cache_hit"):
+                    return f"Anchored existing clip {res['node']['id']}", res, False, canon
+                self._call_hook("enqueue_nodes", [res["node"]["id"]])
+                return f"Queued take {res['node']['id']}", res, True, canon
             # Ship-anchor fast-path: if an identical clip is already derived, point straight to it!
             anchored = c.resolve_render_anchor(pid, vid, seed=seed, engine_id=eng)
             if anchored is not None and (eng is None or anchored.origin is not None and anchored.origin.command == f"audio.render.{eng}"):
@@ -1890,9 +1917,6 @@ class CommandBus:
                 self._call_hook("enqueue_render", pid, vid, seed, eng, True, seed_nid)
                 canon = format_command("render.run", pid, vid, seed=seed, engine=eng)
                 return f"Queued render ({eng or 'auto'})", {"queued": True}, False, canon
-            body: dict[str, Any] = {"phrase_id": pid, "voice_id": vid, "seed": seed, "engine_id": eng}
-            if seed_nid:
-                body["seed_node_id"] = seed_nid
             res = c.command_render(body)
             self._call_hook("on_rendered", res)
             canon = format_command("render.run", pid, vid, seed=seed, engine=eng)
@@ -1901,6 +1925,14 @@ class CommandBus:
 
         if v == "graph.refresh_stale":
             active_only = _as_bool(kw.get("active_only"), True)
+            async_m = _as_bool(kw.get("async"), False)
+            if async_m and "enqueue_nodes" in self.view_hooks:
+                q_ids = c.plan_stale_recompute(active_only=active_only)
+                canon = format_command("graph.refresh_stale", active_only=active_only)
+                if not q_ids:
+                    return "No stale nodes to refresh", {"queued_ids": [], "queued": False}, False, canon
+                self._call_hook("enqueue_nodes", q_ids)
+                return f"Queued {len(q_ids)} stale node(s)", {"queued_ids": q_ids, "queued": True}, False, canon
             res = c.recompute_all_stale({"active_only": active_only})
             canon = format_command("graph.refresh_stale", active_only=active_only)
             return f"Refreshed {len(res['refreshed_ids'])} stale node(s)", res, True, canon
