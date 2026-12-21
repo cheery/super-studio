@@ -316,6 +316,7 @@ class GessoStudioApp:
         self._wasm_live_dirty_voice_id: str | None = None
         self._wasm_live_dirty_at: float = 0.0
         self._wasm_live_debounce_sec: float = 0.18
+        self._wasm_pending_kwargs: dict[str, dict[str, Any]] = {}
         self._wasm_preview_cache: dict[tuple[Any, ...], np.ndarray] = {}
         self.status_message: str = "Saved"
         self._q_lock = threading.Lock()
@@ -519,6 +520,10 @@ class GessoStudioApp:
         return None
 
     def close(self) -> None:
+        try:
+            self._commit_pending_wasm_knobs()
+        except Exception:
+            pass
         self._stop_meter_ev.set()
         self._render_queue.put(None)
         if self._meter_thread is not None:
@@ -547,11 +552,18 @@ class GessoStudioApp:
             else:
                 self.status_message = "Saved"
             if res.verb not in ("transport.play", "transport.stop"):
+                is_wasm_voice_update = False
                 if res.verb == "voice.update" and isinstance(res.data, Mapping):
                     nd = res.data.get("node")
                     if isinstance(nd, Mapping) and str(nd.get("id", "")):
-                        self._schedule_wasm_live_recompute(str(nd["id"]))
-                self._sync_live_audio_if_needed(verb="external.reload" if res.verb == "project.reload" else res.verb)
+                        vid = str(nd["id"])
+                        if vid in self.controller.graph and str(self.controller.graph.get(vid).payload.get("engine_id", "")) == "wasm_synth":
+                            is_wasm_voice_update = True
+                            self._schedule_wasm_live_recompute(vid)
+                # In interactive desktop mode, debounce WASM slider drags off the UI thread (`BUG-041`)
+                # so dragging a knob at 60 Hz never slams synchronous WASM renders / crossfades on every pixel!
+                if not (is_wasm_voice_update and self._meter_thread is not None):
+                    self._sync_live_audio_if_needed(verb="external.reload" if res.verb == "project.reload" else res.verb)
         else:
             self.status_message = "Error"
         if toast:
@@ -1393,7 +1405,10 @@ class GessoStudioApp:
 
     def _audition_wasm_cartridge(self, voice: Node | None = None) -> bool:
         """Render & play a short deterministic test motif directly through the active WASM cartridge (`SPEC-031`)."""
+        self._commit_pending_wasm_knobs(voice.id if voice is not None else None)
         v = voice if voice is not None else self._active_voice()
+        if v is not None and v.id in self.controller.graph:
+            v = self.controller.graph.get(v.id)
         if v is None or str(v.payload.get("engine_id", "")) != "wasm_synth":
             return False
         cart = self._active_wasm_cartridge(v)
@@ -1440,7 +1455,7 @@ class GessoStudioApp:
         if pcm is None or len(pcm) == 0:
             return False
         self._warm_track_sig = None
-        self.audio.publish_scene(channels=[{"key": "wasm_audition", "audio": pcm}], start_frame=0)
+        self.audio.publish_scene(channels=[{"key": "wasm_audition", "audio": pcm, "gain_db": -6.0}], start_frame=0)
         self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
         self.audio.set_loop(0, len(pcm))
         self.audio.seek(0)
@@ -1452,10 +1467,36 @@ class GessoStudioApp:
         self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
         return True
 
-    def _schedule_wasm_live_recompute(self, voice_id: str) -> None:
-        """Schedule a 180 ms debounced auto-recompute for active stale WASM takes of `voice_id` (`SPEC-031`)."""
-        if not self.wasm_live_auto_recompute:
+    def _stage_wasm_slider_change(self, voice_id: str, kw_key: str, val: float, *, ctx: Any | None = None) -> None:
+        """Coalesce 60 Hz WASM slider motion in memory (`< 0.01 ms/pixel`, `BUG-042`) and commit atomically on debounce."""
+        if self._meter_thread is None:
+            self.run_command(format_command("voice.update", voice_id, **{kw_key: val}), ctx=ctx, toast=False)
             return
+        with self.controller._lock:
+            self._wasm_pending_kwargs.setdefault(voice_id, {})[kw_key] = val
+            self._wasm_live_dirty_voice_id = voice_id
+            self._wasm_live_dirty_at = time.monotonic()
+
+    def _commit_pending_wasm_knobs(self, voice_id: str | None = None) -> list[str]:
+        """Atomically persist any staged WASM slider edits as 1 clean Undo step (`BUG-042`)."""
+        with self.controller._lock:
+            if voice_id is not None:
+                kw = self._wasm_pending_kwargs.pop(voice_id, None)
+                items = [(voice_id, kw)] if kw else []
+            else:
+                items = list(self._wasm_pending_kwargs.items())
+                self._wasm_pending_kwargs.clear()
+        committed: list[str] = []
+        for vid, kw in items:
+            if not kw or vid not in self.controller.graph:
+                continue
+            res = self.run_command(format_command("voice.update", vid, **kw), toast=False)
+            if res.ok:
+                committed.append(vid)
+        return committed
+
+    def _schedule_wasm_live_recompute(self, voice_id: str) -> None:
+        """Schedule a 180 ms debounced live WASM preview & auto-recompute update (`SPEC-031`/`BUG-041`)."""
         g = self.controller.graph
         if voice_id not in g:
             return
@@ -1466,39 +1507,45 @@ class GessoStudioApp:
         self._wasm_live_dirty_at = time.monotonic()
 
     def flush_wasm_live_recompute(self, *, force: bool = False) -> list[str]:
-        """Enqueue stale in-use/anchored `wasm_synth` takes after debounce (never touches GPU engines, `SPEC-031`)."""
+        """Commit staged WASM sliders, enqueue stale `wasm_synth` takes after debounce, and sync live melody (`SPEC-031`/`BUG-041`/`BUG-042`)."""
         vid = self._wasm_live_dirty_voice_id
         if not vid:
             return []
         if not force and (time.monotonic() - self._wasm_live_dirty_at) < self._wasm_live_debounce_sec:
             return []
         self._wasm_live_dirty_voice_id = None
-        if not self.wasm_live_auto_recompute:
-            return []
+        # Commit any 60 Hz staged knob drag values into 1 clean atomic `voice.update` before recompute!
+        self._commit_pending_wasm_knobs(vid)
+        # Clear any re-scheduled dirty flag set by `_commit_pending_wasm_knobs`'s `run_command`
+        if self._wasm_live_dirty_voice_id == vid and vid not in self._wasm_pending_kwargs:
+            self._wasm_live_dirty_voice_id = None
         targets: list[str] = []
-        with self.controller._lock:
-            g = self.controller.graph
-            if vid not in g:
-                return []
-            vn = g.get(vid)
-            if vn.kind != "voice" or str(vn.payload.get("engine_id", "")) != "wasm_synth":
-                return []
-            in_use = self.controller.runner.compute_in_use_ids(g)
-            sel_rid = self.selected_realization_id
-            for nid in g.downstream(vid, recursive=False):
-                if nid not in g:
-                    continue
-                dn = g.get(nid)
-                if dn.kind != "realization" or not dn.is_derived:
-                    continue
-                if getattr(dn.origin, "command", "") != "audio.render.wasm_synth":
-                    continue
-                if not g.is_stale(nid):
-                    continue
-                if nid in in_use or bool(g.owner_ids(nid)) or nid == sel_rid:
-                    targets.append(nid)
+        if self.wasm_live_auto_recompute:
+            with self.controller._lock:
+                g = self.controller.graph
+                if vid in g:
+                    vn = g.get(vid)
+                    if vn.kind == "voice" and str(vn.payload.get("engine_id", "")) == "wasm_synth":
+                        in_use = self.controller.runner.compute_in_use_ids(g)
+                        sel_rid = self.selected_realization_id
+                        for nid in g.downstream(vid, recursive=False):
+                            if nid not in g:
+                                continue
+                            dn = g.get(nid)
+                            if dn.kind != "realization" or not dn.is_derived:
+                                continue
+                            if getattr(dn.origin, "command", "") != "audio.render.wasm_synth":
+                                continue
+                            if not g.is_stale(nid):
+                                continue
+                            if nid in in_use or bool(g.owner_ids(nid)) or nid == sel_rid:
+                                targets.append(nid)
         if targets:
             self._hook_enqueue_nodes(targets)
+        # Also apply any debounced live WASM melody preview hot-swap smoothly off the UI thread (`BUG-041`)
+        if self.is_playing and self.play_mode == "melody" and self._meter_thread is not None:
+            with self.controller._lock:
+                self._sync_live_audio_if_needed(verb="voice.update", from_worker=True)
         return targets
 
     def _active_melody_live_sig(self) -> tuple[Any, ...] | None:
@@ -1651,8 +1698,17 @@ class GessoStudioApp:
                 sample_rate=self.audio.sample_rate,
             )
             if pcm is not None and len(pcm) > 0:
+                # Apply short 8 ms cosine loop-boundary taper so ringing WASM tails wrap cleanly without clicking (`BUG-041`)
+                loop_pcm = np.array(pcm[: max(len(pcm), loop_frames)], dtype=np.float32, copy=True)
+                if len(loop_pcm) >= loop_frames and loop_frames > 512:
+                    fade_n = min(384, loop_frames // 8)
+                    ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))
+                    loop_pcm[loop_frames - fade_n : loop_frames] *= ramp_out[:, None]
+                    fade_in = min(96, loop_frames // 16)
+                    ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_in, dtype=np.float32)))
+                    loop_pcm[:fade_in] *= ramp_in[:, None]
                 self.audio.publish_scene(
-                    channels=[{"key": "melody_wasm", "audio": pcm}],
+                    channels=[{"key": "melody_wasm", "audio": loop_pcm, "gain_db": -6.0}],
                     start_frame=target_frame if need_seek else None,
                 )
                 self.audio.set_loop(0, loop_frames)
@@ -2404,6 +2460,7 @@ class GessoStudioApp:
     # --- Background Serialized Render Worker (Trap T06) ---
 
     def enqueue_render(self, *, engine_id: str | None = None, async_mode: bool = True) -> None:
+        self._commit_pending_wasm_knobs()
         phrase = self._active_phrase()
         voice = self._active_voice()
         if phrase is None or voice is None:
@@ -3274,19 +3331,20 @@ class GessoStudioApp:
             v = self._active_voice()
             if v is not None and v.is_editable:
                 val = round(float(ctx.value("voice_wasm_intensity")), 2)
-                self.run_command(format_command("voice.update", v.id, intensity=val), ctx=ctx, toast=False)
+                self._stage_wasm_slider_change(v.id, "intensity", val, ctx=ctx)
 
         @nb.on_change("voice_wasm_expr")
         def _on_voice_wasm_expr(ctx: Any) -> None:
             v = self._active_voice()
             if v is not None and v.is_editable:
                 val = round(float(ctx.value("voice_wasm_expr")), 2)
-                self.run_command(format_command("voice.update", v.id, expression=val), ctx=ctx, toast=False)
+                self._stage_wasm_slider_change(v.id, "expression", val, ctx=ctx)
 
         @nb.on_click("btn_wasm_reset_knobs")
         def _on_wasm_reset_knobs(ctx: Any) -> None:
             v = self._active_voice()
             if v is not None and v.is_editable:
+                self._wasm_pending_kwargs.pop(v.id, None)
                 self.run_command(format_command("voice.update", v.id, reset_knobs=True), ctx=ctx)
 
         @nb.on_click("btn_wasm_audition")
@@ -3315,11 +3373,7 @@ class GessoStudioApp:
                         return
                     kdef = cart.knobs[idx]
                     val = round(float(ctx.value(f"voice_wasm_knob_{idx}")), 3)
-                    self.run_command(
-                        format_command("voice.update", v.id, **{f"knob.{kdef.id}": val}),
-                        ctx=ctx,
-                        toast=False,
-                    )
+                    self._stage_wasm_slider_change(v.id, f"knob.{kdef.id}", val, ctx=ctx)
                 return _h
             nb.on_change(f"voice_wasm_knob_{_ki}")(_make_wasm_knob_handler(_ki))
 
@@ -6136,8 +6190,8 @@ class GessoStudioApp:
         )
         sc.text(lx + 14, ly + 12, f"Voice & Instrument Profile · {voice.id}", font_size=13.0, bold=True, color=C.from_hex(0xF8FAFC))
 
-        role = str(voice.payload.get("role", "vocal"))
-        eng = str(voice.payload.get("engine_id", "acestep"))
+        role = str(voice.payload.get("role", "instrument"))
+        eng = str(voice.payload.get("engine_id", "stem_synth"))
         model_ref = str(voice.payload.get("model_ref", ""))
         dp = dict(voice.payload.get("default_params") or {})
         ref_path = str(voice.payload.get("reference_audio_path") or "")
@@ -6152,11 +6206,11 @@ class GessoStudioApp:
             "voice_engine_sel",
             "",
             [
-                ("finnish_svs", "Finnish SVS 2.0 (78.9M)"),
-                ("stem_synth", "Stem Synth v1 (58.5M)"),
+                ("stem_synth", "Stem Synth v1 (58.5M · 12 Inst)"),
+                ("finnish_svs", "Finnish SVS 2.0 (78.9M · Vocal)"),
                 ("wasm_synth", "WASM Synth Cartridge (Gestate)"),
-                ("acestep", "ACE-Step 1.5 Dual-LoRA"),
                 ("guide_synth", "Guide Synth (Instant)"),
+                ("acestep", "ACE-Step 1.5 Dual-LoRA (Legacy 4B)"),
             ],
             value=eng,
             rect=eng_r,
@@ -6243,8 +6297,9 @@ class GessoStudioApp:
                 style_opts = [(s, s.replace("_", " ").title()) for s in GESTURE_STYLES]
                 sc.text(lx + 24, ref_y + 42, "Style", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
                 nb.dropdown("voice_wasm_style_sel", "", style_opts, value=cur_style, rect=(lx + 74.0, ref_y + 36.0, 168.0, 26.0))
-                cur_int = float(dp.get("intensity", 0.72))
-                cur_exp = float(dp.get("expression_strength", 1.0))
+                pending_v = self._wasm_pending_kwargs.get(voice.id) or {}
+                cur_int = float(pending_v.get("intensity", dp.get("intensity", 0.72)))
+                cur_exp = float(pending_v.get("expression", dp.get("expression_strength", 1.0)))
                 sl_w = max(120.0, (lw - 64.0) * 0.46)
                 nb.slider("voice_wasm_intensity", "Intensity", 0.0, 1.0, value=cur_int, rect=(lx + 24.0, ref_y + 70.0, sl_w, 34.0))
                 ex_x = lx + 36.0 + sl_w
@@ -6347,11 +6402,12 @@ class GessoStudioApp:
                 font_size=10.0, mono=True, color=C.from_hex(0x64748B),
             )
             cur_knobs = dict(dp.get("knobs") or {})
+            pending_v = self._wasm_pending_kwargs.get(voice.id) or {}
             ky = ly + 56.0
             if not active_cart.knobs:
                 sc.text(rx + 14, ky + 6, "This cartridge declares no user knobs.", font_size=11.0, color=C.from_hex(0x94A3B8))
             for kidx, kdef in enumerate(active_cart.knobs[:8]):
-                kval = float(cur_knobs.get(kdef.id, kdef.default))
+                kval = float(pending_v.get(f"knob.{kdef.id}", cur_knobs.get(kdef.id, kdef.default)))
                 nb.slider(
                     f"voice_wasm_knob_{kidx}",
                     self._trunc(kdef.label, rw - 92.0, 11.0),

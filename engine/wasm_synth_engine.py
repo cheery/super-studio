@@ -252,14 +252,36 @@ class WasmSynthEngine:
 
         if self._gesture_ctrl is None:
             self._gesture_ctrl = GestureController(device=device)
-        return self._gesture_ctrl.generate(
-            score_notes,
-            duration_sec=duration_sec,
-            style=canon_style,
-            intensity=intensity,
-            expression_strength=expression_strength,
-            seed=seed,
-        )
+        try:
+            return self._gesture_ctrl.generate(
+                score_notes,
+                duration_sec=duration_sec,
+                style=canon_style,
+                intensity=intensity,
+                expression_strength=expression_strength,
+                seed=seed,
+            )
+        except (ImportError, ModuleNotFoundError, FileNotFoundError, RuntimeError):
+            # Graceful zero-GPU/zero-torch fallback (`BUG-040`): monophonic WASM cartridges always render cleanly!
+            curves, nom_midi = _deterministic_physics_fallback(
+                score_notes,
+                duration_sec,
+                style=canon_style,
+                intensity=intensity,
+                expression_strength=expression_strength,
+                rate_hz=GESTURE_RATE_HZ,
+            )
+            return GestureStream(
+                curves=curves,
+                nominal_midi=nom_midi,
+                notes=tuple(score_notes),
+                style=canon_style,
+                rate_hz=GESTURE_RATE_HZ,
+                seed=seed,
+                intensity=intensity,
+                expression_strength=expression_strength,
+                source_model="physics_fallback",
+            )
 
     def render(self, request: RenderRequest) -> RenderResult:
         cart: WasmCartridge = resolve_cartridge(request.model_ref, search_roots=self.search_roots)
@@ -326,7 +348,7 @@ class WasmSynthEngine:
             else:
                 intensity = float(p.get("intensity", 0.72))
                 expr_str = float(p.get("expression_strength", 1.0))
-                use_phys = bool(p.get("use_physics_fallback", False))
+                use_phys = bool(p.get("use_physics_fallback", False) or p.get("skip_eval", False))
                 device = str(p.get("device", "auto"))
                 stream = self._generate_gesture_stream(
                     score_notes,

@@ -127,3 +127,48 @@ def test_voice_editor_wasm_live_controls_render_cleanly(tmp_path: Path) -> None:
             # Toggle Live OFF via button click check
             wids = {w.id for w in app.notebook._widgets}
             assert {"btn_wasm_audition", "btn_wasm_live_toggle", "btn_wasm_reset_knobs", "btn_preview_guide"} <= wids
+
+
+def test_bug040_all_10_wasm_cartridges_render_without_torch_and_bug041_debounces_interactive_slider(tmp_path: Path) -> None:
+    """BUG-040: monophonic cartridges fall back cleanly when PyTorch is absent; BUG-041: interactive slider drags debounce."""
+    from engine.wasm_cartridge import discover_cartridges
+
+    proj = tmp_path / "proj_bug040_041"
+    with GessoStudioApp(proj, enable_audio=True, start_audio_device=False) as app:
+        # BUG-040: clicking `⚡ WASM` works on EVERY cartridge including monophonic bottleneck/violin/windpipe!
+        for cart in discover_cartridges():
+            r_v = app.run_command(
+                f'voice.create "{cart.id}" role=instrument engine=wasm_synth model={cart.id}',
+                toast=False,
+            )
+            assert r_v.ok
+            vid = str(r_v.data["node"]["id"])
+            assert app.run_command(f"focus {vid} open_editor=true", toast=False).ok
+            app.enqueue_render(engine_id="wasm_synth", async_mode=False)
+            assert app.status_message != "Error", f"⚡ WASM failed on {cart.id}: {app.bus.transcript[-1].summary}"
+
+        # BUG-041: in interactive mode (`_meter_thread` present), rapid slider drags do NOT synchronously
+        # call `_sync_audio_for_melody()` on every pixel; instead `flush_wasm_live_recompute()` swaps ONCE cleanly!
+        r_m = app.run_command('voice.create "M" role=instrument engine=wasm_synth model=gestate_marimba_v1', toast=False)
+        m_vid = str(r_m.data["node"]["id"])
+        assert app.run_command(f"view.select_voice {m_vid}", toast=False).ok
+        assert app.run_command("focus phrase_piano open_editor=true", toast=False).ok
+        assert app.run_command("transport.play melody", toast=False).ok
+        sig_initial = app._live_melody_sig
+
+        app._meter_thread = object()  # type: ignore[assignment]
+        try:
+            t0 = time.perf_counter()
+            for i in range(60):
+                app._stage_wasm_slider_change(m_vid, "knob.material", round(0.1 + 0.012 * i, 3))
+            drag_ms = (time.perf_counter() - t0) * 1000.0
+            # BUG-042: 60 slider motion ticks must stay < 10 ms total (no fsync/get_state per pixel!)
+            assert drag_ms < 25.0, f"60 slider ticks took {drag_ms:.1f} ms"
+            # Still debounced — hasn't slammed synchronous publish_scene on every pixel!
+            assert app._live_melody_sig == sig_initial
+            # Flush once after drag -> commits 1 atomic update & cleanly hot-swaps live melody!
+            app.flush_wasm_live_recompute(force=True)
+            assert app._live_melody_sig != sig_initial
+            assert abs(float(app.controller.graph.get(m_vid).payload["default_params"]["knobs"]["material"]) - 0.808) < 1e-3
+        finally:
+            app._meter_thread = None

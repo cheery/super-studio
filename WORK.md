@@ -8,6 +8,10 @@
 
 ## Next (Ordered Roadmap)
 
+### WRK-037: Portable Gestate WASM Audio FX Cartridges for Mixer Channels & `fx_chain` Nodes
+- **Because:** Gestate's physical-modeling DSP primitives (`allpass`, `damped`, `resonate`, `slide`, `wrapFold`, `softClip`, `reverb`, `compress`, SVFs) can compile into tiny portable `.wasm` audio-effect cartridges (e.g., shimmer reverb, spring tank, tape chorus/flanger, resonant comb filter, analog saturation/bitcrush, stereo widener) that plug straight into Super Studio's Mixer FX Rack and `fx_chain` nodes — both offline (`engine/mixer_dsp.py`) and live.
+- **Postcondition:** Audio-in → audio-out Gestate WASM FX cartridge manifest/ABI (`super-studio-wasm-fx/v1`), `wasm_fx` module type in `engine/mixer_dsp.py` with dynamic cartridge knobs in Gesso's bottom FX Rack, 3–4 starter FX cartridges in `models/wasm_fx/`, and full offline tests + `tools/gate.py` 7/7 green.
+
 ### WRK-034: Project Format Compatibility, Golden Fixtures & Self-Contained Project Bundle
 - **Because:** Real music projects (`test2`, `winter_album/*`, `skies`, etc.) now live in Super Studio's `studio.json` + `audio/` format and must keep opening cleanly across future code, schema, voice-library, and WASM cartridge updates.
 - **Postcondition:** Frozen `v1` golden project fixtures under `tests/fixtures/projects/` verified on every `pytest` run, pure `schema_version` migration hook inside `ProvenanceGraph.load_json()`, and a self-contained project bundle/freeze command copying external `reference_audio_path` clips and used `.sswasm.zip` WASM cartridges into `project/{assets,wasm}/` with relative paths, passing `pytest` + `tools/gate.py` 7/7 green.

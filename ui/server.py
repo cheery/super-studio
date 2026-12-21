@@ -40,8 +40,8 @@ from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.protocol import AudioEngine, GuideSynthEngine
 from engine.registry import list_available_adapters
 from engine.runner import StudioRunner
-from engine.stem_engine import StemSynthEngine
-from engine.stem_planner import STEM_INSTRUMENTS
+from engine.stem_engine import DEFAULT_STEM_MODEL_REF, StemSynthEngine
+from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
 from engine.store import AudioBlobStore
 from engine.svs_engine import FinnishSVSEngine, default_svs_search_roots
 from engine.wasm_cartridge import (
@@ -200,17 +200,17 @@ def build_starter_graph() -> ProvenanceGraph:
     g.create_node(
         "voice",
         {
-            "name": "Acoustic Piano (Stage 2 XL)",
+            "name": "Grand Piano (Stem Synth)",
             "role": "instrument",
             "caption": "",
             "caption_node_id": cap_piano.id,
-            "engine_id": "acestep",
-            "model_ref": "stage2_xl_super",
-            "default_params": {"steps": 24, "guidance_scale": 2.0, "decoder_scale": 1.0, "use_adg": True, "shift": 3.0},
+            "engine_id": "stem_synth",
+            "model_ref": DEFAULT_STEM_MODEL_REF,
+            "default_params": {"instrument": "piano"},
         },
         node_id="voice_piano",
-        name="Acoustic Piano (Stage 2 XL)",
-        label="Acoustic Piano (Stage 2 XL)",
+        name="Grand Piano (Stem Synth)",
+        label="Grand Piano (Stem Synth)",
     )
     cap_vocal = g.create_node(
         "text",
@@ -221,17 +221,17 @@ def build_starter_graph() -> ProvenanceGraph:
     g.create_node(
         "voice",
         {
-            "name": "Finnish Indie Vocal (Stage 5 XL)",
+            "name": "Finnish Vocal (SVS 2.0)",
             "role": "vocal",
             "caption": "",
             "caption_node_id": cap_vocal.id,
-            "engine_id": "acestep",
-            "model_ref": "stage5_fi_vocal_xl",
-            "default_params": {"steps": 32, "guidance_scale": 2.6, "decoder_scale": 0.82, "lyric_lora_scale": 1.0, "use_adg": True, "shift": 3.0},
+            "engine_id": "finnish_svs",
+            "model_ref": "finnish_svs_v2",
+            "default_params": {},
         },
         node_id="voice_vocal",
-        name="Finnish Indie Vocal (Stage 5 XL)",
-        label="Finnish Indie Vocal (Stage 5 XL)",
+        name="Finnish Vocal (SVS 2.0)",
+        label="Finnish Vocal (SVS 2.0)",
     )
 
     g.create_node(
@@ -1241,15 +1241,29 @@ class StudioApp:
             if role not in ("vocal", "instrument"):
                 role = "instrument"
             v_name = str(body.get("name", "New Vocal" if role == "vocal" else "New Instrument")).strip()
-            engine_id = str(body.get("engine_id", "acestep")).strip() or "acestep"
+            default_eng = "finnish_svs" if role == "vocal" else "stem_synth"
+            engine_id = str(body.get("engine_id", default_eng)).strip() or default_eng
             avail = list_available_adapters()
-            default_ref = "stage5_fi_vocal_xl" if role == "vocal" else "stage2_xl_super"
+            if engine_id == "stem_synth":
+                default_ref = DEFAULT_STEM_MODEL_REF
+            elif engine_id == "finnish_svs":
+                default_ref = "finnish_svs_v2"
+            elif engine_id == "guide_synth":
+                default_ref = "guide_synth"
+            else:
+                default_ref = "stage5_fi_vocal_xl" if role == "vocal" else "stage2_xl_super"
             model_ref = str(body.get("model_ref", default_ref)).strip()
-            rec_params = dict(avail[model_ref].spec.recommended_params) if model_ref in avail else (
-                {"steps": 32, "guidance_scale": 2.6, "decoder_scale": 0.82, "lyric_lora_scale": 1.0, "use_adg": True, "shift": 3.0}
-                if role == "vocal"
-                else {"steps": 24, "guidance_scale": 2.0, "decoder_scale": 1.0, "use_adg": True, "shift": 3.0}
-            )
+            if engine_id == "stem_synth":
+                inst = resolve_stem_instrument(str(body.get("instrument") or "piano"))
+                rec_params: dict[str, Any] = {"instrument": inst}
+            elif engine_id in ("finnish_svs", "wasm_synth", "guide_synth"):
+                rec_params = {}
+            else:
+                rec_params = dict(avail[model_ref].spec.recommended_params) if model_ref in avail else (
+                    {"steps": 32, "guidance_scale": 2.6, "decoder_scale": 0.82, "lyric_lora_scale": 1.0, "use_adg": True, "shift": 3.0}
+                    if role == "vocal"
+                    else {"steps": 24, "guidance_scale": 2.0, "decoder_scale": 1.0, "use_adg": True, "shift": 3.0}
+                )
             default_caption = (
                 "clear expressive Finnish vocal, intimate dry close mic"
                 if role == "vocal"

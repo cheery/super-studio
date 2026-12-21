@@ -420,7 +420,12 @@ def test_bug007_exact_lora_training_instruction_and_starter_caption(tmp_path: Pa
 
     starter = build_starter_graph()
     vp = starter.get("voice_piano")
-    assert vp.payload["model_ref"] == "stage2_xl_super"
+    assert vp.payload["engine_id"] == "stem_synth"
+    assert vp.payload["model_ref"] == "stem_synth_v1"
+    assert vp.payload["default_params"]["instrument"] == "piano"
+    vv = starter.get("voice_vocal")
+    assert vv.payload["engine_id"] == "finnish_svs"
+    assert vv.payload["model_ref"] == "finnish_svs_v2"
     cap = starter.get(vp.payload["caption_node_id"]).as_text()
     assert "solo acoustic grand piano" in cap
     assert "single instrument only" in cap

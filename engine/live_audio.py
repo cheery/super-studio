@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Any, Sequence
 
 import numpy as np
@@ -580,6 +581,12 @@ class LiveAudioEngine:
             self.lib.studio_slot_set_notes(slot.ptr, ctypes.byref(ev_arr), len(notes))
 
         # Preserve timeline frame position across hot-swap unless explicit start_frame passed
+        # On live audio backends, wait briefly if a 40 ms crossfade is still finishing so we never
+        # overwrite `h->leaving` mid-ramp and produce a click (`BUG-041`).
+        if self._backend != "headless" and self.fading:
+            deadline = time.monotonic() + 0.055
+            while self.fading and time.monotonic() < deadline:
+                time.sleep(0.004)
         cur_pos = self.position if start_frame is None else max(0, int(start_frame))
         ctypes.c_int64.from_address(slot.ptr).value = cur_pos
 

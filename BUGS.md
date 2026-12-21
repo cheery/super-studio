@@ -8,6 +8,24 @@
 
 ## Fixed
 
+### BUG-042: Dragging WASM Knob Sliders Lags UI (`~38 ms/pixel`) Because Every Slider Pixel Runs `get_state()` + `fsync()`
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Moving WASM cartridge sliders in Voice Editor felt sluggish/laggy in the desktop UI (`~37.7 ms` per pixel on `skies_symphonic`).
+- **Root cause:** Every 60 Hz Gesso `on_change` event on `voice_wasm_knob_*` / `voice_wasm_intensity` / `voice_wasm_expr` called `run_command("voice.update ...")`, which executed `StudioApp.update_node()` → `save_json()` (`os.fsync()`, `~22.8 ms`) + `get_state()` (disk scans + `.wasm` hashing + 122-node serialization, `~14.9 ms`) on every single pixel and clogged Undo with dozens of micro-steps. Added in-memory `_stage_wasm_slider_change()` / `_wasm_pending_kwargs` in `ui/gesso_app.py` (rendered live at `< 0.002 ms/pixel`) that commits atomically as 1 clean Undo step on the 180 ms `flush_wasm_live_recompute()` debounce (and before `♪ Audition`, `✦ Render`, `⚡ WASM`, or `close()`).
+- **Verification:** Measured 60 slider ticks on `/home/henri/super-studio-projects/skies_symphonic`: `37.7 ms/pixel -> 0.0015 ms/pixel` (`0.088 ms` total for 60 ticks, `~25,000×` faster); verified `tests/test_wasm_live_preview.py` (`5 passed`) + `tools/gate.py` `7/7 PASS`.
+
+### BUG-040: Clicking `⚡ WASM` / Rendering Monophonic WASM Cartridges Fails with `Error` (`No module named 'torch'`) When PyTorch Is Absent
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Selecting `gestate_bottleneck_v1` (the first WASM cartridge in the dropdown), `gestate_violin_v1`, or `gestate_windpipe_v1` and clicking `⚡ WASM` in Voice Editor showed `Error` in the topbar (`No module named 'torch'`).
+- **Root cause:** `WasmSynthEngine._generate_gesture_stream()` in `engine/wasm_synth_engine.py` called `GestureController.generate()` (which imports `torch`) without catching `ImportError`/`ModuleNotFoundError`/`FileNotFoundError`/`RuntimeError` and without bypassing PyTorch when `skip_eval=True` (live preview). Added graceful automatic fallback to `_deterministic_physics_fallback()` so all 10 WASM cartridges always render cleanly with or without PyTorch.
+- **Verification:** `test_bug040_all_10_wasm_cartridges_render_without_torch_and_bug041_debounces_interactive_slider` in `tests/test_wasm_live_preview.py` renders ALL 10 WASM cartridges via `enqueue_render(engine_id="wasm_synth", async_mode=False)` with zero errors (`5 passed`), plus `tools/gate.py` 7/7 green.
+
+### BUG-041: Dragging WASM Cartridge Knobs While Playing Causes Loud Crackling (`räpinä`) and Loop-Boundary Clicks
+- **Status:** fixed (2026-12-21)
+- **Symptom:** Dragging WASM cartridge sliders in Voice Editor while audio was playing caused loud crackling/stuttering (`räpinä`), because every 60 Hz slider motion event synchronously rendered WASM on the UI thread and slammed `publish_scene()` mid-crossfade at full `0 dBFS`, and ringing WASM tails clicked when wrapping at `loop_frames`.
+- **Root cause:** (1) `GessoStudioApp.run_command()` called `_sync_live_audio_if_needed()` synchronously on every 60 Hz `voice.update` slider motion event instead of coalescing through the 180 ms `flush_wasm_live_recompute()` debounce; (2) `LiveAudioEngine.publish_scene()` could overwrite `host.c`'s `h->leaving` mid-40 ms crossfade; (3) `melody_wasm` & `wasm_audition` played at unattenuated `0 dBFS` (`+12 dB` louder than Piano Roll synth) with no loop-boundary taper. Debounced interactive WASM melody swaps off-thread through `flush_wasm_live_recompute()`, guarded `publish_scene()` on live backends until any active 40 ms crossfade completes, matched live WASM preview gain to `-6 dB`, and added an 8 ms cosine loop-boundary taper.
+- **Verification:** `test_bug040_all_10_wasm_cartridges_render_without_torch_and_bug041_debounces_interactive_slider` in `tests/test_wasm_live_preview.py` + `tests/test_live_audio.py` + `tools/gate.py` 7/7 green.
+
 ### BUG-039: Recomputing a Stale `audio.render.*` Take Ignores Updated `voice.payload["default_params"]` (WASM Knobs, Intensity, Expression, Instrument, Steps)
 - **Status:** fixed (2026-12-21)
 - **Symptom:** Updating any parameter in `voice.payload["default_params"]` (such as WASM cartridge `knobs`, `gesture_style`, `intensity`, `expression_strength`, Stem `instrument`, or ACE-Step `steps`) marked downstream takes `STALE`, but recomputing the take (sync or async) rendered identical audio using the old frozen parameters from initial creation.
