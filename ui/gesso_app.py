@@ -29,6 +29,7 @@ import queue
 import random
 import sys
 import threading
+import time
 from typing import Any, Mapping
 
 from core import Node
@@ -177,14 +178,18 @@ class GessoStudioApp:
         self._cmd_input: str = ""
 
         # Floating universal right-click NodeContextMenu state
-        # `{"node_id": str, "x": float, "y": float, "items": list[tuple[str, str, int]], "rect": (x,y,w,h)}`
+        # `{"node_id": str, "items": ..., "replace_opts": ..., "actions_y": float, "rect": (x,y,w,h)}`
         self._context_menu: dict[str, Any] | None = None
+        self._ctx_rename_val: str = ""
+        self._ctx_replace_target: str = ""
 
         self.is_playing: bool = False
         self.play_mode: str = "melody"  # "melody" | "realization"
         self.status_message: str = "Saved"
         self.render_busy: bool = False
         self.render_status: str = "Idle"
+        self._render_started_at: float = 0.0
+        self._render_job_desc: str = ""
 
         # Active Piano Roll drag state
         self._pr_drag: dict[str, Any] | None = None
@@ -348,8 +353,15 @@ class GessoStudioApp:
         if not async_mode:
             self._execute_render_job(job, push=False)
             return
+        voice = self.controller.graph.get(voice_id) if voice_id in self.controller.graph else None
+        eng_lbl = engine_id or (str(voice.payload.get("engine_id", "auto")) if voice else "auto")
+        v_lbl = _display_name(voice) if voice else voice_id
         self.render_busy = True
-        self.render_status = f"Rendering ({engine_id or 'auto'})..."
+        self._render_started_at = time.monotonic()
+        self._render_job_desc = f"{v_lbl} ({eng_lbl})"
+        self.render_status = f"Rendering {self._render_job_desc}..."
+        self._sync_shell_policy()
+        self.notebook.ctx.patch_overlay("live_render", self._build_render_overlay())
         self._render_queue.put(job)
 
     def _switch_to_canvas(self) -> None:
@@ -493,7 +505,7 @@ class GessoStudioApp:
             camera_zoom=is_canvas,
             escape_exits=False,
             default_hotkeys=False,
-            idle_fps=30 if (is_canvas or self.is_playing) else 0,
+            idle_fps=30 if (is_canvas or self.is_playing or self.render_busy) else 0,
         )
 
     def _phrases(self) -> list[Node]:
@@ -596,8 +608,6 @@ class GessoStudioApp:
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid, rebind_tags=True), 0x22C55E))
                 items.append(("↻ Recompute", format_command("node.recompute", nid), 0x0EA5E9))
-            if not node.is_named:
-                items.append(("Name & Share", format_command("node.rename", nid, f"Shared {nid}"), 0x818CF8))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
         elif node.kind == "phrase":
             items.append(("♪ Open Editor", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
@@ -629,11 +639,22 @@ class GessoStudioApp:
                 items.append(("↻ Recompute", format_command("node.recompute", nid), 0x0EA5E9))
             if node.is_thawed:
                 items.append(("Detach Origin", format_command("node.detach", nid), 0x818CF8))
-            if not node.is_named:
-                items.append(("Name & Share", format_command("node.rename", nid, f"Shared {node.kind}"), 0x818CF8))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
             items.append(("× Delete Node", format_command("node.delete", nid), 0xEF4444))
         return items
+
+    def _replaceable_named_nodes(self, node: Node) -> list[tuple[str, str]]:
+        """Return cycle-safe `(node_id, display_name)` candidates of the same `kind` with a user name."""
+        g = self.controller.graph
+        out: list[tuple[str, str]] = []
+        for cand in g.named_nodes(kind=node.kind):
+            if cand.id == node.id:
+                continue
+            if node.id in g.upstream(cand.id, recursive=True, include_structural=True):
+                continue
+            lbl = _display_name(cand)
+            out.append((cand.id, (lbl[:18] + "…") if len(lbl) > 19 else lbl))
+        return out
 
     def _logical_viewport(self, ctx: Any | None = None) -> tuple[float, float]:
         """Return viewport size in logical screen pixels (matching `ScreenCanvas`, `Widget.rect`, and `HitRegion`)."""
@@ -649,14 +670,20 @@ class GessoStudioApp:
             return
         node = self.controller.graph.get(node_id)
         items = self._build_context_menu_items(node)
+        replace_opts = self._replaceable_named_nodes(node)
+        self._ctx_rename_val = node.name
+        self._ctx_replace_target = replace_opts[0][0] if replace_opts else ""
+        actions_y = 118.0 if replace_opts else 86.0
         vw, vh = self._logical_viewport()
-        mw = 310.0
-        mh = 54.0 + len(items) * 32.0 + 10.0
+        mw = 326.0
+        mh = actions_y + len(items) * 32.0 + 8.0
         mx = max(8.0, min(screen_x, vw - mw - 8.0))
         my = max(44.0, min(screen_y, vh - mh - 42.0))
         self._context_menu = {
             "node_id": node_id,
             "items": items,
+            "replace_opts": replace_opts,
+            "actions_y": actions_y,
             "rect": (mx, my, mw, mh),
         }
 
@@ -770,6 +797,54 @@ class GessoStudioApp:
         )
         return ov
 
+    def _build_render_overlay(self, now: float | None = None) -> Any:
+        """Animated live progress bar & elapsed timer shown while an async render is running."""
+        ov = self.gesso.ScreenCanvas()
+        if not self.render_busy:
+            return ov
+        C = self.gesso.Color
+        t = time.monotonic() if now is None else float(now)
+        elapsed = max(0.0, t - self._render_started_at)
+        phase = (elapsed * 0.55) % 1.0
+        vw, _vh = self._logical_viewport()
+
+        # 1. Persistent Topbar animated rendering pill (visible in BOTH Canvas & Editor!)
+        pill_x = 816.0
+        pill_w = max(140.0, min(260.0, vw - pill_x - 188.0))
+        ov.rounded_rect(
+            pill_x, 11.0, pill_w, 28.0, corner_radius=6.0,
+            fill=C.from_hex(0x1E1535), border_width=1.2, border_color=C.from_hex(0xA855F7),
+        )
+        # Animated sweeping progress bar inside bottom of pill
+        bar_w = max(24.0, (pill_w - 12.0) * 0.34)
+        bar_x = pill_x + 6.0 + (pill_w - 12.0 - bar_w) * (0.5 - 0.5 * math.cos(phase * 2.0 * math.pi))
+        ov.rounded_rect(
+            bar_x, 33.0, bar_w, 3.0, corner_radius=2.0,
+            fill=C.from_hex(0x38BDF8),
+        )
+        desc = self._render_job_desc[:14]
+        ov.text(
+            pill_x + 8.0, 16.0,
+            f"RENDERING {elapsed:.1f}s · {desc}",
+            font_size=10.0, mono=True, bold=True, color=C.from_hex(0xE9D5FF),
+        )
+
+        # 2. Editor Take Bar sweeping progress bar so focus stays right near Piano Roll
+        if self.view_mode == "editor":
+            px, py, pw, ph = self._pr_rect
+            bar_y = py + ph + 6.0
+            ov.rounded_rect(
+                px + 2.0, bar_y + 27.0, pw - 4.0, 4.0, corner_radius=2.0,
+                fill=C.from_hex(0x1E293B),
+            )
+            sweep_w = max(60.0, (pw - 8.0) * 0.28)
+            sweep_x = px + 4.0 + (pw - 8.0 - sweep_w) * (0.5 - 0.5 * math.cos(phase * 2.0 * math.pi))
+            ov.rounded_rect(
+                sweep_x, bar_y + 27.0, sweep_w, 4.0, corner_radius=2.0,
+                fill=C.from_hex(0xA855F7),
+            )
+        return ov
+
     # --- Background Serialized Render Worker (Trap T06) ---
 
     def enqueue_render(self, *, engine_id: str | None = None, async_mode: bool = True) -> None:
@@ -821,6 +896,11 @@ class GessoStudioApp:
                 self.notebook.ctx.toast(msg)
         finally:
             self.render_busy = False
+            self._sync_shell_policy()
+            if push:
+                self.notebook.push_overlay("live_render", [])
+            else:
+                self.notebook.ctx.patch_overlay("live_render", [])
 
     # --- Piano Roll Coordinate Mapping ---
 
@@ -1064,6 +1144,34 @@ class GessoStudioApp:
             nid = self.selected_entity_id
             if nid and nid in self.controller.graph:
                 self.run_command(format_command("node.delete", nid), ctx=ctx)
+
+        # Context menu inline Name field & Replace-with-Named controls
+        @nb.on_change("ctx_rename_input")
+        def _on_ctx_rename_change(ctx: Any, ev: dict[str, Any]) -> None:
+            self._ctx_rename_val = str(ev.get("value", ""))
+            if ev.get("submitted") and self._context_menu:
+                nid = str(self._context_menu["node_id"])
+                self._context_menu = None
+                self.run_command(format_command("node.rename", nid, self._ctx_rename_val.strip()), ctx=ctx)
+
+        @nb.on_click("btn_ctx_rename_save")
+        def _on_ctx_rename_save(ctx: Any) -> None:
+            if self._context_menu:
+                nid = str(self._context_menu["node_id"])
+                self._context_menu = None
+                self.run_command(format_command("node.rename", nid, self._ctx_rename_val.strip()), ctx=ctx)
+
+        @nb.on_change("ctx_replace_sel")
+        def _on_ctx_replace_sel(ctx: Any) -> None:
+            self._ctx_replace_target = str(ctx.value("ctx_replace_sel"))
+
+        @nb.on_click("btn_ctx_replace_apply")
+        def _on_ctx_replace_apply(ctx: Any) -> None:
+            if self._context_menu and self._ctx_replace_target:
+                old_id = str(self._context_menu["node_id"])
+                new_id = self._ctx_replace_target
+                self._context_menu = None
+                self.run_command(format_command("node.replace", old_id, new_id), ctx=ctx)
 
         # Register up to 10 universal NodeContextMenu action button handlers
         for _i in range(10):
@@ -1552,9 +1660,46 @@ class GessoStudioApp:
             f"{node.kind} · {nid}{tag_str}"[:42],
             font_size=10.0, mono=True, color=C.from_hex(0x94A3B8),
         )
-        sc.rounded_rect(mx + 8, my + 46, mw - 16, 1.0, fill=C.from_hex(0x1E293B))
+        sc.rounded_rect(mx + 8, my + 44, mw - 16, 1.0, fill=C.from_hex(0x1E293B))
 
-        iy = my + 52.0
+        # Inline Name input + Save button (name/share or rename any node in place!)
+        nb.text_input(
+            "ctx_rename_input",
+            "",
+            value=self._ctx_rename_val,
+            placeholder="Name to share...",
+            rect=(mx + 8.0, my + 50.0, mw - 80.0, 26.0),
+        )
+        nb.button(
+            "btn_ctx_rename_save",
+            "Save",
+            accent=C.from_hex(0x0284C7),
+            rect=(mx + mw - 66.0, my + 50.0, 58.0, 26.0),
+        )
+
+        # Optional "Replace with Named" dropdown + apply button (same-kind cycle-safe named nodes)
+        replace_opts: list[tuple[str, str]] = menu.get("replace_opts") or []
+        if replace_opts:
+            if not self._ctx_replace_target or not any(k == self._ctx_replace_target for k, _ in replace_opts):
+                self._ctx_replace_target = replace_opts[0][0]
+            nb.dropdown(
+                "ctx_replace_sel",
+                "Use",
+                replace_opts,
+                value=self._ctx_replace_target,
+                rect=(mx + 8.0, my + 82.0, mw - 86.0, 26.0),
+            )
+            nb.button(
+                "btn_ctx_replace_apply",
+                "⇄ Use",
+                accent=C.from_hex(0x38BDF8),
+                rect=(mx + mw - 72.0, my + 82.0, 64.0, 26.0),
+            )
+
+        actions_y = float(menu.get("actions_y", 86.0))
+        sc.rounded_rect(mx + 8, my + actions_y - 4.0, mw - 16, 1.0, fill=C.from_hex(0x1E293B))
+
+        iy = my + actions_y
         for idx, (label, cmd_line, accent_hex) in enumerate(items[:10]):
             verb_hint = cmd_line.split(" ")[0]
             btn_text = f"{label}   [{verb_hint}]"
@@ -1716,7 +1861,12 @@ class GessoStudioApp:
         for wid, lbl, acc, rect in [
             ("btn_roll_seed", "Rnd", 0x64748B, (vw - 212.0, 87.0, 38.0, 28.0)),
             ("btn_preview_guide", "⚡ Guide", 0x22C55E, (vw - 168.0, 87.0, 74.0, 28.0)),
-            ("btn_render_voice", "✦ Render", 0xA855F7, (vw - 88.0, 87.0, 76.0, 28.0)),
+            (
+                "btn_render_voice",
+                "◌ Busy..." if self.render_busy else "✦ Render",
+                0xF59E0B if self.render_busy else 0xA855F7,
+                (vw - 88.0, 87.0, 76.0, 28.0),
+            ),
         ]:
             if not self._widget_occluded(rect):
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
@@ -2135,10 +2285,14 @@ class GessoStudioApp:
     # --- Live Desktop Launch ---
 
     def _meter_push_loop(self) -> None:
+        tick = 0
         while not self._stop_meter_ev.is_set():
+            tick += 1
             if self.is_playing and self.audio is not None:
                 meters = self.audio.poll_meters()
                 self.notebook.push_overlay("live_transport", self._build_transport_overlay(meters))
+            if self.render_busy and (tick % 3 == 0):
+                self.notebook.push_overlay("live_render", self._build_render_overlay())
             self._stop_meter_ev.wait(1.0 / 30.0)
 
     def run(self) -> int:

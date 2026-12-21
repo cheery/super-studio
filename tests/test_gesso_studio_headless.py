@@ -63,7 +63,8 @@ def test_spec015_example_4_canvas_first_context_menu_command_bar_scroll_zoom_and
 
             # Click item 0 (`× 0.5 (Derive & Replace)`) inside floating menu!
             mx, my, mw, _mh = studio._context_menu["rect"]
-            ui.click(mx + mw * 0.5, my + 52.0 + 13.0)
+            ay = float(studio._context_menu["actions_y"])
+            ui.click(mx + mw * 0.5, my + ay + 13.0)
             assert studio._context_menu is None
             bpm_after = studio.controller.graph.resolve_tag("project.bpm")
             assert bpm_after.is_derived is True
@@ -76,7 +77,8 @@ def test_spec015_example_4_canvas_first_context_menu_command_bar_scroll_zoom_and
             items = studio._context_menu["items"]
             thaw_idx = next(i for i, (lbl, _cmd, _c) in enumerate(items) if "Thaw" in lbl)
             mx, my, mw, _mh = studio._context_menu["rect"]
-            ui.click(mx + mw * 0.5, my + 52.0 + thaw_idx * 32.0 + 13.0)
+            ay = float(studio._context_menu["actions_y"])
+            ui.click(mx + mw * 0.5, my + ay + thaw_idx * 32.0 + 13.0)
             bpm_thawed = studio.controller.graph.resolve_tag("project.bpm")
             assert bpm_thawed.is_thawed and bpm_thawed.is_editable
 
@@ -111,7 +113,8 @@ def test_spec015_example_4_canvas_first_context_menu_command_bar_scroll_zoom_and
             assert studio._context_menu["node_id"] == active_p.id
             tr_idx = next(i for i, (lbl, _cmd, _c) in enumerate(studio._context_menu["items"]) if "Transpose -12" in lbl)
             mx, my, mw, _mh = studio._context_menu["rect"]
-            ui.click(mx + mw * 0.5, my + 52.0 + tr_idx * 32.0 + 13.0)
+            ay = float(studio._context_menu["actions_y"])
+            ui.click(mx + mw * 0.5, my + ay + tr_idx * 32.0 + 13.0)
             tr_phrase = studio._active_phrase()
             assert tr_phrase is not None and tr_phrase.is_derived
             assert [int(n["pitch"]) for n in tr_phrase.payload["notes"]] == [max(24, p - 12) for p in orig_pitches]
@@ -326,7 +329,8 @@ def test_bug021_render_ship_anchor_seed_context_menu_and_delete_phrase_from_edit
             # Click `× 2 (Derive & Replace)` inside Seed's context menu -> seed becomes derived `84`!
             idx_x2 = next(i for i, (lbl, _c, _a) in enumerate(studio._context_menu["items"]) if "× 2" in lbl)
             mx, my, mw, _mh = studio._context_menu["rect"]
-            ui.click(mx + mw * 0.5, my + 52.0 + idx_x2 * 32.0 + 13.0)
+            ay = float(studio._context_menu["actions_y"])
+            ui.click(mx + mw * 0.5, my + ay + idx_x2 * 32.0 + 13.0)
             assert studio._context_menu is None
             assert studio.seed_value == 84
             assert studio._ensure_seed_node().is_derived is True
@@ -338,8 +342,68 @@ def test_bug021_render_ship_anchor_seed_context_menu_and_delete_phrase_from_edit
             assert studio._context_menu["node_id"] == active_pid
             del_idx = next(i for i, (lbl, _c, _a) in enumerate(studio._context_menu["items"]) if "Delete Phrase" in lbl)
             mx, my, mw, _mh = studio._context_menu["rect"]
-            ui.click(mx + mw * 0.5, my + 52.0 + del_idx * 32.0 + 13.0)
+            ay = float(studio._context_menu["actions_y"])
+            ui.click(mx + mw * 0.5, my + ay + del_idx * 32.0 + 13.0)
             assert active_pid not in studio.controller.graph
             # Automatically switched to the next remaining phrase cleanly!
             assert studio._active_phrase() is not None
             assert studio._active_phrase().id != active_pid  # type: ignore[union-attr]
+
+
+def test_context_menu_inline_name_replace_with_named_and_live_render_overlay(tmp_path: Path) -> None:
+    """Verify inline Name field & Replace-with-Named in `NodeContextMenu`, plus live `live_render` progress overlay."""
+    with GessoStudioApp(
+        tmp_path / "proj_ctx_and_render",
+        enable_audio=False,
+        initial_view="editor",
+    ) as studio:
+        # Create a named Decimal (`Half Tempo = 90`) so `#bpm` has a same-kind named node to replace with!
+        alt_bpm = studio.controller.create_node({
+            "kind": "decimal",
+            "name": "Half Tempo",
+            "label": "Half Tempo",
+            "payload": {"value": "90", "unit": "bpm"},
+        })["node"]["id"]
+
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # 1. Right-click Seed field (unnamed) -> inline Name input + Save names it cleanly!
+            seed_id = studio._ensure_seed_node().id
+            ui.click(1280.0 - 280.0, 101.0, button="right")
+            assert studio._context_menu is not None
+            mx, my, mw, _mh = studio._context_menu["rect"]
+            ui.click(mx + 60.0, my + 63.0)
+            assert ui.inspect()["focused_widget"] == "ctx_rename_input"
+            ui.key("a", ctrl=True)
+            ui.type_text("Chorus Seed")
+            ui.key("Enter")
+            assert studio._context_menu is None
+            assert studio.controller.graph.get(seed_id).name == "Chorus Seed"
+
+            # 2. Right-click `#bpm` -> context menu shows BOTH inline Name input AND `Use: Half Tempo ⇄ Use`!
+            ui.click(470.0, 25.0, button="right")
+            assert studio._context_menu is not None
+            replace_ids = [rid for rid, _lbl in studio._context_menu["replace_opts"]]
+            assert alt_bpm in replace_ids
+            # Capture golden PNG of the enhanced context menu with Name + Replace-with-Named!
+            _maybe_dump_golden("node_context_menu_v2.png", ui.render_png())
+
+            # Select `alt_bpm` target and click `⇄ Use` button at `(mx + mw - 40, my + 95)`!
+            studio._ctx_replace_target = alt_bpm
+            mx, my, mw, _mh = studio._context_menu["rect"]
+            ui.click(mx + mw - 40.0, my + 95.0)
+            assert studio._context_menu is None
+            assert studio.controller.graph.resolve_tag("project.bpm").id == alt_bpm
+            assert studio._get_bpm() == pytest.approx(90.0)
+
+            # 3. Verify live animated `live_render` overlay while a render is in progress!
+            studio.render_busy = True
+            studio._render_started_at = time.monotonic() - 3.4
+            studio._render_job_desc = "Acoustic Piano (acestep)"
+            studio.render_status = "Rendering Acoustic Piano (acestep)..."
+            ui.apply(studio.notebook.build_update_messages())
+            ui.push_overlay("live_render", studio._build_render_overlay())
+            assert "live_render" in ui.inspect()["overlay_layers"]
+            _maybe_dump_golden("rendering_progress.png", ui.render_png())
+            studio.render_busy = False
+            ui.push_overlay("live_render", [])
