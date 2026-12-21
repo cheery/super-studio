@@ -8,6 +8,10 @@
 
 ## Next (Ordered Roadmap)
 
+### WRK-038: Notation Editor (Sheet Music View) & Multi-Stave Partituuri (`score`) Node
+- **Because:** Composing, reading vertical harmony across instruments, and entering expressive articulations/lyrics benefit from a real sheet-music notation editor backed by canonical `phrase` Piano Roll data, plus a first-class multi-stave Partituuri (`score`) DAG node that stacks multiple `phrase` staves (editable or procedurally generated) bound to multiple `voice`/instrument targets — including routing one `phrase` to multiple instruments simultaneously.
+- **Postcondition:** Canonical `score` node kind (`staves: [{staff_id, phrase_id, voice_id, clef, label}]`) in `core/`, `Piano | Steps | Score` view toggle inside single-Phrase Editor (editing canonical `phrase` notes, Note Shell articulations, and aligned lyrics directly on 5-line staves), dedicated Gesso GPU multi-stave Partituuri Editor (vertical beat-aligned treble/bass/grand/percussion staves, `#project.key` key signatures, `time_sig`, stems/beams/rests/ties/accidentals, live procedural staff updates, multi-instrument polyphonic preview & 1-click Score-to-Track render), and full offline tests + `tools/gate.py` 7/7 green.
+
 ### WRK-037: Portable Gestate WASM Audio FX Cartridges for Mixer Channels & `fx_chain` Nodes
 - **Because:** Gestate's physical-modeling DSP primitives (`allpass`, `damped`, `resonate`, `slide`, `wrapFold`, `softClip`, `reverb`, `compress`, SVFs) can compile into tiny portable `.wasm` audio-effect cartridges (e.g., shimmer reverb, spring tank, tape chorus/flanger, resonant comb filter, analog saturation/bitcrush, stereo widener) that plug straight into Super Studio's Mixer FX Rack and `fx_chain` nodes — both offline (`engine/mixer_dsp.py`) and live.
 - **Postcondition:** Audio-in → audio-out Gestate WASM FX cartridge manifest/ABI (`super-studio-wasm-fx/v1`), `wasm_fx` module type in `engine/mixer_dsp.py` with dynamic cartridge knobs in Gesso's bottom FX Rack, 3–4 starter FX cartridges in `models/wasm_fx/`, and full offline tests + `tools/gate.py` 7/7 green.
