@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-IGNORED_DIRS = {".git", ".venv", ".venvs", "__pycache__", "target", "node_modules", "outputs", "loras", ".pytest_cache"}
+IGNORED_DIRS = {".git", ".venv", ".venvs", "__pycache__", "target", "node_modules", "outputs", "loras", "albums", "models", ".pytest_cache"}
 LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 CARD_RE = re.compile(r"^###\s+(WRK-\d+):")

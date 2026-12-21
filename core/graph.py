@@ -14,6 +14,7 @@ import json
 import os
 import tempfile
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -40,6 +41,45 @@ from .models import (
 )
 
 SCHEMA_VERSION = "super-studio-dag-v1"
+
+
+@dataclass(frozen=True)
+class ExternalSyncDiff:
+    """Summary of graph changes applied from an external `studio.json` reload (`SPEC-030`)."""
+
+    added: tuple[str, ...] = ()
+    updated: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    tags_changed: tuple[str, ...] = ()
+
+    @property
+    def has_changes(self) -> bool:
+        return bool(self.added or self.updated or self.removed or self.tags_changed)
+
+    def summary(self, graph: "ProvenanceGraph | None" = None) -> str:
+        if not self.has_changes:
+            return ""
+        total_node_changes = len(self.added) + len(self.updated) + len(self.removed)
+        if total_node_changes == 1 and not self.tags_changed:
+            if self.added:
+                nid = self.added[0]
+                disp = graph._node_display_name(graph.get(nid)) if (graph is not None and nid in graph) else nid
+                return f"+{disp}"
+            if self.updated:
+                nid = self.updated[0]
+                disp = graph._node_display_name(graph.get(nid)) if (graph is not None and nid in graph) else nid
+                return f"~{disp}"
+            return f"-{self.removed[0]}"
+        parts: list[str] = []
+        if self.added:
+            parts.append(f"+{len(self.added)}")
+        if self.updated:
+            parts.append(f"~{len(self.updated)}")
+        if self.removed:
+            parts.append(f"-{len(self.removed)}")
+        if self.tags_changed:
+            parts.append(f"{len(self.tags_changed)} tag" + ("s" if len(self.tags_changed) != 1 else ""))
+        return ", ".join(parts)
 
 
 class ProvenanceGraph:
@@ -1302,6 +1342,58 @@ class ProvenanceGraph:
         self._nodes, self._tags, self._counter = self._redo_stack.pop()
         self._invalidate_caches()
         return True
+
+    def apply_external_snapshot(
+        self,
+        incoming: "ProvenanceGraph",
+        *,
+        record_undo: bool = True,
+    ) -> ExternalSyncDiff:
+        """Atomically swap graph contents from an externally reloaded `ProvenanceGraph` (`SPEC-030`).
+
+        Preserves Python object identity, bumps `version` in `O(1)`, and optionally pushes the
+        prior snapshot onto `_undo_stack` so `Ctrl+Z` can undo an external edit. Identical graph
+        states are a complete no-op (`has_changes == False`, zero undo churn).
+        """
+        old_ids = set(self._nodes.keys())
+        new_ids = set(incoming._nodes.keys())
+        added = tuple(sorted(new_ids - old_ids))
+        removed = tuple(sorted(old_ids - new_ids))
+        updated_list: list[str] = []
+        for nid in sorted(old_ids & new_ids):
+            old_n = self._nodes[nid]
+            new_n = incoming._nodes[nid]
+            if (
+                old_n.content_hash != new_n.content_hash
+                or old_n.name != new_n.name
+                or old_n.label != new_n.label
+                or old_n.origin != new_n.origin
+                or old_n.metadata != new_n.metadata
+            ):
+                updated_list.append(nid)
+        tags_changed = tuple(
+            sorted(
+                t
+                for t in (set(self._tags.keys()) | set(incoming._tags.keys()))
+                if self._tags.get(t) != incoming._tags.get(t)
+            )
+        )
+        diff = ExternalSyncDiff(
+            added=added,
+            updated=tuple(updated_list),
+            removed=removed,
+            tags_changed=tags_changed,
+        )
+        if not diff.has_changes:
+            return diff
+        if record_undo:
+            self._push_undo()
+        else:
+            self._invalidate_caches()
+        self._nodes = dict(incoming._nodes)
+        self._tags = dict(incoming._tags)
+        self._counter = max(self._counter, incoming._counter)
+        return diff
 
     # ------------------------------------------------------------------
     # Serialization & Atomic Persistence

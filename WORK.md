@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-030` Physical-Modeling Gestate WASM Cartridge Library complete!)*
+*(Queue open — `WRK-035` Live External Project Sync & Smooth Hot-Reload complete!)*
 
 ## Next (Ordered Roadmap)
 
@@ -29,6 +29,11 @@
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ## Done
+
+### WRK-035: Live External Project Sync & Smooth Hot-Reload (`SPEC-030`)
+- **Because:** Editing a project's `studio.json` externally (by an AI assistant, generator script, or collaborator) while Super Studio is open previously left the open editor showing stale state until restarted.
+- **Spec:** `specs/030-live-external-project-sync.md`
+- **Postcondition:** Shipped `ExternalSyncDiff` + undoable in-place `ProvenanceGraph.apply_external_snapshot()` in `core/graph.py`, off-lock `StudioApp.sync_from_disk_if_changed()` with `_save_gen` local-save race guard & partial-write recovery in `ui/server.py`, `project.reload` in `ui/commands.py`, and `GessoStudioApp` 250 ms live background watcher with drag/render deferral, viewport/selection preservation, thread-safe `_render_studio()`/`push_update()` locking, and live audio hot-swap in `ui/gesso_app.py`; verified by `tests/test_external_project_sync.py` (6 passed), full `pytest -q tests`, and `tools/gate.py` 7/7 green.
 
 ### WRK-030: Expanded Portable Gestate WASM Synth Cartridge Library (Physical-Modeling Collection)
 - **Because:** `WRK-014` shipped 3 starter cartridges (`gestate_violin_v1`, `gestate_polysaw_v1`, `gestate_drums_v1`), leaving Gestate's physical-modeling primitives (Karplus-Strong `slide` waveguides, modal struck `resonate` bars/bells/membranes, blown `pmSelf` wind pipes, and dispersive nonlinear bronze cymbal plates) untapped in Super Studio.

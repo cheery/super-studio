@@ -2766,6 +2766,28 @@ class CommandBus:
             canon = format_command("view.toggle_hidden", val) if val is not None else "view.toggle_hidden"
             return "Toggled hidden nodes", {"value": val}, False, canon
 
+        if v == "project.reload":
+            diff = c.sync_from_disk_if_changed(force=True)
+            if diff is not None and diff.has_changes:
+                summary_part = diff.summary(c.graph)
+                self._undo_labels.append(f"External sync ({summary_part})")
+                self._redo_labels.clear()
+                self._call_hook("on_external_sync", diff)
+                self._call_hook("on_graph_changed")
+                return (
+                    f"Synced: {summary_part}",
+                    {
+                        "changed": True,
+                        "added": list(diff.added),
+                        "updated": list(diff.updated),
+                        "removed": list(diff.removed),
+                        "tags_changed": list(diff.tags_changed),
+                    },
+                    False,
+                    "project.reload",
+                )
+            return "Project already up to date", {"changed": False}, False, "project.reload"
+
         if v == "history.undo":
             res = c.undo()
             if res["changed"] and self._undo_labels:

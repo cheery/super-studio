@@ -15,7 +15,7 @@ from .errors import (
     PayloadValidationError,
     UnknownNodeKindError,
 )
-from .graph import ProvenanceGraph, SCHEMA_VERSION
+from .graph import ExternalSyncDiff, ProvenanceGraph, SCHEMA_VERSION
 from .hashing import canonical_decimal_str, canonical_json, sha256_hex
 from .kinds import (
     KindSpec,
@@ -82,6 +82,7 @@ __all__ = [
     "Derivation",
     "DuplicateNodeError",
     "EmptyLyricsError",
+    "ExternalSyncDiff",
     "ImmutableNodeError",
     "InvalidThawError",
     "KindSpec",

@@ -36,6 +36,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from core import (
+    ExternalSyncDiff,
     NOTE_SHELL_SPECS,
     Node,
     TIME_SIG_PRESETS,
@@ -209,6 +210,8 @@ class GessoStudioApp:
         audio_fade_in: bool = True,
         initial_view: str = "editor",
         show_outliner: bool = True,
+        auto_sync_external: bool = True,
+        external_sync_interval_sec: float = 0.25,
     ) -> None:
         self.gesso = _import_gesso()
         self.controller = StudioApp(project_dir, engines=engines)
@@ -368,7 +371,10 @@ class GessoStudioApp:
         )
         self._render_thread.start()
 
-        # Optional 30 Hz live transport/meter push thread (started only in interactive `run()`)
+        # Optional 30 Hz live transport/meter + external project sync push thread (started in `run()`)
+        self._auto_sync_external: bool = bool(auto_sync_external)
+        self._external_sync_interval_sec: float = max(0.05, float(external_sync_interval_sec))
+        self._last_external_sync_check: float = 0.0
         self._stop_meter_ev = threading.Event()
         self._meter_thread: threading.Thread | None = None
 
@@ -379,6 +385,7 @@ class GessoStudioApp:
                 "on_node_selected": self._hook_node_selected,
                 "on_node_replaced": self._hook_node_replaced,
                 "on_node_deleted": self._hook_node_deleted,
+                "on_external_sync": self._hook_external_sync,
                 "on_graph_changed": self._ensure_selections,
                 "on_rendered": self._hook_rendered,
                 "on_mixer_live_update": self._hook_mixer_live_update,
@@ -524,9 +531,14 @@ class GessoStudioApp:
         res = self.bus.execute(line)
         self._ensure_selections()
         if res.ok:
-            self.status_message = "Saved" if res.verb not in ("transport.play", "transport.stop") else res.summary
+            if res.verb == "project.reload":
+                self.status_message = "Synced" if res.data.get("changed") else self.status_message
+            elif res.verb in ("transport.play", "transport.stop"):
+                self.status_message = res.summary
+            else:
+                self.status_message = "Saved"
             if res.verb not in ("transport.play", "transport.stop"):
-                self._sync_live_audio_if_needed(verb=res.verb)
+                self._sync_live_audio_if_needed(verb="external.reload" if res.verb == "project.reload" else res.verb)
         else:
             self.status_message = "Error"
         if toast:
@@ -537,6 +549,113 @@ class GessoStudioApp:
                 except Exception:
                     pass
         return res
+
+    def _hook_external_sync(self, diff: ExternalSyncDiff) -> None:
+        self._reconcile_ui_after_external_sync(diff)
+
+    def _is_user_gesture_active(self) -> bool:
+        """True while the user is mid-drag/marquee so external reloads defer smoothly (`SPEC-030`)."""
+        return bool(
+            self._pr_drag
+            or self._pr_marquee
+            or self._pr_hscroll_drag
+            or self._tr_drag
+            or self._tr_marquee
+            or self._tr_hscroll_drag
+            or self._tr_vscroll_drag
+            or self._curve_drag
+            or self._mixer_drag
+        )
+
+    def _reconcile_ui_after_external_sync(self, diff: ExternalSyncDiff) -> None:
+        """Preserve focus/viewport while pruning any stale selections or transient edit buffers (`SPEC-030`)."""
+        g = self.controller.graph
+        self._hygiene_cache_ver = -1
+        self._anchor_cache_key = None
+
+        changed_ids = set(diff.updated) | set(diff.removed)
+        if self._val_edit_node_id and self._val_edit_node_id in changed_ids:
+            self._val_edit_node_id = None
+        if self._voice_ref_node_id and self._voice_ref_node_id in changed_ids:
+            self._voice_ref_node_id = None
+        if self._context_menu is not None:
+            cm_nid = str(self._context_menu.get("node_id") or "")
+            if cm_nid and cm_nid not in g:
+                self._context_menu = None
+        if self.selected_seed_node_id and self.selected_seed_node_id not in g:
+            self.selected_seed_node_id = None
+        if self.selected_mixer_channel_id and self.selected_mixer_channel_id not in g:
+            self.selected_mixer_channel_id = None
+        if self._fx_active_chain_id and self._fx_active_chain_id not in g:
+            self._fx_active_chain_id = None
+
+        self._ensure_selections()
+
+        # Clamp Piano Roll note selection to valid note indices on active phrase
+        phrase = self._active_phrase()
+        if phrase is not None:
+            n_notes = len(phrase.payload.get("notes") or ())
+            self.selected_note_indices = {i for i in self.selected_note_indices if 0 <= i < n_notes}
+        else:
+            self.selected_note_indices.clear()
+
+        # Prune Track clip/auto/lane selections to valid IDs on active track
+        track = self._active_track()
+        if track is not None:
+            valid_clips = {str(c.get("id", "")) for c in (track.payload.get("clips") or ())}
+            valid_autos = {str(a.get("id", "")) for a in (track.payload.get("automations") or ())}
+            valid_lanes = {str(ln.get("id", "")) for ln in (track.payload.get("lanes") or ())}
+            self._tr_selected_clip_ids &= valid_clips
+            self._tr_selected_auto_ids &= valid_autos
+            if self._tr_selected_lane_id and self._tr_selected_lane_id not in valid_lanes:
+                self._tr_selected_lane_id = None
+        else:
+            self._tr_selected_clip_ids.clear()
+            self._tr_selected_auto_ids.clear()
+            self._tr_selected_lane_id = None
+
+        # Clamp curve breakpoint selection if active focal node is a curve
+        focal = self._focal_node()
+        if focal is not None and focal.kind == "curve":
+            n_pts = len(focal.payload.get("points") or ())
+            if self._curve_selected_pt is not None and not (0 <= self._curve_selected_pt < n_pts):
+                self._curve_selected_pt = None
+        else:
+            self._curve_selected_pt = None
+
+        self._sync_render_anchor()
+
+    def _push_notebook_update(self) -> None:
+        """Thread-safe `notebook.push_update()` serialized with `_render_studio()` (`SPEC-030`)."""
+        with self.controller._lock:
+            self.notebook.push_update()
+
+    def sync_external_changes(
+        self,
+        *,
+        force: bool = False,
+        from_worker: bool = False,
+        push_ui: bool = False,
+    ) -> ExternalSyncDiff | None:
+        """Pull external `studio.json` changes smoothly into the open UI and live audio (`SPEC-030`)."""
+        if not force and (self._is_user_gesture_active() or self.render_busy):
+            return None
+        if not force and not self.controller.disk_has_external_change():
+            return None
+        diff = self.controller.sync_from_disk_if_changed(force=force)
+        if diff is None or not diff.has_changes:
+            return None
+        with self.controller._lock:
+            summary = diff.summary(self.controller.graph)
+            self.bus._undo_labels.append(f"External sync ({summary})")
+            self.bus._redo_labels.clear()
+            self._reconcile_ui_after_external_sync(diff)
+            self._sync_live_audio_if_needed(verb="external.reload", from_worker=from_worker)
+            self.status_message = "Synced"
+            if push_ui:
+                self.notebook.push_toast(f"↻ Synced: {summary}")
+                self.notebook.push_update()
+        return diff
 
     def _hook_node_selected(self, node_id: str) -> None:
         if node_id not in self.controller.graph:
@@ -1282,7 +1401,7 @@ class GessoStudioApp:
                 same_track = self._live_track_sig is not None and self._live_track_sig[0] == tsig[0]
                 self._sync_audio_for_track(preserve_position=same_track)
                 self._patch_live_transport_overlay(from_worker=from_worker)
-            elif verb in ("history.undo", "history.redo", "node.set"):
+            elif verb in ("history.undo", "history.redo", "node.set", "external.reload"):
                 self._push_mixer_controls_to_live_audio()
         elif self.play_mode == "realization":
             if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
@@ -1965,7 +2084,7 @@ class GessoStudioApp:
         self.render_status = f"Rendering {desc}..." + (f" (+{rem} queued)" if rem else "")
         self._sync_shell_policy()
         self.notebook.push_overlay("live_render", self._build_render_overlay().commands)
-        self.notebook.push_update()
+        self._push_notebook_update()
 
         try:
             res = self.controller.execute_async_recompute_node(node_id)
@@ -1998,7 +2117,7 @@ class GessoStudioApp:
                 self.notebook.push_overlay("live_render", [])
             else:
                 self.notebook.push_overlay("live_render", self._build_render_overlay().commands)
-            self.notebook.push_update()
+            self._push_notebook_update()
 
     def _execute_render_job(self, job: dict[str, Any], *, push: bool) -> None:
         try:
@@ -2009,7 +2128,7 @@ class GessoStudioApp:
             self._last_render_error = None
             if push:
                 self.notebook.push_toast(f"Ready: {node_d.get('label') or node_d['id']}{hit}")
-                self.notebook.push_update()
+                self._push_notebook_update()
             else:
                 self.notebook.ctx.toast(f"Ready: {node_d.get('label') or node_d['id']}{hit}")
         except Exception as exc:
@@ -2018,7 +2137,7 @@ class GessoStudioApp:
             self._last_render_error = msg
             if push:
                 self.notebook.push_toast(msg)
-                self.notebook.push_update()
+                self._push_notebook_update()
             else:
                 self.notebook.ctx.toast(msg)
         finally:
@@ -4551,6 +4670,10 @@ class GessoStudioApp:
     # --- Rendering (Topbar + Canvas Home / Focused Editor + Command Bar + NodeContextMenu) ---
 
     def _render_studio(self, ctx: Any) -> Any:
+        with self.controller._lock:
+            return self._render_studio_unlocked(ctx)
+
+    def _render_studio_unlocked(self, ctx: Any) -> Any:
         self._ensure_selections()
         vw, vh = self._logical_viewport(ctx)
         nb = self.notebook
@@ -4566,7 +4689,8 @@ class GessoStudioApp:
             fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1F2937),
         )
         sc.text(16, 15, "SUPER STUDIO", font_size=13.5, bold=True, color=C.from_hex(0x38BDF8))
-        sc.text(130, 17, self._trunc(self.status_message, 48.0, 10.0, mono=True), font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        status_col = 0x38BDF8 if self.status_message == "Synced" else (0xF87171 if self.status_message == "Error" else 0x94A3B8)
+        sc.text(130, 17, self._trunc(self.status_message, 48.0, 10.0, mono=True), font_size=10.0, mono=True, color=C.from_hex(status_col))
 
         dag_btn_rect = (182.0, 11.0, 58.0, 28.0)
         nb.button(
@@ -8717,6 +8841,14 @@ class GessoStudioApp:
                 self.notebook.push_overlay("live_transport", self._build_transport_overlay(meters))
             if self.render_busy and (tick % 3 == 0):
                 self.notebook.push_overlay("live_render", self._build_render_overlay())
+            if self._auto_sync_external:
+                now = time.monotonic()
+                if now - self._last_external_sync_check >= self._external_sync_interval_sec:
+                    self._last_external_sync_check = now
+                    try:
+                        self.sync_external_changes(from_worker=True, push_ui=True)
+                    except Exception:
+                        pass
             self._stop_meter_ev.wait(1.0 / 30.0)
 
     def run(self) -> int:

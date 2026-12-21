@@ -7,6 +7,7 @@ directly over `core.ProvenanceGraph`, `engine.AudioBlobStore`, and `engine.Studi
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import mimetypes
 import re
@@ -22,6 +23,7 @@ from core import (
     CycleError,
     DuplicateNodeError,
     EmptyLyricsError,
+    ExternalSyncDiff,
     ImmutableNodeError,
     InvalidThawError,
     MissingNodeError,
@@ -394,15 +396,90 @@ class StudioApp:
             eng_map.update(engines)
         self.runner = StudioRunner(self.blob_store, engines=eng_map)
         self._lock = threading.RLock()
+        self._save_gen: int = 0
+        self._last_disk_stat: tuple[int, int, int] | None = None
+        self._last_disk_sha: str = ""
 
         if self.graph_path.is_file():
             self.graph = ProvenanceGraph.load_json(self.graph_path)
+            self._record_disk_signature()
         else:
             self.graph = build_starter_graph()
-            self.graph.save_json(self.graph_path)
+            self._save()
+
+    @staticmethod
+    def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+        try:
+            st = path.stat()
+            return (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+        except OSError:
+            return None
+
+    def _record_disk_signature(self) -> None:
+        st = self._stat_sig(self.graph_path)
+        sha = ""
+        if st is not None:
+            try:
+                sha = hashlib.sha256(self.graph_path.read_bytes()).hexdigest()
+            except OSError:
+                sha = ""
+        self._last_disk_stat = st
+        self._last_disk_sha = sha
 
     def _save(self) -> None:
         self.graph.save_json(self.graph_path)
+        self._save_gen += 1
+        self._record_disk_signature()
+
+    def disk_has_external_change(self) -> bool:
+        """Fast `O(1)` lock-free `stat()` check for external `studio.json` edits (`SPEC-030`)."""
+        st = self._stat_sig(self.graph_path)
+        return st is not None and st != self._last_disk_stat
+
+    def sync_from_disk_if_changed(self, *, force: bool = False) -> ExternalSyncDiff | None:
+        """Reload `studio.json` if modified externally (off-lock parse + local-save race guard).
+
+        Returns `ExternalSyncDiff` when the in-memory graph actually changed, or `None` when
+        unchanged, partially written/invalid JSON, or superseded by a concurrent local `_save()`.
+        """
+        with self._lock:
+            expected_gen = self._save_gen
+            last_stat = self._last_disk_stat
+            last_sha = self._last_disk_sha
+            registry = self.graph.registry
+
+        st = self._stat_sig(self.graph_path)
+        if st is None:
+            return None
+        if not force and st == last_stat:
+            return None
+
+        try:
+            raw_bytes = self.graph_path.read_bytes()
+        except OSError:
+            return None
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        if not force and sha == last_sha:
+            with self._lock:
+                if self._save_gen == expected_gen:
+                    self._last_disk_stat = st
+            return None
+
+        try:
+            raw_obj = json.loads(raw_bytes.decode("utf-8"))
+            incoming = ProvenanceGraph.from_dict(raw_obj, registry=registry)
+        except Exception:
+            # Partial / mid-write JSON on disk: leave `_last_disk_stat` untouched to retry next tick.
+            return None
+
+        with self._lock:
+            if self._save_gen != expected_gen:
+                # Local edit saved while we were parsing an older disk snapshot — never clobber it.
+                return None
+            diff = self.graph.apply_external_snapshot(incoming, record_undo=True)
+            self._last_disk_stat = st
+            self._last_disk_sha = sha
+            return diff if diff.has_changes else None
 
     def _serialize_node(self, node: Node, *, in_use_ids: set[str] | None = None) -> dict[str, Any]:
         d = node.to_dict()
@@ -1580,6 +1657,7 @@ def make_handler(app: StudioApp) -> type[BaseHTTPRequestHandler]:
             path = parsed.path
             try:
                 if path == "/api/state":
+                    app.sync_from_disk_if_changed()
                     self._send_json(HTTPStatus.OK, app.get_state())
                     return
                 if path == "/api/wasm-cartridges":
