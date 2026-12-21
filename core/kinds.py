@@ -563,6 +563,76 @@ def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ..
     return tuple(refs)
 
 
+def rewrite_structural_refs(
+    kind: str, payload: dict[str, Any], old_id: str, new_id: str
+) -> tuple[dict[str, Any], bool]:
+    """Return a deep-copied payload with structural references to `old_id` rewritten to `new_id`."""
+    out = deepcopy(payload)
+    changed = False
+
+    def _rw_field(container: dict[str, Any], key: str) -> None:
+        nonlocal changed
+        if container.get(key) == old_id:
+            container[key] = new_id
+            changed = True
+
+    if kind == "phrase":
+        _rw_field(out, "lyrics_node_id")
+    elif kind == "voice":
+        _rw_field(out, "caption_node_id")
+        _rw_field(out, "timbre_ref_node_id")
+    elif kind == "fx_chain":
+        for mod in out.get("modules") or ():
+            if isinstance(mod, dict):
+                _rw_field(mod, "sidechain_node_id")
+                extra_in = mod.get("inputs")
+                if isinstance(extra_in, dict):
+                    for k, v in list(extra_in.items()):
+                        if v == old_id:
+                            extra_in[k] = new_id
+                            changed = True
+    elif kind == "track":
+        for clip in out.get("clips") or ():
+            if isinstance(clip, dict):
+                _rw_field(clip, "source_node_id")
+                _rw_field(clip, "realization_id")
+        for auto in out.get("automations") or ():
+            if isinstance(auto, dict):
+                _rw_field(auto, "curve_node_id")
+    elif kind == "mix_channel":
+        for key in ("source_node_id", "gain_node_id", "pan_node_id", "fx_chain_node_id"):
+            _rw_field(out, key)
+        sends = out.get("sends")
+        if isinstance(sends, list):
+            for s in sends:
+                if isinstance(s, dict):
+                    _rw_field(s, "target_channel_id")
+                    _rw_field(s, "level_node_id")
+    elif kind == "mix_board":
+        ch_ids = out.get("channel_ids")
+        if isinstance(ch_ids, list):
+            for i, cid in enumerate(ch_ids):
+                if cid == old_id:
+                    ch_ids[i] = new_id
+                    changed = True
+        for key in ("gain_node_id", "pan_node_id", "target_lufs_node_id", "fx_chain_node_id"):
+            _rw_field(out, key)
+        sends = out.get("sends")
+        if isinstance(sends, list):
+            for s in sends:
+                if isinstance(s, dict):
+                    _rw_field(s, "target_channel_id")
+                    _rw_field(s, "level_node_id")
+    elif kind == "mix_chain":
+        ch_ids = out.get("channel_ids")
+        if isinstance(ch_ids, list):
+            for i, cid in enumerate(ch_ids):
+                if cid == old_id:
+                    ch_ids[i] = new_id
+                    changed = True
+    return out, changed
+
+
 def _normalize_mix_chain(payload: Any) -> dict[str, Any]:
     d = _require_dict("mix_chain", payload)
     name = _require_str("mix_chain", "name", d.get("name", "Master"), allow_empty=False)

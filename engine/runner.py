@@ -105,6 +105,128 @@ class StudioRunner:
         return align_lyrics_to_notes(lyrics, phrase.payload["notes"])
 
     # ------------------------------------------------------------------
+    # Live Pure-Python Derivations (`SPEC-015`: `decimal.transform`, `phrase.transpose`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _compute_decimal_transform_payload(
+        src: Node,
+        *,
+        op: str,
+        factor: Decimal | None = None,
+        delta: Decimal | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any], str]:
+        if src.kind != "decimal":
+            raise TypeError(f"Expected `decimal` node, got `{src.kind}` ({src.id})")
+        val = src.as_decimal()
+        unit = str(src.payload.get("unit", ""))
+        op_norm = op.strip().lower()
+        if op_norm == "scale":
+            if factor is None:
+                raise ValueError("`decimal.transform` with op='scale' requires `factor`")
+            fac = Decimal(str(factor))
+            out_val = (val * fac).normalize()
+            params = {"op": "scale", "factor": str(fac)}
+            suffix = f"×{fac.normalize()}"
+        elif op_norm == "offset":
+            if delta is None:
+                raise ValueError("`decimal.transform` with op='offset' requires `delta`")
+            dlt = Decimal(str(delta))
+            out_val = (val + dlt).normalize()
+            params = {"op": "offset", "delta": str(dlt)}
+            sign = "+" if dlt >= 0 else ""
+            suffix = f"{sign}{dlt.normalize()}"
+        else:
+            raise ValueError(f"Unsupported decimal.transform op `{op}` (expected 'scale' or 'offset')")
+        if unit.lower() == "bpm" and not (Decimal("30") <= out_val <= Decimal("260")):
+            raise ValueError(f"Derived BPM must be between 30 and 260 (got {out_val})")
+        return {"value": out_val, "unit": unit}, params, suffix
+
+    def derive_decimal_transform(
+        self,
+        graph: ProvenanceGraph,
+        input_id: str,
+        *,
+        op: str = "scale",
+        factor: Decimal | float | str | None = None,
+        delta: Decimal | float | str | None = None,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a live `decimal` node via `decimal.transform` (`scale`/`offset`), optionally replacing `replace_id`."""
+        src = graph.get(input_id)
+        fac = Decimal(str(factor)) if factor is not None else None
+        dlt = Decimal(str(delta)) if delta is not None else None
+        payload, params, suffix = self._compute_decimal_transform_payload(src, op=op, factor=fac, delta=dlt)
+        base_name = src.name or src.label or src.id
+        derived = graph.derive(
+            "decimal.transform",
+            inputs={"value": src.id},
+            kind="decimal",
+            payload=payload,
+            output_key="value",
+            params=params,
+            name=name or f"{base_name} ({suffix})",
+            label=label or f"{base_name} ({suffix})",
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    @staticmethod
+    def _compute_phrase_transpose_payload(src: Node, semitones: int) -> dict[str, Any]:
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({src.id})")
+        semi = int(semitones)
+        if not (-36 <= semi <= 36):
+            raise ValueError(f"Transpose semitones must be in [-36, 36], got {semi}")
+        out = src.payload_copy()
+        sign = "+" if semi >= 0 else ""
+        out["name"] = f"{src.payload.get('name') or src.name or src.id} ({sign}{semi}st)"
+        new_notes: list[dict[str, Any]] = []
+        for nt in out.get("notes") or ():
+            nd = dict(nt)
+            nd["pitch"] = max(24, min(108, int(nd.get("pitch", 60)) + semi))
+            new_notes.append(nd)
+        out["notes"] = new_notes
+        return out
+
+    def derive_phrase_transpose(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        semitones: int,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a live transposed `phrase` node (`phrase.transpose`), optionally replacing `replace_id`."""
+        src = graph.get(phrase_id)
+        semi = int(semitones)
+        payload = self._compute_phrase_transpose_payload(src, semi)
+        sign = "+" if semi >= 0 else ""
+        base_name = src.name or src.payload.get("name") or src.id
+        derived = graph.derive(
+            "phrase.transpose",
+            inputs={"phrase": src.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params={"semitones": semi},
+            name=name or f"{base_name} ({sign}{semi}st)",
+            label=label or f"{base_name} ({sign}{semi}st)",
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    # ------------------------------------------------------------------
     # Audio Rendering (Tag Resolution + Pre-GPU Idempotent Caching)
     # ------------------------------------------------------------------
 
@@ -197,6 +319,115 @@ class StudioRunner:
                 return p.resolve()
         return None
 
+    def find_anchored_realization(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        voice_id: str,
+        *,
+        seed: int = 42,
+        engine_id: str | None = None,
+        bpm_node_id: str | None = None,
+        key_node_id: str | None = None,
+        song_map_id: str | None = None,
+        lyrics_node_id: str | None = None,
+        prefix_realization_id: str | None = None,
+        section_name: str = "",
+        params: Mapping[str, Any] | None = None,
+        sample_rate: int = 48000,
+    ) -> Node | None:
+        """Content-addressed 'ship anchor' lookup for `(phrase, voice, seed, bpm, key, engine, params)`.
+
+        Returns an existing non-stale derived `Realization` node whose semantic inputs & audio blob
+        already match — even if triggered via a different `seed_node_id` holding the same integer seed!
+        """
+        if phrase_id not in graph or voice_id not in graph:
+            return None
+        phrase = graph.get(phrase_id)
+        voice = graph.get(voice_id)
+        if phrase.kind != "phrase" or voice.kind != "voice":
+            return None
+
+        bpm, key, _ctx_inputs = self._resolve_bpm_and_key(
+            graph, bpm_node_id=bpm_node_id, key_node_id=key_node_id, song_map_id=song_map_id
+        )
+        target_engine_id = engine_id or str(voice.payload.get("engine_id", "acestep"))
+        command = f"audio.render.{target_engine_id}"
+        merged_params = dict(voice.payload.get("default_params") or {})
+        if params:
+            merged_params.update(params)
+
+        phrase_hash = graph.effective_content_hash(phrase.id)
+        voice_hash = graph.effective_content_hash(voice.id)
+        lyrics_hash = graph.effective_content_hash(lyrics_node_id) if lyrics_node_id and lyrics_node_id in graph else None
+        prefix_hash = graph.effective_content_hash(prefix_realization_id) if prefix_realization_id and prefix_realization_id in graph else None
+        target_seed = int(seed)
+
+        for cand in reversed(graph.nodes(kind="realization")):
+            orig = cand.origin
+            if not isinstance(orig, Derivation) or orig.command != command:
+                continue
+            if graph.is_stale(cand.id):
+                continue
+            sha = str(cand.payload.get("audio_sha256", ""))
+            if not sha or not self.blob_store.has(sha):
+                continue
+
+            # Compare phrase & voice semantic hashes
+            cand_p_ids = orig.inputs.get("phrase", ())
+            cand_v_ids = orig.inputs.get("voice", ())
+            if not cand_p_ids or not cand_v_ids:
+                continue
+            if cand_p_ids[0] not in graph or cand_v_ids[0] not in graph:
+                continue
+            if graph.effective_content_hash(cand_p_ids[0]) != phrase_hash:
+                continue
+            if graph.effective_content_hash(cand_v_ids[0]) != voice_hash:
+                continue
+
+            # Compare seed value (whether wired as a `decimal` node or inline recipe param)
+            if "seed" in orig.inputs and orig.inputs["seed"]:
+                sid = orig.inputs["seed"][0]
+                if sid not in graph or graph.get(sid).kind != "decimal":
+                    continue
+                cand_seed = int(graph.get(sid).as_decimal())
+            else:
+                cand_seed = int(orig.params.get("seed", 42))
+            if cand_seed != target_seed:
+                continue
+
+            # Compare effective BPM & Key
+            c_bpm_id = orig.inputs["bpm"][0] if orig.inputs.get("bpm") else None
+            c_key_id = orig.inputs["key"][0] if orig.inputs.get("key") else None
+            c_sm_id = orig.inputs["song_map"][0] if orig.inputs.get("song_map") else None
+            try:
+                c_bpm, c_key, _ = self._resolve_bpm_and_key(
+                    graph, bpm_node_id=c_bpm_id, key_node_id=c_key_id, song_map_id=c_sm_id
+                )
+            except Exception:
+                continue
+            if abs(c_bpm - bpm) > 1e-6 or c_key != key:
+                continue
+
+            # Compare optional lyrics / prefix / section / sample_rate / engine params
+            c_lyr_id = orig.inputs["lyrics"][0] if orig.inputs.get("lyrics") else None
+            c_lyr_hash = graph.effective_content_hash(c_lyr_id) if c_lyr_id and c_lyr_id in graph else None
+            if c_lyr_hash != lyrics_hash:
+                continue
+            c_pref_id = orig.inputs["prefix"][0] if orig.inputs.get("prefix") else None
+            c_pref_hash = graph.effective_content_hash(c_pref_id) if c_pref_id and c_pref_id in graph else None
+            if c_pref_hash != prefix_hash:
+                continue
+            if str(orig.params.get("section_name", "")) != section_name:
+                continue
+            if int(orig.params.get("sample_rate", 48000)) != int(sample_rate):
+                continue
+            if dict(orig.params.get("params") or {}) != merged_params:
+                continue
+
+            return cand
+        return None
+
     def render_realization(
         self,
         graph: ProvenanceGraph,
@@ -272,7 +503,7 @@ class StudioRunner:
         if seed_node_id is None:
             recipe_params["seed"] = resolved_seed
 
-        # ENG-2: Pre-GPU idempotent cache hit!
+        # ENG-2 + Ship-Anchor lookup: Pre-GPU idempotent cache hit (exact node IDs OR semantic `(phrase, voice, seed)` match)!
         cached = graph.find_derived(command, inputs, output_key="audio", params=recipe_params)
         if cached is not None:
             sha = cached.payload["audio_sha256"]
@@ -283,6 +514,29 @@ class StudioRunner:
                     cache_hit=True,
                     warnings=(),
                 )
+        anchored = self.find_anchored_realization(
+            graph,
+            phrase.id,
+            voice.id,
+            seed=resolved_seed,
+            engine_id=target_engine_id,
+            bpm_node_id=bpm_node_id,
+            key_node_id=key_node_id,
+            song_map_id=song_map_id,
+            lyrics_node_id=lyrics_node_id,
+            prefix_realization_id=prefix_realization_id,
+            section_name=section_name,
+            params=params,
+            sample_rate=sample_rate,
+        )
+        if anchored is not None:
+            sha = anchored.payload["audio_sha256"]
+            return RenderExecution(
+                node=anchored,
+                audio_path=self.blob_store.path_for(sha),
+                cache_hit=True,
+                warnings=(),
+            )
 
         ref_path = self._resolve_timbre_ref_path(graph, voice)
         caption = self._resolve_voice_caption(graph, voice)
@@ -1257,6 +1511,22 @@ class StudioRunner:
             return False, ()
 
         orig = node.origin
+        if orig.command == "decimal.transform":
+            src = graph.get(orig.inputs["value"][0])
+            op = str(orig.params.get("op", "scale"))
+            fac = Decimal(str(orig.params["factor"])) if "factor" in orig.params else None
+            dlt = Decimal(str(orig.params["delta"])) if "delta" in orig.params else None
+            payload, _p, _s = self._compute_decimal_transform_payload(src, op=op, factor=fac, delta=dlt)
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command == "phrase.transpose":
+            src = graph.get(orig.inputs["phrase"][0])
+            semi = int(orig.params.get("semitones", 0))
+            payload = self._compute_phrase_transpose_payload(src, semi)
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
         if orig.command == "finnish.detect_key":
             phrase_id = orig.inputs["phrase"][0]
             phrase = graph.get(phrase_id)

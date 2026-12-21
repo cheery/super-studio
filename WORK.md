@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-017-p2` complete; ready for Phase 3 Lenses 2/3/4 or Wayland dogfooding `python3 -m ui --gesso`.)*
+*(Queue open — `WRK-018` complete; ready for Wayland dogfooding `python3 -m ui --gesso --project /tmp/super-studio-gesso-test` before porting Voices/Tracks/Mixer.)*
 
 ## Next (Ordered Next-Generation Roadmap)
 
@@ -34,6 +34,11 @@
 - **Postcondition:** Pure-Python generators in `core/`/`engine/` produce deterministic derived `phrase` nodes from editable `Decimal`/chord parameters (`E(k, n, rot)`, swing, velocity accents, scale/chord voicing) with instant UI creation, live parameter re-derivation, and 1-click `Thaw` into manual Piano Roll editing (`pytest` + `tools/gate.py` 7/7 green).
 
 ## Done
+
+### WRK-018: Command-Oriented Canvas-First DAG UI, Universal Node Context Menu & Mutable→Derived Replacement
+- **Because:** Live Wayland dogfooding of `WRK-017-p2` confirmed Gesso v3 + Gestate audio work cleanly, while revealing that (1) relegating the DAG to a separate `"5 · Provenance Graph"` tab hides provenance during composing, (2) any node-backed field (`#bpm`, `#key`, `Seed`, `Phrase`, `Voice`, `Take`, Canvas card) should offer a universal right-click `NodeContextMenu` exposing live derivations and `Mutable → Derived` replacement, (3) routing every UI gesture through a typed 1-line command language (`ui/commands.py`) enables replayable `.ss` GUI transcripts and cleaner UX, and (4) Piano Roll scroll needs a fractional wheel accumulator plus explicit `−`/`+` zoom buttons.
+- **Spec:** `specs/015-command-oriented-canvas-dag-ui.md`
+- **Postcondition:** Shipped `ProvenanceGraph.replace_node(...)` + `rewrite_structural_refs` in `core/`, `decimal.transform` & `phrase.transpose` live derivations + recompute hooks in `engine/runner.py`, `ui/commands.py` (`CommandBus`, `.ss` parser/formatter/transcript export & deterministic replay), and upgraded `ui/gesso_app.py` (Canvas-First DAG home, Focused Phrase Editor + live Provenance Breadcrumb Bar, universal right-click `NodeContextMenu`, live Command Bar + Transcript Drawer, smooth fractional Piano Roll scroll + `−`/`+` zoom buttons); verified `46 passed in 3.76s` (`tests/test_provenance_dag.py`, `test_finnish.py`, `test_commands_and_replace.py`, `test_live_audio.py`, `test_gesso_studio_headless.py`), visual PNG inspection of `canvas_home.png`, `node_context_menu.png`, and `focused_composer.png`, and `tools/gate.py` 7/7 green.
 
 ### WRK-017-p2: Gesso Studio Vertical Slice (`python3 -m ui --gesso`: Topbar + Lens 1 Composer + Lens 5 Provenance Graph)
 - **Because:** Proving the native Gesso Protocol v3 + Gestate zero-GIL audio architecture end-to-end on the two highest-value lenses (Composer Piano Roll/Finnish Lyrics + Provenance Graph) eliminates DOM/focus/drag regressions (`BUG-003/004/012/013/017`) and establishes deterministic `HeadlessSession` UI testing before porting Lenses 2/3/4 (`specs/014-gesso-studio-ui-and-gestate-audio.md`).

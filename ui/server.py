@@ -597,6 +597,45 @@ class StudioApp:
             self._save()
             return {"node": self._serialize_node(node), "state": self.get_state()}
 
+    def replace_node(self, old_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            new_id = str(body["new_id"])
+            delete_old = bool(body.get("delete_old", False))
+            exclude_ids = tuple(str(x) for x in (body.get("exclude_ids") or ()))
+            node = self.graph.replace_node(old_id, new_id, delete_old=delete_old, exclude_ids=exclude_ids)
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
+    def command_derive_decimal(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            node = self.runner.derive_decimal_transform(
+                self.graph,
+                str(body["input_id"]),
+                op=str(body.get("op", "scale")),
+                factor=body.get("factor"),
+                delta=body.get("delta"),
+                replace_id=str(body["replace_id"]) if body.get("replace_id") else None,
+                delete_old=bool(body.get("delete_old", False)),
+                name=str(body.get("name", "")),
+                label=str(body.get("label", "")),
+            )
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
+    def command_transpose_phrase(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            node = self.runner.derive_phrase_transpose(
+                self.graph,
+                str(body["phrase_id"]),
+                semitones=int(body["semitones"]),
+                replace_id=str(body["replace_id"]) if body.get("replace_id") else None,
+                delete_old=bool(body.get("delete_old", False)),
+                name=str(body.get("name", "")),
+                label=str(body.get("label", "")),
+            )
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
     def bind_tag(self, body: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             node = self.graph.bind_tag(str(body["tag"]), str(body["node_id"]))
@@ -661,13 +700,62 @@ class StudioApp:
                 "state": self.get_state(),
             }
 
+    def resolve_render_anchor(
+        self,
+        phrase_id: str,
+        voice_id: str,
+        *,
+        seed: int = 42,
+        engine_id: str | None = None,
+    ) -> Node | None:
+        """Ship-anchor lookup: return an existing non-stale `Realization` matching `(phrase, voice, seed)`."""
+        with self._lock:
+            hit = self.runner.find_anchored_realization(
+                self.graph, phrase_id, voice_id, seed=int(seed), engine_id=engine_id
+            )
+            if hit is not None or engine_id is not None:
+                return hit
+            # When browsing with default voice engine, also surface an existing `guide_synth` take for the same pair
+            return self.runner.find_anchored_realization(
+                self.graph, phrase_id, voice_id, seed=int(seed), engine_id="guide_synth"
+            )
+
     def command_render(self, body: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             phrase_id = str(body["phrase_id"])
             voice_id = str(body["voice_id"])
-            seed_val = int(body.get("seed", 42))
             seed_node_id = body.get("seed_node_id")
+            if seed_node_id is not None and str(seed_node_id) in self.graph:
+                s_existing = self.graph.get(str(seed_node_id))
+                seed_val = int(s_existing.as_decimal()) if s_existing.kind == "decimal" else int(body.get("seed", 42))
+            else:
+                seed_val = int(body.get("seed", 42))
             created_seed_id: str | None = None
+
+            # Ship-anchor fast-path BEFORE allocating any new seed node!
+            anchored = self.runner.find_anchored_realization(
+                self.graph,
+                phrase_id,
+                voice_id,
+                seed=seed_val,
+                engine_id=body.get("engine_id"),
+                bpm_node_id=body.get("bpm_node_id"),
+                key_node_id=body.get("key_node_id"),
+                song_map_id=body.get("song_map_id"),
+                lyrics_node_id=body.get("lyrics_node_id"),
+                prefix_realization_id=body.get("prefix_realization_id"),
+                section_name=str(body.get("section_name", "")),
+                params=body.get("params"),
+                sample_rate=int(body.get("sample_rate", 48000)),
+            )
+            if anchored is not None:
+                return {
+                    "node": self._serialize_node(anchored),
+                    "audio_url": f"/api/audio/{anchored.payload['audio_sha256']}.wav",
+                    "cache_hit": True,
+                    "warnings": [],
+                    "state": self.get_state(),
+                }
 
             # BUG-011 fix: each realization gets its OWN private unnamed `Decimal` seed node by default
             # (reusing an existing private seed node for the exact same phrase+voice+seed for cache hits!)
@@ -719,6 +807,8 @@ class StudioApp:
                 if created_seed_id and created_seed_id in self.graph and not self.graph.downstream(created_seed_id, recursive=False):
                     self.graph.delete_node(created_seed_id)
                 raise
+            if ex.cache_hit and created_seed_id and created_seed_id in self.graph and not self.graph.downstream(created_seed_id, recursive=False):
+                self.graph.delete_node(created_seed_id)
             # Optionally auto-assign freshly rendered audio to a mix channel if requested
             channel_id = body.get("assign_channel_id")
             if channel_id and channel_id in self.graph:

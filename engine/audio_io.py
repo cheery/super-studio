@@ -30,11 +30,56 @@ def resample_linear(audio: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     return out
 
 
-def read_audio_file(path: Path | str, *, target_sr: int | None = None) -> tuple[np.ndarray, int]:
-    import soundfile as sf
+def _read_wav_stdlib(path: Path) -> tuple[np.ndarray, int]:
+    """Pure-stdlib `wave` fallback for PCM WAV files when `soundfile` is not installed."""
+    import wave
 
-    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-    audio = ensure_stereo_f32(data)
+    with wave.open(str(path), "rb") as wf:
+        n_ch = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sr = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw = wf.readframes(n_frames)
+    if n_frames == 0:
+        return np.zeros((0, 2), dtype=np.float32), int(sr)
+    if sampwidth == 1:
+        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sampwidth == 3:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        v = (b[:, 0].astype(np.int32)) | (b[:, 1].astype(np.int32) << 8) | (b[:, 2].astype(np.int32) << 16)
+        v = np.where(v & 0x800000, v - 0x1000000, v)
+        data = v.astype(np.float32) / 8388608.0
+    elif sampwidth == 4:
+        data = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+    return ensure_stereo_f32(data.reshape(-1, max(1, n_ch))), int(sr)
+
+
+def _write_wav_stdlib(path: Path, audio: np.ndarray, sample_rate: int) -> None:
+    """Pure-stdlib `wave` fallback writing 16-bit stereo PCM WAV when `soundfile` is not installed."""
+    import wave
+
+    stereo = ensure_stereo_f32(audio)
+    pcm16 = np.clip(np.round(stereo * 32767.0), -32768, 32767).astype("<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm16.tobytes())
+
+
+def read_audio_file(path: Path | str, *, target_sr: int | None = None) -> tuple[np.ndarray, int]:
+    p = Path(path)
+    try:
+        import soundfile as sf
+
+        data, sr = sf.read(str(p), dtype="float32", always_2d=True)
+        audio = ensure_stereo_f32(data)
+    except ImportError:
+        audio, sr = _read_wav_stdlib(p)
     if target_sr is not None and int(sr) != int(target_sr):
         audio = resample_linear(audio, int(sr), int(target_sr))
         return audio, int(target_sr)
@@ -42,11 +87,14 @@ def read_audio_file(path: Path | str, *, target_sr: int | None = None) -> tuple[
 
 
 def write_audio_file(path: Path | str, audio: np.ndarray, sample_rate: int, *, subtype: str = "PCM_24") -> None:
-    import soundfile as sf
-
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(p), ensure_stereo_f32(audio), int(sample_rate), subtype=subtype)
+    try:
+        import soundfile as sf
+
+        sf.write(str(p), ensure_stereo_f32(audio), int(sample_rate), subtype=subtype)
+    except ImportError:
+        _write_wav_stdlib(p, audio, int(sample_rate))
 
 
 def prepare_reference_mono(

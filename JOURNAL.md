@@ -2,6 +2,25 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 018: Ship `WRK-018` Command-Oriented Canvas-First DAG UI, Universal Right-Click `NodeContextMenu` & `Mutable → Derived` Replacement (`SPEC-015`)
+
+### Decisions
+
+- **DEC-024**: Add atomic **`ProvenanceGraph.replace_node(old_id, new_id, *, delete_old=False, exclude_ids=())`** in `core/graph.py` (paired with `rewrite_structural_refs` in `core/kinds.py` and pure-Python `decimal.transform` / `phrase.transpose` live derivations in `engine/runner.py`) as the exact inverse of `thaw()`.
+  - **Why:** Users start by typing a concrete number (`120` BPM) or drawing a melody, and later want to upgrade that node in place to a live formula (`× 0.5`, `+ 10`, `phrase.transpose -12`) without manually rewiring downstream tags, clips, or derivations. Preserving recorded `recipe_hash` on rewritten downstream `Derivation`s makes transitive staleness fire automatically, while pre-commit 3-color DFS rejects cycles (`CycleError`) with zero partial mutation (`exclude_ids=(derived.id,)` enables acyclic `old -> derived -> downstream` self-wrapping for "Derive & Replace").
+  - **Rejected:** Mutating a source node's `origin` in place (breaks node-ID immutability and confuses Undo/history) or forcing users to rebind tags and downstream inputs manually after deriving.
+  - **Reversibility:** High (`replace_node` is a single undoable DAG primitive and purely additive).
+- **DEC-025**: Route every Gesso studio UI gesture through a single typed 1-line command bus (**`ui/commands.py`**, `.ss` transcript export & deterministic replay) and replace the separate `"5 · Provenance Graph"` tab with a **Canvas-First DAG home** + **Focused Editor with Provenance Breadcrumb Bar** + **Universal Right-Click `NodeContextMenu`** (`ui/gesso_app.py`).
+  - **Why:** Treating the live DAG canvas as home (and keeping clickable/right-clickable upstream→active→downstream breadcrumb chips + right-click `NodeContextMenu` on `#bpm`, `#key`, Phrase, Voice, Lyrics, Take, and Canvas cards) makes provenance a first-class creative tool instead of a hidden debug screen, while compiling every gesture into a parseable 1-line command gives users a live Command Bar, transparent `.ss` GUI transcripts, and replayable regression tests.
+  - **Rejected:** Keeping provenance isolated in a 5th tab or wiring UI buttons directly to ad-hoc controller calls without a unified command log.
+  - **Reversibility:** High (every view action is a thin `CommandBus` verb; `initial_view="editor"` or mode switcher still enters the focused editor in one click).
+
+### Kaizen
+
+- **Learned:** (1) Checking `gesso/crates/gesso-window/src/notebook.rs` before implementing right-click menus immediately clarified Gesso v3's exact z-order & hit-testing (`Left` hits widgets first, `Right` falls through to `hit_regions` cleanly, and rendering context-menu items as real `nb.button`s with occlusion skipping for underlying widgets + a catch-all `ctx_backdrop` hit region gives native hover highlights and zero bleed-through with zero Rust changes). (2) Visual inspection of the 3 headless golden PNGs (`canvas_home.png`, `node_context_menu.png`, `focused_composer.png`) immediately caught 3 real layout defects that assertions missed: `MINIMAP` overlapping the Canvas bottom Command Bar's `Run`/`Log` buttons, multi-subcolumn Canvas cards overlapping adjacent depth columns, and long derived phrase names wrapping inside the 28px dropdown.
+- **Mistakes & mechanism:** First `canvas_home.png` placed `col * 370 + sub_col * 330` (causing `col=0, sub_col=1` to collide with `col=1`) and ran the bottom Command Bar across the full viewport width right under Gesso's bottom-right `MINIMAP` -> fixed both via cumulative column width offsets and `right_pad = 244.0` on Canvas view, truncated dropdown display labels cleanly, re-ran `46 passed in 3.76s`, and re-inspected all 3 golden PNGs to confirm zero overlap/clipping (`tools/gate.py` 7/7 green).
+- **Next:** Henri live-tests `python3 -m ui --gesso --project /tmp/super-studio-gesso-test` on Wayland to evaluate Canvas-First + Universal Right-Click `NodeContextMenu` + Command Bar + smooth Piano Roll scroll/zoom feel before porting Voices, Tracks & Automation, and Mixer + FX Rack.
+
 ## 2026-12-21 — Session 017: Ship Gesso `SPEC-020` (Phase 0 Protocol v3 + `HeadlessSession`), Gestate Zero-GIL Audio (`WRK-017-p1`) & Gesso Studio Phase 2 Vertical Slice (`WRK-017-p2`)
 
 ### Decisions
@@ -144,23 +163,3 @@
 - **Learned:** Graduating worked examples directly into `tests/test_track_against_mixer.py` immediately caught a schema field mismatch (`curve.points` using `beat`/`value` vs. `t`/`v`) before it ever reached the browser, verifying real RMS gain attenuation (`rms_start > rms_end_fade * 4.0`) and transitive stale recompute on curve edits (`71 passed in 7.40s`).
 - **Mistakes & mechanism:** Initial `curve` presets used normalized `t`/`v` keys while `_normalize_curve()` expected beat-domain `beat`/`value` keys -> unified on beat-domain `{beat, value, interp}` across `core/kinds.py`, `ui/server.py`, and `ui/static/app.js` (with `t`/`v` fallback) and verified via `test_pos02_automation_fade_out_touching_boundaries_and_stale_recompute`.
 - **Next:** Interactive dogfooding of the decoupled 5-lens studio (`Main Arrangement` free lanes, nested `"Chorus"` track, automation curves + overlap guard, 1-click `+ Add Strip` unmapped channels, `Render Track × Mixer`); in January, begin `WRK-005` on Modal (`daw-instrument-vol`).
-
-## 2026-12-19 — Session 008: Ship Spec 006 Phase 2 UI + Multi-Input Sidechain FX (`WRK-009`)
-
-### Decisions
-
-- **DEC-011**: Support multi-input FX modules (e.g., `comp` with optional `sidechain_node_id` / general `inputs` dict) directly inside `fx_chain` structural refs, and model future multi-output FX (crossover/mid-side splitters) via existing `Derivation.output_key` (`derive_many`) rather than inventing a second graph engine.
-  - **Why:** Keeps the 95% linear channel strip effortless to use while letting any FX module pull auxiliary signals (like vocal/kick sidechain ducking) with full `CycleError` protection and transitive `stale` propagation, and reuses `derive_many(output_key=...)` natively whenever an FX command emits multiple audio outputs.
-  - **Rejected:** Replacing the linear FX rack with a mandatory node-wire patchbay for every simple EQ/compressor (re-introduces spaghetti friction for everyday mixing).
-  - **Reversibility:** High (`inputs` dict on FX modules generalizes cleanly to arbitrary named extra inputs).
-
-- **DEC-012**: Keep future **mono & multichannel (`5.1` / Ambisonics)** support zero-cost in the UI via progressive disclosure: treat `channel_layout` (default `"stereo"`) as optional metadata on `AudioClip`/`MixBoard`, let panner controls adapt strictly to the active `MixBoard`'s layout (hidden for `"mono"`, 1D `Decimal` Pan for `"stereo"`, 2D/3D spatial node only if a multichannel board is ever created), and avoid hardcoding `C == 2` inside new DSP routines.
-  - **Why:** Preserves a clean stereo-first UI today without locking out authentic mono vocal/bass clips or future spatial/surround rendering.
-  - **Rejected:** Building multichannel routing controls into the UI before any hardware/need exists (pure UI bloat) or hardcoding stereo-only assumptions into `core/` schemas.
-  - **Reversibility:** High (purely additive optional metadata; no multichannel code implemented prematurely).
-
-### Kaizen
-
-- **Learned:** Hiding unnamed (`name == ""`) private parameter/FX nodes by default in the Provenance Graph (with a `Show hidden (N)` toggle) while offering 1-click `🏷` inline naming (`"Mikä tämä on?"`) directly on Volume, Pan, Send, Seed, and FX Rack controls gives the full power of fine-grained reactive nodes with zero visual clutter.
-- **Mistakes & mechanism:** Verified both DSP math (real sidechain ducking energy reduction `rms_first < 0.65 * rms_second` + reverb tail energy) and full HTTP API round-trips (`64 passed in 5.74s`, `node --check` OK, `gate.py` 7/7 in `17.7 ms`).
-- **Next:** Interactive browser testing of the 4-lens studio (`MixBoard` submixes, dynamic `+ Send` slots, modular `+ Add FX` + Sidechain, `Render FX` reverb tails, `Bounce Mix`); in January, begin `WRK-005` on Modal (`daw-instrument-vol`).

@@ -1,0 +1,737 @@
+"""Command-oriented UI bus, 1-line command language, and replayable `.ss` transcripts (`SPEC-015`).
+
+Every GUI gesture (buttons, piano roll note edits, lyrics edits, right-click `NodeContextMenu`
+actions, transport, and focus switches) compiles into a single typed, parseable UTF-8 command line
+and executes through `CommandBus`.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+import json
+import re
+from typing import Any, Callable, Mapping
+
+from .server import StudioApp
+
+_SIMPLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-:#/@+]+$")
+
+
+@dataclass(frozen=True)
+class ParsedCommand:
+    """Structured representation of a single 1-line Super Studio command."""
+
+    verb: str
+    args: tuple[str, ...]
+    kwargs: dict[str, str]
+    raw: str
+
+
+@dataclass(frozen=True)
+class TranscriptEntry:
+    """One executed command recorded in `CommandBus.transcript`."""
+
+    seq: int
+    line: str
+    verb: str
+    ok: bool
+    summary: str
+    mutating: bool = True
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Return value from `CommandBus.execute(...)`."""
+
+    ok: bool
+    line: str
+    verb: str
+    summary: str
+    data: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+
+
+def _encode_atom(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, Decimal)):
+        return str(val)
+    if isinstance(val, float):
+        s = f"{val:.6f}".rstrip("0").rstrip(".")
+        return s if s else "0"
+    s = str(val)
+    if s and _SIMPLE_TOKEN_RE.match(s):
+        return s
+    return json.dumps(s, ensure_ascii=False)
+
+
+def format_command(verb: str, *args: Any, **kwargs: Any) -> str:
+    """Serialize `(verb, *args, **kwargs)` into a single canonical UTF-8 command line."""
+    parts: list[str] = [verb.strip()]
+    for arg in args:
+        if arg is None:
+            continue
+        parts.append(_encode_atom(arg))
+    for k, v in kwargs.items():
+        if v is None:
+            continue
+        parts.append(f"{k}={_encode_atom(v)}")
+    return " ".join(parts)
+
+
+def _tokenize_line(line: str) -> list[str]:
+    """Tokenize a single command line supporting JSON-quoted strings (positional or `key="..."`)."""
+    tokens: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        while i < n and line[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if line[i] == "#":
+            # '#' at start of token is a comment ONLY if it's the first token; otherwise tag ref like `#project.bpm`
+            if not tokens:
+                break
+        if line[i] == '"':
+            end = _scan_json_string(line, i)
+            tokens.append(json.loads(line[i:end]))
+            i = end
+            continue
+        start = i
+        buf: list[str] = []
+        while i < n and not line[i].isspace():
+            if line[i] == '"':
+                end = _scan_json_string(line, i)
+                buf.append(json.loads(line[i:end]))
+                i = end
+            else:
+                buf.append(line[i])
+                i += 1
+        if start < i:
+            tokens.append("".join(buf))
+    return tokens
+
+
+def _scan_json_string(text: str, start: int) -> int:
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            return i + 1
+        i += 1
+    raise ValueError(f"Unterminated quoted string in command: {text!r}")
+
+
+def _tokenize_raw_kv(line: str) -> list[tuple[str | None, str]]:
+    """Parse tokens distinguishing `key=value` kwargs from positional args cleanly."""
+    out: list[tuple[str | None, str]] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        while i < n and line[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if line[i] == "#" and not out:
+            break
+        if line[i] == '"':
+            end = _scan_json_string(line, i)
+            out.append((None, str(json.loads(line[i:end]))))
+            i = end
+            continue
+        # Scan until whitespace or quote; check if `ident=` prefix
+        tok_start = i
+        eq_pos = -1
+        while i < n and not line[i].isspace() and line[i] != '"':
+            if line[i] == "=" and eq_pos == -1 and i > tok_start:
+                eq_pos = i
+            i += 1
+        if eq_pos != -1 and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", line[tok_start:eq_pos]):
+            key = line[tok_start:eq_pos]
+            val_parts: list[str] = [line[eq_pos + 1 : i]]
+            while i < n and not line[i].isspace():
+                if line[i] == '"':
+                    end = _scan_json_string(line, i)
+                    val_parts.append(str(json.loads(line[i:end])))
+                    i = end
+                else:
+                    val_parts.append(line[i])
+                    i += 1
+            out.append((key, "".join(val_parts)))
+        else:
+            val_parts = [line[tok_start:i]]
+            while i < n and not line[i].isspace():
+                if line[i] == '"':
+                    end = _scan_json_string(line, i)
+                    val_parts.append(str(json.loads(line[i:end])))
+                    i = end
+                else:
+                    val_parts.append(line[i])
+                    i += 1
+            out.append((None, "".join(val_parts)))
+    return out
+
+
+def parse_command(line: str) -> ParsedCommand:
+    """Parse a 1-line Super Studio command into `ParsedCommand`."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        raise ValueError("Empty or comment line")
+    items = _tokenize_raw_kv(stripped)
+    if not items:
+        raise ValueError("Empty command")
+    first_k, first_v = items[0]
+    if first_k is not None:
+        raise ValueError(f"Command must start with a verb, got `{first_k}={first_v}`")
+    verb = first_v.strip().lower()
+    args: list[str] = []
+    kwargs: dict[str, str] = {}
+    for k, v in items[1:]:
+        if k is None:
+            args.append(v)
+        else:
+            kwargs[k.lower()] = v
+
+    # Ergonomic interactive shorthands
+    if verb == "bpm" and len(args) == 1:
+        return ParsedCommand("node.set", ("#project.bpm", args[0]), kwargs, stripped)
+    if verb == "key" and len(args) >= 1:
+        return ParsedCommand("node.set", ("#project.key", " ".join(args)), kwargs, stripped)
+    if verb == "undo":
+        return ParsedCommand("history.undo", (), {}, stripped)
+    if verb == "redo":
+        return ParsedCommand("history.redo", (), {}, stripped)
+    if verb == "play":
+        return ParsedCommand("transport.play", tuple(args), kwargs, stripped)
+    if verb == "stop":
+        return ParsedCommand("transport.stop", (), {}, stripped)
+    if verb == "canvas":
+        return ParsedCommand("view.canvas", (), {}, stripped)
+
+    return ParsedCommand(verb=verb, args=tuple(args), kwargs=kwargs, raw=stripped)
+
+
+def _as_bool(raw: str | None, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+class CommandBus:
+    """Single command execution & transcript recording bus for Super Studio (`SPEC-015`)."""
+
+    def __init__(
+        self,
+        controller: StudioApp,
+        *,
+        view_hooks: Mapping[str, Callable[..., Any]] | None = None,
+    ) -> None:
+        self.controller = controller
+        self.view_hooks: dict[str, Callable[..., Any]] = dict(view_hooks or {})
+        self.transcript: list[TranscriptEntry] = []
+        self._undo_labels: list[str] = []
+        self._redo_labels: list[str] = []
+        self._seq: int = 0
+
+    def register_view_hook(self, name: str, fn: Callable[..., Any]) -> None:
+        self.view_hooks[name] = fn
+
+    @property
+    def last_undo_label(self) -> str:
+        return self._undo_labels[-1] if self._undo_labels else ""
+
+    @property
+    def last_redo_label(self) -> str:
+        return self._redo_labels[-1] if self._redo_labels else ""
+
+    def _resolve_node_ref(self, ref: str) -> str:
+        r = ref.strip()
+        g = self.controller.graph
+        if r.startswith("#"):
+            tag = r[1:]
+            node = g.get_tag_node(tag)
+            if node is None:
+                raise KeyError(f"Tag `{tag}` is not bound")
+            return node.id
+        if r in g:
+            return r
+        # Friendly fallback: `bpm` -> `#project.bpm`, `key` -> `#project.key`
+        tagged = g.get_tag_node(f"project.{r}")
+        if tagged is not None:
+            return tagged.id
+        return r
+
+    def _record(self, line: str, verb: str, ok: bool, summary: str, *, mutating: bool = True) -> None:
+        self._seq += 1
+        self.transcript.append(
+            TranscriptEntry(seq=self._seq, line=line, verb=verb, ok=ok, summary=summary, mutating=mutating)
+        )
+
+    def execute_formatted(self, verb: str, *args: Any, **kwargs: Any) -> CommandResult:
+        return self.execute(format_command(verb, *args, **kwargs))
+
+    def execute(self, cmd_line: str) -> CommandResult:
+        """Parse, execute, and log a single 1-line command."""
+        raw = cmd_line.strip()
+        if not raw or raw.startswith("#"):
+            return CommandResult(ok=True, line=raw, verb="noop", summary="comment")
+        try:
+            cmd = parse_command(raw)
+        except Exception as exc:
+            self._record(raw, "parse_error", False, f"Parse error: {exc}", mutating=False)
+            return CommandResult(ok=False, line=raw, verb="parse_error", summary=str(exc), error=str(exc))
+
+        try:
+            summary, data, mutating, canonical = self._dispatch(cmd)
+            if mutating and cmd.verb not in ("history.undo", "history.redo"):
+                self._undo_labels.append(summary)
+                self._redo_labels.clear()
+            self._record(canonical, cmd.verb, True, summary, mutating=mutating)
+            return CommandResult(ok=True, line=canonical, verb=cmd.verb, summary=summary, data=data)
+        except Exception as exc:
+            err = str(exc)
+            self._record(raw, cmd.verb, False, err, mutating=False)
+            return CommandResult(ok=False, line=raw, verb=cmd.verb, summary=err, error=err)
+
+    def _call_hook(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        fn = self.view_hooks.get(name)
+        if fn is not None:
+            return fn(*args, **kwargs)
+        return None
+
+    def _dispatch(self, cmd: ParsedCommand) -> tuple[str, dict[str, Any], bool, str]:
+        v = cmd.verb
+        args = cmd.args
+        kw = cmd.kwargs
+        c = self.controller
+        g = c.graph
+
+        # ---- Nodes & DAG ----
+        if v == "node.set":
+            if len(args) < 2:
+                raise ValueError("Usage: node.set <id|#tag> <value>")
+            nid = self._resolve_node_ref(args[0])
+            val_str = " ".join(args[1:])
+            node = g.get(nid)
+            if node.kind == "decimal":
+                unit = str(node.payload.get("unit", ""))
+                res = c.update_node(nid, {"payload": {"value": Decimal(val_str), "unit": unit}})
+                canon = format_command("node.set", args[0], val_str)
+                return f"Set {node.name or nid} = {val_str}", res, True, canon
+            if node.kind == "text":
+                p = node.payload_copy()
+                p["value"] = val_str
+                res = c.update_node(nid, {"payload": p})
+                canon = format_command("node.set", args[0], val_str)
+                return f"Set {node.name or nid} = {val_str!r}", res, True, canon
+            raise ValueError(f"`node.set` only supports `decimal` and `text` nodes (got `{node.kind}`)")
+
+        if v == "node.rename":
+            if len(args) < 2:
+                raise ValueError("Usage: node.rename <id> <name>")
+            nid = self._resolve_node_ref(args[0])
+            new_name = args[1]
+            res = c.rename_node(nid, {"name": new_name})
+            canon = format_command("node.rename", nid, new_name)
+            return f"Renamed {nid} -> {new_name or '(private)'}", res, True, canon
+
+        if v == "node.bind_tag":
+            if len(args) < 2:
+                raise ValueError("Usage: node.bind_tag <tag> <node_id>")
+            tag = args[0].lstrip("#")
+            nid = self._resolve_node_ref(args[1])
+            res = c.bind_tag({"tag": tag, "node_id": nid})
+            canon = format_command("node.bind_tag", tag, nid)
+            return f"Bound #{tag} -> {nid}", res, True, canon
+
+        if v == "node.replace":
+            if len(args) < 2:
+                raise ValueError("Usage: node.replace <old_id> <new_id> [delete_old=false]")
+            old_id = self._resolve_node_ref(args[0])
+            new_id = self._resolve_node_ref(args[1])
+            del_old = _as_bool(kw.get("delete_old"), False)
+            res = c.replace_node(old_id, {"new_id": new_id, "delete_old": del_old})
+            self._call_hook("on_node_replaced", old_id, new_id)
+            canon = format_command("node.replace", old_id, new_id, delete_old=del_old)
+            return f"Replaced {old_id} -> {new_id}", res, True, canon
+
+        if v == "node.thaw":
+            if len(args) < 1:
+                raise ValueError("Usage: node.thaw <id> [bind_tag=<tag>]")
+            nid = self._resolve_node_ref(args[0])
+            tags_before = g.tags_for_node(nid)
+            res = c.thaw_node(nid, {"new_node_id": kw.get("new_id"), "label": kw.get("label")})
+            new_id = str(res["node"]["id"])
+            bind_t = kw.get("bind_tag")
+            rebind_all = _as_bool(kw.get("rebind_tags"), False)
+            if bind_t:
+                c.bind_tag({"tag": bind_t.lstrip("#"), "node_id": new_id})
+            elif rebind_all and tags_before:
+                for t in tags_before:
+                    c.bind_tag({"tag": t, "node_id": new_id})
+            self._call_hook("on_node_selected", new_id)
+            canon = format_command("node.thaw", nid, bind_tag=bind_t, rebind_tags=True if rebind_all else None)
+            return f"Thawed {nid} -> {new_id}", res, True, canon
+
+        if v == "node.detach":
+            if len(args) < 1:
+                raise ValueError("Usage: node.detach <id>")
+            nid = self._resolve_node_ref(args[0])
+            res = c.detach_thaw(nid)
+            return f"Detached thaw origin on {nid}", res, True, format_command("node.detach", nid)
+
+        if v == "node.recompute":
+            if len(args) < 1:
+                raise ValueError("Usage: node.recompute <id>")
+            nid = self._resolve_node_ref(args[0])
+            res = c.recompute_node(nid)
+            return f"Recomputed {len(res['refreshed_ids'])} node(s)", res, True, format_command("node.recompute", nid)
+
+        if v == "node.delete":
+            if len(args) < 1:
+                raise ValueError("Usage: node.delete <id> [cascade=false]")
+            nid = self._resolve_node_ref(args[0])
+            casc = _as_bool(kw.get("cascade"), False)
+            res = c.delete_node(nid, cascade=casc)
+            self._call_hook("on_node_deleted", nid)
+            return f"Deleted {nid}", res, True, format_command("node.delete", nid, cascade=casc)
+
+        # ---- Live Derivations ----
+        if v == "decimal.derive":
+            if len(args) < 1:
+                raise ValueError("Usage: decimal.derive <input_id> op=scale|offset [factor=0.5|delta=10] [replace_id=<id>]")
+            in_id = self._resolve_node_ref(args[0])
+            op = kw.get("op", "scale")
+            factor = kw.get("factor")
+            delta = kw.get("delta")
+            rep_raw = kw.get("replace_id")
+            rep_id = self._resolve_node_ref(rep_raw) if rep_raw else None
+            res = c.command_derive_decimal({
+                "input_id": in_id,
+                "op": op,
+                "factor": factor,
+                "delta": delta,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command(
+                "decimal.derive",
+                in_id,
+                op=op,
+                factor=factor,
+                delta=delta,
+                replace_id=rep_id,
+                name=kw.get("name"),
+            )
+            val_out = res["node"]["payload"]["value"]
+            return f"Derived {new_id} ({val_out})", res, True, canon
+
+        if v == "phrase.transpose":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.transpose <phrase_id> semitones=-12 [replace_id=<id>]")
+            pid = self._resolve_node_ref(args[0])
+            semi = int(kw.get("semitones", args[1] if len(args) > 1 else "0"))
+            rep_raw = kw.get("replace_id")
+            rep_id = self._resolve_node_ref(rep_raw) if rep_raw else None
+            res = c.command_transpose_phrase({
+                "phrase_id": pid,
+                "semitones": semi,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command(
+                "phrase.transpose",
+                pid,
+                semitones=semi,
+                replace_id=rep_id,
+                name=kw.get("name"),
+            )
+            sign = "+" if semi >= 0 else ""
+            return f"Transposed {pid} ({sign}{semi}st) -> {new_id}", res, True, canon
+
+        if v == "key.detect":
+            if len(args) < 1:
+                raise ValueError("Usage: key.detect <phrase_id> [bind=true]")
+            pid = self._resolve_node_ref(args[0])
+            bind = _as_bool(kw.get("bind"), True)
+            res = c.command_detect_key({"phrase_id": pid, "bind_project_key": bind})
+            canon = format_command("key.detect", pid, bind=bind)
+            return f"Detected key: {res['key']}", res, True, canon
+
+        # ---- Composer ----
+        if v == "phrase.create":
+            name = kw.get("name") or (args[0] if args else f"Phrase {len(g.nodes(kind='phrase')) + 1}")
+            bars = float(kw.get("bars", "4"))
+            lyrics = kw.get("lyrics", "[Chorus]\n")
+            node_id = kw.get("node_id")
+            res = c.create_node({
+                "kind": "phrase",
+                "node_id": node_id,
+                "name": name,
+                "label": name,
+                "payload": {
+                    "name": name,
+                    "length_bars": bars,
+                    "notes": [],
+                    "lyrics_text": lyrics,
+                    "language": kw.get("language", "fi"),
+                },
+            })
+            created_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", created_id)
+            canon = format_command(
+                "phrase.create",
+                name=name,
+                bars=int(bars) if bars.is_integer() else bars,
+                node_id=created_id,
+            )
+            return f"Created phrase {name} ({created_id})", res, True, canon
+
+        if v == "note.add":
+            if len(args) < 1:
+                raise ValueError("Usage: note.add <phrase_id> beat=0 dur=0.5 pitch=60 [vel=96]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            beat = float(kw.get("beat", "0"))
+            dur = float(kw.get("dur", "0.5"))
+            pitch = int(kw.get("pitch", "60"))
+            vel = int(kw.get("vel", "96"))
+            syl = kw.get("syllable", "")
+            p = phrase.payload_copy()
+            notes = list(p.get("notes") or [])
+            nt: dict[str, Any] = {"start_beat": beat, "dur_beats": dur, "pitch": pitch, "velocity": vel}
+            if syl:
+                nt["syllable"] = syl
+            notes.append(nt)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.add", pid, beat=beat, dur=dur, pitch=pitch, vel=vel)
+            return f"Added note pitch={pitch} @ beat {beat:g}", {"index": len(notes) - 1, **res}, True, canon
+
+        if v == "note.move":
+            if len(args) < 1:
+                raise ValueError("Usage: note.move <phrase_id> idx=0 beat=1.0 pitch=62")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idx = int(kw["idx"])
+            beat = float(kw["beat"])
+            pitch = int(kw["pitch"])
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            if not (0 <= idx < len(notes)):
+                raise IndexError(f"Note index {idx} out of range (0..{len(notes) - 1})")
+            notes[idx]["start_beat"] = beat
+            notes[idx]["pitch"] = pitch
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.move", pid, idx=idx, beat=beat, pitch=pitch)
+            return f"Moved note #{idx} -> beat {beat:g}, pitch {pitch}", res, True, canon
+
+        if v == "note.resize":
+            if len(args) < 1:
+                raise ValueError("Usage: note.resize <phrase_id> idx=0 dur=1.5")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idx = int(kw["idx"])
+            dur = float(kw["dur"])
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            if not (0 <= idx < len(notes)):
+                raise IndexError(f"Note index {idx} out of range")
+            notes[idx]["dur_beats"] = dur
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.resize", pid, idx=idx, dur=dur)
+            return f"Resized note #{idx} -> dur {dur:g}", res, True, canon
+
+        if v == "note.delete":
+            if len(args) < 1:
+                raise ValueError("Usage: note.delete <phrase_id> idx=0")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idx = int(kw["idx"])
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            if not (0 <= idx < len(notes)):
+                raise IndexError(f"Note index {idx} out of range")
+            notes.pop(idx)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.delete", pid, idx=idx)
+            return f"Deleted note #{idx}", res, True, canon
+
+        if v == "lyrics.set":
+            if len(args) < 2:
+                raise ValueError("Usage: lyrics.set <phrase_id> <text>")
+            pid = self._resolve_node_ref(args[0])
+            text = args[1]
+            phrase = g.get(pid)
+            lnid = phrase.payload.get("lyrics_node_id")
+            if lnid and str(lnid) in g and g.get(str(lnid)).is_editable:
+                ln = g.get(str(lnid))
+                lp = ln.payload_copy()
+                lp["value"] = text
+                res = c.update_node(ln.id, {"payload": lp})
+            else:
+                pp = phrase.payload_copy()
+                pp["lyrics_text"] = text
+                res = c.update_node(pid, {"payload": pp})
+            canon = format_command("lyrics.set", pid, text)
+            return f"Updated lyrics on {pid}", res, True, canon
+
+        # ---- Engine & Graph ----
+        if v == "render.run":
+            if len(args) < 2:
+                raise ValueError("Usage: render.run <phrase_id> <voice_id> [seed=42] [engine=guide_synth]")
+            pid = self._resolve_node_ref(args[0])
+            vid = self._resolve_node_ref(args[1])
+            seed = int(kw.get("seed", "42"))
+            seed_nid = self._resolve_node_ref(kw["seed_node_id"]) if kw.get("seed_node_id") else None
+            eng = kw.get("engine")
+            async_m = _as_bool(kw.get("async"), False)
+            # Ship-anchor fast-path: if an identical clip is already derived, point straight to it!
+            anchored = c.resolve_render_anchor(pid, vid, seed=seed, engine_id=eng)
+            if anchored is not None and (eng is None or anchored.origin is not None and anchored.origin.command == f"audio.render.{eng}"):
+                res = c.command_render({"phrase_id": pid, "voice_id": vid, "seed": seed, "engine_id": eng})
+                self._call_hook("on_rendered", res)
+                canon = format_command("render.run", pid, vid, seed=seed, engine=eng)
+                return f"Anchored existing clip {res['node']['id']}", res, False, canon
+            if async_m and "enqueue_render" in self.view_hooks:
+                self._call_hook("enqueue_render", pid, vid, seed, eng, True, seed_nid)
+                canon = format_command("render.run", pid, vid, seed=seed, engine=eng)
+                return f"Queued render ({eng or 'auto'})", {"queued": True}, False, canon
+            body: dict[str, Any] = {"phrase_id": pid, "voice_id": vid, "seed": seed, "engine_id": eng}
+            if seed_nid:
+                body["seed_node_id"] = seed_nid
+            res = c.command_render(body)
+            self._call_hook("on_rendered", res)
+            canon = format_command("render.run", pid, vid, seed=seed, engine=eng)
+            verb_s = "Anchored existing clip" if res.get("cache_hit") else "Rendered"
+            return f"{verb_s} {res['node']['id']}", res, not bool(res.get("cache_hit")), canon
+
+        if v == "graph.refresh_stale":
+            active_only = _as_bool(kw.get("active_only"), True)
+            res = c.recompute_all_stale({"active_only": active_only})
+            canon = format_command("graph.refresh_stale", active_only=active_only)
+            return f"Refreshed {len(res['refreshed_ids'])} stale node(s)", res, True, canon
+
+        if v == "graph.prune_unused":
+            res = c.prune_unused_takes()
+            self._call_hook("on_graph_changed")
+            return f"Pruned {len(res['pruned_ids'])} unused take(s)", res, True, "graph.prune_unused"
+
+        # ---- Transport & View ----
+        if v == "transport.play":
+            mode = args[0] if args else kw.get("mode", "melody")
+            self._call_hook("transport_play", mode)
+            return f"Play ({mode})", {"mode": mode}, False, format_command("transport.play", mode)
+
+        if v == "transport.stop":
+            self._call_hook("transport_stop")
+            return "Stop", {}, False, "transport.stop"
+
+        if v == "view.canvas":
+            self._call_hook("view_canvas")
+            return "Canvas view", {}, False, "view.canvas"
+
+        if v == "view.focus":
+            if len(args) < 1:
+                raise ValueError("Usage: view.focus <node_id>")
+            nid = self._resolve_node_ref(args[0])
+            open_ed = _as_bool(kw.get("open_editor"), True)
+            self._call_hook("view_focus", nid, open_ed)
+            return f"Focused {nid}", {"node_id": nid}, False, format_command("view.focus", nid, open_editor=open_ed)
+
+        if v == "view.zoom":
+            if len(args) < 1:
+                raise ValueError("Usage: view.zoom <px_per_beat>")
+            px = float(args[0])
+            self._call_hook("view_zoom", px)
+            return f"Zoom {px:g}px/beat", {"px_per_beat": px}, False, format_command("view.zoom", px)
+
+        if v == "view.snap":
+            if len(args) < 1:
+                raise ValueError("Usage: view.snap <beats>")
+            sb = float(args[0])
+            self._call_hook("view_snap", sb)
+            return f"Snap {sb:g} beats", {"snap_beats": sb}, False, format_command("view.snap", sb)
+
+        if v == "view.seed":
+            if len(args) < 1:
+                raise ValueError("Usage: view.seed <int>")
+            sv = int(args[0])
+            self._call_hook("view_seed", sv)
+            return f"Seed {sv}", {"seed": sv}, False, format_command("view.seed", sv)
+
+        if v == "view.select_voice":
+            if len(args) < 1:
+                raise ValueError("Usage: view.select_voice <voice_id>")
+            vid = self._resolve_node_ref(args[0])
+            self._call_hook("view_select_voice", vid)
+            return f"Selected voice {vid}", {"voice_id": vid}, False, format_command("view.select_voice", vid)
+
+        if v == "view.toggle_hidden":
+            val = _as_bool(args[0], True) if args else None
+            self._call_hook("view_toggle_hidden", val)
+            canon = format_command("view.toggle_hidden", val) if val is not None else "view.toggle_hidden"
+            return "Toggled hidden nodes", {"value": val}, False, canon
+
+        if v == "history.undo":
+            res = c.undo()
+            if res["changed"] and self._undo_labels:
+                lbl = self._undo_labels.pop()
+                self._redo_labels.append(lbl)
+                msg = f"Undo: {lbl}"
+            else:
+                msg = "Undid last action" if res["changed"] else "Nothing to undo"
+            self._call_hook("on_graph_changed")
+            return msg, res, False, "history.undo"
+
+        if v == "history.redo":
+            res = c.redo()
+            if res["changed"] and self._redo_labels:
+                lbl = self._redo_labels.pop()
+                self._undo_labels.append(lbl)
+                msg = f"Redo: {lbl}"
+            else:
+                msg = "Redid action" if res["changed"] else "Nothing to redo"
+            self._call_hook("on_graph_changed")
+            return msg, res, False, "history.redo"
+
+        raise ValueError(f"Unknown command `{v}`")
+
+    def export_transcript(self, *, include_view: bool = False) -> str:
+        """Emit replayable `.ss` transcript lines (successful mutating commands by default)."""
+        lines = ["# Super Studio Command Transcript (.ss)"]
+        for entry in self.transcript:
+            if not entry.ok:
+                continue
+            if not entry.mutating and not include_view:
+                continue
+            lines.append(entry.line)
+        return "\n".join(lines) + "\n"
+
+    def replay(self, script: str) -> list[CommandResult]:
+        """Deterministically replay a `.ss` transcript string line-by-line."""
+        results: list[CommandResult] = []
+        for raw in script.splitlines():
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            results.append(self.execute(stripped))
+        return results

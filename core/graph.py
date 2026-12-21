@@ -25,9 +25,10 @@ from .errors import (
     InvalidThawError,
     MissingNodeError,
     NodeInUseError,
+    PayloadValidationError,
 )
 from .hashing import normalize_json_value, sha256_hex
-from .kinds import NodeKindRegistry, default_kind_registry, extract_structural_refs
+from .kinds import NodeKindRegistry, default_kind_registry, extract_structural_refs, rewrite_structural_refs
 from .models import (
     Derivation,
     Node,
@@ -320,20 +321,28 @@ class ProvenanceGraph:
 
     def validate_acyclic(self) -> None:
         """Verify the entire graph is acyclic across Derivations and structural refs (3-color DFS)."""
+        self._validate_acyclic_map(self._nodes)
+
+    @staticmethod
+    def _validate_acyclic_map(nodes_map: Mapping[str, Node]) -> None:
+        """3-color DFS cycle check over an arbitrary node map (used for atomic pre-commit validation)."""
         color: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
 
         def dfs(nid: str) -> None:
             color[nid] = 1
-            node = self._nodes[nid]
-            for up in self._direct_upstream_ids(node):
-                if up not in self._nodes:
+            node = nodes_map[nid]
+            ups = node.origin.input_node_ids() if isinstance(node.origin, Derivation) else ()
+            for up in ups:
+                if up not in nodes_map:
                     raise MissingNodeError(f"Node `{nid}` references missing upstream node `{up}`")
                 state = color.get(up, 0)
                 if state == 1:
                     raise CycleError(f"Cycle detected involving `{nid}` -> `{up}`")
                 if state == 0:
                     dfs(up)
-            for ref in self._direct_structural_refs(node):
+            for ref in extract_structural_refs(node.kind, node.payload):
+                if ref not in nodes_map:
+                    continue
                 state = color.get(ref, 0)
                 if state == 1:
                     raise CycleError(f"Cycle detected involving structural ref `{nid}` -> `{ref}`")
@@ -341,9 +350,116 @@ class ProvenanceGraph:
                     dfs(ref)
             color[nid] = 2
 
-        for nid in self._nodes:
+        for nid in nodes_map:
             if color.get(nid, 0) == 0:
                 dfs(nid)
+
+    def replace_node(
+        self,
+        old_id: str,
+        new_id: str,
+        *,
+        delete_old: bool = False,
+        exclude_ids: Sequence[str] = (),
+    ) -> Node:
+        """Atomically rewire all references from `old_id` to `new_id` (`Mutable -> Derived` or vice versa).
+
+        Rewrites named tags, downstream structural payload references, downstream `Derivation.inputs`
+        (preserving recorded `recipe_hash` so downstream consumers go `STALE` cleanly), and `ThawOrigin`s.
+        Validates matching node `kind` and acyclicity BEFORE mutating any state (zero partial mutation).
+        Pass `exclude_ids` to leave specific nodes (e.g. a newly derived wrapper whose own input is
+        `old_id`) pointing to `old_id` while rewiring all external tags and consumers onto `new_id`.
+        """
+        old_node = self.get(old_id)
+        new_node = self.get(new_id)
+        if old_node.kind != new_node.kind:
+            raise PayloadValidationError(
+                f"Cannot replace `{old_id}` (kind `{old_node.kind}`) with `{new_id}` (kind `{new_node.kind}`)"
+            )
+        if old_id == new_id:
+            return new_node
+
+        excluded = set(exclude_ids)
+        candidate_nodes: dict[str, Node] = dict(self._nodes)
+        candidate_tags: dict[str, str] = {
+            t: (new_id if target == old_id else target) for t, target in self._tags.items()
+        }
+        any_changed = candidate_tags != self._tags
+
+        for nid, node in self._nodes.items():
+            if nid == old_id or nid in excluded:
+                continue
+            new_payload, payload_changed = rewrite_structural_refs(node.kind, node.payload, old_id, new_id)
+            norm_payload = (
+                self._registry.validate_and_normalize(node.kind, new_payload)
+                if payload_changed
+                else node.payload
+            )
+            new_hash = compute_content_hash(node.kind, norm_payload) if payload_changed else node.content_hash
+
+            new_origin = node.origin
+            origin_changed = False
+            if isinstance(node.origin, Derivation):
+                if old_id in node.origin.input_node_ids():
+                    rewritten_inputs = {
+                        slot: tuple(new_id if x == old_id else x for x in ids)
+                        for slot, ids in node.origin.inputs.items()
+                    }
+                    # Intentionally keep `recipe_hash` and `invocation_hash` untouched so downstream
+                    # derived nodes flip `is_stale()` automatically if effective content changed!
+                    new_origin = Derivation(
+                        command=node.origin.command,
+                        inputs=rewritten_inputs,
+                        output_key=node.origin.output_key,
+                        params=deepcopy(node.origin.params),
+                        recipe_hash=node.origin.recipe_hash,
+                        invocation_hash=node.origin.invocation_hash,
+                    )
+                    origin_changed = True
+            elif isinstance(node.origin, ThawOrigin) and node.origin.source_node_id == old_id:
+                new_origin = ThawOrigin(
+                    source_node_id=new_id,
+                    source_content_hash=node.origin.source_content_hash,
+                    source_recipe_hash=node.origin.source_recipe_hash,
+                )
+                origin_changed = True
+
+            if payload_changed or origin_changed:
+                candidate_nodes[nid] = Node(
+                    id=node.id,
+                    kind=node.kind,
+                    payload=norm_payload,
+                    content_hash=new_hash,
+                    origin=new_origin,
+                    name=node.name,
+                    label=node.label,
+                    metadata=deepcopy(node.metadata),
+                )
+                any_changed = True
+
+        # Atomic cycle check BEFORE touching live graph state
+        self._validate_acyclic_map(candidate_nodes)
+
+        if delete_old and old_id in candidate_nodes:
+            still_referenced = any(
+                old_id == t_id for t_id in candidate_tags.values()
+            ) or any(
+                (isinstance(n.origin, Derivation) and old_id in n.origin.input_node_ids())
+                or (old_id in extract_structural_refs(n.kind, n.payload))
+                for oid, n in candidate_nodes.items()
+                if oid != old_id
+            )
+            if not still_referenced:
+                candidate_nodes.pop(old_id, None)
+                any_changed = True
+
+        if not any_changed:
+            return new_node
+
+        self._push_undo()
+        self._nodes = candidate_nodes
+        self._tags = candidate_tags
+        return self._nodes[new_id]
 
     # ------------------------------------------------------------------
     # Source (editable) nodes
