@@ -294,3 +294,119 @@ def test_bug035_live_phrase_preview_follows_edits_and_phrase_switches(tmp_path: 
         pcm_b = app.audio.fill(sr // 4)
         hz_b = _dominant_hz(pcm_b[1000:9192], sr)
         assert abs(hz_b - midi_to_hz(72)) < 15.0, f"expected Phrase B C5 ~523 Hz, got {hz_b:.1f} Hz"
+
+
+def test_bug036_live_track_preview_follows_clips_curves_recomputes_and_deletes(tmp_path: Path) -> None:
+    """BUG-036: Live Track playback must immediately follow clip moves/deletes, curve edits, recomputes, undo, and track switches."""
+    from ui.gesso_app import GessoStudioApp
+
+    def _dominant_hz(pcm: np.ndarray, sr: int = 48000) -> float:
+        seg = pcm[:, 0]
+        freqs = np.fft.rfftfreq(len(seg), 1.0 / sr)
+        mag = np.abs(np.fft.rfft(seg * np.hanning(len(seg))))
+        return float(freqs[int(np.argmax(mag))])
+
+    sr = 48000
+    with GessoStudioApp(tmp_path / "proj_tr", enable_audio=True, start_audio_device=False) as app:
+        assert app.audio is not None
+        # Create Phrase A (A4 = 440 Hz, 2 bars) & Phrase B (E5 = 659.25 Hz, 2 bars) and render guide_synth takes
+        r_pa = app.run_command('phrase.create name="Tr Phrase A" bars=2', toast=False)
+        pid_a = str(r_pa.data["node"]["id"])
+        assert app.run_command(f"note.add {pid_a} beat=0 dur=8 pitch=69 vel=110", toast=False).ok
+
+        r_pb = app.run_command('phrase.create name="Tr Phrase B" bars=2', toast=False)
+        pid_b = str(r_pb.data["node"]["id"])
+        assert app.run_command(f"note.add {pid_b} beat=0 dur=8 pitch=76 vel=110", toast=False).ok
+
+        r_v = app.run_command('voice.create name="Guide" role=instrument engine=guide_synth model=default', toast=False)
+        vid = str(r_v.data["node"]["id"])
+
+        r_ta = app.run_command(f"render.run {pid_a} {vid} seed=1 engine=guide_synth", toast=False)
+        assert r_ta.ok
+        rid_a = str(r_ta.data["node"]["id"])
+
+        r_tb = app.run_command(f"render.run {pid_b} {vid} seed=2 engine=guide_synth", toast=False)
+        assert r_tb.ok
+        rid_b = str(r_tb.data["node"]["id"])
+
+        # Create Track 1 with Take A at beat 0 and Track 2 with Take B at beat 0
+        r_tr1 = app.run_command('track.create name="Track 1" bars=4', toast=False)
+        tid1 = str(r_tr1.data["node"]["id"])
+        r_cl1 = app.run_command(f"track.add_clip {tid1} {rid_a} beat=0", toast=False)
+        assert r_cl1.ok
+        tr1_node = app.controller.graph.get(tid1)
+        cid1 = str(tr1_node.payload["clips"][0]["clip_id"])
+        lane1 = str(tr1_node.payload["lanes"][0]["lane_id"])
+
+        r_tr2 = app.run_command('track.create name="Track 2" bars=4', toast=False)
+        tid2 = str(r_tr2.data["node"]["id"])
+        assert app.run_command(f"track.add_clip {tid2} {rid_b} beat=0", toast=False).ok
+
+        # Focus Track 1 and start live Track playback
+        assert app.run_command(f"focus {tid1} open_editor=true", toast=False).ok
+        assert app.run_command("transport.play track", toast=False).ok
+        assert app.is_playing and app.play_mode == "track"
+
+        pcm1 = app.audio.fill(sr // 2)  # 0.5 s = beat 1.0
+        rms_base = _rms(pcm1[4000:12192])
+        assert rms_base > 0.03
+        hz1 = _dominant_hz(pcm1[4000:12192], sr)
+        assert abs(hz1 - midi_to_hz(69)) < 18.0, f"expected ~440 Hz, got {hz1:.1f} Hz"
+
+        # 1. Move clip out to beat 8 while playhead is at beat 1 -> immediately silent!
+        assert app.run_command(f"track.move_clip {tid1} clip_id={cid1} beat=8", toast=False).ok
+        _ = app.audio.fill(3200)  # finish 40 ms crossfade
+        pcm_sil = app.audio.fill(sr // 4)
+        assert _rms(pcm_sil) < 0.005, f"expected silence after moving clip away, got rms={_rms(pcm_sil):.4f}"
+
+        # 2. Undo clip move -> clip returns to beat 0 and sounds immediately!
+        assert app.run_command("history.undo", toast=False).ok
+        _ = app.audio.fill(3200)
+        pcm_back = app.audio.fill(sr // 4)
+        assert _rms(pcm_back) > rms_base * 0.4
+
+        # 3. Add a master automation curve covering beats 0..8 and edit its points down to -24 dB -> RMS drops live!
+        r_au = app.run_command(
+            f"track.add_auto_preset {tid1} preset=duck lane={lane1} beat=0 dur=8 channel=master",
+            toast=False,
+        )
+        assert r_au.ok
+        au_node_id = str(app.controller.graph.get(tid1).payload["automations"][0]["curve_node_id"])
+        # Pull all curve points to -24 dB (replacing curve points via curve.move_point)
+        pts = list(app.controller.graph.get(au_node_id).payload["points"])
+        for i, pt in enumerate(pts):
+            assert app.run_command(
+                f"curve.move_point {au_node_id} idx={i} beat={pt['beat']} value=-24",
+                toast=False,
+            ).ok
+        _ = app.audio.fill(3200)
+        pcm_duck = app.audio.fill(sr // 4)
+        assert _rms(pcm_duck) < rms_base * 0.25, f"expected live curve -24 dB drop, got rms={_rms(pcm_duck):.4f} vs {rms_base:.4f}"
+
+        # Remove the duck automation so clip is full level again
+        aid = str(app.controller.graph.get(tid1).payload["automations"][0]["auto_id"])
+        assert app.run_command(f"track.delete_auto {tid1} auto_id={aid}", toast=False).ok
+        _ = app.audio.fill(3200)
+
+        # 4. Transpose source Phrase A (+5 st -> D5 = 587.33 Hz) & recompute Take A while Track is playing!
+        assert app.run_command(f"note.transpose {pid_a} indices=0 semitones=5", toast=False).ok
+        assert app.run_command(f"node.recompute {rid_a}", toast=False).ok
+        _ = app.audio.fill(3200)
+        pcm_recomp = app.audio.fill(sr // 4)
+        hz_recomp = _dominant_hz(pcm_recomp[1000:9192], sr)
+        assert abs(hz_recomp - midi_to_hz(74)) < 18.0, f"expected live recomputed D5 ~587 Hz, got {hz_recomp:.1f} Hz"
+
+        # 5. Delete the final remaining clip from Track 1 -> immediately silences (no ghost clip)!
+        assert app.run_command(f"track.delete_clip {tid1} clip_id={cid1}", toast=False).ok
+        _ = app.audio.fill(3200)
+        pcm_empty = app.audio.fill(sr // 4)
+        assert _rms(pcm_empty) < 0.005, f"expected silence after deleting final clip, got rms={_rms(pcm_empty):.4f}"
+
+        # 6. Switch focus to Track 2 WITHOUT stopping playback -> immediately plays Take B (E5 ~659 Hz) from beat 0!
+        assert app.run_command(f"focus {tid2} open_editor=true", toast=False).ok
+        _ = app.audio.fill(256)
+        assert app.audio.position <= 256
+        _ = app.audio.fill(3200)
+        pcm_tr2 = app.audio.fill(sr // 4)
+        hz_tr2 = _dominant_hz(pcm_tr2[1000:9192], sr)
+        assert abs(hz_tr2 - midi_to_hz(76)) < 18.0, f"expected Track 2 E5 ~659 Hz, got {hz_tr2:.1f} Hz"

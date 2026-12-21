@@ -374,7 +374,7 @@ class LiveAudioEngine:
         self._mix_addr = _fn_addr(self.lib, "studio_render_block_mix_f32")
 
         self._current_slot = _SlotAllocation(self.lib, self.sample_rate)
-        self._retired_slots: list[_SlotAllocation] = []
+        self._retired_slots: list[tuple[_SlotAllocation, int]] = []
         self._channel_index: dict[str, int] = {}
         self.lib.gestate_host_install(
             self._host, self._render_addr, self._mix_addr, self._current_slot.ptr
@@ -473,11 +473,19 @@ class LiveAudioEngine:
     # --- Publishing stems & scheduled phrases (40 ms click-free crossfade!) ---
 
     def _gc_retired_slots(self) -> None:
-        if not self.fading and len(self._retired_slots) > 2:
-            old = self._retired_slots[:-2]
-            self._retired_slots = self._retired_slots[-2:]
-            for s in old:
+        if self._closed or self.fading or len(self._retired_slots) <= 2:
+            return
+        cur_frames = int(self.lib.gestate_host_frames(self._host))
+        keep: list[tuple[_SlotAllocation, int]] = []
+        candidates = self._retired_slots[:-2]
+        tail = self._retired_slots[-2:]
+        for s, retired_at in candidates:
+            # Never free a slot until at least one fill() block has completed after retirement (`BUG-036`)
+            if cur_frames > retired_at:
                 s.free()
+            else:
+                keep.append((s, retired_at))
+        self._retired_slots = keep + tail
 
     def publish_scene(
         self,
@@ -571,7 +579,8 @@ class LiveAudioEngine:
         cur_pos = self.position if start_frame is None else max(0, int(start_frame))
         ctypes.c_int64.from_address(slot.ptr).value = cur_pos
 
-        self._retired_slots.append(self._current_slot)
+        cur_host_frames = int(self.lib.gestate_host_frames(self._host))
+        self._retired_slots.append((self._current_slot, cur_host_frames))
         self._current_slot = slot
         self._channel_index = ch_map
         self.lib.gestate_host_publish(self._host, self._render_addr, self._mix_addr, slot.ptr)
@@ -787,6 +796,6 @@ class LiveAudioEngine:
             self.lib.gestate_host_free(self._host)
             self._host = None
         self._current_slot.free()
-        for s in self._retired_slots:
+        for s, _ in self._retired_slots:
             s.free()
         self._retired_slots.clear()

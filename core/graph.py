@@ -209,14 +209,33 @@ class ProvenanceGraph:
             s_disp = _first_disp("phrase")
             if s_disp:
                 times = int(params.get("times", 2))
-                return f"{s_disp} ×{times}"
-        elif cmd in ("phrase.arpeggiate", "phrase.harmonize", "phrase.humanize"):
-            if old_root_disp and new_root_disp:
-                cur = node.label or node.name
-                if cur.startswith(old_root_disp + " "):
-                    return new_root_disp + cur[len(old_root_disp) :]
-                if cur.startswith(old_root_disp + " ("):
-                    return new_root_disp + cur[len(old_root_disp) :]
+                return f"{s_disp} (×{times})"
+        elif cmd == "phrase.arpeggiate":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                pat = str(params.get("pattern", "up")).strip().lower()
+                return f"{s_disp} (Arp {pat})"
+        elif cmd == "phrase.harmonize":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                deg = int(params.get("degree", 3))
+                sign = "+" if deg > 0 else ""
+                return f"{s_disp} (Harm {sign}{deg})"
+        elif cmd == "phrase.humanize":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                return f"{s_disp} (Humanized)"
+        elif cmd == "phrase.apply_rhythm":
+            h_disp = _first_disp("harmony")
+            if h_disp:
+                mode = str(params.get("mode", "chord")).strip().lower()
+                return f"{h_disp} × {mode}"
+        if old_root_disp and new_root_disp:
+            cur = node.label or node.name
+            if cur.startswith(old_root_disp + " "):
+                return new_root_disp + cur[len(old_root_disp) :]
+            if cur.startswith(old_root_disp + " ("):
+                return new_root_disp + cur[len(old_root_disp) :]
         return None
 
     def rename_node(self, node_id: str, new_name: str) -> Node:

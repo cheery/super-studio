@@ -134,3 +134,52 @@ def test_pos02_track_clip_live_label_and_lead_in_tail_markers_visual(tmp_path: P
             assert out_png.stat().st_size > 5000
     finally:
         app.close()
+
+
+def test_bug037_async_render_and_procedural_phrases_use_renamed_node_name(tmp_path: Path) -> None:
+    """BUG-037: Async placeholder renders & procedural phrases must use renamed `node.name` and propagate renames."""
+    g = ProvenanceGraph()
+    store = AudioBlobStore(tmp_path / "audio")
+    runner = StudioRunner(store)
+    bpm = g.create_node("decimal", {"value": 98, "unit": "bpm"}, name="Tempo")
+    g.bind_tag("project.bpm", bpm.id)
+
+    ph = g.create_node(
+        "phrase",
+        {"name": "Phrase 2", "length_bars": 2, "notes": [{"start_beat": 0, "dur_beats": 4, "pitch": 60, "velocity": 96}, {"start_beat": 0, "dur_beats": 4, "pitch": 67, "velocity": 96}]},
+        name="Phrase 2",
+        label="Phrase 2",
+    )
+    voice = g.create_node(
+        "voice",
+        {"name": "Voice 4", "role": "instrument", "engine_id": "guide_synth", "model_ref": "guide"},
+        name="Voice 4",
+        label="Voice 4",
+    )
+
+    # 1. Derive Arp BEFORE renaming, then rename upstream phrase -> Arp & downstream take MUST update!
+    arp = runner.derive_phrase_arpeggiate(g, ph.id, pattern="up", rate_beats=0.25)
+    assert arp.name == "Phrase 2 (Arp up)"
+    take_arp = runner.render_realization(g, arp.id, voice.id, seed=1).node
+    assert take_arp.label == "Voice 4 (Phrase 2 (Arp up))"
+
+    g.rename_node(ph.id, "VIntro Pad")
+    g.rename_node(voice.id, "Pad")
+    assert g.get(arp.id).name == "VIntro Pad (Arp up)"
+    assert g.get(arp.id).label == "VIntro Pad (Arp up)"
+    assert g.get(take_arp.id).label == "Pad (VIntro Pad (Arp up))"
+
+    # 2. Async render placeholder AFTER renaming MUST use renamed `Pad` & `VIntro Pad`, never stale `Voice 4` / `Phrase 2`!
+    ph_node, cached = runner.prepare_realization_placeholder(g, ph.id, voice.id, seed=9)
+    assert not cached
+    assert ph_node.label == "Pad (VIntro Pad)"
+
+    # 3. New procedural derivation AFTER renaming MUST also use renamed `VIntro Pad`, not stale `Phrase 2`!
+    arp_down = runner.derive_phrase_arpeggiate(g, ph.id, pattern="down", rate_beats=0.25)
+    assert arp_down.name == "VIntro Pad (Arp down)"
+    rep = runner.derive_phrase_repeat(g, ph.id, times=2)
+    assert rep.name == "VIntro Pad (×2)"
+    g.rename_node(ph.id, "Sky Pad")
+    assert g.get(arp_down.id).name == "Sky Pad (Arp down)"
+    assert g.get(rep.id).name == "Sky Pad (×2)"
+    assert g.get(ph_node.id).label == "Pad (Sky Pad)"

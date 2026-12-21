@@ -301,8 +301,9 @@ class GessoStudioApp:
         self.is_playing: bool = False
         self.play_mode: str = "melody"  # "melody" | "realization" | "track"
         self._live_melody_sig: tuple[str, str, float] | None = None
-        self._live_track_sig: tuple[str, str, float] | None = None
+        self._live_track_sig: tuple[Any, ...] | None = None
         self._live_realization_sig: tuple[str, str] | None = None
+        self._live_pcm_cache: dict[tuple[str, int], np.ndarray] = {}
         self._live_fx_cache: dict[tuple[Any, ...], np.ndarray] = {}
         self.status_message: str = "Saved"
         self._q_lock = threading.Lock()
@@ -606,6 +607,7 @@ class GessoStudioApp:
             self.render_status = "Queued..."
         else:
             self.render_status = "Anchored (cached)" if self._anchor_hit else "Ready"
+            self._sync_live_audio_if_needed()
 
     @property
     def render_busy(self) -> bool:
@@ -1198,8 +1200,74 @@ class GessoStudioApp:
             return None
         return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4))
 
-    def _sync_live_audio_if_needed(self, *, verb: str = "") -> None:
-        """Keep `LiveAudioEngine` locked to the on-screen phrase/track/take during live preview (`BUG-035`)."""
+    def _active_track_live_sig(self) -> tuple[Any, ...] | None:
+        track = self._active_track()
+        if track is None:
+            return None
+        g = self.controller.graph
+        bpm = round(float(self._get_bpm()), 4)
+        clip_shas: list[tuple[str, str]] = []
+        for cl in track.payload.get("clips") or ():
+            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+            sha = str(g.get(src_id).payload.get("audio_sha256", "")) if (src_id in g and g.get(src_id).kind == "realization") else ""
+            clip_shas.append((src_id, sha))
+        curve_hashes: list[tuple[str, str]] = []
+        for au in track.payload.get("automations") or ():
+            cnid = str(au.get("curve_node_id") or "")
+            ch = g.get(cnid).content_hash if (cnid in g and g.get(cnid).kind == "curve") else ""
+            curve_hashes.append((cnid, ch))
+        board = self._active_mix_board()
+        board_sig: tuple[Any, ...] = ()
+        if board is not None:
+            ch_sigs: list[tuple[Any, ...]] = []
+            for cid in board.payload.get("channel_ids") or ():
+                scid = str(cid)
+                if scid not in g:
+                    continue
+                cn = g.get(scid)
+                ck = str(cn.payload.get("channel_key") or cn.id)
+                fx_id = str(cn.payload.get("fx_chain_node_id") or "")
+                fx_h = g.get(fx_id).content_hash if (fx_id and fx_id in g) else json.dumps(cn.payload.get("fx") or [], sort_keys=True)
+                sends_sig: list[tuple[Any, ...]] = []
+                for sd in cn.payload.get("sends") or ():
+                    tgt = str(sd.get("target_channel_id") or "")
+                    pre = bool(sd.get("pre_fader", False))
+                    lvl_id = str(sd.get("level_node_id") or "")
+                    lvl = round(float(g.get(lvl_id).as_decimal()), 4) if (lvl_id in g and g.get(lvl_id).kind == "decimal") else round(float(Decimal(str(sd.get("level", "0")))), 4)
+                    sends_sig.append((tgt, pre, lvl))
+                ch_sigs.append((scid, ck, fx_h, tuple(sends_sig)))
+            board_sig = (board.id, tuple(ch_sigs))
+        return (track.id, track.content_hash, bpm, tuple(clip_shas), tuple(curve_hashes), board_sig)
+
+    def _push_mixer_controls_to_live_audio(self) -> None:
+        """Push current board master + per-channel gain/pan/mute/solo straight to C control block (`< 1 ms`)."""
+        if self.audio is None:
+            return
+        board = self._active_mix_board()
+        if board is None:
+            return
+        g = self.controller.graph
+        self.audio.set_master_gain_db(self._channel_gain_db(board))
+        for cid in board.payload.get("channel_ids") or ():
+            scid = str(cid)
+            if scid not in g:
+                continue
+            cn = g.get(scid)
+            ck = str(cn.payload.get("channel_key") or cn.id)
+            self.audio.set_channel_gain_db(ck, self._channel_gain_db(cn))
+            self.audio.set_channel_pan(ck, self._channel_pan(cn))
+            self.audio.set_channel_mute(ck, bool(cn.payload.get("mute", False)))
+            self.audio.set_channel_solo(ck, bool(cn.payload.get("solo", False)))
+
+    def _patch_live_transport_overlay(self, *, from_worker: bool = False) -> None:
+        ov = self._build_transport_overlay()
+        if from_worker:
+            self.notebook.push_overlay("live_transport", ov.commands)
+        elif hasattr(self.notebook, "ctx"):
+            self.notebook.ctx.patch_overlay("live_transport", ov)
+
+    def _sync_live_audio_if_needed(self, *, verb: str = "", from_worker: bool = False) -> None:
+        """Keep `LiveAudioEngine` locked to the on-screen phrase/track/take during live preview (`BUG-035`/`BUG-036`)."""
         if not self.is_playing or self.audio is None:
             return
         if self.play_mode == "melody":
@@ -1207,23 +1275,15 @@ class GessoStudioApp:
             if sig is not None and sig != self._live_melody_sig:
                 same_phrase = self._live_melody_sig is not None and self._live_melody_sig[0] == sig[0]
                 self._sync_audio_for_melody(preserve_position=same_phrase)
-                if hasattr(self.notebook, "ctx"):
-                    self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+                self._patch_live_transport_overlay(from_worker=from_worker)
         elif self.play_mode == "track":
-            track = self._active_track()
-            tsig = (track.id, track.content_hash, round(float(self._get_bpm()), 4)) if track is not None else None
-            fx_or_send = verb.startswith("fx.") or verb in (
-                "mixer.set_send",
-                "mixer.add_send",
-                "mixer.remove_send",
-                "mixer.toggle_send_pre",
-            )
-            if fx_or_send or (tsig is not None and tsig != self._live_track_sig):
-                same_track = self._live_track_sig is not None and tsig is not None and self._live_track_sig[0] == tsig[0]
-                if self._sync_audio_for_track(preserve_position=same_track) and not same_track:
-                    self.audio.seek(0)
-                if hasattr(self.notebook, "ctx"):
-                    self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+            tsig = self._active_track_live_sig()
+            if tsig is not None and tsig != self._live_track_sig:
+                same_track = self._live_track_sig is not None and self._live_track_sig[0] == tsig[0]
+                self._sync_audio_for_track(preserve_position=same_track)
+                self._patch_live_transport_overlay(from_worker=from_worker)
+            elif verb in ("history.undo", "history.redo", "node.set"):
+                self._push_mixer_controls_to_live_audio()
         elif self.play_mode == "realization":
             if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
                 rn = self.controller.graph.get(self.selected_realization_id)
@@ -1235,8 +1295,7 @@ class GessoStudioApp:
                     self.audio.set_loop(0, len(pcm))
                     self.audio.seek(0)
                     self._live_realization_sig = rsig
-                    if hasattr(self.notebook, "ctx"):
-                        self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+                    self._patch_live_transport_overlay(from_worker=from_worker)
 
     def _sync_audio_for_melody(self, *, preserve_position: bool = False) -> None:
         if self.audio is None:
@@ -1343,8 +1402,14 @@ class GessoStudioApp:
             sha = str(src.payload.get("audio_sha256", ""))
             if not sha or not self.controller.blob_store.has(sha):
                 continue
-            pcm, _ = read_audio_file(self.controller.blob_store.path_for(sha), target_sr=sr)
-            pcm = ensure_stereo_f32(pcm)
+            pcm_key = (sha, sr)
+            pcm = self._live_pcm_cache.get(pcm_key)
+            if pcm is None:
+                raw_pcm, _ = read_audio_file(self.controller.blob_store.path_for(sha), target_sr=sr)
+                pcm = ensure_stereo_f32(raw_pcm)
+                if len(self._live_pcm_cache) >= 48:
+                    self._live_pcm_cache.pop(next(iter(self._live_pcm_cache)))
+                self._live_pcm_cache[pcm_key] = pcm
             trim_start_s = float(Decimal(str(cl.get("trim_start_sec", "0"))))
             trim_start = max(0, int(round(trim_start_s * sr)))
             raw_te = cl.get("trim_end_sec")
@@ -1379,6 +1444,13 @@ class GessoStudioApp:
             ch_clip_sigs.setdefault(ck, []).append((sha, start_f, len(seg), round(clip_gdb, 3)))
 
         if not ch_bufs:
+            if preserve_position:
+                cur_pos = max(0, int(self.audio.position)) % max(1, total_frames)
+                self.audio.publish_scene(channels=[], notes=[], start_frame=cur_pos)
+                self.audio.set_loop(0, max(1, total_frames))
+                self.audio.seek(cur_pos)
+                self._live_track_sig = self._active_track_live_sig()
+                return True
             return False
 
         # Run each channel's FX chain (single source of truth in `engine/mixer_dsp.py`, cached per channel)
@@ -1570,9 +1642,26 @@ class GessoStudioApp:
             if ap_arr is not None:
                 ch_entry["auto_pan"] = ap_arr
             channels_spec.append(ch_entry)
-        self.audio.publish_scene(channels=channels_spec, start_frame=None if preserve_position else 0)
+        max_end_frame = max(1, max_end_frame)
+        target_frame = 0
+        need_seek = not preserve_position
+        if preserve_position:
+            cur_pos = max(0, int(self.audio.position))
+            if self._live_track_sig is not None and self._live_track_sig[0] == track.id:
+                old_bpm = float(self._live_track_sig[2])
+                if old_bpm > 0.0 and abs(old_bpm - float(bpm)) > 1e-4:
+                    cur_pos = int(round(cur_pos * (old_bpm / max(30.0, float(bpm)))))
+                    need_seek = True
+            if cur_pos >= max_end_frame:
+                cur_pos = cur_pos % max_end_frame
+                need_seek = True
+            target_frame = cur_pos
+
+        self.audio.publish_scene(channels=channels_spec, start_frame=target_frame if need_seek else None)
         self.audio.set_loop(0, max_end_frame)
-        self._live_track_sig = (track.id, track.content_hash, round(float(bpm), 4))
+        if need_seek:
+            self.audio.seek(target_frame)
+        self._live_track_sig = self._active_track_live_sig()
         return True
 
     def _start_playback(self, *, mode: str = "melody") -> None:
@@ -1887,6 +1976,8 @@ class GessoStudioApp:
                 stale_note = " (edited mid-render → STALE)" if res.get("stale_after_commit") else ""
                 if self.selected_realization_id == node_id:
                     self.render_status = "Ready" if not stale_note else "Stale (re-edited)"
+                with self.controller._lock:
+                    self._sync_live_audio_if_needed(from_worker=True)
                 self.notebook.push_toast(f"Ready: {node_d.get('label') or node_d['id']}{stale_note}")
         except Exception as exc:
             msg = f"Render failed ({desc}): {exc}"

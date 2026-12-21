@@ -413,6 +413,17 @@ class StudioRunner:
             label=label or disp,
         )
 
+    @staticmethod
+    def _node_disp(node: Node) -> str:
+        """Canonical current display name preferring renamed `node.name` over creation-time `payload['name']` (`BUG-037`)."""
+        return node.name or node.label or str((node.payload or {}).get("name") or "") or node.id
+
+    @classmethod
+    def _named_payload(cls, node: Node) -> dict[str, Any]:
+        pl = dict(node.payload)
+        pl["name"] = cls._node_disp(node)
+        return pl
+
     def derive_phrase_arpeggiate(
         self,
         graph: ProvenanceGraph,
@@ -433,7 +444,7 @@ class StudioRunner:
         if src.kind != "phrase":
             raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
         payload = arpeggiate_phrase(
-            src.payload,
+            self._named_payload(src),
             pattern=str(pattern),
             rate_beats=float(rate_beats),
             octaves=int(octaves),
@@ -485,8 +496,8 @@ class StudioRunner:
         if r_node.kind != "phrase":
             raise TypeError(f"Expected rhythm `phrase` node, got `{r_node.kind}` ({rhythm_id})")
         payload = apply_rhythm_to_phrase(
-            h_node.payload,
-            r_node.payload,
+            self._named_payload(h_node),
+            self._named_payload(r_node),
             mode=str(mode),
             octaves=int(octaves),
             gate=float(gate),
@@ -523,7 +534,7 @@ class StudioRunner:
             if n.kind != "phrase":
                 raise TypeError(f"`phrase.merge` expects `phrase` nodes, got `{n.kind}` ({n.id})")
         payload = merge_phrases(
-            [n.payload for n in nodes],
+            [self._named_payload(n) for n in nodes],
             bars=float(bars) if bars is not None else None,
             dedupe=bool(dedupe),
             name=name,
@@ -557,7 +568,7 @@ class StudioRunner:
         for n in nodes:
             if n.kind != "phrase":
                 raise TypeError(f"`phrase.concat` expects `phrase` nodes, got `{n.kind}` ({n.id})")
-        payload = concat_phrases([n.payload for n in nodes], name=name)
+        payload = concat_phrases([self._named_payload(n) for n in nodes], name=name)
         disp = name or payload["name"]
         return graph.derive(
             "phrase.concat",
@@ -590,7 +601,7 @@ class StudioRunner:
             raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
         key_str, resolved_key_id = self._resolve_key_only(graph, key_node_id=key_node_id)
         payload = harmonize_phrase(
-            src.payload,
+            self._named_payload(src),
             degree=int(degree),
             key=key_str,
             include_source=bool(include_source),
@@ -639,7 +650,7 @@ class StudioRunner:
         if src.kind != "phrase":
             raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
         payload = humanize_phrase(
-            src.payload,
+            self._named_payload(src),
             timing_beats=float(timing_beats),
             vel_jitter=int(vel_jitter),
             seed=int(seed),
@@ -677,7 +688,7 @@ class StudioRunner:
         src = graph.get(phrase_id)
         if src.kind != "phrase":
             raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
-        payload = repeat_phrase(src.payload, times=int(times), name=name)
+        payload = repeat_phrase(self._named_payload(src), times=int(times), name=name)
         disp = name or payload["name"]
         derived = graph.derive(
             "phrase.repeat",
@@ -1123,7 +1134,7 @@ class StudioRunner:
             params=recipe_params,
             node_id=node_id,
             name=name,
-            label=label or f"{voice.name or voice.payload['name']} ({section_name or phrase.name or phrase.payload['name']})",
+            label=label or f"{self._node_disp(voice)} ({section_name or self._node_disp(phrase)})",
         )
         return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=res.warnings)
 
@@ -1434,14 +1445,15 @@ class StudioRunner:
         )
         sha, audio_path = self.blob_store.put_audio(audio, int(sample_rate))
         dur_sec = round(float(len(audio)) / float(sample_rate), 4)
-        mixer_label = mixer_node.payload["name"] if mixer_node else "Dry"
+        mixer_label = self._node_disp(mixer_node) if mixer_node else "Dry"
+        track_disp = self._node_disp(track)
         payload = {
             "audio_sha256": sha,
             "sample_rate": int(sample_rate),
             "duration_sec": Decimal(str(dur_sec)),
             "lead_in_sec": Decimal(str(lead_in_sec)),
             "tail_sec": Decimal(str(min(max(0.0, dur_sec - lead_in_sec), tail_sec))),
-            "section_name": f"{track.payload['name']} × {mixer_label}",
+            "section_name": f"{track_disp} × {mixer_label}",
             "metrics": {
                 "engine_id": "arrangement_render",
                 "model_ref": mixer_label,
@@ -1458,7 +1470,7 @@ class StudioRunner:
             params=recipe_params,
             node_id=node_id,
             name=name,
-            label=label or f"{track.payload['name']} × {mixer_label}",
+            label=label or f"{track_disp} × {mixer_label}",
         )
         return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=warnings)
 
@@ -2609,7 +2621,7 @@ class StudioRunner:
                 "model_ref": str(voice.payload.get("model_ref", "")),
             },
         }
-        default_lbl = label or f"{voice.payload['name']} ({phrase.payload['name']})"
+        default_lbl = label or f"{self._node_disp(voice)} ({section_name or self._node_disp(phrase)})"
         node = graph.derive(
             command,
             inputs=inputs,
@@ -2661,7 +2673,8 @@ class StudioRunner:
                 return existing, True
             return existing, False
 
-        mixer_label = mixer_node.payload["name"] if mixer_node else "Dry"
+        mixer_label = self._node_disp(mixer_node) if mixer_node else "Dry"
+        track_disp = self._node_disp(track)
         tr_beats = track_total_beats_from_grid(
             float(Decimal(track.payload.get("length_bars", "8"))),
             str(track.payload.get("time_sig", "4/4")),
@@ -2673,7 +2686,7 @@ class StudioRunner:
             "pending": True,
             "sample_rate": int(sample_rate),
             "duration_sec": Decimal(str(est_dur)),
-            "section_name": f"{track.payload['name']} × {mixer_label}",
+            "section_name": f"{track_disp} × {mixer_label}",
             "metrics": {
                 "status": "queued",
                 "engine_id": "arrangement_render",
@@ -2689,7 +2702,7 @@ class StudioRunner:
             params=recipe_params,
             node_id=node_id,
             name=name,
-            label=label or f"{track.payload['name']} × {mixer_label}",
+            label=label or f"{track_disp} × {mixer_label}",
         )
         return node, False
 

@@ -8,6 +8,10 @@
 
 ## Next (Ordered Roadmap)
 
+### WRK-034: Project Format Compatibility, Golden Fixtures & Self-Contained Project Bundle
+- **Because:** Real music projects (`test2`, `winter_album/*`, `skies`, etc.) now live in Super Studio's `studio.json` + `audio/` format and must keep opening cleanly across future code, schema, voice-library, and WASM cartridge updates.
+- **Postcondition:** Frozen `v1` golden project fixtures under `tests/fixtures/projects/` verified on every `pytest` run, pure `schema_version` migration hook inside `ProvenanceGraph.load_json()`, and a self-contained project bundle/freeze command copying external `reference_audio_path` clips and used `.sswasm.zip` WASM cartridges into `project/{assets,wasm}/` with relative paths, passing `pytest` + `tools/gate.py` 7/7 green.
+
 ### WRK-029: Live MIDI Controller Input & Recording into Canonical `phrase` Nodes
 - **Because:** Entering expressive melodies, chords, and drum grooves by mouse click alone is slower than playing a physical MIDI keyboard/pad controller, and live MIDI capture also establishes the input pipeline for `WRK-012` (Streaming MIDI-to-Score Partituuri Transcriber).
 - **Postcondition:** Zero-heavy-dependency Linux ALSA/MIDI input listener wired to instant live auditioning (Gestate `AuditionSynthSlot` / active WASM cartridge) and record-into-`phrase` with Undo/Redo and optional snap quantization, verified by mock MIDI event stream tests + `tools/gate.py` 7/7 green.
