@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from core.shells import effective_note_duration, evaluate_note_shells
 from engine.svs_planner import SVS_HOP_SEC, SVS_SAMPLE_RATE, sec_to_svs_frames
 
 # ---------------------------------------------------------------------------
@@ -398,22 +399,34 @@ def rasterize_midi_roll(
         raw_vel = float(ev.get("velocity", 0.8))
         vel = raw_vel / 127.0 if raw_vel > 1.5 else raw_vel
         vel = max(0.05, min(1.0, vel))
+        shells = tuple(ev.get("shells") or ())
+        raw_dur = max(0.02, s1 - s0)
+        eff_dur = effective_note_duration(shells, raw_dur) if shells else raw_dur
+        eff_s1 = s0 + eff_dur
 
         f0 = max(0, int(math.floor(s0 / hop_sec)))
-        f1 = min(n_frames, max(f0 + 1, int(math.ceil(s1 / hop_sec))))
+        f1 = min(n_frames, max(f0 + 1, int(math.ceil(eff_s1 / hop_sec))))
 
-        # Active velocity & note age
+        # Active velocity & note age (honoring dynamic/level/gate Note Shells)
+        onset_extra = 0.0
         for t in range(f0, f1):
-            if vel > active_vel[t, key_idx]:
-                active_vel[t, key_idx] = vel
             elapsed = max(0.0, (t + 0.5) * hop_sec - s0)
+            frame_vel = vel
+            if shells:
+                _p, amp_m, _br, on_b = evaluate_note_shells(shells, elapsed, raw_dur, sec_per_beat=sec_per_beat)
+                frame_vel = max(0.05, min(1.0, vel * amp_m))
+                if t == f0:
+                    onset_extra = max(onset_extra, on_b)
+            if frame_vel > active_vel[t, key_idx]:
+                active_vel[t, key_idx] = frame_vel
             age_v = math.tanh(elapsed / 1.0)
-            if active_vel[t, key_idx] == vel:
+            if active_vel[t, key_idx] == frame_vel:
                 note_age[t, key_idx] = age_v
 
-        # Crisp 3-frame attack impulse (~35 ms)
+        # Crisp 3-frame attack impulse (~35 ms), boosted for `accent` / `staccato` shells
+        imp0 = min(1.0, 1.0 + 0.25 * onset_extra)
         if 0 <= f0 < n_frames:
-            onset_imp[f0, key_idx] = max(onset_imp[f0, key_idx], 1.0)
+            onset_imp[f0, key_idx] = max(onset_imp[f0, key_idx], imp0)
         if 0 <= f0 + 1 < n_frames:
             onset_imp[f0 + 1, key_idx] = max(onset_imp[f0 + 1, key_idx], 0.55)
         if 0 <= f0 + 2 < n_frames:

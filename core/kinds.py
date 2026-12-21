@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .errors import OverlappingAutomationError, PayloadValidationError, UnknownNodeKindError
 from .hashing import canonical_decimal_str, normalize_json_value
+from .shells import normalize_note_shells
 
 NormalizerFn = Callable[[Any], dict[str, Any]]
 
@@ -249,6 +250,10 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
         }
         if "syllable" in note and note["syllable"] is not None:
             entry["syllable"] = _require_str("phrase", f"notes[{idx}].syllable", note["syllable"], allow_empty=True)
+        if "shells" in note and note["shells"] is not None:
+            norm_shells = normalize_note_shells(note["shells"], field_name=f"phrase.notes[{idx}].shells")
+            if norm_shells:
+                entry["shells"] = norm_shells
         notes.append(entry)
     lyrics_text = _require_str("phrase", "lyrics_text", d.get("lyrics_text", ""), allow_empty=True)
     language = _require_str("phrase", "language", d.get("language", "fi"), allow_empty=True)

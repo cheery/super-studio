@@ -12,11 +12,17 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
 from .audio_io import ensure_stereo_f32, read_audio_file, resample_linear
+from core.shells import (
+    effective_note_duration,
+    evaluate_note_shells,
+    find_note_shell,
+    slide_pitch_offset_st,
+)
 from .eval import measure_chroma_fidelity, measure_pitch_fidelity
 from .gesture_engine import GestureController, _deterministic_physics_fallback
 from .gesture_schema import (
@@ -37,6 +43,89 @@ from .wasm_cartridge import (
 
 WasmExecutorFn = Callable[[dict[str, Any]], dict[str, Any]]
 _WASM_RENDER_LOCK = threading.Lock()
+
+
+def apply_shells_to_gesture_stream(
+    stream: GestureStream,
+    guide_notes: Sequence[Any],
+    *,
+    bpm: float = 120.0,
+) -> GestureStream:
+    """Overlay composable Note Shells (`slide`, `vibrato`, `tremolo`, `volume`, `swell`, `accent`, `staccato`) onto a 100 Hz `GestureStream`."""
+    if not any(getattr(n, "shells", ()) for n in guide_notes):
+        return stream
+
+    curves = stream.curves.astype(np.float64, copy=True)
+    nom_midi = stream.nominal_midi.astype(np.float64, copy=True)
+    T = len(nom_midi)
+    rate_hz = float(stream.rate_hz)
+    t_grid = (np.arange(T, dtype=np.float64) + 0.5) / rate_hz
+    sec_per_beat = 60.0 / max(1.0, float(bpm))
+
+    # Resolve monophonic top-line timeline matching `rasterize_score_100hz`
+    ordered = sorted(guide_notes, key=lambda n: (float(n.start_sec), int(n.pitch)))
+    mono: list[tuple[float, float, int, tuple[dict[str, Any], ...]]] = []
+    for nt in ordered:
+        s0, s1, p = float(nt.start_sec), float(nt.end_sec), int(nt.pitch)
+        sh = tuple(getattr(nt, "shells", ()) or ())
+        if mono and s0 < mono[-1][1]:
+            ps0, ps1, pp, psh = mono[-1]
+            if abs(s0 - ps0) < 0.015:
+                if p >= pp:
+                    mono[-1] = (s0, s1, p, sh)
+                continue
+            mono[-1] = (ps0, max(ps0 + 0.01, s0), pp, psh)
+        mono.append((s0, s1, p, sh))
+
+    for s0, s1, _p, shells in mono:
+        if not shells:
+            continue
+        raw_dur = max(0.02, s1 - s0)
+        eff_dur = effective_note_duration(shells, raw_dur)
+        slide_sh = find_note_shell(shells, "slide")
+        vib_sh = find_note_shell(shells, "vibrato")
+        non_slide_shells = [s for s in shells if s.get("type") != "slide"]
+
+        # Sounding window [s0, s0 + eff_dur)
+        idxs = np.where((t_grid >= s0) & (t_grid < s0 + eff_dur))[0]
+        for k in idxs:
+            tl = float(t_grid[k] - s0)
+            if slide_sh is not None:
+                sl_st = slide_pitch_offset_st(slide_sh, tl, eff_dur, sec_per_beat=sec_per_beat)
+                nom_midi[k] += sl_st
+                # Dampen neural pitch scoop while explicit slide is actively gliding
+                if abs(sl_st) > 0.02:
+                    curves[k, 0] *= 0.25
+            pitch_st, amp_m, br_m, on_b = evaluate_note_shells(
+                non_slide_shells, tl, raw_dur, sec_per_beat=sec_per_beat
+            )
+            if vib_sh is not None:
+                # Replace passive neural vibrato with explicit shell vibrato cleanly
+                curves[k, 0] = float(np.clip(pitch_st * 100.0, -200.0, 200.0))
+            curves[k, 1] = float(np.clip(curves[k, 1] * amp_m, 0.0, 1.0))
+            curves[k, 2] = float(np.clip(curves[k, 2] * br_m, 0.0, 1.0))
+            if on_b > 0.0:
+                curves[k, 4] = float(np.clip(max(curves[k, 4], on_b), 0.0, 1.0))
+
+        # Staccato cutoff window [s0 + eff_dur, s1)
+        if eff_dur < raw_dur - 1e-3:
+            cut_idxs = np.where((t_grid >= s0 + eff_dur) & (t_grid < s1))[0]
+            if len(cut_idxs):
+                curves[cut_idxs, 1] *= 0.04
+                curves[cut_idxs, 5] = 0.0
+
+    return GestureStream(
+        curves=curves.astype(np.float32),
+        nominal_midi=nom_midi.astype(np.float32),
+        notes=stream.notes,
+        style=stream.style,
+        rate_hz=stream.rate_hz,
+        bpm=stream.bpm,
+        seed=stream.seed,
+        intensity=stream.intensity,
+        expression_strength=stream.expression_strength,
+        source_model=stream.source_model,
+    )
 
 
 class WasmSynthEngine:
@@ -183,10 +272,18 @@ class WasmSynthEngine:
         block_frames = int(p.get("block_frames", 64))
         total_frames = max(1, int(round(total_dur * cart.sample_rate)))
 
-        score_notes = [
-            ScoreNote(start_sec=n.start_sec, end_sec=n.end_sec, pitch=int(n.pitch), velocity=float(n.velocity))
-            for n in guide_notes
-        ]
+        score_notes: list[ScoreNote] = []
+        for n in guide_notes:
+            shells = tuple(n.shells or ())
+            raw_dur = max(0.02, float(n.end_sec) - float(n.start_sec))
+            eff_dur = effective_note_duration(shells, raw_dur) if (shells and cart.polyphony_mode == "voice_bank") else raw_dur
+            vel = float(n.velocity)
+            if shells and cart.polyphony_mode == "voice_bank":
+                _p, a_m, _b, _o = evaluate_note_shells(shells, 0.01, raw_dur, sec_per_beat=60.0 / max(1.0, float(request.bpm)))
+                vel = max(0.05, min(1.0, vel * a_m))
+            score_notes.append(
+                ScoreNote(start_sec=n.start_sec, end_sec=n.start_sec + eff_dur, pitch=int(n.pitch), velocity=vel)
+            )
 
         raw_knobs = p.get("knobs") if isinstance(p.get("knobs"), Mapping) else {}
         knob_overrides: dict[str, float] = {}
@@ -241,6 +338,7 @@ class WasmSynthEngine:
                     use_physics_fallback=use_phys,
                     device=device,
                 )
+                stream = apply_shells_to_gesture_stream(stream, guide_notes, bpm=float(request.bpm))
                 gesture_model = stream.source_model
                 extra_ch = p.get("extra_gesture_channels") if isinstance(p.get("extra_gesture_channels"), Mapping) else None
                 slot_frames, missing_optional = bind_gesture_slots(
@@ -298,7 +396,10 @@ class WasmSynthEngine:
         if not cart.drum_map and guide_notes:
             try:
                 guide_audio = render_notes_to_guide(
-                    guide_notes, sr=int(request.sample_rate), total_sec=float(core_dur), stereo=True
+                    guide_notes,
+                    float(core_dur),
+                    sample_rate=int(request.sample_rate),
+                    sec_per_beat=60.0 / max(1.0, float(request.bpm)),
                 )
                 core_n = min(len(audio), len(guide_audio))
                 if core_n > 2048:

@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-026` Lane & Channel Controls + `WRK-027` Time Signatures & Mid-Track Meter Changes both complete!)*
+*(Queue open — `WRK-032` Composable Stackable Note Shells & Lead-In/Tail-Out Note Slides complete!)*
 
 ## Next (Ordered Roadmap)
 
@@ -24,9 +24,9 @@
 - **Because:** `WRK-014` shipped 3 starter cartridges (`gestate_violin_v1`, `gestate_polysaw_v1`, `gestate_drums_v1`), leaving common zero-GPU sketching voices (analog/FM bass, electric piano, lush pad/strings, pluck) dependent on heavier neural models.
 - **Postcondition:** Exported and verified additional portable `.wasm` / `.sswasm.zip` Gestate cartridges with curated named gesture & knob bindings discoverable out-of-the-box in the Voice Editor, ear-checked and passing `tests/test_wasm_cartridge.py` + `tools/gate.py` 7/7 green.
 
-### WRK-007-full: [Modal — Month 3] Expressive Neural Drums & Percussion + Cross-Element Context-Conditioned Stem Synth (~200–300M)
-- **Because:** `WRK-007-light` covered 12 pitched instruments with zero drums/percussion (not even a triangle!), yet expressive drumming (ghost notes, hi-hat sizzle/openness, rimshots, brush/cymbal swells, percussion, and band-locked groove micro-timing) is central to cohesive full-band music; training dedicated neural drums & percussion from `daw-instrument-vol:/vol/slakh2100/train` (`is_drum: true` dry studio kits + GM percussion including triangle/tambourine/shaker) plus cross-element groove/harmony context conditioning (piano/bass/drums listening to each other & vocals) completes the full local Super-Instrument 2.0 band without 4B models (optionally paired with a lightweight local GM drum/percussion sketch engine for instant zero-GPU prototyping).
-- **Postcondition:** Expressive neural drum/percussion + context-conditioned stem synth renders cohesive multi-stem grooves with ghost-note/cymbal dynamics and harmonic lock, fitting concurrently in local XPU memory alongside SVS 2.0.
+### WRK-007-full: [Modal — Month 3] Expressive Neural Drums & Percussion + Polyphonic MPE Pitch-Bend (`pitch_frac` / `f0_hz`) + Cross-Element Context-Conditioned Stem Synth (~200–300M)
+- **Because:** `WRK-007-light` covered 12 pitched instruments on a discrete 88-key MIDI grid with zero drums/percussion (not even a triangle!) and no native continuous per-note pitch bend (currently bridged by post-render phase-vocoder DSP in `SPEC-026`), yet expressive drumming (ghost notes, hi-hat sizzle/openness, rimshots, brush/cymbal swells, percussion, and band-locked groove micro-timing), native polyphonic per-note MPE pitch slides/vibrato (`pitch_frac ∈ [-0.5, +0.5]` semitone channel per key + continuous `f0_hz` on solo URMP strings/brass/woodwinds/bass), and cross-element groove/harmony context conditioning (piano/bass/drums listening to each other & vocals) are central to cohesive full-band music without 4B models.
+- **Postcondition:** Expressive neural drum/percussion + native MPE continuous-pitch (`pitch_frac` / `f0_hz` driving `SPEC-026` `slide`/`vibrato` Note Shells without DSP pitch-warping) + context-conditioned stem synth renders cohesive multi-stem grooves with expressive slides, ghost-note/cymbal dynamics, and harmonic lock, fitting concurrently in local XPU memory alongside SVS 2.0.
 
 ### WRK-012: [Modal — Month 3] Streaming MIDI-to-Score Partituuri Transcriber (Inverse of `WRK-011`)
 - **Because:** Standard DAW grid quantization destroys rubato, triplets, and voice separation unless you play to a rigid click; the natural inverse of `WRK-011` (`Score → Human Performance`) is a lightweight streaming neural model (`~5–10M`) that listens continuously to free-time MIDI input, tracks tempo/beat phase without a metronome, segments phrases into musical groups, separates voices/hands, and outputs clean quantized Super Studio `phrase` nodes (and Gestate `.notes`) while preserving original expressive timing offsets.
@@ -37,6 +37,11 @@
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ## Done
+
+### WRK-032: Composable Stackable Note Shells ("Nuottikuoret") & Lead-In/Tail-Out Note Slides (`SPEC-026`)
+- **Because:** Expressive lines (gothic violins, vocals, solo leads) needed per-note lead-in/tail-out pitch slides plus stackable articulations (`vibrato`, `tremolo`, `volume`, `swell`, `accent`, `staccato`) without cluttering ordinary Piano Roll notes with accidental slide handles.
+- **Spec:** `specs/026-note-shells-and-slides.md`
+- **Postcondition:** Shipped canonical stackable/exclusive `note.shells` schema & pure stdlib evaluator (`core/shells.py`, `core/kinds.py`, `core/__init__.py` — omitting empty `shells` for 100% legacy hash parity), wired shells into `engine/{protocol,guide_synth,wasm_synth_engine,svs_planner,stem_planner}.py`, added `note.{set_shell,toggle_shell,remove_shell,clear_shells,set_slide}` in `ui/commands.py`, and shipped the Right-Dock Note Shells card, shell-aware live Piano Roll playback, and zero-collision curved polylines + draggable `slide_in`/`slide_out` diamond handles in `ui/gesso_app.py`; verified `tests/test_note_shells.py`, live `gestate_violin_v1` WASM slide render (`364.7 Hz → 435.0 Hz → 342.9 Hz` in `67.8 ms`), visual PNG inspection of `/tmp/note_shells_piano_roll.png`, full `pytest -q tests` (`167 passed, 9 skipped`), and `tools/gate.py` 7/7 green.
 
 ### WRK-027: Phrase Time Signatures & Mid-Track Time-Signature Changes (`SPEC-025`)
 - **Because:** Composing in `3/4`, `6/8`, `5/4`, `7/8`, `12/8`, or changing meter mid-song previously fought hardcoded `4.0` beats/bar grids across Phrases, Step Sequencer, playback loops, renderers, and Track Timelines.

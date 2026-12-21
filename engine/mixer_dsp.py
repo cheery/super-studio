@@ -495,3 +495,229 @@ def apply_gain_and_pan(
     out[:, 0] = arr[:, 0] * left_g
     out[:, 1] = arr[:, 1] * right_g
     return out.astype(np.float32)
+
+
+def _stft_phase_vocoder_warp(
+    mono: np.ndarray,
+    u_of_t: np.ndarray,
+    *,
+    n_fft: int = 2048,
+    hop: int = 256,
+) -> np.ndarray:
+    """Time-varying phase vocoder stretching `mono[t]` onto warped axis `u` (`u_of_t[t]`), then resampling at `u_of_t`.
+
+    Because `du/dt = r(t) = 2^(pitch_st(t) / 12)`, stretching by local factor `r(t)` and resampling
+    at `u(t)` produces EXACT instantaneous pitch shift `r(t)` while preserving exact time alignment!
+    """
+    n = len(mono)
+    if n < 64:
+        return mono.copy()
+
+    # Adaptive FFT window for short notes
+    fft_n = n_fft
+    while fft_n > n and fft_n > 256:
+        fft_n //= 2
+    hop_n = max(64, min(hop, fft_n // 4))
+    win = np.hanning(fft_n).astype(np.float64)
+
+    # Pad input by half window on both ends so edge frames stay full-energy
+    pad = fft_n // 2
+    x_pad = np.pad(mono.astype(np.float64), (pad, pad + fft_n), mode="reflect")
+    n_in_frames = 1 + (len(x_pad) - fft_n) // hop_n
+    if n_in_frames < 2:
+        return mono.copy()
+
+    # Analysis STFT
+    frames_in = np.lib.stride_tricks.sliding_window_view(x_pad, fft_n)[::hop_n][:n_in_frames]
+    stft_in = np.fft.rfft(frames_in * win[None, :], axis=1)  # [F_in, K]
+    mag_in = np.abs(stft_in)
+    ang_in = np.angle(stft_in)
+
+    n_bins = stft_in.shape[1]
+    omega = (2.0 * math.pi * hop_n / float(fft_n)) * np.arange(n_bins, dtype=np.float64)
+
+    # Target warped buffer length in samples
+    u_total = float(u_of_t[-1])
+    u_len = max(fft_n + hop_n, int(math.ceil(u_total)) + 2 * pad + fft_n)
+    n_out_frames = max(2, 1 + (u_len - fft_n) // hop_n)
+
+    # Map each synthesis frame center `u_m` back to exact input time `t_m` via monotonic inverse of `u_of_t`
+    t_axis = np.arange(n, dtype=np.float64)
+    u_centers = np.arange(n_out_frames, dtype=np.float64) * float(hop_n) - float(pad)
+    t_centers = np.interp(u_centers, u_of_t, t_axis)
+    in_pos = np.clip((t_centers + float(pad)) / float(hop_n), 0.0, float(n_in_frames - 1) - 1e-6)
+
+    phase_acc = ang_in[0].copy()
+    y_warp = np.zeros(u_len, dtype=np.float64)
+    win_sq_sum = np.zeros(u_len, dtype=np.float64)
+    win_sq = win * win
+
+    for m in range(n_out_frames):
+        pos = float(in_pos[m])
+        i0 = int(pos)
+        i1 = min(n_in_frames - 1, i0 + 1)
+        frac = pos - float(i0)
+        mag = (1.0 - frac) * mag_in[i0] + frac * mag_in[i1]
+
+        if m == 0:
+            phase_acc = ang_in[i0].copy()
+        else:
+            # True bin frequency from adjacent analysis frames around `i0`
+            j1 = min(n_in_frames - 1, i0 + 1)
+            dphi = ang_in[j1] - ang_in[i0] - omega
+            dphi = dphi - 2.0 * math.pi * np.round(dphi / (2.0 * math.pi))
+            true_freq = omega + dphi
+            phase_acc += true_freq
+
+        spec = mag * np.exp(1j * phase_acc)
+        frame = np.fft.irfft(spec, n=fft_n) * win
+        off = m * hop_n
+        y_warp[off : off + fft_n] += frame
+        win_sq_sum[off : off + fft_n] += win_sq
+
+    y_warp /= np.maximum(win_sq_sum, 1e-8)
+
+    # Resample warped signal at exact `u_of_t + pad` -> exact length `n` and exact instantaneous pitch `r(t)`!
+    read_pos = np.clip(u_of_t + float(pad), 0.0, float(len(y_warp) - 1))
+    return np.interp(read_pos, np.arange(len(y_warp), dtype=np.float64), y_warp)
+
+
+def apply_pitch_contour_dsp(
+    audio: np.ndarray,
+    sample_rate: int,
+    semitone_contour: np.ndarray,
+) -> np.ndarray:
+    """Apply a time-varying pitch contour (in semitones per sample) while preserving exact timing.
+
+    Regions where `|semitone_contour| < 1e-3` are passed through bit-untouched with smooth
+    10 ms cosine crossfades at active window boundaries.
+    """
+    arr = ensure_stereo_f32(audio).astype(np.float64)
+    n = len(arr)
+    if n == 0 or len(semitone_contour) == 0:
+        return arr.astype(np.float32)
+
+    st = np.asarray(semitone_contour, dtype=np.float64)
+    if len(st) < n:
+        st = np.pad(st, (0, n - len(st)))
+    else:
+        st = st[:n]
+
+    active = np.abs(st) > 1e-3
+    if not np.any(active):
+        return arr.astype(np.float32)
+
+    # Merge contiguous active pitch-bend islands (with 25 ms margin so fade boundaries stay clean)
+    margin = int(round(0.025 * sample_rate))
+    idx_active = np.where(active)[0]
+    spans: list[tuple[int, int]] = []
+    s_cur = max(0, int(idx_active[0]) - margin)
+    e_cur = min(n, int(idx_active[0]) + margin + 1)
+    for k in idx_active[1:]:
+        ks = max(0, int(k) - margin)
+        ke = min(n, int(k) + margin + 1)
+        if ks <= e_cur + margin:
+            e_cur = max(e_cur, ke)
+        else:
+            spans.append((s_cur, e_cur))
+            s_cur, e_cur = ks, ke
+    spans.append((s_cur, e_cur))
+
+    out = arr.copy()
+    xfade_max = max(32, int(round(0.010 * sample_rate)))
+
+    for s0, s1 in spans:
+        seg_len = s1 - s0
+        if seg_len < 64:
+            continue
+        seg_st = np.clip(st[s0:s1], -12.0, 12.0)
+        ratios = np.power(2.0, seg_st / 12.0)
+        u_of_t = np.cumsum(ratios) - ratios[0]
+        warped = np.empty((seg_len, 2), dtype=np.float64)
+        for ch in range(2):
+            warped[:, ch] = _stft_phase_vocoder_warp(arr[s0:s1, ch], u_of_t)
+
+        # Smooth edge crossfade with untouched surrounding audio
+        xf = min(xfade_max, seg_len // 4)
+        blend = np.ones(seg_len, dtype=np.float64)
+        if xf > 1:
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, xf, dtype=np.float64)))
+            if s0 > 0:
+                blend[:xf] = ramp
+            if s1 < n:
+                blend[-xf:] = ramp[::-1]
+        out[s0:s1] = arr[s0:s1] * (1.0 - blend[:, None]) + warped * blend[:, None]
+
+    return out.astype(np.float32)
+
+
+def apply_note_shells_to_audio(
+    audio: np.ndarray,
+    sample_rate: int,
+    notes: Sequence[Any],
+    *,
+    bpm: float = 120.0,
+    apply_tremolo: bool = True,
+) -> np.ndarray:
+    """Apply continuous `slide`, `vibrato`, and optional `tremolo` Note Shells to rendered audio (`SPEC-026`)."""
+    from core.shells import effective_note_duration, evaluate_note_shells, find_note_shell
+
+    arr = ensure_stereo_f32(audio)
+    n = len(arr)
+    if n == 0 or not notes:
+        return arr
+
+    sec_per_beat = 60.0 / max(1.0, float(bpm))
+    pitch_st = np.zeros(n, dtype=np.float64)
+    trem_env = np.ones(n, dtype=np.float64)
+    has_pitch_mod = False
+    has_trem = False
+
+    for nt in notes:
+        shells = tuple(getattr(nt, "shells", ()) or (nt.get("shells") if isinstance(nt, Mapping) else ()) or ())
+        if not shells:
+            continue
+        p_shells = [s for s in shells if str(s.get("type", "")).lower() in ("slide", "vibrato")]
+        t_sh = find_note_shell(shells, "tremolo") if apply_tremolo else None
+        if not p_shells and t_sh is None:
+            continue
+
+        if isinstance(nt, Mapping):
+            s0_sec = float(nt.get("start_sec", float(nt.get("start_beat", 0.0)) * sec_per_beat))
+            s1_sec = float(nt.get("end_sec", (float(nt.get("start_beat", 0.0)) + float(nt.get("dur_beats", 1.0))) * sec_per_beat))
+        else:
+            s0_sec = float(getattr(nt, "start_sec"))
+            s1_sec = float(getattr(nt, "end_sec"))
+        raw_dur = max(0.02, s1_sec - s0_sec)
+        eff_dur = effective_note_duration(shells, raw_dur)
+        i0 = max(0, int(round(s0_sec * sample_rate)))
+        i1 = min(n, int(round((s0_sec + eff_dur) * sample_rate)))
+        if i1 <= i0 + 8:
+            continue
+
+        seg_len = i1 - i0
+        n_ctrl = max(2, int(math.ceil(eff_dur * 250.0)) + 1)
+        t_ctrl = np.linspace(0.0, eff_dur, n_ctrl, dtype=np.float64)
+        t_samp = np.linspace(0.0, eff_dur, seg_len, dtype=np.float64)
+
+        if p_shells:
+            p_ctrl = np.empty(n_ctrl, dtype=np.float64)
+            for ci in range(n_ctrl):
+                pst, _am, _bm, _ob = evaluate_note_shells(p_shells, float(t_ctrl[ci]), raw_dur, sec_per_beat=sec_per_beat)
+                p_ctrl[ci] = pst
+            pitch_st[i0:i1] = np.interp(t_samp, t_ctrl, p_ctrl)
+            has_pitch_mod = True
+
+        if t_sh is not None:
+            rate_hz = float(t_sh.get("rate_hz", 10.0))
+            depth = float(t_sh.get("depth", 0.55))
+            lfo = 0.5 * (1.0 + np.cos(2.0 * math.pi * rate_hz * t_samp))
+            trem_env[i0:i1] *= (1.0 - depth) + depth * lfo
+            has_trem = True
+
+    out = arr
+    if has_pitch_mod:
+        out = apply_pitch_contour_dsp(out, sample_rate, pitch_st)
+    if has_trem:
+        out = (out.astype(np.float64) * trem_env[:, None]).astype(np.float32)
+    return out

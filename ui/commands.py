@@ -16,7 +16,15 @@ from typing import Any, Callable, Mapping
 
 import numpy as np
 
-from core import beats_per_bar, canonical_time_sig
+from core import (
+    NOTE_SHELL_SPECS,
+    apply_note_shell,
+    beats_per_bar,
+    canonical_time_sig,
+    find_note_shell,
+    remove_note_shell,
+    toggle_note_shell,
+)
 from engine.audio_io import ensure_stereo_f32, read_audio_file, write_audio_file
 from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
@@ -1055,6 +1063,113 @@ class CommandBus:
             sign = "+" if semi >= 0 else ""
             canon = format_command("note.transpose", pid, semitones=semi, indices=kw.get("indices"))
             return f"Transposed {len(target_idxs)} note(s) by {sign}{semi}st", res, True, canon
+
+        if v in ("note.set_shell", "note.toggle_shell"):
+            if len(args) < 1 or ("idx" not in kw and "indices" not in kw) or "type" not in kw:
+                raise ValueError(f"Usage: {v} <phrase_id> idx=0[,1] type=slide|vibrato|tremolo|volume|swell|accent|staccato [param=val ...]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            idxs = _parse_indices(str(kw.get("indices", kw.get("idx", ""))))
+            st = str(kw["type"]).strip().lower()
+            if st not in NOTE_SHELL_SPECS:
+                raise ValueError(f"Unknown note shell type `{st}` (valid: {', '.join(NOTE_SHELL_SPECS)})")
+            overrides: dict[str, Any] = {}
+            for k, val in kw.items():
+                if k in ("idx", "indices", "type"):
+                    continue
+                overrides[k] = val
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            valid_idxs = [i for i in idxs if 0 <= i < len(notes)]
+            if not valid_idxs:
+                raise IndexError("No valid note indices specified")
+            # For multi-select toggle: if ALL selected wear it (and no overrides), remove from all; else apply to all
+            if v == "note.toggle_shell" and not overrides:
+                all_have = all(find_note_shell(notes[i].get("shells"), st) is not None for i in valid_idxs)
+                for i in valid_idxs:
+                    cur = list(notes[i].get("shells") or [])
+                    nxt = remove_note_shell(cur, st) if all_have else apply_note_shell(cur, st)
+                    if nxt:
+                        notes[i]["shells"] = nxt
+                    else:
+                        notes[i].pop("shells", None)
+                verb_txt = "Removed" if all_have else "Applied"
+            else:
+                for i in valid_idxs:
+                    cur = list(notes[i].get("shells") or [])
+                    nxt = apply_note_shell(cur, st, **overrides) if v == "note.set_shell" else toggle_note_shell(cur, st, **overrides)
+                    if nxt:
+                        notes[i]["shells"] = nxt
+                    else:
+                        notes[i].pop("shells", None)
+                verb_txt = "Set"
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            idx_s = ",".join(str(i) for i in valid_idxs)
+            canon = format_command(v, pid, idx=idx_s, type=st, **overrides)
+            return f"{verb_txt} `{st}` shell on {len(valid_idxs)} note(s)", res, True, canon
+
+        if v == "note.remove_shell":
+            if len(args) < 1 or ("idx" not in kw and "indices" not in kw) or "type" not in kw:
+                raise ValueError("Usage: note.remove_shell <phrase_id> idx=0[,1] type=slide")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idxs = _parse_indices(str(kw.get("indices", kw.get("idx", ""))))
+            st = str(kw["type"]).strip().lower()
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            valid_idxs = [i for i in idxs if 0 <= i < len(notes)]
+            if not valid_idxs:
+                raise IndexError("No valid note indices specified")
+            for i in valid_idxs:
+                nxt = remove_note_shell(notes[i].get("shells"), st)
+                if nxt:
+                    notes[i]["shells"] = nxt
+                else:
+                    notes[i].pop("shells", None)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            idx_s = ",".join(str(i) for i in valid_idxs)
+            return f"Removed `{st}` shell from {len(valid_idxs)} note(s)", res, True, format_command("note.remove_shell", pid, idx=idx_s, type=st)
+
+        if v == "note.clear_shells":
+            if len(args) < 1 or ("idx" not in kw and "indices" not in kw):
+                raise ValueError("Usage: note.clear_shells <phrase_id> idx=0[,1]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idxs = _parse_indices(str(kw.get("indices", kw.get("idx", ""))))
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            valid_idxs = [i for i in idxs if 0 <= i < len(notes)]
+            if not valid_idxs:
+                raise IndexError("No valid note indices specified")
+            for i in valid_idxs:
+                notes[i].pop("shells", None)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            idx_s = ",".join(str(i) for i in valid_idxs)
+            return f"Cleared shells on {len(valid_idxs)} note(s)", res, True, format_command("note.clear_shells", pid, idx=idx_s)
+
+        if v == "note.set_slide":
+            if len(args) < 1 or ("idx" not in kw and "indices" not in kw):
+                raise ValueError("Usage: note.set_slide <phrase_id> idx=0 [in_st=-2] [in_beats=0.25] [out_st=0] [out_beats=0.25] [curve=smooth]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idxs = _parse_indices(str(kw.get("indices", kw.get("idx", ""))))
+            slide_kw = {k: kw[k] for k in ("in_st", "in_beats", "out_st", "out_beats", "curve") if k in kw}
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            valid_idxs = [i for i in idxs if 0 <= i < len(notes)]
+            if not valid_idxs:
+                raise IndexError("No valid note indices specified")
+            for i in valid_idxs:
+                notes[i]["shells"] = apply_note_shell(notes[i].get("shells"), "slide", **slide_kw)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            idx_s = ",".join(str(i) for i in valid_idxs)
+            return f"Updated slide on {len(valid_idxs)} note(s)", res, True, format_command("note.set_slide", pid, idx=idx_s, **slide_kw)
 
         if v == "note.paste":
             if len(args) < 1 or "notes_json" not in kw:

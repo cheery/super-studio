@@ -13,6 +13,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from core.shells import effective_note_duration, evaluate_note_shells, find_note_shell
 from engine.finnish import align_lyrics_to_notes, extract_lyric_words
 from engine.training.alignment import (
     FINNISH_IPA_VOCAB,
@@ -221,6 +222,7 @@ class _ScoreNote:
     end_sec: float
     pitch: int
     velocity: float
+    shells: tuple[dict[str, Any], ...] = ()
 
 
 def _normalize_score_notes(notes: Sequence[Any], *, bpm: float = 120.0) -> list[_ScoreNote]:
@@ -240,16 +242,26 @@ def _normalize_score_notes(notes: Sequence[Any], *, bpm: float = 120.0) -> list[
                 s0 = sb * sec_per_beat
                 s1 = (sb + db) * sec_per_beat
             raw_vel = float(item.get("velocity", 0.85))
+            raw_shells = item.get("shells") or ()
         else:
             pitch = int(getattr(item, "pitch"))
             s0 = float(getattr(item, "start_sec"))
             s1 = float(getattr(item, "end_sec"))
             raw_vel = float(getattr(item, "velocity", 0.85))
+            raw_shells = getattr(item, "shells", ()) or ()
         vel = raw_vel / 127.0 if raw_vel > 1.5 else raw_vel
         vel = max(0.05, min(1.0, vel))
         if s1 <= s0:
             raise ValueError(f"Note has non-positive duration [{s0}, {s1}]")
-        out.append(_ScoreNote(start_sec=max(0.0, s0), end_sec=s1, pitch=pitch, velocity=vel))
+        out.append(
+            _ScoreNote(
+                start_sec=max(0.0, s0),
+                end_sec=s1,
+                pitch=pitch,
+                velocity=vel,
+                shells=tuple(dict(s) for s in raw_shells),
+            )
+        )
     out.sort(key=lambda n: (n.start_sec, n.pitch))
     return out
 
@@ -555,30 +567,35 @@ def plan_phrase_frames(
 
     f0_hz = np.zeros(n_frames, dtype=np.float32)
     vib_onset_sec = 0.20
+    sec_per_beat = 60.0 / max(30.0, float(bpm))
     for t in range(n_frames):
         if uv_mask[t] > 0.5 and smooth_midi[t] > 0.0:
             ni = int(frame_note_idx[t])
             delta_cents = 0.0
+            shell_pitch_st = 0.0
             if 0 <= ni < n_paired and ni in note_v_bounds:
                 t0_n, t1_n = note_v_bounds[ni]
                 elapsed_n = float(t - t0_n) * SVS_HOP_SEC
                 rem_n = float(t1_n - t) * SVS_HOP_SEC
                 dur_n = max(SVS_HOP_SEC, float(t1_n - t0_n + 1) * SVS_HOP_SEC)
+                n_shells = paired[ni][0].shells
+                has_slide_shell = find_note_shell(n_shells, "slide") is not None
+                has_vib_shell = find_note_shell(n_shells, "vibrato") is not None
 
-                # 1. Onset pitch scoop after a rest or upward leap >= 2 semitones
+                # 1. Onset pitch scoop after a rest or upward leap >= 2 semitones (yields to explicit `slide` shell)
                 prev_pitch = paired[ni - 1][0].pitch if ni > 0 else paired[ni][0].pitch
                 is_up_leap = ni > 0 and (paired[ni][0].pitch - prev_pitch) >= 2
-                if hum > 0.0 and (frame_p_start[t] or is_up_leap) and elapsed_n < 0.075:
+                if hum > 0.0 and not has_slide_shell and (frame_p_start[t] or is_up_leap) and elapsed_n < 0.075:
                     scoop_env = math.exp(-elapsed_n / 0.024)
                     delta_cents -= note_scoop_cents[ni] * scoop_env
 
-                # 2. Gentle phrase-end pitch relax
-                if hum > 0.0 and frame_p_end[t] and dur_n >= 0.20 and rem_n < 0.075:
+                # 2. Gentle phrase-end pitch relax (yields to explicit `slide` shell)
+                if hum > 0.0 and not has_slide_shell and frame_p_end[t] and dur_n >= 0.20 and rem_n < 0.075:
                     rel_env = 1.0 - (rem_n / 0.075)
                     delta_cents -= (18.0 * hum) * (rel_env * rel_env)
 
-                # 3. Organic vibrato (swells in smoothly and tapers gently before note release)
-                if vibrato_depth_cents > 0.0 and elapsed_n > vib_onset_sec:
+                # 3. Organic vibrato (yields to explicit `vibrato` shell)
+                if vibrato_depth_cents > 0.0 and not has_vib_shell and elapsed_n > vib_onset_sec:
                     in_ramp = min(1.0, (elapsed_n - vib_onset_sec) / 0.22)
                     out_ramp = min(1.0, rem_n / 0.08) if hum > 0.0 else 1.0
                     vib_rate = note_vib_rates[ni]
@@ -593,7 +610,21 @@ def plan_phrase_frames(
                 # 4. Tiny per-note organic intonation drift (+/- 7 cents)
                 delta_cents += note_drift_cents[ni]
 
-            f0_hz[t] = float(midi_to_hz(float(smooth_midi[t]) + delta_cents / 100.0))
+                # 5. Composable Note Shells (`SPEC-026`: slide, vibrato, tremolo, volume, swell, accent, staccato)
+                if n_shells:
+                    eff_dur_n = effective_note_duration(n_shells, dur_n)
+                    if elapsed_n > eff_dur_n:
+                        energy[t] = float(max(0.01, energy[t] * 0.1))
+                        uv_mask[t] = 0.0
+                        f0_hz[t] = 0.0
+                        continue
+                    sh_p, sh_amp, _sh_br, _sh_on = evaluate_note_shells(
+                        n_shells, elapsed_n, dur_n, sec_per_beat=sec_per_beat
+                    )
+                    shell_pitch_st = sh_p
+                    energy[t] = float(min(1.0, max(0.01, energy[t] * sh_amp)))
+
+            f0_hz[t] = float(midi_to_hz(float(smooth_midi[t]) + shell_pitch_st + delta_cents / 100.0))
 
     return SVSFrameFeatures(
         n_frames=n_frames,

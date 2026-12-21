@@ -2,6 +2,21 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, enforced by `tools/gate.py`). Settled decisions (`DEC-NNN`) include `Why:`, `Rejected:`, and `Reversibility:`. Never duplicate `git log`.
 
+## 2026-12-21 — Session 029: Ship `WRK-032` Composable Stackable Note Shells ("Nuottikuoret") & Lead-In/Tail-Out Note Slides (`SPEC-026`)
+
+### Decisions
+
+- **DEC-040**: Model expressive per-note modifiers as composable, stackable **Note Shells** (`note.shells` in `core/shells.py`, `specs/026-note-shells-and-slides.md`) partitioned into 5 exclusivity groups (`pitch`: `slide`; `vibrato`: `vibrato`; `mod`: `tremolo`; `level`: `volume`; `dynamics`: `swell` \| `accent` \| `staccato`), keeping empty `shells` omitted for 100% legacy phrase hash parity and revealing Piano Roll `slide_in`/`slide_out` curved polylines + draggable diamond handles **only** on notes wearing `slide`; bridge `slide`/`vibrato`/`tremolo` onto `StemSynthEngine` (`stem_synth_v1`) via a zero-degradation time-preserving phase-vocoder pitch-contour DSP pass (`apply_pitch_contour_dsp` / `apply_note_shells_to_audio` in `engine/mixer_dsp.py`, with automatic 2-pass polyphonic split when a sliding note overlaps a chord), while recording native per-key MPE `pitch_frac` + continuous `f0_hz` into `WRK-007-full`.
+  - **Why:** Prevents accidental slide-handle collisions on ordinary Piano Roll notes while unlocking rich stackable articulations (`slide + vibrato + tremolo + volume + 1 dynamics`) across ALL studio engines today (Gestate WASM `nominal_midi`, SVS 2.0 `f0_hz`, Guide Synth + live Piano Roll playback, AND `stem_synth_v1` violins/bass/strings/guitars!) without retraining.
+  - **Rejected:** Putting permanent slide handles on every note (accidental drag collisions), leaving `stem_synth_v1` without slides until v2 training, or hardcoding mutually exclusive flat enum strings per note.
+  - **Reversibility:** High (additive optional `note["shells"]` list omitted when empty; non-sliding notes bypass pitch DSP bit-untouched; `WRK-007-full` replaces the DSP bridge natively in v2).
+
+### Kaizen
+
+- **Learned:** Applying `slide` directly to `GestureStream.nominal_midi` (outside the `±200c` `pitch_dev_cents` clamp) unlocks full multi-semitone / octave glides in Gestate WASM cartridges (`gestate_violin_v1` glided `364.7 Hz → 435.0 Hz → 342.9 Hz` in `67.8 ms`!) while keeping `vibrato` cleanly in `pitch_dev_cents`.
+- **Mistakes & mechanism:** Caught a missing `Sequence` typing import in `engine/wasm_synth_engine.py` and verified `ScreenCanvas.polyline` + `polygon` signatures via `inspect.signature` before emitting curves/diamonds -> zero runtime errors on first render, visually verified `/tmp/note_shells_piano_roll.png` clean with zero overlap, full suite `167 passed, 9 skipped`, and `tools/gate.py` 7/7 green.
+- **Next:** Ready to commit `WRK-032` and try gothic violin slides in `test2` (or pull `WRK-031` Derived Label Propagation & Track Clip Lead-In/Tail Markers next!).
+
 ## 2026-12-21 — Session 028: Ship `WRK-026` Track Lane & Mixer Channel Reordering (`SPEC-024`) and `WRK-027` Phrase Time Signatures & Mid-Track Meter Changes (`SPEC-025`)
 
 ### Decisions
@@ -149,22 +164,3 @@
 - **Learned:** Scoping transport and render overlays strictly by `focal.kind` (`BUG-026`: Piano Roll playhead only on `phrase`, Track playhead only on `track`, live VU meters only on Mixer) prevents overlay leakage across Revolver rotations cleanly.
 - **Mistakes & mechanism:** Initially wrote `"muted"` instead of canonical `"mute"` (matching `core/kinds.py:_normalize_mix_channel`) in `mixer.toggle_mute` -> caught immediately by the `ProvenanceGraph.load_json()` round-trip assertion in `test_spec017_example_3`, fixed across `ui/commands.py` and `ui/gesso_app.py`, visually verified `track_editor.png` and `mixer_editor.png`, and confirmed `63 passed` + `tools/gate.py` 7/7 green.
 - **Next:** Live Wayland dogfooding of the full 5-chamber Revolver DAW (`Phrase` → `Voice` → `Take` → `Track` → `Mixer + FX Rack`) on `/tmp/super-studio-gesso-test`, commit `WRK-021`, then tackle Composer Phrase Ergonomics (`WRK-015`: multi-select, copy/paste, octave transpose, chord palette) or next-gen audio features!
-
-## 2026-12-21 — Session 019: Ship `WRK-019` Revolver Selection & Kind Editors (`SPEC-016`), `WRK-020` Revolver-First DAG Outliner & Local Lineage, `BUG-022..025` & Engine→Role Auto-Forcing
-
-### Decisions
-
-- **DEC-026**: Replace fixed "lens tabs" and scattered `selected_*_id` fields with the **Revolver Selection** model (`focal_node_id` + `selection_by_kind: dict[str, str]`, `specs/016-revolver-selection-and-kind-editors.md`), launching directly into Revolver-First editing (`initial_view="editor"`) paired with a collapsible `192 px` scrollable **DAG Outliner Rail** (`☰ DAG` / `Ctrl+B`) and replacing the full-project Canvas wall with a scoped **Local Lineage View** (`☍ Lineage` + `Full Graph` toggle).
-  - **Why:** Eliminates multi-tab friction and the unwieldy full-graph canvas wall while giving every Kind Editor implicit cross-kind context (Phrase Editor renders against the chambered Voice; Voice Editor test-renders against the chambered Phrase; Outliner gives instant 1-click navigation + universal right-click menus across every node).
-  - **Rejected:** Launching onto an unmanageable full-project node canvas or rebuilding a disconnected 5-tab navigation shell.
-  - **Reversibility:** High (backward-compatible `selected_*_id` properties sit over `focal_node_id` + `selection_by_kind`; `Full Graph` toggle restores the whole DAG view in 1 click).
-- **DEC-027**: Order the Voice Editor **`Engine → Instrument/Model → Role`** and auto-force `Role` (`forced_role_for_engine` in `ui/commands.py`) whenever the engine/model makes it obvious (`finnish_svs` → `vocal`, `stem_synth` → `instrument`, `acestep` `stage5`/`stage2` → `vocal`/`instrument`; `guide_synth` unlocked), storing Stem Synth instrument selection in `default_params["instrument"]` against `model_ref="stem_synth_v1"`.
-  - **Why:** Putting `Role` above `Engine` inverted causality and let users put voices into contradictory states (or write instrument names like `"cello"` into `model_ref`, breaking checkpoint resolution — `BUG-025`).
-  - **Rejected:** Keeping free-form `Role` tabs above `Engine` or overloading `model_ref` with Stem Synth instrument classes.
-  - **Reversibility:** High (pure UI + command-layer normalization, plus backward-compatible fallback in `engine/stem_engine.py`).
-
-### Kaizen
-
-- **Learned:** (1) Live Wayland dogfooding surfaced real ergonomic gaps invisible in unit tests (`BUG-022` `TextArea` right-click coverage, `BUG-023` non-wheel hit regions blocking wheel-capturing containers in `~/gesso`, `BUG-024` Piano Roll horizontal scroll + scrollbar, `BUG-025` Stem Synth `model_ref` vs `default_params["instrument"]`, and mouse-drag/double/triple-click text selection in Gesso). (2) Always visually inspect golden PNGs for glyph coverage — catching the `🔒` tofu glyph in `voice_editor_stem.png` took 2 seconds and replaced it cleanly with `◆`.
-- **Mistakes & mechanism:** Initially wrote Stem Synth instrument names into `voice.payload["model_ref"]` in `ui/gesso_app.py` and `ui/commands.py` instead of `model_ref="stem_synth_v1"` + `default_params["instrument"]` -> fixed in both UI/commands and added legacy fallback in `engine/stem_engine.py`, verified with a real Arc XPU render on a copy of `/tmp/super-studio-gesso-test` (`oct_fold=0.9685` in `6.4 s`) plus `test_bug025_stem_synth_model_ref_and_engine_forces_role` (`59 passed`, `tools/gate.py` 7/7 green).
-- **Next:** Dogfood the updated Revolver-First Voice + Piano Roll workflow live, then build the GPU **Track Arrangement Timeline** and **Mixer + FX Rack** directly inside the Revolver Editor dispatch!

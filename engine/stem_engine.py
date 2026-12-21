@@ -8,16 +8,22 @@ Features:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
+
+import numpy as np
+
+from core.shells import find_note_shell
 
 from .audio_io import ensure_stereo_f32, read_audio_file
 from .eval import measure_chroma_fidelity, measure_pitch_fidelity
 from .guide_synth import render_notes_to_guide
+from .mixer_dsp import apply_note_shells_to_audio
 from .protocol import RenderRequest, RenderResult, phrase_notes_to_guide_notes
 from .stem_planner import STEM_INST_TO_ID, resolve_stem_instrument
 from .svs_engine import default_svs_search_roots, resolve_svs_checkpoint, resolve_svs_python
@@ -84,7 +90,10 @@ class StemSynthEngine:
     ) -> tuple[dict[str, Any], str]:
         ckpt_path, model_name = resolve_stem_checkpoint(request.model_ref, search_roots=self.search_roots)
         guide_notes, _ = phrase_notes_to_guide_notes(
-            request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
+            request.phrase_notes,
+            bpm=request.bpm,
+            length_bars=request.length_bars,
+            beats_per_bar=request.beats_per_bar,
         )
         p = dict(request.params or {})
         ref_low = request.model_ref.strip().lower()
@@ -92,6 +101,18 @@ class StemSynthEngine:
         inst_raw = str(p.get("instrument", "")).strip() or ref_inst or f"{request.voice_name} {request.caption}"
         inst_class = resolve_stem_instrument(inst_raw)
         tail_sec = max(0.0, float(p.get("tail_sec", 1.5)))
+
+        job_notes: list[dict[str, Any]] = []
+        for n in guide_notes:
+            nd: dict[str, Any] = {
+                "start_sec": round(n.start_sec, 4),
+                "end_sec": round(n.end_sec, 4),
+                "pitch": int(n.pitch),
+                "velocity": round(float(n.velocity), 3),
+            }
+            if n.shells:
+                nd["shells"] = [dict(s) for s in n.shells]
+            job_notes.append(nd)
 
         job: dict[str, Any] = {
             "checkpoint_path": str(ckpt_path),
@@ -105,15 +126,7 @@ class StemSynthEngine:
             "guidance_scale": float(p.get("guidance_scale", 2.0)),
             "seed": int(request.seed),
             "reference_audio_path": str(request.reference_audio_path) if request.reference_audio_path else None,
-            "notes": [
-                {
-                    "start_sec": round(n.start_sec, 4),
-                    "end_sec": round(n.end_sec, 4),
-                    "pitch": int(n.pitch),
-                    "velocity": round(float(n.velocity), 3),
-                }
-                for n in guide_notes
-            ],
+            "notes": job_notes,
         }
         return job, model_name
 
@@ -162,22 +175,88 @@ class StemSynthEngine:
             finally:
                 self._proc = None
 
+    def _render_single_pass(
+        self,
+        request: RenderRequest,
+        *,
+        out_wav: Path,
+        core_dur: float,
+    ) -> tuple[np.ndarray, int, dict[str, Any], dict[str, Any], str]:
+        job, model_name = self.build_worker_job(request, output_path=out_wav, core_duration_sec=core_dur)
+        with _STEM_RENDER_LOCK:
+            resp = self._executor(job) if self._executor is not None else self._run_subprocess_job(job)
+        if not resp.get("ok"):
+            raise RuntimeError(f"Stem synth render failed: {resp.get('error', 'unknown error')}")
+        rendered_path = Path(str(resp.get("output_path", out_wav)))
+        audio, sr = read_audio_file(rendered_path, target_sr=request.sample_rate)
+        return ensure_stereo_f32(audio), sr, job, resp, model_name
+
+    @staticmethod
+    def _has_pitch_or_trem_shell(note: Mapping[str, Any] | Any) -> bool:
+        shells = note.get("shells") if isinstance(note, Mapping) else getattr(note, "shells", ())
+        return bool(
+            shells
+            and (
+                find_note_shell(shells, "slide") is not None
+                or find_note_shell(shells, "vibrato") is not None
+                or find_note_shell(shells, "tremolo") is not None
+            )
+        )
+
     def render(self, request: RenderRequest) -> RenderResult:
         guide_notes, core_dur = phrase_notes_to_guide_notes(
-            request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
+            request.phrase_notes,
+            bpm=request.bpm,
+            length_bars=request.length_bars,
+            beats_per_bar=request.beats_per_bar,
         )
-        with tempfile.TemporaryDirectory(prefix="super-studio-stem-") as tmpdir:
-            out_wav = Path(tmpdir) / "stem_out.wav"
-            job, model_name = self.build_worker_job(request, output_path=out_wav, core_duration_sec=core_dur)
-            with _STEM_RENDER_LOCK:
-                resp = self._executor(job) if self._executor is not None else self._run_subprocess_job(job)
-            if not resp.get("ok"):
-                raise RuntimeError(f"Stem synth render failed: {resp.get('error', 'unknown error')}")
-            rendered_path = Path(str(resp.get("output_path", out_wav)))
-            audio, sr = read_audio_file(rendered_path, target_sr=request.sample_rate)
-            audio = ensure_stereo_f32(audio)
+        mod_indices = [i for i, n in enumerate(guide_notes) if self._has_pitch_or_trem_shell(n)]
+        plain_indices = [i for i in range(len(guide_notes)) if i not in set(mod_indices)]
 
-        guide = render_notes_to_guide(guide_notes, core_dur, sample_rate=sr)
+        # Detect whether any pitch/trem-shelled note overlaps a non-shelled chord note
+        split_poly = False
+        if mod_indices and plain_indices:
+            for mi in mod_indices:
+                m_nt = guide_notes[mi]
+                for pi in plain_indices:
+                    p_nt = guide_notes[pi]
+                    if p_nt.start_sec < m_nt.end_sec - 0.01 and p_nt.end_sec > m_nt.start_sec + 0.01:
+                        split_poly = True
+                        break
+                if split_poly:
+                    break
+
+        with tempfile.TemporaryDirectory(prefix="super-studio-stem-") as tmpdir:
+            tmp_p = Path(tmpdir)
+            if split_poly:
+                req_plain = replace(request, phrase_notes=tuple(request.phrase_notes[i] for i in plain_indices))
+                req_mod = replace(request, phrase_notes=tuple(request.phrase_notes[i] for i in mod_indices))
+                aud_plain, sr, job, resp, model_name = self._render_single_pass(
+                    req_plain, out_wav=tmp_p / "stem_plain.wav", core_dur=core_dur
+                )
+                aud_mod, sr_m, _job_m, _resp_m, _ = self._render_single_pass(
+                    req_mod, out_wav=tmp_p / "stem_mod.wav", core_dur=core_dur
+                )
+                mod_gnotes = [guide_notes[i] for i in mod_indices]
+                aud_mod = apply_note_shells_to_audio(aud_mod, sr_m, mod_gnotes, bpm=float(request.bpm))
+                max_n = max(len(aud_plain), len(aud_mod))
+                mix = np.zeros((max_n, 2), dtype=np.float64)
+                mix[: len(aud_plain)] += aud_plain.astype(np.float64)
+                mix[: len(aud_mod)] += aud_mod.astype(np.float64)
+                pk = float(np.max(np.abs(mix))) if max_n else 0.0
+                if pk > 0.98:
+                    mix *= 0.98 / pk
+                audio = mix.astype(np.float32)
+            else:
+                audio, sr, job, resp, model_name = self._render_single_pass(
+                    request, out_wav=tmp_p / "stem_out.wav", core_dur=core_dur
+                )
+                if mod_indices:
+                    audio = apply_note_shells_to_audio(audio, sr, guide_notes, bpm=float(request.bpm))
+
+        guide = render_notes_to_guide(
+            guide_notes, core_dur, sample_rate=sr, sec_per_beat=60.0 / max(1.0, float(request.bpm))
+        )
         eval_n = min(len(guide), len(audio))
         chroma = measure_chroma_fidelity(guide[:eval_n], audio[:eval_n], sample_rate=sr)
         pitch = measure_pitch_fidelity(guide[:eval_n], audio[:eval_n], sample_rate=sr)
@@ -189,6 +268,8 @@ class StemSynthEngine:
             "oct_fold": pitch["within_1_semitone_octave_folded"],
             "within_1_semitone": pitch["within_1_semitone"],
             "instrument": job["instrument"],
+            "shell_pitch_dsp": bool(mod_indices),
+            "shell_split_poly": bool(split_poly),
         }
         for key in ("warm_hit", "load_sec", "gen_sec", "total_sec", "device"):
             if key in resp:

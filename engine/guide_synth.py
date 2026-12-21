@@ -9,9 +9,11 @@ import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
+
+from core.shells import effective_note_duration, evaluate_note_shells
 
 # Soft 4-harmonic waveform weights (richer for neural audio encoding than a pure sine wave,
 # while staying completely neutral and instrument-agnostic).
@@ -32,6 +34,7 @@ class GuideNote:
     end_sec: float
     pitch: int  # MIDI note number (0..127)
     velocity: float = 0.8  # Normalized 0..1
+    shells: tuple[dict[str, Any], ...] = ()
 
 
 def midi_pitch_to_hz(pitch: float) -> float:
@@ -245,8 +248,12 @@ def render_notes_to_guide(
     attack_ms: float = 5.0,
     release_ms: float = 10.0,
     base_gain: float = 0.42,
+    sec_per_beat: float = 0.5,
 ) -> np.ndarray:
-    """Render GuideNotes into a deterministic, neutral, reverb-free 48 kHz stereo float32 guide signal."""
+    """Render GuideNotes into a deterministic, neutral, reverb-free 48 kHz stereo float32 guide signal.
+
+    Honors composable Note Shells (`slide`, `vibrato`, `tremolo`, `volume`, `swell`, `accent`, `staccato`).
+    """
     n_samples = max(1, int(round(float(duration_sec) * sample_rate)))
     mono = np.zeros(n_samples, dtype=np.float64)
     nyquist = 0.48 * float(sample_rate)
@@ -255,8 +262,11 @@ def render_notes_to_guide(
     rel_n = max(1, int(round((release_ms / 1000.0) * sample_rate)))
 
     for note in notes:
+        shells = tuple(note.shells or ())
+        raw_dur = max(0.02, float(note.end_sec) - float(note.start_sec))
+        eff_dur = effective_note_duration(shells, raw_dur) if shells else raw_dur
         s0 = int(round(note.start_sec * sample_rate))
-        s1 = int(round(note.end_sec * sample_rate))
+        s1 = int(round((note.start_sec + eff_dur) * sample_rate))
         if s1 <= 0 or s0 >= n_samples:
             continue
         c0 = max(0, s0)
@@ -269,12 +279,36 @@ def render_notes_to_guide(
         if f0 >= nyquist:
             continue
 
-        t = (np.arange(c0 - s0, c1 - s0, dtype=np.float64)) / float(sample_rate)
+        idx_in_note = np.arange(c0 - s0, c1 - s0, dtype=np.int64)
+        t = idx_in_note.astype(np.float64) / float(sample_rate)
         sig = np.zeros(seg_len, dtype=np.float64)
-        for mult, weight in _HARMONICS:
-            fh = f0 * mult
-            if fh < nyquist:
-                sig += weight * np.sin(2.0 * math.pi * fh * t)
+
+        shell_amp = None
+        if shells:
+            # Evaluate shells on a 500 Hz control grid (2 ms) and smoothly interpolate to audio rate
+            n_ctrl = max(2, int(math.ceil(eff_dur * 500.0)) + 1)
+            t_ctrl = np.linspace(0.0, eff_dur, n_ctrl, dtype=np.float64)
+            p_ctrl = np.empty(n_ctrl, dtype=np.float64)
+            a_ctrl = np.empty(n_ctrl, dtype=np.float64)
+            for ci in range(n_ctrl):
+                p_st, a_m, _br, _on = evaluate_note_shells(
+                    shells, float(t_ctrl[ci]), raw_dur, sec_per_beat=sec_per_beat
+                )
+                p_ctrl[ci] = p_st
+                a_ctrl[ci] = a_m
+            p_samp = np.interp(t, t_ctrl, p_ctrl)
+            shell_amp = np.interp(t, t_ctrl, a_ctrl)
+            f_inst = 440.0 * np.power(2.0, (float(note.pitch) + p_samp - 69.0) / 12.0)
+            f_inst = np.clip(f_inst, 20.0, nyquist * 0.95)
+            phase = (2.0 * math.pi / float(sample_rate)) * np.cumsum(f_inst)
+            for mult, weight in _HARMONICS:
+                if f0 * mult < nyquist:
+                    sig += weight * np.sin(mult * phase)
+        else:
+            for mult, weight in _HARMONICS:
+                fh = f0 * mult
+                if fh < nyquist:
+                    sig += weight * np.sin(2.0 * math.pi * fh * t)
         sig *= _HARMONIC_NORM
 
         full_len = max(1, s1 - s0)
@@ -282,7 +316,6 @@ def render_notes_to_guide(
         a_eff = min(att_n, full_len // 2)
         r_eff = min(rel_n, full_len - a_eff)
 
-        idx_in_note = np.arange(c0 - s0, c1 - s0, dtype=np.int64)
         if a_eff > 0:
             att_mask = idx_in_note < a_eff
             env[att_mask] *= idx_in_note[att_mask] / float(a_eff)
@@ -290,6 +323,8 @@ def render_notes_to_guide(
             rel_start = full_len - r_eff
             rel_mask = idx_in_note >= rel_start
             env[rel_mask] *= np.clip((full_len - idx_in_note[rel_mask]) / float(r_eff), 0.0, 1.0)
+        if shell_amp is not None:
+            env *= shell_amp
 
         amp = base_gain * (0.15 + 0.85 * max(0.0, min(1.0, float(note.velocity))))
         mono[c0:c1] += amp * sig * env

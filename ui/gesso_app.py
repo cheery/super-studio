@@ -36,11 +36,16 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from core import (
+    NOTE_SHELL_SPECS,
     Node,
     TIME_SIG_PRESETS,
+    VALID_NOTE_SHELL_TYPES,
     beat_subdivision,
     beats_per_bar,
     compute_track_bar_grid,
+    find_note_shell,
+    note_shell_badges,
+    slide_pitch_offset_st,
     steps_per_bar,
     track_total_beats_from_grid,
 )
@@ -48,9 +53,10 @@ from core.procedural import SCALE_INTERVALS, parse_key_signature
 from engine.audio_io import ensure_stereo_f32, read_audio_file, read_audio_peaks
 from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
 from engine.gesture_schema import GESTURE_STYLES
+from engine.guide_synth import render_notes_to_guide
 from engine.live_audio import LiveAudioEngine
 from engine.mixer_dsp import FX_ROLE_PRESETS, apply_gain_and_pan, evaluate_automation_samples, process_fx_chain
-from engine.protocol import AudioEngine
+from engine.protocol import AudioEngine, phrase_notes_to_guide_notes
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
 from engine.voice_designer import VOICE_DESIGNER_PRESETS, list_voice_library
@@ -307,6 +313,7 @@ class GessoStudioApp:
 
         # Active Piano Roll drag state
         self._pr_drag: dict[str, Any] | None = None
+        self._active_shell_type: str = "slide"
         self._pr_rect: tuple[float, float, float, float] = (12.0, 124.0, 840.0, 510.0)
         self._last_render_error: str | None = None
 
@@ -500,6 +507,12 @@ class GessoStudioApp:
                 )
             ):
                 self._sync_audio_for_track(preserve_position=True)
+            elif (
+                self.is_playing
+                and self.play_mode == "melody"
+                and res.verb in ("note.set_shell", "note.toggle_shell", "note.remove_shell", "note.clear_shells", "note.set_slide")
+            ):
+                self._sync_audio_for_melody(preserve_position=True)
         else:
             self.status_message = "Error"
         if toast:
@@ -1163,13 +1176,33 @@ class GessoStudioApp:
 
     # --- Audio Playback & Live Overlay ---
 
-    def _sync_audio_for_melody(self) -> None:
+    def _sync_audio_for_melody(self, *, preserve_position: bool = False) -> None:
         if self.audio is None:
             return
         phrase = self._active_phrase()
         if phrase is None:
             return
         raw_notes = list(phrase.payload.get("notes") or [])
+        bpm = self._get_bpm()
+        length_bars = float(phrase.payload.get("length_bars", 4.0))
+        bpb = self._phrase_bpb(phrase)
+        loop_sec = length_bars * bpb * 60.0 / max(30.0, bpm)
+        # If any note wears composable Note Shells (`slide`, `vibrato`, `tremolo`, `volume`, `swell`, `accent`, `staccato`),
+        # render via instant (<15 ms) shell-aware guide synth so Piano Roll Space playback plays exact slides & shells!
+        if any(nt.get("shells") for nt in raw_notes):
+            g_notes, core_dur = phrase_notes_to_guide_notes(
+                raw_notes, bpm=bpm, length_bars=length_bars, beats_per_bar=bpb
+            )
+            dur = max(loop_sec, core_dur)
+            pcm = render_notes_to_guide(
+                g_notes, dur, sample_rate=self.audio.sample_rate, sec_per_beat=60.0 / max(30.0, bpm)
+            )
+            self.audio.publish_scene(
+                channels=[{"key": "melody_shells", "audio": pcm}],
+                start_frame=None if preserve_position else 0,
+            )
+            self.audio.set_loop(0, int(round(loop_sec * self.audio.sample_rate)))
+            return
         norm_notes = [
             {
                 "start_beat": float(nt.get("start_beat", 0.0)),
@@ -1179,11 +1212,7 @@ class GessoStudioApp:
             }
             for nt in raw_notes
         ]
-        bpm = self._get_bpm()
-        length_bars = float(phrase.payload.get("length_bars", 4.0))
-        bpb = self._phrase_bpb(phrase)
-        loop_sec = length_bars * bpb * 60.0 / max(30.0, bpm)
-        self.audio.publish_scene(notes=norm_notes, bpm=bpm, start_frame=0)
+        self.audio.publish_scene(notes=norm_notes, bpm=bpm, start_frame=None if preserve_position else 0)
         self.audio.set_loop(0, int(round(loop_sec * self.audio.sample_rate)))
 
     def _sync_audio_for_track(self, *, preserve_position: bool = False) -> bool:
@@ -1886,10 +1915,54 @@ class GessoStudioApp:
         s = max(0.0625, self.snap_beats)
         return max(0.0, round(beat / s) * s)
 
+    def _slide_handle_coords(
+        self, nt: Mapping[str, Any], row_h: float, grid_h: float
+    ) -> tuple[tuple[float, float], tuple[float, float], float, float, float] | None:
+        """Return `((hin_x, hin_y), (hout_x, hout_y), kin_x, kout_x, mid_y)` in local Piano Roll coords if note wears `slide`."""
+        sl = find_note_shell(nt.get("shells"), "slide")
+        if sl is None:
+            return None
+        pitch = int(nt.get("pitch", 60))
+        row = self.pr_top_pitch - pitch
+        if not (0 <= row < VISIBLE_PITCH_ROWS):
+            return None
+        nx = KEY_RAIL_W + (float(nt.get("start_beat", 0.0)) - self.pr_left_beat) * self.pr_px_per_beat
+        nw = max(10.0, _note_dur(nt) * self.pr_px_per_beat)
+        mid_y = row * row_h + row_h * 0.5
+        in_st = float(sl.get("in_st", 0.0))
+        out_st = float(sl.get("out_st", 0.0))
+        in_b = max(0.0, float(sl.get("in_beats", 0.25)))
+        out_b = max(0.0, float(sl.get("out_beats", 0.25)))
+        hin_x = nx + 2.0
+        hin_y = max(5.0, min(grid_h - 5.0, mid_y - in_st * row_h))
+        hout_x = nx + nw - 2.0
+        hout_y = max(5.0, min(grid_h - 5.0, mid_y - out_st * row_h))
+        kin_x = min(nx + nw * 0.82, nx + max(4.0, in_b * self.pr_px_per_beat))
+        kout_x = max(nx + nw * 0.18, nx + nw - max(4.0, out_b * self.pr_px_per_beat))
+        return (hin_x, hin_y), (hout_x, hout_y), kin_x, kout_x, mid_y
+
     def _hit_test_note(
         self, notes: list[dict[str, Any]], lx: float, ly: float
     ) -> tuple[int, str] | None:
-        row_h = max(12.0, self._pr_grid_h() / VISIBLE_PITCH_ROWS)
+        grid_h = self._pr_grid_h()
+        row_h = max(12.0, grid_h / VISIBLE_PITCH_ROWS)
+        # Pass 1 (zero collision on plain notes!): check slide handles ONLY on notes wearing `slide` shell
+        # Check selected notes first so focused slide handles always win when notes are close.
+        order = sorted(
+            range(len(notes) - 1, -1, -1),
+            key=lambda i: (0 if i in self.selected_note_indices else 1),
+        )
+        for idx in order:
+            coords = self._slide_handle_coords(notes[idx], row_h, grid_h)
+            if coords is None:
+                continue
+            (hin_x, hin_y), (hout_x, hout_y), _, _, _ = coords
+            if hin_x >= KEY_RAIL_W - 6.0 and math.hypot(lx - hin_x, ly - hin_y) <= 9.5:
+                return idx, "slide_in"
+            if hout_x >= KEY_RAIL_W - 6.0 and math.hypot(lx - hout_x, ly - hout_y) <= 9.5:
+                return idx, "slide_out"
+
+        # Pass 2: normal note rectangles (move / right-edge resize)
         for idx in range(len(notes) - 1, -1, -1):
             nt = notes[idx]
             pitch = int(nt.get("pitch", 60))
@@ -2850,6 +2923,80 @@ class GessoStudioApp:
         def _on_pr_oct_up(ctx: Any) -> None:
             self._transpose_active_phrase_notes(ctx, +12)
 
+        # --- Composable Note Shell ("Nuottikuori") Handlers (`SPEC-026`) ---
+
+        def _make_shell_toggle(sh_type: str) -> Any:
+            def _h(ctx: Any) -> None:
+                phrase = self._active_phrase()
+                if phrase is None or not phrase.is_editable or not self.selected_note_indices:
+                    return
+                idxs = sorted(i for i in self.selected_note_indices if 0 <= i < len(phrase.payload.get("notes") or []))
+                if not idxs:
+                    return
+                self._active_shell_type = sh_type
+                idx_s = ",".join(str(i) for i in idxs)
+                self.run_command(format_command("note.toggle_shell", phrase.id, idx=idx_s, type=sh_type), ctx=ctx)
+            return _h
+
+        for _st in VALID_NOTE_SHELL_TYPES:
+            nb.on_click(f"btn_shell_{_st}")(_make_shell_toggle(_st))
+
+        @nb.on_click("btn_shell_clear")
+        def _on_shell_clear(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None or not phrase.is_editable or not self.selected_note_indices:
+                return
+            idxs = sorted(i for i in self.selected_note_indices if 0 <= i < len(phrase.payload.get("notes") or []))
+            if not idxs:
+                return
+            self.run_command(
+                format_command("note.clear_shells", phrase.id, idx=",".join(str(i) for i in idxs)),
+                ctx=ctx,
+            )
+
+        def _shell_param_step(ctx: Any, slot_idx: int, direction: int) -> None:
+            phrase = self._active_phrase()
+            if phrase is None or not phrase.is_editable or not self.selected_note_indices:
+                return
+            notes = list(phrase.payload.get("notes") or [])
+            idxs = sorted(i for i in self.selected_note_indices if 0 <= i < len(notes))
+            if not idxs:
+                return
+            nt0 = notes[idxs[0]]
+            worn = list(nt0.get("shells") or [])
+            if not worn:
+                return
+            st = self._active_shell_type
+            sh = find_note_shell(worn, st)
+            if sh is None:
+                sh = dict(worn[0])
+                st = str(sh["type"])
+                self._active_shell_type = st
+            param_defs: dict[str, list[tuple[str, float, float, float]]] = {
+                "slide": [("in_st", 1.0, -12.0, 12.0), ("out_st", 1.0, -12.0, 12.0)],
+                "vibrato": [("depth_cents", 8.0, 5.0, 150.0), ("rate_hz", 0.5, 2.0, 12.0)],
+                "tremolo": [("depth", 0.1, 0.05, 0.95), ("rate_hz", 1.0, 3.0, 20.0)],
+                "volume": [("gain_db", 1.5, -18.0, 12.0)],
+                "swell": [("peak_pos", 0.1, 0.15, 0.9), ("min_gain", 0.1, 0.05, 0.9)],
+                "accent": [("boost", 0.1, 1.05, 1.8), ("decay_frac", 0.1, 0.1, 0.8)],
+                "staccato": [("gate", 0.1, 0.15, 0.85)],
+            }
+            pdefs = param_defs.get(st) or []
+            if slot_idx >= len(pdefs):
+                return
+            pkey, step, lo, hi = pdefs[slot_idx]
+            cur_v = float(sh.get(pkey, NOTE_SHELL_SPECS[st]["defaults"][pkey]))
+            nxt_v = round(max(lo, min(hi, cur_v + direction * step)), 3)
+            idx_s = ",".join(str(i) for i in idxs)
+            if st == "slide":
+                self.run_command(format_command("note.set_slide", phrase.id, idx=idx_s, **{pkey: nxt_v}), ctx=ctx, toast=False)
+            else:
+                self.run_command(format_command("note.set_shell", phrase.id, idx=idx_s, type=st, **{pkey: nxt_v}), ctx=ctx, toast=False)
+
+        for _pi in range(2):
+            nb.on_click(f"btn_sh_p{_pi}_dec")(lambda ctx, _i=_pi: _shell_param_step(ctx, _i, -1))
+            nb.on_click(f"btn_sh_p{_pi}_inc")(lambda ctx, _i=_pi: _shell_param_step(ctx, _i, +1))
+
         # --- Mixer Console & Bottom FX Rack Handlers (`SPEC-017` + `SPEC-018`) ---
 
         @nb.on_change("mix_board_sel")
@@ -3579,6 +3726,24 @@ class GessoStudioApp:
                     self.selected_note_indices = {idx}
                 nt = notes[idx]
                 beat, pitch = self._local_to_beat_pitch(lx, ly)
+                if mode in ("slide_in", "slide_out"):
+                    sl_sh = find_note_shell(nt.get("shells"), "slide") or {}
+                    self._active_shell_type = "slide"
+                    self._pr_drag = {
+                        "mode": mode,
+                        "note_index": idx,
+                        "orig_start": float(nt.get("start_beat", 0.0)),
+                        "orig_dur": _note_dur(nt),
+                        "orig_pitch": int(nt.get("pitch", 60)),
+                        "start_lx": lx,
+                        "orig_in_st": float(sl_sh.get("in_st", -2.0)),
+                        "orig_in_beats": float(sl_sh.get("in_beats", 0.25)),
+                        "orig_out_st": float(sl_sh.get("out_st", 0.0)),
+                        "orig_out_beats": float(sl_sh.get("out_beats", 0.25)),
+                        "last_st": float(sl_sh.get("in_st", -2.0) if mode == "slide_in" else sl_sh.get("out_st", 0.0)),
+                        "last_beats": float(sl_sh.get("in_beats", 0.25) if mode == "slide_in" else sl_sh.get("out_beats", 0.25)),
+                    }
+                    return
                 if mode == "move" and len(self.selected_note_indices) > 1:
                     self._pr_drag = {
                         "mode": "move_group",
@@ -3736,6 +3901,43 @@ class GessoStudioApp:
                     )
                 return
             idx = int(self._pr_drag["note_index"])
+            if mode in ("slide_in", "slide_out"):
+                grid_h = self._pr_grid_h()
+                row_h = max(12.0, grid_h / VISIBLE_PITCH_ROWS)
+                cursor_pitch = float(self.pr_top_pitch) - (ly / row_h - 0.5)
+                orig_pitch = int(self._pr_drag["orig_pitch"])
+                new_st = round(max(-12.0, min(12.0, cursor_pitch - orig_pitch)) * 2.0) / 2.0
+                orig_dur = float(self._pr_drag["orig_dur"])
+                orig_start = float(self._pr_drag["orig_start"])
+                dx_px = lx - float(self._pr_drag["start_lx"])
+                if mode == "slide_in":
+                    if abs(dx_px) >= 6.0:
+                        new_beats = round(max(0.05, min(orig_dur * 0.85, beat - orig_start)) * 20.0) / 20.0
+                    else:
+                        new_beats = float(self._pr_drag["orig_in_beats"])
+                    if abs(new_st - float(self._pr_drag["last_st"])) > 1e-4 or abs(new_beats - float(self._pr_drag["last_beats"])) > 1e-4:
+                        self._pr_drag["last_st"] = new_st
+                        self._pr_drag["last_beats"] = new_beats
+                        self.run_command(
+                            format_command("note.set_slide", phrase.id, idx=idx, in_st=new_st, in_beats=new_beats),
+                            ctx=ctx,
+                            toast=False,
+                        )
+                else:
+                    orig_end = orig_start + orig_dur
+                    if abs(dx_px) >= 6.0:
+                        new_beats = round(max(0.05, min(orig_dur * 0.85, orig_end - beat)) * 20.0) / 20.0
+                    else:
+                        new_beats = float(self._pr_drag["orig_out_beats"])
+                    if abs(new_st - float(self._pr_drag["last_st"])) > 1e-4 or abs(new_beats - float(self._pr_drag["last_beats"])) > 1e-4:
+                        self._pr_drag["last_st"] = new_st
+                        self._pr_drag["last_beats"] = new_beats
+                        self.run_command(
+                            format_command("note.set_slide", phrase.id, idx=idx, out_st=new_st, out_beats=new_beats),
+                            ctx=ctx,
+                            toast=False,
+                        )
+                return
             if mode == "resize":
                 raw_end = max(self._pr_drag["orig_start"] + self.snap_beats, beat)
                 new_dur = max(self.snap_beats, self._snap(raw_end - self._pr_drag["orig_start"]))
@@ -6870,18 +7072,21 @@ class GessoStudioApp:
             ny = py + PR_HEADER_H + row * row_h + 1.0
             nh = max(6.0, row_h - 3.0)
             is_sel = idx in self.selected_note_indices
+            shells = list(nt.get("shells") or [])
+            badges = note_shell_badges(shells)
             base_col = 0xD97706 if (phrase is not None and phrase.is_derived) else (0x0EA5E9 if is_sel else 0x0284C7)
             sc.rounded_rect(
                 nx, ny, nw, nh, corner_radius=4.0,
                 fill=C.from_hex(base_col),
-                border_width=1.6 if is_sel else 1.0,
-                border_color=C.from_hex(0xF8FAFC if is_sel else 0x7DD3FC),
+                border_width=1.8 if (is_sel or shells) else 1.0,
+                border_color=C.from_hex(0xF8FAFC if is_sel else (0xFDE047 if shells else 0x7DD3FC)),
             )
             syl_info = syl_by_note_idx.get(idx)
+            badge_prefix = f"{badges} " if badges else ""
             if syl_info is not None and nw >= 20.0:
                 syl_raw, is_mel = syl_info
                 syl_txt = f"~{syl_raw}" if is_mel else syl_raw
-                full_lbl = f"{syl_txt} · {midi_name(pitch)}" if nw >= 68.0 else syl_txt
+                full_lbl = f"{badge_prefix}{syl_txt} · {midi_name(pitch)}" if nw >= 68.0 else f"{badge_prefix}{syl_txt}"
                 max_ch = max(2, int((nw - 6.0) // 6.2))
                 shown_lbl = full_lbl if len(full_lbl) <= max_ch else full_lbl[: max(1, max_ch - 1)] + "…"
                 sc.text(
@@ -6889,12 +7094,62 @@ class GessoStudioApp:
                     shown_lbl, font_size=10.0, mono=True, bold=True,
                     color=C.from_hex(0xE2E8F0 if is_mel else 0xFEF08A),
                 )
-            elif nw >= 28.0:
+            elif nw >= 24.0:
+                lbl_txt = f"{badge_prefix}{midi_name(pitch)}" if nw >= 42.0 else (badges or midi_name(pitch))
                 sc.text(
                     nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
-                    midi_name(pitch), font_size=10.0, mono=True, bold=True,
-                    color=C.from_hex(0xF8FAFC),
+                    lbl_txt, font_size=10.0, mono=True, bold=True,
+                    color=C.from_hex(0xFEF08A if badges else 0xF8FAFC),
                 )
+
+            # Zero-collision Slide Curves & Draggable Diamond Handles — rendered ONLY for notes wearing `slide` shell!
+            sl_sh = find_note_shell(shells, "slide")
+            if sl_sh is not None:
+                coords = self._slide_handle_coords(nt, row_h, grid_h)
+                if coords is not None:
+                    (hin_x, hin_y), (hout_x, hout_y), kin_x, kout_x, mid_y = coords
+                    gx0 = px
+                    gy0 = py + PR_HEADER_H
+                    dur_b = _note_dur(nt)
+                    in_st = float(sl_sh.get("in_st", 0.0))
+                    out_st = float(sl_sh.get("out_st", 0.0))
+                    # Lead-in smooth glide curve (cyan)
+                    if abs(in_st) > 0.01 and kin_x > hin_x + 1.0:
+                        in_pts: list[tuple[float, float]] = []
+                        in_b = max(0.01, float(sl_sh.get("in_beats", 0.25)))
+                        for si in range(8):
+                            u = si / 7.0
+                            off_st = slide_pitch_offset_st(
+                                {"in_st": in_st, "in_beats": in_b, "out_st": 0.0, "out_beats": 0.0, "curve": sl_sh.get("curve", "smooth")},
+                                u * in_b, max(dur_b, in_b), sec_per_beat=1.0,
+                            )
+                            px_s = gx0 + hin_x + u * (kin_x - hin_x)
+                            py_s = gy0 + max(5.0, min(grid_h - 5.0, mid_y - off_st * row_h))
+                            in_pts.append((px_s, py_s))
+                        sc.polyline(in_pts, stroke_width=2.4, color=C.from_hex(0x38BDF8))
+                    # Tail-out smooth glide curve (amber/coral)
+                    if abs(out_st) > 0.01 and hout_x > kout_x + 1.0:
+                        out_pts: list[tuple[float, float]] = []
+                        out_b = max(0.01, float(sl_sh.get("out_beats", 0.25)))
+                        for si in range(8):
+                            u = si / 7.0
+                            off_st = slide_pitch_offset_st(
+                                {"in_st": 0.0, "in_beats": 0.0, "out_st": out_st, "out_beats": out_b, "curve": sl_sh.get("curve", "smooth")},
+                                max(dur_b, out_b) - (1.0 - u) * out_b, max(dur_b, out_b), sec_per_beat=1.0,
+                            )
+                            px_s = gx0 + kout_x + u * (hout_x - kout_x)
+                            py_s = gy0 + max(5.0, min(grid_h - 5.0, mid_y - off_st * row_h))
+                            out_pts.append((px_s, py_s))
+                        sc.polyline(out_pts, stroke_width=2.4, color=C.from_hex(0xFB923C))
+                    # Draggable diamond handles at start (cyan) and end (amber)
+                    r_h = 5.5 if is_sel else 4.5
+                    for hx, hy, hcol in ((gx0 + hin_x, gy0 + hin_y, 0x38BDF8), (gx0 + hout_x, gy0 + hout_y, 0xFB923C)):
+                        sc.polygon(
+                            [(hx, hy - r_h), (hx + r_h, hy), (hx, hy + r_h), (hx - r_h, hy)],
+                            fill=C.from_hex(hcol),
+                            stroke_width=1.4,
+                            stroke_color=C.from_hex(0xF8FAFC),
+                        )
         if self._pr_marquee is not None:
             mx0 = px + min(self._pr_marquee["x0"], self._pr_marquee["x1"])
             my0 = py + PR_HEADER_H + min(self._pr_marquee["y0"], self._pr_marquee["y1"])
@@ -7145,7 +7400,7 @@ class GessoStudioApp:
 
         sc.text(rx + 12, py + 10, "Finnish Lyrics & Guard", font_size=12.0, bold=True)
         lyr_target_id = str(phrase.payload.get("lyrics_node_id") or (phrase.id if phrase else ""))
-        ta_h = max(126.0, ph * 0.42)
+        ta_h = max(104.0, min(172.0, ph * 0.31))
         # BUG-022 fix: cover BOTH header AND the full Lyrics TextArea so right-click works anywhere inside the box!
         if lyr_target_id and lyr_target_id in self.controller.graph:
             sc.hit_region(f"node:{lyr_target_id}", rx, py, rw, 36.0 + ta_h, capture_drag=False)
@@ -7172,30 +7427,112 @@ class GessoStudioApp:
             rect=ta_r,
         )
 
-        info_y = py + 44 + ta_h
+        info_y = py + 42 + ta_h
         sc.text(
             rx + 12, info_y,
-            f"Syllables ({len(syls)}): {' · '.join(syls[:14])}" if syls else "Syllables: —",
-            font_size=11.0, mono=True, color=C.from_hex(0x38BDF8), max_width=rw - 24,
+            f"Syllables ({len(syls)}): {' · '.join(syls[:10])}" if syls else "Syllables: —",
+            font_size=10.5, mono=True, color=C.from_hex(0x38BDF8), max_width=rw - 24,
         )
         sc.text(
-            rx + 12, info_y + 32,
-            f"IPA: {ipa[:88]}" if ipa else "IPA: —",
-            font_size=11.0, mono=True, color=C.from_hex(0xCBD5E1), max_width=rw - 24,
+            rx + 12, info_y + 20,
+            f"IPA: {ipa[:44]}" if ipa else "IPA: —",
+            font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1), max_width=rw - 24,
         )
         if report.warnings:
             sc.rounded_rect(
-                rx + 10, info_y + 66, rw - 20, 32, corner_radius=5,
+                rx + 10, info_y + 38, rw - 20, 24, corner_radius=5,
                 fill=C(127, 29, 29, 210), border_width=1.0, border_color=C.from_hex(0xF87171),
             )
             warn_s = str(report.warnings[0])
-            if len(warn_s) > 46:
-                warn_s = warn_s[:45] + "…"
+            if len(warn_s) > 42:
+                warn_s = warn_s[:41] + "…"
             sc.text(
-                rx + 16, info_y + 75,
+                rx + 15, info_y + 44,
                 warn_s,
-                font_size=10.0, mono=True, color=C.from_hex(0xFECACA),
+                font_size=9.5, mono=True, color=C.from_hex(0xFECACA),
             )
+
+        # --- Composable Note Shells ("Nuottikuoret") Panel (`SPEC-026`) ---
+        sh_h = 128.0
+        sh_y = py + ph - 38.0 - sh_h
+        sc.rounded_rect(
+            rx + 10, sh_y, rw - 20, sh_h, corner_radius=6,
+            fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155),
+        )
+        sel_idxs = sorted(i for i in self.selected_note_indices if 0 <= i < len(notes))
+        sel_nt = notes[sel_idxs[0]] if sel_idxs else None
+        worn_shells = list(sel_nt.get("shells") or []) if sel_nt is not None else []
+        worn_types = {str(s.get("type", "")) for s in worn_shells}
+        if sel_nt is not None:
+            sel_title = (
+                f"Note Shells · #{sel_idxs[0] + 1} ({midi_name(int(sel_nt.get('pitch', 60)))})"
+                if len(sel_idxs) == 1
+                else f"Note Shells · {len(sel_idxs)} notes"
+            )
+        else:
+            sel_title = "Note Shells · select a note"
+        sc.text(
+            rx + 16, sh_y + 6,
+            sel_title,
+            font_size=10.5, bold=True, color=C.from_hex(0xE2E8F0 if sel_nt is not None else 0x64748B),
+        )
+
+        # 2 compact rows of 4 stackable/exclusive shell toggle buttons
+        btn_gap = 4.0
+        btn_w = (rw - 32.0 - 3.0 * btn_gap) / 4.0
+        shell_rows = [
+            [("slide", "↗ Slide"), ("vibrato", "∿ Vib"), ("tremolo", "≡ Trem"), ("volume", "♪ Vol")],
+            [("swell", "◊ Swell"), ("accent", "> Acc"), ("staccato", "· Stac"), ("clear", "× Clear")],
+        ]
+        for r_i, r_items in enumerate(shell_rows):
+            by = sh_y + 24.0 + r_i * 28.0
+            for c_i, (st_key, st_lbl) in enumerate(r_items):
+                bx = rx + 16.0 + c_i * (btn_w + btn_gap)
+                if st_key == "clear":
+                    acc_hex = 0x475569 if worn_types else 0x1E293B
+                    nb.button("btn_shell_clear", st_lbl, accent=C.from_hex(acc_hex), rect=(bx, by, btn_w, 24.0))
+                else:
+                    is_on = st_key in worn_types
+                    acc_hex = int(NOTE_SHELL_SPECS[st_key]["color_hex"]) if is_on else 0x1E293B
+                    nb.button(f"btn_shell_{st_key}", st_lbl, accent=C.from_hex(acc_hex), rect=(bx, by, btn_w, 24.0))
+
+        # Active shell parameter quick steppers (row 3 inside Note Shells card)
+        py_row = sh_y + 84.0
+        active_sh = find_note_shell(worn_shells, self._active_shell_type) or (worn_shells[0] if worn_shells else None)
+        if active_sh is not None:
+            ast = str(active_sh["type"])
+            p_labels: list[str] = []
+            if ast == "slide":
+                p_labels = [
+                    f"In {float(active_sh.get('in_st', 0)):+.1f}st",
+                    f"Out {float(active_sh.get('out_st', 0)):+.1f}st",
+                ]
+            elif ast == "vibrato":
+                p_labels = [f"Vib {float(active_sh.get('depth_cents', 38)):.0f}c", f"{float(active_sh.get('rate_hz', 5.8)):.1f}Hz"]
+            elif ast == "tremolo":
+                p_labels = [f"Tr {int(round(float(active_sh.get('depth', 0.55)) * 100))}%", f"{float(active_sh.get('rate_hz', 10)):.0f}Hz"]
+            elif ast == "volume":
+                p_labels = [f"Vol {float(active_sh.get('gain_db', 0)):+.1f}dB"]
+            elif ast == "swell":
+                p_labels = [f"Pk {int(round(float(active_sh.get('peak_pos', 0.65)) * 100))}%", f"Min {int(round(float(active_sh.get('min_gain', 0.25)) * 100))}%"]
+            elif ast == "accent":
+                p_labels = [f"Acc ×{float(active_sh.get('boost', 1.35)):.2f}", f"Dec {int(round(float(active_sh.get('decay_frac', 0.35)) * 100))}%"]
+            elif ast == "staccato":
+                p_labels = [f"Gate {int(round(float(active_sh.get('gate', 0.45)) * 100))}%"]
+
+            col_w = (rw - 32.0 - 4.0) / max(1, len(p_labels))
+            for pi, plbl in enumerate(p_labels):
+                px0 = rx + 16.0 + pi * (col_w + 4.0)
+                sc.text(px0 + 2.0, py_row + 1.0, plbl, font_size=9.5, mono=True, color=C.from_hex(0x38BDF8))
+                nb.button(f"btn_sh_p{pi}_dec", "−", accent=C.from_hex(0x334155), rect=(px0, py_row + 16.0, 26.0, 20.0))
+                nb.button(f"btn_sh_p{pi}_inc", "+", accent=C.from_hex(0x334155), rect=(px0 + 30.0, py_row + 16.0, 26.0, 20.0))
+        else:
+            sc.text(
+                rx + 16, py_row + 10,
+                "Stackable: Slide + Vib + Trem + Vol + 1 Dyn",
+                font_size=9.5, mono=True, color=C.from_hex(0x64748B), max_width=rw - 32,
+            )
+
         if voice is not None:
             vy = py + ph - 32.0
             sc.rounded_rect(

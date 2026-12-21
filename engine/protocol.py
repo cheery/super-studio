@@ -74,7 +74,8 @@ def phrase_notes_to_guide_notes(
         dur_s = float(n["dur_beats"]) * sec_per_beat
         end_s = start_s + max(0.02, dur_s)
         vel = max(0.05, min(1.0, float(n.get("velocity", 96)) / 127.0))
-        guide_notes.append(GuideNote(start_sec=start_s, end_sec=end_s, pitch=int(n["pitch"]), velocity=vel))
+        shells = tuple(dict(s) for s in (n.get("shells") or ()))
+        guide_notes.append(GuideNote(start_sec=start_s, end_sec=end_s, pitch=int(n["pitch"]), velocity=vel, shells=shells))
         if end_s > max_end:
             max_end = end_s
     return guide_notes, max(0.25, max_end)
@@ -97,7 +98,10 @@ class GuideSynthEngine:
         )
         tail_sec = max(0.0, float((request.params or {}).get("tail_sec", 0.0)))
         total_dur = core_dur + tail_sec
-        audio = render_notes_to_guide(guide_notes, total_dur, sample_rate=request.sample_rate)
+        sec_per_beat = 60.0 / max(1.0, float(request.bpm))
+        audio = render_notes_to_guide(
+            guide_notes, total_dur, sample_rate=request.sample_rate, sec_per_beat=sec_per_beat
+        )
         actual_dur = float(len(audio)) / float(request.sample_rate)
         actual_tail = round(max(0.0, actual_dur - core_dur), 4)
         return RenderResult(
