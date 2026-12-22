@@ -1139,15 +1139,23 @@ class ProvenanceGraph:
             label=src.label if label is None else label,
         )
 
-    def snapshot_derivation_hashes(self, node_id: str) -> tuple[str, str]:
-        """Return `(recipe_hash, invocation_hash)` computed from current upstream hashes (`SPEC-023`)."""
+    def snapshot_derivation_hashes(
+        self,
+        node_id: str,
+        *,
+        command: str | None = None,
+        params: Mapping[str, Any] | None = None,
+    ) -> tuple[str, str]:
+        """Return `(recipe_hash, invocation_hash)` computed from current upstream hashes (`SPEC-023`/`BUG-046`)."""
         existing = self.get(node_id)
         if not isinstance(existing.origin, Derivation):
             raise ValueError(f"Node `{node_id}` is not a derived node")
+        eff_cmd = str(command) if command is not None else existing.origin.command
+        eff_params = normalize_json_value(dict(params)) if params is not None else existing.origin.params
         resolved_hashes = self._resolve_input_hashes(existing.origin.inputs)
-        new_inv = compute_invocation_hash(existing.origin.command, resolved_hashes, existing.origin.params)
+        new_inv = compute_invocation_hash(eff_cmd, resolved_hashes, eff_params)
         new_rec = compute_recipe_hash(
-            existing.origin.command, resolved_hashes, existing.origin.output_key, existing.origin.params
+            eff_cmd, resolved_hashes, existing.origin.output_key, eff_params
         )
         return new_rec, new_inv
 
@@ -1158,6 +1166,8 @@ class ProvenanceGraph:
         *,
         recipe_hash: str | None = None,
         invocation_hash: str | None = None,
+        new_command: str | None = None,
+        new_params: Mapping[str, Any] | None = None,
         record_undo: bool = True,
     ) -> Node:
         """Re-materialize a stale derived node in place with updated upstream hashes.
@@ -1165,7 +1175,8 @@ class ProvenanceGraph:
         Idempotent no-op if the node is not stale. Raises `ValueError` if not a derived node.
         When `recipe_hash` and `invocation_hash` are provided (e.g., from an async pre-compute
         snapshot in `SPEC-023`), those exact hashes are recorded so concurrent upstream edits
-        during background compute preserve accurate staleness.
+        during background compute preserve accurate staleness. Optional `new_command`/`new_params`
+        allow an in-place engine switch when an upstream `voice` changes `engine_id` (`BUG-046`).
         """
         existing = self.get(node_id)
         if not isinstance(existing.origin, Derivation):
@@ -1174,21 +1185,29 @@ class ProvenanceGraph:
             return existing
         norm_payload = self._registry.validate_and_normalize(existing.kind, new_payload)
         self._validate_vocal_lyrics_contract(existing.kind, existing.origin.inputs)
+        eff_cmd = str(new_command) if new_command is not None else existing.origin.command
+        eff_params = (
+            normalize_json_value(dict(new_params))
+            if new_params is not None
+            else deepcopy(existing.origin.params)
+        )
         if recipe_hash is not None and invocation_hash is not None:
             new_rec = str(recipe_hash)
             new_inv = str(invocation_hash)
         else:
-            new_rec, new_inv = self.snapshot_derivation_hashes(node_id)
+            new_rec, new_inv = self.snapshot_derivation_hashes(
+                node_id, command=eff_cmd, params=eff_params
+            )
         refreshed = Node(
             id=existing.id,
             kind=existing.kind,
             payload=norm_payload,
             content_hash=compute_content_hash(existing.kind, norm_payload),
             origin=Derivation(
-                command=existing.origin.command,
+                command=eff_cmd,
                 inputs=existing.origin.inputs,
                 output_key=existing.origin.output_key,
-                params=deepcopy(existing.origin.params),
+                params=eff_params,
                 recipe_hash=new_rec,
                 invocation_hash=new_inv,
             ),

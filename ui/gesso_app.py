@@ -1680,7 +1680,8 @@ class GessoStudioApp:
                             dn = g.get(nid)
                             if dn.kind != "realization" or not dn.is_derived:
                                 continue
-                            if getattr(dn.origin, "command", "") != "audio.render.wasm_synth":
+                            d_cmd = str(getattr(dn.origin, "command", ""))
+                            if not d_cmd.startswith("audio.render.") or d_cmd == "audio.render.guide_synth":
                                 continue
                             if not g.is_stale(nid):
                                 continue
@@ -4070,6 +4071,25 @@ class GessoStudioApp:
         @nb.on_click("btn_voice_edit_phrase")
         def _on_voice_edit_phrase(ctx: Any) -> None:
             self.run_command("focus.kind phrase open_editor=true", ctx=ctx, toast=False)
+
+        @nb.on_click("btn_voice_refresh_takes")
+        def _on_voice_refresh_takes(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is None:
+                return
+            g = self.controller.graph
+            targets: list[str] = []
+            for nid in g.downstream(v.id, recursive=False):
+                if nid not in g or not g.is_stale(nid):
+                    continue
+                dn = g.get(nid)
+                d_cmd = str(getattr(dn.origin, "command", ""))
+                if dn.kind == "realization" and dn.is_derived and d_cmd.startswith("audio.render.") and d_cmd != "audio.render.guide_synth":
+                    targets.append(nid)
+            if targets:
+                self._hook_enqueue_nodes(targets)
+                self.toast = f"Queued {len(targets)} take(s) for `{_display_name(v)}` in place"
+                self._render_studio(ctx)
 
         # --- Value / Take / Generic Editor Handlers (`SPEC-016`) ---
 
@@ -7309,6 +7329,22 @@ class GessoStudioApp:
             fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
         )
         sc.text(lx + 14, ly + 12, f"Voice & Instrument Profile · {voice.id}", font_size=13.0, bold=True, color=C.from_hex(0xF8FAFC))
+        stale_v_takes = [
+            nid
+            for nid in self.controller.graph.downstream(voice.id, recursive=False)
+            if nid in self.controller.graph
+            and self.controller.graph.is_stale(nid)
+            and self.controller.graph.get(nid).kind == "realization"
+            and str(getattr(self.controller.graph.get(nid).origin, "command", "")).startswith("audio.render.")
+            and str(getattr(self.controller.graph.get(nid).origin, "command", "")) != "audio.render.guide_synth"
+        ]
+        if stale_v_takes:
+            nb.button(
+                "btn_voice_refresh_takes",
+                f"↻ Sync {len(stale_v_takes)} Take{'s' if len(stale_v_takes) != 1 else ''}",
+                accent=C.from_hex(0xD97706),
+                rect=(lx + lw - 142.0, ly + 7.0, 128.0, 24.0),
+            )
 
         role = str(voice.payload.get("role", "instrument"))
         eng = str(voice.payload.get("engine_id", "stem_synth"))

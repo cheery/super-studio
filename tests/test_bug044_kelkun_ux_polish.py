@@ -197,3 +197,80 @@ def test_bug044_score_auto_length_async_sync_topbar_key_and_mixer_fx_ui(tmp_path
         assert studio._live_track_sig != sig0
     finally:
         studio.close()
+
+
+def test_bug046_voice_engine_switch_recomputes_takes_in_place_without_rewiring(tmp_path: Path) -> None:
+    """BUG-046: switching a Voice's `engine_id` (e.g. `stem_synth` -> `wasm_synth` -> `stub_tail`) updates
+    downstream takes IN PLACE (preserving node IDs & Track clip wiring) on both sync and async recompute!
+    """
+    from engine.wasm_synth_engine import WasmSynthEngine
+
+    store = AudioBlobStore(tmp_path / "blobs")
+    runner = StudioRunner(store, engines={"stub_tail": _StubTailEngine(), "wasm_synth": WasmSynthEngine()})
+    g = ProvenanceGraph()
+    bpm = g.create_node("decimal", {"value": Decimal("120"), "unit": "bpm"}, node_id="bpm")
+    key = g.create_node("text", {"value": "C major", "role": "key"}, node_id="key")
+    g.bind_tag("project.bpm", bpm.id)
+    g.bind_tag("project.key", key.id)
+    ph = g.create_node("phrase", {"name": "Theme", "length_bars": "1", "notes": [{"pitch": 67, "start_beat": 0, "dur_beats": 2, "velocity": 96}]}, node_id="p1")
+    vo = g.create_node("voice", {"name": "Lead", "role": "instrument", "engine_id": "stub_tail", "default_params": {"instrument": "piano"}}, node_id="v1")
+
+    # 1. Render initial take on `stub_tail` AND a separate `guide_synth` sketch take
+    ex_main = runner.render_realization(g, phrase_id=ph.id, voice_id=vo.id, seed=42, engine_id="stub_tail")
+    ex_guide = runner.render_realization(g, phrase_id=ph.id, voice_id=vo.id, seed=42, engine_id="guide_synth")
+    rid = ex_main.node.id
+    gid = ex_guide.node.id
+    assert g.get(rid).origin.command == "audio.render.stub_tail"
+
+    # Wire `rid` into a Track
+    tr = g.create_node(
+        "track",
+        {
+            "name": "Arrangement",
+            "length_bars": "4",
+            "lanes": [{"lane_id": "l1", "label": "Lead", "default_channel": "lead"}],
+            "clips": [{"clip_id": "c1", "source_node_id": rid, "lane_id": "l1", "channel": "lead", "start_beat": "0"}],
+        },
+        node_id="tr1",
+    )
+
+    # 2. Switch Voice engine to `wasm_synth` (`gestate_marimba_v1`) -> both takes become stale
+    vp = g.get(vo.id).payload_copy()
+    vp["engine_id"] = "wasm_synth"
+    vp["model_ref"] = "gestate_marimba_v1"
+    vp["default_params"] = {"cartridge_id": "gestate_marimba_v1"}
+    g.update_node(vo.id, vp)
+    assert g.is_stale(rid)
+    assert g.is_stale(gid)
+
+    # Async recompute updates `rid` IN PLACE to `audio.render.wasm_synth` (Track wiring unchanged!)
+    job, _, _ = runner.snapshot_async_recompute(g, rid)
+    assert job is not None
+    assert job.new_command == "audio.render.wasm_synth"
+    payload, _ = runner.execute_async_job(job)
+    updated = runner.commit_async_job(g, job, payload)
+    assert updated is not None
+    assert updated.id == rid
+    assert updated.origin.command == "audio.render.wasm_synth"
+    assert updated.payload["metrics"]["engine_id"] == "wasm_synth"
+    assert not g.is_stale(rid)
+    assert g.get(tr.id).payload["clips"][0]["source_node_id"] == rid
+
+    # Explicit `guide_synth` sketch take stays `guide_synth` when recomputed
+    rep_g = runner.recompute_node(g, gid)
+    assert gid in rep_g.refreshed_ids
+    assert g.get(gid).origin.command == "audio.render.guide_synth"
+
+    # 3. Switch Voice engine BACK to `stub_tail` -> sync recompute switches `rid` back IN PLACE!
+    vp2 = g.get(vo.id).payload_copy()
+    vp2["engine_id"] = "stub_tail"
+    vp2["default_params"] = {"instrument": "piano"}
+    g.update_node(vo.id, vp2)
+    assert g.is_stale(rid)
+    rep_back = runner.recompute_node(g, rid)
+    assert rid in rep_back.refreshed_ids
+    assert g.get(rid).origin.command == "audio.render.stub_tail"
+    assert g.get(rid).payload["metrics"]["engine_id"] == "stub_tail"
+    assert not g.is_stale(rid)
+    assert g.get(tr.id).payload["clips"][0]["source_node_id"] == rid
+

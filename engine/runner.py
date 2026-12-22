@@ -75,6 +75,8 @@ class PreparedAsyncJob:
     recipe_hash: str
     invocation_hash: str
     work_fn: Callable[[], tuple[dict[str, Any], tuple[str, ...]]]
+    new_command: str | None = None
+    new_params: dict[str, Any] | None = None
 
 
 class StudioRunner:
@@ -1136,6 +1138,10 @@ class StudioRunner:
                 "warnings": list(res.warnings),
             },
         }
+        is_eng_override = bool(
+            str(voice.payload.get("engine_id") or "").strip()
+            and engine.engine_id != str(voice.payload.get("engine_id") or "").strip()
+        )
         node = graph.derive(
             command,
             inputs=inputs,
@@ -1146,6 +1152,7 @@ class StudioRunner:
             node_id=node_id,
             name=name,
             label=label or f"{self._node_disp(voice)} ({section_name or self._node_disp(phrase)})",
+            metadata=({"engine_override": True} if is_eng_override else None),
         )
         return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=res.warnings)
 
@@ -2363,10 +2370,10 @@ class StudioRunner:
             return True, warns
 
         if orig.command.startswith("audio.render."):
-            engine_id = orig.command[len("audio.render.") :]
-            engine = self.get_engine(engine_id)
             phrase = graph.get(orig.inputs["phrase"][0])
             voice = graph.get(orig.inputs["voice"][0])
+            engine_id, render_params, new_cmd, new_orig_params = self._resolve_recompute_engine_and_params(node, voice)
+            engine = self.get_engine(engine_id)
             bpm_id = orig.inputs["bpm"][0] if "bpm" in orig.inputs else None
             key_id = orig.inputs["key"][0] if "key" in orig.inputs else None
             sm_id = orig.inputs["song_map"][0] if "song_map" in orig.inputs else None
@@ -2390,7 +2397,6 @@ class StudioRunner:
             seed = int(graph.get(orig.inputs["seed"][0]).as_decimal()) if "seed" in orig.inputs else int(orig.params.get("seed", 42))
             section_name = str(orig.params.get("section_name", ""))
             sample_rate = int(orig.params.get("sample_rate", 48000))
-            render_params = self._merge_recompute_voice_params(orig.params.get("params"), voice)
 
             req = RenderRequest(
                 phrase_notes=tuple(phrase.payload["notes"]),
@@ -2431,7 +2437,7 @@ class StudioRunner:
                     "warnings": list(res.warnings),
                 },
             }
-            graph.recompute_stale(node_id, payload)
+            graph.recompute_stale(node_id, payload, new_command=new_cmd, new_params=new_orig_params)
             return True, res.warnings
 
         raise ValueError(f"No recompute handler registered for derived command `{orig.command}`")
@@ -2926,6 +2932,10 @@ class StudioRunner:
                 "model_ref": str(voice.payload.get("model_ref", "")),
             },
         }
+        is_eng_override = bool(
+            str(voice.payload.get("engine_id") or "").strip()
+            and engine.engine_id != str(voice.payload.get("engine_id") or "").strip()
+        )
         default_lbl = label or f"{self._node_disp(voice)} ({section_name or self._node_disp(phrase)})"
         node = graph.derive(
             command,
@@ -2937,6 +2947,7 @@ class StudioRunner:
             node_id=node_id,
             name=name,
             label=default_lbl,
+            metadata=({"engine_override": True} if is_eng_override else None),
         )
         return node, False
 
@@ -3024,6 +3035,39 @@ class StudioRunner:
             merged.pop("knobs", None)
         return merged
 
+    def _resolve_recompute_engine_and_params(
+        self,
+        node: Node,
+        voice: Node,
+    ) -> tuple[str, dict[str, Any], str | None, dict[str, Any] | None]:
+        """Follow a `voice`'s live `engine_id` during in-place recompute when the user switches engines (`BUG-046`).
+
+        Pending initial placeholders, explicit `guide_synth` sketch takes, and explicit per-render
+        engine overrides (`metadata["engine_override"]`) keep their requested engine; all normal
+        Voice takes (`stem_synth`, `wasm_synth`, `finnish_svs`, `acestep`, ...) switch seamlessly
+        in place without breaking any downstream Track/Mixer/FX wiring.
+        """
+        orig = node.origin
+        assert isinstance(orig, Derivation)
+        orig_eng = orig.command[len("audio.render.") :]
+        live_eng = str(voice.payload.get("engine_id") or "").strip()
+        is_pending = bool(node.payload.get("pending"))
+        is_override = bool(node.metadata.get("engine_override"))
+        if not is_pending and not is_override and orig_eng != "guide_synth" and live_eng and live_eng in self._engines:
+            eff_eng = live_eng
+        else:
+            eff_eng = orig_eng
+
+        if eff_eng != orig_eng:
+            render_params = dict(voice.payload.get("default_params") or {})
+            new_cmd = f"audio.render.{eff_eng}"
+            new_orig_params = dict(orig.params)
+            new_orig_params["params"] = dict(render_params)
+            return eff_eng, render_params, new_cmd, new_orig_params
+
+        render_params = self._merge_recompute_voice_params(orig.params.get("params"), voice)
+        return eff_eng, render_params, None, None
+
     def snapshot_async_recompute(
         self,
         graph: ProvenanceGraph,
@@ -3046,10 +3090,14 @@ class StudioRunner:
         rec_hash, inv_hash = graph.snapshot_derivation_hashes(node_id)
 
         if orig.command.startswith("audio.render."):
-            engine_id = orig.command[len("audio.render.") :]
-            engine = self.get_engine(engine_id)
             phrase = graph.get(orig.inputs["phrase"][0])
             voice = graph.get(orig.inputs["voice"][0])
+            engine_id, render_params, new_cmd, new_orig_params = self._resolve_recompute_engine_and_params(node, voice)
+            engine = self.get_engine(engine_id)
+            if new_cmd is not None or new_orig_params is not None:
+                rec_hash, inv_hash = graph.snapshot_derivation_hashes(
+                    node_id, command=new_cmd, params=new_orig_params
+                )
             bpm_id = orig.inputs["bpm"][0] if "bpm" in orig.inputs else None
             key_id = orig.inputs["key"][0] if "key" in orig.inputs else None
             sm_id = orig.inputs["song_map"][0] if "song_map" in orig.inputs else None
@@ -3075,7 +3123,6 @@ class StudioRunner:
             seed = int(graph.get(orig.inputs["seed"][0]).as_decimal()) if "seed" in orig.inputs else int(orig.params.get("seed", 42))
             section_name = str(orig.params.get("section_name", ""))
             sample_rate = int(orig.params.get("sample_rate", 48000))
-            render_params = self._merge_recompute_voice_params(orig.params.get("params"), voice)
 
             req = RenderRequest(
                 phrase_notes=tuple(phrase.payload["notes"]),
@@ -3120,7 +3167,15 @@ class StudioRunner:
                 }
                 return payload, tuple(res.warnings)
 
-            return PreparedAsyncJob(node_id, orig.command, rec_hash, inv_hash, _work_render), False, ()
+            return PreparedAsyncJob(
+                node_id,
+                new_cmd or orig.command,
+                rec_hash,
+                inv_hash,
+                _work_render,
+                new_command=new_cmd,
+                new_params=new_orig_params,
+            ), False, ()
 
         if orig.command == "voice.synthesize_ref":
             params_copy = dict(orig.params)
@@ -3182,5 +3237,7 @@ class StudioRunner:
             payload,
             recipe_hash=job.recipe_hash,
             invocation_hash=job.invocation_hash,
+            new_command=job.new_command,
+            new_params=job.new_params,
             record_undo=False,
         )

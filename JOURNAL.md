@@ -26,6 +26,10 @@
   - **Why:** Dropped Track clip dragging during live playback from `498.0 ms/step` → `12.3 ms/step` (`40×` faster, zero mid-drag DSP stalls) while preserving seamless playhead-locked audio hot-swap on mouse release.
   - **Rejected:** Rebuilding full Mixer DSP + WASM FX synchronously on the UI thread on every half-beat mouse-move event.
   - **Reversibility:** High (headless tests with `_meter_thread is None` and no active drag keep deterministic synchronous sync).
+- **DEC-055**: Fix `BUG-046` (in-place downstream take recompute across Voice engine switches, e.g. `stem_synth` ↔ `wasm_synth` ↔ `finnish_svs`): allow `ProvenanceGraph.recompute_stale()` / `snapshot_derivation_hashes()` to update `origin.command` and `origin.params` in place, make `StudioRunner._resolve_recompute_engine_and_params()` follow the upstream `voice.payload["engine_id"]` for all real Voice takes (keeping explicit `guide_synth` sketch takes untouched), broaden `flush_wasm_live_recompute()` so switching a Voice to `wasm_synth` auto-updates wired takes in place, and add an amber 1-click `↻ Sync N Takes` button (`btn_voice_refresh_takes`) in Voice Editor.
+  - **Why:** Changing an instrument's engine in a large multi-track project now preserves every Track clip, trim, gain, lane, automation, and FX chain with zero manual re-wiring.
+  - **Rejected:** Leaving `origin.command` frozen to the original engine (forcing manual clip replacement across every track) or mutating explicit `guide_synth` sketch takes into slow GPU renders.
+  - **Reversibility:** High (additive optional kwargs on `recompute_stale` / `PreparedAsyncJob`; backwards-compatible with all existing DAGs).
 
 ### Kaizen
 
