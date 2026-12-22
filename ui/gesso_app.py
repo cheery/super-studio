@@ -461,6 +461,9 @@ class GessoStudioApp:
         self._last_external_sync_check: float = 0.0
         self._stop_meter_ev = threading.Event()
         self._meter_thread: threading.Thread | None = None
+        self._live_audio_sync_dirty: bool = False
+        self._live_audio_sync_at: float = 0.0
+        self._live_audio_sync_in_flight: bool = False
 
         # Single CommandBus backing all GUI gestures, Command Bar, and `.ss` transcripts
         self.bus = CommandBus(
@@ -1831,18 +1834,31 @@ class GessoStudioApp:
             self.notebook.ctx.patch_overlay("live_transport", ov)
 
     def _sync_live_audio_if_needed(self, *, verb: str = "", from_worker: bool = False) -> None:
-        """Keep `LiveAudioEngine` locked to the on-screen phrase/track/take during live preview (`BUG-035`/`BUG-036`)."""
+        """Keep `LiveAudioEngine` locked to the on-screen phrase/track/take during live preview (`BUG-035`/`BUG-036`/`BUG-045`).
+
+        Heavy audio/FX rebuilds (`track`, `score`, WASM `melody`) are deferred off the UI thread during
+        interactive drags or live desktop playback so dragging clips/notes/FX stays `< 16 ms` (`BUG-045`).
+        """
         if not self.is_playing or self.audio is None:
             return
+        active_drag = bool(self._tr_drag or self._mixer_drag or self._pr_drag or self._score_drag)
         if self.play_mode == "melody":
             sig = self._active_melody_live_sig()
             if sig is not None and sig != self._live_melody_sig:
+                if not from_worker and (active_drag or (self._meter_thread is not None and self._active_wasm_voice() is not None)):
+                    self._live_audio_sync_dirty = True
+                    self._live_audio_sync_at = time.monotonic()
+                    return
                 same_phrase = self._live_melody_sig is not None and self._live_melody_sig[0] == sig[0]
                 self._sync_audio_for_melody(preserve_position=same_phrase)
                 self._patch_live_transport_overlay(from_worker=from_worker)
         elif self.play_mode == "track":
             tsig = self._active_track_live_sig()
             if tsig is not None and tsig != self._live_track_sig:
+                if not from_worker and (active_drag or self._meter_thread is not None):
+                    self._live_audio_sync_dirty = True
+                    self._live_audio_sync_at = time.monotonic()
+                    return
                 same_track = self._live_track_sig is not None and self._live_track_sig[0] == tsig[0]
                 self._sync_audio_for_track(preserve_position=same_track)
                 self._patch_live_transport_overlay(from_worker=from_worker)
@@ -1851,6 +1867,10 @@ class GessoStudioApp:
         elif self.play_mode == "score":
             ssig = self._active_score_live_sig()
             if ssig is not None and ssig != self._live_score_sig:
+                if not from_worker and (active_drag or self._meter_thread is not None):
+                    self._live_audio_sync_dirty = True
+                    self._live_audio_sync_at = time.monotonic()
+                    return
                 same_score = self._live_score_sig is not None and self._live_score_sig[0] == ssig[0]
                 self._sync_audio_for_score(preserve_position=same_score)
                 self._patch_live_transport_overlay(from_worker=from_worker)
@@ -1866,6 +1886,35 @@ class GessoStudioApp:
                     self.audio.seek(0)
                     self._live_realization_sig = rsig
                     self._patch_live_transport_overlay(from_worker=from_worker)
+
+    def flush_live_audio_sync(self, *, force: bool = False) -> bool:
+        """Execute any deferred live Track/Score/WASM audio rebuild off the UI thread once drag settles (`BUG-045`)."""
+        if not self._live_audio_sync_dirty or not self.is_playing or self.audio is None:
+            return False
+        if self._live_audio_sync_in_flight:
+            return False
+        if not force:
+            if self._tr_drag is not None or self._mixer_drag is not None or self._pr_drag is not None or self._score_drag is not None:
+                return False
+            if (time.monotonic() - self._live_audio_sync_at) < 0.06:
+                return False
+        self._live_audio_sync_dirty = False
+        if force or self._meter_thread is None:
+            self._sync_live_audio_if_needed(from_worker=True)
+            return True
+
+        self._live_audio_sync_in_flight = True
+
+        def _worker() -> None:
+            try:
+                self._sync_live_audio_if_needed(from_worker=True)
+            except Exception:
+                pass
+            finally:
+                self._live_audio_sync_in_flight = False
+
+        threading.Thread(target=_worker, name="super-studio-live-sync", daemon=True).start()
+        return True
 
     def _sync_audio_for_melody(self, *, preserve_position: bool = False) -> None:
         if self.audio is None:
@@ -5765,6 +5814,7 @@ class GessoStudioApp:
 
         @nb.on_event("pointer_up")
         def _on_pointer_up(_ctx: Any, _ev: dict[str, Any]) -> None:
+            was_drag = bool(self._tr_drag or self._mixer_drag or self._pr_drag or self._score_drag)
             self._pr_drag = None
             self._pr_hscroll_drag = False
             self._pr_marquee = None
@@ -5777,6 +5827,10 @@ class GessoStudioApp:
             self._tr_vscroll_drag = False
             self._mixer_drag = None
             self._curve_drag = None
+            if was_drag and self._live_audio_sync_dirty:
+                self._live_audio_sync_at = 0.0
+                if self._meter_thread is None:
+                    self.flush_live_audio_sync(force=True)
 
         @nb.on_event("wheel")
         def _on_wheel(ctx: Any, ev: dict[str, Any]) -> None:
@@ -11039,6 +11093,11 @@ class GessoStudioApp:
             if self._fx_pending_edits:
                 try:
                     self.flush_fx_slider_edits()
+                except Exception:
+                    pass
+            if self._live_audio_sync_dirty:
+                try:
+                    self.flush_live_audio_sync()
                 except Exception:
                     pass
             if self._auto_sync_external:

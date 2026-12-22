@@ -172,5 +172,28 @@ def test_bug044_score_auto_length_async_sync_topbar_key_and_mixer_fx_ui(tmp_path
             assert (0, 0) in studio._fx_bar_meta
             assert "btn_fx_scroll_left" in wmap
             assert "btn_fx_scroll_right" in wmap
+
+        # 6. BUG-045: dragging a Track clip while playing defers heavy `_sync_audio_for_track` off-thread until release!
+        r_g = studio.run_command("render.run phrase_piano voice_piano engine=guide_synth")
+        assert r_g.ok
+        rid = str(r_g.data["node"]["id"])
+        assert studio.run_command(f"track.add_clip track_song {rid} beat=0 lane=lane_piano").ok
+        cid = str(g.get("track_song").payload["clips"][-1]["clip_id"])
+        assert studio.run_command("view.focus track_song open_editor=true").ok
+        studio.play_mode = "track"
+        studio.is_playing = True
+        studio._sync_audio_for_track()
+        sig0 = studio._live_track_sig
+
+        studio._tr_drag = {"kind": "clip", "clip_id": cid}
+        for i in range(1, 5):
+            assert studio.run_command(f"track.move_clip track_song clip_id={cid} beat={i * 0.5} lane=lane_piano", toast=False).ok
+        assert studio._live_audio_sync_dirty is True
+        assert studio._live_track_sig == sig0  # deferred while dragging!
+        assert studio.flush_live_audio_sync(force=False) is False  # holds while drag active
+
+        studio._tr_drag = None
+        assert studio.flush_live_audio_sync(force=True) is True
+        assert studio._live_track_sig != sig0
     finally:
         studio.close()

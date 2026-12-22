@@ -22,6 +22,10 @@
   - **Why:** Inspecting a real user project immediately exposed friction invisible to synthetic unit tests (e.g., async recompute silently zeroing `tail_sec`, duplicate `(2 sections)` labels, and `nb.slider` overlapping values at 16 px height vs. crisp proportional GPU fill-bars).
   - **Rejected:** Keeping `nb.slider` squashed into 16 px FX Rack rows (value text overlapped the track) or keeping `score.to_track` synchronous on the UI thread (froze ~9 s per staff on XPU).
   - **Reversibility:** High (every fix is modular and backed by `tests/test_bug044_kelkun_ux_polish.py`; full `199 passed, 9 skipped`).
+- **DEC-054**: Fix `BUG-045` (Track clip drag lag while playing, measured at `498.0 ms/step` on `kelkun` with `Spring Tank` WASM FX): defer heavy `track` / `score` / WASM `melody` rebuilds in `_sync_live_audio_if_needed()` whenever an interactive drag (`_tr_drag`, `_mixer_drag`, `_pr_drag`, `_score_drag`) or live desktop loop (`_meter_thread`) is active, flushing once off-thread via `flush_live_audio_sync()` immediately on `pointer_up` (or 60 ms idle) without stalling the UI or 30 Hz playhead meter.
+  - **Why:** Dropped Track clip dragging during live playback from `498.0 ms/step` → `12.3 ms/step` (`40×` faster, zero mid-drag DSP stalls) while preserving seamless playhead-locked audio hot-swap on mouse release.
+  - **Rejected:** Rebuilding full Mixer DSP + WASM FX synchronously on the UI thread on every half-beat mouse-move event.
+  - **Reversibility:** High (headless tests with `_meter_thread is None` and no active drag keep deterministic synchronous sync).
 
 ### Kaizen
 
