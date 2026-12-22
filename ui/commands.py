@@ -4094,6 +4094,55 @@ class CommandBus:
                 )
             return "Project already up to date", {"changed": False}, False, "project.reload"
 
+        if v in ("project.bundle", "project.freeze"):
+            raw_zip = kw.get("zip")
+            export_zip = False
+            zip_out: str | None = None
+            if raw_zip is not None:
+                s_z = str(raw_zip).strip()
+                if s_z.lower() in ("1", "true", "yes", "on"):
+                    export_zip = True
+                elif s_z.lower() not in ("0", "false", "no", "off", ""):
+                    export_zip = True
+                    zip_out = s_z
+            res = c.command_bundle_project(export_zip=export_zip, zip_path=zip_out)
+            self._call_hook("on_graph_changed")
+            parts: list[str] = []
+            if res["assets_copied"]:
+                parts.append(f"{res['assets_copied']} asset(s)")
+            if res["paths_relativized"]:
+                parts.append(f"{res['paths_relativized']} path(s) portable")
+            if res["wasm_bundled"]:
+                parts.append(f"{len(res['wasm_bundled'])} WASM")
+            if res["wasm_fx_bundled"]:
+                parts.append(f"{len(res['wasm_fx_bundled'])} WASM FX")
+            if res["zip_path"]:
+                parts.append(f"zip={Path(res['zip_path']).name}")
+            if res["warnings"]:
+                parts.append(f"{len(res['warnings'])} warning(s)")
+            summary = ", ".join(parts) if parts else "already self-contained"
+            canon = format_command("project.bundle", zip=zip_out or (True if export_zip else None))
+            return f"Bundled project ({summary})", res, bool(res["paths_relativized"]), canon
+
+        if v == "project.check":
+            rep = c.command_audit_project()
+            if rep["is_self_contained"]:
+                msg = f"Project OK ({rep['schema_version']}, {rep['node_count']} nodes, self-contained)"
+            else:
+                issues: list[str] = []
+                if rep["missing_audio_blobs"]:
+                    issues.append(f"{len(rep['missing_audio_blobs'])} missing audio")
+                if rep["external_reference_paths"]:
+                    issues.append(f"{len(rep['external_reference_paths'])} ext ref(s)")
+                if rep["missing_reference_paths"]:
+                    issues.append(f"{len(rep['missing_reference_paths'])} missing ref(s)")
+                if rep["unbundled_wasm_synths"]:
+                    issues.append(f"{len(rep['unbundled_wasm_synths'])} unbundled WASM")
+                if rep["unbundled_wasm_fx"]:
+                    issues.append(f"{len(rep['unbundled_wasm_fx'])} unbundled FX")
+                msg = f"Project check: {', '.join(issues)} — run `project.bundle`"
+            return msg, rep, False, "project.check"
+
         if v == "history.undo":
             res = c.undo()
             if res["changed"] and self._undo_labels:

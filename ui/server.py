@@ -39,16 +39,20 @@ from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
 from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.protocol import AudioEngine, GuideSynthEngine
 from engine.registry import list_available_adapters
+from engine.bundle import audit_project, bundle_project
 from engine.runner import StudioRunner
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF, StemSynthEngine
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
 from engine.store import AudioBlobStore
 from engine.svs_engine import FinnishSVSEngine, default_svs_search_roots
 from engine.wasm_cartridge import (
+    default_wasm_search_roots,
     discover_cartridges,
     import_sswasm_archive,
     resolve_cartridge,
+    set_project_wasm_search_root,
 )
+from engine.wasm_fx import set_project_wasm_fx_search_dir
 from engine.wasm_synth_engine import WasmSynthEngine
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -385,12 +389,16 @@ class StudioApp:
         self.graph_path = self.project_dir / "studio.json"
         self.blob_store = AudioBlobStore(self.project_dir / "audio")
 
+        # Prioritize project-local bundled WASM synth & FX cartridges (`SPEC-042` / `WRK-034`)
+        set_project_wasm_search_root(self.project_dir / "wasm")
+        set_project_wasm_fx_search_dir(self.project_dir / "wasm_fx")
+
         eng_map: dict[str, AudioEngine] = {
             "guide_synth": GuideSynthEngine(),
             "acestep": AceStepEngine(),
             "finnish_svs": FinnishSVSEngine(),
             "stem_synth": StemSynthEngine(),
-            "wasm_synth": WasmSynthEngine(),
+            "wasm_synth": WasmSynthEngine(search_roots=default_wasm_search_roots()),
         }
         if engines:
             eng_map.update(engines)
@@ -430,6 +438,29 @@ class StudioApp:
         self.graph.save_json(self.graph_path)
         self._save_gen += 1
         self._record_disk_signature()
+
+    def command_audit_project(self) -> dict[str, Any]:
+        """Run a read-only portability & format audit on the active project (`SPEC-042`)."""
+        with self._lock:
+            return audit_project(self.project_dir, self.graph).to_dict()
+
+    def command_bundle_project(
+        self,
+        *,
+        export_zip: bool = False,
+        zip_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Freeze external reference audio clips & used WASM synth/FX cartridges into this project (`SPEC-042`)."""
+        with self._lock:
+            res = bundle_project(
+                self.project_dir,
+                self.graph,
+                export_zip=export_zip,
+                zip_path=zip_path,
+            )
+            self._save_gen += 1
+            self._record_disk_signature()
+            return res.to_dict()
 
     def disk_has_external_change(self) -> bool:
         """Fast `O(1)` lock-free `stat()` check for external `studio.json` edits (`SPEC-030`)."""

@@ -3644,6 +3644,10 @@ class GessoStudioApp:
             self._outliner_scroll = 0
             self._render_studio(ctx)
 
+        @nb.on_click("btn_project_bundle")
+        def _on_project_bundle(ctx: Any) -> None:
+            self.run_command("project.bundle", ctx=ctx)
+
         @nb.on_change("chk_lineage_all")
         def _on_toggle_lineage_all(ctx: Any) -> None:
             self.lineage_show_all = bool(ctx.value("chk_lineage_all"))
@@ -8294,7 +8298,8 @@ class GessoStudioApp:
                     flat_rows.append((title, "", n))
 
         list_y = oy + 84.0
-        list_h = max(60.0, oh - 90.0)
+        footer_h = 28.0
+        list_h = max(60.0, oh - 90.0 - footer_h)
         row_h = 24.0
         max_vis = max(1, int(list_h // row_h))
         max_scroll = max(0, len(flat_rows) - max_vis)
@@ -8395,6 +8400,14 @@ class GessoStudioApp:
             thumb_h = max(22.0, track_h * (max_vis / max(1, len(flat_rows))))
             thumb_y = list_y + 2.0 + (self._outliner_scroll / max(1, max_scroll)) * max(0.0, track_h - thumb_h)
             sc.rounded_rect(track_x, thumb_y, 4.0, thumb_h, corner_radius=2.0, fill=C.from_hex(0x38BDF8))
+
+        # Compact Outliner footer: 1-click self-contained project bundle (`WRK-034` / `SPEC-042`)
+        nb.button(
+            "btn_project_bundle",
+            "⊞ Bundle Project",
+            accent=C.from_hex(0x1E293B),
+            rect=(ox + 6.0, oy + oh - 25.0, ow - 12.0, 20.0),
+        )
 
     # --- Kind-Driven Editor Dispatch (`SPEC-016` §2) ---
 

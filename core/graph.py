@@ -16,7 +16,7 @@ import tempfile
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .errors import (
     CycleError,
@@ -27,6 +27,7 @@ from .errors import (
     MissingNodeError,
     NodeInUseError,
     PayloadValidationError,
+    SchemaVersionError,
 )
 from .hashing import normalize_json_value, sha256_hex
 from .kinds import NodeKindRegistry, default_kind_registry, extract_structural_refs, rewrite_structural_refs
@@ -41,6 +42,62 @@ from .models import (
 )
 
 SCHEMA_VERSION = "super-studio-dag-v1"
+
+MigrationStep = tuple[str, Callable[[dict[str, Any]], dict[str, Any]]]
+
+# Registered pure schema migrations (`from_version -> (to_version, transform_fn)`).
+# Keep every step pure stdlib and deterministic (`G06-core-boundary` clean, `SPEC-042`).
+SCHEMA_MIGRATIONS: dict[str, MigrationStep] = {}
+
+
+def migrate_graph_dict(
+    data: Mapping[str, Any],
+    *,
+    migrations: Mapping[str, MigrationStep] | None = None,
+    target_version: str = SCHEMA_VERSION,
+) -> tuple[dict[str, Any], list[str]]:
+    """Upgrade a serialized `ProvenanceGraph` dictionary to `target_version`.
+
+    - Missing/empty `schema_version` (earliest pre-tag files) is normalized to `super-studio-dag-v1`.
+    - Walks registered `from_ver -> (to_ver, fn)` steps with a cycle guard.
+    - Raises `SchemaVersionError` if an unknown/future version has no migration path.
+    """
+    if not isinstance(data, Mapping):
+        raise SchemaVersionError("Serialized project root must be a JSON object")
+    cur: dict[str, Any] = deepcopy(dict(data))
+    applied: list[str] = []
+    raw_ver = cur.get("schema_version")
+    if raw_ver is None or (isinstance(raw_ver, str) and not raw_ver.strip()):
+        cur_ver = "super-studio-dag-v1"
+        cur["schema_version"] = cur_ver
+        applied.append(f"legacy->{cur_ver}")
+    elif isinstance(raw_ver, str):
+        cur_ver = raw_ver.strip()
+    else:
+        raise SchemaVersionError(f"Invalid `schema_version` type: {type(raw_ver).__name__}")
+
+    reg: Mapping[str, MigrationStep] = SCHEMA_MIGRATIONS if migrations is None else migrations
+    visited: set[str] = {cur_ver}
+    hops = 0
+    while cur_ver != target_version:
+        step = reg.get(cur_ver)
+        if step is None:
+            raise SchemaVersionError(
+                f"Unsupported project schema_version `{cur_ver}` (current: `{target_version}`)"
+            )
+        next_ver, fn = step
+        hops += 1
+        if hops > 32 or next_ver in visited:
+            raise SchemaVersionError(
+                f"Migration cycle detected while upgrading `{cur_ver}` -> `{next_ver}`"
+            )
+        cur = deepcopy(dict(fn(cur)))
+        cur["schema_version"] = next_ver
+        applied.append(f"{cur_ver}->{next_ver}")
+        visited.add(next_ver)
+        cur_ver = next_ver
+
+    return cur, applied
 
 
 @dataclass(frozen=True)
@@ -88,6 +145,7 @@ class ProvenanceGraph:
     def __init__(self, registry: NodeKindRegistry | None = None) -> None:
         self._registry: NodeKindRegistry = registry if registry is not None else default_kind_registry()
         self._nodes: dict[str, Node] = {}
+        self._migration_history: tuple[str, ...] = ()
         self._tags: dict[str, str] = {}
         self._counter: int = 0
         self._version: int = 0
@@ -1533,16 +1591,24 @@ class ProvenanceGraph:
             "nodes": [node.to_dict() for node in self._nodes.values()],
         }
 
+    @property
+    def migration_history(self) -> tuple[str, ...]:
+        """Migration steps applied when loading this graph (empty for native current-schema files)."""
+        return self._migration_history
+
     @classmethod
     def from_dict(
         cls,
         data: Mapping[str, Any],
         *,
         registry: NodeKindRegistry | None = None,
+        migrations: Mapping[str, MigrationStep] | None = None,
     ) -> "ProvenanceGraph":
+        migrated, applied = migrate_graph_dict(data, migrations=migrations)
         graph = cls(registry=registry)
-        graph._counter = int(data.get("counter", 0))
-        raw_nodes = data.get("nodes") or []
+        graph._migration_history = tuple(applied)
+        graph._counter = int(migrated.get("counter", 0))
+        raw_nodes = migrated.get("nodes") or []
         for raw in raw_nodes:
             node = Node.from_dict(raw)
             norm_payload = graph._registry.validate_and_normalize(node.kind, node.payload)
@@ -1560,7 +1626,7 @@ class ProvenanceGraph:
                 metadata=deepcopy(node.metadata),
             )
         graph.validate_acyclic()
-        raw_tags = data.get("tags") or {}
+        raw_tags = migrated.get("tags") or {}
         if not isinstance(raw_tags, Mapping):
             raise ValueError("Serialized `tags` must be a mapping")
         for tag_name, target_id in raw_tags.items():
@@ -1598,6 +1664,7 @@ class ProvenanceGraph:
         path: Path | str,
         *,
         registry: NodeKindRegistry | None = None,
+        migrations: Mapping[str, MigrationStep] | None = None,
     ) -> "ProvenanceGraph":
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls.from_dict(raw, registry=registry)
+        return cls.from_dict(raw, registry=registry, migrations=migrations)

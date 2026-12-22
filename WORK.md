@@ -4,13 +4,9 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — ready to promote `WRK-034`, `WRK-029`, or a Modal training card.)*
+*(Queue open — ready to promote `WRK-029`, `WRK-050`, or a Modal training card.)*
 
 ## Next (Ordered Roadmap)
-
-### WRK-034: Project Format Compatibility, Golden Fixtures & Self-Contained Project Bundle
-- **Because:** Real music projects (`test2`, `winter_album/*`, `skies`, etc.) now live in Super Studio's `studio.json` + `audio/` format and must keep opening cleanly across future code, schema, voice-library, and WASM cartridge updates.
-- **Postcondition:** Frozen `v1` golden project fixtures under `tests/fixtures/projects/` verified on every `pytest` run, pure `schema_version` migration hook inside `ProvenanceGraph.load_json()`, and a self-contained project bundle/freeze command copying external `reference_audio_path` clips and used `.sswasm.zip` WASM cartridges into `project/{assets,wasm}/` with relative paths, passing `pytest` + `tools/gate.py` 7/7 green.
 
 ### WRK-029: Live MIDI Controller Input & Recording into Canonical `phrase` Nodes
 - **Because:** Entering expressive melodies, chords, and drum grooves by mouse click alone is slower than playing a physical MIDI keyboard/pad controller, and live MIDI capture also establishes the input pipeline for `WRK-012` (Streaming MIDI-to-Score Partituuri Transcriber).
@@ -38,6 +34,11 @@
 - **Postcondition:** Optional standalone `super-studio-plugin-host` subprocess (CLAP primary MIT C-ABI + LV2/VST3 behind `super-studio-plugin-worker/v1` NDJSON protocol) wired as `engine_id="plugin_synth"` on `voice` nodes and `type="plugin_fx"` in `fx_chain` with automatic latency trimming, tail capture, content-addressed `state_sha256` blobs, native Gesso parameter bars + optional separate-window `↗ Native UI`, graceful cached-take playback on plugin-free machines, and crash-isolated watchdog recovery — with zero in-process plugin dependencies in Super Studio core.
 
 ## Done
+
+### WRK-034: Project Format Compatibility, Golden Fixtures & Self-Contained Project Bundle (`SPEC-042`)
+- **Because:** Real music projects (`winter_album/*`, `boogie_woogie`, `kesy_kissa`, `kelkun_full`, `musiikki_elaa`, `kokeilu3_kaleidoskooppi`, `skies_symphonic`, `test`, `test2`) live in `studio.json` + `audio/` and must keep opening cleanly and portably across future schema, voice-library, and WASM cartridge updates.
+- **Spec:** `specs/042-project-format-compatibility-and-bundle.md`
+- **Postcondition:** Shipped pure zero-dep `SchemaVersionError`, `SCHEMA_MIGRATIONS`, `migrate_graph_dict()`, and `ProvenanceGraph.migration_history` inside `core/{errors,graph}.py` (`G06` clean); froze 3 canonical `v1` golden project fixtures under `tests/fixtures/projects/` (`v1_classic_vocal_mix`, `v1_score_and_lab`, `v1_wasm_and_fx`) with pinned `expected_hashes.json` verifying zero `content_hash` drift on every `pytest` run; wired project-relative `reference_audio_path` + moved-folder fallback in `engine/runner.py` and project-local `project/{wasm,wasm_fx}/` search precedence in `engine/{wasm_cartridge,wasm_fx}.py` & `ui/server.py`; shipped idempotent `audit_project()` / `bundle_project()` in `engine/bundle.py` (copying external voice refs into `assets/`, used WASM synth & FX cartridges into `wasm/` & `wasm_fx/`, writing `bundle_manifest.json`, and optional portable `.zip` export), `project.bundle` (`project.freeze`) & `project.check` in `ui/commands.py`, standalone `tools/bundle_project.py` (`--check`, `--check-all`, `--zip`), and the 1-click `⊞ Bundle Project` DAG Outliner footer button in `ui/gesso_app.py`; verified by `tests/test_project_compat_and_bundle.py` (4 passed), visual PNG `/tmp/wrk034_outliner_bundle.png`, `--check-all` across all 21 real projects (`ALL LOADED OK`, 0 missing blobs), full `pytest -q tests`, and `tools/gate.py` 7/7 + `--self-test` green.
 
 ### WRK-049: Track Timeline Loop Selection & Searchable/Filterable DAG Outliner
 - **Because:** Composing multi-section 40+ bar songs (`musiikki_elaa`, `boogie_woogie`, `kesy_kissa`) exposed two daily workflow bottlenecks: (1) auditioning a specific 4–8 bar section on the Track Timeline had no loop selection range, forcing repeated full-song playback or manual seeks; and (2) once a project accumulates 15–30+ takes and phrases, finding a newly rendered take to drop onto a Track via the Left DAG Outliner required tedious scrolling through an unsorted flat list.

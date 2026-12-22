@@ -1478,10 +1478,25 @@ class StudioRunner:
         if timbre_sha and self.blob_store.has(timbre_sha):
             return self.blob_store.path_for(timbre_sha)
         ref_raw = str(voice.payload.get("reference_audio_path") or "").strip()
+        if not ref_raw:
+            dp = voice.payload.get("default_params")
+            if isinstance(dp, Mapping):
+                ref_raw = str(dp.get("reference_audio_path") or "").strip()
         if ref_raw:
+            project_dir = self.blob_store.root.parent
             p = Path(ref_raw).expanduser()
+            # 1. Portable project-relative paths (`assets/...`, `audio/...`) resolve against `project_dir` FIRST (`SPEC-042`)
+            if not p.is_absolute():
+                cand = (project_dir / p).resolve()
+                if cand.is_file():
+                    return cand
             if p.is_file():
                 return p.resolve()
+            # 2. Moved-project fallback: check `project_dir/{assets,audio}/<basename>` if old absolute path moved machines
+            for sub in ("assets", "audio"):
+                fb = (project_dir / sub / p.name).resolve()
+                if fb.is_file():
+                    return fb
         return None
 
     def find_anchored_realization(

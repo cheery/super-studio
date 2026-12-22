@@ -144,8 +144,9 @@ def test_wrk020_outliner_rail_local_lineage_and_bug022_textarea_right_click(tmp_
     with GessoStudioApp(tmp_path / "proj_wrk020", enable_audio=False) as studio:
         gesso = studio.gesso
         with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
-            # 1. Starts Revolver-First with Outliner Rail open; click `Hiljainen Huone (Vocal)` row in Outliner (row 2 -> y = 120 + 2*24 + 10 = 178)
-            ui.click(110.0, 178.0)
+            # 1. Starts Revolver-First with Outliner Rail open; click `Hiljainen Huone (Vocal)` row in Outliner
+            #    (list_y = 84 + 84 = 168 after WRK-049 search+filter bar; row 0 = section header, row 1 = phrase_vocal -> y = 204)
+            ui.click(110.0, 204.0)
             assert studio.focal_node_id == "phrase_vocal"
 
             # 2. BUG-022 regression: right-click directly INSIDE the Lyrics `TextArea` (right dock) -> opens NodeContextMenu on lyrics `text` node!

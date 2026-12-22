@@ -262,9 +262,27 @@ def load_fx_cartridge(path: Path | str) -> WasmFxCartridge:
     )
 
 
+_PROJECT_WASM_FX_DIR: Path | None = None
+
+
+def set_project_wasm_fx_search_dir(root: Path | str | None) -> None:
+    """Pin an optional project-local `project/wasm_fx/` directory ahead of global FX dirs (`SPEC-042`)."""
+    global _PROJECT_WASM_FX_DIR
+    _PROJECT_WASM_FX_DIR = Path(root).expanduser().resolve() if root is not None else None
+
+
+def default_wasm_fx_search_dirs() -> list[Path]:
+    """Return ordered FX search directories with optional project-local `wasm_fx/` first."""
+    dirs: list[Path] = []
+    if _PROJECT_WASM_FX_DIR is not None:
+        dirs.append(_PROJECT_WASM_FX_DIR)
+    dirs.extend(DEFAULT_WASM_FX_DIRS)
+    return dirs
+
+
 def discover_fx_cartridges(search_dirs: Sequence[Path | str] | None = None) -> list[WasmFxCartridge]:
     """Scan configured FX cartridge directories and return validated `WasmFxCartridge`s sorted by ID."""
-    dirs = [Path(d).expanduser() for d in (search_dirs if search_dirs is not None else DEFAULT_WASM_FX_DIRS)]
+    dirs = [Path(d).expanduser() for d in (search_dirs if search_dirs is not None else default_wasm_fx_search_dirs())]
     by_id: dict[str, WasmFxCartridge] = {}
     for root in dirs:
         if not root.is_dir():

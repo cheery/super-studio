@@ -47,3 +47,7 @@ class EmptyLyricsError(PayloadValidationError):
 
 class OverlappingAutomationError(PayloadValidationError):
     """Raised when two automation curves on the same track overlap for the same `(channel, param)`."""
+
+
+class SchemaVersionError(CoreError):
+    """Raised when loading a serialized graph with an unsupported or unmigratable `schema_version`."""

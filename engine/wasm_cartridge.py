@@ -271,13 +271,26 @@ def validate_wasm_imports(
 # ---------------------------------------------------------------------------
 
 
+_PROJECT_WASM_ROOT: Path | None = None
+
+
+def set_project_wasm_search_root(root: Path | str | None) -> None:
+    """Pin an optional project-local `project/wasm/` directory ahead of global WASM cartridge roots (`SPEC-042`)."""
+    global _PROJECT_WASM_ROOT
+    _PROJECT_WASM_ROOT = Path(root).expanduser().resolve() if root is not None else None
+
+
 def default_wasm_search_roots() -> list[Path]:
-    """Default search roots for WASM cartridges: `<repo>/models/wasm/` and `~/super-studio-models/wasm/`."""
+    """Default search roots for WASM cartridges: optional project-local `wasm/`, `<repo>/models/wasm/`, and `~/super-studio-models/wasm/`."""
     repo_root = Path(__file__).resolve().parent.parent
-    return [
+    roots: list[Path] = []
+    if _PROJECT_WASM_ROOT is not None:
+        roots.append(_PROJECT_WASM_ROOT)
+    roots.extend([
         repo_root / "models" / "wasm",
         Path.home() / "super-studio-models" / "wasm",
-    ]
+    ])
+    return roots
 
 
 def _sha256_bytes(data: bytes) -> str:

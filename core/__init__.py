@@ -13,9 +13,17 @@ from .errors import (
     NodeInUseError,
     OverlappingAutomationError,
     PayloadValidationError,
+    SchemaVersionError,
     UnknownNodeKindError,
 )
-from .graph import ExternalSyncDiff, ProvenanceGraph, SCHEMA_VERSION
+from .graph import (
+    ExternalSyncDiff,
+    MigrationStep,
+    ProvenanceGraph,
+    SCHEMA_MIGRATIONS,
+    SCHEMA_VERSION,
+    migrate_graph_dict,
+)
 from .hashing import canonical_decimal_str, canonical_json, sha256_hex
 from .kinds import (
     KindSpec,
@@ -147,7 +155,11 @@ __all__ = [
     "OverlappingAutomationError",
     "PayloadValidationError",
     "ProvenanceGraph",
+    "SCHEMA_MIGRATIONS",
     "SCHEMA_VERSION",
+    "SchemaVersionError",
+    "MigrationStep",
+    "migrate_graph_dict",
     "TIME_SIG_PRESETS",
     "ThawOrigin",
     "UnknownNodeKindError",

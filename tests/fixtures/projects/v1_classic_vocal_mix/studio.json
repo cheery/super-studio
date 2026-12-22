@@ -1,0 +1,862 @@
+{
+  "schema_version": "super-studio-dag-v1",
+  "counter": 20,
+  "tags": {
+    "project.bpm": "bpm",
+    "project.key": "key",
+    "project.master": "mix_master"
+  },
+  "nodes": [
+    {
+      "id": "bpm",
+      "kind": "decimal",
+      "payload": {
+        "value": "120",
+        "unit": "bpm"
+      },
+      "content_hash": "f30c3570e9d722ed4724522a38e600aac70d745bedd688d26ec5e637cd303184",
+      "origin": null,
+      "name": "Tempo (BPM)",
+      "label": "Tempo (BPM)",
+      "metadata": {}
+    },
+    {
+      "id": "key",
+      "kind": "text",
+      "payload": {
+        "value": "C major",
+        "language": "",
+        "role": "key"
+      },
+      "content_hash": "a2726cda644054b810348f183d1e9757a961b9aa2835374d90247b4e72bb1585",
+      "origin": null,
+      "name": "Song Key",
+      "label": "Song Key",
+      "metadata": {}
+    },
+    {
+      "id": "phrase_piano",
+      "kind": "phrase",
+      "payload": {
+        "name": "Evening Piano Motif",
+        "length_bars": "4",
+        "notes": [
+          {
+            "start_beat": "0",
+            "dur_beats": "1",
+            "pitch": 67,
+            "velocity": 92
+          },
+          {
+            "start_beat": "1",
+            "dur_beats": "1",
+            "pitch": 65,
+            "velocity": 88
+          },
+          {
+            "start_beat": "2",
+            "dur_beats": "1",
+            "pitch": 64,
+            "velocity": 90
+          },
+          {
+            "start_beat": "3",
+            "dur_beats": "1",
+            "pitch": 67,
+            "velocity": 94
+          },
+          {
+            "start_beat": "4",
+            "dur_beats": "1",
+            "pitch": 60,
+            "velocity": 96
+          },
+          {
+            "start_beat": "5",
+            "dur_beats": "1",
+            "pitch": 62,
+            "velocity": 90
+          },
+          {
+            "start_beat": "6",
+            "dur_beats": "2",
+            "pitch": 64,
+            "velocity": 92
+          },
+          {
+            "start_beat": "8",
+            "dur_beats": "1",
+            "pitch": 65,
+            "velocity": 90
+          },
+          {
+            "start_beat": "9",
+            "dur_beats": "1",
+            "pitch": 64,
+            "velocity": 88
+          },
+          {
+            "start_beat": "10",
+            "dur_beats": "1",
+            "pitch": 62,
+            "velocity": 86
+          },
+          {
+            "start_beat": "11",
+            "dur_beats": "1",
+            "pitch": 65,
+            "velocity": 92
+          },
+          {
+            "start_beat": "12",
+            "dur_beats": "1",
+            "pitch": 59,
+            "velocity": 88
+          },
+          {
+            "start_beat": "13",
+            "dur_beats": "1",
+            "pitch": 60,
+            "velocity": 94
+          },
+          {
+            "start_beat": "14",
+            "dur_beats": "2",
+            "pitch": 62,
+            "velocity": 90
+          }
+        ],
+        "lyrics_text": "",
+        "language": "fi"
+      },
+      "content_hash": "1fc9e46df047b9ad894403d1eea8dd7c842b9b5b807b6252f89235b6bcee72bb",
+      "origin": null,
+      "name": "Evening Piano Motif",
+      "label": "Evening Piano Motif",
+      "metadata": {}
+    },
+    {
+      "id": "text_0001",
+      "kind": "text",
+      "payload": {
+        "value": "Musiikki elaa hengittaa",
+        "language": "fi",
+        "role": "lyrics"
+      },
+      "content_hash": "8baf98d29a1b1895aebc5af80636bd100bd13a510a62cf056901cf67f43989e9",
+      "origin": null,
+      "name": "",
+      "label": "Vocal Lyrics",
+      "metadata": {}
+    },
+    {
+      "id": "phrase_vocal",
+      "kind": "phrase",
+      "payload": {
+        "name": "Hiljainen Huone (Vocal)",
+        "length_bars": "4",
+        "notes": [
+          {
+            "start_beat": "0",
+            "dur_beats": "1",
+            "pitch": 67,
+            "velocity": 96,
+            "syllable": "Hil"
+          },
+          {
+            "start_beat": "1",
+            "dur_beats": "1",
+            "pitch": 65,
+            "velocity": 94,
+            "syllable": "jai"
+          },
+          {
+            "start_beat": "2",
+            "dur_beats": "2",
+            "pitch": 64,
+            "velocity": 96,
+            "syllable": "nen"
+          },
+          {
+            "start_beat": "4",
+            "dur_beats": "2",
+            "pitch": 60,
+            "velocity": 98,
+            "syllable": "huo"
+          },
+          {
+            "start_beat": "6",
+            "dur_beats": "2",
+            "pitch": 62,
+            "velocity": 92,
+            "syllable": "ne"
+          },
+          {
+            "start_beat": "8",
+            "dur_beats": "1",
+            "pitch": 65,
+            "velocity": 94,
+            "syllable": "il"
+          },
+          {
+            "start_beat": "9",
+            "dur_beats": "1",
+            "pitch": 64,
+            "velocity": 92,
+            "syllable": "ta"
+          },
+          {
+            "start_beat": "10",
+            "dur_beats": "2",
+            "pitch": 62,
+            "velocity": 94,
+            "syllable": "kuu"
+          },
+          {
+            "start_beat": "12",
+            "dur_beats": "2",
+            "pitch": 60,
+            "velocity": 96,
+            "syllable": "le"
+          },
+          {
+            "start_beat": "14",
+            "dur_beats": "2",
+            "pitch": 64,
+            "velocity": 92,
+            "syllable": "e"
+          }
+        ],
+        "lyrics_text": "",
+        "language": "fi",
+        "lyrics_node_id": "text_0001"
+      },
+      "content_hash": "a247a020136607535a823dc8e5259ff92037f79d5468867a92ab95bfd9ae9f05",
+      "origin": null,
+      "name": "Hiljainen Huone (Vocal)",
+      "label": "Hiljainen Huone (Vocal)",
+      "metadata": {}
+    },
+    {
+      "id": "text_0002",
+      "kind": "text",
+      "payload": {
+        "value": "solo acoustic grand piano, rich natural piano tone, clean studio recording, single instrument only",
+        "language": "en",
+        "role": "caption"
+      },
+      "content_hash": "df5fefdd2a0f783c0861d7f42a09bb26d0e8f017937819535a5f858ab6786c07",
+      "origin": null,
+      "name": "",
+      "label": "Acoustic Piano Caption",
+      "metadata": {}
+    },
+    {
+      "id": "voice_piano",
+      "kind": "voice",
+      "payload": {
+        "name": "Grand Piano (Stem Synth)",
+        "role": "instrument",
+        "caption": "",
+        "engine_id": "stem_synth",
+        "model_ref": "stem_synth_v1",
+        "default_params": {
+          "instrument": "piano"
+        },
+        "caption_node_id": "text_0002"
+      },
+      "content_hash": "4b2db8777561e0566ea85be7689a70bed72b0ff65dbd4f407d04e4192d43a1ec",
+      "origin": null,
+      "name": "Grand Piano (Stem Synth)",
+      "label": "Grand Piano (Stem Synth)",
+      "metadata": {}
+    },
+    {
+      "id": "text_0003",
+      "kind": "text",
+      "payload": {
+        "value": "clear wistful Finnish female indie vocal, intimate close mic, dry studio",
+        "language": "en",
+        "role": "caption"
+      },
+      "content_hash": "7c35f0372c33fb62dc536dfb8d9879db8b5fae5dfc72c9b79783ae1ad126be66",
+      "origin": null,
+      "name": "",
+      "label": "Finnish Vocal Caption",
+      "metadata": {}
+    },
+    {
+      "id": "voice_vocal",
+      "kind": "voice",
+      "payload": {
+        "name": "Finnish Vocal (SVS 2.0)",
+        "role": "vocal",
+        "caption": "",
+        "engine_id": "finnish_svs",
+        "model_ref": "finnish_svs_v2",
+        "default_params": {},
+        "reference_audio_path": "assets/sample_ref.wav",
+        "caption_node_id": "text_0003"
+      },
+      "content_hash": "ad46a39655507098cb77f72a4ffe844d847a83163b295e664c60d7a223899624",
+      "origin": null,
+      "name": "Finnish Vocal (SVS 2.0)",
+      "label": "Finnish Vocal (SVS 2.0)",
+      "metadata": {}
+    },
+    {
+      "id": "track_song",
+      "kind": "track",
+      "payload": {
+        "name": "Main Arrangement",
+        "length_bars": "8",
+        "clips": [
+          {
+            "clip_id": "clip_1_0019",
+            "source_node_id": "realization_0019",
+            "realization_id": "realization_0019",
+            "lane_id": "lane_piano",
+            "channel": "piano",
+            "start_beat": "0",
+            "gain_db": "0",
+            "trim_start_sec": "0",
+            "label": ""
+          }
+        ],
+        "lanes": [
+          {
+            "lane_id": "lane_piano",
+            "label": "Piano",
+            "default_channel": "piano"
+          },
+          {
+            "lane_id": "lane_vocal",
+            "label": "Lead Vocal",
+            "default_channel": "lead_vocal"
+          },
+          {
+            "lane_id": "lane_auto",
+            "label": "Automation",
+            "default_channel": "master"
+          }
+        ],
+        "automations": [
+          {
+            "auto_id": "auto_1_0020",
+            "curve_node_id": "curve_0020",
+            "lane_id": "lane_piano",
+            "channel": "master",
+            "param": "gain_db",
+            "start_beat": "4",
+            "duration_beats": "4",
+            "label": "master · Fade Out"
+          }
+        ]
+      },
+      "content_hash": "15c5bdb352b5f7724954da0f345e359b3ae83bcc53e60d7cc22da9d6ca1ad8a2",
+      "origin": null,
+      "name": "Main Arrangement",
+      "label": "Track: Main Arrangement",
+      "metadata": {
+        "active": true
+      }
+    },
+    {
+      "id": "track_piano",
+      "kind": "track",
+      "payload": {
+        "name": "Piano Track",
+        "length_bars": "8",
+        "clips": [],
+        "lanes": [
+          {
+            "lane_id": "lane_piano",
+            "label": "Piano",
+            "default_channel": "piano"
+          }
+        ]
+      },
+      "content_hash": "7108386da5c0c60e0d54873d8b0a93c27a8add101f3e926b5bfe0383ea604d24",
+      "origin": null,
+      "name": "Piano Track",
+      "label": "Track: Piano",
+      "metadata": {}
+    },
+    {
+      "id": "track_vocal",
+      "kind": "track",
+      "payload": {
+        "name": "Lead Vocal Track",
+        "length_bars": "8",
+        "clips": [],
+        "lanes": [
+          {
+            "lane_id": "lane_vocal",
+            "label": "Lead Vocal",
+            "default_channel": "lead_vocal"
+          }
+        ]
+      },
+      "content_hash": "085fa5d0de5a82002d8e263b74d1275f35c717fdd578626e7192e11a9e94fe9e",
+      "origin": null,
+      "name": "Lead Vocal Track",
+      "label": "Track: Lead Vocal",
+      "metadata": {}
+    },
+    {
+      "id": "fx_chain_0004",
+      "kind": "fx_chain",
+      "payload": {
+        "modules": [
+          {
+            "enabled": true,
+            "freq_hz": 180,
+            "type": "hpf"
+          },
+          {
+            "decay_sec": 1.8,
+            "enabled": true,
+            "type": "room",
+            "wet": 1.0
+          }
+        ],
+        "preset": "studio_room_send"
+      },
+      "content_hash": "4e0225d6d99a1572b7cbae669b431ad8da6fbb5a07da3f9af4bfa31722607d08",
+      "origin": null,
+      "name": "Studio Room FX",
+      "label": "Studio Room FX",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0005",
+      "kind": "decimal",
+      "payload": {
+        "value": "-2",
+        "unit": "dB"
+      },
+      "content_hash": "0e9c39eaa861b86d722fe65793ad2ae4c10897c9b03b1a46430074274c5d0537",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0006",
+      "kind": "decimal",
+      "payload": {
+        "value": "0",
+        "unit": "pan"
+      },
+      "content_hash": "36b4e2d29e810b7a94f7d3733cd88086c398c8c17cda012dec6e28d0a163ddb9",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "ch_room",
+      "kind": "mix_channel",
+      "payload": {
+        "name": "Studio Room",
+        "channel_key": "studio_room",
+        "gain_db": "0",
+        "pan": "0",
+        "mute": false,
+        "solo": false,
+        "fx": [],
+        "sends": [],
+        "placements": [],
+        "gain_node_id": "decimal_0005",
+        "pan_node_id": "decimal_0006",
+        "fx_chain_node_id": "fx_chain_0004"
+      },
+      "content_hash": "a46d837ad914c7741ed6838acfc9d86dfe5a3afce0138be9375cec65e0e991e1",
+      "origin": null,
+      "name": "Studio Room (Send)",
+      "label": "Studio Room",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0007",
+      "kind": "decimal",
+      "payload": {
+        "value": "-1.5",
+        "unit": "dB"
+      },
+      "content_hash": "b62d333f83473356262268f893113d2bba5916289ddfd1bfb26ea55f72852b76",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0008",
+      "kind": "decimal",
+      "payload": {
+        "value": "-0.15",
+        "unit": "pan"
+      },
+      "content_hash": "8cbe2a3141b751f266b56ec6d6a5a1c45adab8eebb7c746033a5ecd96df1310b",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "fx_chain_0009",
+      "kind": "fx_chain",
+      "payload": {
+        "modules": [
+          {
+            "enabled": true,
+            "freq_hz": 65,
+            "type": "hpf"
+          },
+          {
+            "enabled": true,
+            "high_db": 0.5,
+            "low_db": 1.0,
+            "mid_db": -0.5,
+            "type": "eq3"
+          },
+          {
+            "amount": 0.15,
+            "enabled": true,
+            "type": "drive"
+          }
+        ],
+        "preset": "warm_piano"
+      },
+      "content_hash": "4818448197a6af6ea37669b091ee968b77594b6d232f634a2f48cff8a9256548",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0010",
+      "kind": "decimal",
+      "payload": {
+        "value": "0.15",
+        "unit": "send"
+      },
+      "content_hash": "f32709140b8e27d70be42885ef8d43bbe4c592cc8cdfb1b351058e3b070f3eeb",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "ch_piano",
+      "kind": "mix_channel",
+      "payload": {
+        "name": "Piano",
+        "channel_key": "piano",
+        "gain_db": "-1.5",
+        "pan": "-0.15",
+        "mute": false,
+        "solo": false,
+        "fx": [],
+        "sends": [
+          {
+            "send_id": "s_room",
+            "target_channel_id": "ch_room",
+            "pre_fader": false,
+            "level_node_id": "decimal_0010"
+          }
+        ],
+        "placements": [],
+        "gain_node_id": "decimal_0007",
+        "pan_node_id": "decimal_0008",
+        "fx_chain_node_id": "fx_chain_0009"
+      },
+      "content_hash": "6e3ae39dec3b1f77ae381bba45298836a0bf2aaf0317d9b5c26f25381c33338c",
+      "origin": null,
+      "name": "Mix: Piano",
+      "label": "Mix: Piano",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0011",
+      "kind": "decimal",
+      "payload": {
+        "value": "0",
+        "unit": "dB"
+      },
+      "content_hash": "ae41f927ce9d039bf930a4a2ec772e0a4ec9ac1f9b8c88cf3c535096a553e316",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0012",
+      "kind": "decimal",
+      "payload": {
+        "value": "0",
+        "unit": "pan"
+      },
+      "content_hash": "36b4e2d29e810b7a94f7d3733cd88086c398c8c17cda012dec6e28d0a163ddb9",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "fx_chain_0013",
+      "kind": "fx_chain",
+      "payload": {
+        "modules": [
+          {
+            "enabled": true,
+            "freq_hz": 100,
+            "type": "hpf"
+          },
+          {
+            "enabled": true,
+            "high_db": 2.0,
+            "low_db": -1.0,
+            "mid_db": 1.5,
+            "type": "eq3"
+          },
+          {
+            "attack_ms": 10.0,
+            "enabled": true,
+            "ratio": 3.5,
+            "release_ms": 120.0,
+            "threshold_db": -16.0,
+            "type": "comp"
+          }
+        ],
+        "preset": "finnish_vocal"
+      },
+      "content_hash": "1c3c7ceee1f35d7df73755524fa64a0b5a8d993f1168cafd07ba18119be226e3",
+      "origin": null,
+      "name": "Suomen Laulu FX",
+      "label": "Suomen Laulu FX",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0014",
+      "kind": "decimal",
+      "payload": {
+        "value": "0.22",
+        "unit": "send"
+      },
+      "content_hash": "ec1624472f7765251eeac69c8cc96336ea5575a28a177795e0d6fc17e5235e7b",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "ch_vocal",
+      "kind": "mix_channel",
+      "payload": {
+        "name": "Lead Vocal",
+        "channel_key": "lead_vocal",
+        "gain_db": "0",
+        "pan": "0",
+        "mute": false,
+        "solo": false,
+        "fx": [],
+        "sends": [
+          {
+            "send_id": "s_room",
+            "target_channel_id": "ch_room",
+            "pre_fader": false,
+            "level_node_id": "decimal_0014"
+          }
+        ],
+        "placements": [],
+        "gain_node_id": "decimal_0011",
+        "pan_node_id": "decimal_0012",
+        "fx_chain_node_id": "fx_chain_0013"
+      },
+      "content_hash": "79224abc5b33528277ef68061cd77e4bfa870644b4e36edf24a7bfad312a1446",
+      "origin": null,
+      "name": "Mix: Lead Vocal",
+      "label": "Mix: Lead Vocal",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0015",
+      "kind": "decimal",
+      "payload": {
+        "value": "0",
+        "unit": "dB"
+      },
+      "content_hash": "ae41f927ce9d039bf930a4a2ec772e0a4ec9ac1f9b8c88cf3c535096a553e316",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0016",
+      "kind": "decimal",
+      "payload": {
+        "value": "-14",
+        "unit": "LUFS"
+      },
+      "content_hash": "5322b1dfb81da20f8a361e3d60ae56287b2ea0428d0913b6f0076d7df955d262",
+      "origin": null,
+      "name": "",
+      "label": "",
+      "metadata": {}
+    },
+    {
+      "id": "fx_chain_0017",
+      "kind": "fx_chain",
+      "payload": {
+        "modules": [
+          {
+            "enabled": true,
+            "freq_hz": 28,
+            "type": "hpf"
+          },
+          {
+            "attack_ms": 20.0,
+            "enabled": true,
+            "ratio": 2.0,
+            "release_ms": 180.0,
+            "threshold_db": -12.0,
+            "type": "comp"
+          },
+          {
+            "ceiling_db": -1.0,
+            "enabled": true,
+            "type": "limiter"
+          }
+        ],
+        "preset": "master"
+      },
+      "content_hash": "9e7f190ad7ba2e0e8d43a7a3b7f3b0623acebcab03200c2a1c42c55fb716ab1c",
+      "origin": null,
+      "name": "Master Bus FX",
+      "label": "Master Bus FX",
+      "metadata": {}
+    },
+    {
+      "id": "mix_master",
+      "kind": "mix_board",
+      "payload": {
+        "name": "Master Mix",
+        "channel_ids": [
+          "ch_piano",
+          "ch_vocal",
+          "ch_room"
+        ],
+        "gain_db": "0",
+        "pan": "0",
+        "mute": false,
+        "solo": false,
+        "target_lufs": "-14",
+        "sends": [],
+        "gain_node_id": "decimal_0015",
+        "target_lufs_node_id": "decimal_0016",
+        "fx_chain_node_id": "fx_chain_0017"
+      },
+      "content_hash": "485e34188162df1bed2d802417f0860134731de74eb6d182be68f09edc89e4c0",
+      "origin": null,
+      "name": "Master Mix",
+      "label": "Master Mix",
+      "metadata": {}
+    },
+    {
+      "id": "decimal_0018",
+      "kind": "decimal",
+      "payload": {
+        "value": "42",
+        "unit": "seed"
+      },
+      "content_hash": "436a70c29567ae6cc7d4f3fb8a804eb20f96c1f1fd25ef09084306bd41fc1eed",
+      "origin": null,
+      "name": "",
+      "label": "Seed (42)",
+      "metadata": {}
+    },
+    {
+      "id": "realization_0019",
+      "kind": "realization",
+      "payload": {
+        "audio_sha256": "eb9c3db7214a1d7e17eae82c8db80dee7553cc04bc6b391c5e31f64eb3a4a4b2",
+        "sample_rate": 48000,
+        "duration_sec": "8",
+        "lead_in_sec": "0",
+        "core_duration_sec": "8",
+        "tail_sec": "0",
+        "section_name": "",
+        "metrics": {
+          "engine_id": "guide_synth",
+          "model_ref": "neutral_4harmonic_guide",
+          "notes_count": 14,
+          "warnings": []
+        }
+      },
+      "content_hash": "e458e4f77860df1adcf1779972ebea68dd6409fe924b997c1f341d09d4c719c4",
+      "origin": {
+        "type": "derivation",
+        "command": "audio.render.guide_synth",
+        "inputs": {
+          "bpm": [
+            "bpm"
+          ],
+          "key": [
+            "key"
+          ],
+          "phrase": [
+            "phrase_piano"
+          ],
+          "seed": [
+            "decimal_0018"
+          ],
+          "voice": [
+            "voice_piano"
+          ]
+        },
+        "output_key": "audio",
+        "params": {
+          "params": {
+            "instrument": "piano"
+          },
+          "sample_rate": 48000,
+          "section_name": ""
+        },
+        "recipe_hash": "4d8d0fdd3ef6b7e35693476e1d225224cb15700c3156f6b0083e5c0b6bfbd463",
+        "invocation_hash": "ffea571d3b371511ae2d685cd3c1e76ad69c97cb5aeb9a56b7f1c4fb2bd2462e"
+      },
+      "name": "",
+      "label": "Grand Piano (Stem Synth) (Evening Piano Motif)",
+      "metadata": {
+        "engine_override": true
+      }
+    },
+    {
+      "id": "curve_0020",
+      "kind": "curve",
+      "payload": {
+        "target_param": "gain_db",
+        "unit": "dB",
+        "points": [
+          {
+            "beat": "0",
+            "value": "0",
+            "interp": "linear"
+          },
+          {
+            "beat": "4",
+            "value": "-18",
+            "interp": "linear"
+          }
+        ]
+      },
+      "content_hash": "28d1a5bdc68ad6a13e4e72fa4d43346c81d53d95ddb332fa203f8f327266b5ea",
+      "origin": null,
+      "name": "",
+      "label": "master · Fade Out",
+      "metadata": {}
+    }
+  ]
+}
