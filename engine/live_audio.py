@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import wave
 from typing import Any, Sequence
 
 import numpy as np
@@ -92,6 +93,13 @@ class StudioControlBlock(ctypes.Structure):
         ("aud_write", ctypes.c_uint32),
         ("aud_read", ctypes.c_uint32),
         ("aud_ring", StudioAuditionCmd * 64),
+        ("rec_enabled", ctypes.c_int32),
+        ("rec_cap", ctypes.c_uint32),
+        ("rec_write", ctypes.c_uint32),
+        ("rec_read", ctypes.c_uint32),
+        ("rec_buf", ctypes.c_void_p),
+        ("rec_host", ctypes.c_void_p),
+        ("rec_last_host_frame", ctypes.c_int64),
     ]
 
 
@@ -367,6 +375,8 @@ class LiveAudioEngine:
         )
         if not self._host:
             raise LiveAudioError("gestate_host_new returned NULL")
+        self.control.rec_host = ctypes.c_void_p(self._host)
+        self.control.rec_last_host_frame = ctypes.c_int64(-1)
 
         if not fade_in:
             self.lib.gestate_host_set_gain(self._host, 1.0)
@@ -390,6 +400,15 @@ class LiveAudioEngine:
         self._pipe_proc: subprocess.Popen[bytes] | None = None
         self._thread: threading.Thread | None = None
         self._closed: bool = False
+
+        # Lock-free C stereo PCM capture ring state (`SPEC-038`)
+        self._rec_lock = threading.Lock()
+        self._rec_np: np.ndarray | None = None
+        self._rec_wav: wave.Wave_write | None = None
+        self._rec_path: Path | None = None
+        self._rec_frames_written: int = 0
+        self._rec_stop_ev = threading.Event()
+        self._rec_thread: threading.Thread | None = None
 
     def __enter__(self) -> "LiveAudioEngine":
         return self
@@ -798,9 +817,124 @@ class LiveAudioEngine:
         )
         return buf[:got]
 
+    # --- Bit-Exact Lock-Free Stereo PCM Audio Capture (`SPEC-038`) ---
+
+    @property
+    def is_recording_audio(self) -> bool:
+        return bool(self.control.rec_enabled)
+
+    def start_recording(self, wav_path: str | Path, *, ring_frames: int = 262144) -> Path:
+        """Arm lock-free C stereo PCM capture into a 48 kHz 16-bit WAV file (`SPEC-038`)."""
+        if self._closed:
+            raise LiveAudioError("Cannot start recording on closed LiveAudioEngine")
+        self.stop_recording()
+        out_p = Path(wav_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        cap = max(16384, int(ring_frames))
+        ring = np.zeros((cap, 2), dtype=np.float32)
+        wf = wave.open(str(out_p), "wb")
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(int(self.sample_rate))
+
+        with self._rec_lock:
+            self._rec_np = ring
+            self._rec_wav = wf
+            self._rec_path = out_p
+            self._rec_frames_written = 0
+            self._rec_stop_ev.clear()
+            self.control.rec_enabled = 0
+            self.control.rec_buf = ctypes.c_void_p(ring.ctypes.data)
+            self.control.rec_cap = ctypes.c_uint32(cap)
+            self.control.rec_write = ctypes.c_uint32(0)
+            self.control.rec_read = ctypes.c_uint32(0)
+            self.control.rec_last_host_frame = ctypes.c_int64(-1)
+            self.control.rec_enabled = 1
+
+        self._rec_thread = threading.Thread(
+            target=self._rec_drain_loop,
+            name="super-studio-audio-rec",
+            daemon=True,
+        )
+        self._rec_thread.start()
+        return out_p
+
+    def drain_recording_ring(self) -> int:
+        """Drain all available stereo frames from the C capture ring into the open WAV file."""
+        with self._rec_lock:
+            ring = self._rec_np
+            wf = self._rec_wav
+            if ring is None or wf is None:
+                return 0
+            cap = int(self.control.rec_cap)
+            if cap <= 0:
+                return 0
+            w = int(self.control.rec_write)
+            r = int(self.control.rec_read)
+            avail = (w - r) & 0xFFFFFFFF
+            if avail == 0:
+                return 0
+            if avail > cap:
+                # Overrun guard: skip oldest overwritten frames cleanly
+                r = (w - cap) & 0xFFFFFFFF
+                avail = cap
+            start = r % cap
+            end = start + avail
+            if end <= cap:
+                chunk = ring[start:end]
+            else:
+                first = cap - start
+                chunk = np.concatenate([ring[start:cap], ring[0 : avail - first]], axis=0)
+            pcm16 = np.clip(chunk * 32767.0, -32768.0, 32767.0).astype("<i2")
+            wf.writeframes(pcm16.tobytes())
+            self._rec_frames_written += avail
+            self.control.rec_read = ctypes.c_uint32((r + avail) & 0xFFFFFFFF)
+            return avail
+
+    def _rec_drain_loop(self) -> None:
+        while not self._rec_stop_ev.is_set():
+            try:
+                self.drain_recording_ring()
+            except Exception:
+                pass
+            self._rec_stop_ev.wait(0.03)
+
+    def stop_recording(self) -> tuple[Path | None, float]:
+        """Disarm C PCM capture, flush remaining frames, close WAV, and return `(path, duration_sec)`."""
+        self.control.rec_enabled = 0
+        self._rec_stop_ev.set()
+        thr = self._rec_thread
+        if thr is not None:
+            thr.join(timeout=2.0)
+            self._rec_thread = None
+        # Final drain after audio callback stops writing
+        time.sleep(0.01)
+        try:
+            self.drain_recording_ring()
+        except Exception:
+            pass
+        with self._rec_lock:
+            wf = self._rec_wav
+            out_p = self._rec_path
+            frames = self._rec_frames_written
+            self._rec_wav = None
+            self._rec_path = None
+            self.control.rec_buf = ctypes.c_void_p(0)
+            self.control.rec_cap = ctypes.c_uint32(0)
+            self._rec_np = None
+            self._rec_frames_written = 0
+        if wf is not None:
+            try:
+                wf.close()
+            except Exception:
+                pass
+        dur_sec = float(frames) / float(max(1, self.sample_rate))
+        return out_p, dur_sec
+
     def close(self) -> None:
         if self._closed:
             return
+        self.stop_recording()
         self._closed = True
         if self._host:
             self.lib.gestate_host_halt(self._host)

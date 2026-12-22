@@ -429,6 +429,11 @@ class CommandBus:
                 p = node.payload_copy()
                 p["value"] = val_str
                 res = c.update_node(nid, {"payload": p})
+                if str(p.get("role", "")).lower() == "lyrics":
+                    with c._lock:
+                        casc = c.runner.cascade_stale_procedural_phrases(c.graph, nid)
+                        if casc:
+                            c._save()
                 canon = format_command("node.set", args[0], val_str)
                 return f"Set {node.name or nid} = {val_str!r}", res, True, canon
             raise ValueError(f"`node.set` only supports `decimal` and `text` nodes (got `{node.kind}`)")
@@ -1791,18 +1796,120 @@ class CommandBus:
             pid = self._resolve_node_ref(args[0])
             text = args[1]
             phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"`lyrics.set` expects a `phrase` node, got `{phrase.kind}` ({pid})")
             lnid = phrase.payload.get("lyrics_node_id")
             if lnid and str(lnid) in g and g.get(str(lnid)).is_editable:
                 ln = g.get(str(lnid))
                 lp = ln.payload_copy()
                 lp["value"] = text
                 res = c.update_node(ln.id, {"payload": lp})
-            else:
+                with c._lock:
+                    casc = c.runner.cascade_stale_procedural_phrases(c.graph, ln.id)
+                    if casc:
+                        c._save()
+                        res = {**res, "cascaded_ids": list(casc), "state": c.get_state()}
+            elif phrase.is_editable:
                 pp = phrase.payload_copy()
                 pp["lyrics_text"] = text
                 res = c.update_node(pid, {"payload": pp})
+                with c._lock:
+                    casc = c.runner.cascade_stale_procedural_phrases(c.graph, pid)
+                    if casc:
+                        c._save()
+                        res = {**res, "cascaded_ids": list(casc), "state": c.get_state()}
+            else:
+                # Derived `phrase.*` node: auto-create an editable `text` lyrics node & attach via `origin.inputs["lyrics"]` (`SPEC-039`)
+                disp = phrase.name or phrase.label or str(phrase.payload.get("name") or pid)
+                lang = str(phrase.payload.get("language") or "fi").strip() or "fi"
+                lyr_name = f"Lyrics: {disp}"
+                created = c.create_node({
+                    "kind": "text",
+                    "name": lyr_name,
+                    "label": lyr_name,
+                    "payload": {"value": text, "language": lang, "role": "lyrics"},
+                })
+                new_tid = str(created["node"]["id"])
+                res = c.command_update_procedural_phrase({
+                    "node_id": pid,
+                    "inputs": {"lyrics": (new_tid,)},
+                })
+                res["lyrics_node_id"] = new_tid
+            self._call_hook("on_graph_changed")
             canon = format_command("lyrics.set", pid, text)
             return f"Updated lyrics on {pid}", res, True, canon
+
+        if v == "lyrics.attach":
+            if len(args) < 2:
+                raise ValueError("Usage: lyrics.attach <phrase_id> <text_node_id|new|none>")
+            pid = self._resolve_node_ref(args[0])
+            target_raw = str(args[1]).strip()
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"`lyrics.attach` expects a `phrase` node, got `{phrase.kind}` ({pid})")
+            low = target_raw.lower()
+            if low in ("none", "off", "detach", "clear", "auto", "inline"):
+                if phrase.is_editable:
+                    pp = phrase.payload_copy()
+                    old_lnid = pp.pop("lyrics_node_id", None)
+                    if old_lnid and str(old_lnid) in g and not str(pp.get("lyrics_text", "")).strip():
+                        pp["lyrics_text"] = g.get(str(old_lnid)).as_text()
+                    res = c.update_node(pid, {"payload": pp})
+                    with c._lock:
+                        casc = c.runner.cascade_stale_procedural_phrases(c.graph, pid)
+                        if casc:
+                            c._save()
+                            res = {**res, "cascaded_ids": list(casc), "state": c.get_state()}
+                else:
+                    res = c.command_update_procedural_phrase({
+                        "node_id": pid,
+                        "inputs": {"lyrics": ()},
+                    })
+                self._call_hook("on_graph_changed")
+                canon = format_command("lyrics.attach", pid, "none")
+                return f"Detached lyrics node from {pid}", res, True, canon
+
+            if low == "new":
+                disp = phrase.name or phrase.label or str(phrase.payload.get("name") or pid)
+                lang = str(phrase.payload.get("language") or "fi").strip() or "fi"
+                cur_txt = ""
+                old_lnid = phrase.payload.get("lyrics_node_id")
+                if old_lnid and str(old_lnid) in g:
+                    cur_txt = g.get(str(old_lnid)).as_text()
+                else:
+                    cur_txt = str(phrase.payload.get("lyrics_text", ""))
+                lyr_name = kw.get("name") or f"Lyrics: {disp}"
+                created = c.create_node({
+                    "kind": "text",
+                    "name": lyr_name,
+                    "label": lyr_name,
+                    "payload": {"value": cur_txt, "language": lang, "role": "lyrics"},
+                })
+                tid = str(created["node"]["id"])
+            else:
+                tid = self._resolve_node_ref(target_raw)
+                tnode = g.get(tid)
+                if tnode.kind != "text":
+                    raise TypeError(f"`lyrics.attach` target must be a `text` node, got `{tnode.kind}` ({tid})")
+
+            if phrase.is_editable:
+                pp = phrase.payload_copy()
+                pp["lyrics_node_id"] = tid
+                res = c.update_node(pid, {"payload": pp})
+                with c._lock:
+                    casc = c.runner.cascade_stale_procedural_phrases(c.graph, pid)
+                    if casc:
+                        c._save()
+                        res = {**res, "cascaded_ids": list(casc), "state": c.get_state()}
+            else:
+                res = c.command_update_procedural_phrase({
+                    "node_id": pid,
+                    "inputs": {"lyrics": (tid,)},
+                })
+            res["lyrics_node_id"] = tid
+            self._call_hook("on_graph_changed")
+            canon = format_command("lyrics.attach", pid, tid)
+            return f"Attached lyrics `{tid}` to {pid}", res, True, canon
 
         # ---- Voice & Instrument Commands (`SPEC-016`) ----
         if v == "voice.create":
@@ -3761,6 +3868,21 @@ class CommandBus:
             if enf_arg is not None:
                 self._call_hook("view_mask_enforce", enf_arg)
             return f"Phrase mask: {mn.name or mn.label or mid}", {"mask_phrase_id": mid, "enforce": enf_arg}, False, format_command("view.mask", mid, enforce=enf_arg)
+
+        if v == "studio.rec_start":
+            tw = int(kw.get("width", "1920"))
+            th = int(kw.get("height", "1080"))
+            fps = int(kw.get("fps", "30"))
+            stem = str(kw.get("name", "")).strip()
+            out_p = self._call_hook("studio_rec_start", width=tw, height=th, fps=fps, stem=stem)
+            return f"Recording {tw}x{th} video + 48kHz audio...", {"mp4_path": str(out_p or "")}, False, format_command("studio.rec_start", width=tw, height=th, fps=fps)
+
+        if v == "studio.rec_stop":
+            wait_ex = _as_bool(kw.get("wait"), False)
+            res_rec = self._call_hook("studio_rec_stop", wait=wait_ex)
+            mp4_s = str(res_rec) if res_rec else ""
+            msg_s = f"Exporting YouTube MP4 -> {mp4_s}" if mp4_s else "Recording stopped"
+            return msg_s, {"mp4_path": mp4_s}, False, format_command("studio.rec_stop", wait=wait_ex if wait_ex else None)
 
         if v == "view.seed":
             if len(args) < 1:

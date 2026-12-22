@@ -440,9 +440,15 @@ class StudioRunner:
         return node.name or node.label or str((node.payload or {}).get("name") or "") or node.id
 
     @classmethod
-    def _named_payload(cls, node: Node) -> dict[str, Any]:
+    def _named_payload(cls, node: Node, graph: ProvenanceGraph | None = None) -> dict[str, Any]:
         pl = dict(node.payload)
         pl["name"] = cls._node_disp(node)
+        if graph is not None and node.kind == "phrase":
+            lnid = pl.get("lyrics_node_id")
+            if lnid and str(lnid) in graph:
+                ln = graph.get(str(lnid))
+                if ln.kind == "text":
+                    pl["lyrics_text"] = ln.as_text()
         return pl
 
     def derive_phrase_arpeggiate(
@@ -991,6 +997,29 @@ class StudioRunner:
             label=label or disp,
         )
 
+    @staticmethod
+    def _apply_attached_lyrics(
+        graph: ProvenanceGraph,
+        inputs: Mapping[str, tuple[str, ...]],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Apply optional `origin.inputs['lyrics']` (`text` node) override onto any derived `phrase.*` payload (`SPEC-039`)."""
+        lyr_ids = inputs.get("lyrics")
+        if lyr_ids:
+            lnid = str(lyr_ids[0]).strip()
+            if lnid:
+                lnode = graph.get(lnid)
+                if lnode.kind != "text":
+                    raise TypeError(f"`lyrics` input must be a `text` node, got `{lnode.kind}` ({lnid})")
+                out = dict(payload)
+                out["lyrics_node_id"] = lnid
+                out["lyrics_text"] = lnode.as_text()
+                lang = str(lnode.payload.get("language") or "").strip()
+                if lang:
+                    out["language"] = lang
+                return out
+        return payload
+
     def _eval_procedural_phrase_payload(
         self,
         graph: ProvenanceGraph,
@@ -1001,14 +1030,15 @@ class StudioRunner:
         custom_name: str = "",
     ) -> dict[str, Any]:
         """Evaluate any `phrase.*` procedural derivation payload from `(command, inputs, params)`."""
+        payload: dict[str, Any]
         if command == "phrase.transpose":
             src = graph.get(inputs["phrase"][0])
-            return self._compute_phrase_transpose_payload(src, int(params.get("semitones", 0)))
-        if command == "phrase.chords":
+            payload = self._compute_phrase_transpose_payload(src, int(params.get("semitones", 0)))
+        elif command == "phrase.chords":
             prog_node = graph.get(inputs["progression"][0])
             key_id = inputs["key"][0] if "key" in inputs else None
             key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
-            return generate_chord_phrase(
+            payload = generate_chord_phrase(
                 prog_node.as_text(),
                 key=key_str,
                 bars=float(params.get("bars", 4.0)),
@@ -1018,11 +1048,11 @@ class StudioRunner:
                 gate=float(params.get("gate", 0.95)),
                 name=custom_name,
             )
-        if command == "phrase.euclidean":
+        elif command == "phrase.euclidean":
             k_val = int(graph.get(inputs["k"][0]).as_decimal()) if "k" in inputs else int(params.get("k", 5))
             n_val = int(graph.get(inputs["n"][0]).as_decimal()) if "n" in inputs else int(params.get("n", 8))
             rot_val = int(graph.get(inputs["rot"][0]).as_decimal()) if "rot" in inputs else int(params.get("rot", 0))
-            return generate_euclidean_phrase(
+            payload = generate_euclidean_phrase(
                 k_val,
                 n_val,
                 rotation=rot_val,
@@ -1036,10 +1066,10 @@ class StudioRunner:
                 gate=float(params.get("gate", 0.8)),
                 name=custom_name,
             )
-        if command == "phrase.arpeggiate":
+        elif command == "phrase.arpeggiate":
             src = graph.get(inputs["phrase"][0])
-            return arpeggiate_phrase(
-                self._named_payload(src),
+            payload = arpeggiate_phrase(
+                self._named_payload(src, graph),
                 pattern=str(params.get("pattern", "up")),
                 rate_beats=float(params.get("rate_beats", 0.25)),
                 octaves=int(params.get("octaves", 1)),
@@ -1047,96 +1077,96 @@ class StudioRunner:
                 seed=int(params.get("seed", 42)),
                 name=custom_name,
             )
-        if command == "phrase.apply_rhythm":
+        elif command == "phrase.apply_rhythm":
             h_node = graph.get(inputs["harmony"][0])
             r_node = graph.get(inputs["rhythm"][0])
-            return apply_rhythm_to_phrase(
-                self._named_payload(h_node),
-                self._named_payload(r_node),
+            payload = apply_rhythm_to_phrase(
+                self._named_payload(h_node, graph),
+                self._named_payload(r_node, graph),
                 mode=str(params.get("mode", "chord")),
                 octaves=int(params.get("octaves", 1)),
                 gate=float(params.get("gate", 0.9)),
                 seed=int(params.get("seed", 42)),
                 name=custom_name,
             )
-        if command == "phrase.merge":
-            srcs = [self._named_payload(graph.get(pid)) for pid in inputs.get("phrases", ())]
+        elif command == "phrase.merge":
+            srcs = [self._named_payload(graph.get(pid), graph) for pid in inputs.get("phrases", ())]
             bars_p = params.get("bars")
-            return merge_phrases(
+            payload = merge_phrases(
                 srcs,
                 bars=float(bars_p) if bars_p is not None else None,
                 dedupe=bool(params.get("dedupe", True)),
                 name=custom_name,
             )
-        if command == "phrase.concat":
-            srcs = [self._named_payload(graph.get(pid)) for pid in inputs.get("phrases", ())]
-            return concat_phrases(srcs, name=custom_name)
-        if command == "phrase.harmonize":
+        elif command == "phrase.concat":
+            srcs = [self._named_payload(graph.get(pid), graph) for pid in inputs.get("phrases", ())]
+            payload = concat_phrases(srcs, name=custom_name)
+        elif command == "phrase.harmonize":
             src = graph.get(inputs["phrase"][0])
             key_id = inputs["key"][0] if "key" in inputs else None
             key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
-            return harmonize_phrase(
-                self._named_payload(src),
+            payload = harmonize_phrase(
+                self._named_payload(src, graph),
                 degree=int(params.get("degree", 3)),
                 key=key_str,
                 include_source=bool(params.get("include_source", False)),
                 velocity_scale=float(params.get("velocity_scale", 0.88)),
                 name=custom_name,
             )
-        if command == "phrase.humanize":
+        elif command == "phrase.humanize":
             src = graph.get(inputs["phrase"][0])
-            return humanize_phrase(
-                self._named_payload(src),
+            payload = humanize_phrase(
+                self._named_payload(src, graph),
                 timing_beats=float(params.get("timing_beats", 0.02)),
                 vel_jitter=int(params.get("vel_jitter", 10)),
                 seed=int(params.get("seed", 42)),
                 name=custom_name,
             )
-        if command == "phrase.repeat":
+        elif command == "phrase.repeat":
             src = graph.get(inputs["phrase"][0])
-            return repeat_phrase(self._named_payload(src), times=int(params.get("times", 2)), name=custom_name)
-        if command == "phrase.slice":
+            payload = repeat_phrase(self._named_payload(src, graph), times=int(params.get("times", 2)), name=custom_name)
+        elif command == "phrase.slice":
             src = graph.get(inputs["phrase"][0])
             eb = params.get("end_bar")
-            return slice_phrase(
-                self._named_payload(src),
+            payload = slice_phrase(
+                self._named_payload(src, graph),
                 start_bar=float(params.get("start_bar", 0.0)),
                 end_bar=float(eb) if eb is not None else None,
                 name=custom_name,
             )
-        if command == "phrase.invert":
+        elif command == "phrase.invert":
             src = graph.get(inputs["phrase"][0])
             key_id = inputs["key"][0] if "key" in inputs else None
             key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
             ap = params.get("axis_pitch")
-            return invert_phrase(
-                self._named_payload(src),
+            payload = invert_phrase(
+                self._named_payload(src, graph),
                 axis_pitch=int(ap) if ap is not None else None,
                 key=key_str,
                 diatonic=bool(params.get("diatonic", True)),
                 name=custom_name,
             )
-        if command == "phrase.retrograde":
+        elif command == "phrase.retrograde":
             src = graph.get(inputs["phrase"][0])
-            return retrograde_phrase(self._named_payload(src), name=custom_name)
-        if command == "phrase.scale_time":
+            payload = retrograde_phrase(self._named_payload(src, graph), name=custom_name)
+        elif command == "phrase.scale_time":
             src = graph.get(inputs["phrase"][0])
-            return scale_time_phrase(
-                self._named_payload(src),
+            payload = scale_time_phrase(
+                self._named_payload(src, graph),
                 factor=float(params.get("factor", 0.5)),
                 name=custom_name,
             )
-        if command == "phrase.voicing":
+        elif command == "phrase.voicing":
             src = graph.get(inputs["phrase"][0])
-            return voicing_shape_phrase(
-                self._named_payload(src),
+            payload = voicing_shape_phrase(
+                self._named_payload(src, graph),
                 shape=str(params.get("shape", "keep")),
                 octaves=params.get("octaves", [0]),
                 bass_oct=int(params.get("bass_oct", 0) or 0),
                 top_oct=int(params.get("top_oct", 0) or 0),
                 name=custom_name,
             )
-        if command == "phrase.arrange":
+        elif command == "phrase.arrange":
             key_id = inputs["key"][0] if "key" in inputs else None
             key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
             blocks = list(params.get("blocks") or ())
@@ -1144,14 +1174,14 @@ class StudioRunner:
             for raw in blocks:
                 pid = str(raw.get("phrase_id") or "")
                 if pid and pid in graph and pid not in sources_by_id:
-                    sources_by_id[pid] = self._named_payload(graph.get(pid))
+                    sources_by_id[pid] = self._named_payload(graph.get(pid), graph)
                 for fx_m in raw.get("fx") or ():
                     if isinstance(fx_m, Mapping) and fx_m.get("kind") == "rhythm":
                         rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
                         if rpid and rpid in graph and rpid not in sources_by_id:
-                            sources_by_id[rpid] = self._named_payload(graph.get(rpid))
+                            sources_by_id[rpid] = self._named_payload(graph.get(rpid), graph)
             lb = params.get("length_bars")
-            return arrange_phrases(
+            payload = arrange_phrases(
                 sources_by_id,
                 blocks,
                 key=key_str,
@@ -1159,7 +1189,9 @@ class StudioRunner:
                 time_sig=str(params.get("time_sig") or "4/4"),
                 name=custom_name or "Motif Board",
             )
-        raise ValueError(f"Unsupported procedural phrase command `{command}`")
+        else:
+            raise ValueError(f"Unsupported procedural phrase command `{command}`")
+        return self._apply_attached_lyrics(graph, inputs, payload)
 
     def update_procedural_phrase(
         self,
@@ -1185,7 +1217,19 @@ class StudioRunner:
         inputs_changed = inputs is not None
         if inputs:
             for k, v in inputs.items():
-                eff_inputs[k] = (v,) if isinstance(v, str) else tuple(str(x) for x in v)
+                if v is None:
+                    eff_inputs.pop(k, None)
+                elif isinstance(v, str):
+                    if v.strip():
+                        eff_inputs[k] = (v.strip(),)
+                    else:
+                        eff_inputs.pop(k, None)
+                else:
+                    seq = tuple(str(x).strip() for x in v if str(x).strip())
+                    if seq:
+                        eff_inputs[k] = seq
+                    else:
+                        eff_inputs.pop(k, None)
         if orig.command == "phrase.chords" and "progression" in eff_params:
             prog_txt = str(eff_params.pop("progression") or "").strip()
             if prog_txt:
@@ -1244,11 +1288,19 @@ class StudioRunner:
             record_undo=True,
         )
 
-        # Cascade instant (< 2 ms) CPU recompute to stale downstream `phrase.*` nodes so the entire Lab graph stays live!
+        cascaded = self.cascade_stale_procedural_phrases(graph, node_id)
+        return graph.get(updated.id), cascaded
+
+    def cascade_stale_procedural_phrases(
+        self,
+        graph: ProvenanceGraph,
+        root_id: str,
+    ) -> tuple[str, ...]:
+        """Instant (< 2 ms) CPU recompute for stale downstream `phrase.*` nodes after an upstream edit (`SPEC-034`/`SPEC-039`)."""
         cascaded: list[str] = []
         ds_phrases = [
             did
-            for did in graph.downstream(node_id, recursive=True)
+            for did in graph.downstream(root_id, recursive=True)
             if did in graph
             and graph.is_stale(did)
             and graph.get(did).kind == "phrase"
@@ -1259,10 +1311,16 @@ class StudioRunner:
             dn = graph.get(did)
             if not isinstance(dn.origin, Derivation):
                 continue
-            dp = self._eval_procedural_phrase_payload(graph, dn.origin.command, dn.origin.inputs, dn.origin.params)
+            dp = self._eval_procedural_phrase_payload(
+                graph,
+                dn.origin.command,
+                dn.origin.inputs,
+                dn.origin.params,
+                custom_name=str(dn.name or dn.payload.get("name", "")),
+            )
             graph.recompute_stale(did, dp, record_undo=False)
             cascaded.append(did)
-        return graph.get(updated.id), tuple(cascaded)
+        return tuple(cascaded)
 
     def synthesize_voice_reference(
         self,
@@ -2652,136 +2710,7 @@ class StudioRunner:
             graph.recompute_stale(node_id, payload)
             return True, ()
 
-        if orig.command == "phrase.transpose":
-            src = graph.get(orig.inputs["phrase"][0])
-            semi = int(orig.params.get("semitones", 0))
-            payload = self._compute_phrase_transpose_payload(src, semi)
-            graph.recompute_stale(node_id, payload)
-            return True, ()
-
-        if orig.command == "phrase.chords":
-            prog_node = graph.get(orig.inputs["progression"][0])
-            key_id = orig.inputs["key"][0] if "key" in orig.inputs else None
-            key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
-            payload = generate_chord_phrase(
-                prog_node.as_text(),
-                key=key_str,
-                bars=float(orig.params.get("bars", 4.0)),
-                octave=int(orig.params.get("octave", 3)),
-                voicing=str(orig.params.get("voicing", "close")),
-                velocity=int(orig.params.get("velocity", 84)),
-                gate=float(orig.params.get("gate", 0.95)),
-                name=str(node.name or node.payload.get("name", "")),
-            )
-            graph.recompute_stale(node_id, payload)
-            return True, ()
-
-        if orig.command == "phrase.euclidean":
-            k_val = int(graph.get(orig.inputs["k"][0]).as_decimal())
-            n_val = int(graph.get(orig.inputs["n"][0]).as_decimal())
-            rot_val = int(graph.get(orig.inputs["rot"][0]).as_decimal())
-            payload = generate_euclidean_phrase(
-                k_val,
-                n_val,
-                rotation=rot_val,
-                step_beats=float(orig.params.get("step_beats", 0.25)),
-                bars=float(orig.params.get("bars", 4.0)),
-                pitch=int(orig.params.get("pitch", 60)),
-                velocity=int(orig.params.get("velocity", 92)),
-                accent_velocity=int(orig.params.get("accent_velocity", 116)),
-                accent_every=int(orig.params.get("accent_every", 4)),
-                swing=float(orig.params.get("swing", 0.0)),
-                gate=float(orig.params.get("gate", 0.8)),
-                name=str(node.name or node.payload.get("name", "")),
-            )
-            graph.recompute_stale(node_id, payload)
-            return True, ()
-
-        if orig.command == "phrase.arpeggiate":
-            src = graph.get(orig.inputs["phrase"][0])
-            payload = arpeggiate_phrase(
-                src.payload,
-                pattern=str(orig.params.get("pattern", "up")),
-                rate_beats=float(orig.params.get("rate_beats", 0.25)),
-                octaves=int(orig.params.get("octaves", 1)),
-                gate=float(orig.params.get("gate", 0.85)),
-                seed=int(orig.params.get("seed", 42)),
-                name=str(node.name or node.payload.get("name", "")),
-            )
-            graph.recompute_stale(node_id, payload)
-            return True, ()
-
-        if orig.command == "phrase.apply_rhythm":
-            h_node = graph.get(orig.inputs["harmony"][0])
-            r_node = graph.get(orig.inputs["rhythm"][0])
-            payload = apply_rhythm_to_phrase(
-                h_node.payload,
-                r_node.payload,
-                mode=str(orig.params.get("mode", "chord")),
-                octaves=int(orig.params.get("octaves", 1)),
-                gate=float(orig.params.get("gate", 0.9)),
-                seed=int(orig.params.get("seed", 42)),
-                name=str(node.name or node.payload.get("name", "")),
-            )
-            graph.recompute_stale(node_id, payload)
-            return True, ()
-
-        if orig.command == "phrase.merge":
-            srcs = [graph.get(pid).payload for pid in orig.inputs.get("phrases", ())]
-            bars_p = orig.params.get("bars")
-            payload = merge_phrases(
-                srcs,
-                bars=float(bars_p) if bars_p is not None else None,
-                dedupe=bool(orig.params.get("dedupe", True)),
-                name=str(node.name or node.payload.get("name", "")),
-            )
-            graph.recompute_stale(node_id, payload)
-            return True, ()
-
-        if orig.command == "phrase.concat":
-            srcs = [graph.get(pid).payload for pid in orig.inputs.get("phrases", ())]
-            payload = concat_phrases(srcs, name=str(node.name or node.payload.get("name", "")))
-            graph.recompute_stale(node_id, payload)
-            return True, ()
-
-        if orig.command == "phrase.harmonize":
-            src = graph.get(orig.inputs["phrase"][0])
-            key_id = orig.inputs["key"][0] if "key" in orig.inputs else None
-            key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
-            payload = harmonize_phrase(
-                src.payload,
-                degree=int(orig.params.get("degree", 3)),
-                key=key_str,
-                include_source=bool(orig.params.get("include_source", False)),
-                velocity_scale=float(orig.params.get("velocity_scale", 0.88)),
-                name=str(node.name or node.payload.get("name", "")),
-            )
-            graph.recompute_stale(node_id, payload)
-            return True, ()
-
-        if orig.command == "phrase.humanize":
-            src = graph.get(orig.inputs["phrase"][0])
-            payload = humanize_phrase(
-                src.payload,
-                timing_beats=float(orig.params.get("timing_beats", 0.02)),
-                vel_jitter=int(orig.params.get("vel_jitter", 10)),
-                seed=int(orig.params.get("seed", 42)),
-                name=str(node.name or node.payload.get("name", "")),
-            )
-            graph.recompute_stale(node_id, payload)
-            return True, ()
-
-        if orig.command == "phrase.repeat":
-            src = graph.get(orig.inputs["phrase"][0])
-            payload = repeat_phrase(
-                self._named_payload(src),
-                times=int(orig.params.get("times", 2)),
-                name=str(node.name or node.payload.get("name", "")),
-            )
-            graph.recompute_stale(node_id, payload)
-            return True, ()
-
-        if orig.command in ("phrase.slice", "phrase.invert", "phrase.retrograde", "phrase.scale_time", "phrase.voicing", "phrase.arrange"):
+        if orig.command.startswith("phrase."):
             payload = self._eval_procedural_phrase_payload(
                 graph,
                 orig.command,
@@ -3769,7 +3698,7 @@ class StudioRunner:
 
             return PreparedAsyncJob(node_id, orig.command, rec_hash, inv_hash, _work_voice), False, ()
 
-        if orig.command in ("arrangement.render", "track.bounce", "fx.apply", "mix.bounce"):
+        if orig.command in ("arrangement.render", "track.bounce", "fx.apply", "mix.bounce", "score.to_track"):
             # Snapshot an isolated pure-Python graph copy so DSP synthesis runs 100% lock-free!
             snap = ProvenanceGraph.from_dict(graph.to_dict())
 

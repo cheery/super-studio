@@ -1687,6 +1687,8 @@ def arrange_phrases(
     bpb = _beats_per_bar_local(time_sig)
     all_notes: list[dict[str, Any]] = []
     max_end_beat = float(length_bars) * bpb if length_bars is not None else 4.0 * bpb
+    lyric_chunks: list[tuple[float, int, str]] = []
+    lang = "fi"
 
     for idx, raw_blk in enumerate(blocks):
         blk = normalize_arrange_block(raw_blk, fallback_id=f"b{idx + 1}")
@@ -1697,15 +1699,37 @@ def arrange_phrases(
         max_end_beat = max(max_end_beat, float(blk["start_beat"]) + dur_b)
         if not blk["mute"]:
             all_notes.extend(placed)
+            src_lyr = str(src.get("lyrics_text", "") or "").strip()
+            if src_lyr and _has_non_tag_lyrics(src_lyr):
+                lyric_chunks.append((float(blk["start_beat"]), idx, src_lyr))
+            src_lang = str(src.get("language", "") or "").strip()
+            if src_lang:
+                lang = src_lang
 
     all_notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    lyric_chunks.sort(key=lambda item: (item[0], item[1]))
+    # Join unmuted block lyrics chronologically, deduplicating consecutive identical [Tag] headers (`SPEC-039`)
+    merged_lines: list[str] = []
+    last_tag = ""
+    for _sb, _idx, chunk in lyric_chunks:
+        for ln in chunk.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if s.startswith("[") and s.endswith("]"):
+                if s == last_tag:
+                    continue
+                last_tag = s
+            merged_lines.append(s)
+    auto_lyrics = "\n".join(merged_lines)
+
     bars_raw = max(1.0, max_end_beat / max(0.25, bpb))
     total_bars = float(int(bars_raw)) if abs(bars_raw - round(bars_raw)) < 1e-4 else round(bars_raw, 4)
     out: dict[str, Any] = {
         "name": name or "Motif Board",
         "length_bars": _dec(total_bars),
-        "language": "fi",
-        "lyrics_text": "",
+        "language": lang,
+        "lyrics_text": auto_lyrics,
         "notes": all_notes,
     }
     if time_sig and time_sig != "4/4":

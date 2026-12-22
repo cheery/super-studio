@@ -64,6 +64,7 @@ from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
 from engine.gesture_schema import GESTURE_STYLES
 from engine.guide_synth import render_notes_to_guide
 from engine.live_audio import LiveAudioEngine
+from engine.recorder import StudioSessionRecorder
 from engine.mixer_dsp import FX_ROLE_PRESETS, apply_gain_and_pan, evaluate_automation_samples, process_fx_chain
 from engine.protocol import AudioEngine, RenderRequest, phrase_notes_to_guide_notes
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
@@ -543,10 +544,15 @@ class GessoStudioApp:
                 "view_select_voice": self._set_voice,
                 "view_toggle_hidden": self._set_show_hidden,
                 "view_toggle_outliner": self._set_show_outliner,
+                "studio_rec_start": self.start_video_recording,
+                "studio_rec_stop": self.stop_video_recording,
             },
         )
 
         self._ensure_selections()
+
+        self.recorder = StudioSessionRecorder()
+        self._rec_last_sec_drawn: int = -1
 
         self.notebook = self.gesso.Notebook(
             title=f"Super Studio — {self.controller.project_dir.name}",
@@ -554,6 +560,7 @@ class GessoStudioApp:
             camera=self.gesso.Camera((340.0, 220.0), 0.72),
             shell_policy=self._policy_for_view(self.view_mode),
         )
+        self._install_recorder_notebook_tee()
         self._wire_notebook_handlers()
 
     @property
@@ -661,6 +668,10 @@ class GessoStudioApp:
         if self._meter_thread is not None:
             self._meter_thread.join(timeout=1.0)
             self._meter_thread = None
+        try:
+            self.recorder.close()
+        except Exception:
+            pass
         if self.audio is not None:
             self.audio.close()
             self.audio = None
@@ -673,7 +684,14 @@ class GessoStudioApp:
 
     # --- Command Execution & View Hooks ---
 
-    def run_command(self, line: str, *, ctx: Any | None = None, toast: bool = True) -> CommandResult:
+    def run_command(
+        self,
+        line: str,
+        *,
+        ctx: Any | None = None,
+        toast: bool = True,
+        from_worker: bool = False,
+    ) -> CommandResult:
         res = self.bus.execute(line)
         self._ensure_selections()
         if res.ok:
@@ -695,7 +713,10 @@ class GessoStudioApp:
                 # In interactive desktop mode, debounce WASM slider drags off the UI thread (`BUG-041`)
                 # so dragging a knob at 60 Hz never slams synchronous WASM renders / crossfades on every pixel!
                 if not (is_wasm_voice_update and self._meter_thread is not None):
-                    self._sync_live_audio_if_needed(verb="external.reload" if res.verb == "project.reload" else res.verb)
+                    self._sync_live_audio_if_needed(
+                        verb="external.reload" if res.verb == "project.reload" else res.verb,
+                        from_worker=from_worker,
+                    )
         else:
             self.status_message = "Error"
         if toast:
@@ -1016,6 +1037,128 @@ class GessoStudioApp:
     def _set_zoom(self, px_per_beat: float) -> None:
         self.pr_px_per_beat = max(PR_ZOOM_MIN, min(PR_ZOOM_MAX, float(px_per_beat)))
         self._set_pr_left_beat(self.pr_left_beat)
+
+    def _install_recorder_notebook_tee(self) -> None:
+        """Tee outbound Gesso NDJSON updates and widget clicks into `self.recorder` (`SPEC-038` / `BUG-048`)."""
+        nb = self.notebook
+        orig_write = nb._write_messages_unlocked
+        orig_build = nb.build_update_messages
+        orig_handle = nb.handle_event
+        self._rec_widget_centers: dict[str, tuple[float, float]] = {}
+
+        def _rec_logical_vp() -> tuple[int, int]:
+            lv = self._logical_viewport()
+            return (max(320, int(round(lv[0]))), max(240, int(round(lv[1]))))
+
+        def _teed_write(out: Any, messages: list[dict[str, object]]) -> None:
+            orig_write(out, messages)
+            if self.recorder.is_recording and messages:
+                self.recorder.record_messages(messages, viewport=_rec_logical_vp())
+
+        def _teed_build() -> list[dict[str, object]]:
+            msgs = orig_build()
+            if self.recorder.is_recording and getattr(nb, "_live_out_stream", None) is None and msgs:
+                self.recorder.record_messages(msgs, viewport=_rec_logical_vp())
+            return msgs
+
+        def _teed_handle(event: dict[str, Any]) -> list[dict[str, object]]:
+            if self.recorder.is_recording and isinstance(event, dict):
+                et = str(event.get("type", ""))
+                if et == "widget_event":
+                    wid = str(event.get("id", ""))
+                    ctr = self._rec_widget_centers.get(wid)
+                    if ctr is not None:
+                        self.recorder.record_cursor(ctr[0], ctr[1], clicked=True)
+                elif et == "pointer_up":
+                    scr = event.get("screen")
+                    if isinstance(scr, list) and len(scr) >= 2:
+                        self.recorder.record_cursor(float(scr[0]), float(scr[1]), clicked=False)
+            return orig_handle(event)
+
+        nb._write_messages_unlocked = _teed_write  # type: ignore[method-assign]
+        nb.build_update_messages = _teed_build  # type: ignore[method-assign]
+        nb.handle_event = _teed_handle  # type: ignore[method-assign]
+
+    def start_video_recording(
+        self,
+        *,
+        width: int = 1920,
+        height: int = 1080,
+        fps: int = 30,
+        stem: str = "",
+    ) -> Path:
+        """Start recording YouTube 1080p video + bit-exact 48 kHz studio audio (`SPEC-038`)."""
+        if self.recorder.is_recording:
+            raise RuntimeError("Recording already in progress")
+        lv = self._logical_viewport()
+        vp = (max(640, int(round(lv[0]))), max(480, int(round(lv[1]))))
+        # Capture frame-0 snapshot cleanly before arming so frame 0 is never blank!
+        init_msgs = self.notebook.build_update_messages()
+        rec_dir = self.controller.project_dir / "recordings"
+        self._rec_last_sec_drawn = 0
+        mp4_p = self.recorder.start(
+            rec_dir,
+            audio_engine=self.audio,
+            initial_msgs=init_msgs,
+            viewport=vp,
+            fps=int(fps),
+            target_width=int(width),
+            target_height=int(height),
+            stem=stem,
+        )
+        self.status_message = f"● REC {mp4_p.name} (F9 to stop)"
+        return mp4_p
+
+    def stop_video_recording(
+        self,
+        *,
+        wait: bool = False,
+        software: bool | None = None,
+    ) -> Path | None:
+        """Stop recording and assemble the YouTube 1080p MP4 in the background (or synchronously if `wait=True`)."""
+        if not self.recorder.is_recording:
+            return None
+
+        def _on_prog(frac: float) -> None:
+            pct = int(round(frac * 100.0))
+            self.status_message = f"⏳ Exporting MP4 {pct}%"
+
+        def _on_done(out_p: Path | None, err: str | None) -> None:
+            if out_p is not None:
+                self.status_message = f"✓ Saved {out_p.parent.name}/{out_p.name}"
+            elif err:
+                self.status_message = f"MP4 export failed: {err[:72]}"
+            try:
+                self._push_notebook_update()
+            except Exception:
+                pass
+
+        res = self.recorder.stop(wait_export=bool(wait), software=software, on_progress=_on_prog, on_done=_on_done)
+        self._rec_last_sec_drawn = -1
+        if res is not None and not wait:
+            self.status_message = f"⏳ Exporting {res.mp4_path.name}..."
+        return res.mp4_path if res is not None else None
+
+    def toggle_video_recording(self, ctx: Any | None = None) -> None:
+        if self.recorder.is_exporting:
+            if ctx is not None:
+                ctx.toast(f"Exporting MP4 ({int(round(self.recorder.export_progress * 100))}%)...")
+            return
+        if self.recorder.is_recording:
+            mp4_p = self.stop_video_recording(wait=False)
+            if ctx is not None and mp4_p is not None:
+                ctx.toast(f"Exporting YouTube 1080p MP4 -> recordings/{mp4_p.name}")
+        else:
+            try:
+                mp4_p = self.start_video_recording()
+                if ctx is not None:
+                    ctx.toast(f"● Recording 1080p + 48kHz audio -> recordings/{mp4_p.name} (F9 to stop)")
+            except Exception as exc:
+                self.status_message = f"Rec error: {exc}"
+                if ctx is not None:
+                    ctx.toast(str(exc))
+        if ctx is not None:
+            self._render_studio(ctx)
 
     def _set_snap(self, snap_beats: float) -> None:
         self.snap_beats = max(0.0625, float(snap_beats))
@@ -1521,7 +1664,7 @@ class GessoStudioApp:
                 items.append(("× Delete Phrase", format_command("node.delete", nid), 0xEF4444))
         elif node.kind == "score":
             items.append(("♬ Open Partituuri", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
-            items.append(("✦ Render → Track", format_command("score.to_track", nid, seed=self.seed_value), 0xA855F7))
+            items.append(("✦ Render → Track", format_command("score.to_track", nid, seed=self.seed_value, **{"async": True}), 0xA855F7))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
             deps = self.controller.graph.downstream(nid, recursive=True)
             if deps:
@@ -1827,11 +1970,14 @@ class GessoStudioApp:
             self._fx_dirty_at = time.monotonic()
 
     def flush_fx_slider_edits(self, *, force: bool = False) -> int:
-        """Commit staged Mixer FX slider values after debounce and smoothly hot-swap live Mix audio."""
+        """Commit staged Mixer FX slider values after drag release/debounce and smoothly hot-swap live Mix audio."""
         if not self._fx_pending_edits:
             return 0
-        if not force and (time.monotonic() - self._fx_dirty_at) < 0.18:
-            return 0
+        if not force:
+            if self._mixer_drag is not None and self._mixer_drag.get("kind") == "fx_bar":
+                return 0
+            if (time.monotonic() - self._fx_dirty_at) < 0.18:
+                return 0
         with self.controller._lock:
             items = list(self._fx_pending_edits.items())
             self._fx_pending_edits.clear()
@@ -2981,9 +3127,9 @@ class GessoStudioApp:
         phase = (elapsed * 0.55) % 1.0
         vw, _vh = self._logical_viewport()
 
-        # 1. Persistent Topbar animated rendering pill (visible in BOTH Canvas & Editor!)
-        pill_x = 816.0
-        pill_w = max(140.0, min(260.0, vw - pill_x - 188.0))
+        # 1. Persistent Topbar animated rendering pill (cleanly to the right of `● Rec` at x=812..886!)
+        pill_x = 894.0
+        pill_w = max(136.0, min(230.0, vw - pill_x - 216.0))
         ov.rounded_rect(
             pill_x, 11.0, pill_w, 28.0, corner_radius=6.0,
             fill=C.from_hex(0x1E1535), border_width=1.2, border_color=C.from_hex(0xA855F7),
@@ -2995,14 +3141,14 @@ class GessoStudioApp:
             bar_x, 33.0, bar_w, 3.0, corner_radius=2.0,
             fill=C.from_hex(0x38BDF8),
         )
-        desc = self._render_job_desc[:14]
+        desc = self._render_job_desc[:12]
         with self._q_lock:
             q_rem = len(self._queued_node_ids)
         q_suf = f" +{q_rem}q" if q_rem > 0 else ""
         ov.text(
-            pill_x + 8.0, 16.0,
-            f"RENDERING {elapsed:.1f}s · {desc}{q_suf}",
-            font_size=10.0, mono=True, bold=True, color=C.from_hex(0xE9D5FF),
+            pill_x + 7.0, 16.0,
+            f"RENDER {elapsed:.1f}s · {desc}{q_suf}",
+            font_size=9.5, mono=True, bold=True, color=C.from_hex(0xE9D5FF),
         )
 
         # 2. Editor Take Bar sweeping progress bar ONLY when Phrase Editor is open (`BUG-026`)
@@ -3348,6 +3494,10 @@ class GessoStudioApp:
             else:
                 mode = "melody"
             self.toggle_playback(mode=mode, force_stop_any=True)
+
+        @nb.on_click("btn_rec_video")
+        def _on_btn_rec_video(ctx: Any) -> None:
+            self.toggle_video_recording(ctx=ctx)
 
         @nb.on_click("btn_play_score")
         def _on_btn_play_score(_ctx: Any) -> None:
@@ -4036,7 +4186,35 @@ class GessoStudioApp:
         def _on_lyrics_change(ctx: Any, ev: dict[str, Any]) -> None:
             phrase = self._active_phrase()
             if phrase is not None:
-                self.run_command(format_command("lyrics.set", phrase.id, str(ev.get("value", ""))), ctx=ctx, toast=False)
+                new_val = str(ev.get("value", ""))
+                if new_val == self._phrase_lyrics(phrase):
+                    return
+                self.run_command(format_command("lyrics.set", phrase.id, new_val), ctx=ctx, toast=False)
+
+        @nb.on_change("lyrics_source_sel")
+        def _on_lyrics_source_sel(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            sel = str(ctx.value("lyrics_source_sel") or "").strip()
+            cur_lnid = str(phrase.payload.get("lyrics_node_id") or "").strip()
+            if sel == cur_lnid:
+                return
+            if not sel:
+                self.run_command(format_command("lyrics.attach", phrase.id, "none"), ctx=ctx)
+            elif sel in self.controller.graph:
+                self.run_command(format_command("lyrics.attach", phrase.id, sel), ctx=ctx)
+
+        @nb.on_click("btn_lyrics_source_act")
+        def _on_lyrics_source_act(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            cur_lnid = str(phrase.payload.get("lyrics_node_id") or "").strip()
+            if cur_lnid and cur_lnid in self.controller.graph:
+                self.run_command(format_command("lyrics.attach", phrase.id, "none"), ctx=ctx)
+            else:
+                self.run_command(format_command("lyrics.attach", phrase.id, "new"), ctx=ctx)
 
         # --- Voice Editor Handlers (`SPEC-016`) ---
 
@@ -4935,7 +5113,8 @@ class GessoStudioApp:
                                 return
                             k = cart.knobs[param_idx]
                             knobs_d = m.get("knobs") if isinstance(m.get("knobs"), Mapping) else {}
-                            cur = float(knobs_d.get(k.id, k.default))
+                            staged_k = (fid, mod_idx, f"knob.{k.id}")
+                            cur = float(self._fx_pending_edits.pop(staged_k, knobs_d.get(k.id, k.default)))
                             nxt = k.clamp_value(round(cur + direction * k.step, 4))
                             self.run_command(
                                 format_command("fx.set_param", fid, idx=mod_idx, key=f"knob.{k.id}", value=nxt),
@@ -4947,7 +5126,7 @@ class GessoStudioApp:
                         if not (0 <= param_idx < len(specs)):
                             return
                         pkey, _sl, _unit, step, lo, hi = specs[param_idx]
-                        cur = float(m.get(pkey, 0.0))
+                        cur = float(self._fx_pending_edits.pop((fid, mod_idx, pkey), m.get(pkey, 0.0)))
                         nxt = max(lo, min(hi, round(cur + direction * step, 3)))
                         self.run_command(format_command("fx.set_param", fid, idx=mod_idx, key=pkey, value=nxt), ctx=ctx, toast=False)
                     return _h
@@ -5085,6 +5264,8 @@ class GessoStudioApp:
             btn = str(ev.get("button", "left"))
             scr = ev.get("screen") or [200.0, 120.0]
             sx, sy = float(scr[0]), float(scr[1])
+            if self.recorder.is_recording:
+                self.recorder.record_cursor(sx, sy, clicked=True)
             clicks = int(ev.get("clicks", 1))
 
             # Clicking backdrop closes open context menu, compose modal, or help card cleanly
@@ -5807,6 +5988,10 @@ class GessoStudioApp:
 
         @nb.on_event("pointer_move")
         def _on_pointer_move(ctx: Any, ev: dict[str, Any]) -> None:
+            if self.recorder.is_recording:
+                scr_m = ev.get("screen")
+                if isinstance(scr_m, list) and len(scr_m) >= 2:
+                    self.recorder.record_cursor(float(scr_m[0]), float(scr_m[1]), clicked=False)
             if self._sc_hscroll_drag and ev.get("dragging"):
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 1:
@@ -6080,6 +6265,7 @@ class GessoStudioApp:
         @nb.on_event("pointer_up")
         def _on_pointer_up(_ctx: Any, _ev: dict[str, Any]) -> None:
             was_drag = bool(self._tr_drag or self._mixer_drag or self._pr_drag or self._score_drag)
+            was_fx_drag = bool(self._mixer_drag and self._mixer_drag.get("kind") == "fx_bar")
             self._pr_drag = None
             self._pr_hscroll_drag = False
             self._pr_marquee = None
@@ -6093,6 +6279,10 @@ class GessoStudioApp:
             self._mixer_drag = None
             self._curve_drag = None
             self._lab_drag = None
+            if was_fx_drag and self._fx_pending_edits:
+                self._fx_dirty_at = 0.0
+                if self._meter_thread is None:
+                    self.flush_fx_slider_edits(force=True)
             if was_drag and self._live_audio_sync_dirty:
                 self._live_audio_sync_at = 0.0
                 if self._meter_thread is None:
@@ -6307,6 +6497,10 @@ class GessoStudioApp:
                 self._lab_cut_hover_beat = None
                 self._lab_cut_hover_block_id = None
                 self._render_studio(ctx)
+                return
+
+            if key == "F9":
+                self.toggle_video_recording(ctx=ctx)
                 return
 
             if key in ("F1", "?"):
@@ -6601,6 +6795,19 @@ class GessoStudioApp:
             rect=play_rect,
         )
 
+        # Built-in YouTube 1080p + 48kHz Audio Recorder button (`SPEC-038` / `F9`)
+        if self.recorder.is_recording:
+            el_s = int(self.recorder.elapsed_sec)
+            rec_lbl = f"■ {el_s // 60:02d}:{el_s % 60:02d}"
+            rec_acc = 0xEF4444
+        elif self.recorder.is_exporting:
+            rec_lbl = f"⏳ {int(round(self.recorder.export_progress * 100)):d}%"
+            rec_acc = 0xD97706
+        else:
+            rec_lbl = "● Rec"
+            rec_acc = 0x991B1B
+        nb.button("btn_rec_video", rec_lbl, accent=C.from_hex(rec_acc), rect=(812.0, 11.0, 74.0, 28.0))
+
         help_rect = (vw - 210.0, 11.0, 28.0, 28.0)
         undo_rect = (vw - 176.0, 11.0, 78.0, 28.0)
         redo_rect = (vw - 92.0, 11.0, 78.0, 28.0)
@@ -6632,6 +6839,29 @@ class GessoStudioApp:
             self._render_help_card(ctx, vw, vh)
         else:
             ctx.patch_overlay("modal_popover", [], z_layer=10)
+
+        # While video recording is active, track cursor hover across panels & cache widget centers (`BUG-048`)
+        if self.recorder.is_recording:
+            for hr in sc.hit_regions:
+                hr.hover_events = True
+            if self.view_mode != "canvas":
+                sc.hit_region(
+                    "rec_cursor_bg",
+                    0.0,
+                    0.0,
+                    vw,
+                    vh,
+                    capture_drag=False,
+                    hover_events=True,
+                    cursor="default",
+                    layer=-100,
+                )
+            centers: dict[str, tuple[float, float]] = {}
+            for w in getattr(nb, "_widgets", ()):
+                r = getattr(w, "rect", None)
+                if r is not None and len(r) == 4:
+                    centers[str(w.id)] = (float(r[0]) + float(r[2]) * 0.5, float(r[1]) + float(r[3]) * 0.5)
+            self._rec_widget_centers = centers
 
         return ws
 
@@ -8945,6 +9175,7 @@ class GessoStudioApp:
             )
             bx += 71.0
             nb.button("btn_tr_thaw", "Thaw", accent=C.from_hex(0xF59E0B), rect=(bx, 87.0, 54.0, 28.0))
+            q_cnt_tr = self.render_queue_count()
             for wid, lbl, acc, rect in [
                 (
                     "btn_play_track",
@@ -8952,7 +9183,12 @@ class GessoStudioApp:
                     0xF59E0B if self._play_loading else (0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E),
                     play_tr_r,
                 ),
-                ("btn_tr_render", "✦ Render", 0xA855F7, render_r),
+                (
+                    "btn_tr_render",
+                    f"✦ +Q ({q_cnt_tr})" if q_cnt_tr > 0 else "✦ Render",
+                    0x7C3AED if q_cnt_tr > 0 else 0xA855F7,
+                    render_r,
+                ),
             ]:
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
         else:
@@ -8970,6 +9206,7 @@ class GessoStudioApp:
             pre_r = (auto_r[0] - pre_w - 4.0, 87.0, pre_w, 28.0)
             pre_opts = [(k, str(v["label"])) for k, v in AUTOMATION_PRESETS.items()]
             nb.dropdown("tr_auto_preset_sel", "", pre_opts, value=self._tr_auto_preset, rect=pre_r)
+            q_cnt_tr2 = self.render_queue_count()
             for wid, lbl, acc, rect in [
                 ("btn_tr_add_auto", "+ Auto", 0x818CF8, auto_r),
                 (
@@ -8978,7 +9215,12 @@ class GessoStudioApp:
                     0xF59E0B if self._play_loading else (0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E),
                     play_tr_r,
                 ),
-                ("btn_tr_render", "✦ Render", 0xA855F7, render_r),
+                (
+                    "btn_tr_render",
+                    f"✦ +Q ({q_cnt_tr2})" if q_cnt_tr2 > 0 else "✦ Render",
+                    0x7C3AED if q_cnt_tr2 > 0 else 0xA855F7,
+                    render_r,
+                ),
             ]:
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
@@ -9520,6 +9762,7 @@ class GessoStudioApp:
         nb.dropdown("mix_board_sel", "Mixer", bd_opts, value=board.id, rect=bd_r)
         sc.hit_region(f"node:{board.id}", *bd_r, capture_drag=False)
 
+        q_cnt_mx = self.render_queue_count()
         for wid, lbl, acc, rect in [
             ("btn_mix_add_ch", "+ Channel", 0x38BDF8, (cx + 196.0, 87.0, 84.0, 28.0)),
             (
@@ -9528,7 +9771,12 @@ class GessoStudioApp:
                 0xF59E0B if self._play_loading else (0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E),
                 (vw - 384.0, 87.0, 84.0, 28.0),
             ),
-            ("btn_tr_render", "✦ Render", 0xA855F7, (vw - 294.0, 87.0, 84.0, 28.0)),
+            (
+                "btn_tr_render",
+                f"✦ +Q ({q_cnt_mx})" if q_cnt_mx > 0 else "✦ Render",
+                0x7C3AED if q_cnt_mx > 0 else 0xA855F7,
+                (vw - 294.0, 87.0, 84.0, 28.0),
+            ),
             ("btn_mix_bounce", "Bounce", 0x64748B, (vw - 204.0, 87.0, 74.0, 28.0)),
             ("btn_export_master", "⬇ Export WAV", 0x16A34A, (vw - 124.0, 87.0, 112.0, 28.0)),
         ]:
@@ -10124,7 +10372,17 @@ class GessoStudioApp:
             ),
             None,
         )
-        if linked_tr is not None and g.is_stale(linked_tr.id):
+        sc_q_cnt = self.render_queue_count()
+        linked_rendering = False
+        if linked_tr is not None:
+            for cl in linked_tr.payload.get("clips") or ():
+                cid_s = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+                if cid_s and self.render_node_status(cid_s) is not None:
+                    linked_rendering = True
+                    break
+        if linked_rendering or sc_q_cnt > 0:
+            tr_btn_lbl, tr_btn_col = f"◌ Queue ({sc_q_cnt})", 0x7C3AED
+        elif linked_tr is not None and g.is_stale(linked_tr.id):
             tr_btn_lbl, tr_btn_col = "↻ Sync Track", 0xD97706
         elif linked_tr is not None:
             tr_btn_lbl, tr_btn_col = "✓ Track", 0x0284C7
@@ -10988,10 +11246,6 @@ class GessoStudioApp:
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
-        if phrase is not None and not phrase.is_editable:
-            thaw_r = (gen_x + gen_w + 5.0, 87.0, 56.0 if compact else 80.0, 28.0)
-            nb.button("btn_thaw_phrase", "Thaw" if compact else "Thaw Copy", accent=C.from_hex(0xF59E0B), rect=thaw_r)
-
         voice_opts = [
             (v.id, (_display_name(v)[:16] + "…") if len(_display_name(v)) > 17 else _display_name(v))
             for v in self._voices()
@@ -10999,6 +11253,18 @@ class GessoStudioApp:
         v_w = 166.0 if compact else 196.0
         snap_w = 74.0 if compact else 86.0
         v_rect = (vw - 298.0 - snap_w - 6.0 - v_w, 87.0, v_w, 28.0)
+
+        if phrase is not None and not phrase.is_editable:
+            thaw_x = gen_x + gen_w + 5.0
+            avail_thaw = v_rect[0] - thaw_x - 6.0
+            if avail_thaw >= 36.0:
+                thaw_w = min(56.0 if compact else 80.0, avail_thaw)
+                nb.button(
+                    "btn_thaw_phrase",
+                    "Thaw" if thaw_w < 70.0 else "Thaw Copy",
+                    accent=C.from_hex(0xF59E0B),
+                    rect=(thaw_x, 87.0, thaw_w, 28.0),
+                )
         nb.dropdown("voice_sel", "Voice", voice_opts, value=voice.id if voice else "", rect=v_rect)
         if voice is not None:
             sc.hit_region(f"node:{voice.id}", *v_rect, capture_drag=False)
@@ -11192,11 +11458,13 @@ class GessoStudioApp:
         ipa = text_to_ipa(lyrics_text)
 
         sc.text(rx + 12, py + 10, "Finnish Lyrics & Guard", font_size=12.0, bold=True)
-        lyr_target_id = str(phrase.payload.get("lyrics_node_id") or (phrase.id if phrase else ""))
-        ta_h = max(104.0, min(172.0, ph * 0.31))
+        cur_lnid = str(phrase.payload.get("lyrics_node_id") or "").strip() if phrase is not None else ""
+        has_linked_lyr = bool(cur_lnid and cur_lnid in self.controller.graph)
+        lyr_target_id = cur_lnid if has_linked_lyr else (phrase.id if phrase else "")
+        ta_h = max(84.0, min(148.0, ph * 0.27))
         # BUG-022 fix: cover BOTH header AND the full Lyrics TextArea so right-click works anywhere inside the box!
         if lyr_target_id and lyr_target_id in self.controller.graph:
-            sc.hit_region(f"node:{lyr_target_id}", rx, py, rw, 36.0 + ta_h, capture_drag=False)
+            sc.hit_region(f"node:{lyr_target_id}", rx, py, rw, 60.0 + ta_h, capture_drag=False)
 
         is_inst_voice = voice is not None and str(voice.payload.get("role", "instrument")) != "vocal"
         is_overflow = "overflow" in report.status.lower()
@@ -11218,35 +11486,69 @@ class GessoStudioApp:
             font_size=10.5, mono=True, bold=True, color=C.from_hex(0xF8FAFC),
         )
 
-        ta_r = (rx + 10.0, py + 36.0, rw - 20.0, ta_h)
+        # Lyrics Source Strip (`SPEC-039`): attach/share/detach a canonical `text` lyrics node on ANY editable or derived phrase!
+        is_derived_phr = phrase is not None and not phrase.is_editable
+        default_src_lbl = "ƒ Auto (inherited)" if is_derived_phr else "Inline (phrase)"
+        lyr_opts: list[tuple[str, str]] = [("", default_src_lbl)]
+        for tn in self.controller.graph.nodes(kind="text"):
+            role = str(tn.payload.get("role", "")).lower()
+            if role == "lyrics" or tn.id == cur_lnid:
+                t_lbl = _display_name(tn)
+                if len(t_lbl) > 22:
+                    t_lbl = t_lbl[:21] + "…"
+                lyr_opts.append((tn.id, f"¶ {t_lbl}"))
+        nb.dropdown(
+            "lyrics_source_sel",
+            "",
+            lyr_opts,
+            value=cur_lnid if has_linked_lyr else "",
+            rect=(rx + 10.0, py + 34.0, rw - 82.0, 22.0),
+        )
+        act_lbl = ("× Auto" if is_derived_phr else "× Inline") if has_linked_lyr else "+ Text"
+        act_acc = 0x475569 if has_linked_lyr else 0x0284C7
+        nb.button(
+            "btn_lyrics_source_act",
+            act_lbl,
+            accent=C.from_hex(act_acc),
+            rect=(rx + rw - 68.0, py + 34.0, 58.0, 22.0),
+        )
+
+        ta_r = (rx + 10.0, py + 60.0, rw - 20.0, ta_h)
+        ta_placeholder = (
+            "[Chorus]\nType lyrics (auto-links a text node)..."
+            if is_derived_phr
+            else ("[Chorus]\nKirjoita suomenkieliset lyriikat..." if not is_inst_voice else "Optional lyrics / notes (instrument voice)...")
+        )
         nb.text_area(
             "lyrics_area", "",
             value=lyrics_text,
-            placeholder="[Chorus]\nKirjoita suomenkieliset lyriikat..." if not is_inst_voice else "Optional lyrics / notes (instrument voice)...",
+            placeholder=ta_placeholder,
             rect=ta_r,
         )
 
-        info_y = py + 42 + ta_h
+        info_y = py + 66 + ta_h
+        syl_line = f"Syllables ({len(syls)}): {' · '.join(syls[:10])}" if syls else ("Instrument voice (no lyrics needed)" if is_inst_voice else "Syllables: —")
+        ipa_line = f"IPA: {ipa}" if ipa else "IPA: —"
         sc.text(
             rx + 12, info_y,
-            f"Syllables ({len(syls)}): {' · '.join(syls[:10])}" if syls else ("Instrument voice (no lyrics needed)" if is_inst_voice else "Syllables: —"),
-            font_size=10.5, mono=True, color=C.from_hex(0x38BDF8 if syls else 0x64748B), max_width=rw - 24,
+            self._trunc(syl_line, rw - 24.0, 10.5, mono=True),
+            font_size=10.5, mono=True, color=C.from_hex(0x38BDF8 if syls else 0x64748B),
         )
         sc.text(
-            rx + 12, info_y + 20,
-            f"IPA: {ipa[:44]}" if ipa else "IPA: —",
-            font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1 if ipa else 0x64748B), max_width=rw - 24,
+            rx + 12, info_y + 18,
+            self._trunc(ipa_line, rw - 24.0, 10.0, mono=True),
+            font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1 if ipa else 0x64748B),
         )
         if report.warnings and (not is_inst_voice or syls):
             sc.rounded_rect(
-                rx + 10, info_y + 38, rw - 20, 24, corner_radius=5,
+                rx + 10, info_y + 36, rw - 20, 22, corner_radius=5,
                 fill=C(127, 29, 29, 210), border_width=1.0, border_color=C.from_hex(0xF87171),
             )
             warn_s = str(report.warnings[0])
             if len(warn_s) > 42:
                 warn_s = warn_s[:41] + "…"
             sc.text(
-                rx + 15, info_y + 44,
+                rx + 15, info_y + 41,
                 warn_s,
                 font_size=9.5, mono=True, color=C.from_hex(0xFECACA),
             )
@@ -13226,6 +13528,16 @@ class GessoStudioApp:
                         self.sync_external_changes(from_worker=True, push_ui=True)
                     except Exception:
                         pass
+                if self.recorder.is_recording:
+                    cur_sec = int(self.recorder.elapsed_sec)
+                    if cur_sec != self._rec_last_sec_drawn:
+                        self._rec_last_sec_drawn = cur_sec
+                        self._push_notebook_update()
+                elif self.recorder.is_exporting:
+                    cur_pct = int(round(self.recorder.export_progress * 20.0))
+                    if cur_pct != self._rec_last_sec_drawn:
+                        self._rec_last_sec_drawn = cur_pct
+                        self._push_notebook_update()
             self._stop_meter_ev.wait(1.0 / 30.0)
 
     def run(self) -> int:

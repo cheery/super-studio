@@ -45,7 +45,18 @@ typedef struct {
     volatile uint32_t aud_write;
     volatile uint32_t aud_read;
     studio_audition_cmd aud_ring[STUDIO_AUDITION_RING];
+
+    /* Single-producer (C audio thread) / single-consumer (Python drainer) PCM capture ring (`SPEC-038`). */
+    volatile int32_t rec_enabled;
+    volatile uint32_t rec_cap;
+    volatile uint32_t rec_write;
+    volatile uint32_t rec_read;
+    float *rec_buf;
+    void *rec_host;
+    volatile int64_t rec_last_host_frame;
 } studio_control_block;
+
+extern int64_t gestate_host_frames(void *h);
 
 typedef struct {
     const float *pcm;       /* Interleaved stereo float32 (length == frames * 2) */
@@ -108,6 +119,7 @@ void studio_control_init(studio_control_block *ctrl) {
     ctrl->master_gain = 1.0;
     ctrl->mix_enabled = 1;
     ctrl->notes_enabled = 1;
+    ctrl->rec_last_host_frame = -1;
     for (int i = 0; i < STUDIO_MAX_CHANNELS; i++) {
         ctrl->ch_gain[i] = 1.0;
         ctrl->ch_pan[i] = 0.0;
@@ -420,14 +432,43 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
 }
 
 /* Host.c ABI entry point 1: fill stereo interleaved float32 output buffer. */
+static inline void studio_rec_capture(studio_control_block *ctrl, const float *out,
+                                      int64_t n, int is_mix) {
+    if (!ctrl || !ctrl->rec_enabled || !ctrl->rec_buf || ctrl->rec_cap == 0 || n <= 0) {
+        return;
+    }
+    uint32_t cap = ctrl->rec_cap;
+    int64_t hf = ctrl->rec_host ? gestate_host_frames(ctrl->rec_host) : -2;
+    /* Within a single host block (`h->frames` unchanged), the 2nd (`leaving`) mix call
+     * overwrites the 1st (`current`) mix call with the finalized crossfaded sum (`BUG-048`).
+     * Every new host block (render, single-call fade mix, or 1st crossfade mix) advances `rec_write`. */
+    int same_block = (is_mix && hf >= 0 && hf == ctrl->rec_last_host_frame);
+    uint32_t w = ctrl->rec_write;
+    uint32_t base_w = same_block ? (w - (uint32_t)n) : w;
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t idx = (base_w + (uint32_t)i) % cap;
+        ctrl->rec_buf[idx * 2] = out[i * 2];
+        ctrl->rec_buf[idx * 2 + 1] = out[i * 2 + 1];
+    }
+    __sync_synchronize();
+    if (!same_block) {
+        ctrl->rec_last_host_frame = hf;
+        ctrl->rec_write = w + (uint32_t)n;
+    }
+}
+
 void studio_render_block_f32(void *state, float *out, int64_t n, void *control) {
-    render_core((studio_slot_state *)state, out, n, (studio_control_block *)control, 0, 1.0, 1.0);
+    studio_control_block *ctrl = (studio_control_block *)control;
+    render_core((studio_slot_state *)state, out, n, ctrl, 0, 1.0, 1.0);
+    studio_rec_capture(ctrl, out, n, 0);
 }
 
 /* Host.c ABI entry point 2: accumulate ramped stereo interleaved float32 for click-free crossfade. */
 void studio_render_block_mix_f32(void *state, float *out, int64_t n, void *control,
                                  double g0, double g1) {
-    render_core((studio_slot_state *)state, out, n, (studio_control_block *)control, 1, g0, g1);
+    studio_control_block *ctrl = (studio_control_block *)control;
+    render_core((studio_slot_state *)state, out, n, ctrl, 1, g0, g1);
+    studio_rec_capture(ctrl, out, n, 1);
 }
 
 /* Fast GIL-free native DSP kernels for `engine/mixer_dsp.py` (`BUG-038`).

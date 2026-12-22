@@ -30,6 +30,15 @@
 
 ## Done
 
+### WRK-045: Live Lyrics Attachment on Derived & Generated Phrases (`SPEC-039`)
+- **Because:** Generated / derived phrases (`phrase.arrange` in `ƒ Lab`, `phrase.concat`, `phrase.transpose`, `phrase.chords`, etc.) are immutable in the DAG so their notes stay live-linked to their recipe, which blocked writing lyrics onto them without breaking provenance via `Thaw`.
+- **Spec:** `specs/039-derived-phrase-lyrics-attachment.md`
+
+### WRK-044: Built-in YouTube 1080p Video & Bit-Exact 48 kHz Audio Recorder (`SPEC-038`)
+- **Because:** GNOME/Wayland's built-in Print Screen screencast records no audio and captures arbitrary desktop chrome/resolutions; musicians showcasing Super Studio on YouTube need a 1-click built-in recorder inside Super Studio that captures bit-exact 48 kHz stereo audio straight from the native C audio engine plus crisp `1920×1080` 30 fps H.264/AAC MP4 video with visible cursor & click feedback and zero lag during composition.
+- **Spec:** `specs/038-builtin-youtube-video-and-audio-recorder.md`
+- **Postcondition:** Shipped lock-free SPSC stereo float32 PCM capture ring buffer (`262,144` frames, zero mutex/allocations on audio thread, crossfade-safe) in `engine/native/studio_audio_slots.c` & `LiveAudioEngine.{start,stop,drain}_recording()` (`engine/live_audio.py`), zero-lag `StudioSessionRecorder` + GPU-accelerated `1920×1080` 30 fps H.264/320 kbps 48 kHz AAC MP4 exporter with smart PNG caching & crisp vector cursor/click-ripple overlay in `engine/recorder.py` + standalone 1080p/4K/voiceover remix CLI `tools/record_youtube_demo.py`, and Topbar `● Rec` / `■ MM:SS` / `⏳ XX%` button (`F9` hotkey + `studio.rec_start`/`studio.rec_stop`) in `ui/{commands,gesso_app}.py`; verified by `tests/test_studio_recorder.py` (2 passed, real `ffprobe`-checked `1920×1080` `h264`/`yuv420p` + `48000 Hz` stereo `aac` MP4 + visual inspection of `/tmp/youtube_rec_frame_1080p.png`), full `pytest -q tests` (`214 passed, 9 skipped`), and `tools/gate.py` 7/7 green.
+
 ### WRK-043: Phrase Mask ("Fraasimaski") in Phrase Editor & Scrollable `ƒ FX` Stack in `ƒ Lab` (`SPEC-037`)
 - **Because:** Composing melodies or counter-lines over a chord progression in the Phrase Editor currently relies on static key-scale shading rather than time-varying harmonic chord tones, letting off-chord notes slip in; meanwhile `ƒ Lab`'s stackable `ƒ FX` rack lacked `capture_wheel=True` and explicit scroll controls when stacking >3–4 modules.
 - **Spec:** `specs/037-phrase-mask-and-scrollable-fx-stack.md`

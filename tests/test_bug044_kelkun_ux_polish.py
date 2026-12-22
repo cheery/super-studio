@@ -274,3 +274,60 @@ def test_bug046_voice_engine_switch_recomputes_takes_in_place_without_rewiring(t
     assert not g.is_stale(rid)
     assert g.get(tr.id).payload["clips"][0]["source_node_id"] == rid
 
+
+def test_bug049_fx_bar_drag_commits_and_never_snaps_back_in_desktop_mode(tmp_path: Path) -> None:
+    """`BUG-049`: dragging `fx_bar` in desktop mode (`_meter_thread` active) commits cleanly and never snaps back."""
+    from ui.gesso_app import GessoStudioApp
+
+    studio = GessoStudioApp(tmp_path / "proj_bug049", enable_audio=False)
+    try:
+        # Focus Mixer board & pick Piano channel's FX chain
+        bd = studio.controller.graph.nodes(kind="mix_board")[0]
+        assert studio.run_command(f"view.focus {bd.id} open_editor=true", toast=False).ok
+        studio.selected_mixer_channel_id = "ch_piano"
+        studio.notebook.build_update_messages()
+
+        fx_id = str(studio.controller.graph.get("ch_piano").payload.get("fx_chain_node_id") or "")
+        assert fx_id and fx_id in studio.controller.graph
+        # Ensure module 0 has a draggable parameter (e.g. HPF `freq_hz`)
+        meta = studio._fx_bar_meta.get((0, 0))
+        assert meta is not None
+        fid, pkey, lo, hi, step_v, bar_w = meta
+        assert fid == fx_id
+        orig_val = float(studio.controller.graph.get(fx_id).payload["modules"][0][pkey])
+
+        # Simulate active desktop `_meter_thread` (the exact code path where `from_worker=True` raised `TypeError`!)
+        studio._meter_thread = object()  # type: ignore[assignment]
+        try:
+            # Pointer down & drag `fx_bar:0:0` to 85% across the bar
+            studio.notebook.handle_event({
+                "type": "pointer_down",
+                "region_id": "fx_bar:0:0",
+                "button": "left",
+                "screen": [120.0, 560.0],
+                "local": [bar_w * 0.85, 8.0],
+                "clicks": 1,
+            })
+            assert (fx_id, 0, pkey) in studio._fx_pending_edits
+            staged_val = studio._fx_pending_edits[(fx_id, 0, pkey)]
+            assert abs(staged_val - orig_val) > 1e-3
+
+            # Mid-drag flush should defer until mouse release (no intermediate Undo spam!)
+            assert studio.flush_fx_slider_edits(force=False) == 0
+            assert (fx_id, 0, pkey) in studio._fx_pending_edits
+
+            # Release mouse -> marks `_fx_dirty_at = 0.0` so next meter tick commits immediately!
+            studio.notebook.handle_event({"type": "pointer_up", "region_id": "fx_bar:0:0", "screen": [120.0, 560.0]})
+            assert studio._fx_dirty_at == 0.0
+
+            # Simulate `_meter_push_loop` calling `flush_fx_slider_edits()` (must NOT raise TypeError or snap back!)
+            applied = studio.flush_fx_slider_edits(force=False)
+            assert applied == 1
+            assert not studio._fx_pending_edits
+            persisted = float(studio.controller.graph.get(fx_id).payload["modules"][0][pkey])
+            assert abs(persisted - staged_val) < 1e-3, f"FX bar snapped back: expected {staged_val}, got {persisted}"
+        finally:
+            studio._meter_thread = None
+    finally:
+        studio.close()
+
