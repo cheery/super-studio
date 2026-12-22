@@ -59,6 +59,15 @@ from core import (
     track_total_beats_from_grid,
 )
 from core.procedural import SCALE_INTERVALS, parse_key_signature
+from core.rhythm_grid import (
+    cell_at_beat,
+    is_default_grid,
+    list_ruler_badges,
+    normalize_rhythm_grid,
+    resolve_grid_cells,
+    resolve_grid_lines,
+    snap_beat_to_grid,
+)
 from engine.audio_io import ensure_stereo_f32, read_audio_file, read_audio_peaks
 from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
 from engine.gesture_schema import GESTURE_STYLES
@@ -135,6 +144,7 @@ DEFAULT_VIEW_TOP_PITCH = 76  # E5
 VISIBLE_PITCH_ROWS = 24
 KEY_RAIL_W = 52.0
 PR_HEADER_H = 28.0
+PR_RULER_H = 18.0
 PR_HSCROLL_H = 12.0
 PR_WHEEL_THRESHOLD = 0.65
 PR_ZOOM_MIN = 24.0
@@ -313,6 +323,8 @@ class GessoStudioApp:
         self.pr_left_beat: float = 0.0
         self._pr_scroll_accum: float = 0.0
         self._pr_hscroll_drag: bool = False
+        self._pr_grid_sel: tuple[float, float] | None = None
+        self._pr_grid_drag: dict[str, Any] | None = None
         self.phrase_view_mode: str = "piano"  # "piano" | "steps" | "score"
         self.phrase_score_clef: str = "auto"
         self.score_note_dur: float = 1.0
@@ -3054,7 +3066,7 @@ class GessoStudioApp:
                     if grid_x <= hx <= grid_x + grid_w:
                         ov.rounded_rect(
                             hx - 1.5,
-                            py + PR_HEADER_H,
+                            py + PR_HEADER_H + PR_RULER_H,
                             3.0,
                             self._pr_grid_h(),
                             fill=self.gesso.Color.from_hex(0x22D3EE),
@@ -3293,7 +3305,7 @@ class GessoStudioApp:
 
     def _pr_grid_h(self) -> float:
         _px, _py, _pw, ph = self._pr_rect
-        return max(40.0, ph - PR_HEADER_H - PR_HSCROLL_H)
+        return max(40.0, ph - PR_HEADER_H - PR_RULER_H - PR_HSCROLL_H)
 
     @staticmethod
     def _phrase_time_sig(phrase: Node | None) -> str:
@@ -3350,9 +3362,65 @@ class GessoStudioApp:
         pitch = max(MIN_PITCH, min(MAX_PITCH, self.pr_top_pitch - row_idx))
         return beat, pitch
 
-    def _snap(self, beat: float) -> float:
+    def _active_rhythm_grid(self, phrase: Node | None = None) -> dict[str, Any] | None:
+        """Return canonical per-phrase hierarchical rhythm grid (`SPEC-041`), or `None` when default."""
+        p = phrase if phrase is not None else self._active_phrase()
+        if p is None:
+            return None
+        raw = p.metadata.get("rhythm_grid")
+        if not raw or not isinstance(raw, Mapping):
+            return None
+        try:
+            g = normalize_rhythm_grid(raw)
+            return None if is_default_grid(g) else g
+        except Exception:
+            return None
+
+    def _active_drum_map(self) -> dict[int, str]:
+        """Return short drum labels `{midi: name}` when the active Voice uses a drum WASM cartridge (`SPEC-041`)."""
+        wv = self._active_wasm_voice()
+        if wv is None:
+            return {}
+        _v, cart = wv
+        raw_dm = getattr(cart, "drum_map", None)
+        if not isinstance(raw_dm, Mapping) or not raw_dm:
+            return {}
+        short_aliases = {
+            "Closed Hat": "ClHat",
+            "Open Hat": "OpHat",
+            "Mid Tom": "Tom",
+            "Tambourine": "Tamb",
+        }
+        out: dict[int, str] = {}
+        for k, val in raw_dm.items():
+            try:
+                mp = int(k)
+            except (TypeError, ValueError):
+                continue
+            lbl = str(val).strip()
+            out[mp] = short_aliases.get(lbl, lbl[:6])
+        return out
+
+    def _snap(self, beat: float, phrase: Node | None = None) -> float:
+        p = phrase if phrase is not None else self._active_phrase()
+        rg = self._active_rhythm_grid(p)
+        if rg is not None and p is not None:
+            ts = self._phrase_time_sig(p)
+            bpb = beats_per_bar(ts)
+            tb = max(bpb, float(p.payload.get("length_bars", 4.0)) * bpb)
+            return snap_beat_to_grid(rg, beat, total_beats=tb, beats_per_bar=bpb, mode="nearest")
         s = max(0.0625, self.snap_beats)
         return max(0.0, round(beat / s) * s)
+
+    def _cell_dur(self, beat: float, phrase: Node | None = None) -> float:
+        p = phrase if phrase is not None else self._active_phrase()
+        rg = self._active_rhythm_grid(p)
+        if rg is not None and p is not None:
+            ts = self._phrase_time_sig(p)
+            bpb = beats_per_bar(ts)
+            tb = max(bpb, float(p.payload.get("length_bars", 4.0)) * bpb)
+            return round(max(0.0625, cell_at_beat(rg, beat, total_beats=tb, beats_per_bar=bpb).dur), 4)
+        return max(self.snap_beats, 0.5)
 
     def _slide_handle_coords(
         self, nt: Mapping[str, Any], row_h: float, grid_h: float
@@ -4152,10 +4220,70 @@ class GessoStudioApp:
 
         @nb.on_change("snap_sel")
         def _on_snap_sel(ctx: Any) -> None:
+            raw = str(ctx.value("snap_sel") or "").strip()
+            phrase = self._active_phrase()
+            if raw == "1/8T":
+                self.snap_beats = round(1.0 / 3.0, 4)
+                if phrase is not None:
+                    self.run_command(format_command("phrase.set_grid", phrase.id, default_subdiv=3, default_ratios="none"), ctx=ctx, toast=False)
+                return
+            if raw == "1/16T":
+                self.snap_beats = round(1.0 / 6.0, 4)
+                if phrase is not None:
+                    self.run_command(format_command("phrase.set_grid", phrase.id, default_subdiv=6, default_ratios="none"), ctx=ctx, toast=False)
+                return
+            if raw == "swing66":
+                self.snap_beats = 0.5
+                if phrase is not None:
+                    self.run_command(format_command("phrase.set_grid", phrase.id, default_subdiv=2, default_ratios="2,1"), ctx=ctx, toast=False)
+                return
             try:
-                self.run_command(format_command("view.snap", float(ctx.value("snap_sel"))), ctx=ctx, toast=False)
+                sb = float(raw)
+                self.run_command(format_command("view.snap", sb), ctx=ctx, toast=False)
+                if phrase is not None and self._active_rhythm_grid(phrase) is not None:
+                    ds = max(1, min(8, int(round(1.0 / max(0.125, sb)))))
+                    self.run_command(format_command("phrase.set_grid", phrase.id, default_subdiv=ds, default_ratios="none"), ctx=ctx, toast=False)
             except ValueError:
                 pass
+
+        def _apply_grid_split(
+            ctx: Any,
+            *,
+            div: int | None = None,
+            ratios: str | None = None,
+            per_beat: bool = False,
+            clear: bool = False,
+        ) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            sel = self._pr_grid_sel
+            if clear:
+                if sel is not None:
+                    self.run_command(format_command("phrase.set_grid", phrase.id, clear_span=f"{sel[0]:g}:{sel[1]:g}"), ctx=ctx, toast=False)
+                    self._pr_grid_sel = None
+                else:
+                    self.run_command(format_command("phrase.set_grid", phrase.id, reset=True), ctx=ctx, toast=False)
+                return
+            assert div is not None
+            if sel is not None:
+                kw_g: dict[str, Any] = {"span": f"{sel[0]:g}:{sel[1]:g}", "div": div}
+                if ratios is not None:
+                    kw_g["ratios"] = ratios
+                    if per_beat and (sel[1] - sel[0]) > 1.0 + 1e-4:
+                        kw_g["per_beat"] = True
+                self.run_command(format_command("phrase.set_grid", phrase.id, **kw_g), ctx=ctx, toast=False)
+            else:
+                kw_g = {"default_subdiv": div, "default_ratios": ratios or "none"}
+                self.run_command(format_command("phrase.set_grid", phrase.id, **kw_g), ctx=ctx, toast=False)
+
+        nb.on_click("btn_grid_div2")(lambda ctx: _apply_grid_split(ctx, div=2))
+        nb.on_click("btn_grid_div3")(lambda ctx: _apply_grid_split(ctx, div=3))
+        nb.on_click("btn_grid_div4")(lambda ctx: _apply_grid_split(ctx, div=4))
+        nb.on_click("btn_grid_div5")(lambda ctx: _apply_grid_split(ctx, div=5))
+        nb.on_click("btn_grid_sw")(lambda ctx: _apply_grid_split(ctx, div=2, ratios="2,1", per_beat=True))
+        nb.on_click("btn_grid_sw_span")(lambda ctx: _apply_grid_split(ctx, div=2, ratios="2,1", per_beat=False))
+        nb.on_click("btn_grid_clr")(lambda ctx: _apply_grid_split(ctx, clear=True))
 
         @nb.on_change("seed_input")
         def _on_seed_change(ctx: Any, ev: dict[str, Any]) -> None:
@@ -5851,6 +5979,62 @@ class GessoStudioApp:
                         self.audio.audition_note(midi_p, velocity=0.85, duration_sec=0.28)
                 return
 
+            if rid == "pr_grid_badge":
+                self._context_menu = None
+                self._pr_grid_sel = None
+                self._render_studio(ctx)
+                return
+
+            if rid == "pr_grid_ruler":
+                self._context_menu = None
+                phrase = self._active_phrase()
+                loc = ev.get("local")
+                if phrase is None or not isinstance(loc, list) or len(loc) < 1:
+                    return
+                lx_r = float(loc[0])
+                total_b = self._pr_total_beats()
+                raw_b = max(0.0, min(total_b, self.pr_left_beat + lx_r / max(12.0, self.pr_px_per_beat)))
+                beat_i = min(max(0.0, math.floor(raw_b)), max(0.0, total_b - 1.0))
+                rg = normalize_rhythm_grid(phrase.metadata.get("rhythm_grid"))
+
+                # Right-click a beat on the Grid Ruler cycles `÷3 -> ÷5 -> Sw66 -> Clear` in 1 click!
+                if btn == "right":
+                    cur_sp = next((sp for sp in rg["spans"] if sp["start"] <= raw_b + 1e-3 and raw_b < sp["end"] + 1e-3), None)
+                    if cur_sp is None:
+                        self.run_command(format_command("phrase.set_grid", phrase.id, span=f"{beat_i:g}:{beat_i + 1.0:g}", div=3), ctx=ctx, toast=False)
+                    elif int(cur_sp["div"]) == 3 and not cur_sp.get("ratios"):
+                        self.run_command(format_command("phrase.set_grid", phrase.id, span=f"{cur_sp['start']:g}:{cur_sp['end']:g}", div=5), ctx=ctx, toast=False)
+                    elif int(cur_sp["div"]) == 5 and not cur_sp.get("ratios"):
+                        self.run_command(format_command("phrase.set_grid", phrase.id, span=f"{cur_sp['start']:g}:{cur_sp['end']:g}", div=2, ratios="2,1"), ctx=ctx, toast=False)
+                    else:
+                        self.run_command(format_command("phrase.set_grid", phrase.id, clear_span=f"{cur_sp['start']:g}:{cur_sp['end']:g}"), ctx=ctx, toast=False)
+                    return
+
+                if btn != "left":
+                    return
+
+                # Check if user grabbed the internal divider handle of an existing 2-way weighted/swing span
+                for sp in rg["spans"]:
+                    if int(sp["div"]) == 2 and sp.get("ratios") and len(sp["ratios"]) == 2:
+                        r0, r1 = float(sp["ratios"][0]), float(sp["ratios"][1])
+                        split_b = float(sp["start"]) + (float(sp["end"]) - float(sp["start"])) * (r0 / max(1e-6, r0 + r1))
+                        div_lx = (split_b - self.pr_left_beat) * self.pr_px_per_beat
+                        if abs(lx_r - div_lx) <= 8.0:
+                            self._pr_grid_sel = (float(sp["start"]), float(sp["end"]))
+                            self._pr_grid_drag = {
+                                "kind": "swing_div",
+                                "start": float(sp["start"]),
+                                "end": float(sp["end"]),
+                                "last_pct": int(round(100.0 * r0 / max(1e-6, r0 + r1))),
+                            }
+                            return
+
+                # Otherwise start selecting a beat/span range `[s0, s1)` on the Grid Ruler!
+                self._pr_grid_sel = (beat_i, min(total_b, beat_i + 1.0))
+                self._pr_grid_drag = {"kind": "span_sel", "anchor": beat_i}
+                self._render_studio(ctx)
+                return
+
             if rid != "piano_roll":
                 self._context_menu = None
                 return
@@ -5953,8 +6137,8 @@ class GessoStudioApp:
                 ctx.toast("Phrase is derived/immutable — right-click or click Thaw to edit")
                 return
             beat, pitch = self._local_to_beat_pitch(lx, ly)
-            snapped_beat = self._snap(beat)
-            dur = max(self.snap_beats, 0.5)
+            snapped_beat = self._snap(beat, phrase)
+            dur = self._cell_dur(snapped_beat, phrase)
             mask_node = self._active_mask_phrase(phrase)
             if mask_node is not None and self._active_mask_enforced(phrase):
                 if not phrase_mask_is_allowed(mask_node.payload, snapped_beat, pitch):
@@ -6034,6 +6218,31 @@ class GessoStudioApp:
                             )
                             if midi_p != prev_p and self.audio is not None:
                                 self.audio.audition_note(midi_p, velocity=0.82, duration_sec=0.22)
+                return
+            if self._pr_grid_drag and ev.get("dragging"):
+                loc = ev.get("local")
+                phrase = self._active_phrase()
+                if phrase is not None and isinstance(loc, list) and len(loc) >= 1:
+                    lx_r = float(loc[0])
+                    total_b = self._pr_total_beats()
+                    raw_b = max(0.0, min(total_b, self.pr_left_beat + lx_r / max(12.0, self.pr_px_per_beat)))
+                    if self._pr_grid_drag["kind"] == "swing_div":
+                        s0 = float(self._pr_grid_drag["start"])
+                        s1 = float(self._pr_grid_drag["end"])
+                        frac = max(0.50, min(0.75, (raw_b - s0) / max(0.1, s1 - s0)))
+                        pct = int(round(frac * 100.0))
+                        if pct != int(self._pr_grid_drag["last_pct"]):
+                            self._pr_grid_drag["last_pct"] = pct
+                            self.run_command(
+                                format_command("phrase.set_grid", phrase.id, span=f"{s0:g}:{s1:g}", div=2, ratios=f"{pct},{100 - pct}"),
+                                ctx=ctx,
+                                toast=False,
+                            )
+                    else:
+                        anc = float(self._pr_grid_drag["anchor"])
+                        cur_bi = min(max(0.0, math.floor(raw_b)), max(0.0, total_b - 1.0))
+                        self._pr_grid_sel = (min(anc, cur_bi), min(total_b, max(anc, cur_bi) + 1.0))
+                        self._render_studio(ctx)
                 return
             if self._pr_hscroll_drag and ev.get("dragging"):
                 loc = ev.get("local")
@@ -6222,13 +6431,17 @@ class GessoStudioApp:
                         )
                 return
             if mode == "resize":
-                raw_end = max(self._pr_drag["orig_start"] + self.snap_beats, beat)
-                new_dur = max(self.snap_beats, self._snap(raw_end - self._pr_drag["orig_start"]))
+                orig_s = float(self._pr_drag["orig_start"])
+                min_d = min(self.snap_beats, self._cell_dur(orig_s, phrase))
+                snapped_end = self._snap(max(orig_s + min_d * 0.5, beat), phrase)
+                if snapped_end <= orig_s + 1e-4:
+                    snapped_end = orig_s + self._cell_dur(orig_s, phrase)
+                new_dur = max(0.0625, round(snapped_end - orig_s, 4))
                 mask_node = self._active_mask_phrase(phrase)
                 if mask_node is not None and self.pr_mask_enforce:
                     max_d = phrase_mask_max_dur(
                         mask_node.payload,
-                        float(self._pr_drag["orig_start"]),
+                        orig_s,
                         int(self._pr_drag["orig_pitch"]),
                         new_dur,
                     )
@@ -6239,7 +6452,7 @@ class GessoStudioApp:
                     self.run_command(format_command("note.resize", phrase.id, idx=idx, dur=new_dur), ctx=ctx, toast=False)
             else:
                 delta_b = beat - float(self._pr_drag["start_beat"])
-                new_start = self._snap(max(0.0, float(self._pr_drag["orig_start"]) + delta_b))
+                new_start = self._snap(max(0.0, float(self._pr_drag["orig_start"]) + delta_b), phrase)
                 eff_pitch = pitch
                 mask_node = self._active_mask_phrase(phrase)
                 if mask_node is not None and self.pr_mask_enforce:
@@ -6269,6 +6482,7 @@ class GessoStudioApp:
             self._pr_drag = None
             self._pr_hscroll_drag = False
             self._pr_marquee = None
+            self._pr_grid_drag = None
             self._score_drag = None
             self._sc_hscroll_drag = False
             self._sc_vscroll_drag = False
@@ -6438,6 +6652,62 @@ class GessoStudioApp:
                     if steps != 0:
                         min_top = LAB_MIN_PITCH + LAB_VISIBLE_PITCH_ROWS - 1
                         self._lab_top_pitch = max(min_top, min(LAB_MAX_PITCH, self._lab_top_pitch + steps))
+                self._render_studio(ctx)
+                return
+
+            if rid == "pr_grid_badge":
+                self._context_menu = None
+                self._pr_grid_sel = None
+                self._render_studio(ctx)
+                return
+
+            if rid == "pr_grid_ruler":
+                self._context_menu = None
+                phrase = self._active_phrase()
+                loc = ev.get("local")
+                if phrase is None or not isinstance(loc, list) or len(loc) < 1:
+                    return
+                lx_r = float(loc[0])
+                total_b = self._pr_total_beats()
+                raw_b = max(0.0, min(total_b, self.pr_left_beat + lx_r / max(12.0, self.pr_px_per_beat)))
+                beat_i = min(max(0.0, math.floor(raw_b)), max(0.0, total_b - 1.0))
+                rg = normalize_rhythm_grid(phrase.metadata.get("rhythm_grid"))
+
+                # Right-click a beat on the Grid Ruler cycles `÷3 -> ÷5 -> Sw66 -> Clear` in 1 click!
+                if btn == "right":
+                    cur_sp = next((sp for sp in rg["spans"] if sp["start"] <= raw_b + 1e-3 and raw_b < sp["end"] + 1e-3), None)
+                    if cur_sp is None:
+                        self.run_command(format_command("phrase.set_grid", phrase.id, span=f"{beat_i:g}:{beat_i + 1.0:g}", div=3), ctx=ctx, toast=False)
+                    elif int(cur_sp["div"]) == 3 and not cur_sp.get("ratios"):
+                        self.run_command(format_command("phrase.set_grid", phrase.id, span=f"{cur_sp['start']:g}:{cur_sp['end']:g}", div=5), ctx=ctx, toast=False)
+                    elif int(cur_sp["div"]) == 5 and not cur_sp.get("ratios"):
+                        self.run_command(format_command("phrase.set_grid", phrase.id, span=f"{cur_sp['start']:g}:{cur_sp['end']:g}", div=2, ratios="2,1"), ctx=ctx, toast=False)
+                    else:
+                        self.run_command(format_command("phrase.set_grid", phrase.id, clear_span=f"{cur_sp['start']:g}:{cur_sp['end']:g}"), ctx=ctx, toast=False)
+                    return
+
+                if btn != "left":
+                    return
+
+                # Check if user grabbed the internal divider handle of an existing 2-way weighted/swing span
+                for sp in rg["spans"]:
+                    if int(sp["div"]) == 2 and sp.get("ratios") and len(sp["ratios"]) == 2:
+                        r0, r1 = float(sp["ratios"][0]), float(sp["ratios"][1])
+                        split_b = float(sp["start"]) + (float(sp["end"]) - float(sp["start"])) * (r0 / max(1e-6, r0 + r1))
+                        div_lx = (split_b - self.pr_left_beat) * self.pr_px_per_beat
+                        if abs(lx_r - div_lx) <= 8.0:
+                            self._pr_grid_sel = (float(sp["start"]), float(sp["end"]))
+                            self._pr_grid_drag = {
+                                "kind": "swing_div",
+                                "start": float(sp["start"]),
+                                "end": float(sp["end"]),
+                                "last_pct": int(round(100.0 * r0 / max(1e-6, r0 + r1))),
+                            }
+                            return
+
+                # Otherwise start selecting a beat/span range `[s0, s1)` on the Grid Ruler!
+                self._pr_grid_sel = (beat_i, min(total_b, beat_i + 1.0))
+                self._pr_grid_drag = {"kind": "span_sel", "anchor": beat_i}
                 self._render_studio(ctx)
                 return
 
@@ -10478,6 +10748,7 @@ class GessoStudioApp:
                 clef=str(st.get("clef", "auto")),
                 voice_payload=(vnode.payload if vnode else None),
                 syllables=syls,
+                rhythm_grid=(pnode.metadata.get("rhythm_grid") if pnode is not None else None),
             )
             shared_header_w = max(shared_header_w, compute_staff_header_width(eng, line_gap))
             has_lyr = bool(syls)
@@ -10727,6 +10998,7 @@ class GessoStudioApp:
             clef=self.phrase_score_clef,
             voice_payload=(voice.payload if voice else None),
             syllables=syls,
+            rhythm_grid=(phrase.metadata.get("rhythm_grid") if phrase is not None else None),
         )
         self._phrase_score_engraved = eng
 
@@ -10949,25 +11221,110 @@ class GessoStudioApp:
         C = self.gesso.Color
         total_beats = self._pr_total_beats()
         self._set_pr_left_beat(self.pr_left_beat)
+        grid_y0 = py + PR_HEADER_H + PR_RULER_H
         grid_h = self._pr_grid_h()
         row_h = max(12.0, grid_h / VISIBLE_PITCH_ROWS)
         in_scale = parse_scale_pcs(self._get_key())
         mask_node = self._active_mask_phrase(phrase)
+        drum_map = self._active_drum_map()
+        rg_raw = phrase.metadata.get("rhythm_grid") if phrase is not None else None
+        rg = normalize_rhythm_grid(rg_raw) if isinstance(rg_raw, Mapping) else None
+        has_custom_grid = rg is not None and not is_default_grid(rg)
         grid_x = px + KEY_RAIL_W
         grid_w = max(40.0, pw - KEY_RAIL_W)
+        ts = self._phrase_time_sig(phrase)
+        bpb = beats_per_bar(ts)
 
-        sc.push_clip(px + 1, py + PR_HEADER_H, pw - 2, grid_h)
+        # --- Interactive Moldable Hierarchical Grid Ruler (`PR_RULER_H = 18px`, `SPEC-041`) ---
+        ruler_y = py + PR_HEADER_H
+        sc.rounded_rect(px + 1, ruler_y, pw - 2, PR_RULER_H, fill=C.from_hex(0x0D1526))
+        sc.rounded_rect(px + 1, ruler_y + PR_RULER_H - 1.0, pw - 2, 1.0, fill=C.from_hex(0x1E293B))
+        grid_badge_txt = "GRID*" if has_custom_grid else "GRID"
+        sc.text(
+            px + 6, ruler_y + 4.0,
+            grid_badge_txt, font_size=8.8, mono=True, bold=has_custom_grid,
+            color=C.from_hex(0xFBBF24 if has_custom_grid else 0x64748B),
+        )
+        sc.hit_region("pr_grid_badge", px + 1, ruler_y, KEY_RAIL_W - 2, PR_RULER_H, capture_drag=False, cursor="pointer")
+        sc.push_clip(grid_x, ruler_y, grid_w - 1, PR_RULER_H)
+        # Selected beat/span highlight on ruler
+        if self._pr_grid_sel is not None:
+            sx0 = max(grid_x, grid_x + (self._pr_grid_sel[0] - self.pr_left_beat) * self.pr_px_per_beat)
+            sx1 = min(px + pw, grid_x + (self._pr_grid_sel[1] - self.pr_left_beat) * self.pr_px_per_beat)
+            if sx1 > sx0 + 1.0:
+                sc.rounded_rect(
+                    sx0, ruler_y + 1.0, sx1 - sx0, PR_RULER_H - 3.0, corner_radius=3.0,
+                    fill=C(56, 189, 248, 70), border_width=1.0, border_color=C.from_hex(0x38BDF8),
+                )
+        # Bar numbers & beat ticks on ruler
+        bar_idx = max(0, int(math.floor(self.pr_left_beat / max(0.25, bpb))))
+        while True:
+            b_start = bar_idx * bpb
+            if b_start > total_beats + 0.01:
+                break
+            bx_bar = grid_x + (b_start - self.pr_left_beat) * self.pr_px_per_beat
+            if bx_bar > px + pw:
+                break
+            if bx_bar >= grid_x - 2.0:
+                sc.rounded_rect(bx_bar, ruler_y, 1.5, PR_RULER_H, fill=C.from_hex(0x475569))
+                b_lbl = f"B1 {ts}" if bar_idx == 0 else f"B{bar_idx + 1}"
+                sc.text(bx_bar + 3.0, ruler_y + 4.0, b_lbl, font_size=8.5, mono=True, color=C.from_hex(0x94A3B8))
+            b_i = 1.0
+            while b_i < bpb - 1e-4:
+                bx_b = grid_x + (b_start + b_i - self.pr_left_beat) * self.pr_px_per_beat
+                if grid_x <= bx_b <= px + pw:
+                    sc.rounded_rect(bx_b, ruler_y + PR_RULER_H - 6.0, 1.0, 5.0, fill=C.from_hex(0x334155))
+                b_i += 1.0
+            bar_idx += 1
+
+        # Custom span pills (`÷3`, `÷5`, `3:2`, `Sw66`, `3+3+2`) + draggable swing divider handle on ruler
+        if rg is not None:
+            for sp_b in list_ruler_badges(rg, total_beats):
+                rx0 = grid_x + (sp_b.start - self.pr_left_beat) * self.pr_px_per_beat
+                rx1 = grid_x + (sp_b.end - self.pr_left_beat) * self.pr_px_per_beat
+                if rx1 < grid_x or rx0 > px + pw:
+                    continue
+                cx0 = max(grid_x, rx0)
+                cx1 = min(px + pw, rx1)
+                if cx1 - cx0 >= 12.0:
+                    sc.rounded_rect(
+                        cx0 + 1.0, ruler_y + 2.0, cx1 - cx0 - 2.0, PR_RULER_H - 4.0, corner_radius=3.0,
+                        fill=C(245, 158, 11, 75), border_width=1.0, border_color=C.from_hex(0xF59E0B),
+                    )
+                    lbl_s = f"÷{sp_b.label}" if sp_b.label.isdigit() else sp_b.label
+                    sc.text(
+                        cx0 + 4.0, ruler_y + 3.5,
+                        self._trunc(lbl_s, max(10.0, cx1 - cx0 - 8.0), 8.5, mono=True),
+                        font_size=8.5, mono=True, bold=True, color=C.from_hex(0xFEF3C7),
+                    )
+                    if sp_b.div == 2 and sp_b.ratios and len(sp_b.ratios) == 2:
+                        r0, r1 = sp_b.ratios
+                        sb_div = sp_b.start + (sp_b.end - sp_b.start) * (r0 / max(1e-6, r0 + r1))
+                        dx = grid_x + (sb_div - self.pr_left_beat) * self.pr_px_per_beat
+                        if grid_x <= dx <= px + pw:
+                            sc.rounded_rect(dx - 2.0, ruler_y + 2.0, 4.0, PR_RULER_H - 4.0, corner_radius=1.5, fill=C.from_hex(0xFBBF24))
+        sc.pop_clip()
+        sc.hit_region("pr_grid_ruler", grid_x, ruler_y, grid_w, PR_RULER_H, capture_drag=True, cursor="ew-resize")
+
+        sc.push_clip(px + 1, grid_y0, pw - 2, grid_h)
         for r in range(VISIBLE_PITCH_ROWS):
             pitch = self.pr_top_pitch - r
-            ry = py + PR_HEADER_H + r * row_h
+            ry = grid_y0 + r * row_h
             pc = pitch % 12
             is_black = pc in BLACK_PCS
             in_key = pc in in_scale
+            drum_lbl = drum_map.get(pitch)
             sc.rounded_rect(
                 px + 1, ry, KEY_RAIL_W - 2, row_h - 1,
-                fill=C.from_hex(0x1E293B if is_black else 0x334155),
+                fill=C.from_hex(0x2D1F4B if drum_lbl else (0x1E293B if is_black else 0x334155)),
             )
-            if pc == 0 or r % 3 == 0:
+            if drum_lbl:
+                sc.text(
+                    px + 4, ry + max(1.0, (row_h - 10.0) * 0.4),
+                    self._trunc(drum_lbl, KEY_RAIL_W - 8.0, 9.0, mono=True),
+                    font_size=9.0, mono=True, bold=True, color=C.from_hex(0xFDE047),
+                )
+            elif pc == 0 or r % 3 == 0:
                 sc.text(
                     px + 6, ry + max(1.0, (row_h - 10.0) * 0.4),
                     midi_name(pitch), font_size=10.0, mono=True,
@@ -10983,7 +11340,19 @@ class GessoStudioApp:
                 )
             sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=row_col)
 
-        sc.push_clip(grid_x, py + PR_HEADER_H, grid_w - 1, grid_h)
+        sc.push_clip(grid_x, grid_y0, grid_w - 1, grid_h)
+        # Subtle warm amber highlight over custom tuplet / weighted rhythm cells (`SPEC-041`)
+        if has_custom_grid and rg is not None:
+            for gc in resolve_grid_cells(rg, total_beats, beats_per_bar=bpb):
+                if not (gc.is_tuplet or gc.is_weighted or gc.depth > 0):
+                    continue
+                cx0 = max(grid_x, grid_x + (gc.start - self.pr_left_beat) * self.pr_px_per_beat)
+                cx1 = min(px + pw, grid_x + (gc.end - self.pr_left_beat) * self.pr_px_per_beat)
+                if cx1 > cx0 + 1.0:
+                    sc.rounded_rect(
+                        cx0, grid_y0, cx1 - cx0, grid_h,
+                        fill=C(245, 158, 11, 22 if gc.depth > 0 else 14),
+                    )
         if mask_node is not None:
             m_spans, m_total = compute_phrase_mask_spans(mask_node.payload)
             if m_spans and m_total > 0.0:
@@ -11014,7 +11383,7 @@ class GessoStudioApp:
                             pitch = self.pr_top_pitch - r
                             if (pitch % 12) not in pcs_s:
                                 continue
-                            ry = py + PR_HEADER_H + r * row_h
+                            ry = grid_y0 + r * row_h
                             is_exact = pitch in exact_ps
                             sc.rounded_rect(
                                 mx0 + 0.5, ry + 0.5, max(2.0, mw_s - 1.0), max(2.0, row_h - 2.0),
@@ -11023,28 +11392,42 @@ class GessoStudioApp:
                                 border_width=0.8 if is_exact else 0.0,
                                 border_color=exact_bdr if is_exact else C(0, 0, 0, 0),
                             )
-        ts = self._phrase_time_sig(phrase)
-        bpb = beats_per_bar(ts)
-        b_step = beat_subdivision(ts)
-        bar_idx = max(0, int(math.floor(self.pr_left_beat / max(0.25, bpb))))
-        while True:
-            b_start = bar_idx * bpb
-            if b_start > total_beats + 0.01:
-                break
-            bx_bar = grid_x + (b_start - self.pr_left_beat) * self.pr_px_per_beat
-            if bx_bar > px + pw:
-                break
-            if bx_bar >= grid_x - 2.0:
-                sc.rounded_rect(bx_bar, py + PR_HEADER_H, 1.5, grid_h, fill=C.from_hex(0x334155))
-                b_lbl = f"B1 {ts}" if bar_idx == 0 else f"B{bar_idx + 1}"
-                sc.text(bx_bar + 3.0, py + PR_HEADER_H + 2.0, b_lbl, font_size=9.0, mono=True, color=C.from_hex(0x64748B))
-            sub = b_step
-            while sub < bpb - 1e-4:
-                bx_s = grid_x + (b_start + sub - self.pr_left_beat) * self.pr_px_per_beat
-                if grid_x <= bx_s <= px + pw:
-                    sc.rounded_rect(bx_s, py + PR_HEADER_H, 1.0, grid_h, fill=C.from_hex(0x1E293B))
-                sub += b_step
-            bar_idx += 1
+        # Hierarchical vertical grid lines from `core/rhythm_grid.py` (`SPEC-041`)
+        if has_custom_grid and rg is not None:
+            for gl in resolve_grid_lines(rg, total_beats, beats_per_bar=bpb):
+                bx = grid_x + (gl.beat - self.pr_left_beat) * self.pr_px_per_beat
+                if bx < grid_x - 2.0 or bx > px + pw + 1.0:
+                    continue
+                if gl.level == "bar":
+                    sc.rounded_rect(bx, grid_y0, 1.5, grid_h, fill=C.from_hex(0x334155))
+                elif gl.level == "beat":
+                    sc.rounded_rect(bx, grid_y0, 1.0, grid_h, fill=C.from_hex(0x253248))
+                elif gl.level == "primary":
+                    sc.rounded_rect(
+                        bx, grid_y0, 1.0, grid_h,
+                        fill=C(245, 158, 11, 88) if gl.is_custom else C.from_hex(0x162033),
+                    )
+                else:
+                    sc.rounded_rect(bx, grid_y0, 0.8, grid_h, fill=C(56, 189, 248, 80))
+        else:
+            b_step = beat_subdivision(ts)
+            bar_idx = max(0, int(math.floor(self.pr_left_beat / max(0.25, bpb))))
+            while True:
+                b_start = bar_idx * bpb
+                if b_start > total_beats + 0.01:
+                    break
+                bx_bar = grid_x + (b_start - self.pr_left_beat) * self.pr_px_per_beat
+                if bx_bar > px + pw:
+                    break
+                if bx_bar >= grid_x - 2.0:
+                    sc.rounded_rect(bx_bar, grid_y0, 1.5, grid_h, fill=C.from_hex(0x334155))
+                sub = b_step
+                while sub < bpb - 1e-4:
+                    bx_s = grid_x + (b_start + sub - self.pr_left_beat) * self.pr_px_per_beat
+                    if grid_x <= bx_s <= px + pw:
+                        sc.rounded_rect(bx_s, grid_y0, 1.0, grid_h, fill=C.from_hex(0x1E293B))
+                    sub += b_step
+                bar_idx += 1
 
         sorted_note_order = sorted(
             range(len(notes)),
@@ -11069,7 +11452,7 @@ class GessoStudioApp:
             nw = max(10.0, _note_dur(nt) * self.pr_px_per_beat)
             if nx + nw < grid_x or nx > px + pw:
                 continue
-            ny = py + PR_HEADER_H + row * row_h + 1.0
+            ny = grid_y0 + row * row_h + 1.0
             nh = max(6.0, row_h - 3.0)
             is_sel = idx in self.selected_note_indices
             shells = list(nt.get("shells") or [])
@@ -11122,7 +11505,7 @@ class GessoStudioApp:
                 if coords is not None:
                     (hin_x, hin_y), (hout_x, hout_y), kin_x, kout_x, mid_y = coords
                     gx0 = px
-                    gy0 = py + PR_HEADER_H
+                    gy0 = grid_y0
                     dur_b = _note_dur(nt)
                     in_st = float(sl_sh.get("in_st", 0.0))
                     out_st = float(sl_sh.get("out_st", 0.0))
@@ -11165,7 +11548,7 @@ class GessoStudioApp:
                         )
         if self._pr_marquee is not None:
             mx0 = px + min(self._pr_marquee["x0"], self._pr_marquee["x1"])
-            my0 = py + PR_HEADER_H + min(self._pr_marquee["y0"], self._pr_marquee["y1"])
+            my0 = grid_y0 + min(self._pr_marquee["y0"], self._pr_marquee["y1"])
             mw0 = abs(self._pr_marquee["x1"] - self._pr_marquee["x0"])
             mh0 = abs(self._pr_marquee["y1"] - self._pr_marquee["y0"])
             sc.rounded_rect(
@@ -11175,7 +11558,7 @@ class GessoStudioApp:
         sc.pop_clip()
         sc.pop_clip()
 
-        hs_y = py + PR_HEADER_H + grid_h
+        hs_y = grid_y0 + grid_h
         sc.rounded_rect(px + 1, hs_y, pw - 2, PR_HSCROLL_H, fill=C.from_hex(0x0A101E))
         sc.text(
             px + 6, hs_y + 1,
@@ -11194,7 +11577,7 @@ class GessoStudioApp:
         )
 
         sc.hit_region(
-            "piano_roll", px, py + PR_HEADER_H, pw, grid_h,
+            "piano_roll", px, grid_y0, pw, grid_h,
             capture_drag=True, capture_wheel=True, cursor="crosshair",
         )
         sc.hit_region(
@@ -11270,10 +11653,33 @@ class GessoStudioApp:
             sc.hit_region(f"node:{voice.id}", *v_rect, capture_drag=False)
 
         snap_r = (vw - 298.0 - snap_w, 87.0, snap_w, 28.0)
+        rg_cur = self._active_rhythm_grid(phrase)
+        if rg_cur is not None and rg_cur.get("default_ratios") is not None and rg_cur["default_subdiv"] == 2:
+            snap_val = "swing66"
+        elif rg_cur is not None and rg_cur["default_subdiv"] == 3:
+            snap_val = "1/8T"
+        elif rg_cur is not None and rg_cur["default_subdiv"] == 6:
+            snap_val = "1/16T"
+        else:
+            snap_val = f"{self.snap_beats:g}"
+            if snap_val not in ("0.25", "0.5", "1", "2"):
+                snap_val = "0.5"
+            elif snap_val == "1":
+                snap_val = "1.0"
+            elif snap_val == "2":
+                snap_val = "2.0"
         nb.dropdown(
             "snap_sel", "Snap" if not compact else "",
-            [("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4"), ("2.0", "1/2")],
-            value=f"{self.snap_beats}", rect=snap_r,
+            [
+                ("0.25", "1/16"),
+                ("0.5", "1/8"),
+                ("1/8T", "1/8T"),
+                ("1/16T", "1/16T"),
+                ("swing66", "Sw66"),
+                ("1.0", "1/4"),
+                ("2.0", "1/2"),
+            ],
+            value=snap_val, rect=snap_r,
         )
         seed_node = self._ensure_seed_node()
         seed_derived = seed_node.is_derived
@@ -11360,44 +11766,65 @@ class GessoStudioApp:
                 mask_opts.append((mp_n.id, self._trunc(mp_lbl, 118.0, 9.5)))
             cur_mask_val = active_mask_pr.id if active_mask_pr is not None else "off"
             mask_enforced = self._active_mask_enforced(phrase)
-            nb.dropdown("pr_mask_sel", "", mask_opts, value=cur_mask_val, rect=(px + 226.0, py + 3.0, 134.0, 22.0))
-            hdr_info_x = px + 366.0
+            mask_w = 96.0 if (self._pr_grid_sel is not None and active_mask_pr is not None) else (108.0 if self._pr_grid_sel is not None else 134.0)
+            nb.dropdown("pr_mask_sel", "", mask_opts, value=cur_mask_val, rect=(px + 226.0, py + 3.0, mask_w, 22.0))
+            hdr_info_x = px + 230.0 + mask_w
             if active_mask_pr is not None:
                 nb.button(
                     "btn_pr_mask_enforce",
                     "Lock" if mask_enforced else "Free",
                     accent=C.from_hex(0x059669 if mask_enforced else 0x7C3AED),
-                    rect=(px + 363.0, py + 3.0, 36.0, 22.0),
+                    rect=(px + 229.0 + mask_w, py + 3.0, 36.0, 22.0),
                 )
-                hdr_info_x = px + 404.0
-            rem_hdr_w = (px + pw - 284.0) - hdr_info_x
+                hdr_info_x = px + 269.0 + mask_w
+            right_ctrl_x = px + pw - (324.0 if self._pr_grid_sel is not None else 234.0)
+            rem_hdr_w = right_ctrl_x - hdr_info_x
             if rem_hdr_w >= 48.0:
-                sc.text(
-                    hdr_info_x, py + 7,
-                    self._trunc(
-                        f"{midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)} · {len(notes)}n · {length_bars:.0f}b{derived_mark}",
-                        rem_hdr_w, 10.0,
-                    ),
-                    font_size=10.0, bold=True, color=C.from_hex(0x34D399 if (active_mask_pr is not None and mask_enforced) else (0xC084FC if active_mask_pr is not None else (0xFBBF24 if derived_mark else 0xE2E8F0))),
-                )
+                if self._pr_grid_sel is not None:
+                    g_lbl = f"Grid [{self._pr_grid_sel[0]:g}..{self._pr_grid_sel[1]:g}b]"
+                    sc.text(hdr_info_x, py + 7, self._trunc(g_lbl, rem_hdr_w, 10.0), font_size=10.0, bold=True, color=C.from_hex(0x38BDF8))
+                else:
+                    sc.text(
+                        hdr_info_x, py + 7,
+                        self._trunc(
+                            f"{midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)} · {len(notes)}n · {length_bars:.0f}b{derived_mark}",
+                            rem_hdr_w, 10.0,
+                        ),
+                        font_size=10.0, bold=True, color=C.from_hex(0x34D399 if (active_mask_pr is not None and mask_enforced) else (0xC084FC if active_mask_pr is not None else (0xFBBF24 if derived_mark else 0xE2E8F0))),
+                    )
 
-            # Compact Piano Roll Octave Transpose (`-8va`/`+8va`), Bar Length (`−b`/`+b`), and Zoom (`−`/`+`)
-            if pw >= 620.0:
+            # When a beat/span is selected on the Grid Ruler, show inline hierarchical split pills (`SPEC-041`),
+            # while ALWAYS keeping `−b` / `+b` and zoom controls accessible!
+            if self._pr_grid_sel is not None:
+                gx_p = px + pw - 322.0
+                for gwid, glbl, gacc, gw_b in [
+                    ("btn_grid_div2", "÷2", 0x334155, 22.0),
+                    ("btn_grid_div3", "÷3", 0xD97706, 22.0),
+                    ("btn_grid_div4", "÷4", 0x334155, 22.0),
+                    ("btn_grid_div5", "÷5", 0xB45309, 22.0),
+                    ("btn_grid_sw", "Sw", 0x0284C7, 24.0),
+                    ("btn_grid_sw_span", "Sw~", 0x0E7490, 30.0),
+                    ("btn_grid_clr", "↺", 0x475569, 20.0),
+                ]:
+                    nb.button(gwid, glbl, accent=C.from_hex(gacc), rect=(gx_p, py + 3.0, gw_b, 22.0))
+                    gx_p += gw_b + 1.5
+            elif pw >= 580.0:
                 for wid, lbl, acc, rect in [
-                    ("btn_pr_oct_down", "-8va", 0x475569, (px + pw - 278.0, py + 3.0, 36.0, 22.0)),
-                    ("btn_pr_oct_up", "+8va", 0x475569, (px + pw - 238.0, py + 3.0, 36.0, 22.0)),
-                    ("btn_pr_bars_dec", "−b", 0x334155, (px + pw - 198.0, py + 3.0, 26.0, 22.0)),
-                    ("btn_pr_bars_inc", "+b", 0x334155, (px + pw - 168.0, py + 3.0, 26.0, 22.0)),
+                    ("btn_pr_oct_down", "-8va", 0x475569, (px + pw - 230.0, py + 3.0, 36.0, 22.0)),
+                    ("btn_pr_oct_up", "+8va", 0x475569, (px + pw - 190.0, py + 3.0, 36.0, 22.0)),
                 ]:
                     nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
+            # Always-visible Bar Length (`−b`/`+b`) and Zoom (`−`/`+`)
+            nb.button("btn_pr_bars_dec", "−b", accent=C.from_hex(0x334155), rect=(px + pw - 148.0, py + 3.0, 26.0, 22.0))
+            nb.button("btn_pr_bars_inc", "+b", accent=C.from_hex(0x334155), rect=(px + pw - 120.0, py + 3.0, 26.0, 22.0))
             sc.text(
-                px + pw - 134, py + 8,
+                px + pw - 90, py + 8,
                 f"{self.pr_px_per_beat:.0f}px",
-                font_size=10.5, mono=True, color=C.from_hex(0x94A3B8),
+                font_size=10.0, mono=True, color=C.from_hex(0x94A3B8),
             )
-            z_out_r = (px + pw - 92.0, py + 3.0, 40.0, 22.0)
-            z_in_r = (px + pw - 48.0, py + 3.0, 40.0, 22.0)
+            z_out_r = (px + pw - 56.0, py + 3.0, 24.0, 22.0)
+            z_in_r = (px + pw - 30.0, py + 3.0, 24.0, 22.0)
             nb.button("btn_pr_zoom_out", "−", accent=C.from_hex(0x475569), rect=z_out_r)
             nb.button("btn_pr_zoom_in", "+", accent=C.from_hex(0x475569), rect=z_in_r)
             self._render_piano_roll_grid(ctx, px, py, pw, ph, phrase, notes, report)
@@ -11539,18 +11966,25 @@ class GessoStudioApp:
             self._trunc(ipa_line, rw - 24.0, 10.0, mono=True),
             font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1 if ipa else 0x64748B),
         )
-        if report.warnings and (not is_inst_voice or syls):
+        fast_syl_warn = ""
+        if not is_inst_voice and syls and notes:
+            spb = 60.0 / max(30.0, float(self._get_bpm()))
+            min_ms = min(float(_note_dur(nt)) * spb * 1000.0 for nt in notes[: max(1, len(syls))])
+            if min_ms < 145.0:
+                fast_syl_warn = f"⚠ Fast syllable ({int(round(min_ms))}ms < 145ms) — consonants may blur"
+        active_warn = (str(report.warnings[0]) if report.warnings else "") or fast_syl_warn
+        if active_warn and (not is_inst_voice or syls):
+            is_fast_only = (not report.warnings) and bool(fast_syl_warn)
             sc.rounded_rect(
                 rx + 10, info_y + 36, rw - 20, 22, corner_radius=5,
-                fill=C(127, 29, 29, 210), border_width=1.0, border_color=C.from_hex(0xF87171),
+                fill=C(120, 53, 15, 210) if is_fast_only else C(127, 29, 29, 210),
+                border_width=1.0,
+                border_color=C.from_hex(0xF59E0B if is_fast_only else 0xF87171),
             )
-            warn_s = str(report.warnings[0])
-            if len(warn_s) > 42:
-                warn_s = warn_s[:41] + "…"
             sc.text(
                 rx + 15, info_y + 41,
-                warn_s,
-                font_size=9.5, mono=True, color=C.from_hex(0xFECACA),
+                self._trunc(active_warn, rw - 30.0, 9.5, mono=True),
+                font_size=9.5, mono=True, color=C.from_hex(0xFEF3C7 if is_fast_only else 0xFECACA),
             )
 
         # --- Composable Note Shells ("Nuottikuoret") Panel (`SPEC-026`) ---
@@ -12297,6 +12731,10 @@ class GessoStudioApp:
         def _on_lab_qfx_harm(ctx: Any) -> None:
             _add_fx_to_sel(ctx, "harmonize", degree=3, include_source=True)
 
+        @nb.on_click("btn_lab_qfx_swg")
+        def _on_lab_qfx_swg(ctx: Any) -> None:
+            _add_fx_to_sel(ctx, "swing", amount=0.667, grid_beats=0.5)
+
         @nb.on_click("btn_lab_fx_scroll_up")
         def _on_lab_fx_scroll_up(ctx: Any) -> None:
             self._lab_fx_scroll = max(0, self._lab_fx_scroll - 1)
@@ -12382,6 +12820,11 @@ class GessoStudioApp:
                                 kw_u["phrase_id"] = val
                             elif p_idx == 2:
                                 kw_u["mode"] = val
+                        elif mk == "swing":
+                            if p_idx == 1:
+                                kw_u["amount"] = float(val)
+                            elif p_idx == 2:
+                                kw_u["grid_beats"] = float(val)
                         elif mk == "harmonize":
                             if p_idx == 1:
                                 kw_u["degree"] = int(val)
@@ -12979,6 +13422,7 @@ class GessoStudioApp:
                 ("voicing", "◈ Voicing / Oct"),
                 ("arp", "♫ Arpeggiate"),
                 ("rhythm", "⚡ Apply Rhythm"),
+                ("swing", "♪ Swing / Shuffle"),
                 ("harmonize", "♯ Harmonize"),
                 ("invert", "↕ Invert"),
                 ("retrograde", "⇄ Retrograde"),
@@ -12999,11 +13443,12 @@ class GessoStudioApp:
             ("btn_lab_qfx_oct", "+Oct", 0x0369A1),
             ("btn_lab_qfx_arp", "+Arp", 0x6D28D9),
             ("btn_lab_qfx_rhy", "+Rhy", 0x9333EA),
+            ("btn_lab_qfx_swg", "+Swg", 0xD97706),
             ("btn_lab_qfx_harm", "+Hrm", 0x4338CA),
         ]
-        qw5 = (iw - 12.0) / 5.0
+        qw6 = (iw - 15.0) / 6.0
         for qi, (qwid, qlbl, qacc) in enumerate(q_items):
-            nb.button(qwid, qlbl, accent=C.from_hex(qacc), rect=(ix + qi * (qw5 + 3.0), qy, qw5, 20.0))
+            nb.button(qwid, qlbl, accent=C.from_hex(qacc), rect=(ix + qi * (qw6 + 3.0), qy, qw6, 20.0))
 
         fx_list = list(sel_blk.get("fx") or ())
         rack_y = qy + 26.0
@@ -13044,6 +13489,7 @@ class GessoStudioApp:
             "voicing": ("◈ Voicing / Oct", 0x14B8A6),
             "arp": ("♫ Arpeggiate", 0x8B5CF6),
             "rhythm": ("⚡ Apply Rhythm", 0xA855F7),
+            "swing": ("♪ Swing / Shuffle", 0xF59E0B),
             "harmonize": ("♯ Harmonize", 0x6366F1),
             "invert": ("↕ Invert", 0xEC4899),
             "retrograde": ("⇄ Retrograde", 0xD946EF),
@@ -13143,6 +13589,25 @@ class GessoStudioApp:
                     [("chord", "Chord"), ("arp_up", "Arp ↑"), ("arp_down", "Arp ↓"), ("bass", "Bass"), ("bass_oct", "Bass-8")],
                     value=str(mp.get("mode") or "chord"),
                     rect=(ix + 23.0 + hw_f, r1_y, hw_f - 14.0, 22.0),
+                )
+            elif mk == "swing":
+                amt_v = round(float(mp.get("amount", 0.667) or 0.667), 3)
+                amt_opts = [("0.55", "55% Light"), ("0.6", "60% Jazz"), ("0.667", "66% Boogie"), ("0.72", "72% Hard")]
+                amt_s = min((k for k, _ in amt_opts), key=lambda k: abs(float(k) - amt_v))
+                nb.dropdown(
+                    f"lab_fx_sel1_{slot_i}", "",
+                    amt_opts,
+                    value=amt_s,
+                    rect=(ix + 5.0, r1_y, hw_f + 10.0, 22.0),
+                )
+                gb_v = float(mp.get("grid_beats", 0.5) or 0.5)
+                gb_opts = [("0.25", "1/16 Grid"), ("0.5", "1/8 Grid"), ("1.0", "1/4 Grid"), ("2.0", "1/2 Grid")]
+                gb_s = min((k for k, _ in gb_opts), key=lambda k: abs(float(k) - gb_v))
+                nb.dropdown(
+                    f"lab_fx_sel2_{slot_i}", "",
+                    gb_opts,
+                    value=gb_s,
+                    rect=(ix + 19.0 + hw_f, r1_y, hw_f - 10.0, 22.0),
                 )
             elif mk == "harmonize":
                 nb.dropdown(

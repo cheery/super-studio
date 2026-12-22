@@ -8,6 +8,10 @@
 
 ## Next (Ordered Roadmap)
 
+### WRK-047: Chord-Following Motifs (`Follow Chords`), Expressive Grace/Sustain/Brass Shells, Arrangement Section Markers & Unified Bounce
+- **Because:** Arranging multi-chorus 12-bar blues / boogie-woogie songs exposed longer-form compositional gaps: repeating a 2-bar boogie riff across `I → IV → V` requires manual `+5`/`+7` copies instead of following a chord-progression phrase automatically; Piano Roll / Note Shells lack 1-click crushed grace notes (`Eb→E`), sustain pedal (`CC64`) overhang for big final chords, and brass `fall`/`doit` articulations; 78-bar Track timelines lack named section markers (`Intro | Chorus 1 | Solo | Ending`); and `mixer.bounce` vs. `track.render ... mixer=` are confusingly separate paths.
+- **Postcondition:** Pure stdlib chord-root-following motif transform (`follow_chords`) in `core/procedural.py` + `ƒ Lab` `ƒ FX` rack, `grace` / `sustain` / `fall` Note Shell extensions, named Track Timeline section markers (`track.markers` ruler bar), and `mixer.bounce` auto-routing `#project.arrangement` when channels have no direct `source_node_id`, verified by tests + `tools/gate.py` 7/7 green.
+
 ### WRK-034: Project Format Compatibility, Golden Fixtures & Self-Contained Project Bundle
 - **Because:** Real music projects (`test2`, `winter_album/*`, `skies`, etc.) now live in Super Studio's `studio.json` + `audio/` format and must keep opening cleanly across future code, schema, voice-library, and WASM cartridge updates.
 - **Postcondition:** Frozen `v1` golden project fixtures under `tests/fixtures/projects/` verified on every `pytest` run, pure `schema_version` migration hook inside `ProvenanceGraph.load_json()`, and a self-contained project bundle/freeze command copying external `reference_audio_path` clips and used `.sswasm.zip` WASM cartridges into `project/{assets,wasm}/` with relative paths, passing `pytest` + `tools/gate.py` 7/7 green.
@@ -28,7 +32,16 @@
 - **Because:** `finnish_svs_v2` conditions frame-by-frame only on phonemes + F0 (guessing uniform loudness and vocal-fold effort across a phrase) and excluded GTSinger's `Pharyngeal`/`Breathy` expressive subsets; adding the exact 3 continuous physical control curves already produced by `WRK-011` (`amplitude`, `brightness`, `noisiness`, trained with 20% conditioning dropout so consonants stay crisp) unlocks continuous whisper → intimate → belting/gritty emotional transitions within a single phrase via a macro slider or Super Studio `curve` automation.
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
+### WRK-048: [Optional / Future] Out-of-Process CLAP / LV2 / VST3 Plugin Worker Bridge (`SPEC-040`)
+- **Because:** External musicians/collaborators occasionally want existing CLAP, LV2, or VST3/VSTi synths and effects, yet loading binary plugins in-process or embedding native plugin GUIs inside Gesso would compromise Super Studio's crash isolation, zero-GIL C audio engine, clean GPU UI, and provenance-first portability.
+- **Spec:** `specs/040-optional-out-of-process-plugin-host.md`
+- **Postcondition:** Optional standalone `super-studio-plugin-host` subprocess (CLAP primary MIT C-ABI + LV2/VST3 behind `super-studio-plugin-worker/v1` NDJSON protocol) wired as `engine_id="plugin_synth"` on `voice` nodes and `type="plugin_fx"` in `fx_chain` with automatic latency trimming, tail capture, content-addressed `state_sha256` blobs, native Gesso parameter bars + optional separate-window `↗ Native UI`, graceful cached-take playback on plugin-free machines, and crash-isolated watchdog recovery — with zero in-process plugin dependencies in Super Studio core.
+
 ## Done
+
+### WRK-046: Moldable Hierarchical Rhythm Grid (`SPEC-041`), Score Tuplets, `ƒ Lab` Swing FX, Drum-Map Keys & Syllable Speed Guard
+- **Because:** Composing a 2-minute 156 BPM Boogie-Woogie piece exposed flat-snap limits (no local triplets, quintuplets, `3:2` quarter-note triplets, asymmetric meters, or draggable swing per beat/span, and no Score tuplet engraving), missing `ƒ Lab` Swing FX, missing Piano Roll `drum_map` labels, missing `< 145 ms` vocal syllable-speed guard, and `voice.create ... engine=wasm_synth` ignoring `cartridge=`.
+- **Spec:** `specs/041-hierarchical-rhythm-grid-and-tuplets.md`
 
 ### WRK-045: Live Lyrics Attachment on Derived & Generated Phrases (`SPEC-039`)
 - **Because:** Generated / derived phrases (`phrase.arrange` in `ƒ Lab`, `phrase.concat`, `phrase.transpose`, `phrase.chords`, etc.) are immutable in the DAG so their notes stay live-linked to their recipe, which blocked writing lyrics onto them without breaking provenance via `Thaw`.

@@ -22,6 +22,7 @@ from typing import Any, Mapping, Sequence
 
 from .kinds import beats_per_bar, canonical_time_sig, parse_time_signature
 from .procedural import parse_key_signature
+from .rhythm_grid import TupletSpan, extract_tuplet_spans, snap_beat_to_grid
 
 VALID_CLEFS: tuple[str, ...] = ("auto", "treble", "bass", "grand", "percussion")
 
@@ -237,6 +238,19 @@ class EngravedBeam:
 
 
 @dataclass(frozen=True)
+class EngravedTuplet:
+    """Tuplet bracket & ratio label (`3`, `5`, `3:2`, etc.) drawn over/under a beat span (`SPEC-041`)."""
+
+    bar_idx: int
+    sub_staff: int
+    start_beat: float
+    end_beat: float
+    label: str
+    chord_indices: tuple[int, ...]
+    above: bool = True
+
+
+@dataclass(frozen=True)
 class EngravedMeasure:
     """All engraved musical elements inside a single bar."""
 
@@ -246,6 +260,7 @@ class EngravedMeasure:
     chords: tuple[EngravedChord, ...]
     rests: tuple[EngravedRest, ...]
     beams: tuple[EngravedBeam, ...]
+    tuplets: tuple[EngravedTuplet, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -559,8 +574,9 @@ def engrave_phrase_to_measures(
     clef: str = "auto",
     voice_payload: Mapping[str, Any] | None = None,
     syllables: Sequence[str] | None = None,
+    rhythm_grid: Mapping[str, Any] | None = None,
 ) -> EngravedStaff:
-    """Engrave canonical `phrase` notes into structured bar-aligned sheet music (`SPEC-032`)."""
+    """Engrave canonical `phrase` notes into structured bar-aligned sheet music (`SPEC-032` + `SPEC-041`)."""
     ts = canonical_time_sig(time_sig or "4/4")
     bpb = beats_per_bar(ts)
     total_bars = max(1, int(math.ceil(float(length_bars))))
@@ -569,6 +585,21 @@ def engrave_phrase_to_measures(
     resolved_clef = resolve_clef(clef, notes, voice_payload=voice_payload)
     sub_staves = (0, 1) if resolved_clef == "grand" else (0,)
     beam_unit = _beam_group_unit(ts)
+    tuplet_spans: list[TupletSpan] = (
+        extract_tuplet_spans(rhythm_grid, total_beats, beats_per_bar=bpb) if rhythm_grid else []
+    )
+
+    def _tuplet_for_beat(b: float) -> TupletSpan | None:
+        for tsp in tuplet_spans:
+            if tsp.start - 1e-3 <= b < tsp.end - 1e-3:
+                return tsp
+        return None
+
+    def _quantize_onset(raw_b: float) -> float:
+        b = max(0.0, raw_b)
+        if rhythm_grid and _tuplet_for_beat(b) is not None:
+            return snap_beat_to_grid(rhythm_grid, b, total_beats=total_beats, beats_per_bar=bpb, mode="nearest")
+        return _quantize_16th(b)
 
     # Sort note indices by (start_beat, pitch) to map aligned lyrics deterministically
     sorted_indices = sorted(
@@ -585,7 +616,7 @@ def engrave_phrase_to_measures(
             if explicit:
                 syl_by_idx[idx] = explicit
                 continue
-            st_q = _quantize_16th(float(Decimal(str(notes[idx].get("start_beat", 0)))))
+            st_q = _quantize_onset(float(Decimal(str(notes[idx].get("start_beat", 0)))))
             if st_q not in seen_onsets and s_cursor < len(syllables):
                 seen_onsets[st_q] = str(syllables[s_cursor])
                 s_cursor += 1
@@ -623,7 +654,7 @@ def engrave_phrase_to_measures(
     onsets_by_ss: dict[int, list[float]] = {ss: [] for ss in sub_staves}
     for idx in sorted_indices:
         nt = notes[idx]
-        st_q = _quantize_16th(max(0.0, float(Decimal(str(nt.get("start_beat", 0))))))
+        st_q = _quantize_onset(float(Decimal(str(nt.get("start_beat", 0)))))
         p = max(0, min(127, int(nt.get("pitch", 60))))
         ss = (1 if p < 60 else 0) if resolved_clef == "grand" else 0
         if not onsets_by_ss[ss] or abs(onsets_by_ss[ss][-1] - st_q) > 1e-4:
@@ -633,10 +664,49 @@ def engrave_phrase_to_measures(
 
     for idx in sorted_indices:
         nt = notes[idx]
-        start_b = _quantize_16th(max(0.0, float(Decimal(str(nt.get("start_beat", 0))))))
+        raw_start = max(0.0, float(Decimal(str(nt.get("start_beat", 0)))))
+        tsp = _tuplet_for_beat(raw_start)
+        start_b = _quantize_onset(raw_start)
         raw_dur = float(Decimal(str(nt.get("dur_beats", nt.get("duration_beats", 1)))))
         pitch = max(0, min(127, int(nt.get("pitch", 60))))
         sub_staff = (1 if pitch < 60 else 0) if resolved_clef == "grand" else 0
+
+        vel = max(1, min(127, int(nt.get("velocity", 96))))
+        artics, s_in, s_out = _extract_shell_decorations(nt)
+        syl = syl_by_idx.get(idx, "")
+
+        if tsp is not None and raw_start + raw_dur <= tsp.end + 0.04:
+            # Tuplet note: preserve exact tuplet onset & scale sounding duration by `actual / normal` for written notehead!
+            b_idx = int(start_b // bpb)
+            if b_idx < total_bars:
+                b_start = b_idx * bpb
+                end_t = min(tsp.end, start_b + max(0.05, raw_dur))
+                act_dur = round(max(0.05, end_t - start_b), 4)
+                written_dur = max(0.25, _quantize_16th(act_dur * (float(tsp.actual) / max(1.0, float(tsp.normal)))))
+                decomp = _decompose_duration(written_dur, max_beat_in_bar=bpb)
+                fn, fdot = (decomp[0][1], decomp[0][2]) if decomp else ("eighth", False)
+                pos_in_bar = round(start_b - b_start, 4)
+                segs_by_bar[b_idx].append(
+                    _RawSeg(
+                        source_idx=idx,
+                        pitch=pitch,
+                        velocity=vel,
+                        bar_idx=b_idx,
+                        sub_staff=sub_staff,
+                        beat_in_bar=pos_in_bar,
+                        abs_beat=round(start_b, 4),
+                        dur_beats=act_dur,
+                        figure=fn,
+                        dotted=fdot,
+                        tie_to_next=False,
+                        tie_from_prev=False,
+                        articulations=artics,
+                        slide_in_st=s_in,
+                        slide_out_st=s_out,
+                        syllable=syl,
+                    )
+                )
+            continue
 
         # Notation gate-breath snapping: if raw_dur is slightly shy (<= 0.25 beat) of a clean integer beat
         # or bar boundary and no later note starts in that tiny breath gap, snap to the clean musical duration!
@@ -651,10 +721,6 @@ def engrave_phrase_to_measures(
         end_b = min(total_beats, _quantize_16th(start_b + q_dur))
         if start_b >= total_beats - 1e-4 or end_b <= start_b + 1e-4:
             continue
-
-        vel = max(1, min(127, int(nt.get("velocity", 96))))
-        artics, s_in, s_out = _extract_shell_decorations(nt)
-        syl = syl_by_idx.get(idx, "")
 
         # Break across bar boundaries first
         bar_chunks: list[tuple[int, float, float, str, bool]] = []
@@ -901,6 +967,34 @@ def engrave_phrase_to_measures(
                 run.append(ci)
             _flush_run()
 
+        # Collect Score tuplet brackets overlapping this bar (`SPEC-041`)
+        tuplets_list: list[EngravedTuplet] = []
+        b_end = round(b_start + bpb, 4)
+        for tsp in tuplet_spans:
+            if tsp.end <= b_start + 1e-3 or tsp.start >= b_end - 1e-3:
+                continue
+            ov_s = max(b_start, tsp.start)
+            ov_e = min(b_end, tsp.end)
+            for ss in sub_staves:
+                c_idxs = tuple(
+                    ci
+                    for ci, ch in enumerate(updated_chords)
+                    if ch.sub_staff == ss and ov_s - 0.02 <= ch.abs_beat < ov_e - 1e-3
+                )
+                if len(c_idxs) >= 2:
+                    avg_dir = sum(updated_chords[ci].stem_dir for ci in c_idxs)
+                    tuplets_list.append(
+                        EngravedTuplet(
+                            bar_idx=b_idx,
+                            sub_staff=ss,
+                            start_beat=round(ov_s, 4),
+                            end_beat=round(ov_e, 4),
+                            label=tsp.label,
+                            chord_indices=c_idxs,
+                            above=(avg_dir >= 0),
+                        )
+                    )
+
         measures.append(
             EngravedMeasure(
                 bar_idx=b_idx,
@@ -909,6 +1003,7 @@ def engrave_phrase_to_measures(
                 chords=tuple(updated_chords),
                 rests=tuple(rests_list),
                 beams=tuple(beams_list),
+                tuplets=tuple(tuplets_list),
             )
         )
 

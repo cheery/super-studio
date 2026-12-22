@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-050: Piano Roll Note Right-Edge Resize Snaps Duration Relative to Beat 0 Instead of Local End Beat, and Multi-Beat `Sw` Stretched One Swing Pair Across All Selected Beats
+- **Status:** fixed (2026-12-22)
+- **Symptom:** Dragging a note's right edge across mixed/tuplet hierarchical grid cells snapped to wrong endpoints (or refused to shrink below `self.snap_beats`), and selecting multiple beats (e.g. a 4-beat bar) and clicking `Sw` created one giant 4-beat 2:1 split instead of swinging each beat inside the range.
+- **Root cause:** In `ui/gesso_app.py`, `mode == "resize"` snapped `raw_end - orig_start` (a duration delta from beat 0, hitting the wrong grid region and enforcing `min = self.snap_beats`) instead of snapping the actual target end beat `snapped_end = self._snap(beat, phrase)` with `new_dur = round(snapped_end - orig_s, 4)`; and `btn_grid_sw` passed a single multi-beat `[s0..s1)` span to `phrase.set_grid` instead of splitting per-beat (`per_beat=true` in `ui/commands.py`). Fixed both so right-edge resize snaps cleanly across any combination of straight, triplet, quintuplet, `3:2`, and swing boundaries, and multi-beat `Sw` swings every beat inside the selection in one atomic Undo step.
+- **Verification:** Added `test_bug050_resize_snaps_to_local_end_beat_and_multibeat_swing_applies_per_beat` in `tests/test_rhythm_grid_and_tuplets.py`, verified `tests/test_rhythm_grid_and_tuplets.py` + `tests/test_gesso_studio_headless.py`, and confirmed `tools/gate.py` 7/7 green.
+
 ### BUG-049: Dragging Mixer FX Rack Parameter Bars (`fx_bar`) Snaps Back to Old Value in Desktop Mode
 - **Status:** fixed (2026-12-22)
 - **Symptom:** In the desktop app (`_meter_thread` running), dragging a Mixer FX Rack parameter bar visually moves while dragging, then snaps back to its previous value ~180 ms later; only the `−` / `+` buttons persist changes.

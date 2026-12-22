@@ -621,6 +621,52 @@ def draw_engraved_staff(
                     )
                     k = k_end + 1
 
+        # Draw Tuplet Brackets & Ratio Labels (`┌── 3 ──┐`, `┌── 5 ──┐`, `┌── 3:2 ──┐`) (`SPEC-041`)
+        tup_col = C.from_hex(0xFBBF24)
+        for tup in m.tuplets:
+            ss = ss_by_idx.get(tup.sub_staff)
+            if ss is None or len(tup.chord_indices) < 2:
+                continue
+            c_first = m.chords[tup.chord_indices[0]]
+            c_last = m.chords[tup.chord_indices[-1]]
+            tx0 = out.beat_to_x(c_first.abs_beat) + onset_pad_x - nh_rx * 0.9
+            tx1 = out.beat_to_x(c_last.abs_beat) + onset_pad_x + nh_rx * 0.9
+            if tx1 < measure_x0 - 12.0 or tx0 > measure_x0 + measure_w + 12.0:
+                continue
+            # Position bracket cleanly outside stems / beams
+            if tup.above:
+                top_ys = [
+                    chord_beam_tip_y.get(ci, ss.step_to_y(m.chords[ci].max_step) - (stem_len if m.chords[ci].stem_dir > 0 else line_gap * 0.9))
+                    for ci in tup.chord_indices
+                ]
+                by = min(min(top_ys), ss.step_to_y(8)) - line_gap * 1.15
+                hook_dy = 4.5
+                txt_y = by - 6.0
+            else:
+                bot_ys = [
+                    chord_beam_tip_y.get(ci, ss.step_to_y(m.chords[ci].min_step) + (stem_len if m.chords[ci].stem_dir < 0 else line_gap * 0.9))
+                    for ci in tup.chord_indices
+                ]
+                by = max(max(bot_ys), ss.step_to_y(0)) + line_gap * 1.15
+                hook_dy = -4.5
+                txt_y = by - 5.0
+            mid_x = 0.5 * (tx0 + tx1)
+            gap_half = max(8.0, len(tup.label) * 3.8 + 4.0)
+            if (mid_x - gap_half) > tx0 + 2.0:
+                sc.polyline([(tx0, by + hook_dy), (tx0, by), (mid_x - gap_half, by)], stroke_width=1.3, color=tup_col)
+                sc.polyline([(mid_x + gap_half, by), (tx1, by), (tx1, by + hook_dy)], stroke_width=1.3, color=tup_col)
+            else:
+                sc.polyline([(tx0, by + hook_dy), (tx0, by), (tx1, by), (tx1, by + hook_dy)], stroke_width=1.3, color=tup_col)
+            sc.text(
+                mid_x - len(tup.label) * 3.0,
+                txt_y,
+                tup.label,
+                font_size=max(9.0, line_gap * 1.05),
+                mono=True,
+                bold=True,
+                color=tup_col,
+            )
+
         # Draw each Chord (ledgers, stem, flags, noteheads, accidentals, dots, ties, articulations, lyrics)
         for ci, ch in enumerate(m.chords):
             ss = ss_by_idx.get(ch.sub_staff)

@@ -28,6 +28,13 @@ from core import (
     remove_note_shell,
     toggle_note_shell,
 )
+from core.rhythm_grid import (
+    clear_grid_span,
+    default_rhythm_grid,
+    is_default_grid,
+    normalize_rhythm_grid,
+    set_grid_span,
+)
 from engine.audio_io import ensure_stereo_f32, read_audio_file, write_audio_file
 from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
@@ -1313,6 +1320,11 @@ class CommandBus:
                         mp["semitones"] = int(kws["semitones"])
                     if "diatonic" in kws:
                         mp["diatonic"] = int(kws["diatonic"])
+                elif kind_m == "swing":
+                    if "amount" in kws:
+                        mp["amount"] = max(0.50, min(0.75, round(float(kws["amount"]), 3)))
+                    if "grid_beats" in kws:
+                        mp["grid_beats"] = max(0.125, min(2.0, round(float(kws["grid_beats"]), 4)))
                 mod["params"] = mp
                 return normalize_block_fx_module(mod, fallback_id=str(mod.get("id") or "fx1"))
 
@@ -1918,17 +1930,35 @@ class CommandBus:
             if role not in ("vocal", "instrument"):
                 raise ValueError(f"Voice role must be 'vocal' or 'instrument', got `{role}`")
             engine_id = kw.get("engine", "finnish_svs" if role == "vocal" else "stem_synth").strip()
+            wasm_default_ref = ""
+            if engine_id == "wasm_synth":
+                raw_cart = (kw.get("cartridge") or kw.get("cartridge_id") or kw.get("model") or "").strip()
+                if raw_cart:
+                    wasm_default_ref = raw_cart
+                else:
+                    try:
+                        carts = discover_cartridges()
+                        if carts:
+                            wasm_default_ref = carts[0].id
+                    except Exception:
+                        wasm_default_ref = ""
             default_model = (
                 "finnish_svs_v2"
                 if engine_id == "finnish_svs"
                 else (
                     DEFAULT_STEM_MODEL_REF
                     if engine_id == "stem_synth"
-                    else ("guide_synth" if engine_id == "guide_synth" else ("stage5_fi_vocal_xl" if role == "vocal" else "stage2_xl_super"))
+                    else (
+                        wasm_default_ref
+                        if engine_id == "wasm_synth"
+                        else ("guide_synth" if engine_id == "guide_synth" else ("stage5_fi_vocal_xl" if role == "vocal" else "stage2_xl_super"))
+                    )
                 )
             )
-            model_ref = kw.get("model", default_model).strip()
+            model_ref = (kw.get("model") or kw.get("cartridge") or kw.get("cartridge_id") or default_model).strip()
             default_params: dict[str, Any] = {}
+            if engine_id == "wasm_synth" and model_ref:
+                default_params["cartridge_id"] = model_ref
             if engine_id == "stem_synth":
                 raw_inst = kw.get("instrument", "").strip()
                 if model_ref.lower() in _LEGACY_STEM_INST_ALIASES:
@@ -3850,6 +3880,62 @@ class CommandBus:
             lbl_s = f"Phrase mask on `{pid}`: {saved_m} ({'Lock' if saved_e else 'Free'})" if saved_m else f"Cleared phrase mask on `{pid}`"
             canon = format_command("phrase.set_mask", pid, saved_m or "off", enforce=saved_e if saved_m else None)
             return lbl_s, {"node": res["node"], "mask_phrase_id": saved_m, "enforce": saved_e}, True, canon
+
+        if v == "phrase.set_grid":
+            if len(args) < 1:
+                raise ValueError(
+                    "Usage: phrase.set_grid <phrase_id> [default_subdiv=1..12] [default_ratios=2,1|none] "
+                    "[span=start:end div=1..12 ratios=...] [clear_span=start:end] [reset=true]"
+                )
+            pid = self._resolve_node_ref(args[0])
+            pnode = g.get(pid)
+            if pnode.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{pnode.kind}` ({pid})")
+            cur_grid = normalize_rhythm_grid(pnode.metadata.get("rhythm_grid"))
+            if _as_bool(kw.get("reset"), False):
+                cur_grid = default_rhythm_grid(2)
+            if "default_subdiv" in kw:
+                ds = int(kw["default_subdiv"])
+                dr = kw.get("default_ratios")
+                if dr is not None and str(dr).strip().lower() in ("none", "off", "equal", ""):
+                    dr = None
+                cur_grid = normalize_rhythm_grid({
+                    **cur_grid,
+                    "default_subdiv": ds,
+                    "default_ratios": dr if "default_ratios" in kw else (cur_grid.get("default_ratios") if ds == cur_grid["default_subdiv"] else None),
+                })
+            elif "default_ratios" in kw:
+                dr_raw = str(kw["default_ratios"]).strip()
+                dr_val: Any = None if dr_raw.lower() in ("none", "off", "equal", "") else dr_raw
+                cur_grid = normalize_rhythm_grid({**cur_grid, "default_ratios": dr_val})
+            if "clear_span" in kw:
+                parts = str(kw["clear_span"]).split(":")
+                if len(parts) != 2:
+                    raise ValueError("`clear_span` must be `start:end` (e.g. `3:4`)")
+                cur_grid = clear_grid_span(cur_grid, float(parts[0]), float(parts[1]))
+            if "span" in kw:
+                parts = str(kw["span"]).split(":")
+                if len(parts) != 2:
+                    raise ValueError("`span` must be `start:end` (e.g. `3:4`)")
+                sp_s, sp_e = float(parts[0]), float(parts[1])
+                sp_div = int(kw.get("div", 3))
+                sp_rat_raw = kw.get("ratios")
+                sp_rat: Any = None if (sp_rat_raw is None or str(sp_rat_raw).strip().lower() in ("none", "off", "equal", "")) else sp_rat_raw
+                if _as_bool(kw.get("per_beat"), False) and (sp_e - sp_s) > 1.0 + 1e-4:
+                    cur_b = sp_s
+                    while cur_b < sp_e - 1e-4:
+                        nxt_b = min(sp_e, round(cur_b + 1.0, 4))
+                        cur_grid = set_grid_span(cur_grid, cur_b, nxt_b, sp_div, ratios=sp_rat)
+                        cur_b = nxt_b
+                else:
+                    cur_grid = set_grid_span(cur_grid, sp_s, sp_e, sp_div, ratios=sp_rat)
+
+            patch_val = None if is_default_grid(cur_grid) else cur_grid
+            res = c.update_metadata(pid, {"rhythm_grid": patch_val})
+            self._call_hook("on_graph_changed")
+            lbl_s = f"Updated rhythm grid on `{pid}`" if patch_val is not None else f"Reset rhythm grid on `{pid}`"
+            canon = format_command("phrase.set_grid", pid, **kw)
+            return lbl_s, {"node": res["node"], "rhythm_grid": cur_grid}, True, canon
 
         if v == "view.mask":
             raw_m = (args[0] if args else kw.get("phrase", "")).strip()

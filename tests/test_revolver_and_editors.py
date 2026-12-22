@@ -9,7 +9,7 @@ import pytest
 
 from core import ProvenanceGraph
 from engine.audio_io import write_audio_file
-from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, PR_HSCROLL_H, VISIBLE_PITCH_ROWS
+from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, PR_HSCROLL_H, PR_RULER_H, VISIBLE_PITCH_ROWS
 
 
 def _maybe_dump(name: str, png: bytes) -> None:
@@ -227,10 +227,10 @@ def test_bug023_outliner_wheel_scroll_bug024_piano_roll_hscroll_and_text_drag_se
             assert studio.pr_left_beat > 2.0
 
             # Click to add a note while scrolled horizontally -> lands at `pr_left_beat + offset`, NOT beat 0!
-            row_h = (ph - PR_HEADER_H - PR_HSCROLL_H) / VISIBLE_PITCH_ROWS
+            row_h = (ph - PR_HEADER_H - PR_RULER_H - PR_HSCROLL_H) / VISIBLE_PITCH_ROWS
             before_n = len(studio._active_phrase().payload["notes"])  # type: ignore[union-attr]
             click_x = grid_x + 1.0 * studio.pr_px_per_beat + 8.0
-            click_y = py + PR_HEADER_H + 5 * row_h + row_h * 0.5
+            click_y = py + PR_HEADER_H + PR_RULER_H + 5 * row_h + row_h * 0.5
             ui.click(click_x, click_y)
             notes = studio._active_phrase().payload["notes"]  # type: ignore[union-attr]
             assert len(notes) == before_n + 1
@@ -254,9 +254,8 @@ def test_bug023_outliner_wheel_scroll_bug024_piano_roll_hscroll_and_text_drag_se
             # 4. Mouse-drag text selection in Gesso `TextArea` (`lyrics_area`) + Backspace deletion!
             assert studio.run_command(f'lyrics.set {p.id} "Kuu loistaa"').ok
             ui.apply(studio.notebook.build_update_messages())
-            rx = px + pw + 12.0
-            # `lyrics_area` is at (rx + 10, py + 36); drag across the first line and press Backspace!
-            ui.drag((rx + 14.0, py + 48.0), (rx + 180.0, py + 48.0), steps=6)
+            lyr_rect = next(w.rect for w in studio.notebook._widgets if w.id == "lyrics_area" and w.rect is not None)
+            ui.drag((lyr_rect[0] + 4.0, lyr_rect[1] + 12.0), (lyr_rect[0] + 170.0, lyr_rect[1] + 12.0), steps=6)
             assert ui.inspect()["focused_widget"] == "lyrics_area"
             ui.key("Backspace")
             assert studio._phrase_lyrics(studio._active_phrase()) == ""  # type: ignore[arg-type]

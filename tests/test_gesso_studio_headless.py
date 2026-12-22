@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from core import ProvenanceGraph
-from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, PR_HSCROLL_H, VISIBLE_PITCH_ROWS
+from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, PR_HSCROLL_H, PR_RULER_H, VISIBLE_PITCH_ROWS
 
 
 def _rms(x: np.ndarray) -> float:
@@ -165,10 +165,10 @@ def test_spec014_example_1_composer_piano_roll_finnish_lyrics_space_playback_and
 
             # 1. Click Piano Roll grid at beat=1.0, row=6 -> verify EXACT pitch alignment (`BUG-018`)!
             px, py, pw, ph = studio._pr_rect
-            row_h = (ph - PR_HEADER_H - PR_HSCROLL_H) / VISIBLE_PITCH_ROWS
+            row_h = (ph - PR_HEADER_H - PR_RULER_H - PR_HSCROLL_H) / VISIBLE_PITCH_ROWS
             expected_pitch = studio.pr_top_pitch - 6
             note_x = px + KEY_RAIL_W + 1.0 * studio.pr_px_per_beat + 8.0
-            note_y = py + PR_HEADER_H + 6 * row_h + row_h * 0.5
+            note_y = py + PR_HEADER_H + PR_RULER_H + 6 * row_h + row_h * 0.5
             ui.click(note_x, note_y)
 
             phrase = studio._active_phrase()
@@ -194,7 +194,7 @@ def test_spec014_example_1_composer_piano_roll_finnish_lyrics_space_playback_and
 
             # 2b. Add a second note at row=10 and right-click its exact rendered center -> deletes cleanly (`BUG-018`)!
             note2_x = px + KEY_RAIL_W + 4.0 * studio.pr_px_per_beat + 8.0
-            note2_y = py + PR_HEADER_H + 10 * row_h + row_h * 0.5
+            note2_y = py + PR_HEADER_H + PR_RULER_H + 10 * row_h + row_h * 0.5
             ui.click(note2_x, note2_y)
             assert len(studio._active_phrase().payload["notes"]) == 2  # type: ignore[union-attr]
             assert int(studio._active_phrase().payload["notes"][1]["pitch"]) == studio.pr_top_pitch - 10  # type: ignore[union-attr]

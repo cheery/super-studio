@@ -173,7 +173,7 @@ def test_pos02_note_shells_across_guide_wasm_svs_and_stem_engines() -> None:
 
 
 def test_pos03_headless_note_shell_ui_zero_collision_and_slide_handle_drag(tmp_path: Path) -> None:
-    from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, VISIBLE_PITCH_ROWS
+    from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, PR_RULER_H, VISIBLE_PITCH_ROWS
 
     app = GessoStudioApp(tmp_path / "shell_proj", enable_audio=True, start_audio_device=False, audio_fade_in=False)
     try:
@@ -228,7 +228,7 @@ def test_pos03_headless_note_shell_ui_zero_collision_and_slide_handle_drag(tmp_p
 
             # Drag right `slide_out` diamond handle downward by 3 semitones!
             px, py, _pw, _ph = app._pr_rect
-            sx0, sy0 = px + hout_x, py + PR_HEADER_H + hout_y
+            sx0, sy0 = px + hout_x, py + PR_HEADER_H + PR_RULER_H + hout_y
             sx1, sy1 = sx0 - 10.0, sy0 + 3.0 * row_h
             ui.drag((sx0, sy0), (sx1, sy1), steps=6)
             _sync()

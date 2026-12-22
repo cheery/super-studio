@@ -8,6 +8,7 @@ can be merged into a single polyphonic `phrase` or 1-click `Thaw`ed for editing.
 from __future__ import annotations
 
 from decimal import Decimal
+import math
 import random
 import re
 from typing import Any, Mapping, Sequence
@@ -1157,6 +1158,7 @@ VALID_BLOCK_FX_KINDS: tuple[str, ...] = (
     "voicing",
     "arp",
     "rhythm",
+    "swing",
     "harmonize",
     "invert",
     "retrograde",
@@ -1165,6 +1167,63 @@ VALID_BLOCK_FX_KINDS: tuple[str, ...] = (
     "humanize",
     "transpose",
 )
+
+
+def swing_phrase(
+    src_payload: Mapping[str, Any],
+    *,
+    amount: float = 0.667,
+    grid_beats: float = 0.5,
+    name: str = "",
+) -> dict[str, Any]:
+    """Warp straight `grid_beats` (e.g. `0.5` = 8th, `0.25` = 16th) off-beats into authentic Swing/Shuffle (`SPEC-041`)."""
+    amt = max(0.50, min(0.75, float(amount)))
+    g = max(0.125, min(2.0, float(grid_beats)))
+    pair = g * 2.0
+    src_notes = list(src_payload.get("notes") or ())
+    if abs(amt - 0.50) < 1e-4 or not src_notes:
+        return dict(src_payload)
+
+    def _warp_beat(b: float) -> float:
+        idx = math.floor((b + 1e-6) / pair)
+        rem = b - idx * pair
+        frac = rem / pair
+        if frac <= 0.5:
+            warped = (frac / 0.5) * amt
+        else:
+            warped = amt + ((frac - 0.5) / 0.5) * (1.0 - amt)
+        return max(0.0, round((idx + warped) * pair, 4))
+
+    notes: list[dict[str, Any]] = []
+    for nt in src_notes:
+        sb0 = _note_start(nt)
+        eb0 = sb0 + _note_dur(nt)
+        sb1 = _warp_beat(sb0)
+        eb1 = _warp_beat(eb0)
+        dur1 = max(0.0625, round(eb1 - sb1, 4))
+        notes.append(
+            _make_note(
+                int(nt["pitch"]),
+                sb1,
+                dur1,
+                velocity=_note_vel(nt),
+                syllable=str(nt.get("syllable", "")),
+                shells=nt.get("shells"),
+            )
+        )
+    notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    base_name = str(src_payload.get("name") or "Phrase")
+    out: dict[str, Any] = {
+        "name": name or f"{base_name} (Sw{int(round(amt * 100))})",
+        "length_bars": _dec(_phrase_bars(src_payload)),
+        "language": str(src_payload.get("language", "")),
+        "lyrics_text": str(src_payload.get("lyrics_text", "")),
+        "notes": notes,
+    }
+    ts = str(src_payload.get("time_sig", "") or "")
+    if ts and ts != "4/4":
+        out["time_sig"] = ts
+    return out
 
 
 def _parse_octaves_list(raw: Any) -> list[int]:
@@ -1339,6 +1398,7 @@ def default_block_fx_module(kind: str, *, fx_id: str = "fx1") -> dict[str, Any]:
         "voicing": {"shape": "open", "octaves": [0], "bass_oct": 0, "top_oct": 0},
         "arp": {"pattern": "up", "rate": 0.5, "octaves": 1, "gate": 0.85, "seed": 42},
         "rhythm": {"phrase_id": "", "mode": "chord"},
+        "swing": {"amount": 0.667, "grid_beats": 0.5},
         "harmonize": {"degree": 3, "include_source": True},
         "invert": {"diatonic": True},
         "retrograde": {},
@@ -1386,6 +1446,11 @@ def normalize_block_fx_module(raw: Mapping[str, Any], *, fallback_id: str = "fx1
         params = {
             "phrase_id": str(rp.get("phrase_id") or "").strip(),
             "mode": mode,
+        }
+    elif k == "swing":
+        params = {
+            "amount": max(0.50, min(0.75, round(float(Decimal(str(rp.get("amount", 0.667)))), 3))),
+            "grid_beats": max(0.125, min(2.0, round(float(Decimal(str(rp.get("grid_beats", 0.5)))), 4))),
         }
     elif k == "harmonize":
         deg = max(-12, min(12, int(rp.get("degree", 3) or 3)))
@@ -1608,6 +1673,12 @@ def evaluate_arrange_block(
                     r_src,
                     mode=str(mp.get("mode") or "chord"),
                 )
+        elif mk == "swing":
+            cur_pl = swing_phrase(
+                cur_pl,
+                amount=float(mp.get("amount", 0.667) or 0.667),
+                grid_beats=float(mp.get("grid_beats", 0.5) or 0.5),
+            )
         elif mk == "harmonize":
             deg = int(mp.get("degree", 3) or 3)
             if abs(deg) >= 2:

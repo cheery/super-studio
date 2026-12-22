@@ -75,7 +75,7 @@ def test_spec037_pos01_phrase_mask_chords_octaves_gate_bridge_wrap_and_rests() -
 
 def test_spec037_gesso_phrase_mask_enforcement_and_scrollable_fx_stack_pngs(tmp_path: Path) -> None:
     gesso = _import_gesso()
-    from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, VISIBLE_PITCH_ROWS
+    from ui.gesso_app import GessoStudioApp, KEY_RAIL_W, PR_HEADER_H, PR_RULER_H, VISIBLE_PITCH_ROWS
 
     studio = GessoStudioApp(tmp_path / "mask_and_scroll", enable_audio=True, start_audio_device=False)
     try:
@@ -105,7 +105,7 @@ def test_spec037_gesso_phrase_mask_enforcement_and_scrollable_fx_stack_pngs(tmp_
 
             def _click_cell(beat: float, pitch: int) -> None:
                 cx = grid_x + (beat - studio.pr_left_beat) * studio.pr_px_per_beat + 4.0
-                cy = py + PR_HEADER_H + (studio.pr_top_pitch - pitch) * row_h + row_h * 0.5
+                cy = py + PR_HEADER_H + PR_RULER_H + (studio.pr_top_pitch - pitch) * row_h + row_h * 0.5
                 ui.click(cx, cy)
                 ui.apply(studio.notebook.build_update_messages())
 
