@@ -236,3 +236,62 @@ def test_spec042_gesso_outliner_bundle_button(tmp_path: Path) -> None:
     finally:
         set_project_wasm_search_root(None)
         set_project_wasm_fx_search_dir(None)
+
+
+def test_song_title_and_memories_canonical_text_nodes_and_modal(tmp_path: Path) -> None:
+    """Song Title (`#project.title`) & Memories (`#project.notes`) persist as canonical `text` DAG nodes,
+    support Undo/Redo, flush cleanly on backdrop/close (zero silent data loss), and render cleanly in modal UI."""
+    gesso_py = Path.home() / "gesso" / "python"
+    if not gesso_py.is_dir():
+        pytest.skip("gesso python bindings not installed")
+    if str(gesso_py) not in sys.path:
+        sys.path.insert(0, str(gesso_py))
+    import gesso
+    from ui.gesso_app import GessoStudioApp
+
+    proj = tmp_path / "song_memories_proj"
+    try:
+        studio = GessoStudioApp(proj, enable_audio=False, start_audio_device=False)
+        try:
+            with gesso.HeadlessSession(studio.notebook, 1280, 780, software=True) as ui:
+                ui.apply(studio.notebook.build_update_messages())
+                # 1. Open Song Title & Memories modal via Topbar button
+                studio.notebook.handle_event({"type": "widget_event", "id": "btn_toggle_song_info", "kind": "button"})
+                assert studio.show_song_info is True
+
+                # 2. Type title + multi-line Finnish memories (drafts!)
+                studio.notebook.handle_event({
+                    "type": "widget_event", "id": "song_title_in", "kind": "text_input",
+                    "value": "Musiikki elää", "submitted": False,
+                })
+                studio.notebook.handle_event({
+                    "type": "widget_event", "id": "song_notes_in", "kind": "text_area",
+                    "value": "Tehty joulukuussa 2026.\nMusiikki tulee itsestään kun rauhoittuu.", "submitted": False,
+                })
+                ui.apply(studio.notebook.build_update_messages())
+                Path("/tmp/song_title_memories_modal.png").write_bytes(ui.render_png())
+
+                # 3. Clicking backdrop auto-flushes both drafts into canonical `#project.title` / `#project.notes` (zero data loss!)
+                studio.notebook.handle_event({"type": "pointer_down", "region_id": "song_info_backdrop", "button": "left", "screen": [10.0, 10.0], "local": [10.0, 10.0]})
+                assert studio.show_song_info is False
+                g = studio.controller.graph
+                t_node = g.resolve_tag("project.title")
+                n_node = g.resolve_tag("project.notes")
+                assert t_node is not None and t_node.kind == "text" and t_node.as_text() == "Musiikki elää"
+                assert n_node is not None and n_node.kind == "text" and "rauhoittuu" in n_node.as_text()
+
+                # 4. Reload from disk -> persisted intact!
+                reloaded = ProvenanceGraph.load_json(proj / "studio.json")
+                assert reloaded.resolve_tag("project.title").as_text() == "Musiikki elää"
+                assert "joulukuussa 2026" in reloaded.resolve_tag("project.notes").as_text()
+
+                # 5. Update title & verify Undo reverts cleanly
+                assert studio.run_command('project.set_title "Uusi Nimi"').ok
+                assert studio._get_song_title() == "Uusi Nimi"
+                assert studio.run_command("history.undo").ok
+                assert studio._get_song_title() == "Musiikki elää"
+        finally:
+            studio.close()
+    finally:
+        set_project_wasm_search_root(None)
+        set_project_wasm_fx_search_dir(None)

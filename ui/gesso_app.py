@@ -369,6 +369,9 @@ class GessoStudioApp:
         self.show_hidden_nodes: bool = False
         self.show_transcript: bool = False
         self.show_help: bool = False
+        self.show_song_info: bool = False
+        self._song_title_draft: str = ""
+        self._song_notes_draft: str = ""
         self.show_compose: bool = False
         self.show_voice_designer: bool = False
         self._vd_mode: str = "synth"
@@ -3731,11 +3734,61 @@ class GessoStudioApp:
             self._context_menu = None
             self.show_compose = False
             self.show_voice_designer = False
+            if self.show_song_info:
+                self._flush_song_info_drafts()
+                self.show_song_info = False
             self.show_help = not self.show_help
 
         @nb.on_click("btn_close_help")
         def _on_close_help(_ctx: Any) -> None:
             self.show_help = False
+
+        @nb.on_click("btn_toggle_song_info")
+        def _on_toggle_song_info(_ctx: Any) -> None:
+            self._context_menu = None
+            self.show_compose = False
+            self.show_voice_designer = False
+            self.show_help = False
+            if self.show_song_info:
+                self._flush_song_info_drafts()
+                self.show_song_info = False
+            else:
+                self._load_song_info_drafts()
+                self.show_song_info = True
+
+        @nb.on_click("btn_close_song_info")
+        def _on_close_song_info(_ctx: Any) -> None:
+            self._flush_song_info_drafts()
+            self.show_song_info = False
+
+        @nb.on_click("btn_song_info_save")
+        def _on_song_info_save(ctx: Any) -> None:
+            self._flush_song_info_drafts(ctx=ctx, toast=True)
+            self.show_song_info = False
+
+        @nb.on_click("btn_song_notes_open_dag")
+        def _on_song_notes_open_dag(ctx: Any) -> None:
+            self._flush_song_info_drafts(ctx=ctx, toast=False)
+            self.show_song_info = False
+            g = self.controller.graph
+            n_notes = self._resolve_optional_tag("project.notes") or self._resolve_optional_tag("project.title")
+            if n_notes is None:
+                self.run_command(format_command("project.set_notes", ""), ctx=ctx, toast=False)
+                n_notes = self._resolve_optional_tag("project.notes")
+            if n_notes is not None:
+                self.run_command(format_command("view.focus", n_notes.id, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("song_title_in")
+        def _on_song_title_in(ctx: Any, ev: dict[str, Any]) -> None:
+            self._song_title_draft = str(ev.get("value", ""))
+            if ev.get("submitted"):
+                self._flush_song_info_drafts(ctx=ctx, toast=True)
+
+        @nb.on_change("song_notes_in")
+        def _on_song_notes_in(ctx: Any, ev: dict[str, Any]) -> None:
+            self._song_notes_draft = str(ev.get("value", ""))
+            if ev.get("submitted"):
+                self._flush_song_info_drafts(ctx=ctx, toast=False)
 
         # Parametric Voice Sample Synthesizer & Timbre Designer (`SPEC-021` / `WRK-024`)
         def _toggle_voice_designer(_ctx: Any) -> None:
@@ -5619,6 +5672,10 @@ class GessoStudioApp:
             if rid == "help_backdrop":
                 self.show_help = False
                 return
+            if rid == "song_info_backdrop":
+                self._flush_song_info_drafts(ctx=ctx, toast=False)
+                self.show_song_info = False
+                return
 
             # Universal right-click on ANY node surface (`node:<id>`, `crumb:<id>`, `card:<id>`)
             if rid.startswith("node:"):
@@ -7039,6 +7096,9 @@ class GessoStudioApp:
                     self.show_compose = False
                 elif self.show_voice_designer:
                     self.show_voice_designer = False
+                elif self.show_song_info:
+                    self._flush_song_info_drafts(ctx=ctx, toast=False)
+                    self.show_song_info = False
                 elif self.show_help:
                     self.show_help = False
                 elif self.show_transcript:
@@ -7363,6 +7423,19 @@ class GessoStudioApp:
             rec_acc = 0x991B1B
         nb.button("btn_rec_video", rec_lbl, accent=C.from_hex(rec_acc), rect=(812.0, 11.0, 74.0, 28.0))
 
+        song_title_val = self._get_song_title()
+        song_notes_val = self._get_song_notes()
+        has_song_meta = bool(song_title_val or song_notes_val)
+        song_w = max(76.0, min(156.0, (vw - 216.0) - 892.0))
+        song_x = vw - 216.0 - song_w
+        song_lbl = self._trunc(
+            f"¶ {song_title_val}" if song_title_val else "¶ Song Notes",
+            song_w - 14.0,
+            10.5,
+        )
+        song_acc = 0x0284C7 if self.show_song_info else (0x1E3A5F if has_song_meta else 0x334155)
+        nb.button("btn_toggle_song_info", song_lbl, accent=C.from_hex(song_acc), rect=(song_x, 11.0, song_w, 28.0))
+
         help_rect = (vw - 210.0, 11.0, 28.0, 28.0)
         undo_rect = (vw - 176.0, 11.0, 78.0, 28.0)
         redo_rect = (vw - 92.0, 11.0, 78.0, 28.0)
@@ -7390,6 +7463,8 @@ class GessoStudioApp:
             self._render_voice_designer_modal(ctx, vw, vh)
         elif self.show_compose:
             self._render_compose_modal(ctx, vw, vh)
+        elif self.show_song_info:
+            self._render_song_info_modal(ctx, vw, vh)
         elif self.show_help:
             self._render_help_card(ctx, vw, vh)
         else:
@@ -7530,6 +7605,108 @@ class GessoStudioApp:
             ],
             "bpm 120 · decimal.derive bpm op=scale factor=0.5 replace_id=bpm",
         )
+
+    def _resolve_optional_tag(self, tag: str) -> Node | None:
+        try:
+            return self.controller.graph.resolve_tag(tag)
+        except KeyError:
+            return None
+
+    def _get_song_title(self) -> str:
+        n = self._resolve_optional_tag("project.title")
+        return n.as_text().strip() if (n is not None and n.kind == "text") else ""
+
+    def _get_song_notes(self) -> str:
+        n = self._resolve_optional_tag("project.notes")
+        return n.as_text() if (n is not None and n.kind == "text") else ""
+
+    def _load_song_info_drafts(self) -> None:
+        self._song_title_draft = self._get_song_title()
+        self._song_notes_draft = self._get_song_notes()
+
+    def _flush_song_info_drafts(self, *, ctx: Any = None, toast: bool = False) -> None:
+        cur_t = self._get_song_title()
+        cur_n = self._get_song_notes()
+        new_t = self._song_title_draft.strip()
+        new_n = self._song_notes_draft
+        if new_t != cur_t:
+            self.run_command(format_command("project.set_title", new_t), ctx=ctx, toast=toast)
+        if new_n != cur_n:
+            self.run_command(format_command("project.set_notes", new_n), ctx=ctx, toast=(toast and new_t == cur_t))
+
+    def _render_song_info_modal(self, ctx: Any, vw: float, vh: float) -> None:
+        nb = self.notebook
+        sc = ctx.screen
+        ov = self.gesso.ScreenCanvas()
+        C = self.gesso.Color
+        mw = min(560.0, vw - 48.0)
+        mh = min(400.0, vh - 96.0)
+        mx = max(24.0, (vw - mw) * 0.5)
+        my = max(58.0, (vh - mh) * 0.42)
+
+        sc.hit_region("song_info_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
+        ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(4, 8, 18, 155))
+        ov.rounded_rect(
+            mx, my, mw, mh, corner_radius=10.0,
+            fill=C(11, 17, 32, 252), border_width=1.5, border_color=C.from_hex(0x38BDF8),
+        )
+        ov.text(
+            mx + 14.0, my + 10.0,
+            "¶  Song Title & Memories",
+            font_size=13.0, bold=True, color=C.from_hex(0x38BDF8),
+        )
+        nb.button(
+            "btn_close_song_info",
+            "×",
+            accent=C.from_hex(0x475569),
+            rect=(mx + mw - 34.0, my + 7.0, 26.0, 24.0),
+            layer=10,
+        )
+        ov.rounded_rect(mx + 10.0, my + 36.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+
+        ov.text(mx + 16.0, my + 46.0, "Song Title (#project.title)", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        nb.text_input(
+            "song_title_in",
+            "",
+            value=self._song_title_draft,
+            placeholder="Name this song...",
+            rect=(mx + 16.0, my + 64.0, mw - 32.0, 30.0),
+            layer=10,
+        )
+
+        ov.text(mx + 16.0, my + 104.0, "Memories, Story & Liner Notes (#project.notes)", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        notes_h = max(120.0, mh - 188.0)
+        nb.text_area(
+            "song_notes_in",
+            "",
+            value=self._song_notes_draft,
+            placeholder="Write memories, stories, recording notes, or thoughts about this song...",
+            rect=(mx + 16.0, my + 122.0, mw - 32.0, notes_h),
+            layer=10,
+        )
+
+        t_node = self._resolve_optional_tag("project.title")
+        n_node = self._resolve_optional_tag("project.notes")
+        prov_s = (
+            f"DAG: title={t_node.id if t_node else 'new'} · notes={n_node.id if n_node else 'new'}"
+        )
+        fy = my + mh - 42.0
+        ov.text(mx + 16.0, fy + 8.0, prov_s, font_size=9.2, mono=True, color=C.from_hex(0x64748B))
+        nb.button(
+            "btn_song_notes_open_dag",
+            "¶ Open in DAG",
+            accent=C.from_hex(0x334155),
+            rect=(mx + mw - 224.0, fy, 102.0, 28.0),
+            layer=10,
+        )
+        nb.button(
+            "btn_song_info_save",
+            "Save & Close",
+            accent=C.from_hex(0x16A34A),
+            rect=(mx + mw - 116.0, fy, 100.0, 28.0),
+            layer=10,
+        )
+        ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
 
     def _render_help_card(self, ctx: Any, vw: float, vh: float) -> None:
         nb = self.notebook

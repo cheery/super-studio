@@ -4143,6 +4143,31 @@ class CommandBus:
                 msg = f"Project check: {', '.join(issues)} — run `project.bundle`"
             return msg, rep, False, "project.check"
 
+        if v == "project.set_title":
+            val = str(kw["value"]) if "value" in kw else (" ".join(args) if args else "")
+            res = c.command_set_project_text(
+                "project.title",
+                val.strip(),
+                role="project_title",
+                default_name="Song Title",
+                language="fi",
+            )
+            self._call_hook("on_graph_changed")
+            disp = val.strip() or "(untitled)"
+            return f"Song title -> {disp}", res, bool(res.get("changed")), format_command("project.set_title", val.strip())
+
+        if v == "project.set_notes":
+            val = str(kw["value"]) if "value" in kw else (" ".join(args) if args else "")
+            res = c.command_set_project_text(
+                "project.notes",
+                val,
+                role="project_notes",
+                default_name="Song Memories & Notes",
+                language="fi",
+            )
+            self._call_hook("on_graph_changed")
+            return f"Saved song memories ({len(val)} chars)", res, bool(res.get("changed")), format_command("project.set_notes", val)
+
         if v == "history.undo":
             res = c.undo()
             if res["changed"] and self._undo_labels:

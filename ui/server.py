@@ -444,6 +444,42 @@ class StudioApp:
         with self._lock:
             return audit_project(self.project_dir, self.graph).to_dict()
 
+    def command_set_project_text(
+        self,
+        tag: str,
+        value: str,
+        *,
+        role: str,
+        default_name: str,
+        language: str = "fi",
+    ) -> dict[str, Any]:
+        """Create or update a canonical project metadata `text` node (e.g. `#project.title`, `#project.notes`)."""
+        with self._lock:
+            try:
+                node = self.graph.resolve_tag(tag)
+            except KeyError:
+                node = None
+            text_val = str(value)
+            if node is not None and node.kind == "text" and node.is_editable:
+                if node.as_text() == text_val:
+                    return {"node": node.to_dict(), "tag": tag, "changed": False}
+                p = node.payload_copy()
+                p["value"] = text_val
+                if not p.get("role"):
+                    p["role"] = role
+                updated = self.graph.update_node(node.id, p)
+                self._save()
+                return {"node": updated.to_dict(), "tag": tag, "changed": True}
+            created = self.graph.create_node(
+                "text",
+                {"value": text_val, "language": language, "role": role},
+                name=default_name,
+                label=default_name,
+            )
+            self.graph.bind_tag(tag, created.id)
+            self._save()
+            return {"node": created.to_dict(), "tag": tag, "changed": True}
+
     def command_bundle_project(
         self,
         *,
