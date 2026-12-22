@@ -741,6 +741,31 @@ def merge_phrases(
     }
 
 
+def _format_concat_name(names: Sequence[str]) -> str:
+    """Build a concise, distinct label for concatenated phrases (`Phrase A + Tail`)."""
+    cleaned = [str(n or "Phrase").strip() or "Phrase" for n in names]
+    if not cleaned:
+        return "Phrase"
+    if len(cleaned) == 1:
+        out = cleaned[0]
+    else:
+        a, b = cleaned[0], cleaned[1]
+        if b.startswith(a + " ") and len(b) > len(a) + 1:
+            b_short = b[len(a) + 1 :].strip()
+        else:
+            b_short = b
+        out = f"{a} + {b_short}" if len(cleaned) == 2 else f"{a} + {b_short} (+{len(cleaned) - 2})"
+    return out if len(out) <= 48 else (out[:47].rstrip() + "…")
+
+
+def _has_non_tag_lyrics(text: str) -> bool:
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s and not (s.startswith("[") and s.endswith("]")):
+            return True
+    return False
+
+
 def concat_phrases(
     payloads: Sequence[Mapping[str, Any]],
     *,
@@ -769,7 +794,7 @@ def concat_phrases(
                 )
             )
         lt = str(pl.get("lyrics_text", "")).strip()
-        if lt:
+        if lt and _has_non_tag_lyrics(lt):
             lyrics_parts.append(lt)
             if not lang:
                 lang = str(pl.get("language", ""))
@@ -777,9 +802,9 @@ def concat_phrases(
         beat_offset += pb * 4.0
 
     notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
-    first_name = str(payloads[0].get("name") or "Phrase")
+    auto_name = _format_concat_name([str(pl.get("name") or "Phrase") for pl in payloads])
     return {
-        "name": name or f"{first_name} ({len(payloads)} sections)",
+        "name": name or auto_name,
         "length_bars": _dec(total_bars),
         "language": lang,
         "lyrics_text": "\n".join(lyrics_parts),

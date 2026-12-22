@@ -442,6 +442,10 @@ class GessoStudioApp:
         self._mixer_drag: dict[str, Any] | None = None
         self._fx_active_chain_id: str | None = None
         self._fx_add_type: str = "room"
+        self._fx_rack_scroll: int = 0
+        self._fx_bar_meta: dict[tuple[int, int], tuple[str, str, float, float, float, float]] = {}
+        self._fx_pending_edits: dict[tuple[str, int, str], float] = {}
+        self._fx_dirty_at: float = 0.0
         self._last_export_summary: str = ""
 
         # Serialized background render queue (enforces Trap T06: max 1 GPU render at a time)
@@ -592,6 +596,7 @@ class GessoStudioApp:
     def close(self) -> None:
         try:
             self._commit_pending_wasm_knobs()
+            self.flush_fx_slider_edits(force=True)
         except Exception:
             pass
         self._stop_meter_ev.set()
@@ -1686,6 +1691,52 @@ class GessoStudioApp:
                 self._sync_live_audio_if_needed(verb="voice.update", from_worker=True)
         return targets
 
+    def _stage_fx_slider_change(
+        self,
+        fx_id: str,
+        mod_idx: int,
+        param_key: str,
+        val: float,
+        *,
+        ctx: Any | None = None,
+    ) -> None:
+        """Coalesce 60 Hz Mixer FX slider drags in memory (`BUG-044`) and commit atomically on 180 ms debounce."""
+        if self._meter_thread is None:
+            self.run_command(
+                format_command("fx.set_param", fx_id, idx=mod_idx, key=param_key, value=val),
+                ctx=ctx,
+                toast=False,
+            )
+            return
+        with self.controller._lock:
+            self._fx_pending_edits[(fx_id, int(mod_idx), str(param_key))] = float(val)
+            self._fx_dirty_at = time.monotonic()
+
+    def flush_fx_slider_edits(self, *, force: bool = False) -> int:
+        """Commit staged Mixer FX slider values after debounce and smoothly hot-swap live Mix audio."""
+        if not self._fx_pending_edits:
+            return 0
+        if not force and (time.monotonic() - self._fx_dirty_at) < 0.18:
+            return 0
+        with self.controller._lock:
+            items = list(self._fx_pending_edits.items())
+            self._fx_pending_edits.clear()
+        applied = 0
+        for (fid, mi, pkey), val in items:
+            if fid not in self.controller.graph:
+                continue
+            res = self.run_command(
+                format_command("fx.set_param", fid, idx=mi, key=pkey, value=val),
+                toast=False,
+                from_worker=True,
+            )
+            if res.ok:
+                applied += 1
+        if applied and self._meter_thread is not None:
+            with self.controller._lock:
+                self.notebook.push_update()
+        return applied
+
     def _active_melody_live_sig(self) -> tuple[Any, ...] | None:
         phrase = self._active_phrase()
         if phrase is None:
@@ -1747,7 +1798,9 @@ class GessoStudioApp:
                     lvl = round(float(g.get(lvl_id).as_decimal()), 4) if (lvl_id in g and g.get(lvl_id).kind == "decimal") else round(float(Decimal(str(sd.get("level", "0")))), 4)
                     sends_sig.append((tgt, pre, lvl))
                 ch_sigs.append((scid, ck, fx_h, tuple(sends_sig)))
-            board_sig = (board.id, tuple(ch_sigs))
+            m_fx_id = str(board.payload.get("fx_chain_node_id") or "")
+            m_fx_h = g.get(m_fx_id).content_hash if (m_fx_id and m_fx_id in g) else ""
+            board_sig = (board.id, m_fx_h, tuple(ch_sigs))
         return (track.id, track.content_hash, bpm, tuple(clip_shas), tuple(curve_hashes), board_sig)
 
     def _push_mixer_controls_to_live_audio(self) -> None:
@@ -2292,6 +2345,28 @@ class GessoStudioApp:
                 self._live_fx_cache[send_key] = s_proc
             proc_bufs[tgt_ck] = s_proc
             max_end_frame = max(max_end_frame, len(s_proc))
+
+        # Include linear/creative Master Bus FX (`eq3`, `room`, `delay`, `drive`, `stereo_width`, `wasm_fx`) in live preview (`BUG-044`)
+        master_live_mods: list[dict[str, Any]] = []
+        if board is not None:
+            for mm in self._channel_fx_modules(board):
+                mt = str(mm.get("type", "")).lower()
+                if bool(mm.get("enabled", True)) and mt in ("eq3", "room", "delay", "drive", "stereo_width", "wasm_fx"):
+                    master_live_mods.append(mm)
+        if master_live_mods:
+            m_fx_json = json.dumps(master_live_mods, sort_keys=True)
+            for ck in list(proc_bufs.keys()):
+                m_key = ("master_fx", ck, tuple(ch_clip_sigs.get(ck, ())), ch_fx_json.get(ck, ""), m_fx_json, sr)
+                cached_m = self._live_fx_cache.get(m_key)
+                if cached_m is not None:
+                    proc_bufs[ck] = cached_m
+                else:
+                    m_out, _ = process_fx_chain(proc_bufs[ck], sr, master_live_mods, extend_tail=True)
+                    if len(self._live_fx_cache) >= 48:
+                        self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
+                    self._live_fx_cache[m_key] = m_out
+                    proc_bufs[ck] = m_out
+                max_end_frame = max(max_end_frame, len(proc_bufs[ck]))
 
         # Collect flattened per-channel & master automation curves (`SPEC-018` + nested tracks!) for live Gestate playback
         auto_segs: dict[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] = {}
@@ -3068,6 +3143,20 @@ class GessoStudioApp:
                 return
             self.run_command(format_command("node.set", "#project.bpm", raw), ctx=ctx)
 
+        @nb.on_change("top_key_sel")
+        def _on_top_key_sel(ctx: Any) -> None:
+            val = str(ctx.value("top_key_sel")).strip()
+            if not val or val == self._get_key():
+                return
+            kn = self._key_node()
+            if kn is not None and not kn.is_editable:
+                # Rebind `#project.key` to a fresh editable copy so 1-click key changes always work after `key.detect`
+                res = self.run_command(format_command("node.thaw", kn.id), ctx=ctx, toast=False)
+                new_id = str((res.data or {}).get("node", {}).get("id") or "")
+                if new_id:
+                    self.run_command(format_command("tag.bind", "project.key", new_id), ctx=ctx, toast=False)
+            self.run_command(format_command("node.set", "#project.key", val), ctx=ctx)
+
         @nb.on_click("btn_play")
         def _on_btn_play(_ctx: Any) -> None:
             focal = self._focal_node()
@@ -3442,7 +3531,10 @@ class GessoStudioApp:
                 return
             if self.is_playing and self.play_mode == "score":
                 self.stop_playback()
-            self.run_command(format_command("score.to_track", sc_node.id, seed=self.seed_value), ctx=ctx)
+            self.run_command(
+                format_command("score.to_track", sc_node.id, seed=self.seed_value, **{"async": True}),
+                ctx=ctx,
+            )
 
         @nb.on_click("btn_tr_open_source_score")
         def _on_tr_open_source_score(ctx: Any) -> None:
@@ -3457,7 +3549,7 @@ class GessoStudioApp:
         def _on_tr_recompute(ctx: Any) -> None:
             tr = self._active_track()
             if tr is not None and tr.is_derived:
-                self.run_command(format_command("node.recompute", tr.id), ctx=ctx)
+                self.run_command(format_command("node.recompute", tr.id, **{"async": True}), ctx=ctx)
 
         @nb.on_click("btn_tr_thaw")
         def _on_tr_thaw(ctx: Any) -> None:
@@ -4538,7 +4630,17 @@ class GessoStudioApp:
             nb.on_click(f"btn_send_pre_{_si}")(_make_send_pre(_si))
             nb.on_click(f"btn_send_rm_{_si}")(_make_send_rm(_si))
 
-        for _fi in range(6):
+        @nb.on_click("btn_fx_scroll_left")
+        def _on_fx_scroll_left(ctx: Any) -> None:
+            self._fx_rack_scroll = max(0, self._fx_rack_scroll - 1)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_fx_scroll_right")
+        def _on_fx_scroll_right(ctx: Any) -> None:
+            self._fx_rack_scroll += 1
+            self._render_studio(ctx)
+
+        for _fi in range(12):
             def _make_fx_tog(mod_idx: int) -> Any:
                 def _h(ctx: Any) -> None:
                     fid = self._fx_active_chain_id
@@ -5005,6 +5107,35 @@ class GessoStudioApp:
                     lvl = round(max(0.0, min(1.0, float(loc[0]) / max(1.0, rect[2]))), 2)
                     self._mixer_drag = {"kind": "send", "target_id": ch_id, "send_id": send_id, "w": rect[2], "last_val": lvl}
                     self.run_command(format_command("mixer.set_send", ch_id, send_id=send_id, level=lvl), ctx=ctx, toast=False)
+                return
+
+            if rid.startswith("fx_bar:"):
+                self._context_menu = None
+                parts = rid.split(":", 2)
+                if len(parts) == 3 and btn == "left":
+                    mi_i, pi_i = int(parts[1]), int(parts[2])
+                    meta = self._fx_bar_meta.get((mi_i, pi_i))
+                    loc = ev.get("local")
+                    if meta is not None and isinstance(loc, list) and len(loc) >= 1:
+                        fid, pkey, lo, hi, step_v, bar_w = meta
+                        frac = max(0.0, min(1.0, float(loc[0]) / max(1.0, bar_w)))
+                        raw_v = lo + frac * (hi - lo)
+                        if step_v > 0.0:
+                            raw_v = round(raw_v / step_v) * step_v
+                        val = max(lo, min(hi, round(raw_v, 3)))
+                        self._mixer_drag = {
+                            "kind": "fx_bar",
+                            "target_id": fid,
+                            "mod_idx": mi_i,
+                            "param_key": pkey,
+                            "lo": lo,
+                            "hi": hi,
+                            "step": step_v,
+                            "w": bar_w,
+                            "last_val": val,
+                        }
+                        self._stage_fx_slider_change(fid, mi_i, pkey, val, ctx=ctx)
+                        self._render_studio(ctx)
                 return
 
             if rid == "step_grid":
@@ -5489,6 +5620,25 @@ class GessoStudioApp:
                         if abs(db - float(self._mixer_drag["last_val"])) >= 0.4:
                             self._mixer_drag["last_val"] = db
                             self.run_command(format_command("mixer.set_gain", tid, db), ctx=ctx, toast=False)
+                    elif self._mixer_drag["kind"] == "fx_bar":
+                        lo_v = float(self._mixer_drag["lo"])
+                        hi_v = float(self._mixer_drag["hi"])
+                        step_v = float(self._mixer_drag["step"])
+                        frac = max(0.0, min(1.0, float(loc[0]) / max(1.0, float(self._mixer_drag["w"]))))
+                        raw_v = lo_v + frac * (hi_v - lo_v)
+                        if step_v > 0.0:
+                            raw_v = round(raw_v / step_v) * step_v
+                        val = max(lo_v, min(hi_v, round(raw_v, 3)))
+                        if abs(val - float(self._mixer_drag["last_val"])) >= max(1e-4, step_v * 0.25):
+                            self._mixer_drag["last_val"] = val
+                            self._stage_fx_slider_change(
+                                str(self._mixer_drag["target_id"]),
+                                int(self._mixer_drag["mod_idx"]),
+                                str(self._mixer_drag["param_key"]),
+                                val,
+                                ctx=ctx,
+                            )
+                            self._render_studio(ctx)
                     elif self._mixer_drag["kind"] == "send":
                         lvl = round(max(0.0, min(1.0, float(loc[0]) / max(1.0, float(self._mixer_drag["w"])))), 2)
                         if abs(lvl - float(self._mixer_drag["last_val"])) >= 0.03:
@@ -6036,25 +6186,30 @@ class GessoStudioApp:
         if bpm_node is not None:
             sc.hit_region(f"node:{bpm_node.id}", *bpm_box, capture_drag=False, cursor="pointer")
 
-        # #key chip (right-clickable -> NodeContextMenu!)
+        # #key chip: 1-click key dropdown + right-clickable badge -> NodeContextMenu (`BUG-044`)
         key_node = self._key_node()
         key_derived = key_node is not None and key_node.is_derived
-        key_box = (576.0, 9.0, 134.0, 32.0)
+        key_box = (576.0, 9.0, 136.0, 32.0)
         sc.rounded_rect(
             *key_box, corner_radius=5,
             fill=C.from_hex(0x131B2E if key_derived else 0x0F172A),
             border_width=1.1,
             border_color=C.from_hex(0x818CF8 if key_derived else 0x334155),
         )
-        prefix_k = "ƒ#key" if key_derived else "#key"
+        prefix_k = "ƒ#" if key_derived else "#key"
         sc.text(
-            584, 18,
-            f"{prefix_k} {self._get_key()[:10]}",
-            font_size=10.5, mono=True,
-            color=C.from_hex(0xC7D2FE if key_derived else 0xE2E8F0),
+            581, 18,
+            prefix_k,
+            font_size=10.0, mono=True, bold=key_derived,
+            color=C.from_hex(0xC7D2FE if key_derived else 0x94A3B8),
         )
+        cur_k = self._get_key()
+        top_key_opts = [(k, lbl) for k, lbl in SCORE_KEY_OPTIONS if k]
+        if cur_k and not any(k == cur_k for k, _ in top_key_opts):
+            top_key_opts.insert(0, (cur_k, cur_k[:9]))
+        nb.dropdown("top_key_sel", "", top_key_opts, value=cur_k or "C major", rect=(612.0, 11.0, 96.0, 28.0))
         if key_node is not None:
-            sc.hit_region(f"node:{key_node.id}", *key_box, capture_drag=False, cursor="pointer")
+            sc.hit_region(f"node:{key_node.id}", 576.0, 9.0, 36.0, 32.0, capture_drag=False, cursor="pointer")
 
         play_rect = (720.0, 11.0, 86.0, 28.0)
         nb.button(
@@ -7268,7 +7423,7 @@ class GessoStudioApp:
                 rn_lbl = rn_lbl[:25] + "…"
             sc.text(
                 lx + 24, tp_y + 39,
-                f"◆ Anchored: {rn_lbl} ({dur_s:.1f}s)",
+                self._trunc(f"◆ Anchored: {rn_lbl} ({dur_s:.1f}s)", max(80.0, lw - 244.0), 10.5, mono=True),
                 font_size=10.5, mono=True, color=C.from_hex(0x38BDF8),
             )
             pt_r = (lx + lw - 208.0, tp_y + 32.0, 92.0, 28.0)
@@ -8561,7 +8716,10 @@ class GessoStudioApp:
             is_pending = src_node is not None and src_node.kind == "realization" and bool(src_node.payload.get("pending"))
             stale = src_id in g and g.is_stale(src_id)
             is_sel = str(cl.get("clip_id")) in self._tr_selected_clip_ids
-            if q_st == "rendering":
+            is_missing = src_node is None
+            if is_missing:
+                col, bdr_col = 0x7F1D1D, 0xF87171
+            elif q_st == "rendering":
                 col, bdr_col = 0x6D28D9, 0xE9D5FF
             elif q_st == "queued":
                 col, bdr_col = 0x1D4ED8, 0x7DD3FC
@@ -8647,7 +8805,9 @@ class GessoStudioApp:
                 cl_lbl = cl_lbl[: max(5, int(cw_core // 7) - 1)] + "…"
             sc.text(cx_core + 7.0, ly + 12.0, cl_lbl, font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC))
             if cw_core >= 58.0:
-                if is_nested_tr and src_node is not None:
+                if is_missing:
+                    sub_t = "⚠ Missing Take (Sync!)"
+                elif is_nested_tr and src_node is not None:
                     n_sub = len(src_node.payload.get("clips") or ())
                     ch_ov = str(cl.get("channel") or "").strip()
                     ch_txt = f"ch: {ch_ov}" if ch_ov else f"nested · {n_sub}c"
@@ -8662,7 +8822,10 @@ class GessoStudioApp:
                             else ("○ EMPTY" if is_pending else f"{core_b:.1f}b · {cl.get('channel', '')}")
                         )
                     )
-                sc.text(cx_core + 7.0, ly + 26.0, sub_t, font_size=9.0, mono=True, color=C.from_hex(0x99F6E4 if is_nested_tr else 0xE0F2FE))
+                sc.text(
+                    cx_core + 7.0, ly + 26.0, sub_t, font_size=9.0, mono=True,
+                    color=C.from_hex(0xFECACA if is_missing else (0x99F6E4 if is_nested_tr else 0xE0F2FE)),
+                )
 
         # Draw automation blocks with sloped ramp preview & selection state (`SPEC-018`)
         for au in autos:
@@ -9171,15 +9334,27 @@ class GessoStudioApp:
             nb.dropdown("fx_preset_sel", "Preset", preset_opts, value=cur_preset or preset_opts[0][0], rect=pr_r)
 
             mods = list(fx_node.payload.get("modules") or [])
+            self._fx_bar_meta.clear()
             card_y = fx_y + 38.0
             card_h = max(108.0, fx_h - 46.0)
             if not mods:
                 sc.text(cx + 16, card_y + 24, "Empty FX Rack — pick a Preset or click + FX to build a signal chain.", font_size=11.0, mono=True, color=C.from_hex(0x64748B))
             else:
-                n_show = min(5, len(mods))
+                max_vis = 5 if cw >= 1040.0 else 4
+                max_scroll = max(0, len(mods) - max_vis)
+                self._fx_rack_scroll = max(0, min(self._fx_rack_scroll, max_scroll))
+                vis_start = self._fx_rack_scroll
+                vis_end = min(len(mods), vis_start + max_vis)
+                n_show = max(1, vis_end - vis_start)
+                if len(mods) > max_vis:
+                    pg_x = cx + cw - 536.0
+                    nb.button("btn_fx_scroll_left", "◀", accent=C.from_hex(0x334155 if vis_start > 0 else 0x1E293B), rect=(pg_x, fx_y + 6.0, 24.0, 26.0))
+                    sc.text(pg_x + 28.0, fx_y + 12.0, f"{vis_start + 1}-{vis_end}/{len(mods)}", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+                    nb.button("btn_fx_scroll_right", "▶", accent=C.from_hex(0x334155 if vis_end < len(mods) else 0x1E293B), rect=(pg_x + 76.0, fx_y + 6.0, 24.0, 26.0))
                 card_w = max(172.0, min(230.0, (cw - 24.0 - (n_show - 1) * 14.0) / n_show))
                 mx_c = cx + 12.0
-                for mi, m in enumerate(mods[:n_show]):
+                for slot_i, mi in enumerate(range(vis_start, vis_end)):
+                    m = mods[mi]
                     mtype = str(m.get("type", "?")).lower()
                     enabled = bool(m.get("enabled", True))
                     is_wasm_fx = mtype == "wasm_fx"
@@ -9212,19 +9387,39 @@ class GessoStudioApp:
                     nb.button(f"btn_fx_tog_{mi}", "ON" if enabled else "BYP", accent=C.from_hex(0x16A34A if enabled else 0x475569), rect=tog_r)
                     nb.button(f"btn_fx_rm_{mi}", "×", accent=C.from_hex(0x64748B), rect=rm_r)
 
-                    # Render ALL DSP parameters (up to 4 rows) — dynamic manifest knobs for `wasm_fx` (`SPEC-033`)!
+                    # Render ALL DSP parameters (up to 4 rows) with draggable GPU fill-bars + fine −/+ buttons (`SPEC-033`/`BUG-044`)
                     row_y = card_y + 28.0
+                    bar_x = mx_c + 8.0
+                    bar_w = max(72.0, card_w - 56.0)
+                    bar_h = 17.0
                     if is_wasm_fx and wc_obj is not None:
                         knobs_d = m.get("knobs") if isinstance(m.get("knobs"), Mapping) else {}
                         for pi, k_spec in enumerate(wc_obj.knobs[:4]):
-                            val = float(knobs_d.get(k_spec.id, k_spec.default))
-                            sc.text(
-                                mx_c + 8.0, row_y + 2.5,
-                                self._trunc(f"{k_spec.label} {val:g}", card_w - 66.0, 9.5, mono=True),
-                                font_size=9.5, mono=True, color=C.from_hex(0xE9D5FF if enabled else 0x475569),
+                            staged_k = (fx_node.id, mi, f"knob.{k_spec.id}")
+                            val = float(self._fx_pending_edits.get(staged_k, knobs_d.get(k_spec.id, k_spec.default)))
+                            lo_v, hi_v = float(k_spec.min_val), float(k_spec.max_val)
+                            frac = max(0.0, min(1.0, (val - lo_v) / max(1e-6, hi_v - lo_v)))
+                            sc.rounded_rect(
+                                bar_x, row_y, bar_w, bar_h, corner_radius=4.0,
+                                fill=C.from_hex(0x0B1020),
+                                border_width=1.0,
+                                border_color=C.from_hex(0x4C1D95 if enabled else 0x1E293B),
                             )
-                            dec_r = (mx_c + card_w - 54.0, row_y, 22.0, 18.0)
-                            inc_r = (mx_c + card_w - 28.0, row_y, 22.0, 18.0)
+                            if frac > 0.01:
+                                sc.rounded_rect(
+                                    bar_x + 1.0, row_y + 1.0, max(3.0, (bar_w - 2.0) * frac), bar_h - 2.0,
+                                    corner_radius=3.0,
+                                    fill=C(147, 51, 234, 150 if enabled else 50),
+                                )
+                            sc.text(
+                                bar_x + 5.0, row_y + 3.0,
+                                self._trunc(f"{k_spec.label} {val:g}", bar_w - 10.0, 9.5, mono=True),
+                                font_size=9.5, mono=True, color=C.from_hex(0xF5F3FF if enabled else 0x64748B),
+                            )
+                            self._fx_bar_meta[(mi, pi)] = (fx_node.id, f"knob.{k_spec.id}", lo_v, hi_v, float(k_spec.step), bar_w)
+                            sc.hit_region(f"fx_bar:{mi}:{pi}", bar_x, row_y, bar_w, bar_h, capture_drag=True, cursor="ew-resize")
+                            dec_r = (mx_c + card_w - 42.0, row_y, 17.0, bar_h)
+                            inc_r = (mx_c + card_w - 23.0, row_y, 17.0, bar_h)
                             nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x3B2A54), rect=dec_r)
                             nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x3B2A54), rect=inc_r)
                             row_y += 20.0
@@ -9236,11 +9431,32 @@ class GessoStudioApp:
                             )
                     else:
                         specs = FX_MODULE_PARAMS.get(mtype) or []
-                        for pi, (pkey, slbl, unit, _step, _lo, _hi) in enumerate(specs[:4]):
-                            val = float(m.get(pkey, 0.0))
-                            sc.text(mx_c + 8.0, row_y + 2.5, f"{slbl} {val:g}{unit}", font_size=9.5, mono=True, color=C.from_hex(0xCBD5E1 if enabled else 0x475569))
-                            dec_r = (mx_c + card_w - 54.0, row_y, 22.0, 18.0)
-                            inc_r = (mx_c + card_w - 28.0, row_y, 22.0, 18.0)
+                        for pi, (pkey, slbl, unit, step, lo, hi) in enumerate(specs[:4]):
+                            staged_k = (fx_node.id, mi, pkey)
+                            val = float(self._fx_pending_edits.get(staged_k, m.get(pkey, 0.0)))
+                            lo_v, hi_v = float(lo), float(hi)
+                            frac = max(0.0, min(1.0, (val - lo_v) / max(1e-6, hi_v - lo_v)))
+                            sc.rounded_rect(
+                                bar_x, row_y, bar_w, bar_h, corner_radius=4.0,
+                                fill=C.from_hex(0x0B1220),
+                                border_width=1.0,
+                                border_color=C.from_hex(0x1E3A5F if enabled else 0x1E293B),
+                            )
+                            if frac > 0.01:
+                                sc.rounded_rect(
+                                    bar_x + 1.0, row_y + 1.0, max(3.0, (bar_w - 2.0) * frac), bar_h - 2.0,
+                                    corner_radius=3.0,
+                                    fill=C(14, 165, 233, 130 if enabled else 45),
+                                )
+                            sc.text(
+                                bar_x + 5.0, row_y + 3.0,
+                                self._trunc(f"{slbl} {val:g}{unit}", bar_w - 10.0, 9.5, mono=True),
+                                font_size=9.5, mono=True, color=C.from_hex(0xF1F5F9 if enabled else 0x64748B),
+                            )
+                            self._fx_bar_meta[(mi, pi)] = (fx_node.id, pkey, lo_v, hi_v, float(step), bar_w)
+                            sc.hit_region(f"fx_bar:{mi}:{pi}", bar_x, row_y, bar_w, bar_h, capture_drag=True, cursor="ew-resize")
+                            dec_r = (mx_c + card_w - 42.0, row_y, 17.0, bar_h)
+                            inc_r = (mx_c + card_w - 23.0, row_y, 17.0, bar_h)
                             nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x334155), rect=dec_r)
                             nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x334155), rect=inc_r)
                             row_y += 21.0
@@ -9251,7 +9467,7 @@ class GessoStudioApp:
                             sc_r = (mx_c + 8.0, card_y + card_h - 23.0, card_w - 16.0, 19.0)
                             nb.button(f"btn_fx_sc_{mi}", f"SC: {sc_lbl}", accent=C.from_hex(0x7C3AED if sc_id else 0x1E293B), rect=sc_r)
 
-                    if mi < n_show - 1:
+                    if slot_i < n_show - 1:
                         sc.text(mx_c + card_w + 3.0, card_y + card_h * 0.45, "→", font_size=11.5, color=C.from_hex(0x475569))
                     mx_c += card_w + 16.0
 
@@ -9400,19 +9616,34 @@ class GessoStudioApp:
             rect=(bx, 87.0, 24.0, 28.0),
         )
 
-        # Right-aligned playback & Score -> Track buttons
+        # Right-aligned playback & Score -> Track buttons (indicate stale existing derived Track!)
         is_sc_play = self.is_playing and self.play_mode == "score"
         nb.button(
             "btn_play_score",
             "■ Stop" if is_sc_play else "▶ Score",
             accent=C.from_hex(0xEF4444 if is_sc_play else 0x22C55E),
-            rect=(cx + cw - 178.0, 87.0, 78.0, 28.0),
+            rect=(cx + cw - 186.0, 87.0, 78.0, 28.0),
         )
+        linked_tr = next(
+            (
+                t for t in g.nodes(kind="track")
+                if t.is_derived
+                and getattr(t.origin, "command", "") == "score.to_track"
+                and getattr(t.origin, "inputs", {}).get("score") == (score.id,)
+            ),
+            None,
+        )
+        if linked_tr is not None and g.is_stale(linked_tr.id):
+            tr_btn_lbl, tr_btn_col = "↻ Sync Track", 0xD97706
+        elif linked_tr is not None:
+            tr_btn_lbl, tr_btn_col = "✓ Track", 0x0284C7
+        else:
+            tr_btn_lbl, tr_btn_col = "✦ → Track", 0xA855F7
         nb.button(
             "btn_score_to_track",
-            "✦ → Track",
-            accent=C.from_hex(0xA855F7),
-            rect=(cx + cw - 94.0, 87.0, 88.0, 28.0),
+            tr_btn_lbl,
+            accent=C.from_hex(tr_btn_col),
+            rect=(cx + cw - 102.0, 87.0, 96.0, 28.0),
         )
 
         # 2. Selected Staff Inspector Bar (`y = 122..156`)
@@ -10358,9 +10589,15 @@ class GessoStudioApp:
             else:
                 state_txt, bar_col = "", (0x38BDF8 if self._anchor_hit else 0xE2E8F0)
             prefix = "◆ Anchored:" if self._anchor_hit else "Take:"
+            take_bar_txt = self._trunc(
+                f"{prefix} {_display_name(rn)} ({eng_id}, {dur_s:.1f}s){state_txt} · {self.render_status}",
+                max(80.0, pw - 126.0),
+                11.0,
+                mono=True,
+            )
             sc.text(
                 px + 12, bar_y + 9,
-                f"{prefix} {_display_name(rn)} ({eng_id}, {dur_s:.1f}s){state_txt} · {self.render_status}",
+                take_bar_txt,
                 font_size=11.0, mono=True, color=C.from_hex(bar_col),
             )
             pt_r = (px + pw - 106.0, bar_y + 2.0, 96.0, 28.0)
@@ -10390,17 +10627,23 @@ class GessoStudioApp:
         if lyr_target_id and lyr_target_id in self.controller.graph:
             sc.hit_region(f"node:{lyr_target_id}", rx, py, rw, 36.0 + ta_h, capture_drag=False)
 
+        is_inst_voice = voice is not None and str(voice.payload.get("role", "instrument")) != "vocal"
         is_overflow = "overflow" in report.status.lower()
-        badge_col = (
-            C.from_hex(0x16A34A)
-            if report.status == "ok"
-            else (C.from_hex(0xDC2626) if is_overflow else C.from_hex(0x475569))
-        )
-        badge_label = "OVERFLOW" if is_overflow else report.status.upper()
+        if is_inst_voice and not syls:
+            badge_col = C.from_hex(0x334155)
+            badge_txt = "INSTRUMENT"
+        else:
+            badge_col = (
+                C.from_hex(0x16A34A)
+                if report.status == "ok"
+                else (C.from_hex(0xDC2626) if is_overflow else C.from_hex(0x475569))
+            )
+            badge_label = "OVERFLOW" if is_overflow else report.status.upper()
+            badge_txt = f"{report.syllable_count}/{report.note_count} {badge_label}"
         sc.rounded_rect(rx + rw - 134, py + 7, 124, 22, corner_radius=5, fill=badge_col)
         sc.text(
             rx + rw - 126, py + 12,
-            f"{report.syllable_count}/{report.note_count} {badge_label}",
+            badge_txt,
             font_size=10.5, mono=True, bold=True, color=C.from_hex(0xF8FAFC),
         )
 
@@ -10408,22 +10651,22 @@ class GessoStudioApp:
         nb.text_area(
             "lyrics_area", "",
             value=lyrics_text,
-            placeholder="[Chorus]\nKirjoita suomenkieliset lyriikat...",
+            placeholder="[Chorus]\nKirjoita suomenkieliset lyriikat..." if not is_inst_voice else "Optional lyrics / notes (instrument voice)...",
             rect=ta_r,
         )
 
         info_y = py + 42 + ta_h
         sc.text(
             rx + 12, info_y,
-            f"Syllables ({len(syls)}): {' · '.join(syls[:10])}" if syls else "Syllables: —",
-            font_size=10.5, mono=True, color=C.from_hex(0x38BDF8), max_width=rw - 24,
+            f"Syllables ({len(syls)}): {' · '.join(syls[:10])}" if syls else ("Instrument voice (no lyrics needed)" if is_inst_voice else "Syllables: —"),
+            font_size=10.5, mono=True, color=C.from_hex(0x38BDF8 if syls else 0x64748B), max_width=rw - 24,
         )
         sc.text(
             rx + 12, info_y + 20,
             f"IPA: {ipa[:44]}" if ipa else "IPA: —",
-            font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1), max_width=rw - 24,
+            font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1 if ipa else 0x64748B), max_width=rw - 24,
         )
-        if report.warnings:
+        if report.warnings and (not is_inst_voice or syls):
             sc.rounded_rect(
                 rx + 10, info_y + 38, rw - 20, 24, corner_radius=5,
                 fill=C(127, 29, 29, 210), border_width=1.0, border_color=C.from_hex(0xF87171),
@@ -10791,6 +11034,11 @@ class GessoStudioApp:
             if self._wasm_live_dirty_voice_id is not None:
                 try:
                     self.flush_wasm_live_recompute()
+                except Exception:
+                    pass
+            if self._fx_pending_edits:
+                try:
+                    self.flush_fx_slider_edits()
                 except Exception:
                     pass
             if self._auto_sync_external:

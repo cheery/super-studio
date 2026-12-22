@@ -274,6 +274,17 @@ class ProvenanceGraph:
             if h_disp:
                 mode = str(params.get("mode", "chord")).strip().lower()
                 return f"{h_disp} × {mode}"
+        elif cmd == "phrase.concat":
+            pids = list(orig.inputs.get("phrases") or ())
+            if len(pids) >= 2:
+                names = [
+                    (self._node_display_name(self._nodes[pid]) if pid in self._nodes else "Phrase") or "Phrase"
+                    for pid in pids
+                ]
+                a, b = names[0], names[1]
+                b_short = b[len(a) + 1 :].strip() if (b.startswith(a + " ") and len(b) > len(a) + 1) else b
+                out = f"{a} + {b_short}" if len(names) == 2 else f"{a} + {b_short} (+{len(names) - 2})"
+                return out if len(out) <= 48 else (out[:47].rstrip() + "…")
         if old_root_disp and new_root_disp:
             cur = node.label or node.name
             if cur.startswith(old_root_disp + " "):

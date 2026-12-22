@@ -121,10 +121,10 @@ def default_channel_fx() -> list[dict[str, Any]]:
 
 
 def build_starter_graph() -> ProvenanceGraph:
-    """Create a clean, playable starter Provenance DAG (C# major evening indie sketch)."""
+    """Create a clean, playable starter Provenance DAG (C major evening indie sketch)."""
     g = ProvenanceGraph()
     bpm = g.create_node("decimal", {"value": Decimal("120"), "unit": "bpm"}, node_id="bpm", name="Tempo (BPM)", label="Tempo (BPM)")
-    key = g.create_node("text", {"value": "C# major", "language": "", "role": "key"}, node_id="key", name="Song Key", label="Song Key")
+    key = g.create_node("text", {"value": "C major", "language": "", "role": "key"}, node_id="key", name="Song Key", label="Song Key")
     g.bind_tag("project.bpm", bpm.id)
     g.bind_tag("project.key", key.id)
 
@@ -134,20 +134,20 @@ def build_starter_graph() -> ProvenanceGraph:
             "name": "Evening Piano Motif",
             "length_bars": 4,
             "notes": [
-                {"start_beat": 0, "dur_beats": 1, "pitch": 68, "velocity": 92},
-                {"start_beat": 1, "dur_beats": 1, "pitch": 66, "velocity": 88},
-                {"start_beat": 2, "dur_beats": 1, "pitch": 65, "velocity": 90},
-                {"start_beat": 3, "dur_beats": 1, "pitch": 68, "velocity": 94},
-                {"start_beat": 4, "dur_beats": 1, "pitch": 61, "velocity": 96},
-                {"start_beat": 5, "dur_beats": 1, "pitch": 63, "velocity": 90},
-                {"start_beat": 6, "dur_beats": 2, "pitch": 65, "velocity": 92},
-                {"start_beat": 8, "dur_beats": 1, "pitch": 66, "velocity": 90},
-                {"start_beat": 9, "dur_beats": 1, "pitch": 65, "velocity": 88},
-                {"start_beat": 10, "dur_beats": 1, "pitch": 63, "velocity": 86},
-                {"start_beat": 11, "dur_beats": 1, "pitch": 66, "velocity": 92},
-                {"start_beat": 12, "dur_beats": 1, "pitch": 60, "velocity": 88},
-                {"start_beat": 13, "dur_beats": 1, "pitch": 61, "velocity": 94},
-                {"start_beat": 14, "dur_beats": 2, "pitch": 63, "velocity": 90},
+                {"start_beat": 0, "dur_beats": 1, "pitch": 67, "velocity": 92},
+                {"start_beat": 1, "dur_beats": 1, "pitch": 65, "velocity": 88},
+                {"start_beat": 2, "dur_beats": 1, "pitch": 64, "velocity": 90},
+                {"start_beat": 3, "dur_beats": 1, "pitch": 67, "velocity": 94},
+                {"start_beat": 4, "dur_beats": 1, "pitch": 60, "velocity": 96},
+                {"start_beat": 5, "dur_beats": 1, "pitch": 62, "velocity": 90},
+                {"start_beat": 6, "dur_beats": 2, "pitch": 64, "velocity": 92},
+                {"start_beat": 8, "dur_beats": 1, "pitch": 65, "velocity": 90},
+                {"start_beat": 9, "dur_beats": 1, "pitch": 64, "velocity": 88},
+                {"start_beat": 10, "dur_beats": 1, "pitch": 62, "velocity": 86},
+                {"start_beat": 11, "dur_beats": 1, "pitch": 65, "velocity": 92},
+                {"start_beat": 12, "dur_beats": 1, "pitch": 59, "velocity": 88},
+                {"start_beat": 13, "dur_beats": 1, "pitch": 60, "velocity": 94},
+                {"start_beat": 14, "dur_beats": 2, "pitch": 62, "velocity": 90},
             ],
             "lyrics_text": "",
             "language": "fi",
@@ -168,16 +168,16 @@ def build_starter_graph() -> ProvenanceGraph:
             "name": "Hiljainen Huone (Vocal)",
             "length_bars": 4,
             "notes": [
-                {"start_beat": 0, "dur_beats": 1, "pitch": 68, "velocity": 96, "syllable": "Hil"},
-                {"start_beat": 1, "dur_beats": 1, "pitch": 66, "velocity": 94, "syllable": "jai"},
-                {"start_beat": 2, "dur_beats": 2, "pitch": 65, "velocity": 96, "syllable": "nen"},
-                {"start_beat": 4, "dur_beats": 2, "pitch": 61, "velocity": 98, "syllable": "huo"},
-                {"start_beat": 6, "dur_beats": 2, "pitch": 63, "velocity": 92, "syllable": "ne"},
-                {"start_beat": 8, "dur_beats": 1, "pitch": 66, "velocity": 94, "syllable": "il"},
-                {"start_beat": 9, "dur_beats": 1, "pitch": 65, "velocity": 92, "syllable": "ta"},
-                {"start_beat": 10, "dur_beats": 2, "pitch": 63, "velocity": 94, "syllable": "kuu"},
-                {"start_beat": 12, "dur_beats": 2, "pitch": 61, "velocity": 96, "syllable": "le"},
-                {"start_beat": 14, "dur_beats": 2, "pitch": 65, "velocity": 92, "syllable": "e"},
+                {"start_beat": 0, "dur_beats": 1, "pitch": 67, "velocity": 96, "syllable": "Hil"},
+                {"start_beat": 1, "dur_beats": 1, "pitch": 65, "velocity": 94, "syllable": "jai"},
+                {"start_beat": 2, "dur_beats": 2, "pitch": 64, "velocity": 96, "syllable": "nen"},
+                {"start_beat": 4, "dur_beats": 2, "pitch": 60, "velocity": 98, "syllable": "huo"},
+                {"start_beat": 6, "dur_beats": 2, "pitch": 62, "velocity": 92, "syllable": "ne"},
+                {"start_beat": 8, "dur_beats": 1, "pitch": 65, "velocity": 94, "syllable": "il"},
+                {"start_beat": 9, "dur_beats": 1, "pitch": 64, "velocity": 92, "syllable": "ta"},
+                {"start_beat": 10, "dur_beats": 2, "pitch": 62, "velocity": 94, "syllable": "kuu"},
+                {"start_beat": 12, "dur_beats": 2, "pitch": 60, "velocity": 96, "syllable": "le"},
+                {"start_beat": 14, "dur_beats": 2, "pitch": 64, "velocity": 92, "syllable": "e"},
             ],
             "lyrics_text": "",
             "lyrics_node_id": vocal_lyrics.id,
@@ -1523,6 +1523,29 @@ class StudioApp:
                 "curve": self._serialize_node(curve_node),
                 "track": self._serialize_node(updated),
                 "state": self.get_state(),
+            }
+
+    def prepare_score_to_track_async(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Non-blocking `< 2 ms` Score→Track prep: creates `pending=True` take placeholders and returns queued IDs."""
+        with self._lock:
+            score_id = str(body["score_id"])
+            res, queued_ids = self.runner.prepare_score_to_track_async(
+                self.graph,
+                score_id,
+                seed=int(body.get("seed", 42)),
+                track_name=str(body.get("track_name", "")),
+                engine_override=(str(body["engine_id"]) if body.get("engine_id") else None),
+                track_id=(str(body["track_id"]) if body.get("track_id") else None),
+            )
+            self._save()
+            return {
+                "track": self._serialize_node(res.track_node),
+                "track_id": res.track_node.id,
+                "realization_ids": list(res.realization_ids),
+                "queued_ids": list(queued_ids),
+                "rendered_count": res.rendered_count,
+                "reused_count": res.reused_count,
+                "warnings": list(res.warnings),
             }
 
     def command_score_to_track(self, body: Mapping[str, Any]) -> dict[str, Any]:

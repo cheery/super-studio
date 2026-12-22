@@ -2356,7 +2356,7 @@ class StudioRunner:
             seed = int(orig.params.get("seed", 42))
             eng_ov = str(orig.params.get("engine_override", "")).strip() or None
             t_name = str(node.name or node.payload.get("name", ""))
-            t_payload, _reals, _rc, _uc, warns = self._build_score_track_payload(
+            t_payload, _reals, _rc, _uc, warns, _q = self._build_score_track_payload(
                 graph, sc_id, seed=seed, track_name=t_name, engine_override=eng_ov
             )
             graph.recompute_stale(node_id, t_payload)
@@ -2413,10 +2413,16 @@ class StudioRunner:
             )
             res = engine.render(req)
             sha, _ = self.blob_store.put_audio(res.audio, res.sample_rate)
+            lead_s = max(0.0, float(res.lead_in_sec))
+            tail_s = max(0.0, float(res.tail_sec))
+            core_s = max(0.0, round(float(res.duration_sec) - lead_s - tail_s, 4))
             payload = {
                 "audio_sha256": sha,
                 "sample_rate": res.sample_rate,
                 "duration_sec": Decimal(str(res.duration_sec)),
+                "lead_in_sec": Decimal(str(round(lead_s, 4))),
+                "core_duration_sec": Decimal(str(core_s)),
+                "tail_sec": Decimal(str(round(tail_s, 4))),
                 "section_name": section_name,
                 "metrics": {
                     **res.metrics,
@@ -2497,8 +2503,9 @@ class StudioRunner:
         seed: int = 42,
         track_name: str = "",
         engine_override: str | None = None,
-    ) -> tuple[dict[str, Any], tuple[str, ...], int, int, tuple[str, ...]]:
-        """Render active staves of `score_id` and assemble canonical `track` payload (`SPEC-032`)."""
+        placeholder_only: bool = False,
+    ) -> tuple[dict[str, Any], tuple[str, ...], int, int, tuple[str, ...], tuple[str, ...]]:
+        """Render (or prepare async placeholders for) active staves of `score_id` and assemble canonical `track` payload (`SPEC-032`)."""
         score = graph.get(score_id)
         if score.kind != "score":
             raise TypeError(f"Expected `score` node, got `{score.kind}` ({score_id})")
@@ -2518,6 +2525,7 @@ class StudioRunner:
         lanes: list[dict[str, Any]] = []
         clips: list[dict[str, Any]] = []
         real_ids: list[str] = []
+        queued_ids: list[str] = []
         warnings: list[str] = []
         rendered_count = 0
         reused_count = 0
@@ -2550,19 +2558,37 @@ class StudioRunner:
                 warnings.append(f"Staff `{st.get('staff_id', idx + 1)}` has no lyrics; rendered via guide_synth.")
                 eng = "guide_synth"
 
-            ex = self.render_realization(
-                graph,
-                phrase_id=phrase.id,
-                voice_id=voice.id,
-                seed=int(seed),
-                engine_id=eng,
-            )
-            real_ids.append(ex.node.id)
-            warnings.extend(ex.warnings)
-            if ex.cache_hit:
-                reused_count += 1
+            if placeholder_only:
+                rnode, cache_hit = self.prepare_realization_placeholder(
+                    graph,
+                    phrase_id=phrase.id,
+                    voice_id=voice.id,
+                    seed=int(seed),
+                    engine_id=eng,
+                )
+                real_ids.append(rnode.id)
+                if cache_hit and not graph.is_stale(rnode.id):
+                    reused_count += 1
+                else:
+                    rendered_count += 1
+                    if rnode.id not in queued_ids:
+                        queued_ids.append(rnode.id)
+                clip_src_id = rnode.id
             else:
-                rendered_count += 1
+                ex = self.render_realization(
+                    graph,
+                    phrase_id=phrase.id,
+                    voice_id=voice.id,
+                    seed=int(seed),
+                    engine_id=eng,
+                )
+                real_ids.append(ex.node.id)
+                warnings.extend(ex.warnings)
+                if ex.cache_hit:
+                    reused_count += 1
+                else:
+                    rendered_count += 1
+                clip_src_id = ex.node.id
 
             st_label = str(st.get("label") or "").strip() or f"{self._node_disp(voice)} ({self._node_disp(phrase)})"
             ch_key = self._resolve_mixer_channel_key(graph, str(st.get("channel") or ""), st_label, voice)
@@ -2571,7 +2597,7 @@ class StudioRunner:
             clips.append(
                 {
                     "clip_id": f"clip_{idx + 1}",
-                    "source_node_id": ex.node.id,
+                    "source_node_id": clip_src_id,
                     "lane_id": lid,
                     "channel": ch_key,
                     "start_beat": Decimal("0"),
@@ -2594,7 +2620,54 @@ class StudioRunner:
         ts = str(score.payload.get("time_sig") or "").strip()
         if ts and ts != "4/4":
             t_payload["time_sig"] = ts
-        return t_payload, tuple(real_ids), rendered_count, reused_count, tuple(warnings)
+        return t_payload, tuple(real_ids), rendered_count, reused_count, tuple(warnings), tuple(queued_ids)
+
+    def _upsert_score_derived_track(
+        self,
+        graph: ProvenanceGraph,
+        score_id: str,
+        t_payload: Mapping[str, Any],
+        *,
+        seed: int,
+        engine_override: str | None,
+        track_id: str | None = None,
+    ) -> Node:
+        t_name = str(t_payload["name"])
+        params = {"seed": int(seed), "engine_override": str(engine_override or "")}
+        if track_id and track_id in graph and graph.get(track_id).kind == "track":
+            tgt = graph.get(track_id)
+            if tgt.is_editable:
+                return graph.update_node(track_id, t_payload)
+            return graph.recompute_stale(track_id, t_payload)
+
+        # Reuse any existing derived Track for this score + engine_override (avoids duplicate Tracks on Sync!)
+        existing_id: str | None = None
+        for cand in graph.nodes(kind="track"):
+            orig = cand.origin
+            if (
+                isinstance(orig, Derivation)
+                and orig.command == "score.to_track"
+                and orig.inputs.get("score") == (score_id,)
+                and str(orig.params.get("engine_override", "")) == str(engine_override or "")
+            ):
+                existing_id = cand.id
+                if int(orig.params.get("seed", 42)) == int(seed):
+                    break
+        if existing_id is not None:
+            if graph.is_stale(existing_id) or graph.get(existing_id).payload != graph.registry.validate_and_normalize("track", t_payload):
+                return graph.recompute_stale(existing_id, t_payload)
+            return graph.get(existing_id)
+
+        return graph.derive(
+            "score.to_track",
+            inputs={"score": score_id},
+            kind="track",
+            payload=t_payload,
+            params=params,
+            name=t_name,
+            label=t_name,
+            metadata={"source_score_id": score_id},
+        )
 
     def render_score_to_track(
         self,
@@ -2607,55 +2680,56 @@ class StudioRunner:
         track_id: str | None = None,
     ) -> ScoreToTrackResult:
         """Derive (or refresh) a provenance-linked multi-lane `track` node from a `score` node."""
-        t_payload, real_ids, rendered_count, reused_count, warnings = self._build_score_track_payload(
+        t_payload, real_ids, rendered_count, reused_count, warnings, _q = self._build_score_track_payload(
             graph,
             score_id,
             seed=seed,
             track_name=track_name,
             engine_override=engine_override,
+            placeholder_only=False,
         )
-        t_name = str(t_payload["name"])
-        params = {"seed": int(seed), "engine_override": str(engine_override or "")}
-
-        if track_id and track_id in graph and graph.get(track_id).kind == "track" and graph.get(track_id).is_editable:
-            track_node = graph.update_node(track_id, t_payload)
-        else:
-            # Reuse existing derived Track for this `(score, seed, engine_override)` if present (refreshing if stale!)
-            existing_id: str | None = None
-            for cand in graph.nodes(kind="track"):
-                orig = cand.origin
-                if (
-                    isinstance(orig, Derivation)
-                    and orig.command == "score.to_track"
-                    and orig.inputs.get("score") == (score_id,)
-                    and int(orig.params.get("seed", 42)) == int(seed)
-                    and str(orig.params.get("engine_override", "")) == str(engine_override or "")
-                ):
-                    existing_id = cand.id
-                    break
-            if existing_id is not None:
-                if graph.is_stale(existing_id) or graph.get(existing_id).payload != graph.registry.validate_and_normalize("track", t_payload):
-                    track_node = graph.recompute_stale(existing_id, t_payload)
-                else:
-                    track_node = graph.get(existing_id)
-            else:
-                track_node = graph.derive(
-                    "score.to_track",
-                    inputs={"score": score_id},
-                    kind="track",
-                    payload=t_payload,
-                    params=params,
-                    name=t_name,
-                    label=t_name,
-                    metadata={"source_score_id": score_id},
-                )
-
+        track_node = self._upsert_score_derived_track(
+            graph, score_id, t_payload, seed=seed, engine_override=engine_override, track_id=track_id
+        )
         return ScoreToTrackResult(
             track_node=track_node,
             realization_ids=real_ids,
             rendered_count=rendered_count,
             reused_count=reused_count,
             warnings=warnings,
+        )
+
+    def prepare_score_to_track_async(
+        self,
+        graph: ProvenanceGraph,
+        score_id: str,
+        *,
+        seed: int = 42,
+        track_name: str = "",
+        engine_override: str | None = None,
+        track_id: str | None = None,
+    ) -> tuple[ScoreToTrackResult, tuple[str, ...]]:
+        """Non-blocking `< 2 ms` Score→Track prep: creates `pending=True` staff take placeholders and derives/syncs the Track."""
+        t_payload, real_ids, rendered_count, reused_count, warnings, queued_ids = self._build_score_track_payload(
+            graph,
+            score_id,
+            seed=seed,
+            track_name=track_name,
+            engine_override=engine_override,
+            placeholder_only=True,
+        )
+        track_node = self._upsert_score_derived_track(
+            graph, score_id, t_payload, seed=seed, engine_override=engine_override, track_id=track_id
+        )
+        return (
+            ScoreToTrackResult(
+                track_node=track_node,
+                realization_ids=real_ids,
+                rendered_count=rendered_count,
+                reused_count=reused_count,
+                warnings=warnings,
+            ),
+            queued_ids,
         )
 
     @staticmethod
@@ -3026,10 +3100,16 @@ class StudioRunner:
             def _work_render() -> tuple[dict[str, Any], tuple[str, ...]]:
                 res = engine.render(req)
                 sha, _ = self.blob_store.put_audio(res.audio, res.sample_rate)
+                lead_s = max(0.0, float(res.lead_in_sec))
+                tail_s = max(0.0, float(res.tail_sec))
+                core_s = max(0.0, round(float(res.duration_sec) - lead_s - tail_s, 4))
                 payload = {
                     "audio_sha256": sha,
                     "sample_rate": res.sample_rate,
                     "duration_sec": Decimal(str(res.duration_sec)),
+                    "lead_in_sec": Decimal(str(round(lead_s, 4))),
+                    "core_duration_sec": Decimal(str(core_s)),
+                    "tail_sec": Decimal(str(round(tail_s, 4))),
                     "section_name": section_name,
                     "metrics": {
                         **res.metrics,

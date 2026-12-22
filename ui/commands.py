@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping
 import numpy as np
 
 from core import (
+    Derivation,
     NOTE_SHELL_SPECS,
     VALID_CLEFS,
     apply_note_shell,
@@ -490,6 +491,23 @@ class CommandBus:
             nid = self._resolve_node_ref(args[0])
             async_m = _as_bool(kw.get("async"), False)
             if async_m and "enqueue_nodes" in self.view_hooks:
+                node_obj = g.get(nid)
+                orig = node_obj.origin
+                if isinstance(orig, Derivation) and orig.command == "score.to_track" and orig.inputs.get("score"):
+                    res = c.prepare_score_to_track_async(
+                        {
+                            "score_id": orig.inputs["score"][0],
+                            "seed": int(orig.params.get("seed", 42)),
+                            "engine_id": str(orig.params.get("engine_override", "")) or None,
+                            "track_name": str(node_obj.name or node_obj.payload.get("name", "")),
+                            "track_id": nid,
+                        }
+                    )
+                    q_ids = list(res.get("queued_ids") or [])
+                    if q_ids:
+                        self._call_hook("enqueue_nodes", q_ids)
+                        return f"Synced Score Track `{nid}` ({len(q_ids)} queued, {res['reused_count']} cached)", res, True, format_command("node.recompute", nid)
+                    return f"Synced Score Track `{nid}` ({res['reused_count']} cached)", res, True, format_command("node.recompute", nid)
                 q_ids = c.plan_stale_recompute(node_id=nid)
                 if not q_ids:
                     return f"{nid} is already fresh", {"queued_ids": [], "queued": False}, False, format_command("node.recompute", nid)
@@ -835,7 +853,7 @@ class CommandBus:
         if v == "phrase.create":
             name = kw.get("name") or (args[0] if args else f"Phrase {len(g.nodes(kind='phrase')) + 1}")
             bars = float(kw.get("bars", "4"))
-            lyrics = kw.get("lyrics", "[Chorus]\n")
+            lyrics = kw.get("lyrics", "")
             node_id = kw.get("node_id")
             res = c.create_node({
                 "kind": "phrase",
@@ -1605,9 +1623,14 @@ class CommandBus:
                 raise LookupError(f"Staff `{staff_id}` not found on score `{sid}`")
             if "phrase" in kw:
                 pid = self._resolve_node_ref(kw["phrase"])
-                if g.get(pid).kind != "phrase":
-                    raise TypeError(f"Expected `phrase` node, got `{g.get(pid).kind}`")
+                pnode = g.get(pid)
+                if pnode.kind != "phrase":
+                    raise TypeError(f"Expected `phrase` node, got `{pnode.kind}`")
                 target["phrase_id"] = pid
+                p_bars = float(Decimal(str(pnode.payload.get("length_bars", 4))))
+                s_bars = float(Decimal(str(payload.get("length_bars", 4))))
+                if p_bars > s_bars:
+                    payload["length_bars"] = Decimal(str(int(round(p_bars)) if p_bars.is_integer() else round(p_bars, 4)))
             if "voice" in kw:
                 raw_v = str(kw["voice"]).strip()
                 if raw_v:
@@ -1735,21 +1758,35 @@ class CommandBus:
 
         if v == "score.to_track":
             if len(args) < 1:
-                raise ValueError("Usage: score.to_track <score_id> [seed=42] [engine=...] [name=...]")
+                raise ValueError("Usage: score.to_track <score_id> [seed=42] [engine=...] [name=...] [async=true]")
             sid = self._resolve_node_ref(args[0])
             seed = int(kw.get("seed", 42))
             eng = kw.get("engine") or None
             t_name = str(kw.get("name", ""))
             tid = self._resolve_node_ref(kw["track"]) if kw.get("track") else None
-            res = c.command_score_to_track(
-                {
-                    "score_id": sid,
-                    "seed": seed,
-                    "engine_id": eng,
-                    "track_name": t_name,
-                    "track_id": tid,
-                }
-            )
+            async_m = _as_bool(kw.get("async"), False)
+            body = {
+                "score_id": sid,
+                "seed": seed,
+                "engine_id": eng,
+                "track_name": t_name,
+                "track_id": tid,
+            }
+            if async_m and "enqueue_nodes" in self.view_hooks:
+                res = c.prepare_score_to_track_async(body)
+                self._call_hook("on_node_selected", res["track_id"])
+                self._call_hook("on_graph_changed")
+                q_ids = list(res.get("queued_ids") or [])
+                if q_ids:
+                    self._call_hook("enqueue_nodes", q_ids)
+                canon = format_command("score.to_track", sid, seed=seed, engine=eng, name=(t_name or None))
+                return (
+                    f"Score → Track `{res['track_id']}` ({len(q_ids)} queued, {res['reused_count']} cached)",
+                    res,
+                    True,
+                    canon,
+                )
+            res = c.command_score_to_track(body)
             self._call_hook("on_node_selected", res["track_id"])
             self._call_hook("on_graph_changed")
             canon = format_command("score.to_track", sid, seed=seed, engine=eng, name=(t_name or None))

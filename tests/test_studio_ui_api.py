@@ -89,7 +89,7 @@ def test_pos02_detect_key_render_guide_wav_and_cache_hit(live_server) -> None:
         {"phrase_id": "phrase_piano", "bind_project_key": True},
     )
     assert status == 200
-    assert dk["key"] == "C# major"
+    assert dk["key"] == "C major"
     assert dk["state"]["tags"]["project.key"] == dk["key_node_id"]
 
     # Render instant Guide Synth preview
