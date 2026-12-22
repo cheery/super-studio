@@ -557,6 +557,14 @@ class LiveAudioEngine:
             self.control.ch_mute[idx] = 1 if ch.get("muted", False) else 0
             self.control.ch_solo[idx] = 1 if ch.get("solo", False) else 0
 
+        # Clear unused channel slots so stale `solo`/`mute` flags from larger earlier scenes
+        # never silence a newly published smaller Track or Score scene (`BUG-043`)!
+        for idx in range(len(channels[:STUDIO_MAX_CHANNELS]), STUDIO_MAX_CHANNELS):
+            self.control.ch_gain[idx] = 1.0
+            self.control.ch_pan[idx] = 0.0
+            self.control.ch_mute[idx] = 0
+            self.control.ch_solo[idx] = 0
+
         self._refresh_any_solo()
 
         if notes:

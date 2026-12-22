@@ -458,6 +458,18 @@ def estimate_fx_added_tail_sec(modules: Sequence[Mapping[str, Any]]) -> float:
             # Time until echoes drop below -40 dB (0.01)
             n_taps = 1 if fb <= 0.01 else min(16, int(math.ceil(math.log(0.01) / math.log(fb))))
             extra = max(extra, min(5.0, t_s * n_taps))
+        elif mtype == "wasm_fx":
+            cid = str(mod.get("cartridge_id") or "").strip()
+            knobs = mod.get("knobs") if isinstance(mod.get("knobs"), Mapping) else {}
+            wet = float(knobs.get("wet", 1.0)) if knobs else 1.0
+            if cid and wet > 1e-3:
+                try:
+                    from .wasm_fx import resolve_fx_cartridge
+
+                    cart = resolve_fx_cartridge(cid)
+                    extra = max(extra, min(5.0, float(cart.default_tail_sec)))
+                except Exception:
+                    pass
     return round(extra, 4)
 
 
@@ -553,6 +565,21 @@ def process_fx_chain(
         elif mtype == "limiter":
             _flush_biquads()
             arr = _apply_limiter(arr, ceiling_db=float(mod.get("ceiling_db", -1.0)))
+        elif mtype == "wasm_fx":
+            _flush_biquads()
+            cid = str(mod.get("cartridge_id") or "").strip()
+            if cid:
+                from .wasm_fx import process_wasm_fx
+
+                knobs = mod.get("knobs") if isinstance(mod.get("knobs"), Mapping) else {}
+                out_f32, _fx_tail, _metrics = process_wasm_fx(
+                    arr.astype(np.float32),
+                    sample_rate,
+                    cid,
+                    knobs=knobs,
+                    extend_tail=False,
+                )
+                arr = out_f32.astype(np.float64)
 
     _flush_biquads()
     return arr.astype(np.float32), added_tail_sec

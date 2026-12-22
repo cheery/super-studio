@@ -1,0 +1,106 @@
+# @id: gestate_resonator_sat_v1
+# @name: Comb & Sat
+# @category: color
+# @tail_sec: 0.45
+# @knob.wet: label=Wet, default=0.45, min=0.0, max=1.0, step=0.05
+# @knob.drive: label=Drive, default=0.45, min=0.0, max=1.0, step=0.05
+# @knob.resonance: label=Reso, default=0.38, min=0.0, max=0.85, step=0.05
+# @knob.width: label=Width, default=0.55, min=0.0, max=1.0, step=0.05
+# Analog wavefolder saturation + stereo modal resonant comb cavity + mid/side width enhancer.
+
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.45 ::: mkSig (wait wetChan)
+
+driveChan : Chan Float
+driveChan = chan
+drive : Sig Float
+drive = 0.45 ::: mkSig (wait driveChan)
+
+resonanceChan : Chan Float
+resonanceChan = chan
+resonance : Sig Float
+resonance = 0.38 ::: mkSig (wait resonanceChan)
+
+widthChan : Chan Float
+widthChan = chan
+width : Sig Float
+width = 0.55 ::: mkSig (wait widthChan)
+
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = !unit wet
+
+drvAmt : Sig Float
+drvAmt = !unit drive
+
+resAmt : Sig Float
+resAmt = map (r => clamp 0.0 0.85 r) resonance
+
+widAmt : Sig Float
+widAmt = !unit width
+
+# Gain-compensated analog tube + subtle wavefolder saturation
+satOne : Float -> Float -> Float
+satOne d x =
+    let g = 1.0 + 3.2 * d
+        warm = softClip (x * g)
+        fold = 0.28 * wrapFold (x * (1.0 + 1.4 * d))
+    in (warm + d * fold) / (1.0 + 0.85 * d)
+
+satL : Sig Float
+satL = zip satOne drvAmt inL
+
+satR : Sig Float
+satR = zip satOne drvAmt inR
+
+# Stereo resonant woody/metallic comb cavity (short prime delays, decorrelated L/R)
+combL : Sig Float
+combL = 0.55 * damped 0.00431 0.78 0.35 satL + 0.45 * damped 0.00719 0.76 0.42 satL
+
+combR : Sig Float
+combR = 0.55 * damped 0.00479 0.78 0.35 satR + 0.45 * damped 0.00769 0.76 0.42 satR
+
+bodyL : Sig Float
+bodyL = (1.0 - 0.65 * resAmt) * satL + (0.75 * resAmt) * dcBlock combL
+
+bodyR : Sig Float
+bodyR = (1.0 - 0.65 * resAmt) * satR + (0.75 * resAmt) * dcBlock combR
+
+# Mid/Side stereo widener (width=0 -> mono, width=0.5 -> neutral, width=1.0 -> wide)
+midS : Sig Float
+midS = 0.5 * (bodyL + bodyR)
+
+sideS : Sig Float
+sideS = 0.5 * (bodyL - bodyR)
+
+sideGain : Sig Float
+sideGain = 2.0 * widAmt
+
+wetL : Sig Float
+wetL = midS + sideGain * sideS
+
+wetR : Sig Float
+wetR = midS - sideGain * sideS
+
+outL : Sig Float
+outL = (1.0 - wMix) * inL + wMix * wetL
+
+outR : Sig Float
+outR = (1.0 - wMix) * inR + wMix * wetR
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

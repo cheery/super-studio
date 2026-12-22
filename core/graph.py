@@ -233,6 +233,10 @@ class ProvenanceGraph:
             m_disp = _first_disp("mixer") or "Dry"
             if t_disp:
                 return f"{t_disp} × {m_disp}"
+        elif cmd == "score.to_track":
+            s_disp = _first_disp("score")
+            if s_disp:
+                return f"{s_disp} (Track)"
         elif cmd == "track.bounce":
             t_disp = _first_disp("track")
             if t_disp:

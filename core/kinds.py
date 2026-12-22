@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .errors import OverlappingAutomationError, PayloadValidationError, UnknownNodeKindError
 from .hashing import canonical_decimal_str, normalize_json_value
+from .procedural import parse_key_signature
 from .shells import normalize_note_shells
 
 NormalizerFn = Callable[[Any], dict[str, Any]]
@@ -303,7 +304,7 @@ def _normalize_voice(payload: Any) -> dict[str, Any]:
     return out
 
 
-_VALID_FX_TYPES = frozenset({"hpf", "eq3", "comp", "drive", "chorus", "delay", "room", "limiter"})
+_VALID_FX_TYPES = frozenset({"hpf", "eq3", "comp", "drive", "chorus", "delay", "room", "limiter", "wasm_fx"})
 
 
 def _normalize_fx_modules(raw_modules: Any, *, field_name: str = "fx_chain.modules") -> list[dict[str, Any]]:
@@ -321,6 +322,15 @@ def _normalize_fx_modules(raw_modules: Any, *, field_name: str = "fx_chain.modul
         norm = normalize_json_value(mod)
         norm["type"] = mtype
         norm["enabled"] = bool(mod.get("enabled", True))
+        if mtype == "wasm_fx":
+            cid = str(mod.get("cartridge_id", "")).strip()
+            if not cid:
+                raise PayloadValidationError(f"`{field_name}[{idx}].cartridge_id` must be a non-empty string for `wasm_fx`")
+            norm["cartridge_id"] = cid
+            knobs = mod.get("knobs")
+            if knobs is not None and not isinstance(knobs, dict):
+                raise PayloadValidationError(f"`{field_name}[{idx}].knobs` must be a dict")
+            norm["knobs"] = normalize_json_value(knobs or {})
         out.append(norm)
     return out
 
@@ -445,6 +455,80 @@ def _normalize_curve(payload: Any) -> dict[str, Any]:
         "unit": _require_str("curve", "unit", d.get("unit", ""), allow_empty=True),
         "points": points,
     }
+
+
+_VALID_SCORE_CLEFS = frozenset({"auto", "treble", "bass", "grand", "percussion"})
+
+
+def _normalize_score(payload: Any) -> dict[str, Any]:
+    """Normalize a canonical multi-stave Partituuri (`score`) DAG node (`SPEC-032`)."""
+    d = _require_dict("score", payload)
+    name = _require_str("score", "name", d.get("name", "Score"), allow_empty=False)
+    length_bars = canonical_decimal_str(d.get("length_bars", 4))
+    if Decimal(length_bars) <= 0:
+        raise PayloadValidationError(f"`score.length_bars` must be > 0, got {length_bars}")
+
+    key_val = _require_str("score", "key", d.get("key", ""), allow_empty=True).strip()
+    if key_val:
+        try:
+            parse_key_signature(key_val)
+        except ValueError as exc:
+            raise PayloadValidationError(f"`score.key` invalid key signature: {exc}") from exc
+
+    raw_staves = d.get("staves", [])
+    if not isinstance(raw_staves, list):
+        raise PayloadValidationError("`score.staves` must be a list")
+    staves: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, st in enumerate(raw_staves):
+        if not isinstance(st, dict):
+            raise PayloadValidationError(f"`score.staves[{idx}]` must be a dict")
+        sid = _require_str(
+            "score", f"staves[{idx}].staff_id", st.get("staff_id", f"staff_{idx + 1}"), allow_empty=False
+        ).strip()
+        if sid in seen_ids:
+            raise PayloadValidationError(f"Duplicate `score.staves` staff_id `{sid}`")
+        seen_ids.add(sid)
+        phrase_id = _require_str(
+            "score", f"staves[{idx}].phrase_id", st.get("phrase_id", ""), allow_empty=False
+        ).strip()
+        voice_id = _require_str(
+            "score", f"staves[{idx}].voice_id", st.get("voice_id", ""), allow_empty=True
+        ).strip()
+        clef = str(st.get("clef", "auto") or "auto").strip().lower()
+        if clef not in _VALID_SCORE_CLEFS:
+            raise PayloadValidationError(
+                f"`score.staves[{idx}].clef` must be one of {sorted(_VALID_SCORE_CLEFS)}, got {clef!r}"
+            )
+        label = _require_str("score", f"staves[{idx}].label", st.get("label", ""), allow_empty=True)
+        channel = _require_str("score", f"staves[{idx}].channel", st.get("channel", ""), allow_empty=True).strip()
+        mute = st.get("mute", False)
+        solo = st.get("solo", False)
+        if not isinstance(mute, bool) or not isinstance(solo, bool):
+            raise PayloadValidationError(f"`score.staves[{idx}].mute` and `solo` must be booleans")
+        entry: dict[str, Any] = {
+            "staff_id": sid,
+            "label": label,
+            "phrase_id": phrase_id,
+            "voice_id": voice_id,
+            "clef": clef,
+            "channel": channel,
+            "mute": mute,
+            "solo": solo,
+        }
+        staves.append(entry)
+
+    out: dict[str, Any] = {
+        "name": name,
+        "length_bars": length_bars,
+        "key": key_val,
+        "staves": staves,
+    }
+    if d.get("time_sig") is not None and str(d["time_sig"]).strip():
+        ts = canonical_time_sig(d["time_sig"])
+        if ts != "4/4":
+            out["time_sig"] = ts
+    return out
 
 
 def _normalize_track(payload: Any) -> dict[str, Any]:
@@ -688,6 +772,11 @@ def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ..
                 if isinstance(extra_in, dict):
                     for v in extra_in.values():
                         _add(v)
+    elif kind == "score":
+        for st in payload.get("staves") or ():
+            if isinstance(st, dict):
+                _add(st.get("phrase_id"))
+                _add(st.get("voice_id"))
     elif kind == "track":
         for clip in payload.get("clips") or ():
             if isinstance(clip, dict):
@@ -749,6 +838,11 @@ def rewrite_structural_refs(
                         if v == old_id:
                             extra_in[k] = new_id
                             changed = True
+    elif kind == "score":
+        for st in out.get("staves") or ():
+            if isinstance(st, dict):
+                _rw_field(st, "phrase_id")
+                _rw_field(st, "voice_id")
     elif kind == "track":
         for clip in out.get("clips") or ():
             if isinstance(clip, dict):
@@ -849,6 +943,7 @@ def default_kind_registry() -> NodeKindRegistry:
     reg.register(KindSpec("curve", _normalize_curve, "Time-domain automation curve (beat -> value)"))
     reg.register(KindSpec("song_map", _normalize_song_map, "Tempo, key, time signature, and ordered song sections"))
     reg.register(KindSpec("phrase", _normalize_phrase, "Reusable melody notes + syllable-aligned lyrics"))
+    reg.register(KindSpec("score", _normalize_score, "Multi-stave Partituuri binding phrases to voices & clefs"))
     reg.register(KindSpec("voice", _normalize_voice, "Reusable vocal or instrument synthesis profile"))
     reg.register(KindSpec("realization", _normalize_realization, "Derived rendered audio clip with lead-in & tail"))
     reg.register(KindSpec("fx_chain", _normalize_fx_chain, "Modular ordered audio FX processing chain"))

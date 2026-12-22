@@ -1,0 +1,103 @@
+# @id: gestate_tape_chorus_v1
+# @name: Tape Chorus
+# @category: modulation
+# @tail_sec: 0.25
+# @knob.wet: label=Wet, default=0.45, min=0.0, max=1.0, step=0.05
+# @knob.rate: label=Rate Hz, default=0.70, min=0.05, max=5.0, step=0.10
+# @knob.depth: label=Depth, default=0.55, min=0.0, max=1.0, step=0.05
+# @knob.feedback: label=Fdbk, default=0.20, min=0.0, max=0.75, step=0.05
+# Quadrature-LFO stereo analog BBD/tape chorus & flanger using Gestate's interpolated `slide` delay lines.
+
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.45 ::: mkSig (wait wetChan)
+
+rateChan : Chan Float
+rateChan = chan
+rate : Sig Float
+rate = 0.70 ::: mkSig (wait rateChan)
+
+depthChan : Chan Float
+depthChan = chan
+depth : Sig Float
+depth = 0.55 ::: mkSig (wait depthChan)
+
+feedbackChan : Chan Float
+feedbackChan = chan
+feedback : Sig Float
+feedback = 0.20 ::: mkSig (wait feedbackChan)
+
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = !unit wet
+
+rateHz : Sig Float
+rateHz = map (r => clamp 0.05 5.0 r) rate
+
+depAmt : Sig Float
+depAmt = !unit depth
+
+fbAmt : Sig Float
+fbAmt = map (f => clamp 0.0 0.72 f) feedback
+
+# Quadrature stereo LFOs (L = sine, R = 90-degree shifted cosine) for lush stereo width
+lfoPh : Sig Float
+lfoPh = phase rateHz
+
+lfoL : Sig Float
+lfoL = map (p => 0.5 + 0.5 * sineOf p) lfoPh
+
+lfoR : Sig Float
+lfoR = map (p => 0.5 + 0.5 * sineOf (wrap (p + 0.25))) lfoPh
+
+# Variable delay tap in samples (center ~11 ms = 528 samples, sweep +/- 7 ms = +/- 336 samples, buffer = 1280)
+delayL : Sig Float
+delayL = 220.0 + 300.0 * (1.0 - depAmt * 0.35) + (440.0 * depAmt) * lfoL
+
+delayR : Sig Float
+delayR = 240.0 + 300.0 * (1.0 - depAmt * 0.35) + (440.0 * depAmt) * lfoR
+
+# Warm tape soft-clipped feedback loop via `slide`
+tapeStep : Float -> Float -> Float -> Float
+tapeStep fb old x = softClip (x + fb * old)
+
+modL : Sig Float
+modL = slide 1280 (old x => softClip (x + 0.18 * old)) delayL inL
+
+modR : Sig Float
+modR = slide 1280 (old x => softClip (x + 0.18 * old)) delayR inR
+
+# Blend gentle extra resonant feedback tap for chorus -> flanger character
+flangeL : Sig Float
+flangeL = slide 1280 (old x => softClip (x + 0.58 * old)) delayL inL
+
+flangeR : Sig Float
+flangeR = slide 1280 (old x => softClip (x + 0.58 * old)) delayR inR
+
+wetL : Sig Float
+wetL = lowpassSvf 9200.0 0.12 (dcBlock ((1.0 - fbAmt) * modL + fbAmt * flangeL))
+
+wetR : Sig Float
+wetR = lowpassSvf 9200.0 0.12 (dcBlock ((1.0 - fbAmt) * modR + fbAmt * flangeR))
+
+outL : Sig Float
+outL = (1.0 - 0.5 * wMix) * inL + (0.65 * wMix) * wetL
+
+outR : Sig Float
+outR = (1.0 - 0.5 * wMix) * inR + (0.65 * wMix) * wetR
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

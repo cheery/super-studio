@@ -1,0 +1,119 @@
+# @id: gestate_shimmer_reverb_v1
+# @name: Shimmer Hall
+# @category: reverb
+# @tail_sec: 2.2
+# @knob.wet: label=Wet, default=0.35, min=0.0, max=1.0, step=0.05
+# @knob.decay: label=Decay, default=0.60, min=0.1, max=0.95, step=0.05
+# @knob.shimmer: label=Shimmer, default=0.40, min=0.0, max=1.0, step=0.05
+# @knob.tone: label=Tone, default=0.62, min=0.0, max=1.0, step=0.05
+# Physical stereo Schroeder diffuser + prime damped hall tank + harmonic shimmer bloom.
+
+# ── Stereo Audio Inputs ──────────────────────────────────────────────────
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+# ── FX Knobs ─────────────────────────────────────────────────────────────
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.35 ::: mkSig (wait wetChan)
+
+decayChan : Chan Float
+decayChan = chan
+decay : Sig Float
+decay = 0.60 ::: mkSig (wait decayChan)
+
+shimmerChan : Chan Float
+shimmerChan = chan
+shimmer : Sig Float
+shimmer = 0.40 ::: mkSig (wait shimmerChan)
+
+toneChan : Chan Float
+toneChan = chan
+tone : Sig Float
+tone = 0.62 ::: mkSig (wait toneChan)
+
+# ── DSP Graph ────────────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = !unit wet
+
+decAmt : Sig Float
+decAmt = !unit decay
+
+shimAmt : Sig Float
+shimAmt = !unit shimmer
+
+toneAmt : Sig Float
+toneAmt = !unit tone
+
+# Pre-diffuse stereo input through decorrelated prime Schroeder allpasses
+preL : Sig Float
+preL = allpass 0.00733 0.68 (allpass 0.00449 0.70 (highpassSvf 140.0 0.12 inL))
+
+preR : Sig Float
+preR = allpass 0.00811 0.68 (allpass 0.00499 0.70 (highpassSvf 140.0 0.12 inR))
+
+# Harmonic shimmer exciter: subtle nonlinear octave-up harmonic bloom in the upper mids/highs
+shimExcL : Sig Float
+shimExcL = bandpassSvf (1800.0 + 2600.0 * toneAmt) 0.24 (map (x => softClip (x * x * 1.9 + 0.45 * wrapFold (x * 1.6))) preL)
+
+shimExcR : Sig Float
+shimExcR = bandpassSvf (1950.0 + 2600.0 * toneAmt) 0.24 (map (x => softClip (x * x * 1.9 + 0.45 * wrapFold (x * 1.6))) preR)
+
+feedL : Sig Float
+feedL = preL + 0.55 * shimAmt * shimExcL
+
+feedR : Sig Float
+feedR = preR + 0.55 * shimAmt * shimExcR
+
+# Stereo cross-coupled prime damped hall loops (short/medium + long tail blended by `decay`)
+shortL : Sig Float
+shortL = 0.35 * damped 0.02971 0.80 0.32 feedL
+       + 0.35 * damped 0.03719 0.82 0.36 feedL
+       + 0.30 * damped 0.04391 0.83 0.40 feedR
+
+shortR : Sig Float
+shortR = 0.35 * damped 0.03137 0.80 0.32 feedR
+       + 0.35 * damped 0.03917 0.82 0.36 feedR
+       + 0.30 * damped 0.04621 0.83 0.40 feedL
+
+longL : Sig Float
+longL = 0.35 * damped 0.02971 0.945 0.18 feedL
+      + 0.35 * damped 0.03719 0.950 0.22 feedL
+      + 0.30 * damped 0.04391 0.954 0.25 feedR
+
+longR : Sig Float
+longR = 0.35 * damped 0.03137 0.945 0.18 feedR
+      + 0.35 * damped 0.03917 0.950 0.22 feedR
+      + 0.30 * damped 0.04621 0.954 0.25 feedL
+
+tankL : Sig Float
+tankL = allpass 0.00577 0.65 (dcBlock ((1.0 - decAmt) * shortL + decAmt * longL))
+
+tankR : Sig Float
+tankR = allpass 0.00631 0.65 (dcBlock ((1.0 - decAmt) * shortR + decAmt * longR))
+
+wetL : Sig Float
+wetL = lowpassSvf (1800.0 + 9500.0 * toneAmt) 0.12 tankL
+
+wetR : Sig Float
+wetR = lowpassSvf (1800.0 + 9500.0 * toneAmt) 0.12 tankR
+
+outL : Sig Float
+outL = (1.0 - 0.35 * wMix) * inL + 1.15 * wMix * wetL
+
+outR : Sig Float
+outR = (1.0 - 0.35 * wMix) * inR + 1.15 * wMix * wetR
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

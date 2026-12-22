@@ -1,0 +1,77 @@
+{
+  "format": "super-studio-wasm-fx/v1",
+  "id": "gestate_resonator_sat_v1",
+  "name": "Comb & Sat",
+  "category": "color",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_tail_sec": 0.45,
+  "wasm": {
+    "file": "fx.wasm",
+    "sha256": "fb47673291356f29401354ead4ca019057d2ecaaa1b800251948e1e0e2ddeaed",
+    "abi": "gestate-fx-block-v1",
+    "sample_rate": 48000,
+    "in_channels": 2,
+    "out_channels": 2,
+    "in_l_slot": 1,
+    "in_r_slot": 4,
+    "state_bytes": 28064,
+    "slot_count": 6,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": []
+  },
+  "knobs": [
+    {
+      "slot": 0,
+      "id": "wet",
+      "label": "Wet",
+      "default": 0.45,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 3,
+      "id": "drive",
+      "label": "Drive",
+      "default": 0.45,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "resonance",
+      "label": "Reso",
+      "default": 0.38,
+      "min": 0.0,
+      "max": 0.85,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "width",
+      "label": "Width",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ]
+}

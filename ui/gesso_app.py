@@ -37,14 +37,17 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from core import (
+    EngravedStaff,
     ExternalSyncDiff,
     NOTE_SHELL_SPECS,
     Node,
     TIME_SIG_PRESETS,
+    VALID_CLEFS,
     VALID_NOTE_SHELL_TYPES,
     beat_subdivision,
     beats_per_bar,
     compute_track_bar_grid,
+    engrave_phrase_to_measures,
     find_note_shell,
     note_shell_badges,
     slide_pitch_offset_st,
@@ -63,7 +66,14 @@ from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
 from engine.voice_designer import VOICE_DESIGNER_PRESETS, list_voice_library
 from engine.wasm_cartridge import WasmCartridge, discover_cartridges
+from engine.wasm_fx import WasmFxCartridge, discover_fx_cartridges
 from .commands import AUTOMATION_PRESETS, CommandBus, CommandResult, FX_MODULE_DEFAULTS, forced_role_for_engine, format_command
+from .notation_draw import (
+    StaffRenderOutput,
+    compute_staff_header_width,
+    draw_engraved_staff,
+    recommended_staff_height,
+)
 from .server import StudioApp
 
 
@@ -123,6 +133,43 @@ TR_HSCROLL_H = 12.0
 TR_VSCROLL_W = 10.0
 TR_ZOOM_MIN = 14.0
 TR_ZOOM_MAX = 96.0
+SC_RAIL_W = 192.0
+SC_HSCROLL_H = 12.0
+SC_VSCROLL_W = 10.0
+SC_ZOOM_MIN = 28.0
+SC_ZOOM_MAX = 120.0
+SCORE_CLEF_OPTIONS: list[tuple[str, str]] = [
+    ("auto", "Auto"),
+    ("treble", "Treble"),
+    ("bass", "Bass"),
+    ("grand", "Grand"),
+    ("percussion", "Perc"),
+]
+SCORE_DUR_OPTIONS: list[tuple[str, str]] = [
+    ("4.0", "1/1"),
+    ("2.0", "1/2"),
+    ("1.0", "1/4"),
+    ("0.5", "1/8"),
+    ("0.25", "1/16"),
+]
+SCORE_KEY_OPTIONS: list[tuple[str, str]] = [
+    ("", "#key"),
+    ("C major", "C maj"),
+    ("G major", "G maj"),
+    ("D major", "D maj"),
+    ("A major", "A maj"),
+    ("E major", "E maj"),
+    ("F major", "F maj"),
+    ("Bb major", "Bb maj"),
+    ("Eb major", "Eb maj"),
+    ("A minor", "A min"),
+    ("E minor", "E min"),
+    ("D minor", "D min"),
+    ("B minor", "B min"),
+    ("F# minor", "F# min"),
+    ("C minor", "C min"),
+    ("G minor", "G min"),
+]
 FX_MODULE_PARAMS: dict[str, list[tuple[str, str, str, float, float, float]]] = {
     # module_type -> [(param_key, short_label, unit_suffix, step, min_v, max_v), ...]
     "hpf": [("freq_hz", "Freq", "Hz", 15.0, 20.0, 400.0)],
@@ -252,7 +299,28 @@ class GessoStudioApp:
         self.pr_left_beat: float = 0.0
         self._pr_scroll_accum: float = 0.0
         self._pr_hscroll_drag: bool = False
-        self.phrase_view_mode: str = "piano"  # "piano" | "steps"
+        self.phrase_view_mode: str = "piano"  # "piano" | "steps" | "score"
+        self.phrase_score_clef: str = "auto"
+        self.score_note_dur: float = 1.0
+        self.score_note_dotted: bool = False
+        self._phrase_score_out: StaffRenderOutput | None = None
+        self._phrase_score_engraved: EngravedStaff | None = None
+        self._score_drag: dict[str, Any] | None = None
+
+        # Multi-Stave Partituuri (`score`) Editor state (`SPEC-032`)
+        self.sc_px_per_beat: float = 52.0
+        self.sc_left_beat: float = 0.0
+        self.sc_scroll_y: float = 0.0
+        self._sc_hscroll_drag: bool = False
+        self._sc_vscroll_drag: bool = False
+        self._sc_selected_staff_id: str | None = None
+        self._sc_rect: tuple[float, float, float, float] = (12.0, 124.0, 1000.0, 520.0)
+        self._sc_content_h: float = 360.0
+        self._sc_shared_measure_x0: float = 280.0
+        self._sc_shared_measure_w: float = 700.0
+        self._last_policy_idle: int = -1
+        self._sc_staff_renders: list[dict[str, Any]] = []
+        self._live_score_sig: tuple[Any, ...] | None = None
         self.step_lane_mode: str = "auto"     # "auto" | "kit" | "scale"
         self.step_bar_idx: int = 0
         self.step_scale_octave: int = 4
@@ -264,6 +332,8 @@ class GessoStudioApp:
         self._hygiene_cache: tuple[int, int, int] = (0, 0, 0)  # (active_stale, unused_takes, unnamed)
         self._wasm_cart_cache: list[WasmCartridge] | None = None
         self._wasm_cart_cache_ts: float = 0.0
+        self._wasm_fx_cart_cache: list[WasmFxCartridge] | None = None
+        self._wasm_fx_cart_cache_ts: float = 0.0
         self.show_hidden_nodes: bool = False
         self.show_transcript: bool = False
         self.show_help: bool = False
@@ -1043,11 +1113,14 @@ class GessoStudioApp:
             camera_zoom=is_canvas,
             escape_exits=False,
             default_hotkeys=False,
-            idle_fps=30 if (is_canvas or self.is_playing or self.render_busy) else 0,
+            idle_fps=30 if (is_canvas or self.is_playing or self._play_loading or self.render_busy) else 0,
         )
 
     def _phrases(self) -> list[Node]:
         return list(self.controller.graph.nodes(kind="phrase"))
+
+    def _scores(self) -> list[Node]:
+        return list(self.controller.graph.nodes(kind="score"))
 
     def _voices(self) -> list[Node]:
         return list(self.controller.graph.nodes(kind="voice"))
@@ -1057,6 +1130,62 @@ class GessoStudioApp:
 
     def _mix_boards(self) -> list[Node]:
         return list(self.controller.graph.nodes(kind="mix_board"))
+
+    def _active_score(self) -> Node | None:
+        self._ensure_selections()
+        focal = self._focal_node()
+        if focal is not None and focal.kind == "score":
+            return focal
+        sid = self.selection_by_kind.get("score")
+        if sid and sid in self.controller.graph:
+            return self.controller.graph.get(sid)
+        scs = self._scores()
+        return scs[0] if scs else None
+
+    def _score_key(self, score: Node | None) -> str:
+        if score is not None:
+            k = str(score.payload.get("key") or "").strip()
+            if k:
+                return k
+        return self._get_key()
+
+    def _score_time_sig(self, score: Node | None) -> str:
+        if score is not None:
+            ts = str(score.payload.get("time_sig") or "").strip()
+            if ts:
+                return ts
+        return "4/4"
+
+    def _score_total_beats(self, score: Node | None) -> float:
+        if score is None:
+            return 16.0
+        bpb = beats_per_bar(self._score_time_sig(score))
+        bars = max(1.0, float(Decimal(str(score.payload.get("length_bars", 4)))))
+        g = self.controller.graph
+        for st in score.payload.get("staves") or ():
+            pid = str(st.get("phrase_id", ""))
+            if pid in g and g.get(pid).kind == "phrase":
+                bars = max(bars, float(Decimal(str(g.get(pid).payload.get("length_bars", 4)))))
+        return max(bpb, round(bars * bpb, 4))
+
+    def _effective_score_note_dur(self) -> float:
+        base = max(0.25, float(self.score_note_dur))
+        return round(base * (1.5 if self.score_note_dotted else 1.0), 4)
+
+    def _set_sc_left_beat(self, val: float) -> None:
+        sc_node = self._active_score()
+        total_b = self._score_total_beats(sc_node)
+        vis_b = max(1.0, self._sc_shared_measure_w / max(8.0, self.sc_px_per_beat))
+        max_l = max(0.0, total_b - vis_b + 1.0)
+        self.sc_left_beat = max(0.0, min(max_l, float(val)))
+
+    def _sc_max_scroll_y(self) -> float:
+        _sx, _sy, _sw, sh = self._sc_rect
+        vis_h = max(80.0, sh - SC_HSCROLL_H)
+        return max(0.0, self._sc_content_h - vis_h)
+
+    def _set_sc_scroll_y(self, val: float) -> None:
+        self.sc_scroll_y = max(0.0, min(self._sc_max_scroll_y(), float(val)))
 
     def _active_track(self) -> Node | None:
         self._ensure_selections()
@@ -1151,7 +1280,7 @@ class GessoStudioApp:
             if nid not in g or g.get(nid).kind != k:
                 del self.selection_by_kind[k]
         # Default chambers for core domain kinds
-        for kind in ("phrase", "voice", "track", "mix_board"):
+        for kind in ("phrase", "score", "voice", "track", "mix_board"):
             if kind not in self.selection_by_kind:
                 nodes = g.nodes(kind=kind)
                 if nodes:
@@ -1272,6 +1401,15 @@ class GessoStudioApp:
                 items.append((f"× Delete Phrase (+{len(deps)} deps)", format_command("node.delete", nid, cascade=True), 0xEF4444))
             else:
                 items.append(("× Delete Phrase", format_command("node.delete", nid), 0xEF4444))
+        elif node.kind == "score":
+            items.append(("♬ Open Partituuri", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
+            items.append(("✦ Render → Track", format_command("score.to_track", nid, seed=self.seed_value), 0xA855F7))
+            items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
+            deps = self.controller.graph.downstream(nid, recursive=True)
+            if deps:
+                items.append((f"× Delete Score (+{len(deps)} deps)", format_command("node.delete", nid, cascade=True), 0xEF4444))
+            else:
+                items.append(("× Delete Score", format_command("node.delete", nid), 0xEF4444))
         else:
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid, rebind_tags=True), 0xF59E0B))
@@ -1564,16 +1702,31 @@ class GessoStudioApp:
             return None
         g = self.controller.graph
         bpm = round(float(self._get_bpm()), 4)
-        clip_shas: list[tuple[str, str]] = []
-        for cl in track.payload.get("clips") or ():
-            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
-            sha = str(g.get(src_id).payload.get("audio_sha256", "")) if (src_id in g and g.get(src_id).kind == "realization") else ""
-            clip_shas.append((src_id, sha))
-        curve_hashes: list[tuple[str, str]] = []
-        for au in track.payload.get("automations") or ():
-            cnid = str(au.get("curve_node_id") or "")
-            ch = g.get(cnid).content_hash if (cnid in g and g.get(cnid).kind == "curve") else ""
-            curve_hashes.append((cnid, ch))
+        clip_shas: list[tuple[Any, ...]] = []
+        curve_hashes: list[tuple[Any, ...]] = []
+        try:
+            flat_clips, flat_autos = self.controller.runner.flatten_track(g, track.id)
+            for fcl in flat_clips:
+                src_id = str(fcl.get("realization_id") or "")
+                sha = str(g.get(src_id).payload.get("audio_sha256", "")) if (src_id in g and g.get(src_id).kind == "realization") else ""
+                clip_shas.append((src_id, sha, round(float(fcl.get("start_beat", 0.0)), 4), str(fcl.get("channel") or ""), round(float(fcl.get("gain_db", 0.0)), 3)))
+            for fau in flat_autos:
+                curve_hashes.append((
+                    str(fau.get("channel") or ""),
+                    str(fau.get("param") or ""),
+                    round(float(fau.get("start_beat", 0.0)), 4),
+                    round(float(fau.get("duration_beats", 4.0)), 4),
+                    json.dumps(fau.get("points") or [], sort_keys=True),
+                ))
+        except Exception:
+            for cl in track.payload.get("clips") or ():
+                src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+                sha = str(g.get(src_id).payload.get("audio_sha256", "")) if (src_id in g and g.get(src_id).kind == "realization") else ""
+                clip_shas.append((src_id, sha))
+            for au in track.payload.get("automations") or ():
+                cnid = str(au.get("curve_node_id") or "")
+                ch = g.get(cnid).content_hash if (cnid in g and g.get(cnid).kind == "curve") else ""
+                curve_hashes.append((cnid, ch))
         board = self._active_mix_board()
         board_sig: tuple[Any, ...] = ()
         if board is not None:
@@ -1642,6 +1795,12 @@ class GessoStudioApp:
                 self._patch_live_transport_overlay(from_worker=from_worker)
             elif verb in ("history.undo", "history.redo", "node.set", "external.reload"):
                 self._push_mixer_controls_to_live_audio()
+        elif self.play_mode == "score":
+            ssig = self._active_score_live_sig()
+            if ssig is not None and ssig != self._live_score_sig:
+                same_score = self._live_score_sig is not None and self._live_score_sig[0] == ssig[0]
+                self._sync_audio_for_score(preserve_position=same_score)
+                self._patch_live_transport_overlay(from_worker=from_worker)
         elif self.play_mode == "realization":
             if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
                 rn = self.controller.graph.get(self.selected_realization_id)
@@ -1762,6 +1921,120 @@ class GessoStudioApp:
             self.audio.seek(target_frame)
         self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4))
 
+    def _active_score_live_sig(self) -> tuple[Any, ...] | None:
+        sc = self._active_score()
+        if sc is None:
+            return None
+        g = self.controller.graph
+        bpm = round(float(self._get_bpm()), 4)
+        st_sigs: list[tuple[Any, ...]] = []
+        for st in sc.payload.get("staves") or ():
+            pid = str(st.get("phrase_id", ""))
+            vid = str(st.get("voice_id", ""))
+            ph = g.get(pid).content_hash if (pid in g and g.get(pid).kind == "phrase") else ""
+            vh = g.get(vid).content_hash if (vid in g and g.get(vid).kind == "voice") else ""
+            st_sigs.append((st.get("staff_id"), pid, ph, vid, vh, bool(st.get("mute")), bool(st.get("solo"))))
+        return (sc.id, sc.content_hash, bpm, tuple(st_sigs))
+
+    def _sync_audio_for_score(self, *, preserve_position: bool = False) -> bool:
+        """Render & publish all active staves of the active `score` node simultaneously (`SPEC-032`)."""
+        if self.audio is None:
+            return False
+        sc_node = self._active_score()
+        if sc_node is None:
+            return False
+        g = self.controller.graph
+        staves = list(sc_node.payload.get("staves") or [])
+        any_solo = any(bool(s.get("solo")) for s in staves)
+        active = [s for s in staves if (bool(s.get("solo")) if any_solo else not bool(s.get("mute")))]
+        bpm = float(self._get_bpm())
+        ts = self._score_time_sig(sc_node)
+        bpb = beats_per_bar(ts)
+        total_beats = self._score_total_beats(sc_node)
+        loop_sec = total_beats * 60.0 / max(30.0, bpm)
+        sr = self.audio.sample_rate
+        loop_frames = max(1, int(round(loop_sec * sr)))
+
+        target_frame = 0
+        need_seek = not preserve_position
+        if preserve_position:
+            cur_pos = max(0, int(self.audio.position))
+            if self._live_score_sig is not None and self._live_score_sig[0] == sc_node.id:
+                old_bpm = float(self._live_score_sig[2])
+                if old_bpm > 0.0 and abs(old_bpm - bpm) > 1e-4:
+                    cur_pos = int(round(cur_pos * (old_bpm / max(30.0, bpm))))
+                    need_seek = True
+            if cur_pos >= loop_frames:
+                cur_pos = cur_pos % loop_frames
+                need_seek = True
+            target_frame = cur_pos
+
+        channels: list[dict[str, Any]] = []
+        n_act = max(1, len(active))
+        gain_trim_db = -3.0 - (3.0 * math.log2(n_act) if n_act > 1 else 0.0)
+        carts_by_id = {c.id: c for c in self._get_wasm_cartridges()}
+
+        for idx, st in enumerate(active):
+            pid = str(st.get("phrase_id", ""))
+            if pid not in g or g.get(pid).kind != "phrase":
+                continue
+            phrase = g.get(pid)
+            raw_notes = list(phrase.payload.get("notes") or [])
+            if not raw_notes:
+                continue
+            p_bars = float(Decimal(str(phrase.payload.get("length_bars", 4))))
+            p_bpb = self._phrase_bpb(phrase)
+            vid = str(st.get("voice_id", ""))
+            voice = g.get(vid) if (vid in g and g.get(vid).kind == "voice") else None
+
+            pcm: np.ndarray | None = None
+            if voice is not None and str(voice.payload.get("engine_id", "")) == "wasm_synth":
+                cart = carts_by_id.get(str(voice.payload.get("model_ref", "")).strip())
+                if cart is not None:
+                    pcm = self._render_wasm_preview_pcm(
+                        voice,
+                        cart,
+                        raw_notes,
+                        length_bars=max(p_bars, total_beats / max(0.25, p_bpb)),
+                        bpm=bpm,
+                        bpb=p_bpb,
+                        sample_rate=sr,
+                    )
+            if pcm is None:
+                g_notes, core_dur = phrase_notes_to_guide_notes(
+                    raw_notes, bpm=bpm, length_bars=p_bars, beats_per_bar=p_bpb
+                )
+                pcm = render_notes_to_guide(
+                    g_notes, max(loop_sec, core_dur), sample_rate=sr, sec_per_beat=60.0 / max(30.0, bpm)
+                )
+            if pcm is not None and len(pcm) > 0:
+                buf = ensure_stereo_f32(pcm)
+                if len(buf) < loop_frames:
+                    padded = np.zeros((loop_frames, 2), dtype=np.float32)
+                    padded[: len(buf)] = buf
+                    buf = padded
+                elif len(buf) > loop_frames:
+                    buf = buf[:loop_frames].copy()
+                # Subtle stereo spread across staves so vertical harmony breathes
+                pan = 0.0 if n_act <= 1 else round(-0.45 + 0.90 * (idx / max(1, n_act - 1)), 2)
+                channels.append(
+                    {
+                        "key": f"score_{st.get('staff_id', idx)}",
+                        "audio": buf,
+                        "gain_db": gain_trim_db,
+                        "pan": pan,
+                    }
+                )
+
+        if not channels:
+            channels = [{"key": "score_silence", "audio": np.zeros((loop_frames, 2), dtype=np.float32), "gain_db": 0.0}]
+        self.audio.publish_scene(channels=channels, start_frame=target_frame if need_seek else None)
+        self.audio.set_loop(0, loop_frames)
+        if need_seek:
+            self.audio.seek(target_frame)
+        self._live_score_sig = self._active_score_live_sig()
+        return True
+
     def _sync_audio_for_track(self, *, preserve_position: bool = False) -> bool:
         """Publish all Track clips onto Gestate `LiveAudioEngine` channels with FX chains, Sends & live Mixer settings."""
         if self.audio is None:
@@ -1787,11 +2060,17 @@ class GessoStudioApp:
                     ck = str(cn.payload.get("channel_key") or cn.id)
                     ch_nodes_by_key[ck] = cn
 
+        # Flatten nested tracks recursively (matching offline `render_track_against_mixer` 1:1!)
+        try:
+            flat_clips, flat_autos = self.controller.runner.flatten_track(g, track.id)
+        except Exception:
+            flat_clips, flat_autos = [], []
+
         # Preload any missing clip WAVs in parallel across worker threads (`BUG-038`)
         missing_shas: list[str] = []
         seen_missing: set[str] = set()
-        for cl in track.payload.get("clips") or ():
-            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+        for cl in flat_clips:
+            src_id = str(cl.get("realization_id") or "")
             if src_id not in g:
                 continue
             src = g.get(src_id)
@@ -1812,12 +2091,12 @@ class GessoStudioApp:
                         self._live_pcm_cache.pop(next(iter(self._live_pcm_cache)))
                     self._live_pcm_cache[(sha, sr)] = pcm_arr
 
-        # Accumulate placed realization clips per channel key (honoring trim, clip gain & lead-in alignment)
+        # Accumulate flattened realization clips per channel key (honoring trim, clip gain & lead-in alignment)
         ch_bufs: dict[str, np.ndarray] = {}
         ch_clip_sigs: dict[str, list[tuple[Any, ...]]] = {}
         max_end_frame = total_frames
-        for cl in track.payload.get("clips") or ():
-            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+        for cl in flat_clips:
+            src_id = str(cl.get("realization_id") or "")
             if src_id not in g:
                 continue
             src = g.get(src_id)
@@ -1834,19 +2113,19 @@ class GessoStudioApp:
                 if len(self._live_pcm_cache) >= 64:
                     self._live_pcm_cache.pop(next(iter(self._live_pcm_cache)))
                 self._live_pcm_cache[pcm_key] = pcm
-            trim_start_s = float(Decimal(str(cl.get("trim_start_sec", "0"))))
+            trim_start_s = float(cl.get("trim_start_sec", 0.0) or 0.0)
             trim_start = max(0, int(round(trim_start_s * sr)))
             raw_te = cl.get("trim_end_sec")
-            trim_end = int(round(float(Decimal(str(raw_te))) * sr)) if raw_te is not None else len(pcm)
+            trim_end = int(round(float(raw_te) * sr)) if raw_te is not None else len(pcm)
             seg = pcm[trim_start : min(len(pcm), max(trim_start, trim_end))]
             if len(seg) == 0:
                 continue
-            clip_gdb = float(Decimal(str(cl.get("gain_db", "0"))))
+            clip_gdb = float(cl.get("gain_db", 0.0) or 0.0)
             if abs(clip_gdb) > 1e-6:
                 seg = (seg.astype(np.float64) * (10.0 ** (clip_gdb / 20.0))).astype(np.float32)
             lead_in_s = float(Decimal(str(src.payload.get("lead_in_sec", "0"))))
             eff_lead = max(0.0, lead_in_s - trim_start_s)
-            start_s = float(Decimal(str(cl.get("start_beat", "0")))) * sec_per_beat - eff_lead
+            start_s = float(cl.get("start_beat", 0.0) or 0.0) * sec_per_beat - eff_lead
             start_f = int(round(start_s * sr))
             if start_f < 0:
                 seg = seg[-start_f:]
@@ -2014,13 +2293,10 @@ class GessoStudioApp:
             proc_bufs[tgt_ck] = s_proc
             max_end_frame = max(max_end_frame, len(s_proc))
 
-        # Collect per-channel & master automation curves (`SPEC-018`) for live zero-GIL Gestate playback!
+        # Collect flattened per-channel & master automation curves (`SPEC-018` + nested tracks!) for live Gestate playback
         auto_segs: dict[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] = {}
-        for au in track.payload.get("automations") or ():
-            cnid = str(au.get("curve_node_id") or "")
-            if cnid not in g or g.get(cnid).kind != "curve":
-                continue
-            pts = list(g.get(cnid).payload.get("points") or ())
+        for au in flat_autos:
+            pts = list(au.get("points") or ())
             if not pts:
                 continue
             key = (str(au.get("channel") or "master").strip().lower(), str(au.get("param") or "gain_db").strip().lower())
@@ -2141,14 +2417,14 @@ class GessoStudioApp:
                         self._sync_audio_for_melody()
                         self._warm_track_sig = None
                 if self.audio is not None:
-                    self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
+                    self.audio.set_transport_gates(mix_enabled=True, notes_enabled=(not ok))
                     self.audio.seek(0)
                     self.audio.advancing = True
                     self.audio.playing = True
                 self._play_loading = False
                 self.is_playing = True
                 self.status_message = "Playing"
-                self._sync_shell_policy()
+                self.notebook.shell_policy = self._policy_for_view(self.view_mode)
                 self.notebook.push_overlay("live_transport", self._build_transport_overlay().commands)
                 self.notebook.push_update()
         except Exception as exc:
@@ -2167,6 +2443,7 @@ class GessoStudioApp:
         self.play_mode = mode
         self._live_melody_sig = None
         self._live_track_sig = None
+        self._live_score_sig = None
         self._live_realization_sig = None
         if self.audio is not None:
             if mode == "track":
@@ -2210,6 +2487,10 @@ class GessoStudioApp:
                             self._sync_audio_for_melody()
                     else:
                         self._sync_audio_for_melody()
+            elif mode == "score":
+                self._warm_track_sig = None
+                if not self._sync_audio_for_score():
+                    self._sync_audio_for_melody()
             elif mode == "realization" and self.selected_realization_id:
                 self._warm_track_sig = None
                 rn = self.controller.graph.get(self.selected_realization_id)
@@ -2225,7 +2506,7 @@ class GessoStudioApp:
             else:
                 self._warm_track_sig = None
                 self._sync_audio_for_melody()
-            self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
+            self.audio.set_transport_gates(mix_enabled=True, notes_enabled=(mode == "melody"))
             self.audio.seek(0)
             self.audio.advancing = True
             self.audio.playing = True
@@ -2281,9 +2562,17 @@ class GessoStudioApp:
             self._vd_warmth = float(vd.get("warmth", self._vd_warmth))
             self._vd_vib = float(vd.get("vibrato_depth", self._vd_vib))
 
-    def toggle_playback(self, *, mode: str = "melody") -> None:
-        if self.is_playing or self._play_loading:
+    def toggle_playback(self, *, mode: str = "melody", force_stop_any: bool = False) -> None:
+        if self._play_loading:
             self.run_command("transport.stop", toast=False)
+            return
+        if self.is_playing:
+            if force_stop_any or self.play_mode == mode:
+                self.run_command("transport.stop", toast=False)
+            else:
+                # Clicking a mode-specific Play button (`▶ Track`, `▶ Score`) while a different mode
+                # is playing switches straight into that mode instead of eating the click (`BUG-043`)!
+                self.run_command(format_command("transport.play", mode), toast=False)
         else:
             self.run_command(format_command("transport.play", mode), toast=False)
 
@@ -2294,6 +2583,7 @@ class GessoStudioApp:
         self.is_playing = False
         self._live_melody_sig = None
         self._live_track_sig = None
+        self._live_score_sig = None
         self._live_realization_sig = None
         if self.audio is not None:
             self.audio.advancing = False
@@ -2348,6 +2638,18 @@ class GessoStudioApp:
                                 border_width=1.5,
                                 border_color=self.gesso.Color.from_hex(0x22D3EE),
                             )
+                elif self.phrase_view_mode == "score" and self._phrase_score_out is not None:
+                    px, py, pw, ph = self._pr_rect
+                    sout = self._phrase_score_out
+                    hx = sout.beat_to_x(beat)
+                    if sout.measure_x0 <= hx <= sout.measure_x0 + sout.measure_w:
+                        ov.rounded_rect(
+                            hx - 1.5,
+                            py + PR_HEADER_H,
+                            3.0,
+                            max(40.0, ph - PR_HEADER_H - PR_HSCROLL_H - 18.0),
+                            fill=self.gesso.Color.from_hex(0x22D3EE),
+                        )
                 else:
                     px, py, pw, ph = self._pr_rect
                     grid_x = px + KEY_RAIL_W
@@ -2361,6 +2663,19 @@ class GessoStudioApp:
                             self._pr_grid_h(),
                             fill=self.gesso.Color.from_hex(0x22D3EE),
                         )
+            elif focal.kind == "score":
+                sx, sy, sw, sh = self._sc_rect
+                mx0 = self._sc_shared_measure_x0
+                mw = self._sc_shared_measure_w
+                hx = mx0 + (beat - self.sc_left_beat) * self.sc_px_per_beat
+                if mx0 <= hx <= mx0 + mw:
+                    ov.rounded_rect(
+                        hx - 1.5,
+                        sy + 2.0,
+                        3.0,
+                        max(40.0, sh - SC_HSCROLL_H - 4.0),
+                        fill=self.gesso.Color.from_hex(0x22D3EE),
+                    )
             elif focal.kind == "track":
                 tx, ty, tw, th = self._tr_rect
                 grid_x = tx + TR_LANE_W
@@ -2758,11 +3073,17 @@ class GessoStudioApp:
             focal = self._focal_node()
             if focal is not None and focal.kind in ("track", "mix_board", "mix_channel", "fx_chain"):
                 mode = "track"
+            elif focal is not None and focal.kind == "score":
+                mode = "score"
             elif focal is not None and focal.kind == "realization":
                 mode = "realization"
             else:
                 mode = "melody"
-            self.toggle_playback(mode=mode)
+            self.toggle_playback(mode=mode, force_stop_any=True)
+
+        @nb.on_click("btn_play_score")
+        def _on_btn_play_score(_ctx: Any) -> None:
+            self.toggle_playback(mode="score")
 
         @nb.on_click("btn_play_track")
         def _on_btn_play_track(_ctx: Any) -> None:
@@ -2932,9 +3253,217 @@ class GessoStudioApp:
         @nb.on_change("phrase_view_tabs")
         def _on_phrase_view_tabs(ctx: Any) -> None:
             mode = str(ctx.value("phrase_view_tabs")).strip().lower()
-            if mode in ("piano", "steps"):
+            if mode in ("piano", "steps", "score"):
                 self.phrase_view_mode = mode
                 self._context_menu = None
+
+        @nb.on_change("phrase_score_clef_sel")
+        def _on_phrase_score_clef(ctx: Any) -> None:
+            cl = str(ctx.value("phrase_score_clef_sel")).strip().lower()
+            if cl in VALID_CLEFS:
+                self.phrase_score_clef = cl
+
+        @nb.on_change("phrase_score_dur_sel")
+        def _on_phrase_score_dur(ctx: Any) -> None:
+            try:
+                self.score_note_dur = max(0.25, min(4.0, float(ctx.value("phrase_score_dur_sel"))))
+            except (TypeError, ValueError):
+                pass
+
+        @nb.on_click("btn_phrase_score_dot")
+        def _on_phrase_score_dot(_ctx: Any) -> None:
+            self.score_note_dotted = not self.score_note_dotted
+
+        # --- Multi-Stave Partituuri (`score`) Editor Widget Handlers (`SPEC-032`) ---
+
+        @nb.on_change("score_ed_sel")
+        def _on_score_ed_sel(ctx: Any) -> None:
+            sid = str(ctx.value("score_ed_sel"))
+            if sid and sid in self.controller.graph:
+                self._sc_selected_staff_id = None
+                self.run_command(format_command("view.focus", sid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("score_rename")
+        def _on_score_rename(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            sc_node = self._active_score()
+            new_n = str(ev.get("value", "")).strip()
+            if sc_node is not None and new_n and new_n != _display_name(sc_node):
+                self.run_command(format_command("node.rename", sc_node.id, new_n), ctx=ctx)
+
+        @nb.on_click("btn_new_score")
+        def _on_new_score(ctx: Any) -> None:
+            ph = self._active_phrase()
+            vc = self._active_voice()
+            self._sc_selected_staff_id = None
+            self.run_command(
+                format_command(
+                    "score.create",
+                    name=f"Score {len(self._scores()) + 1}",
+                    phrase=(ph.id if ph else None),
+                    voice=(vc.id if vc else None),
+                    clef="auto",
+                ),
+                ctx=ctx,
+            )
+
+        @nb.on_change("score_key_sel")
+        def _on_score_key_sel(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is not None and sc_node.is_editable:
+                self.run_command(format_command("score.set_key", sc_node.id, str(ctx.value("score_key_sel"))), ctx=ctx, toast=False)
+
+        @nb.on_change("score_meter_sel")
+        def _on_score_meter_sel(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is not None and sc_node.is_editable:
+                self.run_command(format_command("score.set_meter", sc_node.id, str(ctx.value("score_meter_sel"))), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_sc_bars_dec")
+        def _on_sc_bars_dec(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is not None and sc_node.is_editable:
+                cur = int(round(float(Decimal(str(sc_node.payload.get("length_bars", 4))))))
+                self.run_command(format_command("score.set_bars", sc_node.id, max(1, cur - 1)), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_sc_bars_inc")
+        def _on_sc_bars_inc(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is not None and sc_node.is_editable:
+                cur = int(round(float(Decimal(str(sc_node.payload.get("length_bars", 4))))))
+                self.run_command(format_command("score.set_bars", sc_node.id, min(128, cur + 1)), ctx=ctx, toast=False)
+
+        @nb.on_change("score_dur_sel")
+        def _on_score_dur_sel(ctx: Any) -> None:
+            try:
+                self.score_note_dur = max(0.25, min(4.0, float(ctx.value("score_dur_sel"))))
+            except (TypeError, ValueError):
+                pass
+
+        @nb.on_click("btn_sc_dot")
+        def _on_sc_dot(_ctx: Any) -> None:
+            self.score_note_dotted = not self.score_note_dotted
+
+        @nb.on_click("btn_sc_zoom_out")
+        def _on_sc_zoom_out(_ctx: Any) -> None:
+            self.sc_px_per_beat = max(SC_ZOOM_MIN, round(self.sc_px_per_beat * 0.85, 1))
+            self._set_sc_left_beat(self.sc_left_beat)
+
+        @nb.on_click("btn_sc_zoom_in")
+        def _on_sc_zoom_in(_ctx: Any) -> None:
+            self.sc_px_per_beat = min(SC_ZOOM_MAX, round(self.sc_px_per_beat * 1.18, 1))
+            self._set_sc_left_beat(self.sc_left_beat)
+
+        @nb.on_click("btn_sc_add_staff")
+        def _on_sc_add_staff(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is None or not sc_node.is_editable:
+                return
+            staves = list(sc_node.payload.get("staves") or [])
+            used_p = {str(s.get("phrase_id", "")) for s in staves}
+            used_v = {str(s.get("voice_id", "")) for s in staves}
+            phrases = self._phrases()
+            voices = self._voices()
+            if not phrases:
+                ctx.toast("Create a Phrase first")
+                return
+            # Prefer next unused phrase; if all phrases used, reuse active phrase on next voice (multi-instrument doubling!)
+            pick_p = next((p for p in phrases if p.id not in used_p), self._active_phrase() or phrases[0])
+            pick_v = next((v for v in voices if v.id not in used_v), self._active_voice() or (voices[0] if voices else None))
+            res = self.run_command(
+                format_command(
+                    "score.add_staff",
+                    sc_node.id,
+                    phrase=pick_p.id,
+                    voice=(pick_v.id if pick_v else None),
+                    clef="auto",
+                ),
+                ctx=ctx,
+            )
+            if res.ok and res.data.get("staff_id"):
+                self._sc_selected_staff_id = str(res.data["staff_id"])
+
+        @nb.on_change("sc_staff_phrase_sel")
+        def _on_sc_staff_phrase(ctx: Any) -> None:
+            sc_node = self._active_score()
+            sid = self._sc_selected_staff_id
+            pid = str(ctx.value("sc_staff_phrase_sel"))
+            if sc_node is not None and sc_node.is_editable and sid and pid:
+                self.run_command(format_command("score.update_staff", sc_node.id, sid, phrase=pid), ctx=ctx, toast=False)
+
+        @nb.on_change("sc_staff_voice_sel")
+        def _on_sc_staff_voice(ctx: Any) -> None:
+            sc_node = self._active_score()
+            sid = self._sc_selected_staff_id
+            vid = str(ctx.value("sc_staff_voice_sel"))
+            if sc_node is not None and sc_node.is_editable and sid:
+                self.run_command(format_command("score.update_staff", sc_node.id, sid, voice=vid), ctx=ctx, toast=False)
+
+        @nb.on_change("sc_staff_clef_sel")
+        def _on_sc_staff_clef(ctx: Any) -> None:
+            sc_node = self._active_score()
+            sid = self._sc_selected_staff_id
+            cl = str(ctx.value("sc_staff_clef_sel")).strip().lower()
+            if sc_node is not None and sc_node.is_editable and sid and cl in VALID_CLEFS:
+                self.run_command(format_command("score.update_staff", sc_node.id, sid, clef=cl), ctx=ctx, toast=False)
+
+        @nb.on_change("sc_staff_channel_sel")
+        def _on_sc_staff_channel(ctx: Any) -> None:
+            sc_node = self._active_score()
+            sid = self._sc_selected_staff_id
+            ch_val = str(ctx.value("sc_staff_channel_sel")).strip()
+            if sc_node is not None and sc_node.is_editable and sid:
+                self.run_command(format_command("score.update_staff", sc_node.id, sid, channel=ch_val), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_sc_thaw_staff")
+        def _on_sc_thaw_staff(ctx: Any) -> None:
+            sc_node = self._active_score()
+            sid = self._sc_selected_staff_id
+            if sc_node is None or not sid:
+                return
+            st = next((s for s in (sc_node.payload.get("staves") or ()) if str(s.get("staff_id")) == sid), None)
+            if st is None:
+                return
+            pid = str(st.get("phrase_id", ""))
+            if pid in self.controller.graph and self.controller.graph.get(pid).is_derived:
+                res = self.run_command(format_command("node.thaw", pid), ctx=ctx)
+                if res.ok and res.data.get("node_id"):
+                    self.run_command(
+                        format_command("score.update_staff", sc_node.id, sid, phrase=str(res.data["node_id"])),
+                        ctx=ctx,
+                        toast=False,
+                    )
+
+        @nb.on_click("btn_score_to_track")
+        def _on_score_to_track(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is None:
+                return
+            if self.is_playing and self.play_mode == "score":
+                self.stop_playback()
+            self.run_command(format_command("score.to_track", sc_node.id, seed=self.seed_value), ctx=ctx)
+
+        @nb.on_click("btn_tr_open_source_score")
+        def _on_tr_open_source_score(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None:
+                return
+            src_sc = self._track_source_score_id(tr)
+            if src_sc and src_sc in self.controller.graph:
+                self.run_command(format_command("view.focus", src_sc, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_recompute")
+        def _on_tr_recompute(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and tr.is_derived:
+                self.run_command(format_command("node.recompute", tr.id), ctx=ctx)
+
+        @nb.on_click("btn_tr_thaw")
+        def _on_tr_thaw(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and not tr.is_editable:
+                self.run_command(format_command("node.thaw", tr.id), ctx=ctx)
 
         @nb.on_change("step_lane_tabs")
         def _on_step_lane_tabs(ctx: Any) -> None:
@@ -3515,34 +4044,6 @@ class GessoStudioApp:
                 if res.ok and res.data.get("fallback_lane_id"):
                     self._tr_selected_lane_id = str(res.data["fallback_lane_id"])
 
-        @nb.on_change("track_clip_src_sel")
-        def _on_tr_clip_src_sel(ctx: Any) -> None:
-            self._tr_clip_src_id = str(ctx.value("track_clip_src_sel"))
-
-        @nb.on_click("btn_tr_add_clip")
-        def _on_tr_add_clip(ctx: Any) -> None:
-            tr = self._active_track()
-            if tr is None or not tr.is_editable:
-                return
-            src_id = self._tr_clip_src_id or (self.selected_realization_id or "")
-            if not src_id or src_id not in self.controller.graph:
-                reals = list(self.controller.graph.nodes(kind="realization"))
-                src_id = reals[-1].id if reals else ""
-            if not src_id:
-                ctx.toast("Render a take first (⚡ Guide or ✦ Render)")
-                return
-            lanes = list(tr.payload.get("lanes") or [])
-            lane_id = self._tr_selected_lane_id or (lanes[0]["lane_id"] if lanes else "lane_1")
-            # Place after last clip on that lane (or beat 0)
-            next_beat = 0.0
-            for cl in tr.payload.get("clips") or ():
-                if cl.get("lane_id") == lane_id:
-                    end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
-                    next_beat = max(next_beat, math.ceil(end_b))
-            res = self.run_command(format_command("track.add_clip", tr.id, src_id, lane=lane_id, beat=next_beat), ctx=ctx)
-            if res.ok and res.data.get("clip_id"):
-                self._tr_selected_clip_id = str(res.data["clip_id"])
-
         @nb.on_change("tr_auto_preset_sel")
         def _on_tr_auto_preset_sel(ctx: Any) -> None:
             val = str(ctx.value("tr_auto_preset_sel")).strip().lower()
@@ -4082,6 +4583,21 @@ class GessoStudioApp:
             nb.on_click(f"btn_fx_right_{_fi}")(_make_fx_mv(_fi, +1))
             nb.on_click(f"btn_fx_sc_{_fi}")(_make_fx_sc(_fi))
 
+            def _make_fx_wasm_swap(mod_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if not fid or fid not in self.controller.graph:
+                        return
+                    cid = str(ctx.value(f"fx_wasm_cart_{mod_idx}")).strip()
+                    if cid:
+                        self.run_command(
+                            format_command("fx.set_param", fid, idx=mod_idx, key="cartridge_id", value=cid),
+                            ctx=ctx,
+                        )
+                return _h
+
+            nb.on_change(f"fx_wasm_cart_{_fi}")(_make_fx_wasm_swap(_fi))
+
             for _pi in range(4):
                 def _make_fx_step(mod_idx: int, param_idx: int, direction: int) -> Any:
                     def _h(ctx: Any) -> None:
@@ -4094,6 +4610,21 @@ class GessoStudioApp:
                             return
                         m = mods[mod_idx]
                         mtype = str(m.get("type", "")).lower()
+                        if mtype == "wasm_fx":
+                            cid = str(m.get("cartridge_id") or "")
+                            cart = next((c for c in self._get_wasm_fx_cartridges() if c.id == cid), None)
+                            if cart is None or not (0 <= param_idx < len(cart.knobs)):
+                                return
+                            k = cart.knobs[param_idx]
+                            knobs_d = m.get("knobs") if isinstance(m.get("knobs"), Mapping) else {}
+                            cur = float(knobs_d.get(k.id, k.default))
+                            nxt = k.clamp_value(round(cur + direction * k.step, 4))
+                            self.run_command(
+                                format_command("fx.set_param", fid, idx=mod_idx, key=f"knob.{k.id}", value=nxt),
+                                ctx=ctx,
+                                toast=False,
+                            )
+                            return
                         specs = FX_MODULE_PARAMS.get(mtype) or []
                         if not (0 <= param_idx < len(specs)):
                             return
@@ -4112,6 +4643,10 @@ class GessoStudioApp:
             if not paths:
                 return
             first_path = str(paths[0])
+            if first_path.lower().endswith(".sswasmfx.zip"):
+                self._wasm_fx_cart_cache = None
+                self.run_command(format_command("wasm_fx.import", first_path), ctx=ctx)
+                return
             focal = self._focal_node()
             target_voice = focal if (focal is not None and focal.kind == "voice") else self._active_voice()
             if first_path.lower().endswith((".sswasm.zip", ".zip")):
@@ -4256,6 +4791,27 @@ class GessoStudioApp:
                 return
 
             # Left DAG Outliner row clicks (`outliner:<node_id>`)
+            # Green `+` button inside Left DAG Outliner Rail: place Take or nested Track into active editable Track!
+            if rid.startswith("outliner_add:"):
+                src_id = rid[len("outliner_add:") :]
+                if btn != "left" or src_id not in self.controller.graph:
+                    return
+                tr = self._active_track()
+                if tr is None or not tr.is_editable or tr.id == src_id:
+                    return
+                lanes = list(tr.payload.get("lanes") or [])
+                lane_id = self._tr_selected_lane_id if any(ln.get("lane_id") == self._tr_selected_lane_id for ln in lanes) else (lanes[0]["lane_id"] if lanes else "lane_1")
+                next_beat = 0.0
+                for cl in tr.payload.get("clips") or ():
+                    if cl.get("lane_id") == lane_id:
+                        end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
+                        next_beat = max(next_beat, math.ceil(end_b))
+                res = self.run_command(format_command("track.add_clip", tr.id, src_id, lane=lane_id, beat=next_beat), ctx=ctx)
+                if res.ok and res.data.get("clip_id"):
+                    self._tr_selected_clip_ids = {str(res.data["clip_id"])}
+                    self._tr_selected_auto_ids.clear()
+                return
+
             if rid.startswith("outliner:"):
                 target_id = rid[len("outliner:") :]
                 if target_id not in self.controller.graph:
@@ -4274,7 +4830,21 @@ class GessoStudioApp:
                     if node is not None:
                         self.open_context_menu(node.id, sx, sy)
                 elif btn == "left":
-                    self.run_command(format_command("focus.kind", kind, open_editor=True), ctx=ctx, toast=False)
+                    if kind == "score" and not self._scores():
+                        ph = self._active_phrase()
+                        vc = self._active_voice()
+                        self.run_command(
+                            format_command(
+                                "score.create",
+                                name="Full Score",
+                                phrase=(ph.id if ph else None),
+                                voice=(vc.id if vc else None),
+                                clef="auto",
+                            ),
+                            ctx=ctx,
+                        )
+                    else:
+                        self.run_command(format_command("focus.kind", kind, open_editor=True), ctx=ctx, toast=False)
                 return
 
             if rid.startswith("crumb:"):
@@ -4507,6 +5077,206 @@ class GessoStudioApp:
                     )
                 return
 
+            if rid == "phrase_score_canvas":
+                self._context_menu = None
+                phrase = self._active_phrase()
+                sout = self._phrase_score_out
+                eng = self._phrase_score_engraved
+                if phrase is None or sout is None or eng is None:
+                    return
+                nh = sout.hit_note(sx, sy)
+                if btn == "right":
+                    if nh is not None and phrase.is_editable:
+                        self.selected_note_indices.clear()
+                        self.run_command(format_command("note.delete", phrase.id, idx=nh.source_note_idx), ctx=ctx, toast=False)
+                    elif nh is None:
+                        self.open_context_menu(phrase.id, sx, sy)
+                    return
+                if btn != "left":
+                    return
+                if nh is not None:
+                    self.selected_note_indices = {nh.source_note_idx}
+                    if self.audio is not None:
+                        self.audio.audition_note(nh.pitch, velocity=0.85, duration_sec=0.28)
+                    if phrase.is_editable:
+                        self._score_drag = {
+                            "target": "phrase",
+                            "phrase_id": phrase.id,
+                            "note_index": nh.source_note_idx,
+                            "last_beat": nh.abs_beat,
+                            "last_pitch": nh.pitch,
+                            "out": sout,
+                            "engraved": eng,
+                        }
+                    return
+                if not phrase.is_editable:
+                    ctx.toast("Derived phrase is read-only — click Thaw first")
+                    return
+                mapped = sout.screen_to_beat_and_midi(sx, sy, eng)
+                if mapped is None:
+                    return
+                raw_b, midi_p, _step = mapped
+                snapped_b = self._snap(raw_b)
+                dur = self._effective_score_note_dur()
+                res = self.run_command(
+                    format_command("note.add", phrase.id, beat=snapped_b, dur=dur, pitch=midi_p, vel=96),
+                    ctx=ctx,
+                    toast=False,
+                )
+                if res.ok:
+                    new_idx = int(res.data.get("index", 0))
+                    self.selected_note_indices = {new_idx}
+                    if self.audio is not None:
+                        self.audio.audition_note(midi_p, velocity=0.85, duration_sec=0.28)
+                return
+
+            if rid == "score_hscroll":
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 1:
+                    self._sc_hscroll_drag = True
+                    total_b = self._score_total_beats(self._active_score())
+                    vis_b = max(1.0, self._sc_shared_measure_w / max(8.0, self.sc_px_per_beat))
+                    max_l = max(0.0, total_b - vis_b + 1.0)
+                    frac = max(0.0, min(1.0, float(loc[0]) / max(1.0, self._sc_shared_measure_w)))
+                    self._set_sc_left_beat(frac * max_l)
+                return
+
+            if rid == "score_vscroll":
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 2:
+                    self._sc_vscroll_drag = True
+                    vis_h = max(80.0, self._sc_rect[3] - SC_HSCROLL_H)
+                    frac = max(0.0, min(1.0, float(loc[1]) / max(1.0, vis_h)))
+                    self._set_sc_scroll_y(frac * self._sc_max_scroll_y())
+                return
+
+            if rid.startswith("sc_staff_row:"):
+                sid = rid[len("sc_staff_row:") :]
+                sc_node = self._active_score()
+                self._sc_selected_staff_id = sid
+                if btn == "right" and sc_node is not None:
+                    st = next((s for s in (sc_node.payload.get("staves") or ()) if str(s.get("staff_id")) == sid), None)
+                    pid = str(st.get("phrase_id", "")) if st else ""
+                    if pid and pid in self.controller.graph:
+                        self.open_context_menu(pid, sx, sy)
+                return
+
+            if rid.startswith("sc_staff_mute:"):
+                sid = rid[len("sc_staff_mute:") :]
+                sc_node = self._active_score()
+                if sc_node is not None and sc_node.is_editable and btn == "left":
+                    st = next((s for s in (sc_node.payload.get("staves") or ()) if str(s.get("staff_id")) == sid), None)
+                    if st is not None:
+                        self.run_command(format_command("score.update_staff", sc_node.id, sid, mute=not bool(st.get("mute"))), ctx=ctx, toast=False)
+                return
+
+            if rid.startswith("sc_staff_solo:"):
+                sid = rid[len("sc_staff_solo:") :]
+                sc_node = self._active_score()
+                if sc_node is not None and sc_node.is_editable and btn == "left":
+                    st = next((s for s in (sc_node.payload.get("staves") or ()) if str(s.get("staff_id")) == sid), None)
+                    if st is not None:
+                        self.run_command(format_command("score.update_staff", sc_node.id, sid, solo=not bool(st.get("solo"))), ctx=ctx, toast=False)
+                return
+
+            if rid.startswith("sc_staff_up:"):
+                sid = rid[len("sc_staff_up:") :]
+                sc_node = self._active_score()
+                if sc_node is not None and sc_node.is_editable and btn == "left":
+                    self.run_command(format_command("score.move_staff", sc_node.id, sid, delta=-1), ctx=ctx, toast=False)
+                return
+
+            if rid.startswith("sc_staff_down:"):
+                sid = rid[len("sc_staff_down:") :]
+                sc_node = self._active_score()
+                if sc_node is not None and sc_node.is_editable and btn == "left":
+                    self.run_command(format_command("score.move_staff", sc_node.id, sid, delta=1), ctx=ctx, toast=False)
+                return
+
+            if rid.startswith("sc_staff_open:"):
+                sid = rid[len("sc_staff_open:") :]
+                sc_node = self._active_score()
+                if sc_node is not None and btn == "left":
+                    st = next((s for s in (sc_node.payload.get("staves") or ()) if str(s.get("staff_id")) == sid), None)
+                    pid = str(st.get("phrase_id", "")) if st else ""
+                    if pid and pid in self.controller.graph:
+                        self.run_command(format_command("view.focus", pid, open_editor=True), ctx=ctx, toast=False)
+                return
+
+            if rid.startswith("sc_staff_del:"):
+                sid = rid[len("sc_staff_del:") :]
+                sc_node = self._active_score()
+                if sc_node is not None and sc_node.is_editable and btn == "left":
+                    self.run_command(format_command("score.remove_staff", sc_node.id, sid), ctx=ctx, toast=False)
+                    if self._sc_selected_staff_id == sid:
+                        self._sc_selected_staff_id = None
+                return
+
+            if rid == "score_canvas":
+                self._context_menu = None
+                sc_node = self._active_score()
+                if sc_node is None:
+                    return
+                # Find which staff row `(sx, sy)` falls into
+                row_hit = next(
+                    (sr for sr in self._sc_staff_renders if sr["top_y"] <= sy <= sr["top_y"] + sr["height"]),
+                    None,
+                )
+                if row_hit is None:
+                    return
+                self._sc_selected_staff_id = str(row_hit["staff_id"])
+                pid = str(row_hit["phrase_id"])
+                if pid not in self.controller.graph:
+                    return
+                pnode = self.controller.graph.get(pid)
+                sout: StaffRenderOutput = row_hit["out"]
+                eng: EngravedStaff = row_hit["engraved"]
+                nh = sout.hit_note(sx, sy)
+                if btn == "right":
+                    if nh is not None and pnode.is_editable:
+                        self.run_command(format_command("note.delete", pnode.id, idx=nh.source_note_idx), ctx=ctx, toast=False)
+                    else:
+                        self.open_context_menu(pnode.id, sx, sy)
+                    return
+                if btn != "left":
+                    return
+                if nh is not None:
+                    self.selected_note_indices = {nh.source_note_idx}
+                    if self.audio is not None:
+                        self.audio.audition_note(nh.pitch, velocity=0.85, duration_sec=0.28)
+                    if pnode.is_editable:
+                        self._score_drag = {
+                            "target": "score",
+                            "phrase_id": pnode.id,
+                            "note_index": nh.source_note_idx,
+                            "last_beat": nh.abs_beat,
+                            "last_pitch": nh.pitch,
+                            "out": sout,
+                            "engraved": eng,
+                        }
+                    else:
+                        ctx.toast("Derived phrase is read-only — click Thaw to hand-edit")
+                    return
+                if not pnode.is_editable:
+                    ctx.toast("Derived phrase is read-only — click Thaw to hand-edit")
+                    return
+                mapped = sout.screen_to_beat_and_midi(sx, sy, eng)
+                if mapped is None:
+                    return
+                raw_b, midi_p, _step = mapped
+                snapped_b = self._snap(raw_b)
+                dur = self._effective_score_note_dur()
+                res = self.run_command(
+                    format_command("note.add", pnode.id, beat=snapped_b, dur=dur, pitch=midi_p, vel=96),
+                    ctx=ctx,
+                    toast=False,
+                )
+                if res.ok:
+                    self.selected_note_indices = {int(res.data.get("index", 0))}
+                    if self.audio is not None:
+                        self.audio.audition_note(midi_p, velocity=0.85, duration_sec=0.28)
+                return
+
             if rid != "piano_roll":
                 self._context_menu = None
                 return
@@ -4636,6 +5406,49 @@ class GessoStudioApp:
 
         @nb.on_event("pointer_move")
         def _on_pointer_move(ctx: Any, ev: dict[str, Any]) -> None:
+            if self._sc_hscroll_drag and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 1:
+                    total_b = self._score_total_beats(self._active_score())
+                    vis_b = max(1.0, self._sc_shared_measure_w / max(8.0, self.sc_px_per_beat))
+                    max_l = max(0.0, total_b - vis_b + 1.0)
+                    frac = max(0.0, min(1.0, float(loc[0]) / max(1.0, self._sc_shared_measure_w)))
+                    self._set_sc_left_beat(frac * max_l)
+                return
+            if self._sc_vscroll_drag and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 2:
+                    vis_h = max(80.0, self._sc_rect[3] - SC_HSCROLL_H)
+                    frac = max(0.0, min(1.0, float(loc[1]) / max(1.0, vis_h)))
+                    self._set_sc_scroll_y(frac * self._sc_max_scroll_y())
+                return
+            if self._score_drag and ev.get("dragging"):
+                scr = ev.get("screen")
+                if isinstance(scr, list) and len(scr) >= 2:
+                    sout: StaffRenderOutput = self._score_drag["out"]
+                    eng: EngravedStaff = self._score_drag["engraved"]
+                    mapped = sout.screen_to_beat_and_midi(float(scr[0]), float(scr[1]), eng)
+                    if mapped is not None:
+                        raw_b, midi_p, _step = mapped
+                        new_b = self._snap(raw_b)
+                        if abs(new_b - float(self._score_drag["last_beat"])) > 1e-6 or midi_p != int(self._score_drag["last_pitch"]):
+                            prev_p = int(self._score_drag["last_pitch"])
+                            self._score_drag["last_beat"] = new_b
+                            self._score_drag["last_pitch"] = midi_p
+                            self.run_command(
+                                format_command(
+                                    "note.move",
+                                    str(self._score_drag["phrase_id"]),
+                                    idx=int(self._score_drag["note_index"]),
+                                    beat=new_b,
+                                    pitch=midi_p,
+                                ),
+                                ctx=ctx,
+                                toast=False,
+                            )
+                            if midi_p != prev_p and self.audio is not None:
+                                self.audio.audition_note(midi_p, velocity=0.82, duration_sec=0.22)
+                return
             if self._pr_hscroll_drag and ev.get("dragging"):
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 1:
@@ -4805,6 +5618,9 @@ class GessoStudioApp:
             self._pr_drag = None
             self._pr_hscroll_drag = False
             self._pr_marquee = None
+            self._score_drag = None
+            self._sc_hscroll_drag = False
+            self._sc_vscroll_drag = False
             self._tr_drag = None
             self._tr_marquee = None
             self._tr_hscroll_drag = False
@@ -4864,6 +5680,35 @@ class GessoStudioApp:
                             self._set_tr_scroll_y(self.tr_scroll_y - dy * 36.0)
                     else:
                         self._set_tr_left_beat(self.tr_left_beat - dy * 2.0)
+                return
+            if rid == "phrase_score_canvas":
+                mods = ev.get("modifiers") or {}
+                if mods.get("ctrl"):
+                    new_z = max(PR_ZOOM_MIN, min(PR_ZOOM_MAX, round(self.pr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
+                    self.run_command(format_command("view.zoom", new_z), ctx=ctx, toast=False)
+                else:
+                    delta_h = -dx if abs(dx) > 1e-6 else -dy
+                    self._set_pr_left_beat(self.pr_left_beat + delta_h * 1.5)
+                return
+            if rid == "score_hscroll":
+                delta_h = -dx if abs(dx) > 1e-6 else -dy
+                self._set_sc_left_beat(self.sc_left_beat + delta_h * 1.5)
+                return
+            if rid == "score_vscroll":
+                self._set_sc_scroll_y(self.sc_scroll_y - dy * 48.0)
+                return
+            if rid == "score_canvas":
+                mods = ev.get("modifiers") or {}
+                if mods.get("ctrl"):
+                    self.sc_px_per_beat = max(SC_ZOOM_MIN, min(SC_ZOOM_MAX, round(self.sc_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
+                    self._set_sc_left_beat(self.sc_left_beat)
+                elif mods.get("shift") or abs(dx) > 1e-6:
+                    delta_h = -dx if abs(dx) > 1e-6 else -dy
+                    self._set_sc_left_beat(self.sc_left_beat + delta_h * 1.5)
+                elif self._sc_max_scroll_y() > 1e-4:
+                    self._set_sc_scroll_y(self.sc_scroll_y - dy * 48.0)
+                else:
+                    self._set_sc_left_beat(self.sc_left_beat - dy * 1.5)
                 return
             if rid == "step_grid":
                 mods = ev.get("modifiers") or {}
@@ -4956,11 +5801,13 @@ class GessoStudioApp:
                 focal = self._focal_node()
                 if focal is not None and focal.kind in ("track", "mix_board", "mix_channel", "fx_chain"):
                     mode = "track"
+                elif focal is not None and focal.kind == "score":
+                    mode = "score"
                 elif focal is not None and focal.kind == "realization":
                     mode = "realization"
                 else:
                     mode = "melody"
-                self.toggle_playback(mode=mode)
+                self.toggle_playback(mode=mode, force_stop_any=True)
                 return
 
             if ctrl and key.lower() == "a" and self.view_mode == "editor":
@@ -5110,6 +5957,14 @@ class GessoStudioApp:
 
     def _render_studio_unlocked(self, ctx: Any) -> Any:
         self._ensure_selections()
+        pol = self._policy_for_view(self.view_mode)
+        if int(pol.idle_fps) != self._last_policy_idle:
+            self._last_policy_idle = int(pol.idle_fps)
+            self.notebook.shell_policy = pol
+            try:
+                ctx.set_shell_policy(pol)
+            except Exception:
+                pass
         vw, vh = self._logical_viewport(ctx)
         nb = self.notebook
         nb.clear_widgets()
@@ -5138,6 +5993,7 @@ class GessoStudioApp:
         focal = self._focal_node()
         ed_kind_lbl = {
             "phrase": "♪ Phrase",
+            "score": "♬ Score",
             "voice": "◈ Voice",
             "realization": "◉ Take",
             "decimal": "ƒ Value",
@@ -5283,6 +6139,20 @@ class GessoStudioApp:
                     ("Revolver Bar", "Click ♪ Phrase / ◈ Voice / ◉ Take"),
                 ],
                 "voice.design voice_vocal mode=synth formant=-2.5 grit=0.3",
+            )
+        if kind == "score":
+            return (
+                "Multi-Stave Partituuri (Score)",
+                [
+                    ("+ Staff / Phrase", "Stack editable or ƒ derived staves"),
+                    ("Shared Phrase", "Route 1 phrase to 2+ voices at once"),
+                    ("Click / Drag Note", "Edit canonical notes on 5-line staves"),
+                    ("Right-Click Note", "Delete note · Rail right-click: Menu"),
+                    ("M / S / ↑ / ↓", "Mute/Solo & reorder staves live"),
+                    ("Space / ▶ Score", "Live polyphonic multi-voice preview"),
+                    ("✦ → Track", "1-click render staves into Track"),
+                ],
+                "score.create · score.add_staff · score.to_track",
             )
         if kind == "track":
             return (
@@ -5864,6 +6734,7 @@ class GessoStudioApp:
             ("realization", "◉ Take"),
             ("track", "▤ Track"),
             ("mix_board", "⊞ Mixer"),
+            ("score", "♬ Score"),
         ]
         focal_kind = focal.kind if focal is not None else ""
         for kind, lbl in chambers:
@@ -5871,15 +6742,16 @@ class GessoStudioApp:
             chamber_node = self._chamber_node(kind)
             is_active = focal_kind == kind
             cw = 88.0 if kind in ("phrase", "voice") else 76.0
-            fill_hex = 0x0284C7 if is_active else (0x111827 if has_any else 0x0A101D)
-            bdr_hex = 0x38BDF8 if is_active else (0x334155 if has_any else 0x1E293B)
-            txt_hex = 0xF8FAFC if is_active else (0xCBD5E1 if has_any else 0x475569)
+            can_click = has_any or chamber_node is not None or kind == "score"
+            fill_hex = 0x0284C7 if is_active else (0x111827 if can_click else 0x0A101D)
+            bdr_hex = 0x38BDF8 if is_active else (0x334155 if can_click else 0x1E293B)
+            txt_hex = 0xF8FAFC if is_active else (0xCBD5E1 if has_any else (0x94A3B8 if kind == "score" else 0x475569))
             sc.rounded_rect(
                 cx, 53, cw, 24, corner_radius=5,
                 fill=C.from_hex(fill_hex), border_width=1.2 if is_active else 1.0, border_color=C.from_hex(bdr_hex),
             )
             sc.text(cx + 8, 59, lbl, font_size=10.5, mono=True, bold=is_active, color=C.from_hex(txt_hex))
-            if (has_any or chamber_node is not None):
+            if can_click:
                 sc.hit_region(f"revolver:{kind}", cx, 53, cw, 24, capture_drag=False, cursor="pointer")
             cx += cw + 5.0
 
@@ -5968,6 +6840,15 @@ class GessoStudioApp:
         self._wasm_cart_cache_ts = now
         return self._wasm_cart_cache
 
+    def _get_wasm_fx_cartridges(self, *, force: bool = False) -> list[WasmFxCartridge]:
+        """Cached Gestate WASM FX cartridge list (`WRK-037` / `SPEC-033`)."""
+        now = time.monotonic()
+        if not force and self._wasm_fx_cart_cache is not None and (now - self._wasm_fx_cart_cache_ts) < 5.0:
+            return self._wasm_fx_cart_cache
+        self._wasm_fx_cart_cache = discover_fx_cartridges()
+        self._wasm_fx_cart_cache_ts = now
+        return self._wasm_fx_cart_cache
+
     def _render_outliner_rail(self, ctx: Any, vh: float) -> None:
         nb = self.notebook
         sc = ctx.screen
@@ -5995,6 +6876,7 @@ class GessoStudioApp:
         # Build grouped items (flat virtualized list for smooth scrolling)
         groups: list[tuple[str, list[Node]]] = [
             ("PHRASES", list(g.nodes(kind="phrase"))),
+            ("SCORES", list(g.nodes(kind="score"))),
             ("VOICES", list(g.nodes(kind="voice"))),
             ("TAKES", list(g.nodes(kind="realization"))),
             ("TRACKS", list(g.nodes(kind="track"))),
@@ -6008,7 +6890,7 @@ class GessoStudioApp:
         for title, items in groups:
             vis_items = [
                 n for n in items
-                if self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "voice", "realization", "track", "mix_board") or g.tags_for_node(n.id)
+                if self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "score", "voice", "realization", "track", "mix_board") or g.tags_for_node(n.id)
             ]
             if not vis_items:
                 continue
@@ -6027,6 +6909,13 @@ class GessoStudioApp:
 
         sb_w = 6.0 if max_scroll > 0 else 0.0
         row_w = ow - 12.0 - sb_w
+        focal_now = self._focal_node()
+        can_add_to_track = (
+            self.view_mode == "editor"
+            and focal_now is not None
+            and focal_now.kind == "track"
+            and focal_now.is_editable
+        )
 
         sc.push_clip(ox + 2, list_y, ow - 4 - sb_w, list_h)
         ry = list_y
@@ -6052,20 +6941,40 @@ class GessoStudioApp:
                     bdr_hex = 0x38BDF8 if is_focal else (0x334155 if is_chamber else 0x162033)
                     prefix = "○" if is_empty_ph else ("!" if stale else ("ƒ" if node.is_derived else ("▸" if is_focal else ("·" if is_chamber else " "))))
                     pre_col = 0x94A3B8 if is_empty_ph else (0xEF4444 if stale else (0xFBBF24 if node.is_derived else (0x38BDF8 if is_focal else 0x64748B)))
+
+                # Show green `+` button on eligible TAKES & TRACKS when an editable Track is open!
+                show_add_btn = False
+                if can_add_to_track and focal_now is not None and node.kind in ("realization", "track") and node.id != focal_now.id:
+                    if node.kind == "realization":
+                        show_add_btn = True
+                    else:
+                        # Cycle-safe check: only allow nesting tracks that don't already contain `focal_now`
+                        show_add_btn = focal_now.id not in g.upstream(node.id, recursive=True, include_structural=True)
+
+                add_btn_w = 22.0 if show_add_btn else 0.0
+                body_w = row_w - add_btn_w
                 sc.rounded_rect(
-                    ox + 6, ry + 1, row_w, row_h - 3, corner_radius=4,
+                    ox + 6, ry + 1, body_w, row_h - 3, corner_radius=4,
                     fill=C.from_hex(fill_hex), border_width=1.2 if (is_focal or is_chamber or q_st) else 0.5,
                     border_color=C.from_hex(bdr_hex),
                 )
                 sc.text(ox + 10, ry + 5, prefix, font_size=10.0, mono=True, bold=True, color=C.from_hex(pre_col))
                 raw_n = _display_name(node)
-                shown = self._trunc(raw_n, row_w - 22.0, 10.0, mono=True, bold=(is_focal or bool(q_st)))
+                shown = self._trunc(raw_n, body_w - 22.0, 10.0, mono=True, bold=(is_focal or bool(q_st)))
                 sc.text(
                     ox + 22, ry + 5, shown,
                     font_size=10.0, mono=True, bold=(is_focal or bool(q_st)),
                     color=C.from_hex(0xE9D5FF if q_st == "rendering" else (0xBAE6FD if q_st == "queued" else (0xF8FAFC if is_focal else 0xCBD5E1))),
                 )
-                sc.hit_region(f"outliner:{node.id}", ox + 6, ry + 1, row_w, row_h - 3, capture_drag=False, cursor="pointer")
+                sc.hit_region(f"outliner:{node.id}", ox + 6, ry + 1, body_w, row_h - 3, capture_drag=False, cursor="pointer")
+                if show_add_btn:
+                    ax = ox + 6 + body_w + 2.0
+                    sc.rounded_rect(
+                        ax, ry + 2, 19.0, row_h - 5, corner_radius=4,
+                        fill=C.from_hex(0x16A34A), border_width=1.0, border_color=C.from_hex(0x4ADE80),
+                    )
+                    sc.text(ax + 5.5, ry + 4.5, "+", font_size=11.0, mono=True, bold=True, color=C.from_hex(0xF8FAFC))
+                    sc.hit_region(f"outliner_add:{node.id}", ax, ry + 1, 20.0, row_h - 3, capture_drag=False, cursor="pointer")
             ry += row_h
         sc.pop_clip()
 
@@ -6089,6 +6998,8 @@ class GessoStudioApp:
             return
         if focal.kind == "phrase":
             self._render_phrase_editor(ctx, vw, vh)
+        elif focal.kind == "score":
+            self._render_score_editor(ctx, vw, vh, focal)
         elif focal.kind == "voice":
             self._render_voice_editor(ctx, vw, vh, focal)
         elif focal.kind == "realization":
@@ -7339,6 +8250,38 @@ class GessoStudioApp:
                     toast=False,
                 )
 
+    def _track_source_score_id(self, track: Node) -> str | None:
+        """Return upstream `score` node ID if `track` was derived via `score.to_track` (`SPEC-032`)."""
+        orig = track.origin
+        if orig is not None and hasattr(orig, "command") and orig.command == "score.to_track":
+            sids = orig.inputs.get("score", ())
+            if sids:
+                return str(sids[0])
+        meta_sid = str(track.metadata.get("source_score_id") or "").strip()
+        return meta_sid or None
+
+    def _score_mixer_channel_options(self, current_ch: str = "") -> list[tuple[str, str]]:
+        """Build `(channel_key, label)` choices from `#project.master` MixBoard for Score staff routing."""
+        opts: list[tuple[str, str]] = [("", "Auto")]
+        seen: set[str] = {""}
+        g = self.controller.graph
+        board = self._active_mix_board()
+        if board is not None:
+            for cid in board.payload.get("channel_ids") or ():
+                scid = str(cid)
+                if scid in g and g.get(scid).kind == "mix_channel":
+                    cn = g.get(scid)
+                    ck = str(cn.payload.get("channel_key") or cn.id).strip()
+                    if ck and ck not in seen:
+                        seen.add(ck)
+                        lbl = _display_name(cn)
+                        short = lbl if lbl.lower() == ck.lower() else f"{lbl[:10]} ({ck})"
+                        opts.append((ck, short))
+        cur = (current_ch or "").strip()
+        if cur and cur not in seen:
+            opts.append((cur, f"{cur} (new)"))
+        return opts
+
     def _render_track_editor(self, ctx: Any, vw: float, vh: float, track: Node) -> None:
         """GPU Multi-Lane Track Arrangement Timeline (`SPEC-017`)."""
         nb = self.notebook
@@ -7348,9 +8291,16 @@ class GessoStudioApp:
 
         cx, cw = self._content_bounds(vw)
         compact = cw < 1100.0
+        src_score_id = self._track_source_score_id(track)
+        src_score = g.get(src_score_id) if (src_score_id and src_score_id in g and g.get(src_score_id).kind == "score") else None
+        is_tr_derived = track.is_derived
+        is_tr_stale = g.is_stale(track.id)
+
         sc.rounded_rect(
             cx, 84, cw, 34, corner_radius=7,
-            fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
+            fill=C.from_hex(0x16140E if is_tr_derived else 0x0F172A),
+            border_width=1.0,
+            border_color=C.from_hex(0xB45309 if is_tr_derived else 0x1E293B),
         )
         tr_opts = [
             (t.id, (_display_name(t)[:15] + "…") if len(_display_name(t)) > 16 else _display_name(t))
@@ -7366,48 +8316,62 @@ class GessoStudioApp:
         nb.text_input("track_rename", "", value=_display_name(track), placeholder="Track name...", rect=t_ren_r)
 
         bx = t_ren_r[0] + t_ren_w + 5.0
-        for wid, lbl, acc, w in [
-            ("btn_new_track", "+ Track", 0x38BDF8, 66.0),
-            ("btn_tr_add_lane", "+ Lane", 0x64748B, 60.0),
-        ]:
-            r = (bx, 87.0, w, 28.0)
-            nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
-            bx += w + 5.0
-
-        # Right side: Take picker + Place Clip + Fade Auto + Play Track + Render Mix
-        reals = list(g.nodes(kind="realization"))
-        src_opts = [
-            (n.id, (_display_name(n)[:15] + "…") if len(_display_name(n)) > 16 else _display_name(n))
-            for n in reals
-        ]
-        if not src_opts:
-            src_opts = [("", "(No takes yet)")]
-        if not self._tr_clip_src_id or not any(k == self._tr_clip_src_id for k, _ in src_opts):
-            self._tr_clip_src_id = self.selected_realization_id if (self.selected_realization_id and any(k == self.selected_realization_id for k, _ in src_opts)) else src_opts[-1][0]
-
         render_r = (vw - 96.0, 87.0, 84.0, 28.0)
         play_tr_r = (render_r[0] - 80.0, 87.0, 74.0, 28.0)
-        auto_r = (play_tr_r[0] - 60.0, 87.0, 54.0, 28.0)
-        pre_w = 88.0 if compact else 98.0
-        pre_r = (auto_r[0] - pre_w - 4.0, 87.0, pre_w, 28.0)
-        place_r = (pre_r[0] - 62.0, 87.0, 56.0, 28.0)
-        src_w = max(92.0, min(156.0, place_r[0] - bx - 8.0))
-        src_r = (place_r[0] - src_w - 5.0, 87.0, src_w, 28.0)
-        nb.dropdown("track_clip_src_sel", "", src_opts, value=self._tr_clip_src_id, rect=src_r)
-        pre_opts = [(k, str(v["label"])) for k, v in AUTOMATION_PRESETS.items()]
-        nb.dropdown("tr_auto_preset_sel", "", pre_opts, value=self._tr_auto_preset, rect=pre_r)
-        for wid, lbl, acc, rect in [
-            ("btn_tr_add_clip", "+ Clip", 0x0284C7, place_r),
-            ("btn_tr_add_auto", "+ Auto", 0x818CF8, auto_r),
-            (
-                "btn_play_track",
-                "⏳ Load" if self._play_loading else ("■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Track"),
-                0xF59E0B if self._play_loading else (0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E),
-                play_tr_r,
-            ),
-            ("btn_tr_render", "✦ Render", 0xA855F7, render_r),
-        ]:
-            nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+
+        if is_tr_derived:
+            # Derived Track provenance controls (`BUG-043` / `SPEC-032`): jump back to Score, Sync if stale, or Thaw!
+            nb.button("btn_new_track", "+ Track", accent=C.from_hex(0x38BDF8), rect=(bx, 87.0, 62.0, 28.0))
+            bx += 67.0
+            if src_score is not None:
+                sc_lbl = f"♬ {_display_name(src_score)[:14]}"
+                sc_w = min(148.0, max(90.0, len(sc_lbl) * 6.8 + 18.0))
+                nb.button("btn_tr_open_source_score", sc_lbl, accent=C.from_hex(0xD97706), rect=(bx, 87.0, sc_w, 28.0))
+                bx += sc_w + 5.0
+            nb.button(
+                "btn_tr_recompute",
+                "↻ Sync!" if is_tr_stale else "↻ Sync",
+                accent=C.from_hex(0xEF4444 if is_tr_stale else 0x0EA5E9),
+                rect=(bx, 87.0, 66.0, 28.0),
+            )
+            bx += 71.0
+            nb.button("btn_tr_thaw", "Thaw", accent=C.from_hex(0xF59E0B), rect=(bx, 87.0, 54.0, 28.0))
+            for wid, lbl, acc, rect in [
+                (
+                    "btn_play_track",
+                    "⏳ Load" if self._play_loading else ("■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Track"),
+                    0xF59E0B if self._play_loading else (0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E),
+                    play_tr_r,
+                ),
+                ("btn_tr_render", "✦ Render", 0xA855F7, render_r),
+            ]:
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+        else:
+            for wid, lbl, acc, w in [
+                ("btn_new_track", "+ Track", 0x38BDF8, 66.0),
+                ("btn_tr_add_lane", "+ Lane", 0x64748B, 60.0),
+            ]:
+                r = (bx, 87.0, w, 28.0)
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+                bx += w + 5.0
+
+            # Right side: Automation Preset + Auto + Play Track + Render Mix (Clips & nested Tracks added via green `+` in DAG!)
+            auto_r = (play_tr_r[0] - 60.0, 87.0, 54.0, 28.0)
+            pre_w = 94.0 if compact else 108.0
+            pre_r = (auto_r[0] - pre_w - 4.0, 87.0, pre_w, 28.0)
+            pre_opts = [(k, str(v["label"])) for k, v in AUTOMATION_PRESETS.items()]
+            nb.dropdown("tr_auto_preset_sel", "", pre_opts, value=self._tr_auto_preset, rect=pre_r)
+            for wid, lbl, acc, rect in [
+                ("btn_tr_add_auto", "+ Auto", 0x818CF8, auto_r),
+                (
+                    "btn_play_track",
+                    "⏳ Load" if self._play_loading else ("■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Track"),
+                    0xF59E0B if self._play_loading else (0xEF4444 if (self.is_playing and self.play_mode == "track") else 0x22C55E),
+                    play_tr_r,
+                ),
+                ("btn_tr_render", "✦ Render", 0xA855F7, render_r),
+            ]:
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
         # --- Multi-Lane Timeline Card ---
         tx, ty, tw = cx, 124.0, cw
@@ -7437,11 +8401,12 @@ class GessoStudioApp:
         if base_ts not in TIME_SIG_PRESETS:
             meter_opts.insert(0, (base_ts, base_ts))
         mc_note = f" +{len(meter_changes)}Δ" if meter_changes else ""
+        der_note = (" · ƒ SCORE (STALE!)" if is_tr_stale else " · ƒ DERIVED (Score)") if is_tr_derived else ""
         hdr_title = self._trunc(
-            f"Arrangement · {len(lanes)}L · {len(clips)}c · {length_bars_tr}b{mc_note}",
+            f"Arrangement · {len(lanes)}L · {len(clips)}c · {length_bars_tr}b{mc_note}{der_note}",
             max(120.0, tw - 486.0), 11.0, bold=True,
         )
-        sc.text(tx + 10, ty + 7, hdr_title, font_size=11.0, bold=True, color=C.from_hex(0xE2E8F0))
+        sc.text(tx + 10, ty + 7, hdr_title, font_size=11.0, bold=True, color=C.from_hex(0xEF4444 if (is_tr_derived and is_tr_stale) else (0xFBBF24 if is_tr_derived else 0xE2E8F0)))
 
         # Base meter + Mid-track meter change bar picker (`@B5 3/4 +M ×M`)
         mx_ctrl = tx + tw - 468.0
@@ -7589,9 +8554,11 @@ class GessoStudioApp:
             if cx_tail_end < grid_x or cx_lead > grid_right:
                 continue
             src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+            src_node = g.get(src_id) if (src_id and src_id in g) else None
+            is_nested_tr = src_node is not None and src_node.kind == "track"
             q_st = self.render_node_status(src_id) if src_id else None
             q_pos = self.render_queue_position(src_id) if q_st == "queued" else -1
-            is_pending = src_id in g and g.get(src_id).kind == "realization" and bool(g.get(src_id).payload.get("pending"))
+            is_pending = src_node is not None and src_node.kind == "realization" and bool(src_node.payload.get("pending"))
             stale = src_id in g and g.is_stale(src_id)
             is_sel = str(cl.get("clip_id")) in self._tr_selected_clip_ids
             if q_st == "rendering":
@@ -7602,6 +8569,8 @@ class GessoStudioApp:
                 col, bdr_col = 0x334155, 0x94A3B8
             elif stale:
                 col, bdr_col = 0xB45309, 0xFCD34D
+            elif is_nested_tr:
+                col, bdr_col = 0x0F766E, 0x2DD4BF
             else:
                 col, bdr_col = palette[idx % len(palette)], 0x7DD3FC
             ch0 = max(24.0, lane_h - 18.0)
@@ -7673,21 +8642,27 @@ class GessoStudioApp:
                     tail_s_disp = tail_b * 60.0 / max(30.0, self._get_bpm())
                     sc.text(cx_core_end + 4.0, ly + 14.0, f"+{tail_s_disp:.1f}s", font_size=8.5, mono=True, color=C.from_hex(0xFDE68A))
 
-            cl_lbl = self._clip_display_label(cl)
+            cl_lbl = ("▤ " if is_nested_tr else "") + self._clip_display_label(cl)
             if len(cl_lbl) > max(6, int(cw_core // 7)):
                 cl_lbl = cl_lbl[: max(5, int(cw_core // 7) - 1)] + "…"
             sc.text(cx_core + 7.0, ly + 12.0, cl_lbl, font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC))
             if cw_core >= 58.0:
-                sub_t = (
-                    "◌ RENDERING..."
-                    if q_st == "rendering"
-                    else (
-                        f"↻ QUEUED #{q_pos}"
-                        if q_st == "queued"
-                        else ("○ EMPTY" if is_pending else f"{core_b:.1f}b · {cl.get('channel', '')}")
+                if is_nested_tr and src_node is not None:
+                    n_sub = len(src_node.payload.get("clips") or ())
+                    ch_ov = str(cl.get("channel") or "").strip()
+                    ch_txt = f"ch: {ch_ov}" if ch_ov else f"nested · {n_sub}c"
+                    sub_t = f"{core_b:.1f}b · {ch_txt}"
+                else:
+                    sub_t = (
+                        "◌ RENDERING..."
+                        if q_st == "rendering"
+                        else (
+                            f"↻ QUEUED #{q_pos}"
+                            if q_st == "queued"
+                            else ("○ EMPTY" if is_pending else f"{core_b:.1f}b · {cl.get('channel', '')}")
+                        )
                     )
-                )
-                sc.text(cx_core + 7.0, ly + 26.0, sub_t, font_size=9.0, mono=True, color=C.from_hex(0xE0F2FE))
+                sc.text(cx_core + 7.0, ly + 26.0, sub_t, font_size=9.0, mono=True, color=C.from_hex(0x99F6E4 if is_nested_tr else 0xE0F2FE))
 
         # Draw automation blocks with sloped ramp preview & selection state (`SPEC-018`)
         for au in autos:
@@ -7829,7 +8804,7 @@ class GessoStudioApp:
             if take_rem_w > 20.0:
                 sc.hit_region(f"node:{rn.id}", lx_b, bar_y, take_rem_w, 32.0, capture_drag=False)
         elif take_rem_w > 80.0:
-            tip_txt = self._trunc("Drag lane headers or use ↑/↓ to reorder · + Clip to place", take_rem_w + 90.0, 10.0, mono=True)
+            tip_txt = self._trunc("Click green + in DAG to add Take or nested Track · Drag lane headers to reorder", take_rem_w + 90.0, 10.0, mono=True)
             sc.text(lx_b, bar_y + 9.0, tip_txt, font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
 
     # --- Mixer Console + Bottom Horizontal FX Rack Helpers & Renderer (`SPEC-017`) ---
@@ -8175,9 +9150,15 @@ class GessoStudioApp:
             sc.hit_region(f"node:{fx_node.id}", cx + 8, fx_y + 4, min(460.0, cw - 240.0), 28.0, capture_drag=False, cursor="pointer")
 
         if fx_node is not None:
-            # Add FX dropdown + button + Preset dropdown cleanly aligned on right of FX Rack header
+            # Add FX dropdown (built-ins + Gestate WASM FX cartridges!) + button + Preset dropdown
+            wasm_fx_carts = self._get_wasm_fx_cartridges()
+            wasm_fx_by_id = {c.id: c for c in wasm_fx_carts}
             add_opts = [(k, k.upper()) for k in sorted(FX_MODULE_DEFAULTS.keys())]
-            add_dd_r = (cx + cw - 394.0, fx_y + 6.0, 108.0, 26.0)
+            for wc in wasm_fx_carts:
+                add_opts.append((f"wasm_fx:{wc.id}", f"⚡ {wc.name[:13]}"))
+            if not any(k == self._fx_add_type for k, _ in add_opts):
+                self._fx_add_type = add_opts[0][0]
+            add_dd_r = (cx + cw - 426.0, fx_y + 6.0, 140.0, 26.0)
             add_btn_r = (cx + cw - 280.0, fx_y + 6.0, 56.0, 26.0)
             nb.dropdown("fx_add_sel", "", add_opts, value=self._fx_add_type, rect=add_dd_r)
             nb.button("btn_fx_add", "+ FX", accent=C.from_hex(0x0284C7), rect=add_btn_r)
@@ -8201,13 +9182,24 @@ class GessoStudioApp:
                 for mi, m in enumerate(mods[:n_show]):
                     mtype = str(m.get("type", "?")).lower()
                     enabled = bool(m.get("enabled", True))
+                    is_wasm_fx = mtype == "wasm_fx"
+                    wc_obj = wasm_fx_by_id.get(str(m.get("cartridge_id") or "")) if is_wasm_fx else None
+                    card_fill = (0x1B1433 if is_wasm_fx else 0x132036) if enabled else 0x0B101D
+                    card_bdr = (0xA855F7 if is_wasm_fx else 0x38BDF8) if enabled else 0x1E293B
                     sc.rounded_rect(
                         mx_c, card_y, card_w, card_h, corner_radius=6.0,
-                        fill=C.from_hex(0x132036 if enabled else 0x0B101D),
+                        fill=C.from_hex(card_fill),
                         border_width=1.1,
-                        border_color=C.from_hex(0x38BDF8 if enabled else 0x1E293B),
+                        border_color=C.from_hex(card_bdr),
                     )
-                    sc.text(mx_c + 8.0, card_y + 7.0, mtype.upper(), font_size=11.0, bold=True, color=C.from_hex(0xF8FAFC if enabled else 0x64748B))
+                    hdr_txt = (f"⚡ {wc_obj.name}" if wc_obj is not None else "⚡ WASM FX") if is_wasm_fx else mtype.upper()
+                    hdr_max_w = max(44.0, card_w - 130.0)
+                    sc.text(
+                        mx_c + 8.0, card_y + 7.0,
+                        self._trunc(hdr_txt, hdr_max_w, 10.5, bold=True),
+                        font_size=10.5, bold=True,
+                        color=C.from_hex((0xE9D5FF if is_wasm_fx else 0xF8FAFC) if enabled else 0x64748B),
+                    )
                     # Reorder (`<`/`>`), Bypass (`ON`/`BYP`), and Remove (`×`) buttons in card header
                     if mi > 0:
                         l_r = (mx_c + card_w - 122.0, card_y + 4.0, 22.0, 20.0)
@@ -8220,23 +9212,44 @@ class GessoStudioApp:
                     nb.button(f"btn_fx_tog_{mi}", "ON" if enabled else "BYP", accent=C.from_hex(0x16A34A if enabled else 0x475569), rect=tog_r)
                     nb.button(f"btn_fx_rm_{mi}", "×", accent=C.from_hex(0x64748B), rect=rm_r)
 
-                    # Render ALL DSP parameters (up to 4 rows) + Sidechain selector on COMP (`SPEC-019`)
-                    specs = FX_MODULE_PARAMS.get(mtype) or []
+                    # Render ALL DSP parameters (up to 4 rows) — dynamic manifest knobs for `wasm_fx` (`SPEC-033`)!
                     row_y = card_y + 28.0
-                    for pi, (pkey, slbl, unit, _step, _lo, _hi) in enumerate(specs[:4]):
-                        val = float(m.get(pkey, 0.0))
-                        sc.text(mx_c + 8.0, row_y + 2.5, f"{slbl} {val:g}{unit}", font_size=9.5, mono=True, color=C.from_hex(0xCBD5E1 if enabled else 0x475569))
-                        dec_r = (mx_c + card_w - 54.0, row_y, 22.0, 18.0)
-                        inc_r = (mx_c + card_w - 28.0, row_y, 22.0, 18.0)
-                        nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x334155), rect=dec_r)
-                        nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x334155), rect=inc_r)
-                        row_y += 21.0
+                    if is_wasm_fx and wc_obj is not None:
+                        knobs_d = m.get("knobs") if isinstance(m.get("knobs"), Mapping) else {}
+                        for pi, k_spec in enumerate(wc_obj.knobs[:4]):
+                            val = float(knobs_d.get(k_spec.id, k_spec.default))
+                            sc.text(
+                                mx_c + 8.0, row_y + 2.5,
+                                self._trunc(f"{k_spec.label} {val:g}", card_w - 66.0, 9.5, mono=True),
+                                font_size=9.5, mono=True, color=C.from_hex(0xE9D5FF if enabled else 0x475569),
+                            )
+                            dec_r = (mx_c + card_w - 54.0, row_y, 22.0, 18.0)
+                            inc_r = (mx_c + card_w - 28.0, row_y, 22.0, 18.0)
+                            nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x3B2A54), rect=dec_r)
+                            nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x3B2A54), rect=inc_r)
+                            row_y += 20.0
+                        if wasm_fx_carts and row_y + 20.0 <= card_y + card_h - 2.0:
+                            sw_opts = [(c.id, c.name[:16]) for c in wasm_fx_carts]
+                            nb.dropdown(
+                                f"fx_wasm_cart_{mi}", "", sw_opts, value=wc_obj.id,
+                                rect=(mx_c + 8.0, card_y + card_h - 23.0, card_w - 16.0, 19.0),
+                            )
+                    else:
+                        specs = FX_MODULE_PARAMS.get(mtype) or []
+                        for pi, (pkey, slbl, unit, _step, _lo, _hi) in enumerate(specs[:4]):
+                            val = float(m.get(pkey, 0.0))
+                            sc.text(mx_c + 8.0, row_y + 2.5, f"{slbl} {val:g}{unit}", font_size=9.5, mono=True, color=C.from_hex(0xCBD5E1 if enabled else 0x475569))
+                            dec_r = (mx_c + card_w - 54.0, row_y, 22.0, 18.0)
+                            inc_r = (mx_c + card_w - 28.0, row_y, 22.0, 18.0)
+                            nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x334155), rect=dec_r)
+                            nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x334155), rect=inc_r)
+                            row_y += 21.0
 
-                    if mtype == "comp" and row_y + 20.0 <= card_y + card_h - 2.0:
-                        sc_id = str(m.get("sidechain_node_id") or "")
-                        sc_lbl = _display_name(g.get(sc_id)).replace("Mix: ", "")[:10] if (sc_id and sc_id in g) else "None"
-                        sc_r = (mx_c + 8.0, card_y + card_h - 23.0, card_w - 16.0, 19.0)
-                        nb.button(f"btn_fx_sc_{mi}", f"SC: {sc_lbl}", accent=C.from_hex(0x7C3AED if sc_id else 0x1E293B), rect=sc_r)
+                        if mtype == "comp" and row_y + 20.0 <= card_y + card_h - 2.0:
+                            sc_id = str(m.get("sidechain_node_id") or "")
+                            sc_lbl = _display_name(g.get(sc_id)).replace("Mix: ", "")[:10] if (sc_id and sc_id in g) else "None"
+                            sc_r = (mx_c + 8.0, card_y + card_h - 23.0, card_w - 16.0, 19.0)
+                            nb.button(f"btn_fx_sc_{mi}", f"SC: {sc_lbl}", accent=C.from_hex(0x7C3AED if sc_id else 0x1E293B), rect=sc_r)
 
                     if mi < n_show - 1:
                         sc.text(mx_c + card_w + 3.0, card_y + card_h * 0.45, "→", font_size=11.5, color=C.from_hex(0x475569))
@@ -8326,6 +9339,469 @@ class GessoStudioApp:
         lanes = [(p, f"{midi_name(p)}", palette[i % len(palette)]) for i, p in enumerate(pitches)]
         lanes.reverse()  # Highest pitch on top, matching Piano Roll
         return lanes
+
+    def _render_score_editor(self, ctx: Any, vw: float, vh: float, score: Node) -> None:
+        """Dedicated Gesso GPU Multi-Stave Partituuri (`score`) Editor (`SPEC-032`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+        cx, cw = self._content_bounds(vw)
+        compact = cw < 1100.0
+
+        # 1. Score Toolbar
+        sc.rounded_rect(
+            cx, 84.0, cw, 34.0, corner_radius=7,
+            fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        score_opts = [
+            (s.id, self._trunc(_display_name(s), 130.0, 10.5))
+            for s in self._scores()
+        ]
+        s_sel_w = 138.0 if compact else 170.0
+        s_ren_w = 96.0 if compact else 124.0
+        s_sel_r = (cx + 6.0, 87.0, s_sel_w, 28.0)
+        nb.dropdown("score_ed_sel", "Score", score_opts, value=score.id, rect=s_sel_r)
+        sc.hit_region(f"node:{score.id}", *s_sel_r, capture_drag=False)
+
+        s_ren_r = (s_sel_r[0] + s_sel_w + 5.0, 87.0, s_ren_w, 28.0)
+        nb.text_input("score_rename", "", value=_display_name(score), placeholder="Score name...", rect=s_ren_r)
+
+        bx = s_ren_r[0] + s_ren_w + 5.0
+        nb.button("btn_new_score", "+ Score", accent=C.from_hex(0x38BDF8), rect=(bx, 87.0, 62.0, 28.0))
+        bx += 67.0
+
+        sc_key = str(score.payload.get("key") or "")
+        key_opts = list(SCORE_KEY_OPTIONS)
+        if sc_key and not any(k == sc_key for k, _ in key_opts):
+            key_opts.insert(1, (sc_key, sc_key[:8]))
+        nb.dropdown("score_key_sel", "", key_opts, value=sc_key, rect=(bx, 87.0, 74.0, 28.0))
+        bx += 79.0
+
+        sc_ts = self._score_time_sig(score)
+        ts_opts = [(t, t) for t in TIME_SIG_PRESETS]
+        if sc_ts not in TIME_SIG_PRESETS:
+            ts_opts.insert(0, (sc_ts, sc_ts))
+        nb.dropdown("score_meter_sel", "", ts_opts, value=sc_ts, rect=(bx, 87.0, 56.0, 28.0))
+        bx += 61.0
+
+        sc_bars = int(round(float(Decimal(str(score.payload.get("length_bars", 4))))))
+        nb.button("btn_sc_bars_dec", "−b", accent=C.from_hex(0x334155), rect=(bx, 87.0, 26.0, 28.0))
+        sc.text(bx + 30.0, 95.0, f"{sc_bars}b", font_size=10.5, mono=True, bold=True, color=C.from_hex(0xE2E8F0))
+        nb.button("btn_sc_bars_inc", "+b", accent=C.from_hex(0x334155), rect=(bx + 54.0, 87.0, 26.0, 28.0))
+        bx += 85.0
+
+        nb.dropdown("score_dur_sel", "", SCORE_DUR_OPTIONS, value=f"{self.score_note_dur}", rect=(bx, 87.0, 56.0, 28.0))
+        bx += 60.0
+        nb.button(
+            "btn_sc_dot",
+            "·",
+            accent=C.from_hex(0x0284C7 if self.score_note_dotted else 0x334155),
+            rect=(bx, 87.0, 24.0, 28.0),
+        )
+
+        # Right-aligned playback & Score -> Track buttons
+        is_sc_play = self.is_playing and self.play_mode == "score"
+        nb.button(
+            "btn_play_score",
+            "■ Stop" if is_sc_play else "▶ Score",
+            accent=C.from_hex(0xEF4444 if is_sc_play else 0x22C55E),
+            rect=(cx + cw - 178.0, 87.0, 78.0, 28.0),
+        )
+        nb.button(
+            "btn_score_to_track",
+            "✦ → Track",
+            accent=C.from_hex(0xA855F7),
+            rect=(cx + cw - 94.0, 87.0, 88.0, 28.0),
+        )
+
+        # 2. Selected Staff Inspector Bar (`y = 122..156`)
+        staves = list(score.payload.get("staves") or [])
+        if staves and (
+            not self._sc_selected_staff_id
+            or not any(str(s.get("staff_id")) == self._sc_selected_staff_id for s in staves)
+        ):
+            self._sc_selected_staff_id = str(staves[0]["staff_id"])
+        elif not staves:
+            self._sc_selected_staff_id = None
+        sel_st = next((s for s in staves if str(s.get("staff_id")) == self._sc_selected_staff_id), None)
+
+        iy = 122.0
+        ih = 34.0
+        sc.rounded_rect(
+            cx, iy, cw, ih, corner_radius=7,
+            fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        nb.button("btn_sc_add_staff", "+ Staff", accent=C.from_hex(0x0EA5E9), rect=(cx + 6.0, iy + 3.0, 64.0, 28.0))
+
+        ix = cx + 76.0
+        if sel_st is not None:
+            ph_opts = [(p.id, self._trunc(_display_name(p), 120.0, 10.5)) for p in self._phrases()]
+            vc_opts = [("", "(Guide)")] + [(v.id, self._trunc(_display_name(v), 120.0, 10.5)) for v in self._voices()]
+            ch_val = str(sel_st.get("channel") or "").strip()
+            ch_opts = self._score_mixer_channel_options(ch_val)
+            pw_sel = 136.0 if compact else 164.0
+            vw_sel = 136.0 if compact else 164.0
+            cw_sel = 112.0 if compact else 132.0
+            nb.dropdown("sc_staff_phrase_sel", "Phrase", ph_opts, value=str(sel_st.get("phrase_id", "")), rect=(ix, iy + 3.0, pw_sel, 28.0))
+            ix += pw_sel + 5.0
+            nb.dropdown("sc_staff_voice_sel", "Voice", vc_opts, value=str(sel_st.get("voice_id", "")), rect=(ix, iy + 3.0, vw_sel, 28.0))
+            ix += vw_sel + 5.0
+            nb.dropdown("sc_staff_clef_sel", "Clef", SCORE_CLEF_OPTIONS, value=str(sel_st.get("clef", "auto")), rect=(ix, iy + 3.0, 88.0, 28.0))
+            ix += 93.0
+            nb.dropdown("sc_staff_channel_sel", "Ch", ch_opts, value=ch_val, rect=(ix, iy + 3.0, cw_sel, 28.0))
+            ix += cw_sel + 5.0
+            pid_sel = str(sel_st.get("phrase_id", ""))
+            if pid_sel in g and g.get(pid_sel).is_derived:
+                nb.button("btn_sc_thaw_staff", "Thaw ƒ", accent=C.from_hex(0xF59E0B), rect=(ix, iy + 3.0, 62.0, 28.0))
+        else:
+            sc.text(ix + 6.0, iy + 10.0, "No staves yet — click + Staff to add a Phrase + Voice", font_size=11.0, color=C.from_hex(0x94A3B8))
+
+        # Zoom controls on right edge of Inspector bar
+        sc.text(cx + cw - 118.0, iy + 10.0, f"{self.sc_px_per_beat:.0f}px", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        nb.button("btn_sc_zoom_out", "−", accent=C.from_hex(0x475569), rect=(cx + cw - 74.0, iy + 3.0, 32.0, 28.0))
+        nb.button("btn_sc_zoom_in", "+", accent=C.from_hex(0x475569), rect=(cx + cw - 38.0, iy + 3.0, 32.0, 28.0))
+
+        # 3. Multi-Stave Vertically Beat-Aligned Engraving Canvas
+        sy = iy + ih + 6.0
+        sh = max(220.0, vh - sy - 42.0)
+        self._sc_rect = (cx, sy, cw, sh)
+        sc.rounded_rect(
+            cx, sy, cw, sh, corner_radius=8,
+            fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+
+        eff_key = self._score_key(score)
+        total_beats = self._score_total_beats(score)
+        bpb = beats_per_bar(sc_ts)
+        total_bars = max(1, int(math.ceil(total_beats / max(0.25, bpb))))
+        line_gap = 8.5
+
+        # Pre-engrave every staff so we know shared header width & total vertical height
+        pre_items: list[dict[str, Any]] = []
+        shared_header_w = 72.0
+        palette = [0x38BDF8, 0xA855F7, 0x22C55E, 0xF59E0B, 0xEC4899, 0x14B8A6]
+
+        for idx, st in enumerate(staves):
+            pid = str(st.get("phrase_id", ""))
+            vid = str(st.get("voice_id", ""))
+            pnode = g.get(pid) if (pid in g and g.get(pid).kind == "phrase") else None
+            vnode = g.get(vid) if (vid in g and g.get(vid).kind == "voice") else None
+            p_notes = list(pnode.payload.get("notes") or []) if pnode else []
+            lyr_txt = self._phrase_lyrics(pnode) if pnode else ""
+            syls = syllabify_text(lyr_txt) if lyr_txt.strip() else None
+            eng = engrave_phrase_to_measures(
+                p_notes,
+                length_bars=float(total_bars),
+                time_sig=sc_ts,
+                key=eff_key,
+                clef=str(st.get("clef", "auto")),
+                voice_payload=(vnode.payload if vnode else None),
+                syllables=syls,
+            )
+            shared_header_w = max(shared_header_w, compute_staff_header_width(eng, line_gap))
+            has_lyr = bool(syls)
+            row_h = max(92.0, recommended_staff_height(eng.clef, line_gap, has_lyrics=has_lyr))
+            pre_items.append(
+                {
+                    "idx": idx,
+                    "staff": st,
+                    "phrase": pnode,
+                    "voice": vnode,
+                    "engraved": eng,
+                    "height": row_h,
+                    "color": palette[idx % len(palette)],
+                }
+            )
+
+        self._sc_content_h = sum(it["height"] for it in pre_items) + 12.0
+        vis_h = max(80.0, sh - SC_HSCROLL_H)
+        self._set_sc_scroll_y(self.sc_scroll_y)
+        need_vscroll = self._sc_content_h > vis_h + 1.0
+        vscroll_w = SC_VSCROLL_W if need_vscroll else 0.0
+        staff_area_x = cx + SC_RAIL_W
+        staff_area_w = max(140.0, cw - SC_RAIL_W - vscroll_w)
+        self._sc_shared_measure_x0 = staff_area_x + shared_header_w
+        self._sc_shared_measure_w = max(60.0, staff_area_w - shared_header_w)
+        self._set_sc_left_beat(self.sc_left_beat)
+
+        self._sc_staff_renders = []
+
+        # Clip scrollable multi-stave viewport
+        sc.push_clip(cx + 1.0, sy + 1.0, cw - 2.0 - vscroll_w, vis_h - 2.0)
+        cur_y = sy + 4.0 - self.sc_scroll_y
+        first_visible_top: float | None = None
+        last_visible_bot: float | None = None
+
+        for it in pre_items:
+            row_h = float(it["height"])
+            row_top = cur_y
+            row_bot = cur_y + row_h
+            cur_y = row_bot
+
+            if row_bot < sy or row_top > sy + vis_h:
+                continue
+
+            st = it["staff"]
+            sid = str(st["staff_id"])
+            pnode: Node | None = it["phrase"]
+            vnode: Node | None = it["voice"]
+            eng: EngravedStaff = it["engraved"]
+            is_sel = sid == self._sc_selected_staff_id
+            is_der = pnode is not None and pnode.is_derived
+            is_muted = bool(st.get("mute"))
+            is_solo = bool(st.get("solo"))
+
+            # Left Staff Rail Card (`cx .. cx + SC_RAIL_W`)
+            rail_fill = 0x132038 if is_sel else 0x0E1627
+            rail_bdr = 0x38BDF8 if is_sel else 0x1E293B
+            sc.rounded_rect(
+                cx + 3.0, row_top + 2.0, SC_RAIL_W - 6.0, row_h - 4.0, corner_radius=6.0,
+                fill=C.from_hex(rail_fill), border_width=1.2 if is_sel else 0.8, border_color=C.from_hex(rail_bdr),
+            )
+            sc.rounded_rect(cx + 5.0, row_top + 6.0, 4.0, max(12.0, row_h - 12.0), corner_radius=2.0, fill=C.from_hex(it["color"]))
+
+            lbl_raw = str(st.get("label") or "").strip() or (
+                _display_name(vnode) if vnode else (_display_name(pnode) if pnode else sid)
+            )
+            pre_lbl = ("ƒ " if is_der else "") + lbl_raw
+            sc.text(
+                cx + 14.0, row_top + 8.0,
+                self._trunc(pre_lbl, SC_RAIL_W - 26.0, 11.0, bold=True),
+                font_size=11.0, bold=True, color=C.from_hex(0xFBBF24 if is_der else 0xF8FAFC),
+            )
+            sub_p = _display_name(pnode) if pnode else "?"
+            sub_v = _display_name(vnode) if vnode else "Guide"
+            ch_disp = str(st.get("channel") or "").strip() or "auto"
+            sc.text(
+                cx + 14.0, row_top + 24.0,
+                self._trunc(f"{sub_p} → {sub_v}", SC_RAIL_W - 24.0, 9.5, mono=True),
+                font_size=9.5, mono=True, color=C.from_hex(0x94A3B8),
+            )
+            sc.text(
+                cx + 14.0, row_top + 68.0,
+                self._trunc(f"Mix Ch: {ch_disp}", SC_RAIL_W - 24.0, 9.0, mono=True),
+                font_size=9.0, mono=True, color=C.from_hex(0x38BDF8 if ch_disp != "auto" else 0x64748B),
+            )
+
+            # Rail row hit region (below title, above micro buttons)
+            sc.hit_region(f"sc_staff_row:{sid}", cx + 3.0, row_top + 2.0, SC_RAIL_W - 6.0, 40.0, capture_drag=False, cursor="pointer")
+
+            # Compact Staff Controls: Clef pill + M / S / ↑ / ↓ / ✎ / ×
+            ctrl_y = row_top + 44.0
+            clef_short = {"treble": "Tr", "bass": "Bs", "grand": "Gr", "percussion": "Pc"}.get(eng.clef, "Tr")
+            sc.rounded_rect(cx + 14.0, ctrl_y, 24.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x1E293B))
+            sc.text(cx + 18.0, ctrl_y + 4.0, clef_short, font_size=9.5, mono=True, bold=True, color=C.from_hex(0xCBD5E1))
+
+            micro_btns = [
+                (f"sc_staff_mute:{sid}", "M", 0xDC2626 if is_muted else 0x1E293B, 0xF8FAFC if is_muted else 0x94A3B8, 22.0),
+                (f"sc_staff_solo:{sid}", "S", 0xD97706 if is_solo else 0x1E293B, 0xF8FAFC if is_solo else 0x94A3B8, 22.0),
+                (f"sc_staff_up:{sid}", "↑", 0x1E293B, 0xCBD5E1, 20.0),
+                (f"sc_staff_down:{sid}", "↓", 0x1E293B, 0xCBD5E1, 20.0),
+                (f"sc_staff_open:{sid}", "✎", 0x1E293B, 0x38BDF8, 22.0),
+                (f"sc_staff_del:{sid}", "×", 0x1E293B, 0xF87171, 20.0),
+            ]
+            mbx = cx + 42.0
+            for mrid, mlbl, mbg, mfg, mw_b in micro_btns:
+                sc.rounded_rect(mbx, ctrl_y, mw_b, 20.0, corner_radius=4.0, fill=C.from_hex(mbg), border_width=0.6, border_color=C.from_hex(0x334155))
+                sc.text(mbx + 6.0, ctrl_y + 4.0, mlbl, font_size=10.0, mono=True, bold=True, color=C.from_hex(mfg))
+                sc.hit_region(mrid, mbx, ctrl_y, mw_b, 20.0, capture_drag=False, cursor="pointer")
+                mbx += mw_b + 3.0
+
+            # Right Engraved Staff
+            sout = draw_engraved_staff(
+                sc,
+                C,
+                eng,
+                staff_area_x,
+                row_top,
+                staff_area_w,
+                row_h,
+                left_beat=self.sc_left_beat,
+                px_per_beat=self.sc_px_per_beat,
+                line_gap=line_gap,
+                selected_note_indices=(self.selected_note_indices if is_sel else ()),
+                is_derived=is_der,
+                phrase_id=(pnode.id if pnode else ""),
+                staff_id=sid,
+                show_bar_numbers=(it["idx"] == 0),
+                header_w_override=shared_header_w,
+                accent_hex=(0x64748B if is_muted else 0xF8FAFC),
+            )
+            # Subtle horizontal divider between staves
+            sc.rounded_rect(cx + 4.0, row_bot - 1.0, cw - 8.0 - vscroll_w, 1.0, fill=C.from_hex(0x162033))
+
+            if first_visible_top is None and sout.sub_staves:
+                first_visible_top = sout.sub_staves[0].step_to_y(8)
+            if sout.sub_staves:
+                last_visible_bot = sout.sub_staves[-1].step_to_y(0)
+
+            self._sc_staff_renders.append(
+                {
+                    "staff_id": sid,
+                    "phrase_id": (pnode.id if pnode else ""),
+                    "engraved": eng,
+                    "out": sout,
+                    "top_y": row_top,
+                    "height": row_h,
+                    "editable": bool(pnode and pnode.is_editable),
+                }
+            )
+
+        # Continuous vertical system barlines connecting all visible staves!
+        if len(pre_items) >= 2 and first_visible_top is not None and last_visible_bot is not None:
+            sys_h = max(1.0, last_visible_bot - first_visible_top)
+            # Left system brace bar
+            sc.rounded_rect(staff_area_x + 7.5, first_visible_top, 2.2, sys_h, fill=C.from_hex(0x94A3B8))
+            sc.push_clip(self._sc_shared_measure_x0, sy, self._sc_shared_measure_w, vis_h)
+            for b_i in range(1, total_bars):
+                bx_bar = self._sc_shared_measure_x0 + (b_i * bpb - self.sc_left_beat) * self.sc_px_per_beat
+                if self._sc_shared_measure_x0 <= bx_bar <= self._sc_shared_measure_x0 + self._sc_shared_measure_w:
+                    sc.rounded_rect(bx_bar - 0.5, first_visible_top, 1.0, sys_h, fill=C.from_hex(0x334155))
+            sc.pop_clip()
+
+        sc.pop_clip()
+
+        # Interactive hit region over the multi-stave notation area
+        sc.hit_region(
+            "score_canvas",
+            staff_area_x, sy, staff_area_w, vis_h,
+            capture_drag=True, capture_wheel=True, cursor="pointer",
+        )
+
+        # Horizontal scrollbar (`score_hscroll`)
+        hs_y = sy + sh - SC_HSCROLL_H
+        sc.rounded_rect(self._sc_shared_measure_x0, hs_y, self._sc_shared_measure_w, SC_HSCROLL_H, fill=C.from_hex(0x0A101E))
+        vis_b = max(1.0, self._sc_shared_measure_w / max(8.0, self.sc_px_per_beat))
+        max_l = max(0.0, total_beats - vis_b + 1.0)
+        frac_w = min(1.0, vis_b / max(1.0, total_beats + 1.0))
+        thumb_w = max(32.0, self._sc_shared_measure_w * frac_w)
+        thumb_x = self._sc_shared_measure_x0 + (
+            (self.sc_left_beat / max_l) * max(0.0, self._sc_shared_measure_w - thumb_w) if max_l > 1e-4 else 0.0
+        )
+        sc.rounded_rect(thumb_x, hs_y + 2.0, thumb_w, SC_HSCROLL_H - 4.0, corner_radius=4.0, fill=C.from_hex(0x38BDF8 if max_l > 1e-4 else 0x334155))
+        sc.hit_region("score_hscroll", self._sc_shared_measure_x0, hs_y, self._sc_shared_measure_w, SC_HSCROLL_H, capture_drag=True, capture_wheel=True, cursor="pointer")
+
+        # Vertical scrollbar (`score_vscroll`) when staves overflow
+        if need_vscroll:
+            vs_x = cx + cw - SC_VSCROLL_W
+            sc.rounded_rect(vs_x, sy, SC_VSCROLL_W, vis_h, fill=C.from_hex(0x0A101E))
+            th_v = max(28.0, vis_h * (vis_h / max(1.0, self._sc_content_h)))
+            ty_v = sy + (self.sc_scroll_y / max(1.0, self._sc_max_scroll_y())) * max(0.0, vis_h - th_v)
+            sc.rounded_rect(vs_x + 2.0, ty_v, SC_VSCROLL_W - 4.0, th_v, corner_radius=3.0, fill=C.from_hex(0x38BDF8))
+            sc.hit_region("score_vscroll", vs_x, sy, SC_VSCROLL_W, vis_h, capture_drag=True, capture_wheel=True, cursor="pointer")
+
+        # Footer hint
+        sc.text(
+            cx + 10.0, sy + sh + 6.0,
+            f"Partituuri ({len(staves)} staves · {eff_key} · {sc_ts})  ·  Click staff: Add/Select/Drag note  ·  Right-click: Delete/Menu  ·  Space: Polyphonic Preview",
+            font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+        )
+
+    def _render_phrase_score_body(
+        self,
+        ctx: Any,
+        px: float,
+        py: float,
+        pw: float,
+        ph: float,
+        phrase: Node | None,
+        voice: Node | None,
+        notes: list[dict[str, Any]],
+        length_bars: float,
+        lyrics_text: str,
+    ) -> None:
+        """Render the Sheet Music Notation view inside single-Phrase Editor (`Piano | Steps | Score`, `SPEC-032`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+
+        # Header controls for Score view (Clef, Duration, Dotted, Bars, Zoom)
+        nb.dropdown(
+            "phrase_score_clef_sel", "", SCORE_CLEF_OPTIONS, value=self.phrase_score_clef,
+            rect=(px + pw - 344.0, py + 3.0, 68.0, 22.0),
+        )
+        nb.dropdown(
+            "phrase_score_dur_sel", "", SCORE_DUR_OPTIONS, value=f"{self.score_note_dur}",
+            rect=(px + pw - 272.0, py + 3.0, 52.0, 22.0),
+        )
+        nb.button(
+            "btn_phrase_score_dot", "·",
+            accent=C.from_hex(0x0284C7 if self.score_note_dotted else 0x334155),
+            rect=(px + pw - 216.0, py + 3.0, 22.0, 22.0),
+        )
+        nb.button("btn_pr_bars_dec", "−b", accent=C.from_hex(0x334155), rect=(px + pw - 190.0, py + 3.0, 26.0, 22.0))
+        nb.button("btn_pr_bars_inc", "+b", accent=C.from_hex(0x334155), rect=(px + pw - 160.0, py + 3.0, 26.0, 22.0))
+        nb.button("btn_pr_zoom_out", "−", accent=C.from_hex(0x475569), rect=(px + pw - 128.0, py + 3.0, 34.0, 22.0))
+        nb.button("btn_pr_zoom_in", "+", accent=C.from_hex(0x475569), rect=(px + pw - 90.0, py + 3.0, 34.0, 22.0))
+        sc.text(px + pw - 50.0, py + 7.0, f"{self.pr_px_per_beat:.0f}px", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+
+        ts = self._phrase_time_sig(phrase)
+        key_str = self._get_key()
+        syls = syllabify_text(lyrics_text) if lyrics_text.strip() else None
+        eng = engrave_phrase_to_measures(
+            notes,
+            length_bars=length_bars,
+            time_sig=ts,
+            key=key_str,
+            clef=self.phrase_score_clef,
+            voice_payload=(voice.payload if voice else None),
+            syllables=syls,
+        )
+        self._phrase_score_engraved = eng
+
+        footer_h = 20.0
+        body_y = py + PR_HEADER_H
+        body_h = max(140.0, ph - PR_HEADER_H - PR_HSCROLL_H - footer_h)
+        line_gap = 10.5 if eng.clef != "grand" else 9.0
+        px_beat = max(36.0, self.pr_px_per_beat * 1.15)
+        self._set_pr_left_beat(self.pr_left_beat)
+
+        sout = draw_engraved_staff(
+            sc,
+            C,
+            eng,
+            px + 1.0,
+            body_y,
+            pw - 2.0,
+            body_h,
+            left_beat=self.pr_left_beat,
+            px_per_beat=px_beat,
+            line_gap=line_gap,
+            selected_note_indices=self.selected_note_indices,
+            is_derived=bool(phrase is not None and phrase.is_derived),
+            phrase_id=(phrase.id if phrase else ""),
+            show_bar_numbers=True,
+        )
+        self._phrase_score_out = sout
+
+        sc.hit_region(
+            "phrase_score_canvas",
+            px + 1.0, body_y, pw - 2.0, body_h,
+            capture_drag=True, capture_wheel=True, cursor="pointer",
+        )
+
+        # Horizontal scrollbar (`piano_roll_hscroll`)
+        hs_y = body_y + body_h
+        total_b = max(1.0, eng.total_beats)
+        vis_b = max(1.0, sout.measure_w / max(8.0, px_beat))
+        max_l = max(0.0, total_b - vis_b + 1.0)
+        sc.rounded_rect(sout.measure_x0, hs_y, sout.measure_w, PR_HSCROLL_H, fill=C.from_hex(0x0A101E))
+        frac_w = min(1.0, vis_b / max(1.0, total_b + 1.0))
+        tw = max(30.0, sout.measure_w * frac_w)
+        tx = sout.measure_x0 + ((self.pr_left_beat / max_l) * max(0.0, sout.measure_w - tw) if max_l > 1e-4 else 0.0)
+        sc.rounded_rect(tx, hs_y + 2.0, tw, PR_HSCROLL_H - 4.0, corner_radius=4.0, fill=C.from_hex(0x38BDF8 if max_l > 1e-4 else 0x334155))
+        sc.hit_region("piano_roll_hscroll", sout.measure_x0, hs_y, sout.measure_w, PR_HSCROLL_H, capture_drag=True, capture_wheel=True, cursor="pointer")
+
+        # Footer hint
+        sc.text(
+            px + 10.0, hs_y + PR_HSCROLL_H + 3.0,
+            self._trunc(
+                f"Score ({eng.clef} · {key_str} · {ts})  ·  Click: Add/Select  ·  Drag: Move  ·  R-Click: Delete",
+                pw - 20.0, 9.5, mono=True,
+            ),
+            font_size=9.5, mono=True, color=C.from_hex(0x64748B),
+        )
 
     def _render_step_sequencer_body(
         self,
@@ -8800,32 +10276,39 @@ class GessoStudioApp:
         report = align_lyrics_to_notes(lyrics_text, notes)
         derived_mark = " · ƒ DERIVED" if (phrase is not None and phrase.is_derived) else ""
 
-        # View Mode Toggle: Piano Roll | Step Sequencer (`SPEC-022`) + Meter Selector (`WRK-027`)
+        # View Mode Toggle: Piano Roll | Step Sequencer | Sheet Music (`SPEC-022` / `SPEC-032`) + Meter Selector (`WRK-027`)
         nb.segmented_tabs(
             "phrase_view_tabs",
-            [("piano", "Piano"), ("steps", "Steps")],
+            [("piano", "Piano"), ("steps", "Steps"), ("score", "Score")],
             value=self.phrase_view_mode,
-            rect=(px + 6.0, py + 3.0, 108.0, 22.0),
+            rect=(px + 6.0, py + 3.0, 156.0, 22.0),
         )
         pr_ts = self._phrase_time_sig(phrase)
         pr_m_opts = [(ts, ts) for ts in TIME_SIG_PRESETS]
         if pr_ts not in TIME_SIG_PRESETS:
             pr_m_opts.insert(0, (pr_ts, pr_ts))
-        nb.dropdown("phrase_meter_sel", "", pr_m_opts, value=pr_ts, rect=(px + 118.0, py + 3.0, 56.0, 22.0))
+        nb.dropdown("phrase_meter_sel", "", pr_m_opts, value=pr_ts, rect=(px + 166.0, py + 3.0, 56.0, 22.0))
 
         if self.phrase_view_mode == "steps":
             sc.text(
-                px + 180, py + 7,
-                self._trunc(f"{len(notes)}n · {length_bars:.0f}b{derived_mark}", max(70.0, pw - 504.0), 10.5),
+                px + 228, py + 7,
+                self._trunc(f"{len(notes)}n · {length_bars:.0f}b{derived_mark}", max(60.0, pw - 552.0), 10.5),
                 font_size=10.5, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
             )
             self._render_step_sequencer_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars)
+        elif self.phrase_view_mode == "score":
+            sc.text(
+                px + 228, py + 7,
+                self._trunc(f"{len(notes)}n · {length_bars:.0f}b{derived_mark}", max(60.0, pw - 578.0), 10.5),
+                font_size=10.5, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
+            )
+            self._render_phrase_score_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars, lyrics_text)
         else:
             sc.text(
-                px + 180, py + 7,
+                px + 228, py + 7,
                 self._trunc(
                     f"{midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)} · {len(notes)}n · {length_bars:.0f}b{derived_mark}",
-                    max(80.0, pw - 464.0), 10.5,
+                    max(70.0, pw - 512.0), 10.5,
                 ),
                 font_size=10.5, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
             )
@@ -9099,7 +10582,7 @@ class GessoStudioApp:
         else:
             nodes = [
                 n for n in g.nodes()
-                if self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "voice", "realization", "track", "mix_board")
+                if self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "score", "voice", "realization", "track", "mix_board")
             ]
             scope_hint = f"Full Project Graph ({len(nodes)} nodes)"
         sc.text(722, 63, scope_hint[:52], font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))

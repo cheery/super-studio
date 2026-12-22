@@ -56,6 +56,17 @@ class RecomputeReport:
 
 
 @dataclass(frozen=True)
+class ScoreToTrackResult:
+    """Result of rendering a multi-stave `score` node into a multi-lane `track` (`SPEC-032`)."""
+
+    track_node: Node
+    realization_ids: tuple[str, ...]
+    rendered_count: int
+    reused_count: int
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class PreparedAsyncJob:
     """Immutable lock-free compute job snapshotted from `ProvenanceGraph` (`SPEC-023`)."""
 
@@ -2340,6 +2351,17 @@ class StudioRunner:
             graph.recompute_stale(node_id, payload)
             return True, ()
 
+        if orig.command == "score.to_track":
+            sc_id = orig.inputs["score"][0]
+            seed = int(orig.params.get("seed", 42))
+            eng_ov = str(orig.params.get("engine_override", "")).strip() or None
+            t_name = str(node.name or node.payload.get("name", ""))
+            t_payload, _reals, _rc, _uc, warns = self._build_score_track_payload(
+                graph, sc_id, seed=seed, track_name=t_name, engine_override=eng_ov
+            )
+            graph.recompute_stale(node_id, t_payload)
+            return True, warns
+
         if orig.command.startswith("audio.render."):
             engine_id = orig.command[len("audio.render.") :]
             engine = self.get_engine(engine_id)
@@ -2426,6 +2448,215 @@ class StudioRunner:
                 refreshed.append(nid)
                 warnings.extend(warns)
         return RecomputeReport(refreshed_ids=tuple(refreshed), warnings=tuple(warnings))
+
+    def _resolve_mixer_channel_key(
+        self,
+        graph: ProvenanceGraph,
+        explicit_channel: str,
+        st_label: str,
+        voice: Node,
+    ) -> str:
+        """Pick explicit staff channel, or auto-match an existing `#project.master` channel before slug fallback."""
+        ch = (explicit_channel or "").strip()
+        if ch:
+            return ch
+        # Gather active Mixer board channels so default Piano/Vocal/Bass/Drums staves route into real faders & FX!
+        board = graph.resolve_tag("project.master")
+        if board is None:
+            bds = graph.nodes(kind="mix_board")
+            board = bds[0] if bds else None
+        board_keys: list[str] = []
+        if board is not None and board.kind == "mix_board":
+            for cid in board.payload.get("channel_ids") or ():
+                scid = str(cid)
+                if scid in graph and graph.get(scid).kind == "mix_channel":
+                    ck = str(graph.get(scid).payload.get("channel_key") or "").strip().lower()
+                    if ck:
+                        board_keys.append(ck)
+        if board_keys:
+            role = str(voice.payload.get("role", "instrument")).strip().lower()
+            v_disp = self._node_disp(voice).lower()
+            l_low = st_label.lower()
+            inst = str((voice.payload.get("default_params") or {}).get("instrument", "")).lower()
+            candidates = [self._norm_ch_key(st_label), self._norm_ch_key(v_disp), self._norm_ch_key(inst)]
+            for cand in candidates:
+                if cand and cand in board_keys:
+                    return cand
+            # Substring token match (e.g. `piano` in `Grand Piano (Stem Synth)` or `vocal` in `Finnish Vocal`)
+            haystack = f"{l_low} {v_disp} {inst} {role}"
+            for bk in board_keys:
+                if bk != "room" and len(bk) >= 3 and bk in haystack:
+                    return bk
+        return self._norm_ch_key(st_label)
+
+    def _build_score_track_payload(
+        self,
+        graph: ProvenanceGraph,
+        score_id: str,
+        *,
+        seed: int = 42,
+        track_name: str = "",
+        engine_override: str | None = None,
+    ) -> tuple[dict[str, Any], tuple[str, ...], int, int, tuple[str, ...]]:
+        """Render active staves of `score_id` and assemble canonical `track` payload (`SPEC-032`)."""
+        score = graph.get(score_id)
+        if score.kind != "score":
+            raise TypeError(f"Expected `score` node, got `{score.kind}` ({score_id})")
+        staves = list(score.payload.get("staves") or [])
+        if not staves:
+            raise ValueError(f"Score `{self._node_disp(score)}` has no staves to render.")
+
+        any_solo = any(bool(s.get("solo")) for s in staves)
+        active_staves = [
+            s for s in staves
+            if (bool(s.get("solo")) if any_solo else not bool(s.get("mute")))
+        ]
+        if not active_staves:
+            raise ValueError(f"Score `{self._node_disp(score)}` has no audible (unmuted) staves.")
+
+        fallback_voices = list(graph.nodes(kind="voice"))
+        lanes: list[dict[str, Any]] = []
+        clips: list[dict[str, Any]] = []
+        real_ids: list[str] = []
+        warnings: list[str] = []
+        rendered_count = 0
+        reused_count = 0
+        max_bars = float(Decimal(str(score.payload.get("length_bars", 4))))
+
+        for idx, st in enumerate(active_staves):
+            pid = str(st.get("phrase_id", "")).strip()
+            if not pid or pid not in graph:
+                warnings.append(f"Staff `{st.get('staff_id', idx + 1)}` skipped: missing phrase `{pid}`.")
+                continue
+            phrase = graph.get(pid)
+            if phrase.kind != "phrase":
+                warnings.append(f"Staff `{st.get('staff_id', idx + 1)}` skipped: `{pid}` is `{phrase.kind}`, not `phrase`.")
+                continue
+            max_bars = max(max_bars, float(Decimal(str(phrase.payload.get("length_bars", 4)))))
+
+            vid = str(st.get("voice_id", "")).strip()
+            voice = graph.get(vid) if (vid and vid in graph and graph.get(vid).kind == "voice") else (fallback_voices[0] if fallback_voices else None)
+            if voice is None:
+                warnings.append(f"Staff `{st.get('staff_id', idx + 1)}` skipped: no voice available.")
+                continue
+
+            eng = engine_override
+            if not eng:
+                v_eng = str(voice.payload.get("engine_id", "guide_synth")).strip()
+                eng = v_eng if v_eng in self._engines else "guide_synth"
+            # Vocal voice with empty lyrics gracefully falls back to guide_synth so instrumental/sketch scores never abort
+            lyrics_txt = self._extract_canonical_lyrics(graph, phrase, None)
+            if str(voice.payload.get("role", "instrument")) == "vocal" and not lyrics_txt and eng != "guide_synth":
+                warnings.append(f"Staff `{st.get('staff_id', idx + 1)}` has no lyrics; rendered via guide_synth.")
+                eng = "guide_synth"
+
+            ex = self.render_realization(
+                graph,
+                phrase_id=phrase.id,
+                voice_id=voice.id,
+                seed=int(seed),
+                engine_id=eng,
+            )
+            real_ids.append(ex.node.id)
+            warnings.extend(ex.warnings)
+            if ex.cache_hit:
+                reused_count += 1
+            else:
+                rendered_count += 1
+
+            st_label = str(st.get("label") or "").strip() or f"{self._node_disp(voice)} ({self._node_disp(phrase)})"
+            ch_key = self._resolve_mixer_channel_key(graph, str(st.get("channel") or ""), st_label, voice)
+            lid = f"lane_{idx + 1}"
+            lanes.append({"lane_id": lid, "label": st_label, "default_channel": ch_key})
+            clips.append(
+                {
+                    "clip_id": f"clip_{idx + 1}",
+                    "source_node_id": ex.node.id,
+                    "lane_id": lid,
+                    "channel": ch_key,
+                    "start_beat": Decimal("0"),
+                    "gain_db": Decimal("0"),
+                    "trim_start_sec": Decimal("0"),
+                    "label": st_label,
+                }
+            )
+
+        if not clips:
+            raise ValueError(f"Score `{self._node_disp(score)}` produced no renderable clips.")
+
+        t_name = (track_name or "").strip() or f"{self._node_disp(score)} (Track)"
+        t_payload: dict[str, Any] = {
+            "name": t_name,
+            "length_bars": Decimal(str(int(round(max_bars)) if float(max_bars).is_integer() else round(max_bars, 4))),
+            "lanes": lanes,
+            "clips": clips,
+        }
+        ts = str(score.payload.get("time_sig") or "").strip()
+        if ts and ts != "4/4":
+            t_payload["time_sig"] = ts
+        return t_payload, tuple(real_ids), rendered_count, reused_count, tuple(warnings)
+
+    def render_score_to_track(
+        self,
+        graph: ProvenanceGraph,
+        score_id: str,
+        *,
+        seed: int = 42,
+        track_name: str = "",
+        engine_override: str | None = None,
+        track_id: str | None = None,
+    ) -> ScoreToTrackResult:
+        """Derive (or refresh) a provenance-linked multi-lane `track` node from a `score` node."""
+        t_payload, real_ids, rendered_count, reused_count, warnings = self._build_score_track_payload(
+            graph,
+            score_id,
+            seed=seed,
+            track_name=track_name,
+            engine_override=engine_override,
+        )
+        t_name = str(t_payload["name"])
+        params = {"seed": int(seed), "engine_override": str(engine_override or "")}
+
+        if track_id and track_id in graph and graph.get(track_id).kind == "track" and graph.get(track_id).is_editable:
+            track_node = graph.update_node(track_id, t_payload)
+        else:
+            # Reuse existing derived Track for this `(score, seed, engine_override)` if present (refreshing if stale!)
+            existing_id: str | None = None
+            for cand in graph.nodes(kind="track"):
+                orig = cand.origin
+                if (
+                    isinstance(orig, Derivation)
+                    and orig.command == "score.to_track"
+                    and orig.inputs.get("score") == (score_id,)
+                    and int(orig.params.get("seed", 42)) == int(seed)
+                    and str(orig.params.get("engine_override", "")) == str(engine_override or "")
+                ):
+                    existing_id = cand.id
+                    break
+            if existing_id is not None:
+                if graph.is_stale(existing_id) or graph.get(existing_id).payload != graph.registry.validate_and_normalize("track", t_payload):
+                    track_node = graph.recompute_stale(existing_id, t_payload)
+                else:
+                    track_node = graph.get(existing_id)
+            else:
+                track_node = graph.derive(
+                    "score.to_track",
+                    inputs={"score": score_id},
+                    kind="track",
+                    payload=t_payload,
+                    params=params,
+                    name=t_name,
+                    label=t_name,
+                    metadata={"source_score_id": score_id},
+                )
+
+        return ScoreToTrackResult(
+            track_node=track_node,
+            realization_ids=real_ids,
+            rendered_count=rendered_count,
+            reused_count=reused_count,
+            warnings=warnings,
+        )
 
     @staticmethod
     def compute_in_use_ids(graph: ProvenanceGraph) -> set[str]:

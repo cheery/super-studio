@@ -1525,6 +1525,28 @@ class StudioApp:
                 "state": self.get_state(),
             }
 
+    def command_score_to_track(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Render all active staves of a `score` node into a multi-lane `track` (`SPEC-032`)."""
+        with self._lock:
+            score_id = str(body["score_id"])
+            res = self.runner.render_score_to_track(
+                self.graph,
+                score_id,
+                seed=int(body.get("seed", 42)),
+                track_name=str(body.get("track_name", "")),
+                engine_override=(str(body["engine_id"]) if body.get("engine_id") else None),
+                track_id=(str(body["track_id"]) if body.get("track_id") else None),
+            )
+            self._save()
+            return {
+                "track": self._serialize_node(res.track_node),
+                "track_id": res.track_node.id,
+                "realization_ids": list(res.realization_ids),
+                "rendered_count": res.rendered_count,
+                "reused_count": res.reused_count,
+                "warnings": list(res.warnings),
+            }
+
     def command_bounce_track(self, body: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             track_id = str(body["track_id"])

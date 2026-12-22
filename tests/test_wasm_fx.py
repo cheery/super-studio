@@ -1,0 +1,216 @@
+"""Tests for `WRK-037` / `SPEC-033`: Portable Gestate WASM Audio FX Cartridges."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+from core import PayloadValidationError, ProvenanceGraph
+from engine.mixer_dsp import estimate_fx_added_tail_sec, process_fx_chain
+from engine.wasm_cartridge import UnsafeWasmImportError, WasmCartridgeError
+from engine.wasm_fx import (
+    FX_CARTRIDGE_FORMAT_VERSION,
+    WASM_FX_ABI_GESTATE_V1,
+    discover_fx_cartridges,
+    import_sswasmfx_archive,
+    load_fx_cartridge,
+    process_wasm_fx,
+)
+from ui.commands import CommandBus
+from ui.server import StudioApp
+
+
+def _build_malicious_wasm_bytes() -> bytes:
+    """Minimal valid WASM module importing disallowed `wasi_snapshot_preview1.fd_write`."""
+    def _str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return bytes([len(b)]) + b
+
+    # Type section: 1 func type `() -> ()`
+    type_sec = bytes([1, 0x60, 0, 0])
+    # Import section: 1 import `wasi_snapshot_preview1.fd_write` func type 0
+    imp_sec = bytes([1]) + _str("wasi_snapshot_preview1") + _str("fd_write") + bytes([0x00, 0x00])
+    return (
+        b"\x00asm\x01\x00\x00\x00"
+        + bytes([1, len(type_sec)]) + type_sec
+        + bytes([2, len(imp_sec)]) + imp_sec
+    )
+
+
+def test_wasm_fx_security_sandbox_and_core_validation(tmp_path: Path) -> None:
+    """SPEC-033 NEG Examples: reject unsafe WASI imports, SHA mismatch, and empty `cartridge_id` in `core/`."""
+    # 1. Core `fx_chain` rejects empty `cartridge_id` on `wasm_fx`
+    g = ProvenanceGraph()
+    with pytest.raises(PayloadValidationError):
+        g.create_node("fx_chain", {"modules": [{"type": "wasm_fx", "cartridge_id": ""}]})
+
+    # Valid `wasm_fx` normalizes cleanly in pure `core/`
+    fx_n = g.create_node(
+        "fx_chain",
+        {"modules": [{"type": "wasm_fx", "cartridge_id": "gestate_shimmer_reverb_v1", "knobs": {"wet": 0.4}}]},
+        name="Shimmer Chain",
+    )
+    assert fx_n.payload["modules"][0]["type"] == "wasm_fx"
+    assert fx_n.payload["modules"][0]["cartridge_id"] == "gestate_shimmer_reverb_v1"
+
+    # 2. Malicious WASM binary importing WASI `fd_write` is rejected BEFORE instantiation
+    bad_dir = tmp_path / "bad_fx"
+    bad_dir.mkdir()
+    bad_wasm = _build_malicious_wasm_bytes()
+    (bad_dir / "fx.wasm").write_bytes(bad_wasm)
+    manifest = {
+        "format": FX_CARTRIDGE_FORMAT_VERSION,
+        "id": "evil_fx_v1",
+        "name": "Evil FX",
+        "wasm": {
+            "file": "fx.wasm",
+            "sha256": hashlib.sha256(bad_wasm).hexdigest(),
+            "abi": WASM_FX_ABI_GESTATE_V1,
+            "sample_rate": 48000,
+            "in_channels": 2,
+            "out_channels": 2,
+            "in_l_slot": 0,
+            "in_r_slot": 1,
+            "state_bytes": 64,
+            "slot_count": 2,
+            "slot_types": ["Float", "Float"],
+        },
+        "knobs": [],
+    }
+    (bad_dir / "cartridge.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(UnsafeWasmImportError):
+        load_fx_cartridge(bad_dir)
+
+    # 3. Tampered SHA-256 rejected
+    manifest["wasm"]["sha256"] = "0" * 64
+    (bad_dir / "cartridge.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(WasmCartridgeError):
+        load_fx_cartridge(bad_dir)
+
+
+def test_all_4_starter_wasm_fx_cartridges_process_audio_and_tails(tmp_path: Path) -> None:
+    """SPEC-033 POS Example 1: all 4 compiled starter cartridges run cleanly through `mixer_dsp.process_fx_chain`."""
+    carts = discover_fx_cartridges()
+    ids = {c.id for c in carts}
+    expected = {
+        "gestate_shimmer_reverb_v1",
+        "gestate_spring_tank_v1",
+        "gestate_tape_chorus_v1",
+        "gestate_resonator_sat_v1",
+    }
+    assert expected.issubset(ids), f"Missing starter FX cartridges: {expected - ids}"
+
+    sr = 48000
+    t = np.arange(sr, dtype=np.float32) / sr  # 1.0s stereo pluck burst
+    env = np.exp(-t * 6.0) * (t < 0.45)
+    mono = (0.35 * np.sin(2.0 * np.pi * 220.0 * t) + 0.25 * np.sin(2.0 * np.pi * 330.0 * t)) * env
+    dry = np.stack([mono, mono * 0.9], axis=1).astype(np.float32)
+
+    for cid in sorted(expected):
+        mods = [{"type": "wasm_fx", "enabled": True, "cartridge_id": cid, "knobs": {"wet": 0.5}}]
+        est_tail = estimate_fx_added_tail_sec(mods)
+        assert est_tail > 0.0
+        out, added_tail = process_fx_chain(dry, sr, mods, extend_tail=True)
+        assert added_tail == pytest.approx(est_tail)
+        assert out.ndim == 2 and out.shape[1] == 2
+        assert len(out) > len(dry)
+        assert np.all(np.isfinite(out))
+        diff_rms = float(np.sqrt(np.mean((out[: len(dry)] - dry) ** 2)))
+        assert diff_rms > 1e-3, f"{cid} had negligible wet effect (diff_rms={diff_rms})"
+
+        # Verify `wet=0.0` passes dry audio through cleanly!
+        out_dry, _, metrics = process_wasm_fx(dry, sr, cid, knobs={"wet": 0.0}, extend_tail=False)
+        assert metrics["wasm_nonfinite_samples"] == 0
+        dry_err = float(np.max(np.abs(out_dry - dry)))
+        assert dry_err < 1e-3, f"{cid} wet=0.0 diverged from dry (max_err={dry_err})"
+
+    # Verify `.sswasmfx.zip` import round-trip into an isolated directory
+    zip_cand = Path(__file__).resolve().parent.parent / "models" / "wasm_fx" / "gestate_shimmer_reverb_v1.sswasmfx.zip"
+    assert zip_cand.is_file()
+    imported = import_sswasmfx_archive(zip_cand, dest_root=tmp_path / "imported_fx")
+    assert imported.id == "gestate_shimmer_reverb_v1"
+    assert imported.wasm_path.is_file()
+
+
+def _import_gesso():
+    gesso_py = Path.home() / "gesso" / "python"
+    if gesso_py.is_dir() and str(gesso_py) not in sys.path:
+        sys.path.insert(0, str(gesso_py))
+    return pytest.importorskip("gesso")
+
+
+def test_commandbus_and_gesso_mixer_wasm_fx_rack_ui(tmp_path: Path) -> None:
+    """SPEC-033 UI & CommandBus: add WASM FX cartridges, tweak dynamic knobs, swap cartridge, Undo/Redo & golden PNG."""
+    app = StudioApp(tmp_path / "fx_cmd_proj")
+    bus = CommandBus(app)
+    fx_chains = app.graph.nodes(kind="fx_chain")
+    assert len(fx_chains) >= 1
+    fid = fx_chains[0].id
+    n0 = len(app.graph.get(fid).payload["modules"])
+
+    r_add = bus.execute(f"fx.add_module {fid} type=wasm_fx cartridge=gestate_shimmer_reverb_v1")
+    assert r_add.ok
+    mods = app.graph.get(fid).payload["modules"]
+    assert len(mods) == n0 + 1
+    assert mods[-1]["type"] == "wasm_fx"
+    assert mods[-1]["cartridge_id"] == "gestate_shimmer_reverb_v1"
+
+    # Tweak dynamic knob & verify clamp + Undo/Redo
+    r_set = bus.execute(f"fx.set_param {fid} idx={n0} key=knob.shimmer value=0.85")
+    assert r_set.ok
+    assert float(app.graph.get(fid).payload["modules"][n0]["knobs"]["shimmer"]) == pytest.approx(0.85)
+
+    # Swap cartridge in-place -> resets knobs to new cartridge defaults
+    r_sw = bus.execute(f"fx.set_param {fid} idx={n0} key=cartridge_id value=gestate_spring_tank_v1")
+    assert r_sw.ok
+    mod_sw = app.graph.get(fid).payload["modules"][n0]
+    assert mod_sw["cartridge_id"] == "gestate_spring_tank_v1"
+    assert "boing" in mod_sw["knobs"]
+
+    assert bus.execute("history.undo").ok
+    assert app.graph.get(fid).payload["modules"][n0]["cartridge_id"] == "gestate_shimmer_reverb_v1"
+
+    # Gesso HeadlessSession Mixer FX Rack visual & interactive test
+    gesso = _import_gesso()
+    from ui.gesso_app import GessoStudioApp
+
+    studio = GessoStudioApp(tmp_path / "gesso_wasm_fx_proj", enable_audio=True, start_audio_device=False)
+    try:
+        bd = studio._active_mix_board()
+        assert bd is not None
+        assert studio.run_command(f"view.focus {bd.id} open_editor=true").ok
+        # Select first channel (`ch_piano`) and add Shimmer Hall + Tape Chorus to its FX Rack!
+        ch0_id = str(bd.payload["channel_ids"][0])
+        studio.selected_mixer_channel_id = ch0_id
+        ch0 = studio.controller.graph.get(ch0_id)
+        fx0_id = str(ch0.payload["fx_chain_node_id"])
+        assert studio.run_command(f"fx.add_module {fx0_id} type=wasm_fx:gestate_shimmer_reverb_v1").ok
+        assert studio.run_command(f"fx.add_module {fx0_id} type=wasm_fx:gestate_tape_chorus_v1").ok
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 780, software=True) as ui:
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert "fx_add_sel" in wmap
+            assert "btn_fx_add" in wmap
+            # Click `+` button on Shimmer Hall's first dynamic knob (`wet`)!
+            mods_now = studio.controller.graph.get(fx0_id).payload["modules"]
+            shim_idx = next(i for i, m in enumerate(mods_now) if m.get("cartridge_id") == "gestate_shimmer_reverb_v1")
+            old_wet = float(mods_now[shim_idx]["knobs"]["wet"])
+            inc_id = f"btn_fx_inc_{shim_idx}_0"
+            assert inc_id in wmap
+            assert f"fx_wasm_cart_{shim_idx}" in wmap
+            w_rect = wmap[inc_id]["rect"]
+            ui.click(w_rect[0] + w_rect[2] * 0.5, w_rect[1] + w_rect[3] * 0.5)
+            ui.apply(studio.notebook.build_update_messages())
+            new_wet = float(studio.controller.graph.get(fx0_id).payload["modules"][shim_idx]["knobs"]["wet"])
+            assert new_wet > old_wet
+
+            Path("/tmp/mixer_wasm_fx_rack.png").write_bytes(ui.render_png())
+            assert Path("/tmp/mixer_wasm_fx_rack.png").stat().st_size > 10_000
+    finally:
+        studio.close()

@@ -87,7 +87,155 @@ function writeStereoWavPcm16(outputPath, stereoInterleaved, sampleRate) {
   fs.writeFileSync(outputPath, Buffer.concat([header, payload]));
 }
 
+function executeAudioFxJob(job) {
+  const t0 = performance.now();
+  const wasmPath = String(job.wasm_path);
+  const inputPcmPath = String(job.input_pcm_path);
+  const outputPcmPath = String(job.output_pcm_path);
+  const sampleRate = Math.max(8000, Number(job.sample_rate || 48000) | 0);
+  const inChannels = Number(job.in_channels || 2) === 1 ? 1 : 2;
+  const outChannels = Number(job.out_channels || 2) === 2 ? 2 : 1;
+  const inLSlot = Number(job.in_l_slot ?? 0) | 0;
+  const inRSlot = Number(job.in_r_slot ?? (inChannels === 2 ? 1 : -1)) | 0;
+  const stateBytes = Math.max(0, Number(job.state_bytes || 4096) | 0);
+  const slotCount = Math.max(1, Number(job.slot_count || 1) | 0);
+  const slotTypes = Array.isArray(job.slot_types) ? job.slot_types : new Array(slotCount).fill("Float");
+  const tailFrames = Math.max(0, Number(job.tail_frames || 0) | 0);
+
+  const rawIn = fs.readFileSync(inputPcmPath);
+  const inAligned = Buffer.allocUnsafe(rawIn.byteLength);
+  rawIn.copy(inAligned);
+  const inStereo = new Float32Array(inAligned.buffer, inAligned.byteOffset, inAligned.byteLength / 4);
+  const inFrames = Math.floor(inStereo.length / 2);
+  const totalFrames = inFrames + tailFrames;
+  if (totalFrames > MAX_TOTAL_FRAMES) {
+    throw new Error(`audio_fx total_frames=${totalFrames} exceeds 3-minute safety cap (${MAX_TOTAL_FRAMES})`);
+  }
+
+  const { mod, warmHit } = loadCompiledModule(wasmPath);
+  const inst = new WebAssembly.Instance(mod, { env: HOST_MATH });
+  const ex = inst.exports;
+  if (typeof ex.render_block !== "function" || !ex.memory) {
+    throw new Error("WASM FX module must export `render_block` and `memory`");
+  }
+
+  const heapBase =
+    ex.__heap_base !== undefined
+      ? typeof ex.__heap_base === "number"
+        ? ex.__heap_base
+        : Number(ex.__heap_base.value)
+      : 65536;
+
+  const statePtr = (heapBase + 7) & ~7;
+  const outPtr = (statePtr + stateBytes + 7) & ~7;
+  const slotsPtr = (outPtr + 8 * outChannels + 7) & ~7;
+  const needBytes = slotsPtr + 8 * slotCount + 32;
+
+  if (needBytes > MAX_MEMORY_BYTES) {
+    throw new Error(`WASM FX required memory (${needBytes} B) exceeds 32 MB safety cap`);
+  }
+  while (ex.memory.buffer.byteLength < needBytes) {
+    const nextBytes = ex.memory.buffer.byteLength + 65536;
+    if (nextBytes > MAX_MEMORY_BYTES) {
+      throw new Error("WASM FX memory growth exceeded 32 MB safety cap");
+    }
+    ex.memory.grow(1);
+  }
+
+  new Uint8Array(ex.memory.buffer, statePtr, stateBytes).fill(0);
+  new Uint8Array(ex.memory.buffer, slotsPtr, 8 * slotCount).fill(0);
+
+  const f64 = new Float64Array(ex.memory.buffer);
+  const i64 = new BigInt64Array(ex.memory.buffer);
+  const base = slotsPtr >> 3;
+  const initSlots = Array.isArray(job.init_slots) ? job.init_slots : [];
+  for (let s = 0; s < Math.min(slotCount, initSlots.length); s++) {
+    writeSlot(f64, i64, base, s, initSlots[s], slotTypes[s] || "Float");
+  }
+
+  const outBase = outPtr >> 3;
+  const outStereo = new Float32Array(totalFrames * 2);
+  const renderBlock = ex.render_block;
+  const ONE = 1n;
+  const slotL = base + inLSlot;
+  const slotR = base + inRSlot;
+  const hasStereoIn = inChannels === 2 && inRSlot >= 0 && inRSlot < slotCount;
+
+  let nonFiniteCount = 0;
+  let peakAbs = 0.0;
+
+  for (let i = 0; i < totalFrames; i++) {
+    let inL = 0.0;
+    let inR = 0.0;
+    if (i < inFrames) {
+      const i2 = i * 2;
+      inL = inStereo[i2];
+      inR = inStereo[i2 + 1];
+    }
+    if (hasStereoIn) {
+      f64[slotL] = inL;
+      f64[slotR] = inR;
+    } else {
+      f64[slotL] = 0.5 * (inL + inR);
+    }
+
+    renderBlock(statePtr, outPtr, ONE, slotsPtr);
+
+    let l = f64[outBase];
+    let r = outChannels === 2 ? f64[outBase + 1] : l;
+    if (!Number.isFinite(l)) {
+      l = 0.0;
+      nonFiniteCount++;
+    } else if (l > CLAMP_LIMIT || l < -CLAMP_LIMIT) {
+      l = Math.max(-CLAMP_LIMIT, Math.min(CLAMP_LIMIT, l));
+      nonFiniteCount++;
+    }
+    if (!Number.isFinite(r)) {
+      r = 0.0;
+      nonFiniteCount++;
+    } else if (r > CLAMP_LIMIT || r < -CLAMP_LIMIT) {
+      r = Math.max(-CLAMP_LIMIT, Math.min(CLAMP_LIMIT, r));
+      nonFiniteCount++;
+    }
+    const a = Math.max(Math.abs(l), Math.abs(r));
+    if (a > peakAbs) peakAbs = a;
+    const o2 = i * 2;
+    outStereo[o2] = l;
+    outStereo[o2 + 1] = r;
+  }
+
+  // Gentle 10 ms tail fade-out if tail was appended
+  if (tailFrames > 0) {
+    const fadeN = Math.min(Math.round(0.010 * sampleRate), Math.floor(totalFrames / 4));
+    if (fadeN > 1) {
+      for (let i = 0; i < fadeN; i++) {
+        const g = (fadeN - 1 - i) / (fadeN - 1);
+        const o2 = (totalFrames - fadeN + i) * 2;
+        outStereo[o2] *= g;
+        outStereo[o2 + 1] *= g;
+      }
+    }
+  }
+
+  fs.writeFileSync(outputPcmPath, Buffer.from(outStereo.buffer, outStereo.byteOffset, outStereo.byteLength));
+  const renderMs = performance.now() - t0;
+  return {
+    ok: true,
+    output_pcm_path: outputPcmPath,
+    sample_rate: sampleRate,
+    in_frames: inFrames,
+    total_frames: totalFrames,
+    peak_abs: Number(peakAbs.toFixed(5)),
+    wasm_nonfinite_samples: nonFiniteCount,
+    render_ms: Number(renderMs.toFixed(2)),
+    warm_hit: warmHit,
+  };
+}
+
 function executeJob(job) {
+  if (job && String(job.mode || "") === "audio_fx") {
+    return executeAudioFxJob(job);
+  }
   const t0 = performance.now();
   const wasmPath = String(job.wasm_path);
   const outputPath = String(job.output_path);

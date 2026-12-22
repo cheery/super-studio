@@ -1,0 +1,106 @@
+# @id: gestate_spring_tank_v1
+# @name: Spring Tank
+# @category: reverb
+# @tail_sec: 1.8
+# @knob.wet: label=Wet, default=0.35, min=0.0, max=1.0, step=0.05
+# @knob.dwell: label=Dwell, default=0.58, min=0.1, max=0.92, step=0.05
+# @knob.boing: label=Boing, default=0.55, min=0.0, max=1.0, step=0.05
+# @knob.tone: label=Tone, default=0.55, min=0.0, max=1.0, step=0.05
+# Vintage surf/guitar physical spring tank: dispersive chirp allpass cascade + twin damped coils + tube drive.
+
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.35 ::: mkSig (wait wetChan)
+
+dwellChan : Chan Float
+dwellChan = chan
+dwell : Sig Float
+dwell = 0.58 ::: mkSig (wait dwellChan)
+
+boingChan : Chan Float
+boingChan = chan
+boing : Sig Float
+boing = 0.55 ::: mkSig (wait boingChan)
+
+toneChan : Chan Float
+toneChan = chan
+tone : Sig Float
+tone = 0.55 ::: mkSig (wait toneChan)
+
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = !unit wet
+
+dwAmt : Sig Float
+dwAmt = !unit dwell
+
+bgAmt : Sig Float
+bgAmt = !unit boing
+
+tnAmt : Sig Float
+tnAmt = !unit tone
+
+# Warm tube driver into the spring transducer
+monoIn : Sig Float
+monoIn = 0.5 * (inL + inR)
+
+driven : Sig Float
+driven = map (x => softClip (x * 1.45)) (highpassSvf 220.0 0.16 monoIn)
+
+# 4-stage short allpass dispersion chain creates the signature spring chirp ("boing")
+chirp1 : Sig Float
+chirp1 = allpass 0.00067 0.78 (allpass 0.00053 0.78 driven)
+
+chirp2 : Sig Float
+chirp2 = allpass 0.00109 0.76 (allpass 0.00089 0.76 chirp1)
+
+springExc : Sig Float
+springExc = (1.0 - bgAmt) * driven + bgAmt * chirp2
+
+# Twin vintage spring coils (slightly different lengths for lively stereo bounce)
+coilAL : Sig Float
+coilAL = 0.55 * damped 0.0331 0.80 0.34 springExc + 0.45 * damped 0.0419 0.82 0.38 springExc
+
+coilAR : Sig Float
+coilAR = 0.55 * damped 0.0359 0.80 0.34 springExc + 0.45 * damped 0.0443 0.82 0.38 springExc
+
+coilBL : Sig Float
+coilBL = 0.55 * damped 0.0331 0.935 0.24 springExc + 0.45 * damped 0.0419 0.942 0.28 springExc
+
+coilBR : Sig Float
+coilBR = 0.55 * damped 0.0359 0.935 0.24 springExc + 0.45 * damped 0.0443 0.942 0.28 springExc
+
+rawL : Sig Float
+rawL = dcBlock ((1.0 - dwAmt) * coilAL + dwAmt * coilBL)
+
+rawR : Sig Float
+rawR = dcBlock ((1.0 - dwAmt) * coilAR + dwAmt * coilBR)
+
+# Classic band-limited spring pickup coloration
+wetL : Sig Float
+wetL = lowpassSvf (1400.0 + 5200.0 * tnAmt) 0.22 (highpassSvf 260.0 0.14 rawL)
+
+wetR : Sig Float
+wetR = lowpassSvf (1400.0 + 5200.0 * tnAmt) 0.22 (highpassSvf 260.0 0.14 rawR)
+
+outL : Sig Float
+outL = (1.0 - 0.30 * wMix) * inL + 1.15 * wMix * wetL
+
+outR : Sig Float
+outR = (1.0 - 0.30 * wMix) * inR + 1.15 * wMix * wetR
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

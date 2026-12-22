@@ -18,10 +18,12 @@ import numpy as np
 
 from core import (
     NOTE_SHELL_SPECS,
+    VALID_CLEFS,
     apply_note_shell,
     beats_per_bar,
     canonical_time_sig,
     find_note_shell,
+    parse_key_signature,
     remove_note_shell,
     toggle_note_shell,
 )
@@ -30,6 +32,7 @@ from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INST_TO_ID, resolve_stem_instrument
 from engine.wasm_cartridge import discover_cartridges, import_sswasm_archive
+from engine.wasm_fx import discover_fx_cartridges, import_sswasmfx_archive, resolve_fx_cartridge
 from .server import StudioApp
 
 FX_MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -1474,6 +1477,289 @@ class CommandBus:
             canon = format_command("voice.set_caption", vid, text)
             return f"Updated caption on {voice.name or vid}", res, True, canon
 
+        # ---- Multi-Stave Partituuri (`score`) Nodes (`SPEC-032`) ----
+        if v == "score.create":
+            name = kw.get("name") or (args[0] if args else "") or f"Score {len(g.nodes(kind='score')) + 1}"
+            bars = int(round(float(kw.get("bars", 4))))
+            ts = canonical_time_sig(kw.get("time_sig", "4/4"))
+            key_override = str(kw.get("key", "")).strip()
+            if key_override:
+                parse_key_signature(key_override)
+            staves: list[dict[str, Any]] = []
+            if kw.get("phrase"):
+                pid = self._resolve_node_ref(kw["phrase"])
+                pnode = g.get(pid)
+                if pnode.kind != "phrase":
+                    raise TypeError(f"Expected `phrase` node, got `{pnode.kind}`")
+                vid = self._resolve_node_ref(kw["voice"]) if kw.get("voice") else ""
+                if vid and g.get(vid).kind != "voice":
+                    raise TypeError(f"Expected `voice` node, got `{g.get(vid).kind}`")
+                clef = str(kw.get("clef", "auto")).strip().lower()
+                if clef not in VALID_CLEFS:
+                    raise ValueError(f"Invalid clef `{clef}` (expected one of {', '.join(VALID_CLEFS)})")
+                st_lbl = str(kw.get("label", "")).strip() or (g.get(vid).name if vid else pnode.name) or "Staff 1"
+                staves.append(
+                    {
+                        "staff_id": "staff_1",
+                        "label": st_lbl,
+                        "phrase_id": pid,
+                        "voice_id": vid,
+                        "clef": clef,
+                        "channel": str(kw.get("channel", "")).strip(),
+                        "mute": False,
+                        "solo": False,
+                    }
+                )
+                bars = max(bars, int(round(float(Decimal(str(pnode.payload.get("length_bars", 4)))))))
+            payload: dict[str, Any] = {
+                "name": name,
+                "length_bars": Decimal(str(max(1, bars))),
+                "key": key_override,
+                "staves": staves,
+            }
+            if ts != "4/4":
+                payload["time_sig"] = ts
+            res = c.create_node({"kind": "score", "name": name, "label": name, "payload": payload})
+            nid = res["node"]["id"]
+            self._call_hook("on_node_selected", nid)
+            self._call_hook("on_graph_changed")
+            canon = format_command(
+                "score.create",
+                name=name,
+                bars=max(1, bars),
+                time_sig=(ts if ts != "4/4" else None),
+                key=(key_override or None),
+                phrase=(staves[0]["phrase_id"] if staves else None),
+                voice=(staves[0]["voice_id"] if staves and staves[0]["voice_id"] else None),
+                clef=(staves[0]["clef"] if staves else None),
+            )
+            return f"Created score `{name}` ({nid})", {"node_id": nid, "node": res["node"]}, True, canon
+
+        if v == "score.add_staff":
+            if len(args) < 1:
+                raise ValueError("Usage: score.add_staff <score_id> phrase=<pid> [voice=<vid>] [clef=auto] [label=...]")
+            sid = self._resolve_node_ref(args[0])
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            raw_pid = kw.get("phrase") or (args[1] if len(args) > 1 else "")
+            if not raw_pid:
+                raise ValueError("score.add_staff requires `phrase=<phrase_id>`")
+            pid = self._resolve_node_ref(raw_pid)
+            pnode = g.get(pid)
+            if pnode.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{pnode.kind}`")
+            vid = self._resolve_node_ref(kw["voice"]) if kw.get("voice") else ""
+            if vid and g.get(vid).kind != "voice":
+                raise TypeError(f"Expected `voice` node, got `{g.get(vid).kind}`")
+            clef = str(kw.get("clef", "auto")).strip().lower()
+            if clef not in VALID_CLEFS:
+                raise ValueError(f"Invalid clef `{clef}` (expected one of {', '.join(VALID_CLEFS)})")
+            payload = sc_node.payload_copy()
+            staves = list(payload.get("staves") or [])
+            used_ids = {str(s.get("staff_id", "")) for s in staves}
+            n_idx = len(staves) + 1
+            while f"staff_{n_idx}" in used_ids:
+                n_idx += 1
+            staff_id = kw.get("staff_id") or f"staff_{n_idx}"
+            lbl = str(kw.get("label", "")).strip() or (
+                (g.get(vid).name or g.get(vid).label) if vid else (pnode.name or pnode.label or f"Staff {n_idx}")
+            )
+            staves.append(
+                {
+                    "staff_id": staff_id,
+                    "label": lbl,
+                    "phrase_id": pid,
+                    "voice_id": vid,
+                    "clef": clef,
+                    "channel": str(kw.get("channel", "")).strip(),
+                    "mute": False,
+                    "solo": False,
+                }
+            )
+            payload["staves"] = staves
+            p_bars = float(Decimal(str(pnode.payload.get("length_bars", 4))))
+            s_bars = float(Decimal(str(payload.get("length_bars", 4))))
+            if p_bars > s_bars:
+                payload["length_bars"] = Decimal(str(int(round(p_bars)) if p_bars.is_integer() else round(p_bars, 4)))
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command(
+                "score.add_staff", sid, phrase=pid, voice=(vid or None), clef=clef, label=lbl,
+                channel=(kw.get("channel") or None),
+            )
+            return f"Added staff `{lbl}` ({staff_id})", {"score_id": sid, "staff_id": staff_id}, True, canon
+
+        if v == "score.update_staff":
+            if len(args) < 2:
+                raise ValueError("Usage: score.update_staff <score_id> <staff_id> [phrase=...] [voice=...] [clef=...] [label=...] [mute=...] [solo=...]")
+            sid = self._resolve_node_ref(args[0])
+            staff_id = args[1]
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            staves = list(payload.get("staves") or [])
+            target = next((s for s in staves if str(s.get("staff_id")) == staff_id), None)
+            if target is None:
+                raise LookupError(f"Staff `{staff_id}` not found on score `{sid}`")
+            if "phrase" in kw:
+                pid = self._resolve_node_ref(kw["phrase"])
+                if g.get(pid).kind != "phrase":
+                    raise TypeError(f"Expected `phrase` node, got `{g.get(pid).kind}`")
+                target["phrase_id"] = pid
+            if "voice" in kw:
+                raw_v = str(kw["voice"]).strip()
+                if raw_v:
+                    vid = self._resolve_node_ref(raw_v)
+                    if g.get(vid).kind != "voice":
+                        raise TypeError(f"Expected `voice` node, got `{g.get(vid).kind}`")
+                    target["voice_id"] = vid
+                else:
+                    target["voice_id"] = ""
+            if "clef" in kw:
+                cl = str(kw["clef"]).strip().lower()
+                if cl not in VALID_CLEFS:
+                    raise ValueError(f"Invalid clef `{cl}`")
+                target["clef"] = cl
+            if "label" in kw:
+                target["label"] = str(kw["label"])
+            if "channel" in kw:
+                target["channel"] = str(kw["channel"]).strip()
+            if "mute" in kw:
+                target["mute"] = _as_bool(kw["mute"], False)
+            if "solo" in kw:
+                target["solo"] = _as_bool(kw["solo"], False)
+            payload["staves"] = staves
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.update_staff", sid, staff_id, **kw)
+            return f"Updated staff `{staff_id}`", {"score_id": sid, "staff_id": staff_id}, True, canon
+
+        if v == "score.move_staff":
+            if len(args) < 2:
+                raise ValueError("Usage: score.move_staff <score_id> <staff_id> delta=<-1|1>")
+            sid = self._resolve_node_ref(args[0])
+            staff_id = args[1]
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            staves = list(payload.get("staves") or [])
+            idx = next((i for i, s in enumerate(staves) if str(s.get("staff_id")) == staff_id), -1)
+            if idx < 0:
+                raise LookupError(f"Staff `{staff_id}` not found on score `{sid}`")
+            if "to" in kw:
+                dst = max(0, min(len(staves) - 1, int(kw["to"])))
+            else:
+                delta = int(kw.get("delta", 0))
+                dst = max(0, min(len(staves) - 1, idx + delta))
+            if dst != idx:
+                item = staves.pop(idx)
+                staves.insert(dst, item)
+                payload["staves"] = staves
+                c.update_node(sid, {"payload": payload})
+                self._call_hook("on_graph_changed")
+            canon = format_command("score.move_staff", sid, staff_id, to=dst)
+            return f"Moved staff `{staff_id}` -> #{dst + 1}", {"score_id": sid, "staff_id": staff_id, "index": dst}, dst != idx, canon
+
+        if v == "score.remove_staff":
+            if len(args) < 2:
+                raise ValueError("Usage: score.remove_staff <score_id> <staff_id>")
+            sid = self._resolve_node_ref(args[0])
+            staff_id = args[1]
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            staves = list(payload.get("staves") or [])
+            new_staves = [s for s in staves if str(s.get("staff_id")) != staff_id]
+            if len(new_staves) == len(staves):
+                raise LookupError(f"Staff `{staff_id}` not found on score `{sid}`")
+            payload["staves"] = new_staves
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.remove_staff", sid, staff_id)
+            return f"Removed staff `{staff_id}`", {"score_id": sid, "staff_id": staff_id}, True, canon
+
+        if v == "score.set_bars":
+            if len(args) < 2:
+                raise ValueError("Usage: score.set_bars <score_id> <bars>")
+            sid = self._resolve_node_ref(args[0])
+            bars = max(1, min(128, int(round(float(args[1])))))
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            payload["length_bars"] = Decimal(str(bars))
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.set_bars", sid, bars)
+            return f"Set score length to {bars} bars", {"score_id": sid, "length_bars": bars}, True, canon
+
+        if v == "score.set_meter":
+            if len(args) < 2:
+                raise ValueError("Usage: score.set_meter <score_id> <time_sig>")
+            sid = self._resolve_node_ref(args[0])
+            ts = canonical_time_sig(args[1])
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            if ts == "4/4":
+                payload.pop("time_sig", None)
+            else:
+                payload["time_sig"] = ts
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.set_meter", sid, ts)
+            return f"Set score meter to {ts}", {"score_id": sid, "time_sig": ts}, True, canon
+
+        if v == "score.set_key":
+            if len(args) < 1:
+                raise ValueError("Usage: score.set_key <score_id> [key]")
+            sid = self._resolve_node_ref(args[0])
+            raw_key = (args[1] if len(args) > 1 else kw.get("key", "")).strip()
+            if raw_key:
+                parse_key_signature(raw_key)
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            payload["key"] = raw_key
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.set_key", sid, raw_key)
+            lbl_k = raw_key or "#project.key"
+            return f"Set score key to {lbl_k}", {"score_id": sid, "key": raw_key}, True, canon
+
+        if v == "score.to_track":
+            if len(args) < 1:
+                raise ValueError("Usage: score.to_track <score_id> [seed=42] [engine=...] [name=...]")
+            sid = self._resolve_node_ref(args[0])
+            seed = int(kw.get("seed", 42))
+            eng = kw.get("engine") or None
+            t_name = str(kw.get("name", ""))
+            tid = self._resolve_node_ref(kw["track"]) if kw.get("track") else None
+            res = c.command_score_to_track(
+                {
+                    "score_id": sid,
+                    "seed": seed,
+                    "engine_id": eng,
+                    "track_name": t_name,
+                    "track_id": tid,
+                }
+            )
+            self._call_hook("on_node_selected", res["track_id"])
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.to_track", sid, seed=seed, engine=eng, name=(t_name or None))
+            return (
+                f"Score → Track `{res['track_id']}` ({res['rendered_count']} rendered, {res['reused_count']} cached)",
+                res,
+                True,
+                canon,
+            )
+
         # ---- Track Arrangement Commands (`SPEC-017`) ----
         if v == "track.create":
             name = kw.get("name") or (args[0] if args else f"Track {len(g.nodes(kind='track')) + 1}")
@@ -1649,7 +1935,13 @@ class CommandBus:
             lanes = list(tp.get("lanes") or [])
             lane_id = kw.get("lane") or (lanes[0]["lane_id"] if lanes else "lane_1")
             lane_obj = next((ln for ln in lanes if ln.get("lane_id") == lane_id), None)
-            channel = kw.get("channel") or (str(lane_obj.get("default_channel", "")) if lane_obj else "") or "piano"
+            # Nested `track` clips default to `channel=""` so they preserve all inner Mixer channels!
+            if "channel" in kw:
+                channel = str(kw["channel"]).strip()
+            elif src.kind == "track":
+                channel = ""
+            else:
+                channel = (str(lane_obj.get("default_channel", "")) if lane_obj else "") or "piano"
             start_beat = max(0.0, float(kw.get("beat", "0")))
             clips = list(tp.get("clips") or [])
             clip_id = kw.get("clip_id") or f"clip_{len(clips) + 1}_{src_id[-4:]}"
@@ -1665,7 +1957,7 @@ class CommandBus:
             })
             tp["clips"] = clips
             res = c.update_node(tid, {"payload": tp})
-            canon = format_command("track.add_clip", tid, src_id, lane=lane_id, beat=start_beat, channel=channel)
+            canon = format_command("track.add_clip", tid, src_id, lane=lane_id, beat=start_beat, channel=(channel if (channel or src.kind != "track") else None))
             return f"Placed {src.name or src_id} @ beat {start_beat:g}", {"clip_id": clip_id, **res}, True, canon
 
         if v == "track.move_clip":
@@ -1684,8 +1976,10 @@ class CommandBus:
             if "lane" in kw:
                 old_ch = str(target.get("channel") or "")
                 target["lane_id"] = kw["lane"]
+                src_nid = str(target.get("source_node_id") or target.get("realization_id") or "")
+                is_nested_tr = src_nid in g and g.get(src_nid).kind == "track"
                 lane_obj = next((ln for ln in (tp.get("lanes") or []) if ln.get("lane_id") == kw["lane"]), None)
-                if lane_obj and lane_obj.get("default_channel"):
+                if lane_obj and lane_obj.get("default_channel") and not (is_nested_tr and not old_ch):
                     new_ch = str(lane_obj["default_channel"])
                     target["channel"] = new_ch
                     cur_lbl = str(target.get("label") or "")
@@ -1717,8 +2011,10 @@ class CommandBus:
             if "lane" in kw:
                 old_ch = str(target.get("channel") or "")
                 target["lane_id"] = kw["lane"]
+                src_nid = str(target.get("source_node_id") or target.get("realization_id") or "")
+                is_nested_tr = src_nid in g and g.get(src_nid).kind == "track"
                 lane_obj = next((ln for ln in (tp.get("lanes") or []) if ln.get("lane_id") == kw["lane"]), None)
-                if lane_obj and lane_obj.get("default_channel"):
+                if lane_obj and lane_obj.get("default_channel") and not (is_nested_tr and not old_ch):
                     new_ch = str(lane_obj["default_channel"])
                     target["channel"] = new_ch
                     cur_lbl = str(target.get("label") or "")
@@ -2355,20 +2651,55 @@ class CommandBus:
 
         if v == "fx.set_param":
             if len(args) < 1 or "idx" not in kw or "key" not in kw or "value" not in kw:
-                raise ValueError("Usage: fx.set_param <fx_chain_id> idx=<int> key=<str> value=<num>")
+                raise ValueError("Usage: fx.set_param <fx_chain_id> idx=<int> key=<str> value=<val>")
             fid = self._resolve_node_ref(args[0])
             idx = int(kw["idx"])
             key = kw["key"].strip()
-            val = round(float(kw["value"]), 3)
             fn = g.get(fid)
             fp = fn.payload_copy()
             mods = [dict(m) for m in (fp.get("modules") or [])]
             if not (0 <= idx < len(mods)):
                 raise IndexError(f"FX module index {idx} out of range")
-            mods[idx][key] = val
+            mod = mods[idx]
+            if str(mod.get("type", "")).lower() == "wasm_fx" and key == "cartridge_id":
+                cart = resolve_fx_cartridge(str(kw["value"]).strip())
+                mod["cartridge_id"] = cart.id
+                mod["knobs"] = cart.default_knob_values()
+                fp["modules"] = mods
+                res = c.update_node(fid, {"payload": fp})
+                return (
+                    f"WASM FX -> {cart.name}",
+                    res,
+                    True,
+                    format_command("fx.set_param", fid, idx=idx, key="cartridge_id", value=cart.id),
+                )
+            if str(mod.get("type", "")).lower() == "wasm_fx" and key.startswith("knob."):
+                kid = key[len("knob.") :].strip()
+                raw_v = float(kw["value"])
+                val = round(raw_v, 4)
+                try:
+                    cart = resolve_fx_cartridge(str(mod.get("cartridge_id") or ""))
+                    k_spec = next((k for k in cart.knobs if k.id == kid), None)
+                    if k_spec is not None:
+                        val = round(k_spec.clamp_value(raw_v), 4)
+                except Exception:
+                    pass
+                knobs_d = dict(mod.get("knobs") or {})
+                knobs_d[kid] = val
+                mod["knobs"] = knobs_d
+                fp["modules"] = mods
+                res = c.update_node(fid, {"payload": fp})
+                return (
+                    f"WASM FX.{kid} = {val:g}",
+                    res,
+                    True,
+                    format_command("fx.set_param", fid, idx=idx, key=key, value=val),
+                )
+            val = round(float(kw["value"]), 3)
+            mod[key] = val
             fp["modules"] = mods
             res = c.update_node(fid, {"payload": fp})
-            return f"FX {mods[idx].get('type', '?').upper()}.{key} = {val:g}", res, True, format_command("fx.set_param", fid, idx=idx, key=key, value=val)
+            return f"FX {mod.get('type', '?').upper()}.{key} = {val:g}", res, True, format_command("fx.set_param", fid, idx=idx, key=key, value=val)
 
         if v == "mixer.set_send":
             if len(args) < 1 or "send_id" not in kw or "level" not in kw:
@@ -2399,18 +2730,58 @@ class CommandBus:
 
         if v == "fx.add_module":
             if len(args) < 1 or "type" not in kw:
-                raise ValueError("Usage: fx.add_module <fx_chain_id> type=<hpf|eq3|comp|drive|chorus|delay|room|limiter>")
+                raise ValueError("Usage: fx.add_module <fx_chain_id> type=<hpf|eq3|comp|drive|chorus|delay|room|limiter|wasm_fx> [cartridge=<id>]")
             fid = self._resolve_node_ref(args[0])
-            mtype = kw["type"].strip().lower()
-            if mtype not in FX_MODULE_DEFAULTS:
-                raise ValueError(f"Unknown FX module type `{mtype}` (valid: {', '.join(sorted(FX_MODULE_DEFAULTS))})")
+            raw_type = kw["type"].strip()
+            mtype = raw_type.lower()
+            cart_override = str(kw.get("cartridge") or "").strip()
+            if mtype.startswith("wasm_fx:"):
+                cart_override = raw_type.split(":", 1)[1].strip()
+                mtype = "wasm_fx"
             fn = g.get(fid)
             fp = fn.payload_copy()
             mods = [dict(m) for m in (fp.get("modules") or [])]
+            if mtype == "wasm_fx":
+                if cart_override:
+                    cart = resolve_fx_cartridge(cart_override)
+                else:
+                    avail = discover_fx_cartridges()
+                    if not avail:
+                        raise LookupError("No WASM FX cartridges found in models/wasm_fx/")
+                    cart = avail[0]
+                mods.append(
+                    {
+                        "type": "wasm_fx",
+                        "enabled": True,
+                        "cartridge_id": cart.id,
+                        "knobs": cart.default_knob_values(),
+                    }
+                )
+                fp["modules"] = mods
+                res = c.update_node(fid, {"payload": fp})
+                return (
+                    f"Added ⚡ {cart.name} to {fn.name or fid}",
+                    res,
+                    True,
+                    format_command("fx.add_module", fid, type="wasm_fx", cartridge=cart.id),
+                )
+            if mtype not in FX_MODULE_DEFAULTS:
+                raise ValueError(f"Unknown FX module type `{mtype}` (valid: {', '.join(sorted(FX_MODULE_DEFAULTS))}, wasm_fx)")
             mods.append(dict(FX_MODULE_DEFAULTS[mtype]))
             fp["modules"] = mods
             res = c.update_node(fid, {"payload": fp})
             return f"Added {mtype.upper()} to {fn.name or fid}", res, True, format_command("fx.add_module", fid, type=mtype)
+
+        if v == "wasm_fx.import":
+            if len(args) < 1:
+                raise ValueError("Usage: wasm_fx.import <archive.sswasmfx.zip>")
+            cart = import_sswasmfx_archive(Path(args[0]).expanduser())
+            return (
+                f"Imported WASM FX `{cart.name}` ({cart.id})",
+                {"cartridge": cart.to_summary_dict()},
+                True,
+                format_command("wasm_fx.import", args[0]),
+            )
 
         if v == "fx.remove_module":
             if len(args) < 1 or "idx" not in kw:

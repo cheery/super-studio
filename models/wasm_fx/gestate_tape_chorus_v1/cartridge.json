@@ -1,0 +1,80 @@
+{
+  "format": "super-studio-wasm-fx/v1",
+  "id": "gestate_tape_chorus_v1",
+  "name": "Tape Chorus",
+  "category": "modulation",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_tail_sec": 0.25,
+  "wasm": {
+    "file": "fx.wasm",
+    "sha256": "752da1d3e0e67d487493404a4e164ea2217feb6abf6f9d00402b990565cddb65",
+    "abi": "gestate-fx-block-v1",
+    "sample_rate": 48000,
+    "in_channels": 2,
+    "out_channels": 2,
+    "in_l_slot": 1,
+    "in_r_slot": 5,
+    "state_bytes": 41624,
+    "slot_count": 6,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "fmax",
+      "sin"
+    ]
+  },
+  "knobs": [
+    {
+      "slot": 0,
+      "id": "wet",
+      "label": "Wet",
+      "default": 0.45,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "rate",
+      "label": "Rate Hz",
+      "default": 0.7,
+      "min": 0.05,
+      "max": 5.0,
+      "step": 0.1,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 3,
+      "id": "depth",
+      "label": "Depth",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "feedback",
+      "label": "Fdbk",
+      "default": 0.2,
+      "min": 0.0,
+      "max": 0.75,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ]
+}

@@ -4,17 +4,9 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — `WRK-036` Live WASM Cartridge Preview, Audition & Auto-Recompute complete!)*
+*(Open — pick the next card from `## Next`.)*
 
 ## Next (Ordered Roadmap)
-
-### WRK-038: Notation Editor (Sheet Music View) & Multi-Stave Partituuri (`score`) Node
-- **Because:** Composing, reading vertical harmony across instruments, and entering expressive articulations/lyrics benefit from a real sheet-music notation editor backed by canonical `phrase` Piano Roll data, plus a first-class multi-stave Partituuri (`score`) DAG node that stacks multiple `phrase` staves (editable or procedurally generated) bound to multiple `voice`/instrument targets — including routing one `phrase` to multiple instruments simultaneously.
-- **Postcondition:** Canonical `score` node kind (`staves: [{staff_id, phrase_id, voice_id, clef, label}]`) in `core/`, `Piano | Steps | Score` view toggle inside single-Phrase Editor (editing canonical `phrase` notes, Note Shell articulations, and aligned lyrics directly on 5-line staves), dedicated Gesso GPU multi-stave Partituuri Editor (vertical beat-aligned treble/bass/grand/percussion staves, `#project.key` key signatures, `time_sig`, stems/beams/rests/ties/accidentals, live procedural staff updates, multi-instrument polyphonic preview & 1-click Score-to-Track render), and full offline tests + `tools/gate.py` 7/7 green.
-
-### WRK-037: Portable Gestate WASM Audio FX Cartridges for Mixer Channels & `fx_chain` Nodes
-- **Because:** Gestate's physical-modeling DSP primitives (`allpass`, `damped`, `resonate`, `slide`, `wrapFold`, `softClip`, `reverb`, `compress`, SVFs) can compile into tiny portable `.wasm` audio-effect cartridges (e.g., shimmer reverb, spring tank, tape chorus/flanger, resonant comb filter, analog saturation/bitcrush, stereo widener) that plug straight into Super Studio's Mixer FX Rack and `fx_chain` nodes — both offline (`engine/mixer_dsp.py`) and live.
-- **Postcondition:** Audio-in → audio-out Gestate WASM FX cartridge manifest/ABI (`super-studio-wasm-fx/v1`), `wasm_fx` module type in `engine/mixer_dsp.py` with dynamic cartridge knobs in Gesso's bottom FX Rack, 3–4 starter FX cartridges in `models/wasm_fx/`, and full offline tests + `tools/gate.py` 7/7 green.
 
 ### WRK-034: Project Format Compatibility, Golden Fixtures & Self-Contained Project Bundle
 - **Because:** Real music projects (`test2`, `winter_album/*`, `skies`, etc.) now live in Super Studio's `studio.json` + `audio/` format and must keep opening cleanly across future code, schema, voice-library, and WASM cartridge updates.
@@ -37,6 +29,16 @@
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ## Done
+
+### WRK-037: Portable Gestate WASM Audio FX Cartridges for Mixer Channels & `fx_chain` Nodes (`SPEC-033`)
+- **Because:** Gestate's physical-modeling DSP primitives (`allpass`, `damped`, `resonate`, `slide`, `wrapFold`, `softClip`, `reverb`, `compress`, SVFs) can compile into tiny portable `.wasm` audio-effect cartridges that plug straight into Super Studio's Mixer FX Rack and `fx_chain` nodes — both offline (`engine/mixer_dsp.py`) and live.
+- **Spec:** `specs/033-wasm-audio-fx-cartridges.md`
+- **Postcondition:** Shipped audio-in → audio-out Gestate WASM FX ABI (`super-studio-wasm-fx/v1` / `gestate-fx-block-v1`) in `engine/wasm_worker.mjs` (`executeAudioFxJob`) and `engine/wasm_fx.py` (LEB128 import sandboxing, persistent warm worker pool, `.sswasmfx.zip` archive import), `tools/export_gestate_fx.py`, 4 compiled starter physical-modeling FX cartridges in `models/wasm_fx/` (`gestate_shimmer_reverb_v1` 7.6 KB, `gestate_spring_tank_v1` 5.7 KB, `gestate_tape_chorus_v1` 3.5 KB, `gestate_resonator_sat_v1` 3.1 KB + `.sswasmfx.zip`), `"wasm_fx"` module kind in `core/kinds.py` + `engine/mixer_dsp.py` (unified tail pre-padding + live/offline parity), `CommandBus` `fx.add_module`/`fx.set_param`/`wasm_fx.import` in `ui/commands.py`, and violet-accented dynamic-knob WASM FX cards + inline cartridge switcher + `.sswasmfx.zip` file-drop in Gesso's Bottom Horizontal FX Rack (`ui/gesso_app.py`); verified `tests/test_wasm_fx.py` (3 passed), ear-checked `/tmp/wasm_fx_showcase.wav` (all 4 cartridges clean & 13–134 ms), visually inspected `/tmp/mixer_wasm_fx_rack.png`, full `pytest -q tests` (`197 passed, 9 skipped`), and `tools/gate.py` 7/7 green.
+
+### WRK-038: Notation Editor (Sheet Music View) & Multi-Stave Partituuri (`score`) Node (`SPEC-032`)
+- **Because:** Composing, reading vertical harmony across instruments, and entering expressive articulations/lyrics benefit from a real sheet-music notation editor backed by canonical `phrase` Piano Roll data, plus a first-class multi-stave Partituuri (`score`) DAG node that stacks multiple `phrase` staves (editable or procedurally generated) bound to multiple `voice`/instrument targets — including routing one `phrase` to multiple instruments simultaneously.
+- **Spec:** `specs/032-notation-editor-and-score-nodes.md`
+- **Postcondition:** Shipped pure zero-dep `core/notation.py` engraving engine (circle-of-fifths key signatures, bar-scoped accidentals/naturals, inverse staff-step click mapping, barline tie splitting, legato gate-breath duration snapping, beat-grouped beaming, automatic rests, Grand Staff splitting, Percussion staff mapping, Note Shell articulations, aligned Finnish syllables), canonical `"score"` node kind + structural ref rewriting in `core/kinds.py`, `StudioRunner.render_score_to_track()` in `engine/runner.py`, 9 `score.*` `CommandBus` verbs in `ui/commands.py`, vector zero-tofu Gesso sheet-music renderer `ui/notation_draw.py`, Phrase Editor `Piano | Steps | Score` toggle, and dedicated Multi-Stave Partituuri Editor (`♬ Score` Revolver chamber + `SCORES` Outliner + live multi-instrument polyphonic `play_mode == "score"` preview + 1-click `✦ → Track`) in `ui/gesso_app.py`; verified `tests/test_notation_and_score.py` (4 passed), `tests/test_revolver_and_editors.py` (8 passed), visual PNG inspection of `/tmp/phrase_score_view.png` & `/tmp/partituuri_multi_stave.png`, full `pytest -q tests` (`194 passed, 9 skipped`), and `tools/gate.py` 7/7 green.
 
 ### WRK-036: Live WASM Cartridge Preview, Audition & Auto-Recompute (`SPEC-031`)
 - **Because:** Tweaking Gestate WASM cartridge knobs previously only marked takes `STALE` without updating audio, Piano Roll playback always used the generic 3-harmonic synth even when a WASM cartridge was chambered, and Voice Editor lacked a 1-click `♪ Audition` button for WASM cartridges.
