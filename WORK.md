@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Open — pick the next card from `## Next`.)*
+*(Empty — ready for next roadmap card.)*
 
 ## Next (Ordered Roadmap)
 
@@ -29,6 +29,20 @@
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ## Done
+
+### WRK-042: `ƒ Lab` Interactive Cut Tool, Universal Voicing/Octave Shaper, Stackable Block FX Rack & Inline Chords/Euclidean Editors (`SPEC-036`)
+- **Because:** `ƒ Lab`'s focused Piano-Roll Motif Board (`WRK-040`) only split blocks at a fixed midpoint, had 1-click preset-only `+ Chd`/`+ Euc` buttons without parameter editors, supported only flat non-stackable single-toggle block transforms, and lacked a universal chord/phrase voicing & octave spreading/doubling shaper — leaving expressive parity with `ƒ Gen` incomplete.
+- **Spec:** `specs/036-motif-lab-cut-voicing-stack-and-editors.md`
+- **Postcondition:** Shipped pure stdlib `voicing_shape_phrase()` (`keep|close|open|drop2|drop3|spread|inv1|inv2|inv_dn` + `octaves` doubling/shifting + `bass_oct`/`top_oct` working on ANY chord or melody phrase) and ordered stackable `block["fx"]` evaluation (`voicing`, `arp`, `rhythm`, `harmonize`, `invert`, `retrograde`, `time_scale`, `repeat`, `humanize`, `transpose`) in `core/procedural.py` (`G06` clean), wired `phrase.voicing`, `fx` rhythm-source cycle-safe DAG tracking, and live in-place `phrase.chords` (`progression=`) & `phrase.euclidean` (`k`/`n`/`rot`/`step_beats`) editing in `engine/runner.py` and `ui/{server,commands}.py` (`phrase.voicing`, `lab.fx_{add,update,move,delete}`), replaced fixed `Split` with the interactive hover-preview `✂ Cut` tool (`C` hotkey / `Esc` exit) in `ui/phrase_lab_draw.py` & `ui/gesso_app.py`, and added the 252 px Right `ƒ Lab` Inspector (`ƒ FX` Stackable Rack + `♫ Chd` Editor + `◎ Euc` Editor with live `bjorklund_pattern` visual step strip & `⚡ Apply Rhythm to Block`); verified by `tests/test_phrase_lab.py` (8 passed), visual high-res PNG inspection of `/tmp/phrase_lab_cut_stack.png`, `/tmp/phrase_lab_chords_editor.png`, and `/tmp/phrase_lab_euclid_editor.png`, full `pytest -q tests` (`210 passed, 9 skipped`), and `tools/gate.py` 7/7 green.
+
+### WRK-041: Track Lane Mute & Solo Buttons
+- **Because:** Experimenting with alternative arrangements or checking individual lanes on a multi-lane Track currently requires muting/soloing whole Mixer channels (which affects every lane routed to that channel) or deleting clips.
+- **Postcondition:** Shipped canonical hash-preserving optional `mute`/`solo` flags on `track.lanes` (`core/kinds.py`, omitting `False` for 100% legacy hash compatibility, `G06` clean), wired lane mute/solo filtering (`muted || (any_solo && !solo)`) + derived-Track `lane_overrides` into `StudioRunner.flatten_track()` (`engine/runner.py`, covering live Track playback, offline bounces, and nested Tracks), extended `track.update_lane` with `mute`/`solo` + Undo/Redo (`ui/commands.py`), and rendered `M`/`S` toggle pills on every Track lane header with dimmed silenced lanes & clips and live auditioning on both editable and derived Score Tracks (`ui/gesso_app.py`); verified by `tests/test_track_lane_mute_solo.py` (2 passed) + Track regression tests (11 passed), visual PNG check of `/tmp/track_lane_mute_solo.png`, and `tools/gate.py` 7/7 green.
+
+### WRK-040: Focused Piano-Roll Motif Board in `ƒ Lab` (`phrase.arrange`, `SPEC-035`)
+- **Because:** Showing every `phrase` node in a project on one global node-wire graph breaks down once a project grows to dozens or hundreds of phrases; composers want a focused Piano-Roll-like workspace for ONE composition phrase where motif pieces can be dragged in time, dragged vertically in pitch (chromatic default + diatonic mode), edge-trimmed/sliced, inverted, retrograded, time-scaled, duplicated, and layered live while staying linked to canonical source phrases in the DAG.
+- **Spec:** `specs/035-focused-motif-piano-roll-lab.md`
+- **Postcondition:** Shipped pure core `normalize_arrange_block()`, `evaluate_arrange_block()`, and `arrange_phrases()` (`core/procedural.py`, `G06` clean), `StudioRunner.derive_phrase_arrange()` + in-place recompute + automatic `origin.inputs["phrases"]` cycle-checked sync (`engine/runner.py`), `CommandBus` `phrase.arrange` & `lab.{add,update,dup,split,delete}_block`/`lab.set_bars` verbs (`ui/commands.py`), and replaced the whole-project `ƒ Lab` node-wire graph with the focused Piano-Roll Motif Board (Piano Key Rail + Bar Ruler + translucent per-source Motif Blocks rendering real transformed MIDI notes + chromatic-default / diatonic-toggle vertical pitch dragging + edge slicing + `Alt+Drag` duplication + searchable Left Motif Palette scaling to 500+ phrases + auto-preview of existing `phrase.concat` chains + compact bottom Selected-Block Transform Strip + 30 Hz live cyan playhead) in `ui/phrase_lab_draw.py` & `ui/gesso_app.py`; verified by `tests/test_phrase_lab.py` (5 passed), visual high-res PNG inspection of `/tmp/phrase_lab_motif_board.png` & `/tmp/kelkun_motif_board.png`, full `pytest -q tests` (`205 passed, 9 skipped`), and `tools/gate.py` 7/7 green.
 
 ### WRK-039: `ƒ Lab` — Graphical Procedural Phrase Algebra Workbench (`SPEC-034`)
 - **Because:** Super Studio's procedural composition primitives (`chords`, `euclidean`, `arpeggiate`, `apply_rhythm`, `harmonize`, `concat`, `merge`, `repeat`, `humanize`, `transpose`) were hidden inside a modal dialog (`ƒ Gen`), lacked classical motif operations (`slice`, `invert`, `retrograde`, `scale_time`), and did not allow live in-place parameter or chain-order editing on derived phrases.

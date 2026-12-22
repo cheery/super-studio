@@ -939,9 +939,9 @@ class CommandBus:
                 elif k in ("harmony", "rhythm", "phrase"):
                     inputs_d = dict(inputs_d or {})
                     inputs_d[k] = self._resolve_node_ref(str(val).strip())
-                elif k in ("semitones", "hits", "steps", "rotation", "pitch", "octaves", "degree", "times", "seed", "vel_jitter", "octave", "velocity", "axis_pitch"):
+                elif k in ("semitones", "k", "n", "rot", "hits", "steps", "rotation", "pitch", "octaves", "degree", "times", "seed", "vel_jitter", "octave", "velocity", "axis_pitch"):
                     params_d[k] = None if str(val).strip().lower() in ("none", "") else int(val)
-                elif k in ("bars", "start_bar", "end_bar", "factor", "rate_beats", "gate", "timing_beats", "velocity_scale"):
+                elif k in ("bars", "start_bar", "end_bar", "factor", "rate_beats", "step_beats", "gate", "timing_beats", "velocity_scale"):
                     params_d[k] = None if str(val).strip().lower() in ("none", "") else float(val)
                 elif k in ("diatonic", "include_source", "dedupe"):
                     params_d[k] = _as_bool(val, True)
@@ -957,6 +957,417 @@ class CommandBus:
             extra = f" (+{casc} downstream)" if casc else ""
             canon = format_command("phrase.edit_derivation", nid, **kw)
             return f"Updated {nid} in place{extra}", res, True, canon
+
+        if v == "phrase.arrange":
+            name_b = kw.get("name") or (args[0] if args else f"Motif Board {len(g.nodes(kind='phrase')) + 1}")
+            bars_b = float(kw.get("bars", "8"))
+            ts_b = str(kw.get("time_sig", "4/4"))
+            blocks_in: list[dict[str, Any]] = []
+            seed_pid = self._resolve_node_ref(kw["seed_phrase"]) if kw.get("seed_phrase") else None
+            if seed_pid is not None:
+                snode = g.get(seed_pid)
+                if snode.kind != "phrase":
+                    raise TypeError(f"Expected `phrase` for `seed_phrase`, got `{snode.kind}`")
+                # Expand existing `phrase.concat` cleanly into editable blocks, else place 1 block of `seed_phrase`
+                orig_s = snode.origin
+                if isinstance(orig_s, Derivation) and orig_s.command == "phrase.concat":
+                    cur_beat = 0.0
+                    for bi, sub_id in enumerate(orig_s.inputs.get("phrases", ()), start=1):
+                        if sub_id not in g or g.get(sub_id).kind != "phrase":
+                            continue
+                        sub_n = g.get(sub_id)
+                        blocks_in.append({"block_id": f"b{bi}", "phrase_id": sub_id, "start_beat": cur_beat})
+                        sub_bpb = beats_per_bar(str(sub_n.payload.get("time_sig") or "4/4"))
+                        cur_beat += float(Decimal(str(sub_n.payload.get("length_bars", 4)))) * sub_bpb
+                    bars_b = max(bars_b, cur_beat / max(0.25, beats_per_bar(ts_b)))
+                else:
+                    blocks_in.append({"block_id": "b1", "phrase_id": seed_pid, "start_beat": 0.0})
+                    s_bars = float(Decimal(str(snode.payload.get("length_bars", 4))))
+                    bars_b = max(bars_b, s_bars)
+            res = c.command_procedural_phrase("arrange", {
+                "name": name_b,
+                "length_bars": bars_b,
+                "time_sig": ts_b,
+                "blocks": blocks_in,
+            })
+            new_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", new_id)
+            canon = format_command("phrase.arrange", name=name_b, bars=bars_b, seed_phrase=seed_pid)
+            return f"Created Motif Board `{name_b}` ({new_id})", res, True, canon
+
+        if v == "lab.add_block":
+            if len(args) < 1:
+                raise ValueError("Usage: lab.add_block <board_id> phrase=<pid> [beat=0] [transpose=0] [diatonic_shift=0]")
+            bid = self._resolve_node_ref(args[0])
+            bnode = g.get(bid)
+            if bnode.kind != "phrase" or not isinstance(bnode.origin, Derivation) or bnode.origin.command != "phrase.arrange":
+                raise TypeError(f"Expected `phrase.arrange` board node, got `{bid}`")
+            raw_pid = kw.get("phrase") or (args[1] if len(args) >= 2 else "")
+            if not raw_pid:
+                raise ValueError("lab.add_block requires `phrase=<phrase_id>`")
+            pid = self._resolve_node_ref(raw_pid)
+            if g.get(pid).kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{g.get(pid).kind}` ({pid})")
+            blocks = [dict(b) for b in (bnode.origin.params.get("blocks") or ())]
+            used = {str(b.get("block_id")) for b in blocks}
+            n_i = len(blocks) + 1
+            while f"b{n_i}" in used:
+                n_i += 1
+            new_blk_id = kw.get("block_id") or f"b{n_i}"
+            if "beat" in kw:
+                sb = max(0.0, float(kw["beat"]))
+            else:
+                # Auto-place cleanly right after the end of the rightmost block (or beat 0 if empty)
+                sb = 0.0
+                for ex_b in blocks:
+                    ep = str(ex_b.get("phrase_id") or "")
+                    if ep in g:
+                        en = g.get(ep)
+                        e_ts = float(ex_b.get("trim_start_beats", 0.0) or 0.0)
+                        e_src_b = float(Decimal(str(en.payload.get("length_bars", 4)))) * beats_per_bar(str(en.payload.get("time_sig") or "4/4"))
+                        e_te = e_src_b if ex_b.get("trim_end_beats") is None else float(ex_b["trim_end_beats"])
+                        e_dur = max(0.25, (e_te - e_ts) * float(ex_b.get("time_scale", 1.0) or 1.0))
+                        sb = max(sb, float(ex_b.get("start_beat", 0.0)) + e_dur)
+            new_blk: dict[str, Any] = {
+                "block_id": new_blk_id,
+                "phrase_id": pid,
+                "start_beat": round(sb, 4),
+                "transpose": max(-36, min(36, int(kw.get("transpose", "0")))),
+                "diatonic_shift": max(-14, min(14, int(kw.get("diatonic_shift", "0")))),
+            }
+            if "trim_start" in kw or "trim_start_beats" in kw:
+                new_blk["trim_start_beats"] = max(0.0, round(float(kw.get("trim_start", kw.get("trim_start_beats"))), 4))
+            if "trim_end" in kw or "trim_end_beats" in kw:
+                raw_te = str(kw.get("trim_end", kw.get("trim_end_beats"))).strip().lower()
+                new_blk["trim_end_beats"] = None if raw_te in ("", "none", "null") else max(0.25, round(float(raw_te), 4))
+            if "invert" in kw:
+                new_blk["invert"] = str(kw["invert"]).strip().lower() not in ("0", "false", "no", "")
+            if "invert_diatonic" in kw:
+                new_blk["invert_diatonic"] = str(kw["invert_diatonic"]).strip().lower() not in ("0", "false", "no", "")
+            if "retrograde" in kw:
+                new_blk["retrograde"] = str(kw["retrograde"]).strip().lower() not in ("0", "false", "no", "")
+            if "time_scale" in kw:
+                new_blk["time_scale"] = max(0.25, min(4.0, round(float(kw["time_scale"]), 4)))
+            if "arp" in kw or "arp_pattern" in kw:
+                raw_arp = str(kw.get("arp", kw.get("arp_pattern"))).strip().lower()
+                new_blk["arp_pattern"] = "" if raw_arp in ("", "none", "off", "null") else raw_arp
+            if "arp_rate" in kw:
+                new_blk["arp_rate"] = max(0.0625, min(2.0, round(float(kw["arp_rate"]), 4)))
+            if "harm" in kw or "harm_degree" in kw:
+                new_blk["harm_degree"] = int(kw.get("harm", kw.get("harm_degree")))
+            if "mute" in kw:
+                new_blk["mute"] = str(kw["mute"]).strip().lower() not in ("0", "false", "no", "")
+            blocks.append(new_blk)
+            res = c.command_update_procedural_phrase({"node_id": bid, "params": {"blocks": blocks}})
+            res["block_id"] = new_blk_id
+            self._call_hook("on_graph_changed")
+            canon = format_command("lab.add_block", bid, phrase=pid, beat=round(sb, 4), transpose=new_blk["transpose"], diatonic_shift=new_blk["diatonic_shift"])
+            return f"Added block `{new_blk_id}` ({pid}) at beat {sb:g}", res, True, canon
+
+        if v == "lab.update_block":
+            if len(args) < 1:
+                raise ValueError("Usage: lab.update_block <board_id> block_id=<bid> [beat=...] [transpose=...] [diatonic_shift=...] [trim_start=...] [trim_end=...] [invert=...] [retrograde=...] [time_scale=...] [arp=...] [harm=...] [mute=...]")
+            bid = self._resolve_node_ref(args[0])
+            bnode = g.get(bid)
+            if bnode.kind != "phrase" or not isinstance(bnode.origin, Derivation) or bnode.origin.command != "phrase.arrange":
+                raise TypeError(f"Expected `phrase.arrange` board node, got `{bid}`")
+            blk_id = kw.get("block_id") or (args[1] if len(args) >= 2 else "")
+            blocks = [dict(b) for b in (bnode.origin.params.get("blocks") or ())]
+            tgt = next((b for b in blocks if str(b.get("block_id")) == blk_id), None)
+            if tgt is None:
+                raise LookupError(f"Block `{blk_id}` not found on board `{bid}`")
+            if "beat" in kw or "start_beat" in kw:
+                tgt["start_beat"] = max(0.0, round(float(kw.get("beat", kw.get("start_beat"))), 4))
+            if "transpose" in kw:
+                tgt["transpose"] = max(-36, min(36, int(kw["transpose"])))
+            if "diatonic_shift" in kw:
+                tgt["diatonic_shift"] = max(-14, min(14, int(kw["diatonic_shift"])))
+            if "trim_start" in kw or "trim_start_beats" in kw:
+                tgt["trim_start_beats"] = max(0.0, round(float(kw.get("trim_start", kw.get("trim_start_beats"))), 4))
+            if "trim_end" in kw or "trim_end_beats" in kw:
+                raw_te = str(kw.get("trim_end", kw.get("trim_end_beats"))).strip()
+                tgt["trim_end_beats"] = None if raw_te.lower() in ("", "none") else round(float(raw_te), 4)
+            if "invert" in kw:
+                tgt["invert"] = _as_bool(kw["invert"], False)
+            if "invert_diatonic" in kw:
+                tgt["invert_diatonic"] = _as_bool(kw["invert_diatonic"], True)
+            if "retrograde" in kw:
+                tgt["retrograde"] = _as_bool(kw["retrograde"], False)
+            if "time_scale" in kw:
+                tgt["time_scale"] = max(0.25, min(4.0, round(float(kw["time_scale"]), 4)))
+            if "arp" in kw or "arp_pattern" in kw:
+                raw_a = str(kw.get("arp", kw.get("arp_pattern"))).strip().lower()
+                tgt["arp_pattern"] = "" if raw_a in ("", "none", "off") else raw_a
+            if "arp_rate" in kw:
+                tgt["arp_rate"] = max(0.125, min(4.0, round(float(kw["arp_rate"]), 4)))
+            if "harm" in kw or "harm_degree" in kw:
+                tgt["harm_degree"] = max(-12, min(12, int(kw.get("harm", kw.get("harm_degree")))))
+            if "vel" in kw or "velocity_scale" in kw:
+                tgt["velocity_scale"] = max(0.2, min(1.5, round(float(kw.get("vel", kw.get("velocity_scale"))), 3)))
+            if "mute" in kw:
+                tgt["mute"] = _as_bool(kw["mute"], False)
+            res = c.command_update_procedural_phrase({"node_id": bid, "params": {"blocks": blocks}})
+            self._call_hook("on_graph_changed")
+            canon = format_command("lab.update_block", bid, **kw)
+            return f"Updated block `{blk_id}` on {bid}", res, True, canon
+
+        if v == "lab.dup_block":
+            if len(args) < 1:
+                raise ValueError("Usage: lab.dup_block <board_id> block_id=<bid> [beat=...]")
+            bid = self._resolve_node_ref(args[0])
+            bnode = g.get(bid)
+            if bnode.kind != "phrase" or not isinstance(bnode.origin, Derivation) or bnode.origin.command != "phrase.arrange":
+                raise TypeError(f"Expected `phrase.arrange` board node, got `{bid}`")
+            blk_id = kw.get("block_id") or (args[1] if len(args) >= 2 else "")
+            blocks = [dict(b) for b in (bnode.origin.params.get("blocks") or ())]
+            src_b = next((b for b in blocks if str(b.get("block_id")) == blk_id), None)
+            if src_b is None:
+                raise LookupError(f"Block `{blk_id}` not found on board `{bid}`")
+            used = {str(b.get("block_id")) for b in blocks}
+            n_i = len(blocks) + 1
+            while f"b{n_i}" in used:
+                n_i += 1
+            dup = dict(src_b)
+            dup["block_id"] = f"b{n_i}"
+            if "beat" in kw:
+                dup["start_beat"] = max(0.0, round(float(kw["beat"]), 4))
+            else:
+                ep = str(src_b.get("phrase_id") or "")
+                en = g.get(ep) if ep in g else None
+                e_ts = float(src_b.get("trim_start_beats", 0.0) or 0.0)
+                e_src_b = float(Decimal(str(en.payload.get("length_bars", 4)))) * beats_per_bar(str(en.payload.get("time_sig") or "4/4")) if en else 4.0
+                e_te = e_src_b if src_b.get("trim_end_beats") is None else float(src_b["trim_end_beats"])
+                e_dur = max(0.25, (e_te - e_ts) * float(src_b.get("time_scale", 1.0) or 1.0))
+                dup["start_beat"] = round(float(src_b.get("start_beat", 0.0)) + e_dur, 4)
+            blocks.append(dup)
+            res = c.command_update_procedural_phrase({"node_id": bid, "params": {"blocks": blocks}})
+            res["block_id"] = dup["block_id"]
+            self._call_hook("on_graph_changed")
+            canon = format_command("lab.dup_block", bid, block_id=blk_id, beat=dup["start_beat"])
+            return f"Duplicated `{blk_id}` -> `{dup['block_id']}` at beat {dup['start_beat']:g}", res, True, canon
+
+        if v == "lab.split_block":
+            if len(args) < 1:
+                raise ValueError("Usage: lab.split_block <board_id> block_id=<bid> [beat=...]")
+            bid = self._resolve_node_ref(args[0])
+            bnode = g.get(bid)
+            if bnode.kind != "phrase" or not isinstance(bnode.origin, Derivation) or bnode.origin.command != "phrase.arrange":
+                raise TypeError(f"Expected `phrase.arrange` board node, got `{bid}`")
+            blk_id = kw.get("block_id") or (args[1] if len(args) >= 2 else "")
+            blocks = [dict(b) for b in (bnode.origin.params.get("blocks") or ())]
+            idx_s = next((i for i, b in enumerate(blocks) if str(b.get("block_id")) == blk_id), -1)
+            if idx_s < 0:
+                raise LookupError(f"Block `{blk_id}` not found on board `{bid}`")
+            src_b = blocks[idx_s]
+            ep = str(src_b.get("phrase_id") or "")
+            en = g.get(ep)
+            src_total = float(Decimal(str(en.payload.get("length_bars", 4)))) * beats_per_bar(str(en.payload.get("time_sig") or "4/4"))
+            ts_b = float(src_b.get("trim_start_beats", 0.0) or 0.0)
+            te_b = src_total if src_b.get("trim_end_beats") is None else min(src_total, float(src_b["trim_end_beats"]))
+            t_sc = float(src_b.get("time_scale", 1.0) or 1.0)
+            fx_dur_mul = 1.0
+            for fx_m in src_b.get("fx") or ():
+                if not fx_m.get("enabled", True):
+                    continue
+                if fx_m.get("kind") == "time_scale":
+                    fx_dur_mul *= max(0.25, float((fx_m.get("params") or {}).get("factor", 1.0) or 1.0))
+                elif fx_m.get("kind") == "repeat":
+                    fx_dur_mul *= max(1, int((fx_m.get("params") or {}).get("times", 2) or 2))
+            eff_scale = t_sc * fx_dur_mul
+            b_start = float(src_b.get("start_beat", 0.0))
+            b_dur = max(0.25, (te_b - ts_b) * eff_scale)
+            split_b = float(kw["beat"]) if "beat" in kw else (b_start + b_dur * 0.5)
+            if not (b_start + 0.125 < split_b < b_start + b_dur - 0.125):
+                raise ValueError(f"Split beat {split_b:g} must lie strictly inside block [{b_start:g}, {b_start + b_dur:g}]")
+            cut_src = round(ts_b + (split_b - b_start) / max(0.125, eff_scale), 4)
+            cut_src = max(ts_b + 0.125, min(te_b - 0.125, cut_src))
+            used = {str(b.get("block_id")) for b in blocks}
+            n_i = len(blocks) + 1
+            while f"b{n_i}" in used:
+                n_i += 1
+            import copy as _copy
+            left_b = _copy.deepcopy(src_b)
+            left_b["trim_end_beats"] = cut_src
+            right_b = _copy.deepcopy(src_b)
+            right_b["block_id"] = f"b{n_i}"
+            right_b["start_beat"] = round(split_b, 4)
+            right_b["trim_start_beats"] = cut_src
+            blocks[idx_s] = left_b
+            blocks.insert(idx_s + 1, right_b)
+            res = c.command_update_procedural_phrase({"node_id": bid, "params": {"blocks": blocks}})
+            res["right_block_id"] = right_b["block_id"]
+            self._call_hook("on_graph_changed")
+            canon = format_command("lab.split_block", bid, block_id=blk_id, beat=round(split_b, 4))
+            return f"Split `{blk_id}` at beat {split_b:g} -> `{right_b['block_id']}`", res, True, canon
+
+        if v == "lab.delete_block":
+            if len(args) < 1:
+                raise ValueError("Usage: lab.delete_block <board_id> block_id=<bid>")
+            bid = self._resolve_node_ref(args[0])
+            bnode = g.get(bid)
+            if bnode.kind != "phrase" or not isinstance(bnode.origin, Derivation) or bnode.origin.command != "phrase.arrange":
+                raise TypeError(f"Expected `phrase.arrange` board node, got `{bid}`")
+            blk_id = kw.get("block_id") or (args[1] if len(args) >= 2 else "")
+            blocks = [dict(b) for b in (bnode.origin.params.get("blocks") or ()) if str(b.get("block_id")) != blk_id]
+            res = c.command_update_procedural_phrase({"node_id": bid, "params": {"blocks": blocks}})
+            self._call_hook("on_graph_changed")
+            canon = format_command("lab.delete_block", bid, block_id=blk_id)
+            return f"Removed block `{blk_id}` from {bid}", res, True, canon
+
+        if v == "phrase.voicing":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.voicing <phrase_id> [shape=open] [octaves=0] [bass_oct=0] [top_oct=0] [name=...]")
+            pid = self._resolve_node_ref(args[0])
+            sh = kw.get("shape", "open")
+            octs = kw.get("octaves", "0")
+            boct = int(kw.get("bass_oct", "0"))
+            toct = int(kw.get("top_oct", "0"))
+            res = c.command_procedural_phrase("voicing", {
+                "phrase_id": pid,
+                "shape": sh,
+                "octaves": octs,
+                "bass_oct": boct,
+                "top_oct": toct,
+                "name": kw.get("name", ""),
+            })
+            self._call_hook("on_graph_changed")
+            canon = format_command("phrase.voicing", pid, shape=sh, octaves=octs, bass_oct=boct, top_oct=toct)
+            return f"Voiced `{pid}` ({sh})", res, True, canon
+
+        if v in ("lab.fx_add", "lab.fx_update", "lab.fx_move", "lab.fx_delete"):
+            import copy as _copy
+            from core import default_block_fx_module, normalize_block_fx_module
+
+            if len(args) < 1:
+                raise ValueError(f"Usage: {v} <board_id> block_id=<bid> ...")
+            bid = self._resolve_node_ref(args[0])
+            bnode = g.get(bid)
+            if bnode.kind != "phrase" or not isinstance(bnode.origin, Derivation) or bnode.origin.command != "phrase.arrange":
+                raise TypeError(f"Expected `phrase.arrange` board node, got `{bid}`")
+            blk_id = kw.get("block_id") or (args[1] if len(args) >= 2 else "")
+            blocks = _copy.deepcopy(list(bnode.origin.params.get("blocks") or ()))
+            tgt = next((b for b in blocks if str(b.get("block_id")) == blk_id), None)
+            if tgt is None:
+                raise LookupError(f"Block `{blk_id}` not found on board `{bid}`")
+            fx_list = [dict(m) for m in (tgt.get("fx") or ())]
+
+            def _apply_fx_kw(mod: dict[str, Any], kws: Mapping[str, str]) -> dict[str, Any]:
+                kind_m = str(mod["kind"])
+                mp = dict(mod.get("params") or {})
+                if "enabled" in kws:
+                    mod["enabled"] = _as_bool(kws.get("enabled"), True)
+                if kind_m == "voicing":
+                    if "shape" in kws:
+                        mp["shape"] = str(kws["shape"]).strip().lower()
+                    if "octaves" in kws:
+                        mp["octaves"] = str(kws["octaves"])
+                    if "bass_oct" in kws:
+                        mp["bass_oct"] = int(kws["bass_oct"])
+                    if "top_oct" in kws:
+                        mp["top_oct"] = int(kws["top_oct"])
+                elif kind_m == "arp":
+                    if "pattern" in kws:
+                        mp["pattern"] = str(kws["pattern"]).strip().lower()
+                    if "rate" in kws:
+                        mp["rate"] = float(kws["rate"])
+                    if "octaves" in kws:
+                        mp["octaves"] = int(kws["octaves"])
+                    if "gate" in kws:
+                        mp["gate"] = float(kws["gate"])
+                    if "seed" in kws:
+                        mp["seed"] = int(kws["seed"])
+                elif kind_m == "rhythm":
+                    if "phrase_id" in kws or "phrase" in kws:
+                        raw_rp = kws.get("phrase_id", kws.get("phrase", "")).strip()
+                        mp["phrase_id"] = self._resolve_node_ref(raw_rp) if raw_rp else ""
+                    if "mode" in kws:
+                        mp["mode"] = str(kws["mode"]).strip().lower()
+                elif kind_m == "harmonize":
+                    if "degree" in kws:
+                        mp["degree"] = int(kws["degree"])
+                    if "include_source" in kws:
+                        mp["include_source"] = _as_bool(kws.get("include_source"), True)
+                elif kind_m == "invert":
+                    if "diatonic" in kws:
+                        mp["diatonic"] = _as_bool(kws.get("diatonic"), True)
+                elif kind_m == "time_scale":
+                    if "factor" in kws:
+                        mp["factor"] = float(kws["factor"])
+                elif kind_m == "repeat":
+                    if "times" in kws:
+                        mp["times"] = int(kws["times"])
+                elif kind_m == "humanize":
+                    if "timing" in kws:
+                        mp["timing"] = float(kws["timing"])
+                    if "vel" in kws:
+                        mp["vel"] = int(kws["vel"])
+                    if "seed" in kws:
+                        mp["seed"] = int(kws["seed"])
+                elif kind_m == "transpose":
+                    if "semitones" in kws:
+                        mp["semitones"] = int(kws["semitones"])
+                    if "diatonic" in kws:
+                        mp["diatonic"] = int(kws["diatonic"])
+                mod["params"] = mp
+                return normalize_block_fx_module(mod, fallback_id=str(mod.get("id") or "fx1"))
+
+            if v == "lab.fx_add":
+                kind_new = str(kw.get("kind") or "").strip().lower()
+                used_f = {str(m.get("id")) for m in fx_list}
+                fi = len(fx_list) + 1
+                while f"fx{fi}" in used_f:
+                    fi += 1
+                fid = kw.get("fx_id") or f"fx{fi}"
+                mod_new = _apply_fx_kw(default_block_fx_module(kind_new, fx_id=fid), kw)
+                fx_list.append(mod_new)
+                tgt["fx"] = fx_list
+                res = c.command_update_procedural_phrase({"node_id": bid, "params": {"blocks": blocks}})
+                res["fx_id"] = mod_new["id"]
+                self._call_hook("on_graph_changed")
+                return f"Added `{kind_new}` FX to `{blk_id}`", res, True, format_command("lab.fx_add", bid, block_id=blk_id, kind=kind_new)
+
+            fid = str(kw.get("fx_id") or "")
+            f_idx = next((i for i, m in enumerate(fx_list) if str(m.get("id")) == fid), -1)
+            if f_idx < 0:
+                raise LookupError(f"FX module `{fid}` not found on block `{blk_id}`")
+
+            if v == "lab.fx_update":
+                fx_list[f_idx] = _apply_fx_kw(fx_list[f_idx], kw)
+                tgt["fx"] = fx_list
+                res = c.command_update_procedural_phrase({"node_id": bid, "params": {"blocks": blocks}})
+                self._call_hook("on_graph_changed")
+                return f"Updated FX `{fid}` on `{blk_id}`", res, True, format_command("lab.fx_update", bid, block_id=blk_id, fx_id=fid)
+
+            if v == "lab.fx_move":
+                d_str = str(kw.get("dir") or "up").strip().lower()
+                new_i = max(0, min(len(fx_list) - 1, f_idx + (-1 if d_str == "up" else 1)))
+                if new_i != f_idx:
+                    fx_list[f_idx], fx_list[new_i] = fx_list[new_i], fx_list[f_idx]
+                    tgt["fx"] = fx_list
+                    res = c.command_update_procedural_phrase({"node_id": bid, "params": {"blocks": blocks}})
+                    self._call_hook("on_graph_changed")
+                    return f"Moved FX `{fid}` {d_str}", res, True, format_command("lab.fx_move", bid, block_id=blk_id, fx_id=fid, dir=d_str)
+                return f"FX `{fid}` already at edge", {"node": {"id": bid}}, False, format_command("lab.fx_move", bid, block_id=blk_id, fx_id=fid, dir=d_str)
+
+            # lab.fx_delete
+            fx_list.pop(f_idx)
+            if fx_list:
+                tgt["fx"] = fx_list
+            else:
+                tgt.pop("fx", None)
+            res = c.command_update_procedural_phrase({"node_id": bid, "params": {"blocks": blocks}})
+            self._call_hook("on_graph_changed")
+            return f"Removed FX `{fid}` from `{blk_id}`", res, True, format_command("lab.fx_delete", bid, block_id=blk_id, fx_id=fid)
+
+        if v == "lab.set_bars":
+            if len(args) < 1:
+                raise ValueError("Usage: lab.set_bars <board_id> bars=<n>")
+            bid = self._resolve_node_ref(args[0])
+            bars_v = max(1.0, min(128.0, float(kw.get("bars", args[1] if len(args) >= 2 else "8"))))
+            res = c.command_update_procedural_phrase({"node_id": bid, "params": {"length_bars": bars_v}})
+            self._call_hook("on_graph_changed")
+            canon = format_command("lab.set_bars", bid, bars=bars_v)
+            return f"Set board `{bid}` length to {bars_v:g} bars", res, True, canon
 
         if v == "key.detect":
             if len(args) < 1:
@@ -1961,7 +2372,7 @@ class CommandBus:
 
         if v == "track.update_lane":
             if len(args) < 1 or "lane_id" not in kw:
-                raise ValueError("Usage: track.update_lane <track_id> lane_id=<id> [label=<str>] [channel=<key>] [update_clips=true]")
+                raise ValueError("Usage: track.update_lane <track_id> lane_id=<id> [label=<str>] [channel=<key>] [mute=true|false] [solo=true|false] [update_clips=true]")
             tid = self._resolve_node_ref(args[0])
             tr = g.get(tid)
             if tr.kind != "track":
@@ -1981,6 +2392,18 @@ class CommandBus:
             if "channel" in kw and str(kw["channel"]).strip():
                 new_ch = str(kw["channel"]).strip().lower().replace(" ", "_")
                 target["default_channel"] = new_ch
+            if "mute" in kw:
+                m_val = _as_bool(kw.get("mute"), False)
+                if m_val:
+                    target["mute"] = True
+                else:
+                    target.pop("mute", None)
+            if "solo" in kw:
+                s_val = _as_bool(kw.get("solo"), False)
+                if s_val:
+                    target["solo"] = True
+                else:
+                    target.pop("solo", None)
             upd_clips = _as_bool(kw.get("update_clips"), True)
             if upd_clips and new_ch != old_ch:
                 clips = [dict(cl) for cl in (tp.get("clips") or [])]
@@ -1990,8 +2413,19 @@ class CommandBus:
                 tp["clips"] = clips
             tp["lanes"] = lanes
             res = c.update_node(tid, {"payload": tp})
-            canon = format_command("track.update_lane", tid, lane_id=lid, label=target["label"], channel=new_ch)
-            return f"Updated lane {target['label']} (ch: {new_ch})", res, True, canon
+            canon_kw: dict[str, Any] = {"lane_id": lid, "label": target["label"], "channel": new_ch}
+            if "mute" in kw:
+                canon_kw["mute"] = bool(target.get("mute", False))
+            if "solo" in kw:
+                canon_kw["solo"] = bool(target.get("solo", False))
+            canon = format_command("track.update_lane", tid, **canon_kw)
+            ms_bits: list[str] = []
+            if target.get("mute"):
+                ms_bits.append("M")
+            if target.get("solo"):
+                ms_bits.append("S")
+            ms_str = f" [{'/'.join(ms_bits)}]" if ms_bits else ""
+            return f"Updated lane {target['label']} (ch: {new_ch}){ms_str}", res, True, canon
 
         if v == "track.move_lane":
             if len(args) < 1 or "lane_id" not in kw:

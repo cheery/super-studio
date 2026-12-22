@@ -550,7 +550,12 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
         lbl = _require_str("track", f"lanes[{idx}].label", ln.get("label", f"Lane {idx + 1}"), allow_empty=True)
         def_ch = _require_str("track", f"lanes[{idx}].default_channel", ln.get("default_channel", ""), allow_empty=True).strip()
         lane_defaults[lid] = def_ch
-        lanes.append({"lane_id": lid, "label": lbl, "default_channel": def_ch})
+        lane_entry: dict[str, Any] = {"lane_id": lid, "label": lbl, "default_channel": def_ch}
+        if bool(ln.get("mute", False)):
+            lane_entry["mute"] = True
+        if bool(ln.get("solo", False)):
+            lane_entry["solo"] = True
+        lanes.append(lane_entry)
 
     raw_clips = d.get("clips", [])
     if not isinstance(raw_clips, list):

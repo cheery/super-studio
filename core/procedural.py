@@ -1139,3 +1139,575 @@ def scale_time_phrase(
     if ts and ts != "4/4":
         out["time_sig"] = ts
     return out
+
+
+VALID_VOICING_SHAPES: tuple[str, ...] = (
+    "keep",
+    "close",
+    "open",
+    "drop2",
+    "drop3",
+    "spread",
+    "inv1",
+    "inv2",
+    "inv_dn",
+)
+
+VALID_BLOCK_FX_KINDS: tuple[str, ...] = (
+    "voicing",
+    "arp",
+    "rhythm",
+    "harmonize",
+    "invert",
+    "retrograde",
+    "time_scale",
+    "repeat",
+    "humanize",
+    "transpose",
+)
+
+
+def _parse_octaves_list(raw: Any) -> list[int]:
+    """Parse octave offset spec (`'0'`, `'-1,0'`, `[-1, 0, 1]`) into sorted unique ints in `[-2, 2]`."""
+    vals: list[int] = []
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.replace(" ", ",").split(",") if p.strip()]
+        for p in parts:
+            try:
+                vals.append(max(-2, min(2, int(p))))
+            except ValueError:
+                continue
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            try:
+                vals.append(max(-2, min(2, int(item))))
+            except (TypeError, ValueError):
+                continue
+    elif isinstance(raw, (int, float)):
+        vals.append(max(-2, min(2, int(raw))))
+    uniq = sorted(set(vals))
+    return uniq or [0]
+
+
+def voicing_shape_phrase(
+    src_payload: Mapping[str, Any],
+    *,
+    shape: str = "keep",
+    octaves: Sequence[int] | str = (0,),
+    bass_oct: int = 0,
+    top_oct: int = 0,
+    name: str = "",
+) -> dict[str, Any]:
+    """Universal voicing & octave shaper working on ANY phrase (chords or melodies, `SPEC-036`).
+
+    Groups simultaneous note onsets (`<= 0.05` beat) into vertical sonorities sorted low->high,
+    applies chord voicing redistribution (`close`, `open`, `drop2`, `drop3`, `spread`, `inv1`,
+    `inv2`, `inv_dn`), then duplicates/shifts notes across `octaves` plus optional `bass_oct`
+    (doubles lowest voice down) and `top_oct` (doubles highest voice up).
+    """
+    sh = str(shape or "keep").strip().lower()
+    if sh not in VALID_VOICING_SHAPES:
+        raise ValueError(f"Invalid voicing shape `{shape}`, expected one of {VALID_VOICING_SHAPES}")
+    oct_list = _parse_octaves_list(octaves)
+    b_oct = max(-2, min(0, int(bass_oct or 0)))
+    t_oct = max(0, min(2, int(top_oct or 0)))
+
+    src_notes = sorted(
+        (dict(nt) for nt in (src_payload.get("notes") or ())),
+        key=lambda n: (_note_start(n), int(n["pitch"])),
+    )
+    # Cluster notes with nearly identical onset times into vertical sonorities
+    groups: list[list[dict[str, Any]]] = []
+    for nt in src_notes:
+        st = _note_start(nt)
+        if groups and abs(st - _note_start(groups[-1][0])) <= 0.05:
+            groups[-1].append(nt)
+        else:
+            groups.append([nt])
+
+    out_notes: list[dict[str, Any]] = []
+    for grp in groups:
+        grp.sort(key=lambda n: int(n["pitch"]))
+        pitches = [int(n["pitch"]) for n in grp]
+        if len(pitches) >= 2 and sh != "keep":
+            if sh == "close":
+                base = pitches[0]
+                pitches = [base + ((p - base) % 12) for p in pitches]
+            elif sh == "open":
+                if len(pitches) == 2:
+                    pitches = [pitches[0], pitches[1] + 12]
+                else:
+                    pitches = [p + (12 if (i % 2 == 1) else 0) for i, p in enumerate(pitches)]
+            elif sh == "drop2":
+                idx = -2 if len(pitches) >= 3 else 0
+                pitches[idx] -= 12
+            elif sh == "drop3":
+                idx = -3 if len(pitches) >= 4 else (-2 if len(pitches) >= 3 else 0)
+                pitches[idx] -= 12
+            elif sh == "spread":
+                pitches = [p + (12 if (i == 1 or i >= 3) else 0) for i, p in enumerate(pitches)]
+            elif sh == "inv1":
+                pitches[0] += 12
+            elif sh == "inv2":
+                pitches[0] += 12
+                if len(pitches) >= 3:
+                    pitches[1] += 12
+            elif sh == "inv_dn":
+                pitches[-1] -= 12
+
+        shaped_pairs = sorted(
+            [(_clamp_pitch(p), nt) for p, nt in zip(pitches, grp)],
+            key=lambda x: x[0],
+        )
+        seen_p: set[int] = set()
+        for base_p, ref_nt in shaped_pairs:
+            for oct_off in oct_list:
+                ep = _clamp_pitch(base_p + 12 * oct_off)
+                if ep in seen_p:
+                    continue
+                seen_p.add(ep)
+                out_notes.append(
+                    _make_note(
+                        ep,
+                        _note_start(ref_nt),
+                        _note_dur(ref_nt),
+                        velocity=_note_vel(ref_nt),
+                        syllable=str(ref_nt.get("syllable", "")) if oct_off == 0 else "",
+                        shells=ref_nt.get("shells"),
+                    )
+                )
+        if b_oct < 0 and shaped_pairs:
+            low_p, low_nt = shaped_pairs[0]
+            bp = _clamp_pitch(low_p + 12 * b_oct)
+            if bp not in seen_p:
+                seen_p.add(bp)
+                out_notes.append(
+                    _make_note(
+                        bp,
+                        _note_start(low_nt),
+                        _note_dur(low_nt),
+                        velocity=_note_vel(low_nt),
+                        shells=low_nt.get("shells"),
+                    )
+                )
+        if t_oct > 0 and shaped_pairs:
+            hi_p, hi_nt = shaped_pairs[-1]
+            tp = _clamp_pitch(hi_p + 12 * t_oct)
+            if tp not in seen_p:
+                seen_p.add(tp)
+                out_notes.append(
+                    _make_note(
+                        tp,
+                        _note_start(hi_nt),
+                        _note_dur(hi_nt),
+                        velocity=_note_vel(hi_nt),
+                        shells=hi_nt.get("shells"),
+                    )
+                )
+
+    out_notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    base_name = str(src_payload.get("name") or "Phrase")
+    ts = str(src_payload.get("time_sig") or "4/4")
+    tags: list[str] = []
+    if sh != "keep":
+        tags.append(sh)
+    if oct_list != [0]:
+        tags.append("oct " + ",".join(f"{o:+d}" if o else "0" for o in oct_list))
+    if b_oct:
+        tags.append(f"B{b_oct:+d}")
+    if t_oct:
+        tags.append(f"T{t_oct:+d}")
+    tag_s = f" ({' · '.join(tags)})" if tags else " (Voicing)"
+    out: dict[str, Any] = {
+        "name": name or f"{base_name}{tag_s}",
+        "length_bars": _dec(_phrase_bars(src_payload)),
+        "language": str(src_payload.get("language", "")),
+        "lyrics_text": str(src_payload.get("lyrics_text", "")),
+        "notes": out_notes,
+    }
+    if ts and ts != "4/4":
+        out["time_sig"] = ts
+    return out
+
+
+def default_block_fx_module(kind: str, *, fx_id: str = "fx1") -> dict[str, Any]:
+    """Return a canonical default stackable Motif Block FX module (`SPEC-036`)."""
+    k = str(kind or "").strip().lower()
+    if k not in VALID_BLOCK_FX_KINDS:
+        raise ValueError(f"Unknown block FX kind `{kind}`, expected one of {VALID_BLOCK_FX_KINDS}")
+    defaults: dict[str, dict[str, Any]] = {
+        "voicing": {"shape": "open", "octaves": [0], "bass_oct": 0, "top_oct": 0},
+        "arp": {"pattern": "up", "rate": 0.5, "octaves": 1, "gate": 0.85, "seed": 42},
+        "rhythm": {"phrase_id": "", "mode": "chord"},
+        "harmonize": {"degree": 3, "include_source": True},
+        "invert": {"diatonic": True},
+        "retrograde": {},
+        "time_scale": {"factor": 0.5},
+        "repeat": {"times": 2},
+        "humanize": {"timing": 0.02, "vel": 10, "seed": 42},
+        "transpose": {"semitones": 0, "diatonic": 0},
+    }
+    return {"id": fx_id, "kind": k, "enabled": True, "params": dict(defaults[k])}
+
+
+def normalize_block_fx_module(raw: Mapping[str, Any], *, fallback_id: str = "fx1") -> dict[str, Any]:
+    """Validate and normalize one stackable Motif Block FX module (`SPEC-036`)."""
+    k = str(raw.get("kind") or "").strip().lower()
+    if k not in VALID_BLOCK_FX_KINDS:
+        raise ValueError(f"Invalid block FX kind `{k}`")
+    fid = str(raw.get("id") or fallback_id).strip() or fallback_id
+    enabled = bool(raw.get("enabled", True))
+    rp = dict(raw.get("params") or {})
+    if k == "voicing":
+        sh = str(rp.get("shape") or "keep").strip().lower()
+        if sh not in VALID_VOICING_SHAPES:
+            sh = "keep"
+        params: dict[str, Any] = {
+            "shape": sh,
+            "octaves": _parse_octaves_list(rp.get("octaves", [0])),
+            "bass_oct": max(-2, min(0, int(rp.get("bass_oct", 0) or 0))),
+            "top_oct": max(0, min(2, int(rp.get("top_oct", 0) or 0))),
+        }
+    elif k == "arp":
+        pat = str(rp.get("pattern") or "up").strip().lower()
+        if pat not in VALID_ARP_PATTERNS:
+            pat = "up"
+        params = {
+            "pattern": pat,
+            "rate": max(0.0625, min(4.0, round(float(Decimal(str(rp.get("rate", 0.5)))), 4))),
+            "octaves": max(1, min(3, int(rp.get("octaves", 1) or 1))),
+            "gate": max(0.1, min(1.0, round(float(Decimal(str(rp.get("gate", 0.85)))), 3))),
+            "seed": int(rp.get("seed", 42) or 42),
+        }
+    elif k == "rhythm":
+        mode = str(rp.get("mode") or "chord").strip().lower()
+        if mode not in VALID_RHYTHM_MODES:
+            mode = "chord"
+        params = {
+            "phrase_id": str(rp.get("phrase_id") or "").strip(),
+            "mode": mode,
+        }
+    elif k == "harmonize":
+        deg = max(-12, min(12, int(rp.get("degree", 3) or 3)))
+        if abs(deg) < 2:
+            deg = 3
+        params = {
+            "degree": deg,
+            "include_source": bool(rp.get("include_source", True)),
+        }
+    elif k == "invert":
+        params = {"diatonic": bool(rp.get("diatonic", True))}
+    elif k == "retrograde":
+        params = {}
+    elif k == "time_scale":
+        params = {"factor": max(0.25, min(4.0, round(float(Decimal(str(rp.get("factor", 0.5)))), 4)))}
+    elif k == "repeat":
+        params = {"times": max(2, min(8, int(rp.get("times", 2) or 2)))}
+    elif k == "humanize":
+        params = {
+            "timing": max(0.0, min(0.2, round(float(Decimal(str(rp.get("timing", 0.02)))), 4))),
+            "vel": max(0, min(40, int(rp.get("vel", 10) or 10))),
+            "seed": int(rp.get("seed", 42) or 42),
+        }
+    else:  # transpose
+        params = {
+            "semitones": max(-36, min(36, int(rp.get("semitones", 0) or 0))),
+            "diatonic": max(-14, min(14, int(rp.get("diatonic", 0) or 0))),
+        }
+    return {"id": fid, "kind": k, "enabled": enabled, "params": params}
+
+
+def normalize_arrange_block(raw: Mapping[str, Any], *, fallback_id: str = "b1") -> dict[str, Any]:
+    """Validate and normalize one `phrase.arrange` Motif Block spec (`SPEC-035` + `SPEC-036`)."""
+    bid = str(raw.get("block_id") or fallback_id).strip() or fallback_id
+    pid = str(raw.get("phrase_id") or "").strip()
+    if not pid:
+        raise ValueError("`arrange` block requires non-empty `phrase_id`")
+    sb = max(0.0, round(float(Decimal(str(raw.get("start_beat", 0.0)))), 4))
+    tr = max(-36, min(36, int(raw.get("transpose", 0) or 0)))
+    dia = max(-14, min(14, int(raw.get("diatonic_shift", 0) or 0)))
+    ts_b = max(0.0, round(float(Decimal(str(raw.get("trim_start_beats", 0.0)))), 4))
+    te_raw = raw.get("trim_end_beats")
+    te_b: float | None = None
+    if te_raw is not None and str(te_raw).strip() != "":
+        te_v = round(float(Decimal(str(te_raw))), 4)
+        if te_v <= ts_b + 1e-4:
+            raise ValueError(f"`trim_end_beats` ({te_v}) must be > `trim_start_beats` ({ts_b})")
+        te_b = te_v
+    t_scale = float(Decimal(str(raw.get("time_scale", 1.0))))
+    if not (0.25 <= t_scale <= 4.0):
+        raise ValueError(f"`time_scale` must be in [0.25, 4.0], got {t_scale}")
+    arp = str(raw.get("arp_pattern") or "").strip().lower()
+    if arp and arp not in VALID_ARP_PATTERNS:
+        raise ValueError(f"Invalid `arp_pattern` `{arp}`")
+    arp_rate = max(0.125, min(4.0, float(Decimal(str(raw.get("arp_rate", 0.5))))))
+    harm = max(-12, min(12, int(raw.get("harm_degree", 0) or 0)))
+    vel_sc = max(0.2, min(1.5, round(float(Decimal(str(raw.get("velocity_scale", 1.0)))), 3)))
+    raw_fx = raw.get("fx") or ()
+    fx_list = [
+        normalize_block_fx_module(m, fallback_id=f"fx{fi + 1}")
+        for fi, m in enumerate(raw_fx)
+        if isinstance(m, Mapping)
+    ]
+    out: dict[str, Any] = {
+        "block_id": bid,
+        "phrase_id": pid,
+        "start_beat": sb,
+        "transpose": tr,
+        "diatonic_shift": dia,
+        "trim_start_beats": ts_b,
+        "trim_end_beats": te_b,
+        "invert": bool(raw.get("invert", False)),
+        "invert_diatonic": bool(raw.get("invert_diatonic", True)),
+        "retrograde": bool(raw.get("retrograde", False)),
+        "time_scale": round(t_scale, 4),
+        "arp_pattern": arp,
+        "arp_rate": round(arp_rate, 4),
+        "harm_degree": harm,
+        "velocity_scale": vel_sc,
+        "mute": bool(raw.get("mute", False)),
+    }
+    if fx_list:
+        out["fx"] = fx_list
+    return out
+
+
+def _shift_by_scale_steps(pitch: int, steps: int, root_pc: int, scale: tuple[int, ...]) -> int:
+    """Shift `pitch` by `steps` diatonic scale degrees (`+1` = next scale note up, `-1` = down)."""
+    if steps == 0:
+        return _clamp_pitch(pitch)
+    scale_notes = [m for m in range(128) if ((m - root_pc) % 12) in scale]
+    nearest_idx = min(range(len(scale_notes)), key=lambda i: (abs(scale_notes[i] - pitch), i))
+    target_idx = max(0, min(len(scale_notes) - 1, nearest_idx + int(steps)))
+    return scale_notes[target_idx]
+
+
+def _shift_phrase_pitches(
+    pl: dict[str, Any],
+    *,
+    semitones: int = 0,
+    diatonic_steps: int = 0,
+    key: str = "C major",
+) -> dict[str, Any]:
+    if semitones == 0 and diatonic_steps == 0:
+        return pl
+    root_pc, mode = parse_key_signature(key)
+    scale = SCALE_INTERVALS.get(mode, SCALE_INTERVALS["major"])
+    shifted: list[dict[str, Any]] = []
+    for nt in pl.get("notes") or ():
+        p = int(nt["pitch"])
+        if diatonic_steps != 0:
+            p = _shift_by_scale_steps(p, diatonic_steps, root_pc, scale)
+        if semitones != 0:
+            p = _clamp_pitch(p + semitones)
+        shifted.append(
+            _make_note(
+                p,
+                _note_start(nt),
+                _note_dur(nt),
+                velocity=_note_vel(nt),
+                syllable=str(nt.get("syllable", "")),
+                shells=nt.get("shells"),
+            )
+        )
+    out = dict(pl)
+    out["notes"] = shifted
+    return out
+
+
+def evaluate_arrange_block(
+    src_payload: Mapping[str, Any],
+    block: Mapping[str, Any],
+    *,
+    key: str = "C major",
+    sources_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], float]:
+    """Evaluate one Motif Block into `(board_beat_notes, block_duration_beats)` (`SPEC-035` + `SPEC-036`)."""
+    blk = normalize_arrange_block(block)
+    src_ts = str(src_payload.get("time_sig") or "4/4")
+    src_bpb = _beats_per_bar_local(src_ts)
+    src_total_beats = _phrase_bars(src_payload) * src_bpb
+
+    ts_b = min(blk["trim_start_beats"], max(0.0, src_total_beats - 0.125))
+    te_b = src_total_beats if blk["trim_end_beats"] is None else min(src_total_beats, blk["trim_end_beats"])
+    if te_b <= ts_b + 1e-4:
+        te_b = min(src_total_beats, ts_b + 0.5)
+    span_beats = max(0.25, te_b - ts_b)
+
+    # 1. Trim / slice source notes to `[ts_b, te_b)` shifted to 0
+    trimmed_notes: list[dict[str, Any]] = []
+    for nt in src_payload.get("notes") or ():
+        ns = _note_start(nt)
+        nd = _note_dur(nt)
+        ne = ns + nd
+        if ne <= ts_b + 1e-6 or ns >= te_b - 1e-6:
+            continue
+        cs = max(ns, ts_b) - ts_b
+        ce = min(ne, te_b) - ts_b
+        cd = max(0.03125, min(span_beats - cs, ce - cs))
+        trimmed_notes.append(
+            _make_note(
+                int(nt["pitch"]),
+                cs,
+                cd,
+                velocity=_note_vel(nt),
+                syllable=str(nt.get("syllable", "")),
+                shells=nt.get("shells"),
+            )
+        )
+    cur_pl: dict[str, Any] = {
+        "name": str(src_payload.get("name") or "Motif"),
+        "length_bars": _dec(span_beats / max(0.25, src_bpb)),
+        "time_sig": src_ts,
+        "notes": trimmed_notes,
+        "lyrics_text": "",
+        "language": str(src_payload.get("language", "")),
+    }
+
+    # 2. Legacy flat block flags (backward compatibility with `SPEC-035`)
+    if blk["arp_pattern"]:
+        cur_pl = arpeggiate_phrase(cur_pl, pattern=blk["arp_pattern"], rate_beats=blk["arp_rate"], octaves=1)
+    if blk["invert"]:
+        cur_pl = invert_phrase(cur_pl, key=key, diatonic=blk["invert_diatonic"])
+    if blk["retrograde"]:
+        cur_pl = retrograde_phrase(cur_pl)
+    dur_beats = span_beats
+    if abs(blk["time_scale"] - 1.0) > 1e-4:
+        cur_pl = scale_time_phrase(cur_pl, factor=blk["time_scale"])
+        dur_beats = max(0.25, span_beats * blk["time_scale"])
+
+    # 3. Ordered stackable Block FX Rack (`SPEC-036`) — runs in exact user stack order!
+    for mod in blk.get("fx") or ():
+        if not mod.get("enabled", True):
+            continue
+        mk = str(mod.get("kind") or "")
+        mp = mod.get("params") or {}
+        if mk == "voicing":
+            cur_pl = voicing_shape_phrase(
+                cur_pl,
+                shape=str(mp.get("shape") or "keep"),
+                octaves=mp.get("octaves", [0]),
+                bass_oct=int(mp.get("bass_oct", 0) or 0),
+                top_oct=int(mp.get("top_oct", 0) or 0),
+            )
+        elif mk == "arp":
+            cur_pl = arpeggiate_phrase(
+                cur_pl,
+                pattern=str(mp.get("pattern") or "up"),
+                rate_beats=float(mp.get("rate", 0.5) or 0.5),
+                octaves=int(mp.get("octaves", 1) or 1),
+                gate=float(mp.get("gate", 0.85) or 0.85),
+                seed=int(mp.get("seed", 42) or 42),
+            )
+        elif mk == "rhythm":
+            rpid = str(mp.get("phrase_id") or "").strip()
+            r_src = (sources_by_id or {}).get(rpid)
+            if r_src is not None:
+                cur_pl = apply_rhythm_to_phrase(
+                    cur_pl,
+                    r_src,
+                    mode=str(mp.get("mode") or "chord"),
+                )
+        elif mk == "harmonize":
+            deg = int(mp.get("degree", 3) or 3)
+            if abs(deg) >= 2:
+                cur_pl = harmonize_phrase(
+                    cur_pl,
+                    degree=deg,
+                    key=key,
+                    include_source=bool(mp.get("include_source", True)),
+                )
+        elif mk == "invert":
+            cur_pl = invert_phrase(cur_pl, key=key, diatonic=bool(mp.get("diatonic", True)))
+        elif mk == "retrograde":
+            cur_pl = retrograde_phrase(cur_pl)
+        elif mk == "time_scale":
+            fac = float(mp.get("factor", 1.0) or 1.0)
+            if abs(fac - 1.0) > 1e-4:
+                cur_pl = scale_time_phrase(cur_pl, factor=fac)
+                dur_beats = max(0.25, dur_beats * fac)
+        elif mk == "repeat":
+            times = max(2, min(8, int(mp.get("times", 2) or 2)))
+            cur_pl = repeat_phrase(cur_pl, times=times)
+            dur_beats = max(0.25, dur_beats * times)
+        elif mk == "humanize":
+            cur_pl = humanize_phrase(
+                cur_pl,
+                timing_beats=float(mp.get("timing", 0.02) or 0.02),
+                vel_jitter=int(mp.get("vel", 10) or 10),
+                seed=int(mp.get("seed", 42) or 42),
+            )
+        elif mk == "transpose":
+            cur_pl = _shift_phrase_pitches(
+                cur_pl,
+                semitones=int(mp.get("semitones", 0) or 0),
+                diatonic_steps=int(mp.get("diatonic", 0) or 0),
+                key=key,
+            )
+
+    # 4. Block-level pitch drag (`diatonic_shift` + `transpose`) & legacy `harm_degree`
+    cur_pl = _shift_phrase_pitches(
+        cur_pl,
+        semitones=int(blk["transpose"]),
+        diatonic_steps=int(blk["diatonic_shift"]),
+        key=key,
+    )
+    if blk["harm_degree"] != 0 and abs(blk["harm_degree"]) >= 2:
+        cur_pl = harmonize_phrase(cur_pl, degree=blk["harm_degree"], key=key, include_source=True)
+
+    # 5. Place at `start_beat` & apply `velocity_scale`
+    sb = float(blk["start_beat"])
+    vsc = float(blk["velocity_scale"])
+    placed: list[dict[str, Any]] = []
+    for nt in cur_pl.get("notes") or ():
+        placed.append(
+            _make_note(
+                int(nt["pitch"]),
+                sb + _note_start(nt),
+                _note_dur(nt),
+                velocity=int(round(_note_vel(nt) * vsc)),
+                syllable=str(nt.get("syllable", "")),
+                shells=nt.get("shells"),
+            )
+        )
+    placed.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    return placed, dur_beats
+
+
+def arrange_phrases(
+    sources_by_id: Mapping[str, Mapping[str, Any]],
+    blocks: Sequence[Mapping[str, Any]],
+    *,
+    key: str = "C major",
+    length_bars: float | None = None,
+    time_sig: str = "4/4",
+    name: str = "",
+) -> dict[str, Any]:
+    """Evaluate a focused Piano-Roll Motif Board (`phrase.arrange`) into one canonical `phrase` (`SPEC-035` + `SPEC-036`)."""
+    bpb = _beats_per_bar_local(time_sig)
+    all_notes: list[dict[str, Any]] = []
+    max_end_beat = float(length_bars) * bpb if length_bars is not None else 4.0 * bpb
+
+    for idx, raw_blk in enumerate(blocks):
+        blk = normalize_arrange_block(raw_blk, fallback_id=f"b{idx + 1}")
+        src = sources_by_id.get(blk["phrase_id"])
+        if src is None:
+            continue
+        placed, dur_b = evaluate_arrange_block(src, blk, key=key, sources_by_id=sources_by_id)
+        max_end_beat = max(max_end_beat, float(blk["start_beat"]) + dur_b)
+        if not blk["mute"]:
+            all_notes.extend(placed)
+
+    all_notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    bars_raw = max(1.0, max_end_beat / max(0.25, bpb))
+    total_bars = float(int(bars_raw)) if abs(bars_raw - round(bars_raw)) < 1e-4 else round(bars_raw, 4)
+    out: dict[str, Any] = {
+        "name": name or "Motif Board",
+        "length_bars": _dec(total_bars),
+        "language": "fi",
+        "lyrics_text": "",
+        "notes": all_notes,
+    }
+    if time_sig and time_sig != "4/4":
+        out["time_sig"] = time_sig
+    return out

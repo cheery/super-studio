@@ -887,6 +887,29 @@ class StudioApp:
                     name=name,
                     label=label,
                 )
+            elif op == "voicing":
+                node = r.derive_phrase_voicing(
+                    g,
+                    str(body["phrase_id"]),
+                    shape=str(body.get("shape", "open")),
+                    octaves=body.get("octaves", [0]),
+                    bass_oct=int(body.get("bass_oct", 0) or 0),
+                    top_oct=int(body.get("top_oct", 0) or 0),
+                    replace_id=rep,
+                    delete_old=del_old,
+                    name=name,
+                    label=label,
+                )
+            elif op == "arrange":
+                node = r.derive_phrase_arrange(
+                    g,
+                    blocks=list(body.get("blocks") or ()),
+                    key_node_id=str(body["key_node_id"]) if body.get("key_node_id") else None,
+                    length_bars=float(body.get("length_bars", 8.0)),
+                    time_sig=str(body.get("time_sig", "4/4")),
+                    name=name,
+                    label=label,
+                )
             else:
                 raise ValueError(f"Unknown procedural phrase op `{op}`")
             self._save()

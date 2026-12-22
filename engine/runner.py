@@ -19,19 +19,23 @@ from core import (
     ProvenanceGraph,
     apply_rhythm_to_phrase,
     arpeggiate_phrase,
+    arrange_phrases,
     beats_per_bar,
     concat_phrases,
+    evaluate_arrange_block,
     generate_chord_phrase,
     generate_euclidean_phrase,
     harmonize_phrase,
     humanize_phrase,
     invert_phrase,
     merge_phrases,
+    normalize_arrange_block,
     repeat_phrase,
     retrograde_phrase,
     scale_time_phrase,
     slice_phrase,
     track_total_beats_from_grid,
+    voicing_shape_phrase,
 )
 
 from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
@@ -869,6 +873,124 @@ class StudioRunner:
             graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
         return graph.get(derived.id)
 
+    def derive_phrase_voicing(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        shape: str = "open",
+        octaves: Sequence[int] | str = (0,),
+        bass_oct: int = 0,
+        top_oct: int = 0,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a voicing/octave-shaped `phrase` via `voicing_shape_phrase` (`SPEC-036`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        payload = voicing_shape_phrase(
+            self._named_payload(src),
+            shape=shape,
+            octaves=octaves,
+            bass_oct=int(bass_oct),
+            top_oct=int(top_oct),
+            name=name,
+        )
+        derived = graph.derive(
+            "phrase.voicing",
+            inputs={"phrase": src.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params={
+                "shape": str(shape or "keep").strip().lower(),
+                "octaves": list(octaves) if isinstance(octaves, (list, tuple)) else str(octaves),
+                "bass_oct": int(bass_oct),
+                "top_oct": int(top_oct),
+            },
+            name=name,
+            label=label or payload["name"],
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    def derive_phrase_arrange(
+        self,
+        graph: ProvenanceGraph,
+        blocks: Sequence[Mapping[str, Any]] = (),
+        *,
+        key_node_id: str | None = None,
+        length_bars: float = 8.0,
+        time_sig: str = "4/4",
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a focused Piano-Roll Motif Board (`phrase.arrange`, `SPEC-035` + `SPEC-036`)."""
+        key_str, resolved_key_id = self._resolve_key_only(graph, key_node_id=key_node_id)
+        norm_blocks: list[dict[str, Any]] = []
+        used_ids: set[str] = set()
+        src_ids_ordered: list[str] = []
+        sources_by_id: dict[str, dict[str, Any]] = {}
+        for idx, raw in enumerate(blocks):
+            bid = str(raw.get("block_id") or f"b{idx + 1}").strip() or f"b{idx + 1}"
+            n_try = idx + 1
+            while bid in used_ids:
+                n_try += 1
+                bid = f"b{n_try}"
+            used_ids.add(bid)
+            blk = normalize_arrange_block({**dict(raw), "block_id": bid}, fallback_id=bid)
+            pid = blk["phrase_id"]
+            pnode = graph.get(pid)
+            if pnode.kind != "phrase":
+                raise TypeError(f"`phrase.arrange` block expects `phrase` node, got `{pnode.kind}` ({pid})")
+            if pid not in sources_by_id:
+                sources_by_id[pid] = self._named_payload(pnode)
+                src_ids_ordered.append(pid)
+            for fx_m in blk.get("fx") or ():
+                if fx_m.get("kind") == "rhythm":
+                    rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
+                    if rpid and rpid in graph and rpid not in sources_by_id:
+                        rpnode = graph.get(rpid)
+                        if rpnode.kind == "phrase":
+                            sources_by_id[rpid] = self._named_payload(rpnode)
+                            src_ids_ordered.append(rpid)
+            norm_blocks.append(blk)
+
+        disp = name or f"Motif Board {len(graph.nodes(kind='phrase')) + 1}"
+        payload = arrange_phrases(
+            sources_by_id,
+            norm_blocks,
+            key=key_str,
+            length_bars=float(length_bars),
+            time_sig=str(time_sig or "4/4"),
+            name=disp,
+        )
+        inputs: dict[str, Any] = {}
+        if src_ids_ordered:
+            inputs["phrases"] = tuple(src_ids_ordered)
+        if resolved_key_id is not None:
+            inputs["key"] = resolved_key_id
+        params = {
+            "blocks": norm_blocks,
+            "length_bars": round(float(length_bars), 4),
+            "time_sig": str(time_sig or "4/4"),
+        }
+        return graph.derive(
+            "phrase.arrange",
+            inputs=inputs,
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=disp,
+            label=label or disp,
+        )
+
     def _eval_procedural_phrase_payload(
         self,
         graph: ProvenanceGraph,
@@ -884,25 +1006,34 @@ class StudioRunner:
             return self._compute_phrase_transpose_payload(src, int(params.get("semitones", 0)))
         if command == "phrase.chords":
             prog_node = graph.get(inputs["progression"][0])
+            key_id = inputs["key"][0] if "key" in inputs else None
+            key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
             return generate_chord_phrase(
                 prog_node.as_text(),
+                key=key_str,
                 bars=float(params.get("bars", 4.0)),
                 octave=int(params.get("octave", 3)),
                 voicing=str(params.get("voicing", "close")),
-                velocity=int(params.get("velocity", 88)),
+                velocity=int(params.get("velocity", 84)),
                 gate=float(params.get("gate", 0.95)),
                 name=custom_name,
             )
         if command == "phrase.euclidean":
+            k_val = int(graph.get(inputs["k"][0]).as_decimal()) if "k" in inputs else int(params.get("k", 5))
+            n_val = int(graph.get(inputs["n"][0]).as_decimal()) if "n" in inputs else int(params.get("n", 8))
+            rot_val = int(graph.get(inputs["rot"][0]).as_decimal()) if "rot" in inputs else int(params.get("rot", 0))
             return generate_euclidean_phrase(
-                hits=int(params.get("hits", 5)),
-                steps=int(params.get("steps", 16)),
+                k_val,
+                n_val,
+                rotation=rot_val,
+                step_beats=float(params.get("step_beats", 0.25)),
                 bars=float(params.get("bars", 4.0)),
-                rotation=int(params.get("rotation", 0)),
                 pitch=int(params.get("pitch", 60)),
-                accent_vel=int(params.get("accent_vel", 104)),
-                base_vel=int(params.get("base_vel", 84)),
-                gate=float(params.get("gate", 0.75)),
+                velocity=int(params.get("velocity", 92)),
+                accent_velocity=int(params.get("accent_velocity", 116)),
+                accent_every=int(params.get("accent_every", 4)),
+                swing=float(params.get("swing", 0.0)),
+                gate=float(params.get("gate", 0.8)),
                 name=custom_name,
             )
         if command == "phrase.arpeggiate":
@@ -995,6 +1126,39 @@ class StudioRunner:
                 factor=float(params.get("factor", 0.5)),
                 name=custom_name,
             )
+        if command == "phrase.voicing":
+            src = graph.get(inputs["phrase"][0])
+            return voicing_shape_phrase(
+                self._named_payload(src),
+                shape=str(params.get("shape", "keep")),
+                octaves=params.get("octaves", [0]),
+                bass_oct=int(params.get("bass_oct", 0) or 0),
+                top_oct=int(params.get("top_oct", 0) or 0),
+                name=custom_name,
+            )
+        if command == "phrase.arrange":
+            key_id = inputs["key"][0] if "key" in inputs else None
+            key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
+            blocks = list(params.get("blocks") or ())
+            sources_by_id: dict[str, dict[str, Any]] = {}
+            for raw in blocks:
+                pid = str(raw.get("phrase_id") or "")
+                if pid and pid in graph and pid not in sources_by_id:
+                    sources_by_id[pid] = self._named_payload(graph.get(pid))
+                for fx_m in raw.get("fx") or ():
+                    if isinstance(fx_m, Mapping) and fx_m.get("kind") == "rhythm":
+                        rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
+                        if rpid and rpid in graph and rpid not in sources_by_id:
+                            sources_by_id[rpid] = self._named_payload(graph.get(rpid))
+            lb = params.get("length_bars")
+            return arrange_phrases(
+                sources_by_id,
+                blocks,
+                key=key_str,
+                length_bars=float(lb) if lb is not None else 8.0,
+                time_sig=str(params.get("time_sig") or "4/4"),
+                name=custom_name or "Motif Board",
+            )
         raise ValueError(f"Unsupported procedural phrase command `{command}`")
 
     def update_procedural_phrase(
@@ -1018,18 +1182,65 @@ class StudioRunner:
                 else:
                     eff_params[k] = v
         eff_inputs: dict[str, tuple[str, ...]] = {k: tuple(v) for k, v in orig.inputs.items()}
+        inputs_changed = inputs is not None
         if inputs:
             for k, v in inputs.items():
                 eff_inputs[k] = (v,) if isinstance(v, str) else tuple(str(x) for x in v)
+        if orig.command == "phrase.chords" and "progression" in eff_params:
+            prog_txt = str(eff_params.pop("progression") or "").strip()
+            if prog_txt:
+                cur_prog_id = eff_inputs.get("progression", ("",))[0]
+                if cur_prog_id and cur_prog_id in graph and graph.get(cur_prog_id).is_editable:
+                    ds_prog = graph.downstream(cur_prog_id, recursive=False)
+                    if set(ds_prog) <= {node_id}:
+                        graph.update_node(cur_prog_id, {"value": prog_txt, "language": "", "role": "chords"}, label=f"Chords ({prog_txt[:28]})")
+                    else:
+                        new_p = graph.create_node("text", {"value": prog_txt, "language": "", "role": "chords"}, name="", label=f"Chords ({prog_txt[:28]})")
+                        eff_inputs["progression"] = (new_p.id,)
+                        inputs_changed = True
+                else:
+                    new_p = graph.create_node("text", {"value": prog_txt, "language": "", "role": "chords"}, name="", label=f"Chords ({prog_txt[:28]})")
+                    eff_inputs["progression"] = (new_p.id,)
+                    inputs_changed = True
+        if orig.command == "phrase.euclidean":
+            for ek, u_lbl in (("k", "hits"), ("n", "steps"), ("rot", "rot")):
+                if ek in eff_params:
+                    ev = int(eff_params.pop(ek))
+                    cur_eid = eff_inputs.get(ek, ("",))[0]
+                    if cur_eid and cur_eid in graph and graph.get(cur_eid).is_editable and set(graph.downstream(cur_eid, recursive=False)) <= {node_id}:
+                        graph.update_node(cur_eid, {"value": Decimal(str(ev)), "unit": u_lbl}, label=f"{ek}={ev}")
+                    else:
+                        new_en = graph.create_node("decimal", {"value": Decimal(str(ev)), "unit": u_lbl}, name="", label=f"{ek}={ev}")
+                        eff_inputs[ek] = (new_en.id,)
+                        inputs_changed = True
+        if orig.command == "phrase.arrange" and params and "blocks" in params:
+            # Automatically keep `inputs["phrases"]` synced to all block & rhythm-FX source phrases (enforces cycle safety!)
+            uniq_pids: list[str] = []
+            for raw_b in eff_params.get("blocks") or ():
+                pid = str(raw_b.get("phrase_id") or "").strip()
+                if pid and pid not in uniq_pids:
+                    uniq_pids.append(pid)
+                for fx_m in raw_b.get("fx") or ():
+                    if isinstance(fx_m, Mapping) and fx_m.get("kind") == "rhythm":
+                        rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
+                        if rpid and rpid not in uniq_pids:
+                            uniq_pids.append(rpid)
+            if uniq_pids:
+                eff_inputs["phrases"] = tuple(uniq_pids)
+            else:
+                eff_inputs.pop("phrases", None)
+            inputs_changed = True
 
-        new_payload = self._eval_procedural_phrase_payload(graph, orig.command, eff_inputs, eff_params)
-        new_lbl = str(new_payload.get("name") or "")
+        new_payload = self._eval_procedural_phrase_payload(
+            graph, orig.command, eff_inputs, eff_params, custom_name=str(node.name or node.payload.get("name", ""))
+        )
+        new_lbl = None if orig.command == "phrase.arrange" else (str(new_payload.get("name") or "") or None)
         updated = graph.update_derivation_in_place(
             node_id,
             new_payload,
             new_params=eff_params,
-            new_inputs=eff_inputs if inputs is not None else None,
-            new_label=new_lbl or None,
+            new_inputs=eff_inputs if inputs_changed else None,
+            new_label=new_lbl,
             record_undo=True,
         )
 
@@ -1506,10 +1717,13 @@ class StudioRunner:
         gain_offset_db: float = 0.0,
         channel_override: str = "",
         visiting: set[str] | None = None,
+        lane_overrides: Mapping[str, Mapping[str, tuple[bool, bool]]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Recursively flatten a `track` (and any nested `track`s) into routed clip & automation events.
 
         Outer-track automation events appear AFTER inner-track ones so outer curves override inner curves.
+        Honors per-lane `mute` / `solo` flags (`WRK-041`, matching Mixer precedence: silenced if muted or
+        when another lane in the same track is soloed).
         """
         seen = set(visiting or ())
         if track_id in seen:
@@ -1520,10 +1734,26 @@ class StudioRunner:
         if tr.kind != "track":
             raise TypeError(f"Expected `track` node, got `{tr.kind}` ({track_id})")
 
+        ov_for_tr = (lane_overrides or {}).get(track_id) or {}
+        lane_ms: dict[str, tuple[bool, bool]] = {}
+        for ln in tr.payload.get("lanes") or ():
+            lid = str(ln.get("lane_id") or "")
+            if lid in ov_for_tr:
+                m_f, s_f = ov_for_tr[lid]
+                lane_ms[lid] = (bool(m_f), bool(s_f))
+            else:
+                lane_ms[lid] = (bool(ln.get("mute", False)), bool(ln.get("solo", False)))
+        any_lane_solo = any(s for _m, s in lane_ms.values())
+
         clips_out: list[dict[str, Any]] = []
         inner_autos: list[dict[str, Any]] = []
 
         for clip in tr.payload.get("clips") or ():
+            clid = str(clip.get("lane_id") or "")
+            if clid in lane_ms:
+                l_mut, l_sol = lane_ms[clid]
+                if l_mut or (any_lane_solo and not l_sol):
+                    continue
             src_id = str(clip.get("source_node_id") or clip.get("realization_id"))
             src = graph.get(src_id)
             abs_beat = beat_offset + float(Decimal(clip["start_beat"]))
@@ -1538,6 +1768,7 @@ class StudioRunner:
                     gain_offset_db=eff_gain,
                     channel_override=clip_ch,
                     visiting=seen,
+                    lane_overrides=lane_overrides,
                 )
                 clips_out.extend(sub_clips)
                 inner_autos.extend(sub_autos)
@@ -2550,7 +2781,7 @@ class StudioRunner:
             graph.recompute_stale(node_id, payload)
             return True, ()
 
-        if orig.command in ("phrase.slice", "phrase.invert", "phrase.retrograde", "phrase.scale_time"):
+        if orig.command in ("phrase.slice", "phrase.invert", "phrase.retrograde", "phrase.scale_time", "phrase.voicing", "phrase.arrange"):
             payload = self._eval_procedural_phrase_payload(
                 graph,
                 orig.command,

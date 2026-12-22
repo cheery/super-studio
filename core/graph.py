@@ -290,6 +290,8 @@ class ProvenanceGraph:
             if s_disp:
                 fac = float(params.get("factor", 0.5))
                 return f"{s_disp} (×{fac:g}t)"
+        elif cmd == "phrase.arrange":
+            return None
         elif cmd == "phrase.apply_rhythm":
             h_disp = _first_disp("harmony")
             if h_disp:

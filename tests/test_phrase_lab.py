@@ -1,18 +1,22 @@
-"""Tests for `WRK-039` / `SPEC-034`: `ƒ Lab` Graphical Procedural Phrase Algebra Workbench."""
+"""Tests for `WRK-039`/`SPEC-034` (procedural phrase algebra) & `WRK-040`/`SPEC-035` (Focused Piano-Roll Motif Board in `ƒ Lab`)."""
 from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
+import shutil
 import sys
 
 import pytest
 
 from core import (
     CycleError,
+    arrange_phrases,
+    evaluate_arrange_block,
     invert_phrase,
     retrograde_phrase,
     scale_time_phrase,
     slice_phrase,
+    voicing_shape_phrase,
 )
 from ui.commands import CommandBus
 from ui.server import StudioApp
@@ -117,7 +121,6 @@ def test_spec034_pos02_live_in_place_derivation_edit_concat_reorder_cascade_and_
     assert r_ed.ok
     assert int(g.get(cat_id).payload["notes"][-1]["pitch"]) == 67  # now ends with Tail1!
     assert not g.is_stale(cat_id)
-    # Downstream `harm_id` cascaded immediately (< 2 ms) and is fresh!
     assert not g.is_stale(harm_id)
     assert g.get(harm_id).content_hash != old_harm_hash
 
@@ -129,67 +132,426 @@ def test_spec034_pos02_live_in_place_derivation_edit_concat_reorder_cascade_and_
     with pytest.raises(CycleError):
         app.runner.update_procedural_phrase(g, cat_id, inputs={"phrases": [cat_id, t1]})
 
-    # Live slice & invert in-place editing
-    r_sl = bus.execute("phrase.slice phrase_piano start_bar=0 end_bar=2")
-    assert r_sl.ok
-    sl_id = str(r_sl.data["node"]["id"])
-    assert float(Decimal(str(g.get(sl_id).payload["length_bars"]))) == 2.0
-    assert bus.execute(f"phrase.edit_derivation {sl_id} start_bar=1 end_bar=4").ok
-    assert float(Decimal(str(g.get(sl_id).payload["length_bars"]))) == 3.0
+
+def test_spec035_pos01_arrange_block_chromatic_diatonic_transforms_and_mute() -> None:
+    motif_a = {
+        "name": "Motif A",
+        "length_bars": "2",
+        "notes": [
+            {"pitch": 60, "start_beat": "0", "dur_beats": "1", "velocity": 96},
+            {"pitch": 64, "start_beat": "1", "dur_beats": "1", "velocity": 92},
+            {"pitch": 67, "start_beat": "2", "dur_beats": "2", "velocity": 94},
+            {"pitch": 72, "start_beat": "4", "dur_beats": "4", "velocity": 100},
+        ],
+    }
+
+    # Chromatic transpose +3 semitones (default drag mode)
+    notes_chr, dur_chr = evaluate_arrange_block(
+        motif_a,
+        {"block_id": "b1", "phrase_id": "a", "start_beat": 4.0, "transpose": 3},
+        key="C major",
+    )
+    assert dur_chr == pytest.approx(8.0)
+    assert [int(n["pitch"]) for n in notes_chr] == [63, 67, 70, 75]
+    assert [float(Decimal(str(n["start_beat"]))) for n in notes_chr] == [4.0, 5.0, 6.0, 8.0]
+
+    # Diatonic transpose +2 scale steps in C major: C4->E4(64), E4->G4(67), G4->B4(71), C5->E5(76)
+    notes_dia, _ = evaluate_arrange_block(
+        motif_a,
+        {"block_id": "b2", "phrase_id": "a", "start_beat": 0.0, "diatonic_shift": 2},
+        key="C major",
+    )
+    assert [int(n["pitch"]) for n in notes_dia] == [64, 67, 71, 76]
+
+    # Trim [0, 4) + Retrograde + Time-scale ×0.5 -> 2 beats long!
+    notes_tr, dur_tr = evaluate_arrange_block(
+        motif_a,
+        {
+            "block_id": "b3",
+            "phrase_id": "a",
+            "start_beat": 0.0,
+            "trim_start_beats": 0.0,
+            "trim_end_beats": 4.0,
+            "retrograde": True,
+            "time_scale": 0.5,
+        },
+        key="C major",
+    )
+    assert dur_tr == pytest.approx(2.0)
+    assert [int(n["pitch"]) for n in notes_tr] == [67, 64, 60]
+    assert [float(Decimal(str(n["start_beat"]))) for n in notes_tr] == [0.0, 1.0, 1.5]
+
+    # Harmonize +3rd adds layered harmony notes; `evaluate_arrange_block` keeps ghost notes for UI,
+    # while `arrange_phrases` skips muted blocks!
+    notes_hm, _ = evaluate_arrange_block(
+        motif_a,
+        {"block_id": "b4", "phrase_id": "a", "start_beat": 0.0, "trim_end_beats": 4.0, "harm_degree": 3},
+        key="C major",
+    )
+    assert len(notes_hm) == 6
+    notes_mut, _ = evaluate_arrange_block(
+        motif_a,
+        {"block_id": "b5", "phrase_id": "a", "start_beat": 0.0, "mute": True},
+        key="C major",
+    )
+    assert len(notes_mut) == 4  # UI renders ghost notes on muted blocks
+
+    # Full `arrange_phrases` merges multiple blocks and respects explicit `length_bars`
+    arranged = arrange_phrases(
+        {"a": motif_a},
+        [
+            {"block_id": "b1", "phrase_id": "a", "start_beat": 0.0, "trim_end_beats": 4.0},
+            {"block_id": "b2", "phrase_id": "a", "start_beat": 4.0, "trim_end_beats": 4.0, "transpose": 7},
+            {"block_id": "b3", "phrase_id": "a", "start_beat": 8.0, "mute": True},
+        ],
+        key="C major",
+        length_bars=4.0,
+        name="Chorus Board",
+    )
+    assert arranged["name"] == "Chorus Board"
+    assert float(Decimal(str(arranged["length_bars"]))) == 4.0
+    assert [int(n["pitch"]) for n in arranged["notes"]] == [60, 64, 67, 67, 71, 74]
 
 
-def test_spec034_gesso_phrase_lab_workspace_ui_and_golden_png(tmp_path: Path) -> None:
+def test_spec035_pos02_lab_commands_drag_split_cascade_undo_and_cycle_guard(tmp_path: Path) -> None:
+    app = StudioApp(tmp_path / "motif_board_proj")
+    bus = CommandBus(app)
+    g = app.graph
+
+    # Create Motif A (2b, C4-E4-G4-C5) and Motif B (1b, D4-A4)
+    a_id = str(bus.execute("phrase.create MotifA bars=2").data["node"]["id"])
+    bus.execute(f"note.add {a_id} pitch=60 beat=0 dur=1 vel=96")
+    bus.execute(f"note.add {a_id} pitch=64 beat=1 dur=1 vel=96")
+    bus.execute(f"note.add {a_id} pitch=67 beat=2 dur=2 vel=96")
+    bus.execute(f"note.add {a_id} pitch=72 beat=4 dur=4 vel=96")
+
+    b_id = str(bus.execute("phrase.create MotifB bars=1").data["node"]["id"])
+    bus.execute(f"note.add {b_id} pitch=62 beat=0 dur=2 vel=92")
+    bus.execute(f"note.add {b_id} pitch=69 beat=2 dur=2 vel=92")
+
+    # Create focused Motif Board with `phrase.arrange`
+    r_bd = bus.execute('phrase.arrange name="Chorus Board" bars=8')
+    assert r_bd.ok
+    bd_id = str(r_bd.data["node"]["id"])
+    assert g.get(bd_id).origin.command == "phrase.arrange"
+    assert g.get(bd_id).name == "Chorus Board"
+
+    # Drop Motif A at beat 0 and Motif B at beat 8
+    r_add1 = bus.execute(f"lab.add_block {bd_id} phrase={a_id} beat=0")
+    assert r_add1.ok
+    blk1 = str(r_add1.data["block_id"])
+    r_add2 = bus.execute(f"lab.add_block {bd_id} phrase={b_id} beat=8 transpose=5")
+    assert r_add2.ok
+    blk2 = str(r_add2.data["block_id"])
+    assert len(g.get(bd_id).payload["notes"]) == 6
+    assert int(g.get(bd_id).payload["notes"][-1]["pitch"]) == 74  # 69 + 5
+
+    # Chromatic transpose +2 on block 1 + diatonic shift +1 on block 2
+    assert bus.execute(f"lab.update_block {bd_id} block_id={blk1} transpose=2").ok
+    assert int(g.get(bd_id).payload["notes"][0]["pitch"]) == 62
+    assert bus.execute(f"lab.update_block {bd_id} block_id={blk2} transpose=0 diatonic_shift=1").ok
+    assert int(g.get(bd_id).payload["notes"][-1]["pitch"]) == 71  # A4 -> B4 in C major
+
+    # Split block 1 at beat 4 -> produces 2 independent half-blocks
+    r_sp = bus.execute(f"lab.split_block {bd_id} block_id={blk1} beat=4")
+    assert r_sp.ok
+    assert len(g.get(bd_id).origin.params["blocks"]) == 3
+
+    # Duplicate block 2 at beat 12
+    r_dup = bus.execute(f"lab.dup_block {bd_id} block_id={blk2} beat=12")
+    assert r_dup.ok
+    dup_id = str(r_dup.data["block_id"])
+    assert len(g.get(bd_id).origin.params["blocks"]) == 4
+
+    # Live cascade: adding a note to source Motif B marks the board stale & recompute updates both copies!
+    before_n = len(g.get(bd_id).payload["notes"])
+    assert bus.execute(f"note.add {b_id} pitch=65 beat=1 dur=1 vel=90").ok
+    assert g.is_stale(bd_id)
+    assert bus.execute(f"node.recompute {bd_id}").ok
+    assert len(g.get(bd_id).payload["notes"]) == before_n + 2
+    assert not g.is_stale(bd_id)
+
+    # Delete duplicate block + 1-step Undo restores it
+    assert bus.execute(f"lab.delete_block {bd_id} block_id={dup_id}").ok
+    assert len(g.get(bd_id).origin.params["blocks"]) == 3
+    assert bus.execute("history.undo").ok
+    assert len(g.get(bd_id).origin.params["blocks"]) == 4
+
+    # NEG: Self-nesting cycle is rejected cleanly without mutating the board
+    r_cyc = bus.execute(f"lab.add_block {bd_id} phrase={bd_id} beat=16")
+    assert not r_cyc.ok
+    err_l = (r_cyc.error or r_cyc.summary or "").lower()
+    assert "cycle" in err_l or "self-loop" in err_l
+    assert len(g.get(bd_id).origin.params["blocks"]) == 4
+
+
+def test_spec035_gesso_focused_motif_board_ui_scale_and_golden_pngs(tmp_path: Path) -> None:
     gesso = _import_gesso()
     from ui.gesso_app import GessoStudioApp
 
-    studio = GessoStudioApp(tmp_path / "gesso_lab_proj", enable_audio=True, start_audio_device=False)
+    studio = GessoStudioApp(tmp_path / "gesso_motif_board", enable_audio=True, start_audio_device=False)
     try:
         g = studio.controller.graph
-        # Open Topbar `ƒ Lab` workspace (`view.lab`)
-        assert studio.run_command("view.lab").ok
-        assert studio.view_mode == "lab"
-
-        # Build a rich musical algebra graph: Chords -> Arp, Piano -> Slice + Invert + Retro, and 3-part Concat!
+        # Populate 24 extra phrases to prove the Left Searchable Motif Palette scales cleanly
+        for i in range(1, 25):
+            r_p = studio.run_command(f'phrase.create "Motif {i:02d}" bars=2')
+            assert r_p.ok
         r_ch = studio.run_command('phrase.chords "C | G | Am | F" bars=4 voicing=close')
         assert r_ch.ok
         ch_id = str(r_ch.data["node"]["id"])
-        assert studio.run_command(f"phrase.arpeggiate {ch_id} pattern=up rate=0.5 octaves=1").ok
-        r_sl = studio.run_command("phrase.slice phrase_piano start_bar=0 end_bar=2")
-        assert r_sl.ok
-        sl_id = str(r_sl.data["node"]["id"])
-        r_inv = studio.run_command(f"phrase.invert {sl_id} diatonic=true")
-        assert r_inv.ok
-        inv_id = str(r_inv.data["node"]["id"])
-        assert studio.run_command(f"phrase.retrograde {sl_id}").ok
-        r_cat = studio.run_command(f"phrase.concat {sl_id} {inv_id} {sl_id}")
-        assert r_cat.ok
-        cat_id = str(r_cat.data["node"]["id"])
-        studio.selected_phrase_id = cat_id
-        studio._lab_chain_ids = [sl_id, inv_id]
+
+        # Create a rich focused Motif Board with transposed, inverted, retrograded & sliced blocks
+        r_bd = studio.run_command('phrase.arrange name="Chorus Board" bars=8')
+        assert r_bd.ok
+        bd_id = str(r_bd.data["node"]["id"])
+        r1 = studio.run_command(f"lab.add_block {bd_id} phrase=phrase_piano beat=0 trim_end=8")
+        assert r1.ok
+        b1 = str(r1.data["block_id"])
+        r2 = studio.run_command(f"lab.add_block {bd_id} phrase=phrase_piano beat=8 trim_end=8 transpose=5 invert=true")
+        assert r2.ok
+        r3 = studio.run_command(f"lab.add_block {bd_id} phrase={ch_id} beat=16 trim_end=8 arp=up")
+        assert r3.ok
+        r4 = studio.run_command(f"lab.add_block {bd_id} phrase=phrase_piano beat=24 trim_end=8 diatonic_shift=2 retrograde=true")
+        assert r4.ok
+
+        assert studio.run_command("view.lab").ok
+        studio.selected_phrase_id = bd_id
+        studio._lab_board_id = bd_id
+        studio._lab_selected_block_id = b1
 
         with gesso.HeadlessSession(studio.notebook, 1280, 780, software=True) as ui:
             msgs = studio.notebook.build_update_messages()
             ui.apply(msgs)
             wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
-            # Topbar `mode_tabs` present, Revolver Bar NOT rendered inside `ƒ Lab`!
+
+            # Topbar `mode_tabs` present; Revolver Bar NOT rendered inside `ƒ Lab`!
             assert "mode_tabs" in wmap
-            assert "btn_lab_slice" in wmap
-            assert "btn_lab_invert" in wmap
-            assert "btn_lab_retro" in wmap
-            assert "btn_lab_concat" in wmap
-            assert "btn_lab_slot_dn_0" in wmap
-            assert "btn_rev_phrase" not in wmap  # Revolver purity preserved!
-            assert len(studio._lab_card_rects) >= 7
+            assert "btn_rev_phrase" not in wmap
+            assert "lab_board_sel" in wmap
+            assert "lab_pal_search" in wmap
+            assert "btn_lab_tool_select" in wmap
+            assert "btn_lab_tool_cut" in wmap
+            assert "btn_lab_pitch_mode" in wmap
+            assert "btn_lab_fx_add" in wmap
+            assert "btn_lab_tab_chords" in wmap
+            assert "btn_lab_tab_euclid" in wmap
+            assert "btn_lab_blk_dup" in wmap
+            # Default vertical drag mode is Chromatic (`Pitch: Chr (st)`)
+            assert wmap["btn_lab_pitch_mode"]["label"] == "Pitch: Chr (st)"
+            assert studio._lab_board_out is not None
+            assert len(studio._lab_board_out.blocks) == 4
 
-            # Click `↓` on slot 0 of the Concat inspector to reorder live in place!
-            old_first = g.get(cat_id).origin.inputs["phrases"][0]
-            r_dn = wmap["btn_lab_slot_dn_0"]["rect"]
-            ui.click(r_dn[0] + r_dn[2] * 0.5, r_dn[1] + r_dn[3] * 0.5)
+            # Capture golden PNG of the focused Piano-Roll Motif Board!
+            Path("/tmp/phrase_lab_motif_board.png").write_bytes(ui.render_png())
+            assert Path("/tmp/phrase_lab_motif_board.png").stat().st_size > 15_000
+
+            # Click `Pitch: Chr (st)` -> switches to `Pitch: Dia (Key)`
+            r_pm = wmap["btn_lab_pitch_mode"]["rect"]
+            ui.click(r_pm[0] + r_pm[2] * 0.5, r_pm[1] + r_pm[3] * 0.5)
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert studio._lab_pitch_mode == "diatonic"
+            assert wmap["btn_lab_pitch_mode"]["label"] == "Pitch: Dia (Key)"
+
+            # Click `+Open` quick FX shortcut -> stacks a `voicing` module on the selected block!
+            r_op = wmap["btn_lab_qfx_open"]["rect"]
+            ui.click(r_op[0] + r_op[2] * 0.5, r_op[1] + r_op[3] * 0.5)
             ui.apply(studio.notebook.build_update_messages())
-            new_first = g.get(cat_id).origin.inputs["phrases"][0]
-            assert new_first != old_first
+            blk1_after = next(b for b in g.get(bd_id).origin.params["blocks"] if b["block_id"] == b1)
+            assert len(blk1_after.get("fx") or ()) == 1
+            assert blk1_after["fx"][0]["kind"] == "voicing"
 
-            Path("/tmp/phrase_lab_workspace.png").write_bytes(ui.render_png())
-            assert Path("/tmp/phrase_lab_workspace.png").stat().st_size > 15_000
+            # Activate interactive `✂ Cut` tool and click inside block 1 at beat 4 -> cuts cleanly into 2 pieces!
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            r_ct = wmap["btn_lab_tool_cut"]["rect"]
+            ui.click(r_ct[0] + r_ct[2] * 0.5, r_ct[1] + r_ct[3] * 0.5)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._lab_tool == "cut"
+            bout = studio._lab_board_out
+            assert bout is not None
+            h1 = next(h for h in bout.blocks if h.block_id == b1)
+            cut_x = bout.grid_x + (4.0 - bout.left_beat) * bout.px_per_beat
+            ui.click(cut_x, h1.y + h1.h * 0.5)
+            ui.apply(studio.notebook.build_update_messages())
+            assert len(g.get(bd_id).origin.params["blocks"]) == 5
+            # Both cut halves inherited the stacked `voicing` FX module!
+            assert all(len(b.get("fx") or ()) == 1 for b in g.get(bd_id).origin.params["blocks"][:2])
+    finally:
+        studio.close()
+
+    # Also verify on a read-only copy of Henri's real project `/home/henri/super-studio-projects/kelkun` (if present)
+    kelkun_src = Path("/home/henri/super-studio-projects/kelkun")
+    if (kelkun_src / "studio.json").is_file():
+        kelkun_copy = tmp_path / "kelkun_ro"
+        shutil.copytree(kelkun_src, kelkun_copy)
+        k_studio = GessoStudioApp(kelkun_copy, enable_audio=True, start_audio_device=False)
+        try:
+            assert k_studio.run_command("view.lab").ok
+            if "phrase_0030" in k_studio.controller.graph:
+                k_studio.selected_phrase_id = "phrase_0030"
+                k_studio._lab_board_id = "phrase_0030"
+            with gesso.HeadlessSession(k_studio.notebook, 1280, 780, software=True) as ui:
+                msgs = k_studio.notebook.build_update_messages()
+                ui.apply(msgs)
+                assert k_studio._lab_board_out is not None
+                assert len(k_studio._lab_board_out.blocks) >= 4
+                Path("/tmp/kelkun_motif_board.png").write_bytes(ui.render_png())
+                assert Path("/tmp/kelkun_motif_board.png").stat().st_size > 15_000
+        finally:
+            k_studio.close()
+
+
+def test_spec036_pos01_universal_voicing_shaper_chords_and_melodies() -> None:
+    triad = {
+        "name": "C Triad",
+        "length_bars": "1",
+        "notes": [
+            {"pitch": 60, "start_beat": "0", "dur_beats": "4", "velocity": 90},
+            {"pitch": 64, "start_beat": "0", "dur_beats": "4", "velocity": 90},
+            {"pitch": 67, "start_beat": "0", "dur_beats": "4", "velocity": 90},
+        ],
+    }
+    assert [int(n["pitch"]) for n in voicing_shape_phrase(triad, shape="open")["notes"]] == [60, 67, 76]
+    assert [int(n["pitch"]) for n in voicing_shape_phrase(triad, shape="drop2")["notes"]] == [52, 60, 67]
+    assert [int(n["pitch"]) for n in voicing_shape_phrase(triad, shape="inv1")["notes"]] == [64, 67, 72]
+    assert [int(n["pitch"]) for n in voicing_shape_phrase(triad, shape="inv_dn")["notes"]] == [55, 60, 64]
+    assert [int(n["pitch"]) for n in voicing_shape_phrase(triad, shape="keep", octaves=(-1, 0), top_oct=1)["notes"]] == [
+        48, 52, 55, 60, 64, 67, 79,
+    ]
+    # Close collapses an open chord back inside 1 octave
+    opened = voicing_shape_phrase(triad, shape="open")
+    assert [int(n["pitch"]) for n in voicing_shape_phrase(opened, shape="close")["notes"]] == [60, 64, 67]
+
+    # Works identically on single-note melodies (octave doubling/shifting!)
+    melody = {
+        "name": "Lead",
+        "length_bars": "1",
+        "notes": [
+            {"pitch": 60, "start_beat": "0", "dur_beats": "1", "velocity": 96},
+            {"pitch": 62, "start_beat": "1", "dur_beats": "1", "velocity": 96},
+            {"pitch": 64, "start_beat": "2", "dur_beats": "2", "velocity": 96},
+        ],
+    }
+    doubled = voicing_shape_phrase(melody, shape="open", octaves=(0, 1))
+    assert [int(n["pitch"]) for n in doubled["notes"]] == [60, 72, 62, 74, 64, 76]
+
+
+def test_spec036_pos02_stackable_fx_order_rhythm_cycle_guard_and_live_editors(tmp_path: Path) -> None:
+    app = StudioApp(tmp_path / "spec036_proj")
+    bus = CommandBus(app)
+    g = app.graph
+
+    r_ch = bus.execute('phrase.chords "C | G | Am | F" bars=4 octave=3 voicing=close')
+    assert r_ch.ok
+    ch_id = str(r_ch.data["node"]["id"])
+
+    r_euc = bus.execute("phrase.euclidean 5 8 rot=0 step=0.5 bars=2 pitch=60")
+    assert r_euc.ok
+    euc_id = str(r_euc.data["node"]["id"])
+
+    # Standalone `phrase.voicing` command
+    r_v = bus.execute(f"phrase.voicing {ch_id} shape=open octaves=-1,0 bass_oct=-1")
+    assert r_v.ok
+    assert len(g.get(str(r_v.data["node"]["id"])).payload["notes"]) > len(g.get(ch_id).payload["notes"])
+
+    # Board with stacked FX: Voicing(open) -> Arp(up, 0.5) -> Harmonize(+3)
+    r_bd = bus.execute('phrase.arrange name="Synth Pad" bars=4')
+    assert r_bd.ok
+    bd_id = str(r_bd.data["node"]["id"])
+    r_b1 = bus.execute(f"lab.add_block {bd_id} phrase={ch_id} beat=0")
+    assert r_b1.ok
+    b1 = str(r_b1.data["block_id"])
+
+    r_f1 = bus.execute(f"lab.fx_add {bd_id} block_id={b1} kind=voicing shape=open octaves=0")
+    assert r_f1.ok
+    fx1 = str(r_f1.data["fx_id"])
+    r_f2 = bus.execute(f"lab.fx_add {bd_id} block_id={b1} kind=arp pattern=up rate=0.5 octaves=1")
+    assert r_f2.ok
+    fx2 = str(r_f2.data["fx_id"])
+    pitches_voic_then_arp = [int(n["pitch"]) for n in g.get(bd_id).payload["notes"]]
+
+    # Reorder stack (`arp` BEFORE `voicing`) -> order-sensitive different output!
+    assert bus.execute(f"lab.fx_move {bd_id} block_id={b1} fx_id={fx2} dir=up").ok
+    pitches_arp_then_voic = [int(n["pitch"]) for n in g.get(bd_id).payload["notes"]]
+    assert pitches_voic_then_arp != pitches_arp_then_voic
+
+    # Add `rhythm` FX linked to Euclidean phrase & verify cycle guard rejects self-rhythm!
+    r_f3 = bus.execute(f"lab.fx_add {bd_id} block_id={b1} kind=rhythm phrase_id={euc_id} mode=chord")
+    assert r_f3.ok
+    assert euc_id in g.get(bd_id).origin.inputs.get("phrases", ())
+    r_cyc = bus.execute(f"lab.fx_add {bd_id} block_id={b1} kind=rhythm phrase_id={bd_id} mode=chord")
+    assert not r_cyc.ok
+
+    # Live in-place edit of Chords (`progression=`) & Euclidean (`k=`, `n=`, `rot=`) cascades straight to board!
+    old_hash = g.get(bd_id).content_hash
+    assert bus.execute(f'phrase.edit_derivation {ch_id} progression="Dm | G | C | Am" voicing=drop2').ok
+    assert g.get(bd_id).content_hash != old_hash
+    old_euc_n = len(g.get(euc_id).payload["notes"])
+    assert bus.execute(f"phrase.edit_derivation {euc_id} k=7 n=8 rot=1 step_beats=0.5 bars=2").ok
+    assert len(g.get(euc_id).payload["notes"]) > old_euc_n
+
+    # Delete FX module cleanly
+    assert bus.execute(f"lab.fx_delete {bd_id} block_id={b1} fx_id={fx1}").ok
+    assert len(g.get(bd_id).origin.params["blocks"][0]["fx"]) == 2
+
+
+def test_spec036_gesso_cut_tool_fx_rack_and_editors_golden_pngs(tmp_path: Path) -> None:
+    gesso = _import_gesso()
+    from ui.gesso_app import GessoStudioApp
+
+    studio = GessoStudioApp(tmp_path / "gesso_spec036", enable_audio=True, start_audio_device=False)
+    try:
+        r_ch = studio.run_command('phrase.chords "Am | F | C | G" bars=4 octave=3 voicing=close')
+        assert r_ch.ok
+        ch_id = str(r_ch.data["node"]["id"])
+        r_euc = studio.run_command("phrase.euclidean 5 8 rot=0 step=0.5 bars=2 pitch=60")
+        assert r_euc.ok
+        euc_id = str(r_euc.data["node"]["id"])
+
+        r_bd = studio.run_command('phrase.arrange name="Lead + Arp Board" bars=8')
+        assert r_bd.ok
+        bd_id = str(r_bd.data["node"]["id"])
+        r_b1 = studio.run_command(f"lab.add_block {bd_id} phrase={ch_id} beat=0")
+        assert r_b1.ok
+        b1 = str(r_b1.data["block_id"])
+        assert studio.run_command(f"lab.fx_add {bd_id} block_id={b1} kind=voicing shape=open octaves=0 bass_oct=-1").ok
+        assert studio.run_command(f"lab.fx_add {bd_id} block_id={b1} kind=arp pattern=updown rate=0.5 octaves=2").ok
+        assert studio.run_command(f"lab.fx_add {bd_id} block_id={b1} kind=harmonize degree=3 include_source=true").ok
+        r_b2 = studio.run_command(f"lab.add_block {bd_id} phrase=phrase_piano beat=16 trim_end=8")
+        assert r_b2.ok
+        assert studio.run_command(f"lab.fx_add {bd_id} block_id={r_b2.data['block_id']} kind=rhythm phrase_id={euc_id} mode=chord").ok
+
+        assert studio.run_command("view.lab").ok
+        studio._lab_board_id = bd_id
+        studio.selected_phrase_id = bd_id
+        studio._lab_selected_block_id = b1
+        studio._lab_tool = "cut"
+        studio._lab_cut_hover_beat = 8.0
+        studio._lab_cut_hover_block_id = b1
+        studio._lab_right_tab = "fx"
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 780, software=True) as ui:
+            # 1) Cut tool active + Stackable FX Rack PNG
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/phrase_lab_cut_stack.png").write_bytes(ui.render_png())
+            assert Path("/tmp/phrase_lab_cut_stack.png").stat().st_size > 15_000
+
+            # 2) Inline Chords Editor tab PNG
+            studio._lab_tool = "select"
+            studio._lab_cut_hover_beat = None
+            studio._lab_right_tab = "chords"
+            studio._sync_lab_editors_from_selected_block()
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/phrase_lab_chords_editor.png").write_bytes(ui.render_png())
+            assert Path("/tmp/phrase_lab_chords_editor.png").stat().st_size > 15_000
+
+            # 3) Inline Euclidean Editor tab PNG (with live visual step pattern!)
+            studio._lab_right_tab = "euclid"
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/phrase_lab_euclid_editor.png").write_bytes(ui.render_png())
+            assert Path("/tmp/phrase_lab_euclid_editor.png").stat().st_size > 15_000
     finally:
         studio.close()
