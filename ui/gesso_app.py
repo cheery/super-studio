@@ -2569,12 +2569,32 @@ class GessoStudioApp:
             trim_start = max(0, int(round(trim_start_s * sr)))
             raw_te = cl.get("trim_end_sec")
             trim_end = int(round(float(raw_te) * sr)) if raw_te is not None else len(pcm)
-            seg = pcm[trim_start : min(len(pcm), max(trim_start, trim_end))]
+            seg = pcm[trim_start : min(len(pcm), max(trim_start, trim_end))].copy()
             if len(seg) == 0:
                 continue
             clip_gdb = float(cl.get("gain_db", 0.0) or 0.0)
             if abs(clip_gdb) > 1e-6:
                 seg = (seg.astype(np.float64) * (10.0 ** (clip_gdb / 20.0))).astype(np.float32)
+            # Match offline bounce (`engine/runner.py::_accumulate_clips`): smooth half-cosine
+            # clip edge micro-fades prevent clicks on takes starting/ending at non-zero amplitude (`BUG-055`)
+            clip_tail_s = float(Decimal(str(src.payload.get("tail_sec", "0"))))
+            fade_in_s = float(cl["fade_in_sec"]) if cl.get("fade_in_sec") is not None else 0.008
+            if cl.get("fade_out_sec") is not None:
+                fade_out_s = float(cl["fade_out_sec"])
+            elif clip_tail_s > 0.05 and raw_te is None:
+                fade_out_s = min(0.25, clip_tail_s * 0.45)
+            elif raw_te is not None:
+                fade_out_s = 0.060
+            else:
+                fade_out_s = 0.025
+            fade_in_n = min(int(round(fade_in_s * sr)), len(seg) // 2)
+            fade_out_n = min(int(round(fade_out_s * sr)), len(seg) // 2)
+            if fade_in_n > 1:
+                t_in = np.linspace(0.0, np.pi, fade_in_n, dtype=np.float32)
+                seg[:fade_in_n] *= (0.5 * (1.0 - np.cos(t_in)))[:, None]
+            if fade_out_n > 1:
+                t_out = np.linspace(0.0, np.pi, fade_out_n, dtype=np.float32)
+                seg[-fade_out_n:] *= (0.5 * (1.0 + np.cos(t_out)))[:, None]
             lead_in_s = float(Decimal(str(src.payload.get("lead_in_sec", "0"))))
             eff_lead = max(0.0, lead_in_s - trim_start_s)
             start_s = float(cl.get("start_beat", 0.0) or 0.0) * sec_per_beat - eff_lead

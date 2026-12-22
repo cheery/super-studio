@@ -30,9 +30,9 @@ from .audio_io import ensure_stereo_f32
 
 STUDIO_MAX_CHANNELS = 32
 DEFAULT_SAMPLE_RATE = 48000
-DEFAULT_BLOCK_FRAMES = 256
+DEFAULT_BLOCK_FRAMES = 512
 DEFAULT_FADE_MS = 40
-DEFAULT_LATENCY_MS = 30
+DEFAULT_LATENCY_MS = 64
 
 PLAYERS: dict[str, list[str]] = {
     "pw-play": [

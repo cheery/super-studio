@@ -482,3 +482,48 @@ def test_bug038_fast_dsp_warm_track_resume_and_async_loading_play(tmp_path: Path
             assert app.is_playing and not app._play_loading
         finally:
             app._meter_thread = None
+
+
+def test_bug055_smooth_soft_limit_zero_cliff_and_live_clip_edge_declick(tmp_path: Path) -> None:
+    """BUG-055: C `soft_limit` must be C1-smooth across ±0.85..±2.0 (no 0.98->0.753 cliff!),
+    and live Track playback must apply smooth clip edge micro-fades preventing sample-0 pops."""
+    from ui.gesso_app import GessoStudioApp
+
+    sr = 48000
+    # 1. Verify C `soft_limit()` is strictly monotonic & continuous across 0.0 -> 2.0 (zero step cliff!)
+    ramp = np.linspace(0.0, 2.0, 4096, dtype=np.float32)
+    stereo_ramp = np.column_stack([ramp, -ramp]).astype(np.float32)
+    with LiveAudioEngine(sample_rate=sr, fade_in=False, fade_ms=1) as eng:
+        eng.publish_scene(channels=[{"key": "ramp", "audio": stereo_ramp, "gain_db": 0.0}])
+        eng.playing = True
+        out = eng.fill(4096)
+    # Must be monotonically non-decreasing after 1ms fade, ceiling <= 0.985, zero cliff (old cliff was 0.227!)
+    left = out[100:, 0]
+    diffs = np.diff(left)
+    assert float(np.min(diffs)) >= -1e-6, f"soft_limit dropped backwards! min diff={float(np.min(diffs))}"
+    assert float(np.max(np.abs(diffs))) < 0.005, f"soft_limit discontinuity detected! max jump={float(np.max(np.abs(diffs)))}"
+    assert 0.96 < float(left[-1]) <= 0.985
+
+    # 2. Verify live Track playback smooths a clip starting abruptly at +0.5 on sample 0 (zero pop!)
+    proj = tmp_path / "proj_bug055"
+    with GessoStudioApp(proj, enable_audio=True, start_audio_device=False) as app:
+        assert app.audio is not None
+        g = app.controller.graph
+        # Inject a realization whose sample 0 jumps straight to +0.50 (like un-faded stem_synth takes)
+        abrupt = np.full((sr, 2), 0.50, dtype=np.float32)
+        sha, _ = app.controller.runner.blob_store.put_audio(abrupt, sr)
+        rn = g.create_node(
+            "realization",
+            {"audio_sha256": sha, "sample_rate": sr, "duration_sec": "1.0", "lead_in_sec": "0", "core_duration_sec": "1.0", "tail_sec": "0"},
+            name="AbruptClip",
+        )
+        r_tr = app.run_command('track.create name="PopCheck" bars=4', toast=False)
+        tid = str(r_tr.data["node"]["id"])
+        assert app.run_command(f"track.add_clip {tid} {rn.id} beat=1", toast=False).ok
+        assert app.run_command(f"focus {tid} open_editor=true", toast=False).ok
+        app._sync_audio_for_track(preserve_position=False)
+        app.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
+        app.audio.playing = True
+        live_out = app.audio.fill(sr)
+        max_step = float(np.max(np.abs(np.diff(live_out, axis=0))))
+        assert max_step < 0.02, f"Clip start popped on live Track! max_step={max_step:.4f}"

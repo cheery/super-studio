@@ -231,8 +231,16 @@ static void spawn_voice(studio_slot_state *st, double freq_hz, float vel,
 
 static inline float soft_limit(float x) {
     if (!isfinite(x)) return 0.0f;
-    if (x > 0.98f || x < -0.98f) {
-        return tanhf(x);
+    /* C1-smooth soft-knee saturator: linear identity on [-0.85, +0.85], continuous
+     * slope = 1.0 at ±0.85, smoothly asymptoting to ±0.98 (-0.18 dBFS) with ZERO
+     * step discontinuity (`BUG-055`, replacing the old 0.98 -> tanhf(0.98)=0.753 cliff). */
+    const float knee = 0.85f;
+    const float span = 0.13f;
+    if (x > knee) {
+        return knee + span * tanhf((x - knee) / span);
+    }
+    if (x < -knee) {
+        return -knee + span * tanhf((x + knee) / span);
     }
     return x;
 }
@@ -415,15 +423,15 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
             if (ramp < 0.0) ramp = 0.0;
             if (ramp > 1.0) ramp = 1.0;
         }
-        float out_l = soft_limit((float)(sum_l * st->master_smooth * ramp));
-        float out_r = soft_limit((float)(sum_r * st->master_smooth * ramp));
+        float raw_l = (float)(sum_l * st->master_smooth * ramp);
+        float raw_r = (float)(sum_r * st->master_smooth * ramp);
 
         if (accumulate) {
-            out[i * 2] += out_l;
-            out[i * 2 + 1] += out_r;
+            out[i * 2] = soft_limit(out[i * 2] + raw_l);
+            out[i * 2 + 1] = soft_limit(out[i * 2 + 1] + raw_r);
         } else {
-            out[i * 2] = out_l;
-            out[i * 2 + 1] = out_r;
+            out[i * 2] = soft_limit(raw_l);
+            out[i * 2 + 1] = soft_limit(raw_r);
         }
     }
 
