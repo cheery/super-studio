@@ -214,3 +214,57 @@ def test_commandbus_and_gesso_mixer_wasm_fx_rack_ui(tmp_path: Path) -> None:
             assert Path("/tmp/mixer_wasm_fx_rack.png").stat().st_size > 10_000
     finally:
         studio.close()
+
+
+def test_bug054_wasm_fx_pool_chain_trim_and_anti_denormal_speed() -> None:
+    """BUG-054: Shimmer Hall / chained WASM FX must not hit x86 denormal stalls during silent passages,
+    must trim leading/trailing silence bit-faithfully, and must match sequential 2-stage output."""
+    import time
+    from engine.mixer_dsp import process_fx_chain
+    from engine.wasm_fx import process_wasm_fx, process_wasm_fx_chain
+
+    sr = 48000
+    # 20-second sparse buffer (1s tone at t=5..6s, 14s trailing silence -> triggers denormals without fix!)
+    buf = np.zeros((sr * 20, 2), dtype=np.float32)
+    t = np.arange(sr, dtype=np.float32) / sr
+    tone = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    buf[sr * 5 : sr * 6, 0] = tone
+    buf[sr * 5 : sr * 6, 1] = tone
+
+    t0 = time.perf_counter()
+    out_chain, _tail, m = process_wasm_fx_chain(
+        buf,
+        sr,
+        [
+            ("gestate_tape_chorus_v1", {"wet": 0.35, "rate": 0.6, "depth": 0.4, "feedback": 0.15}),
+            ("gestate_shimmer_reverb_v1", {"wet": 0.4, "decay": 0.72, "shimmer": 0.5, "tone": 0.62}),
+        ],
+        extend_tail=False,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert out_chain.shape == buf.shape
+    # Leading 5 s silence stays silent (exact 0.0 before block start, <= 1e-20 anti-denormal inside start block)!
+    assert float(np.max(np.abs(out_chain[: sr * 5 - 256]))) == 0.0
+    assert float(np.max(np.abs(out_chain[: sr * 5]))) < 1e-18
+    assert float(np.max(np.abs(out_chain[sr * 5 : sr * 7]))) > 0.05
+    assert float(np.max(np.abs(out_chain[sr * 6 : sr * 8]))) > 1e-3  # reverb tail preserved!
+    assert elapsed_ms < 3000.0, f"WASM FX chain took too long ({elapsed_ms:.1f} ms — denormal stall?)"
+    assert m["wasm_nonfinite_samples"] == 0
+
+    # Chained output in `process_fx_chain` matches 2 separate sequential `process_wasm_fx` calls closely
+    s1, _, _ = process_wasm_fx(buf, sr, "gestate_tape_chorus_v1", knobs={"wet": 0.35, "rate": 0.6, "depth": 0.4, "feedback": 0.15}, extend_tail=False)
+    s2, _, _ = process_wasm_fx(s1, sr, "gestate_shimmer_reverb_v1", knobs={"wet": 0.4, "decay": 0.72, "shimmer": 0.5, "tone": 0.62}, extend_tail=False)
+    max_diff = float(np.max(np.abs(out_chain - s2)))
+    assert max_diff < 1e-4, f"Chained WASM FX diverged from sequential: max_diff={max_diff}"
+
+    # Verify `process_fx_chain` coalesces consecutive wasm_fx cleanly
+    out_fx, _ = process_fx_chain(
+        buf,
+        sr,
+        [
+            {"type": "wasm_fx", "enabled": True, "cartridge_id": "gestate_tape_chorus_v1", "knobs": {"wet": 0.35, "rate": 0.6, "depth": 0.4, "feedback": 0.15}},
+            {"type": "wasm_fx", "enabled": True, "cartridge_id": "gestate_shimmer_reverb_v1", "knobs": {"wet": 0.4, "decay": 0.72, "shimmer": 0.5, "tone": 0.62}},
+        ],
+        extend_tail=False,
+    )
+    assert float(np.max(np.abs(out_fx - out_chain))) < 1e-5

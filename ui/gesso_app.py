@@ -58,7 +58,7 @@ from core import (
     steps_per_bar,
     track_total_beats_from_grid,
 )
-from core.procedural import SCALE_INTERVALS, parse_key_signature
+from core.procedural import SCALE_INTERVALS, count_progression_bars, parse_key_signature
 from core.rhythm_grid import (
     cell_at_beat,
     is_default_grid,
@@ -524,7 +524,7 @@ class GessoStudioApp:
         self._lab_fx_scroll: int = 0
         self._lab_fx_scroll_accum: float = 0.0
         self._lab_chd_prog: str = "Am | F | C | G"
-        self._lab_chd_bars: str = "4"
+        self._lab_chd_bars: str = "auto"
         self._lab_chd_oct: str = "3"
         self._lab_chd_voicing: str = "close"
         self._lab_chd_gate: str = "0.95"
@@ -536,6 +536,8 @@ class GessoStudioApp:
         self._lab_euc_pitch: str = "60"
         self._lab_board_out: MotifBoardRenderResult | None = None
         self._lab_drag: dict[str, Any] | None = None
+        self._lab_vscroll_drag: bool = False
+        self._lab_hscroll_drag: bool = False
         self._lab_last_click_blk: str | None = None
         self._lab_last_click_ts: float = 0.0
         self._lab_wheel_accum: float = 0.0
@@ -4142,10 +4144,8 @@ class GessoStudioApp:
         @nb.on_click("btn_gen_chords")
         def _on_gen_chords(ctx: Any) -> None:
             prog = self._comp_chords.strip() or "Am | F | C | G"
-            active = self._active_phrase()
-            bars = float(Decimal(str(active.payload.get("length_bars", 4)))) if active else 4.0
             res = self.run_command(
-                format_command("phrase.chords", prog, bars=int(bars) if bars.is_integer() else bars, voicing=self._comp_voicing),
+                format_command("phrase.chords", prog, bars="auto", voicing=self._comp_voicing),
                 ctx=ctx,
             )
             if res.ok:
@@ -5881,6 +5881,22 @@ class GessoStudioApp:
                             self.run_command(format_command("view.focus", pid, open_editor=True), ctx=ctx, toast=False)
                 return
 
+            if rid == "lab_vscroll":
+                self._context_menu = None
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 2:
+                    self._lab_vscroll_drag = True
+                    self._lab_vscroll_from_local_y(ctx, float(loc[1]))
+                return
+
+            if rid == "lab_hscroll":
+                self._context_menu = None
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 1:
+                    self._lab_hscroll_drag = True
+                    self._lab_hscroll_from_local_x(ctx, float(loc[0]))
+                return
+
             if rid == "lab_board":
                 self._context_menu = None
                 self._handle_lab_board_pointer_down(ctx, ev, btn, sx, sy)
@@ -6524,6 +6540,16 @@ class GessoStudioApp:
                             self._mixer_drag["last_val"] = pan
                             self.run_command(format_command("mixer.set_pan", tid, pan), ctx=ctx, toast=False)
                 return
+            if self._lab_vscroll_drag and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 2:
+                    self._lab_vscroll_from_local_y(ctx, float(loc[1]))
+                return
+            if self._lab_hscroll_drag and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 1:
+                    self._lab_hscroll_from_local_x(ctx, float(loc[0]))
+                return
             if self._lab_drag is not None and ev.get("dragging"):
                 self._handle_lab_board_pointer_move(ctx, ev)
                 return
@@ -6716,6 +6742,8 @@ class GessoStudioApp:
             self._mixer_drag = None
             self._curve_drag = None
             self._lab_drag = None
+            self._lab_vscroll_drag = False
+            self._lab_hscroll_drag = False
             if was_fx_drag and self._fx_pending_edits:
                 self._fx_dirty_at = 0.0
                 if self._meter_thread is None:
@@ -6856,13 +6884,23 @@ class GessoStudioApp:
                     self._render_studio(ctx)
                 return
 
-            if rid == "lab_board":
+            if rid == "lab_hscroll":
+                delta_h = -dx if abs(dx) > 1e-6 else -dy
+                bout = self._lab_board_out
+                max_l = max(0.0, (bout.total_beats - bout.grid_w / max(10.0, bout.px_per_beat))) if bout else 64.0
+                self._lab_left_beat = max(0.0, min(max_l, round(self._lab_left_beat + delta_h * 2.0, 2)))
+                self._render_studio(ctx)
+                return
+
+            if rid in ("lab_board", "lab_key_rail", "lab_vscroll"):
                 mods = ev.get("modifiers") or {}
-                if mods.get("ctrl"):
+                if rid == "lab_board" and mods.get("ctrl"):
                     self._lab_px_per_beat = max(14.0, min(96.0, round(self._lab_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
-                elif abs(dx) > 1e-6 or mods.get("shift") or mods.get("alt"):
+                elif rid == "lab_board" and (abs(dx) > 1e-6 or mods.get("shift") or mods.get("alt")):
                     delta_h = -dx if abs(dx) > 1e-6 else -dy
-                    self._lab_left_beat = max(0.0, round(self._lab_left_beat + delta_h * 2.0, 2))
+                    bout = self._lab_board_out
+                    max_l = max(0.0, (bout.total_beats - bout.grid_w / max(10.0, bout.px_per_beat)) + 4.0) if bout else 64.0
+                    self._lab_left_beat = max(0.0, min(max_l, round(self._lab_left_beat + delta_h * 2.0, 2)))
                 else:
                     self._lab_wheel_accum += dy
                     steps = 0
@@ -12748,7 +12786,11 @@ class GessoStudioApp:
             pid_txt = src.origin.inputs.get("progression", ("",))[0]
             if pid_txt and pid_txt in g:
                 self._lab_chd_prog = g.get(pid_txt).as_text()
-            self._lab_chd_bars = f"{float(src.origin.params.get('bars', 4)):g}"
+            raw_b_p = src.origin.params.get("bars", "auto")
+            if raw_b_p is None or (isinstance(raw_b_p, str) and raw_b_p.strip().lower() in ("", "auto", "none")):
+                self._lab_chd_bars = "auto"
+            else:
+                self._lab_chd_bars = f"{float(raw_b_p):g}"
             self._lab_chd_oct = str(int(src.origin.params.get("octave", 3)))
             self._lab_chd_voicing = str(src.origin.params.get("voicing", "close"))
             self._lab_chd_gate = f"{float(src.origin.params.get('gate', 0.95)):g}"
@@ -12760,6 +12802,41 @@ class GessoStudioApp:
             self._lab_euc_step = f"{float(src.origin.params.get('step_beats', 0.5)):g}"
             self._lab_euc_bars = f"{float(src.origin.params.get('bars', 2)):g}"
             self._lab_euc_pitch = str(int(src.origin.params.get("pitch", 60)))
+
+    def _lab_vscroll_from_local_y(self, ctx: Any, ly: float) -> None:
+        bout = self._lab_board_out
+        if bout is None or bout.grid_h <= 1.0:
+            return
+        min_top = LAB_MIN_PITCH + bout.visible_rows - 1
+        span = max(1, LAB_MAX_PITCH - min_top)
+        full_rows = max(1, LAB_MAX_PITCH - LAB_MIN_PITCH + 1)
+        thumb_h = max(24.0, (bout.grid_h - 4.0) * min(1.0, bout.visible_rows / float(full_rows)))
+        travel = max(1.0, (bout.grid_h - 4.0) - thumb_h)
+        frac = max(0.0, min(1.0, (ly - 2.0 - thumb_h * 0.5) / travel))
+        new_top = int(round(LAB_MAX_PITCH - frac * span))
+        new_top = max(min_top, min(LAB_MAX_PITCH, new_top))
+        if new_top != self._lab_top_pitch:
+            self._lab_top_pitch = new_top
+            self._render_studio(ctx)
+
+    def _lab_hscroll_from_local_x(self, ctx: Any, lx: float) -> None:
+        bout = self._lab_board_out
+        if bout is None or bout.grid_w <= 1.0:
+            return
+        vis_b = bout.grid_w / max(10.0, bout.px_per_beat)
+        max_left = max(0.0, bout.total_beats - vis_b)
+        if max_left <= 1e-6:
+            if self._lab_left_beat != 0.0:
+                self._lab_left_beat = 0.0
+                self._render_studio(ctx)
+            return
+        thumb_w = max(28.0, (bout.grid_w - 4.0) * min(1.0, vis_b / max(0.01, bout.total_beats)))
+        travel = max(1.0, (bout.grid_w - 4.0) - thumb_w)
+        frac = max(0.0, min(1.0, (lx - 2.0 - thumb_w * 0.5) / travel))
+        new_left = round(frac * max_left, 2)
+        if abs(new_left - self._lab_left_beat) >= 0.01:
+            self._lab_left_beat = new_left
+            self._render_studio(ctx)
 
     def _update_lab_cut_hover(self, ctx: Any, ev: dict[str, Any]) -> None:
         """Track snapped cut-line beat & hovered block while the interactive `✂ Cut` tool is active."""
@@ -13425,8 +13502,9 @@ class GessoStudioApp:
         # --- Inline Chords Editor Handlers (`SPEC-036`) ---
 
         @nb.on_change("lab_chd_prog")
-        def _on_lab_chd_prog(_ctx: Any, ev: dict[str, Any]) -> None:
+        def _on_lab_chd_prog(ctx: Any, ev: dict[str, Any]) -> None:
             self._lab_chd_prog = str(ev.get("value", ""))
+            self._render_studio(ctx)
 
         @nb.on_change("lab_chd_bars")
         def _on_lab_chd_bars(ctx: Any) -> None:
@@ -13459,7 +13537,8 @@ class GessoStudioApp:
         @nb.on_click("btn_lab_chd_create")
         def _on_lab_chd_create(ctx: Any) -> None:
             prog = self._lab_chd_prog.strip() or "Am | F | C | G"
-            bars_v = float(self._lab_chd_bars or "4")
+            raw_b = (self._lab_chd_bars or "auto").strip().lower()
+            bars_v: float | str = "auto" if raw_b in ("", "auto", "none") else float(raw_b)
             oct_v = int(self._lab_chd_oct or "3")
             gate_v = float(self._lab_chd_gate or "0.95")
             res = self.run_command(
@@ -13490,12 +13569,14 @@ class GessoStudioApp:
                 ctx.toast("Selected block source is not a Chord phrase")
                 return
             prog = self._lab_chd_prog.strip() or "Am | F | C | G"
+            raw_b = (self._lab_chd_bars or "auto").strip().lower()
+            bars_v: float | str = "auto" if raw_b in ("", "auto", "none") else float(raw_b)
             self.run_command(
                 format_command(
                     "phrase.edit_derivation",
                     spid,
                     progression=prog,
-                    bars=float(self._lab_chd_bars or "4"),
+                    bars=bars_v,
                     octave=int(self._lab_chd_oct or "3"),
                     voicing=self._lab_chd_voicing,
                     gate=float(self._lab_chd_gate or "0.95"),
@@ -13884,7 +13965,25 @@ class GessoStudioApp:
             hw = (iw - 6.0) / 2.0
             sc.text(ix, iy + 78.0, "Bars", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
             sc.text(ix + hw + 6.0, iy + 78.0, "Octave", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
-            nb.dropdown("lab_chd_bars", "", [("1", "1 bar"), ("2", "2 bars"), ("4", "4 bars"), ("8", "8 bars")], value=self._lab_chd_bars, rect=(ix, iy + 92.0, hw, 26.0))
+            prog_n = count_progression_bars(self._lab_chd_prog)
+            chd_bar_opts: list[tuple[str, str]] = [
+                ("auto", f"Auto ({prog_n}b)"),
+                ("1", "1 bar"),
+                ("2", "2 bars"),
+                ("3", "3 bars"),
+                ("4", "4 bars"),
+                ("5", "5 bars"),
+                ("6", "6 bars"),
+                ("7", "7 bars"),
+                ("8", "8 bars"),
+                ("9", "9 bars"),
+                ("10", "10 bars"),
+                ("12", "12 bars"),
+                ("16", "16 bars"),
+            ]
+            if self._lab_chd_bars and not any(k == self._lab_chd_bars for k, _ in chd_bar_opts):
+                chd_bar_opts.append((self._lab_chd_bars, f"{self._lab_chd_bars} bars"))
+            nb.dropdown("lab_chd_bars", "", chd_bar_opts, value=self._lab_chd_bars, rect=(ix, iy + 92.0, hw, 26.0))
             nb.dropdown("lab_chd_oct", "", [("2", "Oct 2"), ("3", "Oct 3"), ("4", "Oct 4"), ("5", "Oct 5")], value=self._lab_chd_oct, rect=(ix + hw + 6.0, iy + 92.0, hw, 26.0))
 
             sc.text(ix, iy + 126.0, "Base Voicing", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
@@ -13907,8 +14006,21 @@ class GessoStudioApp:
             can_upd_chd = sel_src is not None and sel_src.is_derived and getattr(sel_src.origin, "command", "") == "phrase.chords"
             if can_upd_chd:
                 nb.button("btn_lab_chd_update", "↻ Update Selected Chords", accent=C.from_hex(0x0284C7), rect=(ix, iy + 212.0, iw, 28.0))
+            tip_y = iy + (252.0 if can_upd_chd else 218.0)
+            if self._lab_chd_bars != "auto":
+                try:
+                    sel_b_num = float(self._lab_chd_bars)
+                except ValueError:
+                    sel_b_num = float(prog_n)
+                if sel_b_num + 1e-6 < float(prog_n):
+                    sc.text(
+                        ix, tip_y,
+                        f"⚠ Prog has {prog_n}b (truncates to {sel_b_num:g}b)\nSwitch Bars to Auto ({prog_n}b)!",
+                        font_size=8.6, mono=True, color=C.from_hex(0xFBBF24),
+                    )
+                    tip_y += 28.0
             sc.text(
-                ix, iy + (252.0 if can_upd_chd else 218.0),
+                ix, tip_y,
                 "Tip: Stack 'Voicing/Oct' in ƒ FX\nto open/close/double ANY phrase!",
                 font_size=8.8, mono=True, color=C.from_hex(0x64748B),
             )
@@ -13948,7 +14060,10 @@ class GessoStudioApp:
             sc.text(ix, iy + 96.0, "Step", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
             sc.text(ix + hw + 6.0, iy + 96.0, "Bars", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
             nb.dropdown("lab_euc_step", "", [("0.25", "1/16"), ("0.5", "1/8"), ("1", "1/4")], value=self._lab_euc_step, rect=(ix, iy + 110.0, hw, 26.0))
-            nb.dropdown("lab_euc_bars", "", [("1", "1 bar"), ("2", "2 bars"), ("4", "4 bars")], value=self._lab_euc_bars, rect=(ix + hw + 6.0, iy + 110.0, hw, 26.0))
+            euc_bar_opts = [(str(b), f"{b} bar" if b == 1 else f"{b} bars") for b in (1, 2, 3, 4, 5, 6, 7, 8)]
+            if self._lab_euc_bars and not any(k == self._lab_euc_bars for k, _ in euc_bar_opts):
+                euc_bar_opts.append((self._lab_euc_bars, f"{self._lab_euc_bars} bars"))
+            nb.dropdown("lab_euc_bars", "", euc_bar_opts, value=self._lab_euc_bars, rect=(ix + hw + 6.0, iy + 110.0, hw, 26.0))
 
             sc.text(ix, iy + 144.0, "Pitch", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
             nb.dropdown(

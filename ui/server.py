@@ -738,12 +738,18 @@ class StudioApp:
             del_old = bool(body.get("delete_old", False))
 
             if op == "chords":
+                raw_b = body.get("bars")
+                bars_arg: float | str = (
+                    "auto"
+                    if raw_b is None or (isinstance(raw_b, str) and raw_b.strip().lower() in ("", "auto", "none"))
+                    else float(raw_b)
+                )
                 node = r.derive_phrase_chords(
                     g,
                     progression=str(body["progression"]) if body.get("progression") is not None else None,
                     progression_node_id=str(body["progression_node_id"]) if body.get("progression_node_id") else None,
                     key_node_id=str(body["key_node_id"]) if body.get("key_node_id") else None,
-                    bars=float(body.get("bars", 4.0)),
+                    bars=bars_arg,
                     octave=int(body.get("octave", 3)),
                     voicing=str(body.get("voicing", "close")),
                     velocity=int(body.get("velocity", 84)),

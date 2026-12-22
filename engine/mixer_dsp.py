@@ -317,14 +317,18 @@ def _apply_drive(audio: np.ndarray, amount: float) -> np.ndarray:
     amt = max(0.0, min(1.0, float(amount)))
     if amt <= 1e-4:
         return audio
-    pre = 1.0 + amt * 5.0
-    sat = np.tanh(audio * pre) / math.tanh(pre)
-    # Unity-RMS gain-staging compensation: keep harmonic warmth without a +5..+13 dB loudness jump!
-    in_rms = float(np.sqrt(np.mean(audio * audio)))
-    out_rms = float(np.sqrt(np.mean(sat * sat)))
-    if in_rms > 1e-6 and out_rms > 1e-6:
-        sat = sat * min(1.0, in_rms / out_rms)
-    return sat
+    pre = np.float32(1.0 + amt * 5.0)
+    inv_norm = np.float32(1.0 / math.tanh(float(pre)))
+    a32 = np.asarray(audio, dtype=np.float32)
+    sat = a32 * pre
+    np.tanh(sat, out=sat)
+    sat *= inv_norm
+    # Unity-RMS gain-staging compensation via fast L2 norm (avoids 2 extra 100MB float64 temporaries!)
+    in_norm = float(np.linalg.norm(a32))
+    out_norm = float(np.linalg.norm(sat))
+    if in_norm > 1e-6 and out_norm > 1e-6:
+        sat *= np.float32(min(1.0, in_norm / out_norm))
+    return sat.astype(np.float64)
 
 
 def _apply_chorus(audio: np.ndarray, sr: int, depth_ms: float = 6.0, rate_hz: float = 0.8, wet: float = 0.3) -> np.ndarray:
@@ -497,6 +501,7 @@ def process_fx_chain(
     sc_map = sidechain_buffers or {}
     # Fuse consecutive linear biquad modules (`hpf`, `eq3`) into one single pass for maximum throughput!
     pending_biquads: list[tuple[float, float, float, float, float]] = []
+    pending_wasm: list[tuple[str, Mapping[str, Any] | None]] = []
 
     def _flush_biquads() -> None:
         nonlocal arr
@@ -504,10 +509,32 @@ def process_fx_chain(
             arr = _apply_biquad_cascade(arr, pending_biquads, in_place=True)
             pending_biquads.clear()
 
+    def _flush_wasm() -> None:
+        nonlocal arr
+        if pending_wasm:
+            from .wasm_fx import process_wasm_fx_chain
+
+            out_f32, _fx_tail, _metrics = process_wasm_fx_chain(
+                arr.astype(np.float32),
+                sample_rate,
+                pending_wasm,
+                extend_tail=False,
+            )
+            arr = out_f32.astype(np.float64)
+            pending_wasm.clear()
+
     for mod in modules:
         if not mod.get("enabled", True):
             continue
         mtype = str(mod.get("type", "")).lower()
+        if mtype == "wasm_fx":
+            _flush_biquads()
+            cid = str(mod.get("cartridge_id") or "").strip()
+            if cid:
+                knobs = mod.get("knobs") if isinstance(mod.get("knobs"), Mapping) else {}
+                pending_wasm.append((cid, knobs))
+            continue
+        _flush_wasm()
         if mtype == "hpf":
             pending_biquads.append(_biquad_coeffs_highpass(sample_rate, float(mod.get("freq_hz", 80.0))))
         elif mtype == "eq3":
@@ -565,23 +592,9 @@ def process_fx_chain(
         elif mtype == "limiter":
             _flush_biquads()
             arr = _apply_limiter(arr, ceiling_db=float(mod.get("ceiling_db", -1.0)))
-        elif mtype == "wasm_fx":
-            _flush_biquads()
-            cid = str(mod.get("cartridge_id") or "").strip()
-            if cid:
-                from .wasm_fx import process_wasm_fx
-
-                knobs = mod.get("knobs") if isinstance(mod.get("knobs"), Mapping) else {}
-                out_f32, _fx_tail, _metrics = process_wasm_fx(
-                    arr.astype(np.float32),
-                    sample_rate,
-                    cid,
-                    knobs=knobs,
-                    extend_tail=False,
-                )
-                arr = out_f32.astype(np.float64)
 
     _flush_biquads()
+    _flush_wasm()
     return arr.astype(np.float32), added_tail_sec
 
 

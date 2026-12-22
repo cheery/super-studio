@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
 import subprocess
@@ -387,8 +388,196 @@ class _WasmFxWorkerClient:
             self._proc = None
 
 
-_FX_WORKER = _WasmFxWorkerClient()
+class _WasmFxWorkerPool:
+    """Multi-process pool of persistent warm Node.js V8 workers (`engine/wasm_worker.mjs --serve`).
+
+    Lazily spawns up to `max_workers` workers on demand so concurrent Mixer channel FX threads
+    run genuinely in parallel across CPU cores instead of serializing behind one lock (`BUG-054`).
+    """
+
+    def __init__(self, max_workers: int | None = None) -> None:
+        n_cpu = os.cpu_count() or 4
+        self._max_workers = max(2, min(8, int(max_workers or n_cpu)))
+        self._idle: queue.LifoQueue[_WasmFxWorkerClient] = queue.LifoQueue()
+        self._all: list[_WasmFxWorkerClient] = []
+        self._create_lock = threading.Lock()
+        self._sem = threading.Semaphore(self._max_workers)
+
+    def _acquire(self) -> _WasmFxWorkerClient:
+        self._sem.acquire()
+        try:
+            return self._idle.get_nowait()
+        except queue.Empty:
+            with self._create_lock:
+                worker = _WasmFxWorkerClient()
+                self._all.append(worker)
+                return worker
+
+    def _release(self, worker: _WasmFxWorkerClient) -> None:
+        self._idle.put(worker)
+        self._sem.release()
+
+    def run_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        worker = self._acquire()
+        try:
+            return worker.run_job(job)
+        finally:
+            self._release(worker)
+
+    def close(self) -> None:
+        with self._create_lock:
+            workers = list(self._all)
+            self._all.clear()
+        for w in workers:
+            w.close()
+
+
+_FX_WORKER = _WasmFxWorkerPool()
 atexit.register(_FX_WORKER.close)
+
+
+def _fast_ipc_temp_root() -> str | None:
+    """Prefer `/dev/shm` RAM tmpfs on Linux when writable to avoid disk I/O for large PCM buffers."""
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+        return str(shm)
+    return None
+
+
+def _active_audio_span(buf: np.ndarray, threshold: float = 1e-7) -> tuple[int, int] | None:
+    """Find `(first_active_frame, last_active_frame_excl)` in `< 2 ms` via vectorized block scan."""
+    n = len(buf)
+    if n == 0:
+        return None
+    blk = 256
+    n_blk = n // blk
+    active_blocks: np.ndarray | None = None
+    if n_blk > 0:
+        head = buf[: n_blk * blk].reshape(n_blk, blk * 2)
+        active_blocks = np.flatnonzero(np.max(np.abs(head), axis=1) > threshold)
+    rem_active = bool(n_blk * blk < n and float(np.max(np.abs(buf[n_blk * blk :]))) > threshold)
+    if (active_blocks is None or len(active_blocks) == 0) and not rem_active:
+        return None
+    first_f = int(active_blocks[0]) * blk if (active_blocks is not None and len(active_blocks) > 0) else n_blk * blk
+    last_f = n if rem_active else min(n, (int(active_blocks[-1]) + 1) * blk)
+    return first_f, last_f
+
+
+def process_wasm_fx_chain(
+    audio: np.ndarray,
+    sample_rate: int,
+    stages: Sequence[tuple[str, Mapping[str, Any] | None]],
+    *,
+    extend_tail: bool = True,
+    search_dirs: Sequence[Path | str] | None = None,
+) -> tuple[np.ndarray, float, dict[str, Any]]:
+    """Process stereo float32 audio through one or more consecutive Gestate WASM FX cartridges
+    in a single worker pass, trimming leading/trailing silence for bit-exact multi-x speedup (`BUG-054`)."""
+    arr = ensure_stereo_f32(audio)
+    if len(arr) == 0 or not stages:
+        return arr, 0.0, {"render_ms": 0.0, "wasm_nonfinite_samples": 0}
+
+    resolved: list[tuple[WasmFxCartridge, Mapping[str, Any] | None]] = [
+        (resolve_fx_cartridge(cid, search_dirs=search_dirs), knobs)
+        for cid, knobs in stages
+    ]
+    work_sr = resolved[0][0].sample_rate
+    # Fallback cleanly if mixed sample rates exist in a chain
+    if any(c.sample_rate != work_sr for c, _ in resolved):
+        cur = arr
+        tot_tail = 0.0
+        last_m: dict[str, Any] = {}
+        for cid, knobs in stages:
+            cur, t_s, last_m = process_wasm_fx(
+                cur, sample_rate, cid, knobs=knobs, extend_tail=extend_tail, search_dirs=search_dirs
+            )
+            tot_tail += t_s
+        return cur, tot_tail, last_m
+
+    in_buf = resample_linear(arr, sample_rate, work_sr) if sample_rate != work_sr else arr
+    in_buf = np.ascontiguousarray(in_buf, dtype=np.float32)
+
+    max_default_tail = max((c.default_tail_sec for c, _ in resolved), default=0.0)
+    sum_default_tail = sum(c.default_tail_sec for c, _ in resolved)
+    tail_sec = max_default_tail if extend_tail else 0.0
+    tail_frames = int(round(tail_sec * work_sr))
+    total_out_frames = len(in_buf) + tail_frames
+
+    # Fast bit-exact active-span trim: causal zero-state WASM FX produces exact 0.0 before first active sample,
+    # and decays smoothly within `post_ring_frames` after the last active sample!
+    span = _active_audio_span(in_buf)
+    if span is None:
+        out_zero = np.zeros((total_out_frames, 2), dtype=np.float32)
+        if work_sr != sample_rate:
+            out_zero = resample_linear(out_zero, work_sr, sample_rate)
+        return out_zero.astype(np.float32), float(tail_sec), {
+            "cartridge_id": resolved[-1][0].id,
+            "render_ms": 0.0,
+            "peak_abs": 0.0,
+            "wasm_nonfinite_samples": 0,
+            "warm_hit": True,
+            "trimmed_silent": True,
+        }
+
+    first_f, last_f = span
+    # Preserve generous ring-out headroom (>= 8 s or 3.0× sum of cartridge tails) after last active frame
+    ring_pad_sec = max(8.0, sum_default_tail * 3.0)
+    ring_pad_frames = int(round(ring_pad_sec * work_sr))
+    active_end = min(total_out_frames, last_f + ring_pad_frames)
+    slice_in_end = min(len(in_buf), active_end)
+    slice_tail = max(0, active_end - slice_in_end)
+    sub_in = np.ascontiguousarray(in_buf[first_f:slice_in_end], dtype=np.float32)
+
+    chain_specs = [
+        {
+            "wasm_path": str(cart.wasm_path),
+            "in_channels": cart.in_channels,
+            "out_channels": cart.out_channels,
+            "in_l_slot": cart.in_l_slot,
+            "in_r_slot": cart.in_r_slot,
+            "state_bytes": cart.state_bytes,
+            "slot_count": cart.slot_count,
+            "slot_types": list(cart.slot_types),
+            "init_slots": cart.build_init_slots(knobs),
+        }
+        for cart, knobs in resolved
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="ss-wasm-fx-", dir=_fast_ipc_temp_root()) as td:
+        in_path = Path(td) / "in.f32"
+        out_path = Path(td) / "out.f32"
+        sub_in.tofile(in_path)
+        job: dict[str, Any] = {
+            "mode": "audio_fx",
+            "input_pcm_path": str(in_path),
+            "output_pcm_path": str(out_path),
+            "sample_rate": work_sr,
+            "tail_frames": slice_tail,
+            "chain": chain_specs,
+        }
+        res = _FX_WORKER.run_job(job)
+        out_flat = np.fromfile(out_path, dtype=np.float32)
+        sub_out = out_flat.reshape(-1, 2)
+
+    if first_f == 0 and len(sub_out) == total_out_frames:
+        out_stereo = sub_out
+    else:
+        out_stereo = np.zeros((total_out_frames, 2), dtype=np.float32)
+        copy_n = min(len(sub_out), total_out_frames - first_f)
+        if copy_n > 0:
+            out_stereo[first_f : first_f + copy_n] = sub_out[:copy_n]
+
+    if work_sr != sample_rate:
+        out_stereo = resample_linear(out_stereo, work_sr, sample_rate)
+
+    metrics = {
+        "cartridge_id": resolved[-1][0].id,
+        "render_ms": float(res.get("render_ms", 0.0)),
+        "peak_abs": float(res.get("peak_abs", 0.0)),
+        "wasm_nonfinite_samples": int(res.get("wasm_nonfinite_samples", 0)),
+        "warm_hit": bool(res.get("warm_hit", False)),
+    }
+    return out_stereo.astype(np.float32), float(tail_sec), metrics
 
 
 def process_wasm_fx(
@@ -404,51 +593,10 @@ def process_wasm_fx(
 
     Returns `(processed_stereo_f32, added_tail_sec, metrics_dict)`.
     """
-    arr = ensure_stereo_f32(audio)
-    if len(arr) == 0:
-        return arr, 0.0, {"render_ms": 0.0, "wasm_nonfinite_samples": 0}
-
-    cart = resolve_fx_cartridge(cartridge_id, search_dirs=search_dirs)
-    work_sr = cart.sample_rate
-    in_buf = resample_linear(arr, sample_rate, work_sr) if sample_rate != work_sr else arr
-    in_buf = np.ascontiguousarray(in_buf, dtype=np.float32)
-
-    tail_sec = cart.default_tail_sec if extend_tail else 0.0
-    tail_frames = int(round(tail_sec * work_sr))
-    init_slots = cart.build_init_slots(knobs)
-
-    with tempfile.TemporaryDirectory(prefix="ss-wasm-fx-") as td:
-        in_path = Path(td) / "in.f32"
-        out_path = Path(td) / "out.f32"
-        in_buf.tofile(in_path)
-        job = {
-            "mode": "audio_fx",
-            "wasm_path": str(cart.wasm_path),
-            "input_pcm_path": str(in_path),
-            "output_pcm_path": str(out_path),
-            "sample_rate": work_sr,
-            "in_channels": cart.in_channels,
-            "out_channels": cart.out_channels,
-            "in_l_slot": cart.in_l_slot,
-            "in_r_slot": cart.in_r_slot,
-            "state_bytes": cart.state_bytes,
-            "slot_count": cart.slot_count,
-            "slot_types": list(cart.slot_types),
-            "init_slots": init_slots,
-            "tail_frames": tail_frames,
-        }
-        res = _FX_WORKER.run_job(job)
-        out_flat = np.fromfile(out_path, dtype=np.float32)
-        out_stereo = out_flat.reshape(-1, 2)
-
-    if work_sr != sample_rate:
-        out_stereo = resample_linear(out_stereo, work_sr, sample_rate)
-
-    metrics = {
-        "cartridge_id": cart.id,
-        "render_ms": float(res.get("render_ms", 0.0)),
-        "peak_abs": float(res.get("peak_abs", 0.0)),
-        "wasm_nonfinite_samples": int(res.get("wasm_nonfinite_samples", 0)),
-        "warm_hit": bool(res.get("warm_hit", False)),
-    }
-    return out_stereo.astype(np.float32), float(tail_sec), metrics
+    return process_wasm_fx_chain(
+        audio,
+        sample_rate,
+        [(cartridge_id, knobs)],
+        extend_tail=extend_tail,
+        search_dirs=search_dirs,
+    )

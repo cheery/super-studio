@@ -607,8 +607,12 @@ class CommandBus:
             prog = kw.get("progression") or (" ".join(args) if args else "")
             prog_nid = self._resolve_node_ref(kw["progression_node_id"]) if kw.get("progression_node_id") else None
             if not prog and not prog_nid:
-                raise ValueError("Usage: phrase.chords \"Am | F | C | G\" [bars=4] [voicing=close] [octave=3]")
-            bars = float(kw.get("bars", "4"))
+                raise ValueError("Usage: phrase.chords \"Am | F | C | G\" [bars=auto|N] [voicing=close] [octave=3]")
+            raw_bars = kw.get("bars")
+            if raw_bars is None or str(raw_bars).strip().lower() in ("", "auto", "none"):
+                bars_val: float | str = "auto"
+            else:
+                bars_val = float(raw_bars)
             voicing = str(kw.get("voicing", "close"))
             octave = int(kw.get("octave", "3"))
             vel = int(kw.get("velocity", kw.get("vel", "84")))
@@ -618,7 +622,7 @@ class CommandBus:
                 "progression": prog if not prog_nid else None,
                 "progression_node_id": prog_nid,
                 "key_node_id": key_nid,
-                "bars": bars,
+                "bars": bars_val,
                 "voicing": voicing,
                 "octave": octave,
                 "velocity": vel,
@@ -627,10 +631,15 @@ class CommandBus:
             })
             new_id = str(res["node"]["id"])
             self._call_hook("on_node_selected", new_id)
+            bars_fmt: Any = (
+                "auto"
+                if isinstance(bars_val, str)
+                else (int(bars_val) if bars_val.is_integer() else bars_val)
+            )
             canon = format_command(
                 "phrase.chords",
                 prog or prog_nid,
-                bars=int(bars) if bars.is_integer() else bars,
+                bars=bars_fmt,
                 voicing=voicing,
                 octave=octave,
                 name=kw.get("name"),
@@ -954,7 +963,11 @@ class CommandBus:
                 elif k in ("semitones", "k", "n", "rot", "hits", "steps", "rotation", "pitch", "octaves", "degree", "times", "seed", "vel_jitter", "octave", "velocity", "axis_pitch"):
                     params_d[k] = None if str(val).strip().lower() in ("none", "") else int(val)
                 elif k in ("bars", "start_bar", "end_bar", "factor", "rate_beats", "step_beats", "gate", "timing_beats", "velocity_scale"):
-                    params_d[k] = None if str(val).strip().lower() in ("none", "") else float(val)
+                    s_low = str(val).strip().lower()
+                    if k == "bars" and s_low == "auto":
+                        params_d[k] = "auto"
+                    else:
+                        params_d[k] = None if s_low in ("none", "") else float(val)
                 elif k in ("diatonic", "include_source", "dedupe"):
                     params_d[k] = _as_bool(val, True)
                 else:

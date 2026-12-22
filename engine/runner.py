@@ -297,7 +297,7 @@ class StudioRunner:
         *,
         progression_node_id: str | None = None,
         key_node_id: str | None = None,
-        bars: float = 4.0,
+        bars: float | str | None = None,
         octave: int = 3,
         voicing: str = "close",
         velocity: int = 84,
@@ -323,10 +323,12 @@ class StudioRunner:
             )
 
         key_str, resolved_key_id = self._resolve_key_only(graph, key_node_id=key_node_id)
+        is_auto_bars = bars is None or (isinstance(bars, str) and bars.strip().lower() in ("", "auto", "none"))
+        bars_param: float | str = "auto" if is_auto_bars else float(bars)
         payload = generate_chord_phrase(
             prog_text,
             key=key_str,
-            bars=float(bars),
+            bars=bars_param,
             octave=int(octave),
             voicing=str(voicing),
             velocity=int(velocity),
@@ -337,7 +339,7 @@ class StudioRunner:
         if resolved_key_id is not None:
             inputs["key"] = resolved_key_id
         params = {
-            "bars": float(bars),
+            "bars": bars_param,
             "octave": int(octave),
             "voicing": str(voicing),
             "velocity": int(velocity),
@@ -1038,10 +1040,16 @@ class StudioRunner:
             prog_node = graph.get(inputs["progression"][0])
             key_id = inputs["key"][0] if "key" in inputs else None
             key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
+            raw_bars = params.get("bars", "auto")
+            bars_eval: float | str = (
+                "auto"
+                if raw_bars is None or (isinstance(raw_bars, str) and raw_bars.strip().lower() in ("", "auto", "none"))
+                else float(raw_bars)
+            )
             payload = generate_chord_phrase(
                 prog_node.as_text(),
                 key=key_str,
-                bars=float(params.get("bars", 4.0)),
+                bars=bars_eval,
                 octave=int(params.get("octave", 3)),
                 voicing=str(params.get("voicing", "close")),
                 velocity=int(params.get("velocity", 84)),

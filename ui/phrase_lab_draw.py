@@ -17,9 +17,11 @@ from core import Node, ProvenanceGraph, beats_per_bar, evaluate_arrange_block, n
 
 LAB_KEY_RAIL_W = 48.0
 LAB_RULER_H = 24.0
+LAB_VSCROLL_W = 12.0
+LAB_HSCROLL_H = 12.0
 LAB_VISIBLE_PITCH_ROWS = 30
-LAB_MIN_PITCH = 36   # C2
-LAB_MAX_PITCH = 88   # E6
+LAB_MIN_PITCH = 21   # A0 (full 88-key piano floor)
+LAB_MAX_PITCH = 108  # C8 (full 88-key piano ceiling)
 LAB_TRIM_EDGE_PX = 8.0
 
 _BLACK_PCS = {1, 3, 6, 8, 10}
@@ -171,8 +173,8 @@ def draw_motif_board(
     total_beats = max(bpb, float(length_bars) * bpb)
     grid_x = bx + LAB_KEY_RAIL_W
     grid_y = by + LAB_RULER_H
-    grid_w = max(80.0, bw - LAB_KEY_RAIL_W - 2.0)
-    grid_h = max(80.0, bh - LAB_RULER_H - 2.0)
+    grid_w = max(80.0, bw - LAB_KEY_RAIL_W - LAB_VSCROLL_W - 2.0)
+    grid_h = max(80.0, bh - LAB_RULER_H - LAB_HSCROLL_H - 2.0)
     row_h = grid_h / max(1, visible_rows)
     ppb = max(14.0, float(px_per_beat))
 
@@ -461,7 +463,45 @@ def draw_motif_board(
             font_size=11.5, mono=True, color=C.from_hex(0x64748B),
         )
 
-    # Single unified interactive hit region covering the Piano-Roll Motif Grid (for smooth drag/trim/cut/wheel!)
+    # Right-edge vertical pitch scrollbar (`lab_vscroll`) + bottom horizontal beat scrollbar (`lab_hscroll`)
+    vs_x = grid_x + grid_w
+    hs_y = grid_y + grid_h
+    min_top_p = LAB_MIN_PITCH + visible_rows - 1
+    pitch_span = max(1, LAB_MAX_PITCH - min_top_p)
+    full_pitch_rows = max(1, LAB_MAX_PITCH - LAB_MIN_PITCH + 1)
+    v_frac_h = min(1.0, visible_rows / float(full_pitch_rows))
+    v_thumb_h = max(24.0, (grid_h - 4.0) * v_frac_h)
+    v_max_travel = max(0.0, (grid_h - 4.0) - v_thumb_h)
+    # top_pitch == LAB_MAX_PITCH -> thumb at top (y=0); top_pitch == min_top_p -> thumb at bottom
+    v_pos_frac = max(0.0, min(1.0, (LAB_MAX_PITCH - top_pitch) / float(pitch_span)))
+    v_thumb_y = grid_y + 2.0 + v_pos_frac * v_max_travel
+    sc.rounded_rect(vs_x, by + 1.0, LAB_VSCROLL_W, bh - 2.0, fill=C.from_hex(0x0A101E))
+    sc.rounded_rect(
+        vs_x + 2.0, v_thumb_y, LAB_VSCROLL_W - 4.0, v_thumb_h,
+        corner_radius=3.0, fill=C.from_hex(0x38BDF8),
+    )
+
+    # Bottom horizontal beat scrollbar + pitch-window readout on bottom-left corner
+    sc.rounded_rect(bx + 1.0, hs_y, bw - 2.0 - LAB_VSCROLL_W, LAB_HSCROLL_H, fill=C.from_hex(0x0A101E))
+    lo_lbl = _midi_label(max(0, top_pitch - visible_rows + 1))
+    hi_lbl = _midi_label(top_pitch)
+    sc.text(
+        bx + 3.0, hs_y + 1.0,
+        f"{lo_lbl}-{hi_lbl}"[:7],
+        font_size=7.6, mono=True, color=C.from_hex(0x64748B),
+    )
+    max_left_b = max(0.0, total_beats - vis_beats)
+    h_frac_w = min(1.0, vis_beats / max(0.01, total_beats))
+    h_thumb_w = max(28.0, (grid_w - 4.0) * h_frac_w)
+    h_max_travel = max(0.0, (grid_w - 4.0) - h_thumb_w)
+    h_thumb_x = grid_x + 2.0 + (0.0 if max_left_b <= 1e-6 else min(1.0, left_beat / max_left_b) * h_max_travel)
+    h_thumb_col = 0x38BDF8 if max_left_b > 1e-6 else 0x1E293B
+    sc.rounded_rect(
+        h_thumb_x, hs_y + 2.0, h_thumb_w, LAB_HSCROLL_H - 4.0,
+        corner_radius=3.0, fill=C.from_hex(h_thumb_col),
+    )
+
+    # Interactive hit regions (ALL with `capture_wheel=True` so mouse-wheel & scrollbar drag work smoothly!)
     sc.hit_region(
         "lab_board",
         grid_x,
@@ -469,7 +509,38 @@ def draw_motif_board(
         grid_w,
         grid_h,
         capture_drag=True,
+        capture_wheel=True,
         cursor=("crosshair" if tool_mode == "cut" else "pointer"),
+    )
+    sc.hit_region(
+        "lab_key_rail",
+        bx + 1.0,
+        grid_y,
+        LAB_KEY_RAIL_W - 1.0,
+        grid_h,
+        capture_drag=False,
+        capture_wheel=True,
+        cursor="ns-resize",
+    )
+    sc.hit_region(
+        "lab_vscroll",
+        vs_x,
+        grid_y,
+        LAB_VSCROLL_W,
+        grid_h,
+        capture_drag=True,
+        capture_wheel=True,
+        cursor="pointer",
+    )
+    sc.hit_region(
+        "lab_hscroll",
+        grid_x,
+        hs_y,
+        grid_w,
+        LAB_HSCROLL_H,
+        capture_drag=True,
+        capture_wheel=True,
+        cursor="pointer",
     )
 
     return MotifBoardRenderResult(

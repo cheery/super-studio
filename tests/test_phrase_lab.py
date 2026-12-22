@@ -555,3 +555,144 @@ def test_spec036_gesso_cut_tool_fx_rack_and_editors_golden_pngs(tmp_path: Path) 
             assert Path("/tmp/phrase_lab_euclid_editor.png").stat().st_size > 15_000
     finally:
         studio.close()
+
+
+def test_bug052_lab_board_wheel_and_scrollbar_vertical_horizontal_scroll(tmp_path: Path) -> None:
+    """BUG-052: `ƒ Lab` board must accept mouse-wheel scroll (`capture_wheel=True`), cover A0..C8,
+    and support draggable vertical (`lab_vscroll`) & horizontal (`lab_hscroll`) scrollbars."""
+    gesso = _import_gesso()
+    from ui.gesso_app import GessoStudioApp
+    from ui.phrase_lab_draw import LAB_MAX_PITCH, LAB_MIN_PITCH, LAB_VISIBLE_PITCH_ROWS
+
+    studio = GessoStudioApp(tmp_path / "bug052_lab_scroll", enable_audio=True, start_audio_device=False)
+    try:
+        r_bd = studio.run_command('phrase.arrange name="Wide Board" bars=16')
+        assert r_bd.ok
+        bd_id = str(r_bd.data["node"]["id"])
+        assert studio.run_command(f"lab.add_block {bd_id} phrase=phrase_piano beat=0").ok
+        assert studio.run_command("view.lab").ok
+        studio._lab_board_id = bd_id
+        studio.selected_phrase_id = bd_id
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 780, software=True) as ui:
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+
+            # 1) Verify ALL 4 interactive board regions register `capture_wheel=True`!
+            regions: dict[str, dict] = {}
+            for m in msgs:
+                doc = m.get("doc") if isinstance(m, dict) else None
+                if isinstance(doc, dict):
+                    for hr in (doc.get("hit_regions") or []):
+                        if isinstance(hr, dict) and hr.get("id"):
+                            regions[str(hr["id"])] = hr
+            for rid in ("lab_board", "lab_key_rail", "lab_vscroll", "lab_hscroll"):
+                assert rid in regions, f"Missing hit_region {rid}"
+                assert regions[rid].get("capture_wheel") is True, f"{rid} missing capture_wheel=True"
+
+            # 2) Wheel over `lab_board` scrolls vertically up/down across pitch rows (and reaches above E6 / below C2!)
+            start_top = studio._lab_top_pitch
+            studio.notebook.handle_event({"type": "wheel", "region_id": "lab_board", "dx": 0.0, "dy": 3.0, "modifiers": {}})
+            assert studio._lab_top_pitch > start_top
+            studio.notebook.handle_event({"type": "wheel", "region_id": "lab_key_rail", "dx": 0.0, "dy": -5.0, "modifiers": {}})
+            assert studio._lab_top_pitch < start_top
+
+            # 3) Dragging `lab_vscroll` moves cleanly to top ceiling (`C8` = 108) and bottom floor (`A0` + rows - 1 = 50)
+            bout = studio._lab_board_out
+            assert bout is not None
+            studio.notebook.handle_event({"type": "pointer_down", "region_id": "lab_vscroll", "button": "left", "local": [6.0, 2.0], "screen": [0.0, 0.0]})
+            assert studio._lab_top_pitch == LAB_MAX_PITCH == 108
+            studio.notebook.handle_event({"type": "pointer_move", "region_id": "lab_vscroll", "dragging": True, "local": [6.0, bout.grid_h - 2.0]})
+            assert studio._lab_top_pitch == LAB_MIN_PITCH + LAB_VISIBLE_PITCH_ROWS - 1
+            studio.notebook.handle_event({"type": "pointer_up", "region_id": "lab_vscroll", "button": "left"})
+            assert not studio._lab_vscroll_drag
+
+            # 4) Dragging `lab_hscroll` pans horizontally across the 16-bar board!
+            studio._lab_top_pitch = 84
+            studio.notebook.handle_event({"type": "pointer_down", "region_id": "lab_hscroll", "button": "left", "local": [bout.grid_w - 4.0, 6.0], "screen": [0.0, 0.0]})
+            assert studio._lab_left_beat > 10.0
+            studio.notebook.handle_event({"type": "pointer_up", "region_id": "lab_hscroll", "button": "left"})
+            assert not studio._lab_hscroll_drag
+
+            # 5) Render GPU PNG for visual inspection of scrollbars!
+            studio._lab_left_beat = 0.0
+            studio._lab_top_pitch = 84
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/bug052_lab_scrollbars.png").write_bytes(ui.render_png())
+            assert Path("/tmp/bug052_lab_scrollbars.png").stat().st_size > 15_000
+    finally:
+        studio.close()
+
+
+def test_bug053_chord_generator_auto_bars_and_non_power_of_two_lengths(tmp_path: Path) -> None:
+    """BUG-053: Chord generator must support Auto bar length (matching progression) plus 3/5/6/7/9/10/12/16 bars
+    and never silently truncate progressions whose bar count differs from a power of 2."""
+    from core import count_progression_bars, generate_chord_phrase
+    gesso = _import_gesso()
+    from ui.gesso_app import GessoStudioApp
+
+    assert count_progression_bars("Am | F | G") == 3
+    assert count_progression_bars("C | G | Am | F | Dm") == 5
+    assert count_progression_bars("C | G | Am | F | Dm | G") == 6
+    assert count_progression_bars("C G Am F Em Dm G") == 7
+
+    # Pure core `bars=None` / `bars="auto"` produces exact bar count with zero truncation
+    p5 = generate_chord_phrase("C | G | Am | F | Dm", bars="auto")
+    assert float(p5["length_bars"]) == 5.0
+    assert max(float(n["start_beat"]) for n in p5["notes"]) == 16.0  # Bar 5 starts at beat 16
+
+    studio = GessoStudioApp(tmp_path / "bug053_chords", enable_audio=True, start_audio_device=False)
+    try:
+        # 1) CLI `phrase.chords` without explicit `bars=` defaults to auto (3 bars -> 3 bars, 7 bars -> 7 bars)
+        r3 = studio.run_command('phrase.chords "Am | F | G"')
+        assert r3.ok
+        p3_id = str(r3.data["node"]["id"])
+        assert float(studio.controller.graph.get(p3_id).payload["length_bars"]) == 3.0
+
+        # Editing the auto-bars chord progression from 3 bars -> 5 bars automatically grows phrase to 5 bars!
+        r_grow = studio.run_command(f'phrase.edit_derivation {p3_id} progression="Am | F | C | G | Em"')
+        assert r_grow.ok
+        assert float(studio.controller.graph.get(p3_id).payload["length_bars"]) == 5.0
+
+        # 2) `ƒ Lab` inline Chords editor defaults to `auto`, offers 3/5/6/7/12 bars, and creates 6-bar progression intact
+        assert studio._lab_chd_bars == "auto"
+        assert studio.run_command("view.lab").ok
+        studio._lab_right_tab = "chords"
+        studio._lab_chd_prog = "C | G | Am | F | Dm | G"
+        with gesso.HeadlessSession(studio.notebook, 1280, 780, software=True) as ui:
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            # Check dropdown options contain Auto (6b), 3, 5, 6, 7, 12
+            chd_dd = None
+            for m in msgs:
+                doc = m.get("doc") if isinstance(m, dict) else None
+                if isinstance(doc, dict):
+                    for w in (doc.get("widgets") or []):
+                        if isinstance(w, dict) and w.get("id") == "lab_chd_bars":
+                            chd_dd = w
+            assert chd_dd is not None
+            opt_keys = [o[0] if isinstance(o, (list, tuple)) else o.get("value") for o in (chd_dd.get("options") or [])]
+            for expected in ("auto", "3", "5", "6", "7", "12"):
+                assert expected in opt_keys, f"Missing bar option {expected} in {opt_keys}"
+
+            # Render PNG showing `Auto (6b)` in `♫ Chd` tab
+            Path("/tmp/bug053_chords_bars.png").write_bytes(ui.render_png())
+
+            # Click `btn_lab_chd_create` -> creates 6-bar phrase, NOT truncated to 4!
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_lab_chd_create", "kind": "button"})
+            chd_nodes = [
+                n for n in studio.controller.graph.nodes(kind="phrase")
+                if n.is_derived and getattr(n.origin, "command", "") == "phrase.chords" and float(n.payload.get("length_bars", 0)) == 6.0
+            ]
+            assert len(chd_nodes) == 1
+
+            # 3) `ƒ Gen` modal `btn_gen_chords` also uses `auto` even when active phrase is 4 bars!
+            studio._comp_chords = "Am | F | C | G | Dm | E7 | Am"
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_gen_chords", "kind": "button"})
+            chd_7 = [
+                n for n in studio.controller.graph.nodes(kind="phrase")
+                if n.is_derived and getattr(n.origin, "command", "") == "phrase.chords" and float(n.payload.get("length_bars", 0)) == 7.0
+            ]
+            assert len(chd_7) == 1
+    finally:
+        studio.close()

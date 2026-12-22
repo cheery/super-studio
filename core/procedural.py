@@ -364,19 +364,42 @@ def parse_progression(progression: str, total_bars: float) -> list[tuple[float, 
 # ---------------------------------------------------------------------------
 
 
+def count_progression_bars(progression: str) -> int:
+    """Count the natural bar length of a chord progression string (e.g. `'Am | F | G'` -> 3).
+
+    Matches `parse_progression()` bar-splitting rules exactly so callers (`bars="auto"`)
+    never truncate odd-length (3, 5, 6, 7, 12...) progressions.
+    """
+    raw = (progression or "").strip()
+    if not raw:
+        return 1
+    if "|" in raw:
+        raw_bars = [seg.strip() for seg in raw.split("|") if seg.strip()]
+        return max(1, len(raw_bars))
+    toks = raw.split()
+    return max(1, len(toks))
+
+
 def generate_chord_phrase(
     progression: str,
     *,
     key: str = "C major",
-    bars: float = 4.0,
+    bars: float | str | None = None,
     octave: int = 3,
     voicing: str = "close",
     velocity: int = 84,
     gate: float = 0.95,
     name: str = "",
 ) -> dict[str, Any]:
-    """Generate a canonical block-chord `phrase` payload from a chord progression."""
-    total_bars = float(bars)
+    """Generate a canonical block-chord `phrase` payload from a chord progression.
+
+    When `bars` is `None` or `"auto"`, matches the natural bar count of `progression`
+    (`count_progression_bars(progression)`) instead of truncating or padding.
+    """
+    if bars is None or (isinstance(bars, str) and bars.strip().lower() in ("", "auto", "none")):
+        total_bars = float(count_progression_bars(progression))
+    else:
+        total_bars = float(bars)
     if total_bars <= 0 or total_bars > 64:
         raise ValueError(f"bars must be in (0, 64], got {bars}")
     g_ratio = max(0.1, min(1.0, float(gate)))
