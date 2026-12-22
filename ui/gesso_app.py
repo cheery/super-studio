@@ -302,6 +302,11 @@ class GessoStudioApp:
         self.show_outliner: bool = bool(show_outliner)
         self._outliner_scroll: int = 0
         self._outliner_scroll_accum: float = 0.0
+        self._outliner_search: str = ""
+        self._outliner_only_takes: bool = False
+        self._outliner_only_unplaced: bool = False
+        self._outliner_newest_first: bool = True
+        self._outliner_collapsed: set[str] = set()
         self.lineage_show_all: bool = False
         self.focal_node_id: str | None = None
         self.selection_by_kind: dict[str, str] = {}
@@ -441,6 +446,10 @@ class GessoStudioApp:
         self._tr_rect: tuple[float, float, float, float] = (212.0, 124.0, 1050.0, 460.0)
         self._tr_selected_lane_id: str | None = None
         self._tr_selected_marker_beat: float | None = None
+        self._tr_loop_range: tuple[float, float] | None = None
+        self._tr_loop_enabled: bool = True
+        self._tr_loop_max_frames: int = 0
+        self._tr_ruler_drag: dict[str, Any] | None = None
         self._tr_derived_lane_ms: dict[str, dict[str, tuple[bool, bool]]] = {}
         self._tr_selected_clip_ids: set[str] = set()
         self._tr_selected_auto_ids: set[str] = set()
@@ -552,6 +561,7 @@ class GessoStudioApp:
                 "focus_kind": self._focus_kind,
                 "view_zoom": self._set_zoom,
                 "view_snap": self._set_snap,
+                "view_loop": self._set_track_loop,
                 "view_mask": self._set_mask,
                 "view_mask_enforce": self._set_mask_enforce,
                 "view_seed": self._set_seed,
@@ -752,6 +762,7 @@ class GessoStudioApp:
             or self._pr_marquee
             or self._pr_hscroll_drag
             or self._tr_drag
+            or self._tr_ruler_drag
             or self._tr_marquee
             or self._tr_hscroll_drag
             or self._tr_vscroll_drag
@@ -1176,6 +1187,55 @@ class GessoStudioApp:
 
     def _set_snap(self, snap_beats: float) -> None:
         self.snap_beats = max(0.0625, float(snap_beats))
+
+    def _compute_track_loop_frames(self, max_frames: int) -> tuple[int, int]:
+        """Return `(loop_start_frame, loop_end_frame)` for active Track loop selection (`WRK-049`)."""
+        mx = max(1, int(max_frames))
+        if not self._tr_loop_enabled or self._tr_loop_range is None or self.audio is None:
+            return 0, mx
+        b0, b1 = self._tr_loop_range
+        if b1 <= b0 + 1e-4:
+            return 0, mx
+        sr = self.audio.sample_rate
+        spb = 60.0 / max(30.0, float(self._get_bpm()))
+        f0 = max(0, min(mx - 1, int(round(b0 * spb * sr))))
+        f1 = max(f0 + max(1, int(0.05 * sr)), int(round(b1 * spb * sr)))
+        f1 = min(mx, f1)
+        if f1 <= f0 + 1:
+            return 0, mx
+        return f0, f1
+
+    def _apply_track_loop_to_audio(self, *, seek_if_outside: bool = True) -> None:
+        """Immediately update native C `gestate_host_loop` bounds while Track playback is active (< 0.1 ms)."""
+        if self.audio is None or self.play_mode != "track" or self._tr_loop_max_frames <= 0:
+            return
+        f0, f1 = self._compute_track_loop_frames(self._tr_loop_max_frames)
+        self.audio.set_loop(f0, f1)
+        if seek_if_outside:
+            cur_pos = int(self.audio.position)
+            if cur_pos < f0 or cur_pos >= f1:
+                self.audio.seek(f0)
+
+    def _set_track_loop(self, b0: float | None, b1: float | None, action: str = "set") -> None:
+        if action == "clear":
+            self._tr_loop_range = None
+            self._tr_loop_enabled = False
+        elif action == "toggle":
+            if self._tr_loop_range is None:
+                tr = self._active_track()
+                if tr is not None:
+                    bpb = beats_per_bar(str(tr.payload.get("time_sig") or "4/4"))
+                    s0 = math.floor(self.tr_left_beat / max(1.0, bpb)) * bpb
+                    e0 = min(self._tr_total_beats(tr), s0 + bpb * 4.0)
+                    if e0 > s0 + 0.25:
+                        self._tr_loop_range = (round(s0, 4), round(e0, 4))
+                        self._tr_loop_enabled = True
+            else:
+                self._tr_loop_enabled = not self._tr_loop_enabled
+        elif b0 is not None and b1 is not None and b1 > b0:
+            self._tr_loop_range = (round(float(b0), 4), round(float(b1), 4))
+            self._tr_loop_enabled = True
+        self._apply_track_loop_to_audio(seek_if_outside=True)
 
     def _set_mask(self, phrase_id: str | None) -> None:
         """Persist Phrase Mask reference onto the active `phrase` node's metadata (`SPEC-037`)."""
@@ -2780,7 +2840,9 @@ class GessoStudioApp:
                 ch_entry["auto_pan"] = ap_arr
             channels_spec.append(ch_entry)
         max_end_frame = max(1, max_end_frame)
-        target_frame = 0
+        self._tr_loop_max_frames = max_end_frame
+        loop_f0, loop_f1 = self._compute_track_loop_frames(max_end_frame)
+        target_frame = loop_f0
         need_seek = not preserve_position
         if preserve_position:
             cur_pos = max(0, int(self.audio.position))
@@ -2789,13 +2851,13 @@ class GessoStudioApp:
                 if old_bpm > 0.0 and abs(old_bpm - float(bpm)) > 1e-4:
                     cur_pos = int(round(cur_pos * (old_bpm / max(30.0, float(bpm)))))
                     need_seek = True
-            if cur_pos >= max_end_frame:
-                cur_pos = cur_pos % max_end_frame
+            if cur_pos < loop_f0 or cur_pos >= loop_f1:
+                cur_pos = loop_f0
                 need_seek = True
             target_frame = cur_pos
 
         self.audio.publish_scene(channels=channels_spec, start_frame=target_frame if need_seek else None)
-        self.audio.set_loop(0, max_end_frame)
+        self.audio.set_loop(loop_f0, loop_f1)
         if need_seek:
             self.audio.seek(target_frame)
         sig = self._active_track_live_sig()
@@ -3527,6 +3589,38 @@ class GessoStudioApp:
         @nb.on_click("btn_outliner_hidden")
         def _on_outliner_hidden(ctx: Any) -> None:
             self.run_command("view.toggle_hidden", ctx=ctx, toast=False)
+
+        @nb.on_change("outliner_search_in")
+        def _on_outliner_search(ctx: Any, ev: dict[str, Any]) -> None:
+            self._outliner_search = str(ev.get("value", ""))
+            self._outliner_scroll = 0
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_outliner_search_clr")
+        def _on_outliner_search_clr(ctx: Any) -> None:
+            self._outliner_search = ""
+            self._outliner_scroll = 0
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_outliner_takes_only")
+        def _on_outliner_takes_only(ctx: Any) -> None:
+            self._outliner_only_takes = not self._outliner_only_takes
+            self._outliner_scroll = 0
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_outliner_unplaced")
+        def _on_outliner_unplaced(ctx: Any) -> None:
+            self._outliner_only_unplaced = not self._outliner_only_unplaced
+            if self._outliner_only_unplaced:
+                self._outliner_only_takes = True
+            self._outliner_scroll = 0
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_outliner_sort")
+        def _on_outliner_sort(ctx: Any) -> None:
+            self._outliner_newest_first = not self._outliner_newest_first
+            self._outliner_scroll = 0
+            self._render_studio(ctx)
 
         @nb.on_change("chk_lineage_all")
         def _on_toggle_lineage_all(ctx: Any) -> None:
@@ -4684,6 +4778,30 @@ class GessoStudioApp:
             self._tr_selected_marker_beat = None
             self._render_studio(ctx)
 
+        @nb.on_click("btn_tr_marker_loop")
+        def _on_tr_marker_loop(ctx: Any) -> None:
+            tr = self._active_track()
+            mb = self._tr_selected_marker_beat
+            if tr is None or mb is None:
+                return
+            markers = sorted(list(tr.payload.get("markers") or ()), key=lambda m: float(m.get("beat", 0.0)))
+            next_b = self._tr_total_beats(tr)
+            for mk in markers:
+                kb = float(mk.get("beat", 0.0))
+                if kb > mb + 0.05:
+                    next_b = kb
+                    break
+            if next_b > mb + 0.25:
+                self.run_command(format_command("view.loop", round(mb, 4), round(next_b, 4)), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_loop_toggle")
+        def _on_tr_loop_toggle(ctx: Any) -> None:
+            self.run_command("view.loop toggle", ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_loop_clear")
+        def _on_tr_loop_clear(ctx: Any) -> None:
+            self.run_command("view.loop off", ctx=ctx, toast=False)
+
         @nb.on_click("btn_tr_lane_down")
         def _on_tr_lane_down(ctx: Any) -> None:
             tr = self._active_track()
@@ -5485,6 +5603,17 @@ class GessoStudioApp:
                     self.open_context_menu(target_id, sx, sy)
                 return
 
+            # Collapsible DAG Outliner section headers (`outliner_sec:<TITLE>`) (`WRK-049`)
+            if rid.startswith("outliner_sec:"):
+                sec_t = rid[len("outliner_sec:") :]
+                if btn == "left":
+                    if sec_t in self._outliner_collapsed:
+                        self._outliner_collapsed.discard(sec_t)
+                    else:
+                        self._outliner_collapsed.add(sec_t)
+                    self._render_studio(ctx)
+                return
+
             # Left DAG Outliner row clicks (`outliner:<node_id>`)
             # Green `+` button inside Left DAG Outliner Rail: place Take or nested Track into active editable Track!
             if rid.startswith("outliner_add:"):
@@ -5604,7 +5733,8 @@ class GessoStudioApp:
                 loc = ev.get("local")
                 if not isinstance(loc, list) or len(loc) < 2:
                     return
-                self._handle_track_ruler_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
+                shift_h = bool((ev.get("modifiers") or {}).get("shift"))
+                self._handle_track_ruler_pointer_down(ctx, float(loc[0]), float(loc[1]), btn, shift_held=shift_h)
                 return
 
             if rid == "track_timeline":
@@ -6410,6 +6540,11 @@ class GessoStudioApp:
                 if isinstance(loc, list) and len(loc) >= 2:
                     self._handle_curve_pointer_move(ctx, float(loc[0]), float(loc[1]))
                 return
+            if self._tr_ruler_drag and ev.get("dragging") and ev.get("region_id") == "track_ruler":
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 1:
+                    self._handle_track_ruler_pointer_move(ctx, float(loc[0]))
+                return
             if self._tr_marquee and ev.get("dragging") and ev.get("region_id") == "track_timeline":
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 2:
@@ -6555,6 +6690,18 @@ class GessoStudioApp:
         def _on_pointer_up(_ctx: Any, _ev: dict[str, Any]) -> None:
             was_drag = bool(self._tr_drag or self._mixer_drag or self._pr_drag or self._score_drag)
             was_fx_drag = bool(self._mixer_drag and self._mixer_drag.get("kind") == "fx_bar")
+            ruler_drag = self._tr_ruler_drag
+            self._tr_ruler_drag = None
+            if ruler_drag is not None:
+                if ruler_drag.get("moved"):
+                    self._apply_track_loop_to_audio(seek_if_outside=True)
+                else:
+                    self._tr_selected_marker_beat = None
+                    if self.audio is not None:
+                        bpm_s = max(20.0, float(self._get_bpm()))
+                        target_f = max(0, int(round(float(ruler_drag.get("anchor_beat", 0.0)) * (60.0 / bpm_s) * self.audio.sample_rate)))
+                        self.audio.seek(target_f)
+                self._render_studio(_ctx)
             self._pr_drag = None
             self._pr_hscroll_drag = False
             self._pr_marquee = None
@@ -6612,14 +6759,6 @@ class GessoStudioApp:
                 if not isinstance(loc, list) or len(loc) < 2:
                     return
                 self._handle_curve_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
-                return
-
-            if rid == "track_ruler":
-                self._context_menu = None
-                loc = ev.get("local")
-                if not isinstance(loc, list) or len(loc) < 2:
-                    return
-                self._handle_track_ruler_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
                 return
 
             if rid == "track_timeline":
@@ -8010,33 +8149,94 @@ class GessoStudioApp:
 
         sc.rounded_rect(ox + 8, oy + 31, ow - 16, 1.0, fill=C.from_hex(0x1E293B))
 
-        # Build grouped items (flat virtualized list for smooth scrolling)
-        groups: list[tuple[str, list[Node]]] = [
-            ("PHRASES", list(g.nodes(kind="phrase"))),
-            ("SCORES", list(g.nodes(kind="score"))),
-            ("VOICES", list(g.nodes(kind="voice"))),
-            ("TAKES", list(g.nodes(kind="realization"))),
-            ("TRACKS", list(g.nodes(kind="track"))),
-            ("MIXERS", [*g.nodes(kind="mix_board"), *g.nodes(kind="mix_channel"), *g.nodes(kind="fx_chain")]),
-            ("VALUES", [
-                n for n in (*g.nodes(kind="decimal"), *g.nodes(kind="text"), *g.nodes(kind="curve"))
-                if self.show_hidden_nodes or n.is_named or g.tags_for_node(n.id)
-            ]),
-        ]
-        flat_rows: list[tuple[str, Node | None]] = []
-        for title, items in groups:
-            vis_items = [
-                n for n in items
-                if self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "score", "voice", "realization", "track", "mix_board") or g.tags_for_node(n.id)
+        # Search input + Quick Filter/Sort Strip (`WRK-049`)
+        has_q = bool(self._outliner_search.strip())
+        nb.text_input(
+            "outliner_search_in",
+            "",
+            value=self._outliner_search,
+            placeholder="Filter DAG...",
+            rect=(ox + 6.0, oy + 35.0, (ow - 32.0) if has_q else (ow - 12.0), 22.0),
+        )
+        if has_q:
+            nb.button("btn_outliner_search_clr", "×", accent=C.from_hex(0x475569), rect=(ox + ow - 24.0, oy + 35.0, 18.0, 22.0))
+
+        fw3 = (ow - 18.0) / 3.0
+        for fi, (fwid, flbl, facc) in enumerate([
+            ("btn_outliner_takes_only", "Takes", 0x0284C7 if self._outliner_only_takes else 0x1E293B),
+            ("btn_outliner_unplaced", "Unpl", 0x15803D if self._outliner_only_unplaced else 0x1E293B),
+            ("btn_outliner_sort", "New↓" if self._outliner_newest_first else "A–Z", 0x4338CA if self._outliner_newest_first else 0x334155),
+        ]):
+            nb.button(fwid, flbl, accent=C.from_hex(facc), rect=(ox + 6.0 + fi * (fw3 + 3.0), oy + 60.0, fw3, 20.0))
+
+        active_tr_now = self._active_track()
+        placed_take_ids: set[str] = set()
+        if active_tr_now is not None:
+            for cl in active_tr_now.payload.get("clips") or ():
+                sid = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+                if sid:
+                    placed_take_ids.add(sid)
+
+        q_low = self._outliner_search.strip().lower()
+
+        def _matches_search(node: Node) -> bool:
+            if not q_low:
+                return True
+            if q_low in _display_name(node).lower() or q_low in node.id.lower() or q_low in node.kind.lower():
+                return True
+            if node.kind == "realization" and node.is_derived and node.origin is not None:
+                for key_in in ("phrase", "voice", "track", "board"):
+                    for ref_id in node.origin.inputs.get(key_in) or ():
+                        if ref_id in g and q_low in _display_name(g.get(ref_id)).lower():
+                            return True
+            return False
+
+        def _sort_items(items: list[Node], kind_group: str) -> list[Node]:
+            if kind_group in ("TAKES", "PHRASES"):
+                if self._outliner_newest_first:
+                    return list(reversed(items))
+                return sorted(items, key=lambda n: _display_name(n).lower())
+            return items
+
+        if self._outliner_only_takes:
+            all_groups: list[tuple[str, list[Node]]] = [
+                ("TAKES", list(g.nodes(kind="realization"))),
+                ("TRACKS", list(g.nodes(kind="track"))),
             ]
+        else:
+            all_groups = [
+                ("PHRASES", list(g.nodes(kind="phrase"))),
+                ("SCORES", list(g.nodes(kind="score"))),
+                ("VOICES", list(g.nodes(kind="voice"))),
+                ("TAKES", list(g.nodes(kind="realization"))),
+                ("TRACKS", list(g.nodes(kind="track"))),
+                ("MIXERS", [*g.nodes(kind="mix_board"), *g.nodes(kind="mix_channel"), *g.nodes(kind="fx_chain")]),
+                ("VALUES", [
+                    n for n in (*g.nodes(kind="decimal"), *g.nodes(kind="text"), *g.nodes(kind="curve"))
+                    if self.show_hidden_nodes or n.is_named or g.tags_for_node(n.id)
+                ]),
+            ]
+
+        flat_rows: list[tuple[str, str, Node | None]] = []
+        for title, items in all_groups:
+            vis_items = [
+                n for n in _sort_items(items, title)
+                if (self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "score", "voice", "realization", "track", "mix_board") or g.tags_for_node(n.id))
+                and _matches_search(n)
+            ]
+            if title == "TAKES" and self._outliner_only_unplaced and active_tr_now is not None:
+                vis_items = [n for n in vis_items if n.id not in placed_take_ids]
             if not vis_items:
                 continue
-            flat_rows.append((f"{title} ({len(vis_items)})", None))
-            for n in vis_items:
-                flat_rows.append(("", n))
+            is_collapsed = (title in self._outliner_collapsed) and not q_low
+            chev = "▸" if is_collapsed else "▾"
+            flat_rows.append((title, f"{chev} {title} ({len(vis_items)})", None))
+            if not is_collapsed:
+                for n in vis_items:
+                    flat_rows.append((title, "", n))
 
-        list_y = oy + 36.0
-        list_h = max(60.0, oh - 42.0)
+        list_y = oy + 84.0
+        list_h = max(60.0, oh - 90.0)
         row_h = 24.0
         max_vis = max(1, int(list_h // row_h))
         max_scroll = max(0, len(flat_rows) - max_vis)
@@ -8056,17 +8256,25 @@ class GessoStudioApp:
 
         sc.push_clip(ox + 2, list_y, ow - 4 - sb_w, list_h)
         ry = list_y
-        for heading, node in flat_rows[self._outliner_scroll : self._outliner_scroll + max_vis + 1]:
+        for sec_title, heading, node in flat_rows[self._outliner_scroll : self._outliner_scroll + max_vis + 1]:
             if ry + 14.0 > list_y + list_h:
                 break
             if node is None:
-                sc.text(ox + 9, ry + 5, heading, font_size=9.5, mono=True, bold=True, color=C.from_hex(0x64748B))
+                sc.rounded_rect(ox + 6, ry + 2, row_w, row_h - 4, corner_radius=3, fill=C.from_hex(0x0F1B2E))
+                sc.text(ox + 10, ry + 5, heading, font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+                sc.hit_region(f"outliner_sec:{sec_title}", ox + 6, ry + 1, row_w, row_h - 2, capture_drag=False, cursor="pointer")
             else:
                 is_focal = node.id == self.focal_node_id
                 is_chamber = self.selection_by_kind.get(node.kind) == node.id
                 q_st = self.render_node_status(node.id)
                 stale = g.is_stale(node.id)
                 is_empty_ph = node.kind == "realization" and bool(node.payload.get("pending"))
+                is_unplaced_take = (
+                    can_add_to_track
+                    and node.kind == "realization"
+                    and not is_empty_ph
+                    and node.id not in placed_take_ids
+                )
                 if q_st == "rendering":
                     fill_hex, bdr_hex = 0x2E1065, 0xC084FC
                     prefix, pre_col = "◌", 0xC084FC
@@ -8075,9 +8283,15 @@ class GessoStudioApp:
                     prefix, pre_col = "↻", 0x38BDF8
                 else:
                     fill_hex = 0x1E3A5F if is_focal else (0x131D31 if is_chamber else 0x0B1220)
-                    bdr_hex = 0x38BDF8 if is_focal else (0x334155 if is_chamber else 0x162033)
-                    prefix = "○" if is_empty_ph else ("!" if stale else ("ƒ" if node.is_derived else ("▸" if is_focal else ("·" if is_chamber else " "))))
-                    pre_col = 0x94A3B8 if is_empty_ph else (0xEF4444 if stale else (0xFBBF24 if node.is_derived else (0x38BDF8 if is_focal else 0x64748B)))
+                    bdr_hex = 0x38BDF8 if is_focal else (0x22C55E if is_unplaced_take else (0x334155 if is_chamber else 0x162033))
+                    prefix = (
+                        "○" if is_empty_ph
+                        else ("!" if stale else ("●" if is_unplaced_take else ("ƒ" if node.is_derived else ("▸" if is_focal else ("·" if is_chamber else " ")))))
+                    )
+                    pre_col = (
+                        0x94A3B8 if is_empty_ph
+                        else (0xEF4444 if stale else (0x4ADE80 if is_unplaced_take else (0xFBBF24 if node.is_derived else (0x38BDF8 if is_focal else 0x64748B))))
+                    )
 
                 # Show green `+` button on eligible TAKES & TRACKS when an editable Track is open!
                 show_add_btn = False
@@ -9220,13 +9434,20 @@ class GessoStudioApp:
         self._tr_selected_clip_ids = sel_c
         self._tr_selected_auto_ids = sel_a
 
-    def _handle_track_ruler_pointer_down(self, ctx: Any, lx: float, _ly: float, btn: str) -> None:
-        """Click/right-click on the Track Timeline Ruler (`WRK-047`): select, rename, add, or remove Section Markers."""
+    def _handle_track_ruler_pointer_down(
+        self, ctx: Any, lx: float, _ly: float, btn: str, *, shift_held: bool = False
+    ) -> None:
+        """Click/drag/right-click on the Track Timeline Ruler (`WRK-047` + `WRK-049`):
+        - Left-drag: set Loop Selection range `[start_beat, end_beat)` (bar-snapped, Shift = 1-beat snap)
+        - Left-click on Marker pill: open inline Marker Editor
+        - Left-click on empty ruler: seek playhead
+        - Right-click: add/remove Section Marker
+        """
         tr = self._active_track()
         if tr is None:
             return
         px_per_b = max(10.0, self.tr_px_per_beat)
-        beat = max(0.0, self.tr_left_beat + lx / px_per_b)
+        beat = max(0.0, min(self._tr_total_beats(tr), self.tr_left_beat + lx / px_per_b))
         markers = list(tr.payload.get("markers") or [])
 
         def _hit_marker() -> dict[str, Any] | None:
@@ -9261,14 +9482,41 @@ class GessoStudioApp:
                     self._render_studio(ctx)
             return
         if btn == "left":
-            if hit_mk is not None and tr.is_editable:
+            if hit_mk is not None and tr.is_editable and not shift_held:
                 self._tr_selected_marker_beat = round(float(hit_mk.get("beat", 0.0)), 4)
                 self._render_studio(ctx)
                 return
-            self._tr_selected_marker_beat = None
-            bpm = max(20.0, float(self._get_bpm()))
-            target_f = max(0, int(round(beat * (60.0 / bpm) * self.audio.sample_rate)))
-            self.audio.seek(target_f)
+            self._tr_ruler_drag = {
+                "anchor_lx": lx,
+                "anchor_beat": beat,
+                "moved": False,
+                "shift": shift_held,
+            }
+
+    def _handle_track_ruler_pointer_move(self, ctx: Any, lx: float) -> None:
+        tr = self._active_track()
+        rd = self._tr_ruler_drag
+        if tr is None or rd is None:
+            return
+        if not rd.get("moved") and abs(lx - float(rd["anchor_lx"])) < 6.0:
+            return
+        rd["moved"] = True
+        px_per_b = max(10.0, self.tr_px_per_beat)
+        total_b = self._tr_total_beats(tr)
+        cur_b = max(0.0, min(total_b, self.tr_left_beat + lx / px_per_b))
+        anc_b = float(rd["anchor_beat"])
+        bpb = beats_per_bar(str(tr.payload.get("time_sig") or "4/4"))
+        step = 1.0 if rd.get("shift") else max(1.0, bpb)
+        lo_raw, hi_raw = min(anc_b, cur_b), max(anc_b, cur_b)
+        s0 = max(0.0, math.floor(lo_raw / step) * step)
+        e0 = min(total_b, math.ceil(max(hi_raw, s0 + step * 0.5) / step) * step)
+        if e0 <= s0 + 0.25:
+            e0 = min(total_b, s0 + step)
+        if e0 > s0 + 0.25:
+            self._tr_loop_range = (round(s0, 4), round(e0, 4))
+            self._tr_loop_enabled = True
+            self._apply_track_loop_to_audio(seek_if_outside=False)
+            self._render_studio(ctx)
 
     def _handle_track_pointer_down(
         self, ctx: Any, lx: float, ly: float, btn: str, sx: float, sy: float, *, shift_held: bool = False
@@ -9605,6 +9853,23 @@ class GessoStudioApp:
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
                 bx += w + 5.0
 
+            # Track Loop Selection toggle + clear (`WRK-049`)
+            bpb_tb = max(1.0, beats_per_bar(str(track.payload.get("time_sig") or "4/4")))
+            if self._tr_loop_range is not None:
+                lb0, lb1 = self._tr_loop_range
+                b_s = int(round(lb0 / bpb_tb)) + 1
+                b_e = max(b_s, int(round(lb1 / bpb_tb)))
+                lp_lbl = f"↻ B{b_s}–B{b_e}"
+                lp_w = max(76.0, len(lp_lbl) * 6.5 + 16.0)
+                lp_acc = 0x0891B2 if self._tr_loop_enabled else 0x475569
+                nb.button("btn_tr_loop_toggle", lp_lbl, accent=C.from_hex(lp_acc), rect=(bx, 87.0, lp_w, 28.0))
+                bx += lp_w + 3.0
+                nb.button("btn_tr_loop_clear", "×", accent=C.from_hex(0x334155), rect=(bx, 87.0, 24.0, 28.0))
+                bx += 29.0
+            else:
+                nb.button("btn_tr_loop_toggle", "↻ Loop", accent=C.from_hex(0x334155), rect=(bx, 87.0, 66.0, 28.0))
+                bx += 71.0
+
             # Right side: Automation Preset + Auto + Play Track + Render Mix (Clips & nested Tracks added via green `+` in DAG!)
             auto_r = (play_tr_r[0] - 60.0, 87.0, 54.0, 28.0)
             pre_w = 94.0 if compact else 108.0
@@ -9736,6 +10001,23 @@ class GessoStudioApp:
                 sc.text(bx_bar + 5.0, ruler_top + 3.5, bar_lbl, font_size=9.0, mono=True, bold=True, color=C.from_hex(0xF3E8FF))
             else:
                 sc.text(bx_bar + 4.0, ruler_top + 3.5, bar_lbl, font_size=9.0, mono=True, color=C.from_hex(0x94A3B8 if bg["is_change"] else 0x64748B))
+        # Loop Selection Bracket on Track Ruler (`WRK-049`)
+        if self._tr_loop_range is not None:
+            lb0, lb1 = self._tr_loop_range
+            lx0 = grid_x + (lb0 - self.tr_left_beat) * self.tr_px_per_beat
+            lx1 = grid_x + (lb1 - self.tr_left_beat) * self.tr_px_per_beat
+            if lx1 >= grid_x and lx0 <= grid_right:
+                cx0 = max(grid_x, lx0)
+                cx1 = min(grid_right, lx1)
+                if cx1 > cx0 + 1.0:
+                    fill_lp = C(34, 211, 238, 72) if self._tr_loop_enabled else C(100, 116, 139, 55)
+                    cap_lp = C.from_hex(0x22D3EE if self._tr_loop_enabled else 0x64748B)
+                    sc.rounded_rect(cx0, ruler_top, cx1 - cx0, TR_RULER_H, fill=fill_lp)
+                    sc.rounded_rect(cx0, ruler_top, cx1 - cx0, 2.5, fill=cap_lp)
+                    if grid_x <= lx0 <= grid_right:
+                        sc.rounded_rect(lx0, ruler_top, 2.5, TR_RULER_H, fill=cap_lp)
+                    if grid_x <= lx1 <= grid_right:
+                        sc.rounded_rect(lx1 - 2.5, ruler_top, 2.5, TR_RULER_H, fill=cap_lp)
         # Section Marker flags on Track Ruler (`WRK-047`)
         tr_markers = list(track.payload.get("markers") or ())
         mk_palette = (0xF59E0B, 0x10B981, 0x38BDF8, 0xEC4899, 0xA855F7, 0xF97316)
@@ -9766,7 +10048,7 @@ class GessoStudioApp:
                 font_size=8.8, bold=True, color=C.from_hex(0x0B1120),
             )
         sc.pop_clip()
-        sc.hit_region("track_ruler", grid_x, ruler_top, grid_w, TR_RULER_H, capture_drag=False, cursor="pointer")
+        sc.hit_region("track_ruler", grid_x, ruler_top, grid_w, TR_RULER_H, capture_drag=True, cursor="ew-resize")
 
         sc.push_clip(tx + 1, view_top, tw - 2 - vscroll_w, grid_h)
         # Lane rows & left headers (culled to vertical viewport, strictly below Bar/Meter Ruler)
@@ -10082,6 +10364,22 @@ class GessoStudioApp:
         sc.rounded_rect(thumb_x, hs_y + 2.0, thumb_w, TR_HSCROLL_H - 4.0, corner_radius=3.0, fill=C.from_hex(0x38BDF8 if (self._tr_hscroll_drag or max_left > 1e-6) else 0x1E293B))
 
         sc.hit_region("track_timeline", tx, view_top, tw - vscroll_w, grid_h, capture_drag=True, capture_wheel=True, cursor="pointer")
+        # Loop Selection shaded region & boundary lines down Track lanes (`WRK-049`)
+        if self._tr_loop_range is not None and self._tr_loop_enabled:
+            lb0, lb1 = self._tr_loop_range
+            lx0 = grid_x + (lb0 - self.tr_left_beat) * self.tr_px_per_beat
+            lx1 = grid_x + (lb1 - self.tr_left_beat) * self.tr_px_per_beat
+            if lx1 >= grid_x and lx0 <= grid_right:
+                sc.push_clip(grid_x, view_top, grid_w - 1, grid_h)
+                cx0 = max(grid_x, lx0)
+                cx1 = min(grid_right, lx1)
+                if cx1 > cx0 + 1.0:
+                    sc.rounded_rect(cx0, view_top, cx1 - cx0, grid_h, fill=C(34, 211, 238, 16))
+                if grid_x <= lx0 <= grid_right:
+                    sc.rounded_rect(lx0, view_top, 1.5, grid_h, fill=C(34, 211, 238, 170))
+                if grid_x <= lx1 <= grid_right:
+                    sc.rounded_rect(lx1 - 1.5, view_top, 1.5, grid_h, fill=C(34, 211, 238, 170))
+                sc.pop_clip()
         # Subtle vertical section marker guide lines down the Track lanes (`WRK-047`)
         if tr_markers:
             sc.push_clip(grid_x, view_top, grid_w - 1, grid_h)
@@ -10134,11 +10432,13 @@ class GessoStudioApp:
                 cur_mk_c = "#F59E0B"
             nb.dropdown("tr_marker_color_sel", "", mk_col_opts, value=cur_mk_c, rect=(lx_b, bar_y + 3.0, 88.0, 26.0))
             lx_b += 94.0
+            nb.button("btn_tr_marker_loop", "↻ Loop", accent=C.from_hex(0x0891B2), rect=(lx_b, bar_y + 3.0, 62.0, 26.0))
+            lx_b += 66.0
             nb.button("btn_tr_marker_del", "× Del", accent=C.from_hex(0xDC2626), rect=(lx_b, bar_y + 3.0, 50.0, 26.0))
             lx_b += 54.0
             nb.button("btn_tr_marker_done", "✓ Done", accent=C.from_hex(0x334155), rect=(lx_b, bar_y + 3.0, 58.0, 26.0))
             lx_b += 64.0
-            sc.text(lx_b, bar_y + 9.0, "Type name + Enter", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
+            sc.text(lx_b, bar_y + 9.0, "Enter = save · Drag ruler to loop", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
             return
         if sel_lane_obj is not None and track.is_editable:
             sc.text(lx_b, bar_y + 9.0, "Lane", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
@@ -10186,7 +10486,7 @@ class GessoStudioApp:
             if take_rem_w > 20.0:
                 sc.hit_region(f"node:{rn.id}", lx_b, bar_y, take_rem_w, 32.0, capture_drag=False)
         elif take_rem_w > 80.0:
-            tip_txt = self._trunc("Right-click ruler: add/remove Marker · Click Marker pill to rename · Green + in DAG adds clips", take_rem_w + 90.0, 10.0, mono=True)
+            tip_txt = self._trunc("Drag ruler: Loop selection · Right-click ruler: Marker · Click Marker: Rename/Loop", take_rem_w + 90.0, 10.0, mono=True)
             sc.text(lx_b, bar_y + 9.0, tip_txt, font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
 
     # --- Mixer Console + Bottom Horizontal FX Rack Helpers & Renderer (`SPEC-017`) ---

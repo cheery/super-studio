@@ -50,7 +50,19 @@ Joulukuussa 2026 huomasimme käytännön biisejä tehdessä yllättävän asian:
 
 ## Muusikon kenttäopas Super Studioon
 
-Käytännön oppeja ja temppuja, jotka syntyivät oikeita biisejä (*Yön Kirkas Kaiku*, *Keinotekoinen Blues*, *Ruudun Valossa*, *Revontulten Kammari*, *Varjojen Katedraali*) tehdessä.
+Käytännön oppeja ja temppuja, jotka syntyivät oikeita biisejä (*Yön Kirkas Kaiku*, *Keinotekoinen Blues*, *Ruudun Valossa*, *Revontulten Kammari*, *Varjojen Katedraali*, *Yöjuna Boogie*, *Kesy Kissa*, *Kelkun*, *Musiikki elää*) tehdessä.
+
+### 0. Menetelmä muovaa kappaleen — valitse prosessi biisin mukaan
+Yksi tärkeimmistä oivalluksista Super Studiota käyttäessä on, että **erilaiset biisinrakennusmenetelmät tuottavat luonnostaan täysin erilaisia kappaleita**. Työtapa ja prosessi kannattaa siis valita suoraan sen mukaan, *millaista* kappaletta haluaa tehdä — ei pakottaa jokaista biisiä samaan kaavaan:
+
+- **Käsin maalattu melodia + veistetty soitin (`Phrase` + WASM-soitin):** Kun aloitat yhdestä viattomasta, omin käsin piirretystä melodiasta ja ruuvaat sille oman fysikaalisen sointivärin (esim. puinen marimba/xylo + helähtävä triangeli kuten *Kelkussa*), kappaleesta syntyy intiimi, satumainen ja melodiasidonnainen.
+- **Soinnut + Fraasimaski + sanat edellä (`Chords` + `Mask` + `Lyrics`):** Kun rakennat ensin sointupohjan, kytket Piano Rollin `Mask`-ohjaimen päälle ja etsit sanojen hengityksen ja rytmin suoraan laulufraasiin (kuten *Musiikki elää* -kappaleessa), musiikki alkaa hengittää lyriikan ehdoilla.
+- **Groove & proseduraalinen algebra (`ƒ Lab` + `Follow Chords` + `Swing` + muovailtava rytmiruudukko):** Kun lähdet liikkeelle 1–2 tahdin svengaavasta riffistä, kytket `Follow Chords` -seurannan 12 tahdin blues-kiertoon ja maustat `Grace`/`Fall`/`Sustain`-nuottikuorilla (kuten *Yöjuna Boogiessa* ja *Kesyssä Kissassa*), syntyy tiukka, fyysisesti svengaava bändikappale.
+- **Partituuri & moniääninen kontrapunkti (`Score`):** Kun kirjoitat useampaa rinnakkaista nuottiviivastoa päällekkäin, huomio siirtyy luonnostaan äänten väliseen harmoniaan ja kamarimusiikilliseen vuoropuheluun.
+
+Juuri siksi Super Studio pitää kaikki nämä työtavat saman yhtenäisen DAG-graafin päällä: voit jopa vaihtaa menetelmää kesken saman kappaleen, kun biisin tarina kääntyy uuteen vaiheeseen.
+
+**Ja tärkein kaikista — älä kiirehdi:** Kun rauhoittuu ja antaa kappaleen hengittää omaan tahtiinsa, musiikki tulee lähes itsestään.
 
 ### 1. Sävellys ja harmonia: "Basso paljastaa soinnut"
 - **Aloita yhdestä riffistä:** Sinun ei tarvitse osata sointuteoriaa etukäteen. Kirjoita ensin yksi mieleenpainuva melodia tai kitarariffi (esim. *Varjojen Katedraalin* 3 tahdin `Doom intro`).

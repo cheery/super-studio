@@ -3900,6 +3900,22 @@ class CommandBus:
             self._call_hook("view_snap", sb)
             return f"Snap {sb:g} beats", {"snap_beats": sb}, False, format_command("view.snap", sb)
 
+        if v == "view.loop":
+            if not args or str(args[0]).strip().lower() in ("off", "clear", "none"):
+                self._call_hook("view_loop", None, None, "clear")
+                return "Track loop cleared", {"loop": None}, False, "view.loop off"
+            if str(args[0]).strip().lower() == "toggle":
+                self._call_hook("view_loop", None, None, "toggle")
+                return "Track loop toggled", {"action": "toggle"}, False, "view.loop toggle"
+            if len(args) < 2:
+                raise ValueError("Usage: view.loop <start_beat> <end_beat> | off | toggle")
+            b0 = max(0.0, float(args[0]))
+            b1 = float(args[1])
+            if b1 <= b0:
+                raise ValueError(f"Loop end beat ({b1}) must be > start beat ({b0})")
+            self._call_hook("view_loop", b0, b1, "set")
+            return f"Track loop [{b0:g}..{b1:g}] beats", {"start_beat": b0, "end_beat": b1}, False, format_command("view.loop", b0, b1)
+
         if v == "phrase.set_mask":
             if len(args) < 1:
                 raise ValueError("Usage: phrase.set_mask <phrase_id> [<mask_phrase_id|off>] [enforce=true|false]")
