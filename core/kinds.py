@@ -685,6 +685,26 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
                 mc_by_bar[b] = ts
         if mc_by_bar:
             out["meter_changes"] = [{"bar": b, "time_sig": mc_by_bar[b]} for b in sorted(mc_by_bar.keys())]
+    raw_markers = d.get("markers")
+    if raw_markers is not None:
+        if not isinstance(raw_markers, list):
+            raise PayloadValidationError("`track.markers` must be a list of {beat, label, color?} dicts")
+        markers_norm: list[dict[str, Any]] = []
+        for idx, mk in enumerate(raw_markers):
+            if not isinstance(mk, dict):
+                raise PayloadValidationError(f"`track.markers[{idx}]` must be a dict")
+            beat_s = canonical_decimal_str(mk.get("beat", 0))
+            if Decimal(beat_s) < 0:
+                raise PayloadValidationError(f"`track.markers[{idx}].beat` must be >= 0, got {beat_s}")
+            lbl = _require_str("track", f"markers[{idx}].label", mk.get("label", ""), allow_empty=False).strip()
+            item: dict[str, Any] = {"beat": beat_s, "label": lbl}
+            col = str(mk.get("color") or "").strip()
+            if col:
+                item["color"] = col
+            markers_norm.append(item)
+        if markers_norm:
+            markers_norm.sort(key=lambda m: (Decimal(m["beat"]), m["label"]))
+            out["markers"] = markers_norm
     return out
 
 

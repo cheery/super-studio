@@ -842,7 +842,7 @@ def apply_note_shells_to_audio(
         shells = tuple(getattr(nt, "shells", ()) or (nt.get("shells") if isinstance(nt, Mapping) else ()) or ())
         if not shells:
             continue
-        p_shells = [s for s in shells if str(s.get("type", "")).lower() in ("slide", "vibrato")]
+        p_shells = [s for s in shells if str(s.get("type", "")).lower() in ("slide", "vibrato", "grace", "fall")]
         t_sh = find_note_shell(shells, "tremolo") if apply_tremolo else None
         if not p_shells and t_sh is None:
             continue
@@ -854,7 +854,7 @@ def apply_note_shells_to_audio(
             s0_sec = float(getattr(nt, "start_sec"))
             s1_sec = float(getattr(nt, "end_sec"))
         raw_dur = max(0.02, s1_sec - s0_sec)
-        eff_dur = effective_note_duration(shells, raw_dur)
+        eff_dur = effective_note_duration(shells, raw_dur, sec_per_beat=sec_per_beat)
         i0 = max(0, int(round(s0_sec * sample_rate)))
         i1 = min(n, int(round((s0_sec + eff_dur) * sample_rate)))
         if i1 <= i0 + 8:

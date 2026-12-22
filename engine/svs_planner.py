@@ -612,7 +612,7 @@ def plan_phrase_frames(
 
                 # 5. Composable Note Shells (`SPEC-026`: slide, vibrato, tremolo, volume, swell, accent, staccato)
                 if n_shells:
-                    eff_dur_n = effective_note_duration(n_shells, dur_n)
+                    eff_dur_n = effective_note_duration(n_shells, dur_n, sec_per_beat=sec_per_beat)
                     if elapsed_n > eff_dur_n:
                         energy[t] = float(max(0.01, energy[t] * 0.1))
                         uv_mask[t] = 0.0

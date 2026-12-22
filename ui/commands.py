@@ -1325,6 +1325,12 @@ class CommandBus:
                         mp["amount"] = max(0.50, min(0.75, round(float(kws["amount"]), 3)))
                     if "grid_beats" in kws:
                         mp["grid_beats"] = max(0.125, min(2.0, round(float(kws["grid_beats"]), 4)))
+                elif kind_m == "follow_chords":
+                    if "phrase_id" in kws or "phrase" in kws or "chords" in kws:
+                        raw_cp = kws.get("phrase_id", kws.get("phrase", kws.get("chords", ""))).strip()
+                        mp["phrase_id"] = self._resolve_node_ref(raw_cp) if raw_cp else ""
+                    if "mode" in kws:
+                        mp["mode"] = str(kws["mode"]).strip().lower()
                 mod["params"] = mp
                 return normalize_block_fx_module(mod, fallback_id=str(mod.get("id") or "fx1"))
 
@@ -3203,6 +3209,53 @@ class CommandBus:
                 tp.pop("meter_changes", None)
             res = c.update_node(tid, {"payload": tp})
             return f"Removed meter change @ B{bar_no}", res, True, format_command("track.remove_meter", tid, bar=bar_no)
+
+        if v == "track.add_marker":
+            if len(args) < 1 or "beat" not in kw or "label" not in kw:
+                raise ValueError("Usage: track.add_marker <track_id> beat=<float> label=<str> [color=#hex]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
+            beat_v = max(0.0, float(kw["beat"]))
+            lbl = str(kw["label"]).strip()
+            if not lbl:
+                raise ValueError("Marker `label` must be non-empty")
+            col = str(kw.get("color") or "").strip()
+            tp = tr.payload_copy()
+            markers = [dict(m) for m in (tp.get("markers") or []) if abs(float(m.get("beat", -999)) - beat_v) > 1e-4]
+            item: dict[str, Any] = {"beat": str(round(beat_v, 4)), "label": lbl}
+            if col:
+                item["color"] = col
+            markers.append(item)
+            tp["markers"] = markers
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.add_marker", tid, beat=round(beat_v, 4), label=lbl, color=col or None)
+            return f"Marker '{lbl}' @ beat {beat_v:.2f}", res, True, canon
+
+        if v == "track.remove_marker":
+            if len(args) < 1 or "beat" not in kw:
+                raise ValueError("Usage: track.remove_marker <track_id> beat=<float>")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
+            beat_v = float(kw["beat"])
+            tp = tr.payload_copy()
+            before = list(tp.get("markers") or [])
+            after = [dict(m) for m in before if abs(float(m.get("beat", -999)) - beat_v) > 0.05]
+            if len(after) == len(before):
+                raise LookupError(f"No marker near beat {beat_v:.2f} on track `{tid}`")
+            if after:
+                tp["markers"] = after
+            else:
+                tp.pop("markers", None)
+            res = c.update_node(tid, {"payload": tp})
+            return f"Removed marker @ beat {beat_v:.2f}", res, True, format_command("track.remove_marker", tid, beat=round(beat_v, 4))
 
         if v == "track.delete_auto":
             if len(args) < 1 or "auto_id" not in kw:

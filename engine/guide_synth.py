@@ -264,7 +264,7 @@ def render_notes_to_guide(
     for note in notes:
         shells = tuple(note.shells or ())
         raw_dur = max(0.02, float(note.end_sec) - float(note.start_sec))
-        eff_dur = effective_note_duration(shells, raw_dur) if shells else raw_dur
+        eff_dur = effective_note_duration(shells, raw_dur, sec_per_beat=sec_per_beat) if shells else raw_dur
         s0 = int(round(note.start_sec * sample_rate))
         s1 = int(round((note.start_sec + eff_dur) * sample_rate))
         if s1 <= 0 or s0 >= n_samples:

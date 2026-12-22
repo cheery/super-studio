@@ -105,10 +105,10 @@ def test_spec015_example_4_canvas_first_context_menu_command_bar_scroll_zoom_and
 
             # 5. Click explicit `+` and `−` Piano Roll zoom buttons in header
             zoom_before = studio.pr_px_per_beat
-            ui.click(px + pw - 28.0, py + 14.0)  # `+` button
+            ui.click(px + pw - 18.0, py + 14.0)  # `+` button (`z_in_r = px + pw - 30 .. -6`)
             assert studio.pr_px_per_beat > zoom_before
             zoom_in = studio.pr_px_per_beat
-            ui.click(px + pw - 72.0, py + 14.0)  # `−` button
+            ui.click(px + pw - 44.0, py + 14.0)  # `−` button (`z_out_r = px + pw - 56 .. -32`)
             assert studio.pr_px_per_beat < zoom_in
 
             # 6. Right-click active Phrase breadcrumb chip -> click `Transpose -12 & Replace`!

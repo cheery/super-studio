@@ -4,13 +4,9 @@
 
 ## Now (WIP Limit: 1)
 
-*(Empty — ready for next roadmap card.)*
+*(Queue open — ready to promote `WRK-034`, `WRK-029`, or a Modal training card.)*
 
 ## Next (Ordered Roadmap)
-
-### WRK-047: Chord-Following Motifs (`Follow Chords`), Expressive Grace/Sustain/Brass Shells, Arrangement Section Markers & Unified Bounce
-- **Because:** Arranging multi-chorus 12-bar blues / boogie-woogie songs exposed longer-form compositional gaps: repeating a 2-bar boogie riff across `I → IV → V` requires manual `+5`/`+7` copies instead of following a chord-progression phrase automatically; Piano Roll / Note Shells lack 1-click crushed grace notes (`Eb→E`), sustain pedal (`CC64`) overhang for big final chords, and brass `fall`/`doit` articulations; 78-bar Track timelines lack named section markers (`Intro | Chorus 1 | Solo | Ending`); and `mixer.bounce` vs. `track.render ... mixer=` are confusingly separate paths.
-- **Postcondition:** Pure stdlib chord-root-following motif transform (`follow_chords`) in `core/procedural.py` + `ƒ Lab` `ƒ FX` rack, `grace` / `sustain` / `fall` Note Shell extensions, named Track Timeline section markers (`track.markers` ruler bar), and `mixer.bounce` auto-routing `#project.arrangement` when channels have no direct `source_node_id`, verified by tests + `tools/gate.py` 7/7 green.
 
 ### WRK-034: Project Format Compatibility, Golden Fixtures & Self-Contained Project Bundle
 - **Because:** Real music projects (`test2`, `winter_album/*`, `skies`, etc.) now live in Super Studio's `studio.json` + `audio/` format and must keep opening cleanly across future code, schema, voice-library, and WASM cartridge updates.
@@ -38,6 +34,10 @@
 - **Postcondition:** Optional standalone `super-studio-plugin-host` subprocess (CLAP primary MIT C-ABI + LV2/VST3 behind `super-studio-plugin-worker/v1` NDJSON protocol) wired as `engine_id="plugin_synth"` on `voice` nodes and `type="plugin_fx"` in `fx_chain` with automatic latency trimming, tail capture, content-addressed `state_sha256` blobs, native Gesso parameter bars + optional separate-window `↗ Native UI`, graceful cached-take playback on plugin-free machines, and crash-isolated watchdog recovery — with zero in-process plugin dependencies in Super Studio core.
 
 ## Done
+
+### WRK-047: Chord-Following Motifs (`Follow Chords`), Expressive Grace/Sustain/Brass Shells, Drum-Map Auto-Frame, Arrangement Markers & Unified Bounce
+- **Because:** Arranging multi-chorus 12-bar blues / boogie-woogie songs exposed longer-form compositional gaps: repeating a 2-bar boogie riff across `I → IV → V` requires manual `+5`/`+7` copies instead of following a chord-progression phrase automatically; Piano Roll `drum_map` defaulted to rows `53..76` hiding `Kick (36)..Ride (51)` off-screen; Note Shells lacked crushed grace notes (`Eb→E`), sustain pedal overhang, and brass `fall` drops; 78-bar Track timelines lacked named section markers (`Intro | Chorus 1 | Solo | Ending`); and `mixer.bounce` returned silence when channels routed from `#project.arrangement`.
+- **Postcondition:** Shipped pure stdlib `follow_chords_phrase()` (`core/procedural.py`) with automatic tiling across the chord phrase (`[-4, +7]` musical root shift + `snap_tones` mode) + stackable `follow_chords` FX card in `ƒ Lab` with DAG provenance tracking (`engine/runner.py`, `ui/{commands,gesso_app}.py`); stackable `grace`, `fall`, and `sustain` Note Shells across `core/shells.py`, `engine/{mixer_dsp,guide_synth,stem_planner,wasm_synth_engine,svs_planner}.py`, and Phrase Editor's 3-row Note Shells card; automatic Piano Roll `drum_map` framing (`36..54`), plum-tinted kit lanes, and drum names inside note pills & Note Shells header (`ui/gesso_app.py`); `track.markers` + `track.add_marker`/`track.remove_marker` + Track Ruler section flags/vertical guides with right-click add/remove; and unified `mixer.bounce` auto-routing `#project.arrangement` when channels have no direct `source_node_id` (`engine/runner.py`); verified by `tests/test_wrk047_boogie_ergonomics.py`, visual GPU PNG inspection (`/tmp/wrk047_drum_map.png`, `/tmp/wrk047_track_markers.png`), full `pytest -q tests`, and `tools/gate.py` 7/7 + `--self-test` green.
 
 ### WRK-046: Moldable Hierarchical Rhythm Grid (`SPEC-041`), Score Tuplets, `ƒ Lab` Swing FX, Drum-Map Keys & Syllable Speed Guard
 - **Because:** Composing a 2-minute 156 BPM Boogie-Woogie piece exposed flat-snap limits (no local triplets, quintuplets, `3:2` quarter-note triplets, asymmetric meters, or draggable swing per beat/span, and no Score tuplet engraving), missing `ƒ Lab` Swing FX, missing Piano Roll `drum_map` labels, missing `< 145 ms` vocal syllable-speed guard, and `voice.create ... engine=wasm_synth` ignoring `cartridge=`.

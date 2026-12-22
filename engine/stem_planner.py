@@ -401,7 +401,7 @@ def rasterize_midi_roll(
         vel = max(0.05, min(1.0, vel))
         shells = tuple(ev.get("shells") or ())
         raw_dur = max(0.02, s1 - s0)
-        eff_dur = effective_note_duration(shells, raw_dur) if shells else raw_dur
+        eff_dur = effective_note_duration(shells, raw_dur, sec_per_beat=sec_per_beat) if shells else raw_dur
         eff_s1 = s0 + eff_dur
 
         f0 = max(0, int(math.floor(s0 / hop_sec)))

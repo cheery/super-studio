@@ -324,6 +324,7 @@ class GessoStudioApp:
         self._pr_scroll_accum: float = 0.0
         self._pr_hscroll_drag: bool = False
         self._pr_grid_sel: tuple[float, float] | None = None
+        self._last_drum_framed_voice_id: str | None = None
         self._pr_grid_drag: dict[str, Any] | None = None
         self.phrase_view_mode: str = "piano"  # "piano" | "steps" | "score"
         self.phrase_score_clef: str = "auto"
@@ -1291,9 +1292,22 @@ class GessoStudioApp:
                 self.selected_seed_node_id = str(res["node"]["id"])
         self._sync_render_anchor()
 
+    def _auto_frame_drum_map(self) -> None:
+        """Auto-scroll Piano Roll to frame active drum kit pitches when selecting a drum WASM voice (`WRK-047`)."""
+        dmap = self._active_drum_map()
+        if not dmap:
+            return
+        lo_p = min(dmap.keys())
+        hi_p = max(dmap.keys())
+        vis_lo = self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1
+        vis_hi = self.pr_top_pitch
+        if lo_p < vis_lo or hi_p > vis_hi:
+            self.pr_top_pitch = max(MIN_PITCH + VISIBLE_PITCH_ROWS - 1, min(MAX_PITCH, hi_p + 3))
+
     def _set_voice(self, voice_id: str) -> None:
         if voice_id in self.controller.graph:
             self.selected_voice_id = voice_id
+            self._auto_frame_drum_map()
             self._sync_render_anchor()
 
     def _sync_render_anchor(self) -> None:
@@ -4910,11 +4924,14 @@ class GessoStudioApp:
             param_defs: dict[str, list[tuple[str, float, float, float]]] = {
                 "slide": [("in_st", 1.0, -12.0, 12.0), ("out_st", 1.0, -12.0, 12.0)],
                 "vibrato": [("depth_cents", 8.0, 5.0, 150.0), ("rate_hz", 0.5, 2.0, 12.0)],
+                "grace": [("in_st", 1.0, -7.0, 7.0), ("in_beats", 0.04, 0.04, 0.25)],
+                "fall": [("out_st", 1.0, -12.0, -1.0), ("out_beats", 0.1, 0.1, 1.0)],
                 "tremolo": [("depth", 0.1, 0.05, 0.95), ("rate_hz", 1.0, 3.0, 20.0)],
                 "volume": [("gain_db", 1.5, -18.0, 12.0)],
                 "swell": [("peak_pos", 0.1, 0.15, 0.9), ("min_gain", 0.1, 0.05, 0.9)],
                 "accent": [("boost", 0.1, 1.05, 1.8), ("decay_frac", 0.1, 0.1, 0.8)],
                 "staccato": [("gate", 0.1, 0.15, 0.85)],
+                "sustain": [("extra_beats", 0.5, 0.25, 4.0)],
             }
             pdefs = param_defs.get(st) or []
             if slot_idx >= len(pdefs):
@@ -4928,9 +4945,14 @@ class GessoStudioApp:
             else:
                 self.run_command(format_command("note.set_shell", phrase.id, idx=idx_s, type=st, **{pkey: nxt_v}), ctx=ctx, toast=False)
 
+        def _make_shell_param_handler(slot_idx: int, direction: int) -> Any:
+            def _h(ctx: Any) -> None:
+                _shell_param_step(ctx, slot_idx, direction)
+            return _h
+
         for _pi in range(2):
-            nb.on_click(f"btn_sh_p{_pi}_dec")(lambda ctx, _i=_pi: _shell_param_step(ctx, _i, -1))
-            nb.on_click(f"btn_sh_p{_pi}_inc")(lambda ctx, _i=_pi: _shell_param_step(ctx, _i, +1))
+            nb.on_click(f"btn_sh_p{_pi}_dec")(_make_shell_param_handler(_pi, -1))
+            nb.on_click(f"btn_sh_p{_pi}_inc")(_make_shell_param_handler(_pi, +1))
 
         # --- Mixer Console & Bottom FX Rack Handlers (`SPEC-017` + `SPEC-018`) ---
 
@@ -5529,6 +5551,14 @@ class GessoStudioApp:
                 if not isinstance(loc, list) or len(loc) < 2:
                     return
                 self._handle_curve_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
+                return
+
+            if rid == "track_ruler":
+                self._context_menu = None
+                loc = ev.get("local")
+                if not isinstance(loc, list) or len(loc) < 2:
+                    return
+                self._handle_track_ruler_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
                 return
 
             if rid == "track_timeline":
@@ -6536,6 +6566,14 @@ class GessoStudioApp:
                 if not isinstance(loc, list) or len(loc) < 2:
                     return
                 self._handle_curve_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
+                return
+
+            if rid == "track_ruler":
+                self._context_menu = None
+                loc = ev.get("local")
+                if not isinstance(loc, list) or len(loc) < 2:
+                    return
+                self._handle_track_ruler_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
                 return
 
             if rid == "track_timeline":
@@ -9136,6 +9174,46 @@ class GessoStudioApp:
         self._tr_selected_clip_ids = sel_c
         self._tr_selected_auto_ids = sel_a
 
+    def _handle_track_ruler_pointer_down(self, ctx: Any, lx: float, _ly: float, btn: str) -> None:
+        """Click/right-click on the Track Timeline Ruler (`WRK-047`): right-click adds/removes Section Markers."""
+        tr = self._active_track()
+        if tr is None:
+            return
+        beat = max(0.0, self.tr_left_beat + lx / max(10.0, self.tr_px_per_beat))
+        if btn == "right":
+            if not tr.is_editable:
+                ctx.toast("Thaw derived track to edit markers")
+                return
+            markers = list(tr.payload.get("markers") or [])
+            # Check if near an existing marker (within ~18 px)
+            hit_mk = None
+            for mk in markers:
+                mb = float(mk.get("beat", 0.0))
+                if abs((mb - beat) * max(10.0, self.tr_px_per_beat)) <= 18.0:
+                    hit_mk = mk
+                    break
+            if hit_mk is not None:
+                self.run_command(
+                    format_command("track.remove_marker", tr.id, beat=round(float(hit_mk.get("beat", 0.0)), 4)),
+                    ctx=ctx,
+                )
+            else:
+                bpb = beats_per_bar(str(tr.payload.get("time_sig") or "4/4"))
+                snap_b = round(round(beat / max(1.0, bpb)) * max(1.0, bpb), 4)
+                used_lbls = {str(m.get("label", "")) for m in markers}
+                presets = ("Intro", "Verse", "Chorus", "Solo", "Bridge", "Outro")
+                lbl = next((p for p in presets if p not in used_lbls), f"Section {len(markers) + 1}")
+                self.run_command(
+                    format_command("track.add_marker", tr.id, beat=snap_b, label=lbl),
+                    ctx=ctx,
+                )
+            return
+        # Left-click seeks playhead cleanly
+        if btn == "left":
+            bpm = max(20.0, float(self._get_bpm()))
+            target_f = max(0, int(round(beat * (60.0 / bpm) * self.audio.sample_rate)))
+            self.audio.seek(target_f)
+
     def _handle_track_pointer_down(
         self, ctx: Any, lx: float, ly: float, btn: str, sx: float, sy: float, *, shift_held: bool = False
     ) -> None:
@@ -9601,7 +9679,31 @@ class GessoStudioApp:
                 sc.text(bx_bar + 5.0, ruler_top + 3.5, bar_lbl, font_size=9.0, mono=True, bold=True, color=C.from_hex(0xF3E8FF))
             else:
                 sc.text(bx_bar + 4.0, ruler_top + 3.5, bar_lbl, font_size=9.0, mono=True, color=C.from_hex(0x94A3B8 if bg["is_change"] else 0x64748B))
+        # Section Marker flags on Track Ruler (`WRK-047`)
+        tr_markers = list(track.payload.get("markers") or ())
+        mk_palette = (0xF59E0B, 0x10B981, 0x38BDF8, 0xEC4899, 0xA855F7, 0xF97316)
+        for m_idx, mk in enumerate(tr_markers):
+            mb = float(mk.get("beat", 0.0))
+            mx = grid_x + (mb - self.tr_left_beat) * self.tr_px_per_beat
+            if mx < grid_x - 80.0 or mx > grid_right:
+                continue
+            col_hex = mk_palette[m_idx % len(mk_palette)]
+            raw_c = str(mk.get("color") or "").strip().lstrip("#")
+            if len(raw_c) == 6:
+                try:
+                    col_hex = int(raw_c, 16)
+                except ValueError:
+                    pass
+            mlbl = f"▶ {str(mk.get('label', 'Sec'))}"
+            pill_w = max(34.0, min(110.0, len(mlbl) * 5.8 + 8.0))
+            sc.rounded_rect(mx, ruler_top + 1.5, pill_w, 15.0, corner_radius=3.0, fill=C.from_hex(col_hex))
+            sc.text(
+                mx + 4.0, ruler_top + 3.0,
+                self._trunc(mlbl, pill_w - 6.0, 8.8, bold=True),
+                font_size=8.8, bold=True, color=C.from_hex(0x0B1120),
+            )
         sc.pop_clip()
+        sc.hit_region("track_ruler", grid_x, ruler_top, grid_w, TR_RULER_H, capture_drag=False, cursor="pointer")
 
         sc.push_clip(tx + 1, view_top, tw - 2 - vscroll_w, grid_h)
         # Lane rows & left headers (culled to vertical viewport, strictly below Bar/Meter Ruler)
@@ -9917,6 +10019,25 @@ class GessoStudioApp:
         sc.rounded_rect(thumb_x, hs_y + 2.0, thumb_w, TR_HSCROLL_H - 4.0, corner_radius=3.0, fill=C.from_hex(0x38BDF8 if (self._tr_hscroll_drag or max_left > 1e-6) else 0x1E293B))
 
         sc.hit_region("track_timeline", tx, view_top, tw - vscroll_w, grid_h, capture_drag=True, capture_wheel=True, cursor="pointer")
+        # Subtle vertical section marker guide lines down the Track lanes (`WRK-047`)
+        if tr_markers:
+            sc.push_clip(grid_x, view_top, grid_w - 1, grid_h)
+            for m_idx, mk in enumerate(tr_markers):
+                mb = float(mk.get("beat", 0.0))
+                mx = grid_x + (mb - self.tr_left_beat) * self.tr_px_per_beat
+                if grid_x <= mx <= grid_right:
+                    col_hex = mk_palette[m_idx % len(mk_palette)]
+                    raw_c = str(mk.get("color") or "").strip().lstrip("#")
+                    if len(raw_c) == 6:
+                        try:
+                            col_hex = int(raw_c, 16)
+                        except ValueError:
+                            pass
+                    r_c = (col_hex >> 16) & 0xFF
+                    g_c = (col_hex >> 8) & 0xFF
+                    b_c = col_hex & 0xFF
+                    sc.rounded_rect(mx, view_top, 1.4, grid_h, fill=C(r_c, g_c, b_c, 115))
+            sc.pop_clip()
         sc.hit_region("track_hscroll", grid_x, hs_y, grid_w, TR_HSCROLL_H, capture_drag=True, capture_wheel=True, cursor="pointer")
 
         # Bottom Selected Lane Editor + Active Take Bar (`WRK-026`)
@@ -11227,6 +11348,13 @@ class GessoStudioApp:
         in_scale = parse_scale_pcs(self._get_key())
         mask_node = self._active_mask_phrase(phrase)
         drum_map = self._active_drum_map()
+        cur_vid = self.selected_voice_id
+        if drum_map:
+            if cur_vid != self._last_drum_framed_voice_id:
+                self._auto_frame_drum_map()
+                self._last_drum_framed_voice_id = cur_vid
+        else:
+            self._last_drum_framed_voice_id = None
         rg_raw = phrase.metadata.get("rhythm_grid") if phrase is not None else None
         rg = normalize_rhythm_grid(rg_raw) if isinstance(rg_raw, Mapping) else None
         has_custom_grid = rg is not None and not is_default_grid(rg)
@@ -11332,6 +11460,8 @@ class GessoStudioApp:
                 )
             if mask_node is not None:
                 row_col = C.from_hex(0x060A14 if is_black else 0x080D1A)
+            elif drum_lbl:
+                row_col = C.from_hex(0x18132B)
             else:
                 row_col = (
                     C.from_hex(0x132036)
@@ -11479,10 +11609,11 @@ class GessoStudioApp:
             )
             syl_info = syl_by_note_idx.get(idx)
             badge_prefix = f"{badges} " if badges else ""
+            note_lbl_base = drum_map.get(pitch) or midi_name(pitch)
             if syl_info is not None and nw >= 20.0:
                 syl_raw, is_mel = syl_info
                 syl_txt = f"~{syl_raw}" if is_mel else syl_raw
-                full_lbl = f"{badge_prefix}{syl_txt} · {midi_name(pitch)}" if nw >= 68.0 else f"{badge_prefix}{syl_txt}"
+                full_lbl = f"{badge_prefix}{syl_txt} · {note_lbl_base}" if nw >= 68.0 else f"{badge_prefix}{syl_txt}"
                 max_ch = max(2, int((nw - 6.0) // 6.2))
                 shown_lbl = full_lbl if len(full_lbl) <= max_ch else full_lbl[: max(1, max_ch - 1)] + "…"
                 sc.text(
@@ -11490,12 +11621,14 @@ class GessoStudioApp:
                     shown_lbl, font_size=10.0, mono=True, bold=True,
                     color=C.from_hex(0xE2E8F0 if is_mel else 0xFEF08A),
                 )
-            elif nw >= 24.0:
-                lbl_txt = f"{badge_prefix}{midi_name(pitch)}" if nw >= 42.0 else (badges or midi_name(pitch))
+            elif nw >= 20.0:
+                lbl_txt = f"{badge_prefix}{note_lbl_base}" if nw >= 38.0 else (badges or note_lbl_base)
+                max_ch = max(2, int((nw - 6.0) // 6.0))
+                shown_lbl = lbl_txt if len(lbl_txt) <= max_ch else lbl_txt[: max(1, max_ch - 1)] + "…"
                 sc.text(
                     nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
-                    lbl_txt, font_size=10.0, mono=True, bold=True,
-                    color=C.from_hex(0xFEF08A if badges else 0xF8FAFC),
+                    shown_lbl, font_size=10.0, mono=True, bold=True,
+                    color=C.from_hex(0xFDE047 if (pitch in drum_map) else (0xFEF08A if badges else 0xF8FAFC)),
                 )
 
             # Zero-collision Slide Curves & Draggable Diamond Handles — rendered ONLY for notes wearing `slide` shell!
@@ -11888,7 +12021,7 @@ class GessoStudioApp:
         cur_lnid = str(phrase.payload.get("lyrics_node_id") or "").strip() if phrase is not None else ""
         has_linked_lyr = bool(cur_lnid and cur_lnid in self.controller.graph)
         lyr_target_id = cur_lnid if has_linked_lyr else (phrase.id if phrase else "")
-        ta_h = max(84.0, min(148.0, ph * 0.27))
+        ta_h = max(72.0, min(124.0, ph * 0.23))
         # BUG-022 fix: cover BOTH header AND the full Lyrics TextArea so right-click works anywhere inside the box!
         if lyr_target_id and lyr_target_id in self.controller.graph:
             sc.hit_region(f"node:{lyr_target_id}", rx, py, rw, 60.0 + ta_h, capture_drag=False)
@@ -11987,8 +12120,8 @@ class GessoStudioApp:
                 font_size=9.5, mono=True, color=C.from_hex(0xFEF3C7 if is_fast_only else 0xFECACA),
             )
 
-        # --- Composable Note Shells ("Nuottikuoret") Panel (`SPEC-026`) ---
-        sh_h = 128.0
+        # --- Composable Note Shells ("Nuottikuoret") Panel (`SPEC-026` + `WRK-047`) ---
+        sh_h = 152.0
         sh_y = py + ph - 38.0 - sh_h
         sc.rounded_rect(
             rx + 10, sh_y, rw - 20, sh_h, corner_radius=6,
@@ -11999,40 +12132,44 @@ class GessoStudioApp:
         worn_shells = list(sel_nt.get("shells") or []) if sel_nt is not None else []
         worn_types = {str(s.get("type", "")) for s in worn_shells}
         if sel_nt is not None:
+            _sel_p = int(sel_nt.get("pitch", 60))
+            _sel_p_lbl = self._active_drum_map().get(_sel_p) or midi_name(_sel_p)
             sel_title = (
-                f"Note Shells · #{sel_idxs[0] + 1} ({midi_name(int(sel_nt.get('pitch', 60)))})"
+                f"Note Shells · #{sel_idxs[0] + 1} ({_sel_p_lbl})"
                 if len(sel_idxs) == 1
                 else f"Note Shells · {len(sel_idxs)} notes"
             )
         else:
             sel_title = "Note Shells · select a note"
         sc.text(
-            rx + 16, sh_y + 6,
+            rx + 16, sh_y + 5,
             sel_title,
-            font_size=10.5, bold=True, color=C.from_hex(0xE2E8F0 if sel_nt is not None else 0x64748B),
+            font_size=10.2, bold=True, color=C.from_hex(0xE2E8F0 if sel_nt is not None else 0x64748B),
         )
 
-        # 2 compact rows of 4 stackable/exclusive shell toggle buttons
+        # 3 compact rows of 4 stackable/exclusive shell toggle buttons
         btn_gap = 4.0
         btn_w = (rw - 32.0 - 3.0 * btn_gap) / 4.0
         shell_rows = [
-            [("slide", "↗ Slide"), ("vibrato", "∿ Vib"), ("tremolo", "≡ Trem"), ("volume", "♪ Vol")],
-            [("swell", "◊ Swell"), ("accent", "> Acc"), ("staccato", "· Stac"), ("clear", "× Clear")],
+            [("slide", "↗ Slide"), ("vibrato", "∿ Vib"), ("grace", "♩ Grace"), ("fall", "↘ Fall")],
+            [("tremolo", "≡ Trem"), ("volume", "♪ Vol"), ("swell", "◊ Swell"), ("accent", "> Acc")],
+            [("staccato", "· Stac"), ("sustain", "Ped Sust"), ("clear", "× Clear")],
         ]
         for r_i, r_items in enumerate(shell_rows):
-            by = sh_y + 24.0 + r_i * 28.0
+            by = sh_y + 22.0 + r_i * 26.0
             for c_i, (st_key, st_lbl) in enumerate(r_items):
                 bx = rx + 16.0 + c_i * (btn_w + btn_gap)
+                w_this = (btn_w * 2.0 + btn_gap) if (st_key == "clear" and len(r_items) == 3) else btn_w
                 if st_key == "clear":
                     acc_hex = 0x475569 if worn_types else 0x1E293B
-                    nb.button("btn_shell_clear", st_lbl, accent=C.from_hex(acc_hex), rect=(bx, by, btn_w, 24.0))
+                    nb.button("btn_shell_clear", st_lbl, accent=C.from_hex(acc_hex), rect=(bx, by, w_this, 22.0))
                 else:
                     is_on = st_key in worn_types
                     acc_hex = int(NOTE_SHELL_SPECS[st_key]["color_hex"]) if is_on else 0x1E293B
-                    nb.button(f"btn_shell_{st_key}", st_lbl, accent=C.from_hex(acc_hex), rect=(bx, by, btn_w, 24.0))
+                    nb.button(f"btn_shell_{st_key}", st_lbl, accent=C.from_hex(acc_hex), rect=(bx, by, w_this, 22.0))
 
-        # Active shell parameter quick steppers (row 3 inside Note Shells card)
-        py_row = sh_y + 84.0
+        # Active shell parameter quick steppers (row 4 inside Note Shells card)
+        py_row = sh_y + 104.0
         active_sh = find_note_shell(worn_shells, self._active_shell_type) or (worn_shells[0] if worn_shells else None)
         if active_sh is not None:
             ast = str(active_sh["type"])
@@ -12044,6 +12181,10 @@ class GessoStudioApp:
                 ]
             elif ast == "vibrato":
                 p_labels = [f"Vib {float(active_sh.get('depth_cents', 38)):.0f}c", f"{float(active_sh.get('rate_hz', 5.8)):.1f}Hz"]
+            elif ast == "grace":
+                p_labels = [f"Gr {float(active_sh.get('in_st', -1.0)):+.0f}st", f"{float(active_sh.get('in_beats', 0.08)):.2f}b"]
+            elif ast == "fall":
+                p_labels = [f"Fl {float(active_sh.get('out_st', -4.0)):+.0f}st", f"{float(active_sh.get('out_beats', 0.35)):.2f}b"]
             elif ast == "tremolo":
                 p_labels = [f"Tr {int(round(float(active_sh.get('depth', 0.55)) * 100))}%", f"{float(active_sh.get('rate_hz', 10)):.0f}Hz"]
             elif ast == "volume":
@@ -12054,6 +12195,8 @@ class GessoStudioApp:
                 p_labels = [f"Acc ×{float(active_sh.get('boost', 1.35)):.2f}", f"Dec {int(round(float(active_sh.get('decay_frac', 0.35)) * 100))}%"]
             elif ast == "staccato":
                 p_labels = [f"Gate {int(round(float(active_sh.get('gate', 0.45)) * 100))}%"]
+            elif ast == "sustain":
+                p_labels = [f"Ped +{float(active_sh.get('extra_beats', 1.5)):.2f}b"]
 
             col_w = (rw - 32.0 - 4.0) / max(1, len(p_labels))
             for pi, plbl in enumerate(p_labels):
@@ -12064,8 +12207,8 @@ class GessoStudioApp:
         else:
             sc.text(
                 rx + 16, py_row + 10,
-                "Stackable: Slide + Vib + Trem + Vol + 1 Dyn",
-                font_size=9.5, mono=True, color=C.from_hex(0x64748B), max_width=rw - 32,
+                "Stackable: Slide/Grace/Fall + Vib + Trem + Vol + Sust",
+                font_size=9.2, mono=True, color=C.from_hex(0x64748B), max_width=rw - 32,
             )
 
         if voice is not None:
@@ -12460,6 +12603,16 @@ class GessoStudioApp:
         cands.sort(key=lambda p: (0 if (p.is_derived and getattr(p.origin, "command", "") == "phrase.euclidean") else 1, p.id))
         return cands
 
+    def _lab_chord_phrase_candidates(self, board: Node | None) -> list[Node]:
+        """Return cycle-safe candidate phrases for `follow_chords` FX modules (`phrase.chords` sorted first)."""
+        g = self.controller.graph
+        disallowed: set[str] = set()
+        if board is not None and board.is_derived and getattr(board.origin, "command", "") == "phrase.arrange":
+            disallowed = {board.id} | set(g.downstream(board.id, recursive=True))
+        cands = [p for p in self._phrases() if p.id not in disallowed]
+        cands.sort(key=lambda p: (0 if (p.is_derived and getattr(p.origin, "command", "") == "phrase.chords") else 1, p.id))
+        return cands
+
     def _wire_phrase_lab_handlers(self, nb: Any) -> None:
         """Register CommandBus handlers for the focused `ƒ Lab` Motif Board (`SPEC-035` + `SPEC-036`)."""
 
@@ -12484,6 +12637,10 @@ class GessoStudioApp:
                 return
             if kind == "rhythm" and not kw.get("phrase_id"):
                 cands = self._lab_rhythm_phrase_candidates(bd)
+                if cands:
+                    kw["phrase_id"] = cands[0].id
+            if kind == "follow_chords" and not kw.get("phrase_id"):
+                cands = self._lab_chord_phrase_candidates(bd)
                 if cands:
                     kw["phrase_id"] = cands[0].id
             res = self.run_command(
@@ -12825,6 +12982,11 @@ class GessoStudioApp:
                                 kw_u["amount"] = float(val)
                             elif p_idx == 2:
                                 kw_u["grid_beats"] = float(val)
+                        elif mk == "follow_chords":
+                            if p_idx == 1:
+                                kw_u["phrase_id"] = val
+                            elif p_idx == 2:
+                                kw_u["mode"] = val
                         elif mk == "harmonize":
                             if p_idx == 1:
                                 kw_u["degree"] = int(val)
@@ -13422,6 +13584,7 @@ class GessoStudioApp:
                 ("voicing", "◈ Voicing / Oct"),
                 ("arp", "♫ Arpeggiate"),
                 ("rhythm", "⚡ Apply Rhythm"),
+                ("follow_chords", "♬ Follow Chords"),
                 ("swing", "♪ Swing / Shuffle"),
                 ("harmonize", "♯ Harmonize"),
                 ("invert", "↕ Invert"),
@@ -13484,11 +13647,14 @@ class GessoStudioApp:
 
         rhy_cands = self._lab_rhythm_phrase_candidates(board)
         rhy_opts = [(p.id, self._trunc(_display_name(p), 96.0, 9.0)) for p in rhy_cands] or [("", "(none)")]
+        chd_cands = self._lab_chord_phrase_candidates(board)
+        chd_opts = [(p.id, self._trunc(_display_name(p), 96.0, 9.0)) for p in chd_cands] or [("", "(none)")]
 
         kind_titles = {
             "voicing": ("◈ Voicing / Oct", 0x14B8A6),
             "arp": ("♫ Arpeggiate", 0x8B5CF6),
             "rhythm": ("⚡ Apply Rhythm", 0xA855F7),
+            "follow_chords": ("♬ Follow Chords", 0x06B6D4),
             "swing": ("♪ Swing / Shuffle", 0xF59E0B),
             "harmonize": ("♯ Harmonize", 0x6366F1),
             "invert": ("↕ Invert", 0xEC4899),
@@ -13608,6 +13774,20 @@ class GessoStudioApp:
                     gb_opts,
                     value=gb_s,
                     rect=(ix + 19.0 + hw_f, r1_y, hw_f - 10.0, 22.0),
+                )
+            elif mk == "follow_chords":
+                cur_cp = str(mp.get("phrase_id") or "")
+                nb.dropdown(
+                    f"lab_fx_sel1_{slot_i}", "",
+                    chd_opts,
+                    value=cur_cp if any(k == cur_cp for k, _ in chd_opts) else chd_opts[0][0],
+                    rect=(ix + 5.0, r1_y, hw_f + 14.0, 22.0),
+                )
+                nb.dropdown(
+                    f"lab_fx_sel2_{slot_i}", "",
+                    [("root", "Root Shift"), ("snap_tones", "Snap Tones")],
+                    value=str(mp.get("mode") or "root"),
+                    rect=(ix + 23.0 + hw_f, r1_y, hw_f - 14.0, 22.0),
                 )
             elif mk == "harmonize":
                 nb.dropdown(

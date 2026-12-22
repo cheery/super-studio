@@ -14,10 +14,13 @@ from .hashing import canonical_decimal_str
 # Deterministic canonical ordering of shell groups (stackable across groups, mutually exclusive within a group)
 NOTE_SHELL_GROUP_ORDER: tuple[str, ...] = (
     "pitch",
+    "grace",
+    "fall",
     "vibrato",
     "mod",
     "level",
     "dynamics",
+    "sustain",
 )
 _GROUP_RANK: dict[str, int] = {g: i for i, g in enumerate(NOTE_SHELL_GROUP_ORDER)}
 
@@ -123,6 +126,46 @@ NOTE_SHELL_SPECS: dict[str, dict[str, Any]] = {
         },
         "bounds": {
             "gate": (0.15, 0.85),
+        },
+    },
+    "grace": {
+        "group": "grace",
+        "label": "Grace",
+        "badge": "♩",
+        "color_hex": 0xFBBF24,
+        "defaults": {
+            "in_st": -1.0,
+            "in_beats": 0.08,
+        },
+        "bounds": {
+            "in_st": (-12.0, 12.0),
+            "in_beats": (0.02, 0.35),
+        },
+    },
+    "fall": {
+        "group": "fall",
+        "label": "Fall",
+        "badge": "↘",
+        "color_hex": 0xFB923C,
+        "defaults": {
+            "out_st": -4.0,
+            "out_beats": 0.35,
+        },
+        "bounds": {
+            "out_st": (-12.0, 12.0),
+            "out_beats": (0.08, 2.0),
+        },
+    },
+    "sustain": {
+        "group": "sustain",
+        "label": "Sustain",
+        "badge": "Ped",
+        "color_hex": 0x34D399,
+        "defaults": {
+            "extra_beats": 1.5,
+        },
+        "bounds": {
+            "extra_beats": (0.25, 8.0),
         },
     },
 }
@@ -307,13 +350,22 @@ def _shape_curve(u: float, curve: str) -> float:
     return 0.5 * (1.0 - math.cos(math.pi * u))
 
 
-def effective_note_duration(shells: Sequence[Mapping[str, Any]] | None, note_dur_sec: float) -> float:
-    """Return effective sounding duration after any `staccato` shell gate."""
+def effective_note_duration(
+    shells: Sequence[Mapping[str, Any]] | None,
+    note_dur_sec: float,
+    *,
+    sec_per_beat: float = 0.5,
+) -> float:
+    """Return effective sounding duration after any `staccato` gate or `sustain` pedal overhang."""
     dur = max(0.02, float(note_dur_sec))
     stac = find_note_shell(shells, "staccato")
     if stac is not None:
         gate = max(0.15, min(0.85, float(stac.get("gate", 0.45))))
         return max(0.025, dur * gate)
+    sust = find_note_shell(shells, "sustain")
+    if sust is not None:
+        extra_b = max(0.25, min(8.0, float(sust.get("extra_beats", 1.5))))
+        return dur + extra_b * max(0.05, float(sec_per_beat))
     return dur
 
 
@@ -363,7 +415,7 @@ def evaluate_note_shells(
     if not shells:
         return 0.0, 1.0, 1.0, 0.0
 
-    eff_dur = effective_note_duration(shells, note_dur)
+    eff_dur = effective_note_duration(shells, note_dur, sec_per_beat=sec_per_beat)
     t = max(0.0, min(eff_dur, float(t_local)))
     rel = t / max(1e-4, eff_dur)
 
@@ -376,6 +428,16 @@ def evaluate_note_shells(
         st = str(sh.get("type", "")).strip().lower()
         if st == "slide":
             pitch_st += slide_pitch_offset_st(sh, t, eff_dur, sec_per_beat=sec_per_beat)
+        elif st == "grace":
+            in_sec = max(0.015, float(sh.get("in_beats", 0.08)) * float(sec_per_beat))
+            if t < in_sec:
+                pitch_st += float(sh.get("in_st", -1.0)) * (1.0 - _shape_curve(t / in_sec, "exp"))
+        elif st == "fall":
+            out_sec = max(0.03, min(eff_dur * 0.85, float(sh.get("out_beats", 0.35)) * float(sec_per_beat)))
+            if t > (eff_dur - out_sec):
+                u = (t - (eff_dur - out_sec)) / max(1e-4, out_sec)
+                pitch_st += float(sh.get("out_st", -4.0)) * _shape_curve(u, "exp")
+                amp_mult *= max(0.25, 1.0 - 0.55 * u)
         elif st == "vibrato":
             depth_c = float(sh.get("depth_cents", 38.0))
             rate_hz = float(sh.get("rate_hz", 5.8))

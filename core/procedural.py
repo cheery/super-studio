@@ -1158,6 +1158,7 @@ VALID_BLOCK_FX_KINDS: tuple[str, ...] = (
     "voicing",
     "arp",
     "rhythm",
+    "follow_chords",
     "swing",
     "harmonize",
     "invert",
@@ -1167,6 +1168,96 @@ VALID_BLOCK_FX_KINDS: tuple[str, ...] = (
     "humanize",
     "transpose",
 )
+
+
+def follow_chords_phrase(
+    src_payload: Mapping[str, Any],
+    chord_payload: Mapping[str, Any],
+    *,
+    mode: str = "root",
+    name: str = "",
+) -> dict[str, Any]:
+    """Transpose/adapt a motif automatically along a chord-progression phrase (`WRK-047`).
+
+    - `mode="root"`: shifts each note by the shortest semitone delta from the first chord's root
+      to the active chord's root at that beat (e.g. a 2-bar C boogie riff tiled across `C7 | F7 | G7`
+      automatically shifts `+5` over `F7` and `-5` over `G7`!).
+    - `mode="snap_tones"`: shifts by root delta and snaps each pitch to the nearest chord tone PC.
+    """
+    m_spans, m_total = compute_phrase_mask_spans(chord_payload)
+    src_notes = list(src_payload.get("notes") or ())
+    if not m_spans or m_total <= 0.0 or not src_notes:
+        return dict(src_payload)
+
+    base_span = next((sp for sp in m_spans if sp.get("pitches")), None)
+    if base_span is None:
+        return dict(src_payload)
+    base_root_pc = min(int(p) for p in base_span["pitches"]) % 12
+    eff_mode = str(mode or "root").strip().lower()
+    bpb = _beats_per_bar_local(str(src_payload.get("time_sig") or "4/4"))
+    src_bars = _phrase_bars(src_payload)
+    src_total_beats = max(bpb, src_bars * bpb)
+    target_beats = max(src_total_beats, m_total)
+    n_tiles = max(1, int(math.ceil((target_beats - 1e-4) / src_total_beats)))
+
+    def _span_at(b: float) -> Mapping[str, Any]:
+        b_mod = b % m_total
+        for sp in m_spans:
+            if float(sp["start_beat"]) - 1e-4 <= b_mod < float(sp["end_beat"]) - 1e-4:
+                return sp
+        return m_spans[-1]
+
+    out_notes: list[dict[str, Any]] = []
+    for tile_i in range(n_tiles):
+        off_b = tile_i * src_total_beats
+        for nt in src_notes:
+            sb = off_b + _note_start(nt)
+            if sb >= target_beats - 1e-4:
+                continue
+            dur = min(_note_dur(nt), max(0.0625, target_beats - sb))
+            sp = _span_at(sb)
+            sp_pitches = sp.get("pitches") or ()
+            delta = 0
+            if sp_pitches:
+                cur_root_pc = min(int(p) for p in sp_pitches) % 12
+                # [-4, +7] maps I=0, II=+2, III=+4, IV=+5, V=+7, VI=-3, bVII=-2, VII=-1
+                delta = ((cur_root_pc - base_root_pc + 4) % 12) - 4
+            p_new = _clamp_pitch(int(nt["pitch"]) + delta)
+            if eff_mode == "snap_tones":
+                pcs = sp.get("pcs") or ()
+                if pcs and (p_new % 12) not in pcs:
+                    for step in range(1, 7):
+                        if (p_new + step) <= 127 and ((p_new + step) % 12) in pcs:
+                            p_new = p_new + step
+                            break
+                        if (p_new - step) >= 0 and ((p_new - step) % 12) in pcs:
+                            p_new = p_new - step
+                            break
+            out_notes.append(
+                _make_note(
+                    p_new,
+                    sb,
+                    dur,
+                    velocity=_note_vel(nt),
+                    syllable=str(nt.get("syllable", "")),
+                    shells=nt.get("shells"),
+                )
+            )
+    out_notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    base_name = str(src_payload.get("name") or "Phrase")
+    chd_name = str(chord_payload.get("name") or "Chords")
+    out_bars = max(src_bars, target_beats / max(0.25, bpb))
+    out: dict[str, Any] = {
+        "name": name or f"{base_name} → {chd_name}",
+        "length_bars": _dec(out_bars),
+        "language": str(src_payload.get("language", "")),
+        "lyrics_text": str(src_payload.get("lyrics_text", "")),
+        "notes": out_notes,
+    }
+    ts = str(src_payload.get("time_sig", "") or "")
+    if ts and ts != "4/4":
+        out["time_sig"] = ts
+    return out
 
 
 def swing_phrase(
@@ -1398,6 +1489,7 @@ def default_block_fx_module(kind: str, *, fx_id: str = "fx1") -> dict[str, Any]:
         "voicing": {"shape": "open", "octaves": [0], "bass_oct": 0, "top_oct": 0},
         "arp": {"pattern": "up", "rate": 0.5, "octaves": 1, "gate": 0.85, "seed": 42},
         "rhythm": {"phrase_id": "", "mode": "chord"},
+        "follow_chords": {"phrase_id": "", "mode": "root"},
         "swing": {"amount": 0.667, "grid_beats": 0.5},
         "harmonize": {"degree": 3, "include_source": True},
         "invert": {"diatonic": True},
@@ -1446,6 +1538,14 @@ def normalize_block_fx_module(raw: Mapping[str, Any], *, fallback_id: str = "fx1
         params = {
             "phrase_id": str(rp.get("phrase_id") or "").strip(),
             "mode": mode,
+        }
+    elif k == "follow_chords":
+        fc_mode = str(rp.get("mode") or "root").strip().lower()
+        if fc_mode not in ("root", "snap_tones"):
+            fc_mode = "root"
+        params = {
+            "phrase_id": str(rp.get("phrase_id") or "").strip(),
+            "mode": fc_mode,
         }
     elif k == "swing":
         params = {
@@ -1672,6 +1772,15 @@ def evaluate_arrange_block(
                     cur_pl,
                     r_src,
                     mode=str(mp.get("mode") or "chord"),
+                )
+        elif mk == "follow_chords":
+            cpid = str(mp.get("phrase_id") or "").strip()
+            c_src = (sources_by_id or {}).get(cpid)
+            if c_src is not None:
+                cur_pl = follow_chords_phrase(
+                    cur_pl,
+                    c_src,
+                    mode=str(mp.get("mode") or "root"),
                 )
         elif mk == "swing":
             cur_pl = swing_phrase(

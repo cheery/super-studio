@@ -958,7 +958,7 @@ class StudioRunner:
                 sources_by_id[pid] = self._named_payload(pnode)
                 src_ids_ordered.append(pid)
             for fx_m in blk.get("fx") or ():
-                if fx_m.get("kind") == "rhythm":
+                if fx_m.get("kind") in ("rhythm", "follow_chords"):
                     rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
                     if rpid and rpid in graph and rpid not in sources_by_id:
                         rpnode = graph.get(rpid)
@@ -1176,7 +1176,7 @@ class StudioRunner:
                 if pid and pid in graph and pid not in sources_by_id:
                     sources_by_id[pid] = self._named_payload(graph.get(pid), graph)
                 for fx_m in raw.get("fx") or ():
-                    if isinstance(fx_m, Mapping) and fx_m.get("kind") == "rhythm":
+                    if isinstance(fx_m, Mapping) and fx_m.get("kind") in ("rhythm", "follow_chords"):
                         rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
                         if rpid and rpid in graph and rpid not in sources_by_id:
                             sources_by_id[rpid] = self._named_payload(graph.get(rpid), graph)
@@ -1265,7 +1265,7 @@ class StudioRunner:
                 if pid and pid not in uniq_pids:
                     uniq_pids.append(pid)
                 for fx_m in raw_b.get("fx") or ():
-                    if isinstance(fx_m, Mapping) and fx_m.get("kind") == "rhythm":
+                    if isinstance(fx_m, Mapping) and fx_m.get("kind") in ("rhythm", "follow_chords"):
                         rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
                         if rpid and rpid not in uniq_pids:
                             uniq_pids.append(rpid)
@@ -2621,6 +2621,39 @@ class StudioRunner:
         finally:
             visiting.discard(node_id)
 
+    def _board_has_direct_sources(
+        self,
+        graph: ProvenanceGraph,
+        board_id: str,
+        *,
+        visiting: set[str] | None = None,
+    ) -> bool:
+        """Return True if any channel (or nested submix board) in `board_id` has direct audio sources."""
+        seen = visiting if visiting is not None else set()
+        if board_id in seen or board_id not in graph:
+            return False
+        seen.add(board_id)
+        node = graph.get(board_id)
+        if node.kind == "mix_channel":
+            if str(node.payload.get("source_node_id") or "").strip():
+                return True
+            return bool(node.payload.get("placements"))
+        if node.kind == "mix_board":
+            for cid in node.payload.get("channel_ids") or ():
+                if self._board_has_direct_sources(graph, str(cid), visiting=seen):
+                    return True
+        return False
+
+    def _find_arrangement_for_board(self, graph: ProvenanceGraph) -> Node | None:
+        """Return `#project.arrangement` (or first track with clips) for unified `mixer.bounce` auto-routing."""
+        arr = graph.get_tag_node("project.arrangement")
+        if arr is not None and arr.kind == "track" and (arr.payload.get("clips") or ()):
+            return arr
+        for tr in graph.nodes(kind="track"):
+            if tr.payload.get("clips"):
+                return tr
+        return None
+
     def bounce_mix_board(
         self,
         graph: ProvenanceGraph,
@@ -2632,7 +2665,11 @@ class StudioRunner:
         name: str = "",
         label: str = "",
     ) -> RenderExecution:
-        """Render a recursive `mix_board` (with submixes, FX chains, and dynamic channel Sends) into a `Realization`."""
+        """Render a recursive `mix_board` (with submixes, FX chains, and dynamic channel Sends) into a `Realization`.
+
+        When none of the board's channels bind a direct `source_node_id`, automatically routes
+        `#project.arrangement` (or the first populated `track`) through the board (`WRK-047`).
+        """
         board = graph.get(board_id)
         if board.kind != "mix_board":
             raise TypeError(f"Expected `mix_board` node, got `{board.kind}` ({board_id})")
@@ -2642,6 +2679,12 @@ class StudioRunner:
         inputs: dict[str, str] = {"board": board.id}
         if "bpm" in ctx_inputs:
             inputs["bpm"] = ctx_inputs["bpm"]
+
+        arr_node: Node | None = None
+        if not self._board_has_direct_sources(graph, board.id):
+            arr_node = self._find_arrangement_for_board(graph)
+            if arr_node is not None:
+                inputs["track"] = arr_node.id
 
         command = "mix.bounce"
         recipe_params = {"sample_rate": int(sample_rate)}
@@ -2654,9 +2697,17 @@ class StudioRunner:
                 warnings=(),
             )
 
-        audio, lead_in_sec, tail_sec = self._synthesize_mix_node(
-            graph, board.id, bpm=bpm, sample_rate=int(sample_rate), send_inbox={}, visiting=set()
-        )
+        warnings: tuple[str, ...] = ()
+        if arr_node is not None:
+            audio, lead_in_sec, tail_sec, _unmapped, warnings = self._synthesize_arrangement(
+                graph, arr_node.id, board.id, bpm=bpm, sample_rate=int(sample_rate)
+            )
+            model_ref = f"arrangement:{arr_node.name or arr_node.id}"
+        else:
+            audio, lead_in_sec, tail_sec = self._synthesize_mix_node(
+                graph, board.id, bpm=bpm, sample_rate=int(sample_rate), send_inbox={}, visiting=set()
+            )
+            model_ref = "recursive_dsp_mix"
         peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
         if peak > 0.98:
             audio = (audio.astype(np.float64) * (0.98 / peak)).astype(np.float32)
@@ -2672,7 +2723,7 @@ class StudioRunner:
             "section_name": board.payload["name"],
             "metrics": {
                 "engine_id": "mix_board",
-                "model_ref": "recursive_dsp_mix",
+                "model_ref": model_ref,
                 "channel_count": len(board.payload.get("channel_ids") or ()),
             },
         }
@@ -2687,7 +2738,7 @@ class StudioRunner:
             name=name,
             label=label or f"Mix: {board.payload['name']}",
         )
-        return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=())
+        return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=warnings)
 
     # ------------------------------------------------------------------
     # Refresh / Recompute Stale Derived Nodes (Single or All in Topo Order)
@@ -2836,9 +2887,19 @@ class StudioRunner:
             bpm_id = orig.inputs["bpm"][0] if "bpm" in orig.inputs else None
             bpm, _key, _ = self._resolve_bpm_and_key(graph, bpm_node_id=bpm_id, key_node_id=None, song_map_id=None)
             sample_rate = int(orig.params.get("sample_rate", 48000))
-            audio, lead_in_sec, tail_sec = self._synthesize_mix_node(
-                graph, board.id, bpm=bpm, sample_rate=sample_rate, send_inbox={}, visiting=set()
-            )
+            warnings_m: tuple[str, ...] = ()
+            if "track" in orig.inputs and orig.inputs["track"][0] in graph:
+                arr_id = orig.inputs["track"][0]
+                arr_n = graph.get(arr_id)
+                audio, lead_in_sec, tail_sec, _unm, warnings_m = self._synthesize_arrangement(
+                    graph, arr_id, board.id, bpm=bpm, sample_rate=sample_rate
+                )
+                model_ref = f"arrangement:{arr_n.name or arr_n.id}"
+            else:
+                audio, lead_in_sec, tail_sec = self._synthesize_mix_node(
+                    graph, board.id, bpm=bpm, sample_rate=sample_rate, send_inbox={}, visiting=set()
+                )
+                model_ref = "recursive_dsp_mix"
             peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
             if peak > 0.98:
                 audio = (audio.astype(np.float64) * (0.98 / peak)).astype(np.float32)
@@ -2853,12 +2914,12 @@ class StudioRunner:
                 "section_name": board.payload["name"],
                 "metrics": {
                     "engine_id": "mix_board",
-                    "model_ref": "recursive_dsp_mix",
+                    "model_ref": model_ref,
                     "channel_count": len(board.payload.get("channel_ids") or ()),
                 },
             }
             graph.recompute_stale(node_id, payload)
-            return True, ()
+            return True, warnings_m
 
         if orig.command == "score.to_track":
             sc_id = orig.inputs["score"][0]

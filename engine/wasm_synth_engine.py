@@ -81,7 +81,7 @@ def apply_shells_to_gesture_stream(
         if not shells:
             continue
         raw_dur = max(0.02, s1 - s0)
-        eff_dur = effective_note_duration(shells, raw_dur)
+        eff_dur = effective_note_duration(shells, raw_dur, sec_per_beat=sec_per_beat)
         slide_sh = find_note_shell(shells, "slide")
         vib_sh = find_note_shell(shells, "vibrato")
         non_slide_shells = [s for s in shells if s.get("type") != "slide"]
@@ -294,14 +294,15 @@ class WasmSynthEngine:
         block_frames = int(p.get("block_frames", 64))
         total_frames = max(1, int(round(total_dur * cart.sample_rate)))
 
+        sec_per_beat_req = 60.0 / max(1.0, float(request.bpm))
         score_notes: list[ScoreNote] = []
         for n in guide_notes:
             shells = tuple(n.shells or ())
             raw_dur = max(0.02, float(n.end_sec) - float(n.start_sec))
-            eff_dur = effective_note_duration(shells, raw_dur) if (shells and cart.polyphony_mode == "voice_bank") else raw_dur
+            eff_dur = effective_note_duration(shells, raw_dur, sec_per_beat=sec_per_beat_req) if (shells and cart.polyphony_mode == "voice_bank") else raw_dur
             vel = float(n.velocity)
             if shells and cart.polyphony_mode == "voice_bank":
-                _p, a_m, _b, _o = evaluate_note_shells(shells, 0.01, raw_dur, sec_per_beat=60.0 / max(1.0, float(request.bpm)))
+                _p, a_m, _b, _o = evaluate_note_shells(shells, 0.01, raw_dur, sec_per_beat=sec_per_beat_req)
                 vel = max(0.05, min(1.0, vel * a_m))
             score_notes.append(
                 ScoreNote(start_sec=n.start_sec, end_sec=n.start_sec + eff_dur, pitch=int(n.pitch), velocity=vel)

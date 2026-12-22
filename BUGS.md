@@ -8,6 +8,12 @@
 
 ## Fixed
 
+### BUG-051: Clicking Any Note Shell `−` / `+` Parameter Button (e.g. `Ped Sust +`) Raises `TypeError: '>=' not supported between instances of 'dict' and 'int'`
+- **Status:** fixed (2026-12-22)
+- **Symptom:** Clicking `+` or `−` on a Note Shell parameter (such as `Ped Sust` `extra_beats` in `/home/henri/super-studio-projects/kokeilu3`) raised `TypeError: '>=' not supported between instances of 'dict' and 'int'` inside `_shell_param_step()`.
+- **Root cause:** `ui/gesso_app.py` registered `btn_sh_p{_pi}_dec`/`inc` using 2-parameter default-arg lambdas (`lambda ctx, _i=_pi: _shell_param_step(ctx, _i, +1)`). Because Gesso's `nb.on_click` inspects handler arity and passes `(ctx, event_dict)` whenever a handler takes 2 positional arguments, `_i` received the `event_dict` instead of the loop index `_pi` (`0`/`1`). Replaced the lambdas with a 1-arg closure factory `_make_shell_param_handler(slot_idx, direction)` (and audited every other `nb.on_click`/`on_change` lambda in `ui/gesso_app.py` — no other instances existed).
+- **Verification:** Reproduced directly on a copy of `/home/henri/super-studio-projects/kokeilu3` (`phrase_piano` note 19 `sustain`: `1.5` → `2.0` → `1.5` with zero errors), added `btn_sh_p0_inc` / `btn_sh_p0_dec` click assertions to `tests/test_wrk047_boogie_ergonomics.py`, and verified `pytest -q tests/test_wrk047_boogie_ergonomics.py tests/test_note_shells.py` + `tools/gate.py` 7/7 green.
+
 ### BUG-050: Piano Roll Note Right-Edge Resize Snaps Duration Relative to Beat 0 Instead of Local End Beat, and Multi-Beat `Sw` Stretched One Swing Pair Across All Selected Beats
 - **Status:** fixed (2026-12-22)
 - **Symptom:** Dragging a note's right edge across mixed/tuplet hierarchical grid cells snapped to wrong endpoints (or refused to shrink below `self.snap_beats`), and selecting multiple beats (e.g. a 4-beat bar) and clicking `Sw` created one giant 4-beat 2:1 split instead of swinging each beat inside the range.
