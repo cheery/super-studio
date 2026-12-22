@@ -843,10 +843,70 @@ class StudioApp:
                     name=name,
                     label=label,
                 )
+            elif op == "slice":
+                eb = body.get("end_bar")
+                node = r.derive_phrase_slice(
+                    g,
+                    str(body["phrase_id"]),
+                    start_bar=float(body.get("start_bar", 0.0)),
+                    end_bar=float(eb) if eb is not None else None,
+                    replace_id=rep,
+                    delete_old=del_old,
+                    name=name,
+                    label=label,
+                )
+            elif op == "invert":
+                ap = body.get("axis_pitch")
+                node = r.derive_phrase_invert(
+                    g,
+                    str(body["phrase_id"]),
+                    axis_pitch=int(ap) if ap is not None else None,
+                    key_node_id=str(body["key_node_id"]) if body.get("key_node_id") else None,
+                    diatonic=bool(body.get("diatonic", True)),
+                    replace_id=rep,
+                    delete_old=del_old,
+                    name=name,
+                    label=label,
+                )
+            elif op == "retrograde":
+                node = r.derive_phrase_retrograde(
+                    g,
+                    str(body["phrase_id"]),
+                    replace_id=rep,
+                    delete_old=del_old,
+                    name=name,
+                    label=label,
+                )
+            elif op == "scale_time":
+                node = r.derive_phrase_scale_time(
+                    g,
+                    str(body["phrase_id"]),
+                    factor=float(body.get("factor", 0.5)),
+                    replace_id=rep,
+                    delete_old=del_old,
+                    name=name,
+                    label=label,
+                )
             else:
                 raise ValueError(f"Unknown procedural phrase op `{op}`")
             self._save()
             return {"node": self._serialize_node(node), "state": self.get_state()}
+
+    def command_update_procedural_phrase(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Update a derived `phrase.*` node's params/inputs in place and cascade downstream CPU phrases (`SPEC-034`)."""
+        with self._lock:
+            nid = str(body["node_id"])
+            params = dict(body["params"]) if isinstance(body.get("params"), Mapping) else None
+            inputs = dict(body["inputs"]) if isinstance(body.get("inputs"), Mapping) else None
+            node, cascaded = self.runner.update_procedural_phrase(
+                self.graph, nid, params=params, inputs=inputs
+            )
+            self._save()
+            return {
+                "node": self._serialize_node(node),
+                "cascaded_ids": list(cascaded),
+                "state": self.get_state(),
+            }
 
     def command_design_voice(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Synthesize/sculpt/morph a dry 48 kHz voice reference and bind it to `voice_id` (`WRK-024`)."""

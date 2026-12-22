@@ -30,6 +30,11 @@
 
 ## Done
 
+### WRK-039: `ƒ Lab` — Graphical Procedural Phrase Algebra Workbench (`SPEC-034`)
+- **Because:** Super Studio's procedural composition primitives (`chords`, `euclidean`, `arpeggiate`, `apply_rhythm`, `harmonize`, `concat`, `merge`, `repeat`, `humanize`, `transpose`) were hidden inside a modal dialog (`ƒ Gen`), lacked classical motif operations (`slice`, `invert`, `retrograde`, `scale_time`), and did not allow live in-place parameter or chain-order editing on derived phrases.
+- **Spec:** `specs/034-phrase-lab-workspace.md`
+- **Postcondition:** Shipped pure core `slice_phrase`, `invert_phrase`, `retrograde_phrase`, `scale_time_phrase` (`core/procedural.py`, `G06` clean), atomic `ProvenanceGraph.update_derivation_in_place()` (`core/graph.py`), `StudioRunner.update_procedural_phrase()` with instant downstream CPU phrase cascade (`engine/runner.py`), `ui/server.py` + `ui/commands.py` (`phrase.{slice,invert,retrograde,scale_time,edit_derivation}`, `view.lab`), modular GPU visual phrase graph renderer `ui/phrase_lab_draw.py`, and the Topbar 3rd workspace lens **`ƒ Lab`** (`[♪ Phrase | ƒ Lab | ☍ Graph]`, keeping the Revolver Bar strictly pure for the 6 canonical node kinds) with auto-fitting mini piano-roll phrase cards, inline `▶` audition, ordered multi-select `① ② ③ ④` multi-phrase chaining, and a live in-place Derivation Inspector; verified by `tests/test_phrase_lab.py` (3 passed), visual PNG inspection of `/tmp/phrase_lab_workspace.png` & `/tmp/kelkun_phrase_lab.png`, full `pytest -q tests` (`203 passed, 9 skipped`), and `tools/gate.py` 7/7 green.
+
 ### WRK-037: Portable Gestate WASM Audio FX Cartridges for Mixer Channels & `fx_chain` Nodes (`SPEC-033`)
 - **Because:** Gestate's physical-modeling DSP primitives (`allpass`, `damped`, `resonate`, `slide`, `wrapFold`, `softClip`, `reverb`, `compress`, SVFs) can compile into tiny portable `.wasm` audio-effect cartridges that plug straight into Super Studio's Mixer FX Rack and `fx_chain` nodes — both offline (`engine/mixer_dsp.py`) and live.
 - **Spec:** `specs/033-wasm-audio-fx-cartridges.md`

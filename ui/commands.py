@@ -310,6 +310,8 @@ def parse_command(line: str) -> ParsedCommand:
         return ParsedCommand("transport.stop", (), {}, stripped)
     if verb in ("canvas", "lineage"):
         return ParsedCommand("view.lineage", (), {}, stripped)
+    if verb in ("lab", "forge"):
+        return ParsedCommand("view.lab", (), {}, stripped)
     if verb == "focus" and len(args) >= 1:
         return ParsedCommand("view.focus", tuple(args), kwargs, stripped)
 
@@ -839,6 +841,122 @@ class CommandBus:
                 self._call_hook("on_node_selected", new_id)
             canon = format_command("phrase.repeat", pid, times=times, replace_id=rep_id, name=kw.get("name"))
             return f"Repeated {pid} ×{times} -> {new_id}", res, True, canon
+
+        if v == "phrase.slice":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.slice <phrase_id> [start_bar=0] [end_bar=2]")
+            pid = self._resolve_node_ref(args[0])
+            sb = float(kw.get("start_bar", kw.get("start", "0")))
+            eb_raw = kw.get("end_bar", kw.get("end"))
+            eb = float(eb_raw) if eb_raw is not None else None
+            rep_id = self._resolve_node_ref(kw["replace_id"]) if kw.get("replace_id") else None
+            res = c.command_procedural_phrase("slice", {
+                "phrase_id": pid,
+                "start_bar": sb,
+                "end_bar": eb,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command("phrase.slice", pid, start_bar=sb, end_bar=eb, replace_id=rep_id, name=kw.get("name"))
+            return f"Sliced {pid} [{sb:g}..{eb if eb is not None else 'end'}] -> {new_id}", res, True, canon
+
+        if v == "phrase.invert":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.invert <phrase_id> [axis=<midi>] [diatonic=true]")
+            pid = self._resolve_node_ref(args[0])
+            axis_raw = kw.get("axis", kw.get("axis_pitch"))
+            axis = int(axis_raw) if axis_raw is not None and str(axis_raw).strip() != "" else None
+            dia = _as_bool(kw.get("diatonic"), True)
+            rep_id = self._resolve_node_ref(kw["replace_id"]) if kw.get("replace_id") else None
+            res = c.command_procedural_phrase("invert", {
+                "phrase_id": pid,
+                "axis_pitch": axis,
+                "diatonic": dia,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command("phrase.invert", pid, axis=axis, diatonic=dia, replace_id=rep_id, name=kw.get("name"))
+            return f"Inverted {pid} -> {new_id}", res, True, canon
+
+        if v == "phrase.retrograde":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.retrograde <phrase_id>")
+            pid = self._resolve_node_ref(args[0])
+            rep_id = self._resolve_node_ref(kw["replace_id"]) if kw.get("replace_id") else None
+            res = c.command_procedural_phrase("retrograde", {
+                "phrase_id": pid,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command("phrase.retrograde", pid, replace_id=rep_id, name=kw.get("name"))
+            return f"Retrograded {pid} -> {new_id}", res, True, canon
+
+        if v == "phrase.scale_time":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.scale_time <phrase_id> [factor=0.5]")
+            pid = self._resolve_node_ref(args[0])
+            fac = float(kw.get("factor", args[1] if len(args) >= 2 else "0.5"))
+            rep_id = self._resolve_node_ref(kw["replace_id"]) if kw.get("replace_id") else None
+            res = c.command_procedural_phrase("scale_time", {
+                "phrase_id": pid,
+                "factor": fac,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command("phrase.scale_time", pid, factor=fac, replace_id=rep_id, name=kw.get("name"))
+            return f"Scaled time {pid} ×{fac:g} -> {new_id}", res, True, canon
+
+        if v == "phrase.edit_derivation":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.edit_derivation <phrase_id> [param=val ...] [inputs=id1,id2,...]")
+            nid = self._resolve_node_ref(args[0])
+            params_d: dict[str, Any] = {}
+            inputs_d: dict[str, Any] | None = None
+            for k, val in kw.items():
+                if k in ("inputs", "phrases"):
+                    raw_ids = [self._resolve_node_ref(x.strip()) for x in str(val).split(",") if x.strip()]
+                    inputs_d = {"phrases": raw_ids}
+                elif k in ("harmony", "rhythm", "phrase"):
+                    inputs_d = dict(inputs_d or {})
+                    inputs_d[k] = self._resolve_node_ref(str(val).strip())
+                elif k in ("semitones", "hits", "steps", "rotation", "pitch", "octaves", "degree", "times", "seed", "vel_jitter", "octave", "velocity", "axis_pitch"):
+                    params_d[k] = None if str(val).strip().lower() in ("none", "") else int(val)
+                elif k in ("bars", "start_bar", "end_bar", "factor", "rate_beats", "gate", "timing_beats", "velocity_scale"):
+                    params_d[k] = None if str(val).strip().lower() in ("none", "") else float(val)
+                elif k in ("diatonic", "include_source", "dedupe"):
+                    params_d[k] = _as_bool(val, True)
+                else:
+                    params_d[k] = val
+            res = c.command_update_procedural_phrase({
+                "node_id": nid,
+                "params": params_d or None,
+                "inputs": inputs_d,
+            })
+            self._call_hook("on_graph_changed")
+            casc = len(res.get("cascaded_ids") or ())
+            extra = f" (+{casc} downstream)" if casc else ""
+            canon = format_command("phrase.edit_derivation", nid, **kw)
+            return f"Updated {nid} in place{extra}", res, True, canon
 
         if v == "key.detect":
             if len(args) < 1:
@@ -3108,6 +3226,10 @@ class CommandBus:
         if v in ("view.canvas", "view.lineage"):
             self._call_hook("view_canvas")
             return "Lineage view", {}, False, "view.lineage"
+
+        if v in ("view.lab", "view.forge"):
+            self._call_hook("view_lab")
+            return "Phrase Lab view", {}, False, "view.lab"
 
         if v == "view.toggle_outliner":
             val = _as_bool(args[0], True) if args else None

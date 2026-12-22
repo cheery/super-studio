@@ -269,6 +269,27 @@ class ProvenanceGraph:
             s_disp = _first_disp("phrase")
             if s_disp:
                 return f"{s_disp} (Humanized)"
+        elif cmd == "phrase.slice":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                sb = float(params.get("start_bar", 0.0))
+                eb = params.get("end_bar")
+                eb_s = f"{float(eb):g}" if eb is not None else "end"
+                return f"{s_disp} (Slice {sb:g}-{eb_s})"
+        elif cmd == "phrase.invert":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                dia = bool(params.get("diatonic", True))
+                return f"{s_disp} (Invert{' dia' if dia else ' chr'})"
+        elif cmd == "phrase.retrograde":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                return f"{s_disp} (Retro)"
+        elif cmd == "phrase.scale_time":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                fac = float(params.get("factor", 0.5))
+                return f"{s_disp} (×{fac:g}t)"
         elif cmd == "phrase.apply_rhythm":
             h_disp = _first_disp("harmony")
             if h_disp:
@@ -1221,6 +1242,75 @@ class ProvenanceGraph:
             self._invalidate_caches()
         self._nodes[node_id] = refreshed
         return refreshed
+
+    def update_derivation_in_place(
+        self,
+        node_id: str,
+        new_payload: Any,
+        *,
+        new_params: Mapping[str, Any] | None = None,
+        new_inputs: Mapping[str, str | Sequence[str]] | None = None,
+        new_label: str | None = None,
+        record_undo: bool = True,
+    ) -> Node:
+        """Edit a derived node's recipe params/inputs and re-materialize it in place (`SPEC-034`).
+
+        Preserves `node_id` (and all downstream wiring), validates acyclicity when `new_inputs`
+        changes, updates auto-generated labels when not explicitly renamed, and records 1 atomic
+        Undo step. Raises `ValueError` for non-derived nodes and `CycleError` on cyclic inputs.
+        """
+        existing = self.get(node_id)
+        if not isinstance(existing.origin, Derivation):
+            raise ValueError(f"Node `{node_id}` is not a derived node and cannot edit derivation params")
+
+        eff_inputs = normalize_inputs(new_inputs) if new_inputs is not None else existing.origin.inputs
+        if new_inputs is not None:
+            all_up = [uid for ids in eff_inputs.values() for uid in ids]
+            self._assert_no_cycle(node_id, all_up)
+        eff_params = (
+            normalize_json_value(dict(new_params))
+            if new_params is not None
+            else deepcopy(existing.origin.params)
+        )
+        norm_payload = self._registry.validate_and_normalize(existing.kind, new_payload)
+        self._validate_vocal_lyrics_contract(existing.kind, eff_inputs)
+
+        resolved_hashes = self._resolve_input_hashes(eff_inputs)
+        eff_cmd = existing.origin.command
+        new_inv = compute_invocation_hash(eff_cmd, resolved_hashes, eff_params)
+        new_rec = compute_recipe_hash(eff_cmd, resolved_hashes, existing.origin.output_key, eff_params)
+
+        old_auto = self._compute_derived_auto_label(existing)
+        eff_name = existing.name
+        eff_label = existing.label
+        if new_label is not None:
+            if not existing.name or (old_auto and existing.name == old_auto):
+                eff_name = new_label if existing.name else ""
+                eff_label = new_label
+
+        updated = Node(
+            id=existing.id,
+            kind=existing.kind,
+            payload=norm_payload,
+            content_hash=compute_content_hash(existing.kind, norm_payload),
+            origin=Derivation(
+                command=eff_cmd,
+                inputs=eff_inputs,
+                output_key=existing.origin.output_key,
+                params=eff_params,
+                recipe_hash=new_rec,
+                invocation_hash=new_inv,
+            ),
+            name=eff_name,
+            label=eff_label,
+            metadata=deepcopy(existing.metadata),
+        )
+        if record_undo:
+            self._push_undo()
+        else:
+            self._invalidate_caches()
+        self._nodes[node_id] = updated
+        return updated
 
     # ------------------------------------------------------------------
     # Thaw (editable copy with detachable ThawOrigin)

@@ -74,6 +74,12 @@ from .notation_draw import (
     draw_engraved_staff,
     recommended_staff_height,
 )
+from .phrase_lab_draw import (
+    LabCardRect,
+    draw_phrase_lab_canvas,
+    layout_phrase_lab,
+    op_short_label,
+)
 from .server import StudioApp
 
 
@@ -465,6 +471,20 @@ class GessoStudioApp:
         self._live_audio_sync_at: float = 0.0
         self._live_audio_sync_in_flight: bool = False
 
+        # `ƒ Lab` Graphical Procedural Phrase Algebra Workspace (`SPEC-034` / `WRK-039`)
+        self._lab_pan_x: float = 0.0
+        self._lab_pan_y: float = 0.0
+        self._lab_zoom: float = 1.0
+        self._lab_auto_fit: bool = True
+        self._lab_pan_drag: tuple[float, float, float, float] | None = None
+        self._lab_chain_ids: list[str] = []
+        self._lab_card_rects: list[LabCardRect] = []
+        self._lab_last_click_id: str | None = None
+        self._lab_last_click_ts: float = 0.0
+        self._lab_chords_buf: str = "Cm | Ab | Eb | Bb"
+        self._lab_chords_node_id: str | None = None
+        self._lab_add_phrase_id: str = ""
+
         # Single CommandBus backing all GUI gestures, Command Bar, and `.ss` transcripts
         self.bus = CommandBus(
             self.controller,
@@ -481,6 +501,7 @@ class GessoStudioApp:
                 "transport_play": lambda mode="melody": self._start_playback(mode=mode),
                 "transport_stop": self.stop_playback,
                 "view_canvas": self._switch_to_canvas,
+                "view_lab": self._switch_to_lab,
                 "view_focus": self._focus_node,
                 "focus_kind": self._focus_kind,
                 "view_zoom": self._set_zoom,
@@ -923,6 +944,15 @@ class GessoStudioApp:
     def _switch_to_canvas(self) -> None:
         self._context_menu = None
         self.view_mode = "canvas"
+        self._sync_shell_policy()
+
+    def _switch_to_lab(self) -> None:
+        self._context_menu = None
+        self.view_mode = "lab"
+        if self.selected_phrase_id is None:
+            ps = self._phrases()
+            if ps:
+                self.selected_phrase_id = ps[0].id
         self._sync_shell_policy()
 
     def _focus_node(self, node_id: str, open_editor: bool = True) -> None:
@@ -3157,10 +3187,14 @@ class GessoStudioApp:
             val = str(ctx.value("mode_tabs"))
             if val in ("canvas", "lineage"):
                 self.run_command("view.lineage", ctx=ctx, toast=False)
+            elif val == "lab":
+                self.run_command("view.lab", ctx=ctx, toast=False)
             elif val == "editor":
                 focal = self._focal_node() or self._active_phrase()
                 if focal is not None:
                     self.run_command(format_command("view.focus", focal.id, open_editor=True), ctx=ctx, toast=False)
+
+        self._wire_phrase_lab_handlers(nb)
 
         @nb.on_click("btn_toggle_outliner")
         def _on_toggle_outliner(ctx: Any) -> None:
@@ -5178,6 +5212,57 @@ class GessoStudioApp:
                     self.run_command(format_command("mixer.set_send", ch_id, send_id=send_id, level=lvl), ctx=ctx, toast=False)
                 return
 
+            if rid.startswith("lab_play:"):
+                self._context_menu = None
+                pid = rid.split(":", 1)[1]
+                if btn == "left" and pid in self.controller.graph:
+                    was_same = self.is_playing and self.play_mode == "melody" and self.selected_phrase_id == pid
+                    self.selected_phrase_id = pid
+                    self.focal_node_id = pid
+                    if was_same:
+                        self.stop_playback()
+                    else:
+                        self._start_playback(mode="melody")
+                    self._render_studio(ctx)
+                return
+
+            if rid.startswith("lab_card:"):
+                self._context_menu = None
+                pid = rid.split(":", 1)[1]
+                if pid not in self.controller.graph:
+                    return
+                if btn == "right":
+                    self.selected_phrase_id = pid
+                    self.focal_node_id = pid
+                    self.open_context_menu(pid, sx, sy)
+                    self._render_studio(ctx)
+                    return
+                if btn == "left":
+                    mods = ev.get("modifiers") or {}
+                    now_ts = time.monotonic()
+                    if mods.get("shift"):
+                        self._lab_chain_ids.append(pid)
+                        self.selected_phrase_id = pid
+                        self.focal_node_id = pid
+                        self._render_studio(ctx)
+                        return
+                    is_dbl = (self._lab_last_click_id == pid) and ((now_ts - self._lab_last_click_ts) < 0.38)
+                    self._lab_last_click_id = pid
+                    self._lab_last_click_ts = now_ts
+                    self.selected_phrase_id = pid
+                    self.focal_node_id = pid
+                    if is_dbl:
+                        self.run_command(format_command("view.focus", pid, open_editor=True), ctx=ctx, toast=False)
+                    else:
+                        self._render_studio(ctx)
+                return
+
+            if rid == "lab_canvas":
+                self._context_menu = None
+                if btn == "left":
+                    self._lab_pan_drag = (sx, sy, self._lab_pan_x, self._lab_pan_y)
+                return
+
             if rid.startswith("fx_bar:"):
                 self._context_menu = None
                 parts = rid.split(":", 2)
@@ -5723,6 +5808,15 @@ class GessoStudioApp:
                             self._mixer_drag["last_val"] = pan
                             self.run_command(format_command("mixer.set_pan", tid, pan), ctx=ctx, toast=False)
                 return
+            if self._lab_pan_drag is not None and ev.get("dragging"):
+                sx0, sy0, px0, py0 = self._lab_pan_drag
+                scr_p = ev.get("screen") or [sx0, sy0]
+                if isinstance(scr_p, list) and len(scr_p) >= 2:
+                    self._lab_auto_fit = False
+                    self._lab_pan_x = px0 + (float(scr_p[0]) - sx0)
+                    self._lab_pan_y = py0 + (float(scr_p[1]) - sy0)
+                    self._render_studio(ctx)
+                return
             if self._curve_drag and ev.get("dragging") and ev.get("region_id") == "curve_canvas":
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 2:
@@ -5847,6 +5941,7 @@ class GessoStudioApp:
             self._tr_vscroll_drag = False
             self._mixer_drag = None
             self._curve_drag = None
+            self._lab_pan_drag = None
             if was_drag and self._live_audio_sync_dirty:
                 self._live_audio_sync_at = 0.0
                 if self._meter_thread is None:
@@ -5953,6 +6048,17 @@ class GessoStudioApp:
                     else:
                         max_bars = max(1, int(math.ceil(float(phrase.payload.get("length_bars", 4.0))))) if phrase else 4
                         self.step_bar_idx = max(0, min(max_bars - 1, self.step_bar_idx + steps))
+                return
+
+            if rid == "lab_canvas":
+                mods = ev.get("modifiers") or {}
+                self._lab_auto_fit = False
+                if mods.get("ctrl") or abs(dx) < 1e-6:
+                    self._lab_zoom = max(0.55, min(1.8, round(self._lab_zoom * (1.10 if dy > 0 else 0.91), 3)))
+                else:
+                    self._lab_pan_x += dx * 28.0
+                    self._lab_pan_y += dy * 28.0
+                self._render_studio(ctx)
                 return
 
             if rid != "piano_roll":
@@ -6225,10 +6331,10 @@ class GessoStudioApp:
             "track": "▤ Track",
             "mix_board": "⊞ Mixer",
         }.get(focal.kind if focal else "", "♪ Editor")
-        mode_rect = (246.0, 9.0, 188.0, 32.0)
+        mode_rect = (246.0, 9.0, 192.0, 32.0)
         nb.segmented_tabs(
             "mode_tabs",
-            [("editor", ed_kind_lbl), ("canvas", "☍ Lineage")],
+            [("editor", ed_kind_lbl), ("lab", "ƒ Lab"), ("canvas", "☍ Graph")],
             value=self.view_mode,
             rect=mode_rect,
         )
@@ -6303,6 +6409,9 @@ class GessoStudioApp:
         ws = None
         if self.view_mode == "canvas":
             ws = self._render_canvas_home(ctx, vw, vh)
+        elif self.view_mode == "lab":
+            ctx.patch_overlay("canvas_selection", [], space="world")
+            self._render_phrase_lab(ctx, vw, vh)
         else:
             ctx.patch_overlay("canvas_selection", [], space="world")
             self._render_focused_editor(ctx, vw, vh)
@@ -6326,6 +6435,19 @@ class GessoStudioApp:
 
     def _context_help_content(self) -> tuple[str, list[tuple[str, str]], str]:
         """Return compact `(title, [(shortcut, description), ...], cmd_examples)` for the active context."""
+        if self.view_mode == "lab":
+            return (
+                "ƒ Lab — Procedural Phrase Algebra",
+                [
+                    ("Click / Dbl-Click", "Select phrase card · open in Piano Roll / Score"),
+                    ("Shift+Click", "Append phrase to ordered chain ① ② ③ ④"),
+                    ("Card ▶ button", "Audition any phrase immediately"),
+                    ("Toolbar ops", "Create (+Chords/+Euclid), Slice, Invert, Retro, Concat"),
+                    ("Right Inspector", "Edit derived params & Concat order live in place"),
+                    ("Drag / Wheel", "Pan phrase graph · zoom canvas"),
+                ],
+                "view.lab · phrase.slice <p> start_bar=0 end_bar=2 · phrase.invert <p>",
+            )
         if self.view_mode == "canvas":
             return (
                 "Lineage Graph (DAG)",
@@ -10868,6 +10990,685 @@ class GessoStudioApp:
                 font_size=10.5, mono=True, color=C.from_hex(0x94A3B8), max_width=rw - 36,
             )
             sc.hit_region(f"node:{voice.id}", rx + 10, vy, rw - 20, 62.0, capture_drag=False)
+
+    # --- `ƒ Lab` Graphical Procedural Phrase Algebra Workspace (`SPEC-034` / `WRK-039`) ---
+
+    def _wire_phrase_lab_handlers(self, nb: Any) -> None:
+        """Register CommandBus handlers for the Topbar `ƒ Lab` workspace."""
+
+        def _sel_phrase() -> Node | None:
+            p = self._active_phrase()
+            if p is not None:
+                return p
+            ps = self._phrases()
+            return ps[0] if ps else None
+
+        def _active_chain_ids() -> list[str]:
+            g = self.controller.graph
+            valid = [pid for pid in self._lab_chain_ids if pid in g and g.get(pid).kind == "phrase"]
+            if len(valid) >= 2:
+                return valid
+            p = _sel_phrase()
+            ps = self._phrases()
+            if p is not None and len(ps) >= 2:
+                other = next((x.id for x in ps if x.id != p.id), p.id)
+                return [p.id, other]
+            return [p.id] if p is not None else []
+
+        def _edit_sel(ctx: Any, **kw: Any) -> None:
+            p = _sel_phrase()
+            if p is None or not p.is_derived:
+                return
+            self.run_command(format_command("phrase.edit_derivation", p.id, **kw), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_lab_new_phrase")
+        def _on_lab_new_phrase(ctx: Any) -> None:
+            res = self.run_command("phrase.create bars=4", ctx=ctx)
+            if res.ok and res.data.get("node"):
+                self.selected_phrase_id = str(res.data["node"]["id"])
+
+        @nb.on_click("btn_lab_new_chords")
+        def _on_lab_new_chords(ctx: Any) -> None:
+            key_s = self._get_key().lower()
+            prog = "Am | F | C | G" if "minor" in key_s else "C | G | Am | F"
+            res = self.run_command(format_command("phrase.chords", prog, bars=4, voicing="close"), ctx=ctx)
+            if res.ok and res.data.get("node"):
+                self.selected_phrase_id = str(res.data["node"]["id"])
+
+        @nb.on_click("btn_lab_new_euclid")
+        def _on_lab_new_euclid(ctx: Any) -> None:
+            res = self.run_command(format_command("phrase.euclidean", hits=5, steps=16, bars=4, pitch=60), ctx=ctx)
+            if res.ok and res.data.get("node"):
+                self.selected_phrase_id = str(res.data["node"]["id"])
+
+        @nb.on_click("btn_lab_transp_dn")
+        def _on_lab_transp_dn(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("phrase.transpose", p.id, semitones=-12), ctx=ctx)
+
+        @nb.on_click("btn_lab_transp_up")
+        def _on_lab_transp_up(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("phrase.transpose", p.id, semitones=12), ctx=ctx)
+
+        @nb.on_click("btn_lab_slice")
+        def _on_lab_slice(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                bars = max(0.5, float(Decimal(str(p.payload.get("length_bars", 4)))))
+                eb = max(0.5, round(bars * 0.5, 2))
+                self.run_command(format_command("phrase.slice", p.id, start_bar=0, end_bar=eb), ctx=ctx)
+
+        @nb.on_click("btn_lab_invert")
+        def _on_lab_invert(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("phrase.invert", p.id, diatonic=True), ctx=ctx)
+
+        @nb.on_click("btn_lab_retro")
+        def _on_lab_retro(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("phrase.retrograde", p.id), ctx=ctx)
+
+        @nb.on_click("btn_lab_half_time")
+        def _on_lab_half_time(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("phrase.scale_time", p.id, factor=0.5), ctx=ctx)
+
+        @nb.on_click("btn_lab_double_time")
+        def _on_lab_double_time(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("phrase.scale_time", p.id, factor=2.0), ctx=ctx)
+
+        @nb.on_click("btn_lab_arp")
+        def _on_lab_arp(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("phrase.arpeggiate", p.id, pattern="up", rate=0.5, octaves=1), ctx=ctx)
+
+        @nb.on_click("btn_lab_harm")
+        def _on_lab_harm(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("phrase.harmonize", p.id, degree=3, include_source=True), ctx=ctx)
+
+        @nb.on_click("btn_lab_repeat")
+        def _on_lab_repeat(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("phrase.repeat", p.id, times=2), ctx=ctx)
+
+        @nb.on_click("btn_lab_humanize")
+        def _on_lab_humanize(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("phrase.humanize", p.id, timing=0.02, vel=10, seed=self.seed_value), ctx=ctx)
+
+        @nb.on_click("btn_lab_concat")
+        def _on_lab_concat(ctx: Any) -> None:
+            cids = _active_chain_ids()
+            if len(cids) >= 2:
+                res = self.run_command(format_command("phrase.concat", *cids), ctx=ctx)
+                if res.ok:
+                    self._lab_chain_ids.clear()
+
+        @nb.on_click("btn_lab_merge")
+        def _on_lab_merge(ctx: Any) -> None:
+            cids = _active_chain_ids()
+            if len(cids) >= 2:
+                res = self.run_command(format_command("phrase.merge", *cids), ctx=ctx)
+                if res.ok:
+                    self._lab_chain_ids.clear()
+
+        @nb.on_click("btn_lab_apply_rhythm")
+        def _on_lab_apply_rhythm(ctx: Any) -> None:
+            cids = _active_chain_ids()
+            if len(cids) >= 2:
+                res = self.run_command(format_command("phrase.apply_rhythm", cids[0], cids[1], mode="chord"), ctx=ctx)
+                if res.ok:
+                    self._lab_chain_ids.clear()
+
+        @nb.on_click("btn_lab_fit")
+        def _on_lab_fit(ctx: Any) -> None:
+            self._lab_pan_x = 0.0
+            self._lab_pan_y = 0.0
+            self._lab_zoom = 1.0
+            self._lab_auto_fit = True
+            self._render_studio(ctx)
+
+        # Inspector action buttons
+        @nb.on_click("btn_lab_edit_notes")
+        def _on_lab_edit_notes(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self.run_command(format_command("view.focus", p.id, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_lab_play_sel")
+        def _on_lab_play_sel(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                was_same = self.is_playing and self.play_mode == "melody" and self.selected_phrase_id == p.id
+                self.selected_phrase_id = p.id
+                if was_same:
+                    self.stop_playback()
+                else:
+                    self._start_playback(mode="melody")
+                self._render_studio(ctx)
+
+        @nb.on_click("btn_lab_thaw_sel")
+        def _on_lab_thaw_sel(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None and p.is_derived:
+                self.run_command(format_command("node.thaw", p.id), ctx=ctx)
+
+        @nb.on_click("btn_lab_del_sel")
+        def _on_lab_del_sel(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self._lab_chain_ids = [x for x in self._lab_chain_ids if x != p.id]
+                self.run_command(format_command("node.delete", p.id), ctx=ctx)
+
+        @nb.on_click("btn_lab_chain_push")
+        def _on_lab_chain_push(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None:
+                self._lab_chain_ids.append(p.id)
+                self._render_studio(ctx)
+
+        @nb.on_click("btn_lab_chain_clear")
+        def _on_lab_chain_clear(ctx: Any) -> None:
+            self._lab_chain_ids.clear()
+            self._render_studio(ctx)
+
+        # Live In-Place Derivation Parameter Controls (Inspector)
+        @nb.on_change("lab_chords_input")
+        def _on_lab_chords_input(ctx: Any, ev: dict[str, Any]) -> None:
+            self._lab_chords_buf = str(ev.get("value", ""))
+            if ev.get("submitted"):
+                p = _sel_phrase()
+                if p is not None and p.is_derived and getattr(p.origin, "command", "") == "phrase.chords":
+                    prog_ids = getattr(p.origin, "inputs", {}).get("progression", ())
+                    if prog_ids and prog_ids[0] in self.controller.graph:
+                        self.run_command(format_command("node.set", prog_ids[0], self._lab_chords_buf.strip()), ctx=ctx, toast=False)
+                        self.run_command(format_command("node.recompute", p.id), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_lab_chords_apply")
+        def _on_lab_chords_apply(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None and p.is_derived and getattr(p.origin, "command", "") == "phrase.chords":
+                prog_ids = getattr(p.origin, "inputs", {}).get("progression", ())
+                if prog_ids and prog_ids[0] in self.controller.graph and self._lab_chords_buf.strip():
+                    self.run_command(format_command("node.set", prog_ids[0], self._lab_chords_buf.strip()), ctx=ctx, toast=False)
+                    self.run_command(format_command("node.recompute", p.id), ctx=ctx)
+
+        def _make_p_delta(param_key: str, delta: float, lo: float, hi: float, is_int: bool = False) -> Any:
+            def _h(ctx: Any) -> None:
+                p = _sel_phrase()
+                if p is None or not p.is_derived:
+                    return
+                cur = float(getattr(p.origin, "params", {}).get(param_key, 0.0) or 0.0)
+                nxt = max(lo, min(hi, round(cur + delta, 3)))
+                val: Any = int(round(nxt)) if is_int else nxt
+                _edit_sel(ctx, **{param_key: val})
+            return _h
+
+        def _make_p_set(param_key: str, val: Any) -> Any:
+            def _h(ctx: Any) -> None:
+                _edit_sel(ctx, **{param_key: val})
+            return _h
+
+        def _make_p_cycle(param_key: str, options: Sequence[Any]) -> Any:
+            def _h(ctx: Any) -> None:
+                p = _sel_phrase()
+                if p is None or not p.is_derived:
+                    return
+                cur = getattr(p.origin, "params", {}).get(param_key, options[0])
+                idx = options.index(cur) if cur in options else -1
+                nxt = options[(idx + 1) % len(options)]
+                _edit_sel(ctx, **{param_key: nxt})
+            return _h
+
+        nb.on_click("btn_lab_p_semi_m12")(_make_p_delta("semitones", -12, -36, 36, True))
+        nb.on_click("btn_lab_p_semi_m1")(_make_p_delta("semitones", -1, -36, 36, True))
+        nb.on_click("btn_lab_p_semi_p1")(_make_p_delta("semitones", 1, -36, 36, True))
+        nb.on_click("btn_lab_p_semi_p12")(_make_p_delta("semitones", 12, -36, 36, True))
+
+        @nb.on_click("btn_lab_p_sl_s_dn")
+        def _on_sl_s_dn(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is None or not p.is_derived:
+                return
+            sb = max(0.0, round(float(p.origin.params.get("start_bar", 0.0)) - 0.5, 2))
+            _edit_sel(ctx, start_bar=sb)
+
+        @nb.on_click("btn_lab_p_sl_s_up")
+        def _on_sl_s_up(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is None or not p.is_derived:
+                return
+            eb = float(p.origin.params.get("end_bar", 4.0) or 4.0)
+            sb = min(max(0.0, eb - 0.5), round(float(p.origin.params.get("start_bar", 0.0)) + 0.5, 2))
+            _edit_sel(ctx, start_bar=sb)
+
+        @nb.on_click("btn_lab_p_sl_e_dn")
+        def _on_sl_e_dn(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is None or not p.is_derived:
+                return
+            sb = float(p.origin.params.get("start_bar", 0.0))
+            eb = max(sb + 0.5, round(float(p.origin.params.get("end_bar", 2.0) or 2.0) - 0.5, 2))
+            _edit_sel(ctx, end_bar=eb)
+
+        @nb.on_click("btn_lab_p_sl_e_up")
+        def _on_sl_e_up(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is None or not p.is_derived:
+                return
+            src_ids = p.origin.inputs.get("phrase", ())
+            src_bars = float(Decimal(str(self.controller.graph.get(src_ids[0]).payload.get("length_bars", 8)))) if (src_ids and src_ids[0] in self.controller.graph) else 16.0
+            eb = min(src_bars, round(float(p.origin.params.get("end_bar", 2.0) or 2.0) + 0.5, 2))
+            _edit_sel(ctx, end_bar=eb)
+
+        @nb.on_click("btn_lab_p_inv_mode")
+        def _on_inv_mode(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None and p.is_derived:
+                cur = bool(p.origin.params.get("diatonic", True))
+                _edit_sel(ctx, diatonic=not cur)
+
+        nb.on_click("btn_lab_p_axis_dn")(_make_p_delta("axis_pitch", -2, 24, 96, True))
+        nb.on_click("btn_lab_p_axis_up")(_make_p_delta("axis_pitch", 2, 24, 96, True))
+
+        nb.on_click("btn_lab_p_fac_q")(_make_p_set("factor", 0.25))
+        nb.on_click("btn_lab_p_fac_h")(_make_p_set("factor", 0.5))
+        nb.on_click("btn_lab_p_fac_2")(_make_p_set("factor", 2.0))
+        nb.on_click("btn_lab_p_fac_4")(_make_p_set("factor", 4.0))
+
+        nb.on_click("btn_lab_p_voicing")(_make_p_cycle("voicing", ["close", "open", "drop2", "power"]))
+        nb.on_click("btn_lab_p_bars_dn")(_make_p_delta("bars", -1, 1, 16, True))
+        nb.on_click("btn_lab_p_bars_up")(_make_p_delta("bars", 1, 1, 16, True))
+
+        nb.on_click("btn_lab_p_hits_dn")(_make_p_delta("hits", -1, 1, 32, True))
+        nb.on_click("btn_lab_p_hits_up")(_make_p_delta("hits", 1, 1, 32, True))
+        nb.on_click("btn_lab_p_steps_dn")(_make_p_delta("steps", -1, 2, 32, True))
+        nb.on_click("btn_lab_p_steps_up")(_make_p_delta("steps", 1, 2, 32, True))
+        nb.on_click("btn_lab_p_rot_dn")(_make_p_delta("rotation", -1, 0, 31, True))
+        nb.on_click("btn_lab_p_rot_up")(_make_p_delta("rotation", 1, 0, 31, True))
+
+        nb.on_click("btn_lab_p_arp_pat")(_make_p_cycle("pattern", ["up", "down", "updown", "chord", "random"]))
+        nb.on_click("btn_lab_p_arp_rate")(_make_p_cycle("rate_beats", [0.25, 0.5, 1.0]))
+        nb.on_click("btn_lab_p_oct_dn")(_make_p_delta("octaves", -1, 1, 4, True))
+        nb.on_click("btn_lab_p_oct_up")(_make_p_delta("octaves", 1, 1, 4, True))
+
+        nb.on_click("btn_lab_p_deg_dn")(_make_p_delta("degree", -1, -8, 8, True))
+        nb.on_click("btn_lab_p_deg_up")(_make_p_delta("degree", 1, -8, 8, True))
+
+        @nb.on_click("btn_lab_p_inc_src")
+        def _on_inc_src(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is not None and p.is_derived:
+                _edit_sel(ctx, include_source=not bool(p.origin.params.get("include_source", False)))
+
+        nb.on_click("btn_lab_p_rep_dn")(_make_p_delta("times", -1, 2, 16, True))
+        nb.on_click("btn_lab_p_rep_up")(_make_p_delta("times", 1, 2, 16, True))
+
+        nb.on_click("btn_lab_p_tim_dn")(_make_p_delta("timing_beats", -0.01, 0.0, 0.15, False))
+        nb.on_click("btn_lab_p_tim_up")(_make_p_delta("timing_beats", 0.01, 0.0, 0.15, False))
+        nb.on_click("btn_lab_p_vel_dn")(_make_p_delta("vel_jitter", -2, 0, 40, True))
+        nb.on_click("btn_lab_p_vel_up")(_make_p_delta("vel_jitter", 2, 0, 40, True))
+
+        nb.on_click("btn_lab_p_rhymode")(_make_p_cycle("mode", ["chord", "arp_up", "arp_down", "bass"]))
+
+        # Live Concat / Merge sequence slot reorder & append controls (up to 8 visible slots)
+        @nb.on_change("lab_add_slot_sel")
+        def _on_lab_add_slot_sel(ctx: Any) -> None:
+            self._lab_add_phrase_id = str(ctx.value("lab_add_slot_sel")).strip()
+
+        @nb.on_click("btn_lab_slot_append")
+        def _on_lab_slot_append(ctx: Any) -> None:
+            p = _sel_phrase()
+            if p is None or not p.is_derived or getattr(p.origin, "command", "") not in ("phrase.concat", "phrase.merge"):
+                return
+            cur_ids = list(p.origin.inputs.get("phrases", ()))
+            add_id = self._lab_add_phrase_id
+            if add_id and add_id != p.id and add_id in self.controller.graph:
+                cur_ids.append(add_id)
+                _edit_sel(ctx, inputs=",".join(cur_ids))
+
+        for _si in range(8):
+            def _make_slot_mv(slot_i: int, delta: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    p = _sel_phrase()
+                    if p is None or not p.is_derived or getattr(p.origin, "command", "") not in ("phrase.concat", "phrase.merge"):
+                        return
+                    cur_ids = list(p.origin.inputs.get("phrases", ()))
+                    j = slot_i + delta
+                    if 0 <= slot_i < len(cur_ids) and 0 <= j < len(cur_ids):
+                        cur_ids[slot_i], cur_ids[j] = cur_ids[j], cur_ids[slot_i]
+                        _edit_sel(ctx, inputs=",".join(cur_ids))
+                return _h
+
+            def _make_slot_rm(slot_i: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    p = _sel_phrase()
+                    if p is None or not p.is_derived or getattr(p.origin, "command", "") not in ("phrase.concat", "phrase.merge"):
+                        return
+                    cur_ids = list(p.origin.inputs.get("phrases", ()))
+                    if len(cur_ids) > 2 and 0 <= slot_i < len(cur_ids):
+                        cur_ids.pop(slot_i)
+                        _edit_sel(ctx, inputs=",".join(cur_ids))
+                return _h
+
+            nb.on_click(f"btn_lab_slot_up_{_si}")(_make_slot_mv(_si, -1))
+            nb.on_click(f"btn_lab_slot_dn_{_si}")(_make_slot_mv(_si, +1))
+            nb.on_click(f"btn_lab_slot_rm_{_si}")(_make_slot_rm(_si))
+
+    def _render_phrase_lab(self, ctx: Any, vw: float, vh: float) -> None:
+        """Render the Topbar `ƒ Lab` Graphical Procedural Phrase Algebra Workbench (`SPEC-034`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+
+        cx, cw = 12.0, max(640.0, vw - 24.0)
+        # Keep chain selection pruned of deleted nodes
+        self._lab_chain_ids = [pid for pid in self._lab_chain_ids if pid in g and g.get(pid).kind == "phrase"]
+
+        sel_phrase = self._active_phrase()
+        if sel_phrase is None:
+            ps = self._phrases()
+            if ps:
+                sel_phrase = ps[0]
+                self.selected_phrase_id = sel_phrase.id
+
+        # 1. Action Palette Toolbar (`y = 52..88`) — NO Revolver Bar here!
+        tb_y = 52.0
+        tb_h = 36.0
+        sc.rounded_rect(
+            cx, tb_y, cw, tb_h, corner_radius=7.0,
+            fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        compact = cw < 1120.0
+        bx = cx + 6.0
+        by = tb_y + 4.0
+        bh = 28.0
+
+        # Group 1: Create sources
+        for wid, lbl, acc, w in [
+            ("btn_lab_new_phrase", "+ Phrase" if not compact else "+ Phr", 0x0EA5E9, 64.0 if not compact else 50.0),
+            ("btn_lab_new_chords", "+ Chords", 0x10B981, 66.0 if not compact else 58.0),
+            ("btn_lab_new_euclid", "+ Euclid", 0x059669, 64.0 if not compact else 56.0),
+        ]:
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=(bx, by, w, bh))
+            bx += w + 4.0
+
+        sc.rounded_rect(bx + 2.0, by + 4.0, 1.0, bh - 8.0, fill=C.from_hex(0x334155))
+        bx += 8.0
+
+        # Group 2: Single-phrase transforms
+        for wid, lbl, acc, w in [
+            ("btn_lab_transp_dn", "-8va", 0x334155, 40.0),
+            ("btn_lab_transp_up", "+8va", 0x334155, 40.0),
+            ("btn_lab_slice", "✂ Slice", 0xD97706, 56.0 if not compact else 48.0),
+            ("btn_lab_invert", "↕ Inv", 0x9333EA, 50.0 if not compact else 44.0),
+            ("btn_lab_retro", "⇄ Retro", 0xC026D3, 58.0 if not compact else 50.0),
+            ("btn_lab_half_time", "×0.5", 0xB45309, 38.0),
+            ("btn_lab_double_time", "×2t", 0xB45309, 34.0),
+            ("btn_lab_arp", "♫ Arp", 0x7C3AED, 50.0 if not compact else 44.0),
+            ("btn_lab_harm", "♯ Harm", 0x4F46E5, 56.0 if not compact else 48.0),
+            ("btn_lab_repeat", "×2", 0x0284C7, 32.0),
+            ("btn_lab_humanize", "≈ Hum", 0x475569, 52.0 if not compact else 44.0),
+        ]:
+            if bx + w <= cx + cw - 246.0:
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=(bx, by, w, bh))
+                bx += w + 4.0
+
+        # Group 3 (right-aligned): Multi-phrase combinators + Fit (verified DejaVuSans glyphs!)
+        n_ch = len(self._lab_chain_ids)
+        c_lbl = f"» Concat ({n_ch})" if n_ch >= 2 else "» Concat"
+        rx_b = cx + cw - 6.0
+        for wid, lbl, acc, w in [
+            ("btn_lab_fit", "◎ Fit", 0x334155, 48.0),
+            ("btn_lab_apply_rhythm", "⚡ Rhy×H", 0x0D9488, 62.0),
+            ("btn_lab_merge", "⊕ Merge", 0x0891B2, 64.0),
+            ("btn_lab_concat", c_lbl, 0x0284C7 if n_ch >= 2 else 0x1D4ED8, 86.0 if n_ch >= 2 else 70.0),
+        ]:
+            rx_b -= w
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=(rx_b, by, w, bh))
+            rx_b -= 4.0
+
+        # 2. Center Visual Phrase Graph Canvas + Right Live Derivation Inspector
+        body_y = tb_y + tb_h + 8.0
+        body_h = max(240.0, vh - body_y - 48.0)
+        insp_w = 290.0
+        graph_w = max(360.0, cw - insp_w - 10.0)
+        graph_rect = (cx, body_y, graph_w, body_h)
+
+        layout = layout_phrase_lab(g)
+        if self._lab_auto_fit and layout.cards:
+            fit_z = min(1.0, (graph_w - 12.0) / max(1.0, layout.world_w), (body_h - 24.0) / max(1.0, layout.world_h))
+            self._lab_zoom = max(0.55, min(1.0, round(fit_z, 3)))
+            self._lab_pan_x = 0.0
+            self._lab_pan_y = 0.0
+        playing_pid = self.selected_phrase_id if (self.is_playing and self.play_mode == "melody") else None
+        self._lab_card_rects = draw_phrase_lab_canvas(
+            sc,
+            C,
+            g,
+            layout,
+            rect=graph_rect,
+            pan_x=self._lab_pan_x,
+            pan_y=self._lab_pan_y,
+            zoom=self._lab_zoom,
+            selected_id=sel_phrase.id if sel_phrase is not None else None,
+            chain_ids=self._lab_chain_ids,
+            playing_phrase_id=playing_pid,
+            display_name_fn=_display_name,
+            trunc_fn=self._trunc,
+        )
+
+        # Canvas bottom hint bar
+        sc.text(
+            cx + 12.0, body_y + body_h - 18.0,
+            "Click: Select · Shift+Click: Add to Chain ①②③ · Dbl-Click: Edit Notes · Drag: Pan · Wheel: Zoom",
+            font_size=9.5, mono=True, color=C.from_hex(0x64748B),
+        )
+
+        # 3. Right Live Derivation Inspector
+        ix = cx + graph_w + 10.0
+        sc.rounded_rect(
+            ix, body_y, insp_w, body_h, corner_radius=8.0,
+            fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        iy = body_y + 10.0
+        if sel_phrase is None:
+            sc.text(ix + 12.0, iy, "Select a phrase card to inspect or transform.", font_size=11.0, mono=True, color=C.from_hex(0x64748B))
+            return
+
+        is_der = sel_phrase.is_derived
+        cmd = str(getattr(sel_phrase.origin, "command", "")) if is_der else ""
+        op_lbl, op_col = op_short_label(cmd) if is_der else ("source", 0x22C55E)
+        sc.text(
+            ix + 12.0, iy,
+            self._trunc(f"{'ƒ ' if is_der else '♪ '}{_display_name(sel_phrase)}", insp_w - 24.0, 12.5, bold=True),
+            font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC),
+        )
+        iy += 19.0
+        bars_s = float(Decimal(str(sel_phrase.payload.get("length_bars", 4))))
+        n_cnt = len(sel_phrase.payload.get("notes") or ())
+        sub_txt = f"{cmd} · {bars_s:g}b · {n_cnt} notes" if is_der else f"Editable Phrase · {bars_s:g}b · {n_cnt} notes"
+        sc.text(ix + 12.0, iy, self._trunc(sub_txt, insp_w - 24.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(op_col))
+        iy += 18.0
+
+        # Quick action buttons: Edit Notes | Play | Thaw (if derived) | Del
+        nb.button("btn_lab_edit_notes", "✎ Edit Notes", accent=C.from_hex(0x0284C7), rect=(ix + 10.0, iy, 92.0, 26.0))
+        is_pl = self.is_playing and self.play_mode == "melody" and self.selected_phrase_id == sel_phrase.id
+        nb.button("btn_lab_play_sel", "■ Stop" if is_pl else "▶ Play", accent=C.from_hex(0xEF4444 if is_pl else 0x22C55E), rect=(ix + 106.0, iy, 62.0, 26.0))
+        if is_der:
+            nb.button("btn_lab_thaw_sel", "Thaw", accent=C.from_hex(0xD97706), rect=(ix + 172.0, iy, 52.0, 26.0))
+            nb.button("btn_lab_del_sel", "×", accent=C.from_hex(0x991B1B), rect=(ix + 228.0, iy, 50.0, 26.0))
+        else:
+            nb.button("btn_lab_del_sel", "× Del", accent=C.from_hex(0x991B1B), rect=(ix + 172.0, iy, 106.0, 26.0))
+        iy += 34.0
+
+        # Ordered Chain Builder Tray (`① ② ③ ④`)
+        sc.rounded_rect(
+            ix + 10.0, iy, insp_w - 20.0, 62.0, corner_radius=6.0,
+            fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x4C1D95 if self._lab_chain_ids else 0x1E293B),
+        )
+        sc.text(ix + 16.0, iy + 6.0, f"Ordered Chain ({len(self._lab_chain_ids)})", font_size=10.0, bold=True, color=C.from_hex(0xE9D5FF))
+        nb.button("btn_lab_chain_push", "+ Add Sel", accent=C.from_hex(0x7C3AED), rect=(ix + insp_w - 134.0, iy + 4.0, 68.0, 20.0))
+        nb.button("btn_lab_chain_clear", "Clear", accent=C.from_hex(0x334155), rect=(ix + insp_w - 62.0, iy + 4.0, 46.0, 20.0))
+        if self._lab_chain_ids:
+            ch_names = " → ".join(
+                f"{i + 1}.{_display_name(g.get(pid))[:10]}"
+                for i, pid in enumerate(self._lab_chain_ids[:4])
+                if pid in g
+            )
+            if len(self._lab_chain_ids) > 4:
+                ch_names += f" (+{len(self._lab_chain_ids) - 4})"
+            sc.text(
+                ix + 16.0, iy + 32.0,
+                self._trunc(ch_names, insp_w - 32.0, 9.5, mono=True),
+                font_size=9.5, mono=True, color=C.from_hex(0xCBD5E1),
+            )
+        else:
+            sc.text(
+                ix + 16.0, iy + 32.0,
+                "Shift+Click cards or + Add Sel → » Concat",
+                font_size=9.0, mono=True, color=C.from_hex(0x64748B),
+            )
+        iy += 72.0
+
+        # Live In-Place Derivation Parameters Panel
+        rem_h = max(120.0, body_y + body_h - iy - 10.0)
+        sc.rounded_rect(
+            ix + 10.0, iy, insp_w - 20.0, rem_h, corner_radius=6.0,
+            fill=C.from_hex(0x0B1220), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        py_i = iy + 8.0
+        px_i = ix + 16.0
+        pw_i = insp_w - 32.0
+        if not is_der:
+            sc.text(px_i, py_i, "Source Phrase", font_size=11.0, bold=True, color=C.from_hex(0x22C55E))
+            py_i += 20.0
+            sc.text(px_i, py_i, "Use the toolbar above to Slice,", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+            py_i += 15.0
+            sc.text(px_i, py_i, "Invert, Retrograde, Arp, Harmonize,", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+            py_i += 15.0
+            sc.text(px_i, py_i, "or Chain with other phrases!", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+            return
+
+        sc.text(px_i, py_i, f"Live Recipe · {op_lbl.upper()}", font_size=11.0, bold=True, color=C.from_hex(op_col))
+        py_i += 22.0
+        params = dict(getattr(sel_phrase.origin, "params", {}) or {})
+
+        def _stepper_row(label: str, val_s: str, dec_id: str, inc_id: str) -> None:
+            nonlocal py_i
+            sc.text(px_i, py_i + 4.0, f"{label}: {val_s}", font_size=10.0, mono=True, color=C.from_hex(0xE2E8F0))
+            nb.button(dec_id, "−", accent=C.from_hex(0x334155), rect=(px_i + pw_i - 58.0, py_i, 26.0, 22.0))
+            nb.button(inc_id, "+", accent=C.from_hex(0x334155), rect=(px_i + pw_i - 28.0, py_i, 26.0, 22.0))
+            py_i += 28.0
+
+        if cmd == "phrase.transpose":
+            semi = int(params.get("semitones", 0))
+            sc.text(px_i, py_i, f"Semitones: {semi:+d} st", font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0))
+            py_i += 20.0
+            bw = (pw_i - 12.0) * 0.25
+            for idx_b, (wid, lbl) in enumerate([("btn_lab_p_semi_m12", "-12"), ("btn_lab_p_semi_m1", "-1"), ("btn_lab_p_semi_p1", "+1"), ("btn_lab_p_semi_p12", "+12")]):
+                nb.button(wid, lbl, accent=C.from_hex(0x334155), rect=(px_i + idx_b * (bw + 4.0), py_i, bw, 24.0))
+        elif cmd == "phrase.slice":
+            _stepper_row("Start bar", f"{float(params.get('start_bar', 0.0)):g}", "btn_lab_p_sl_s_dn", "btn_lab_p_sl_s_up")
+            eb = params.get("end_bar")
+            _stepper_row("End bar", f"{float(eb):g}" if eb is not None else "end", "btn_lab_p_sl_e_dn", "btn_lab_p_sl_e_up")
+        elif cmd == "phrase.invert":
+            dia = bool(params.get("diatonic", True))
+            nb.button(
+                "btn_lab_p_inv_mode",
+                "Mode: Diatonic (In Key)" if dia else "Mode: Chromatic",
+                accent=C.from_hex(0x7C3AED if dia else 0x334155),
+                rect=(px_i, py_i, pw_i, 24.0),
+            )
+            py_i += 30.0
+            ap = params.get("axis_pitch")
+            _stepper_row("Axis MIDI", f"{int(ap)}" if ap is not None else "auto", "btn_lab_p_axis_dn", "btn_lab_p_axis_up")
+        elif cmd == "phrase.retrograde":
+            sc.text(px_i, py_i, "Exact time-reversal within bar span.", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
+        elif cmd == "phrase.scale_time":
+            fac = float(params.get("factor", 0.5))
+            sc.text(px_i, py_i, f"Time Factor: ×{fac:g}", font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0))
+            py_i += 20.0
+            bw = (pw_i - 12.0) * 0.25
+            for idx_b, (wid, lbl, fv) in enumerate([("btn_lab_p_fac_q", "×0.25", 0.25), ("btn_lab_p_fac_h", "×0.5", 0.5), ("btn_lab_p_fac_2", "×2", 2.0), ("btn_lab_p_fac_4", "×4", 4.0)]):
+                nb.button(wid, lbl, accent=C.from_hex(0xD97706 if abs(fac - fv) < 1e-3 else 0x334155), rect=(px_i + idx_b * (bw + 4.0), py_i, bw, 24.0))
+        elif cmd == "phrase.chords":
+            prog_ids = sel_phrase.origin.inputs.get("progression", ())
+            prog_txt = g.get(prog_ids[0]).as_text() if (prog_ids and prog_ids[0] in g) else ""
+            if self._lab_chords_node_id != sel_phrase.id:
+                self._lab_chords_node_id = sel_phrase.id
+                self._lab_chords_buf = prog_txt
+            nb.text_input("lab_chords_input", "", value=self._lab_chords_buf, placeholder="Cm | Ab | Eb | Bb", rect=(px_i, py_i, pw_i - 54.0, 24.0))
+            nb.button("btn_lab_chords_apply", "Apply", accent=C.from_hex(0x10B981), rect=(px_i + pw_i - 50.0, py_i, 50.0, 24.0))
+            py_i += 30.0
+            nb.button("btn_lab_p_voicing", f"Voicing: {params.get('voicing', 'close')}", accent=C.from_hex(0x334155), rect=(px_i, py_i, pw_i, 24.0))
+            py_i += 30.0
+            _stepper_row("Bars", f"{float(params.get('bars', 4)):g}", "btn_lab_p_bars_dn", "btn_lab_p_bars_up")
+        elif cmd == "phrase.euclidean":
+            _stepper_row("Hits (k)", f"{int(params.get('hits', 5))}", "btn_lab_p_hits_dn", "btn_lab_p_hits_up")
+            _stepper_row("Steps (n)", f"{int(params.get('steps', 16))}", "btn_lab_p_steps_dn", "btn_lab_p_steps_up")
+            _stepper_row("Rotation", f"{int(params.get('rotation', 0))}", "btn_lab_p_rot_dn", "btn_lab_p_rot_up")
+            _stepper_row("Bars", f"{float(params.get('bars', 4)):g}", "btn_lab_p_bars_dn", "btn_lab_p_bars_up")
+        elif cmd == "phrase.arpeggiate":
+            nb.button("btn_lab_p_arp_pat", f"Pattern: {params.get('pattern', 'up')}", accent=C.from_hex(0x7C3AED), rect=(px_i, py_i, pw_i, 24.0))
+            py_i += 30.0
+            nb.button("btn_lab_p_arp_rate", f"Rate: {float(params.get('rate_beats', 0.25)):g}b", accent=C.from_hex(0x334155), rect=(px_i, py_i, pw_i, 24.0))
+            py_i += 30.0
+            _stepper_row("Octaves", f"{int(params.get('octaves', 1))}", "btn_lab_p_oct_dn", "btn_lab_p_oct_up")
+        elif cmd == "phrase.harmonize":
+            deg = int(params.get("degree", 3))
+            _stepper_row("Degree", f"{deg:+d}", "btn_lab_p_deg_dn", "btn_lab_p_deg_up")
+            inc = bool(params.get("include_source", False))
+            nb.button("btn_lab_p_inc_src", f"Layer Source: {'ON' if inc else 'OFF'}", accent=C.from_hex(0x16A34A if inc else 0x334155), rect=(px_i, py_i, pw_i, 24.0))
+        elif cmd == "phrase.repeat":
+            _stepper_row("Times", f"×{int(params.get('times', 2))}", "btn_lab_p_rep_dn", "btn_lab_p_rep_up")
+        elif cmd == "phrase.humanize":
+            _stepper_row("Timing", f"{float(params.get('timing_beats', 0.02)):.2f}b", "btn_lab_p_tim_dn", "btn_lab_p_tim_up")
+            _stepper_row("Vel jitter", f"±{int(params.get('vel_jitter', 10))}", "btn_lab_p_vel_dn", "btn_lab_p_vel_up")
+        elif cmd == "phrase.apply_rhythm":
+            nb.button("btn_lab_p_rhymode", f"Mode: {params.get('mode', 'chord')}", accent=C.from_hex(0x0D9488), rect=(px_i, py_i, pw_i, 24.0))
+            py_i += 30.0
+            _stepper_row("Octaves", f"{int(params.get('octaves', 1))}", "btn_lab_p_oct_dn", "btn_lab_p_oct_up")
+        elif cmd in ("phrase.concat", "phrase.merge"):
+            plist = list(sel_phrase.origin.inputs.get("phrases", ()))
+            for si, pid in enumerate(plist[:8]):
+                if py_i + 24.0 > iy + rem_h - 34.0:
+                    break
+                p_lbl = _display_name(g.get(pid)) if pid in g else pid
+                sc.text(
+                    px_i, py_i + 4.0,
+                    self._trunc(f"{si + 1}. {p_lbl}", pw_i - 72.0, 9.5, mono=True),
+                    font_size=9.5, mono=True, color=C.from_hex(0xE2E8F0),
+                )
+                if si > 0:
+                    nb.button(f"btn_lab_slot_up_{si}", "↑", accent=C.from_hex(0x334155), rect=(px_i + pw_i - 68.0, py_i, 20.0, 20.0))
+                if si < len(plist) - 1:
+                    nb.button(f"btn_lab_slot_dn_{si}", "↓", accent=C.from_hex(0x334155), rect=(px_i + pw_i - 45.0, py_i, 20.0, 20.0))
+                if len(plist) > 2:
+                    nb.button(f"btn_lab_slot_rm_{si}", "×", accent=C.from_hex(0x7F1D1D), rect=(px_i + pw_i - 22.0, py_i, 20.0, 20.0))
+                py_i += 24.0
+            # Append another phrase cleanly into this live Concat/Merge node!
+            add_cands = [(p.id, _display_name(p)[:18]) for p in self._phrases() if p.id != sel_phrase.id and sel_phrase.id not in g.upstream(p.id, recursive=True)]
+            if add_cands:
+                if not any(k == self._lab_add_phrase_id for k, _ in add_cands):
+                    self._lab_add_phrase_id = add_cands[0][0]
+                app_y = iy + rem_h - 30.0
+                nb.dropdown("lab_add_slot_sel", "", add_cands, value=self._lab_add_phrase_id, rect=(px_i, app_y, pw_i - 58.0, 24.0))
+                nb.button("btn_lab_slot_append", "+ Add", accent=C.from_hex(0x0284C7), rect=(px_i + pw_i - 54.0, app_y, 54.0, 24.0))
 
     # --- Scoped Local Lineage View (with optional Full Graph toggle — `WRK-020`) ---
 

@@ -25,8 +25,12 @@ from core import (
     generate_euclidean_phrase,
     harmonize_phrase,
     humanize_phrase,
+    invert_phrase,
     merge_phrases,
     repeat_phrase,
+    retrograde_phrase,
+    scale_time_phrase,
+    slice_phrase,
     track_total_beats_from_grid,
 )
 
@@ -718,9 +722,336 @@ class StudioRunner:
             graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
         return graph.get(derived.id)
 
-    # ------------------------------------------------------------------
-    # Parametric Voice Sample Synthesizer & Timbre Designer (`WRK-024`)
-    # ------------------------------------------------------------------
+    def derive_phrase_slice(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        start_bar: float = 0.0,
+        end_bar: float | None = None,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a bar-sliced `phrase` (`phrase.slice`, `SPEC-034`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        src_bars = max(0.25, float(Decimal(str(src.payload.get("length_bars", 4)))))
+        sb = float(start_bar)
+        eb = float(min(src_bars, max(sb + 0.5, src_bars * 0.5)) if end_bar is None else end_bar)
+        payload = slice_phrase(self._named_payload(src), start_bar=sb, end_bar=eb, name=name)
+        params: dict[str, Any] = {"start_bar": round(sb, 4), "end_bar": round(eb, 4)}
+        disp = name or payload["name"]
+        derived = graph.derive(
+            "phrase.slice",
+            inputs={"phrase": src.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=disp,
+            label=label or disp,
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    def derive_phrase_invert(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        axis_pitch: int | None = None,
+        key_node_id: str | None = None,
+        diatonic: bool = True,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a melodically inverted `phrase` (`phrase.invert`, `SPEC-034`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        key_str, resolved_key_id = self._resolve_key_only(graph, key_node_id=key_node_id)
+        payload = invert_phrase(
+            self._named_payload(src),
+            axis_pitch=axis_pitch,
+            key=key_str,
+            diatonic=bool(diatonic),
+            name=name,
+        )
+        inputs: dict[str, str] = {"phrase": src.id}
+        if resolved_key_id is not None:
+            inputs["key"] = resolved_key_id
+        params: dict[str, Any] = {"diatonic": bool(diatonic)}
+        if axis_pitch is not None:
+            params["axis_pitch"] = int(axis_pitch)
+        disp = name or payload["name"]
+        derived = graph.derive(
+            "phrase.invert",
+            inputs=inputs,
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=disp,
+            label=label or disp,
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    def derive_phrase_retrograde(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a time-reversed retrograde `phrase` (`phrase.retrograde`, `SPEC-034`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        payload = retrograde_phrase(self._named_payload(src), name=name)
+        disp = name or payload["name"]
+        derived = graph.derive(
+            "phrase.retrograde",
+            inputs={"phrase": src.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params={},
+            name=disp,
+            label=label or disp,
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    def derive_phrase_scale_time(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        factor: float = 0.5,
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a time-scaled (augmented/diminished) `phrase` (`phrase.scale_time`, `SPEC-034`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        payload = scale_time_phrase(self._named_payload(src), factor=float(factor), name=name)
+        disp = name or payload["name"]
+        derived = graph.derive(
+            "phrase.scale_time",
+            inputs={"phrase": src.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params={"factor": round(float(factor), 4)},
+            name=disp,
+            label=label or disp,
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    def _eval_procedural_phrase_payload(
+        self,
+        graph: ProvenanceGraph,
+        command: str,
+        inputs: Mapping[str, tuple[str, ...]],
+        params: Mapping[str, Any],
+        *,
+        custom_name: str = "",
+    ) -> dict[str, Any]:
+        """Evaluate any `phrase.*` procedural derivation payload from `(command, inputs, params)`."""
+        if command == "phrase.transpose":
+            src = graph.get(inputs["phrase"][0])
+            return self._compute_phrase_transpose_payload(src, int(params.get("semitones", 0)))
+        if command == "phrase.chords":
+            prog_node = graph.get(inputs["progression"][0])
+            return generate_chord_phrase(
+                prog_node.as_text(),
+                bars=float(params.get("bars", 4.0)),
+                octave=int(params.get("octave", 3)),
+                voicing=str(params.get("voicing", "close")),
+                velocity=int(params.get("velocity", 88)),
+                gate=float(params.get("gate", 0.95)),
+                name=custom_name,
+            )
+        if command == "phrase.euclidean":
+            return generate_euclidean_phrase(
+                hits=int(params.get("hits", 5)),
+                steps=int(params.get("steps", 16)),
+                bars=float(params.get("bars", 4.0)),
+                rotation=int(params.get("rotation", 0)),
+                pitch=int(params.get("pitch", 60)),
+                accent_vel=int(params.get("accent_vel", 104)),
+                base_vel=int(params.get("base_vel", 84)),
+                gate=float(params.get("gate", 0.75)),
+                name=custom_name,
+            )
+        if command == "phrase.arpeggiate":
+            src = graph.get(inputs["phrase"][0])
+            return arpeggiate_phrase(
+                self._named_payload(src),
+                pattern=str(params.get("pattern", "up")),
+                rate_beats=float(params.get("rate_beats", 0.25)),
+                octaves=int(params.get("octaves", 1)),
+                gate=float(params.get("gate", 0.85)),
+                seed=int(params.get("seed", 42)),
+                name=custom_name,
+            )
+        if command == "phrase.apply_rhythm":
+            h_node = graph.get(inputs["harmony"][0])
+            r_node = graph.get(inputs["rhythm"][0])
+            return apply_rhythm_to_phrase(
+                self._named_payload(h_node),
+                self._named_payload(r_node),
+                mode=str(params.get("mode", "chord")),
+                octaves=int(params.get("octaves", 1)),
+                gate=float(params.get("gate", 0.9)),
+                seed=int(params.get("seed", 42)),
+                name=custom_name,
+            )
+        if command == "phrase.merge":
+            srcs = [self._named_payload(graph.get(pid)) for pid in inputs.get("phrases", ())]
+            bars_p = params.get("bars")
+            return merge_phrases(
+                srcs,
+                bars=float(bars_p) if bars_p is not None else None,
+                dedupe=bool(params.get("dedupe", True)),
+                name=custom_name,
+            )
+        if command == "phrase.concat":
+            srcs = [self._named_payload(graph.get(pid)) for pid in inputs.get("phrases", ())]
+            return concat_phrases(srcs, name=custom_name)
+        if command == "phrase.harmonize":
+            src = graph.get(inputs["phrase"][0])
+            key_id = inputs["key"][0] if "key" in inputs else None
+            key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
+            return harmonize_phrase(
+                self._named_payload(src),
+                degree=int(params.get("degree", 3)),
+                key=key_str,
+                include_source=bool(params.get("include_source", False)),
+                velocity_scale=float(params.get("velocity_scale", 0.88)),
+                name=custom_name,
+            )
+        if command == "phrase.humanize":
+            src = graph.get(inputs["phrase"][0])
+            return humanize_phrase(
+                self._named_payload(src),
+                timing_beats=float(params.get("timing_beats", 0.02)),
+                vel_jitter=int(params.get("vel_jitter", 10)),
+                seed=int(params.get("seed", 42)),
+                name=custom_name,
+            )
+        if command == "phrase.repeat":
+            src = graph.get(inputs["phrase"][0])
+            return repeat_phrase(self._named_payload(src), times=int(params.get("times", 2)), name=custom_name)
+        if command == "phrase.slice":
+            src = graph.get(inputs["phrase"][0])
+            eb = params.get("end_bar")
+            return slice_phrase(
+                self._named_payload(src),
+                start_bar=float(params.get("start_bar", 0.0)),
+                end_bar=float(eb) if eb is not None else None,
+                name=custom_name,
+            )
+        if command == "phrase.invert":
+            src = graph.get(inputs["phrase"][0])
+            key_id = inputs["key"][0] if "key" in inputs else None
+            key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
+            ap = params.get("axis_pitch")
+            return invert_phrase(
+                self._named_payload(src),
+                axis_pitch=int(ap) if ap is not None else None,
+                key=key_str,
+                diatonic=bool(params.get("diatonic", True)),
+                name=custom_name,
+            )
+        if command == "phrase.retrograde":
+            src = graph.get(inputs["phrase"][0])
+            return retrograde_phrase(self._named_payload(src), name=custom_name)
+        if command == "phrase.scale_time":
+            src = graph.get(inputs["phrase"][0])
+            return scale_time_phrase(
+                self._named_payload(src),
+                factor=float(params.get("factor", 0.5)),
+                name=custom_name,
+            )
+        raise ValueError(f"Unsupported procedural phrase command `{command}`")
+
+    def update_procedural_phrase(
+        self,
+        graph: ProvenanceGraph,
+        node_id: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        inputs: Mapping[str, str | Sequence[str]] | None = None,
+    ) -> tuple[Node, tuple[str, ...]]:
+        """Edit a derived `phrase.*` node's params/inputs in place and cascade fast CPU downstream phrases (`SPEC-034`)."""
+        node = graph.get(node_id)
+        if node.kind != "phrase" or not isinstance(node.origin, Derivation) or not node.origin.command.startswith("phrase."):
+            raise ValueError(f"Node `{node_id}` is not a derived `phrase.*` node")
+        orig = node.origin
+        eff_params = dict(orig.params)
+        if params:
+            for k, v in params.items():
+                if v is None:
+                    eff_params.pop(k, None)
+                else:
+                    eff_params[k] = v
+        eff_inputs: dict[str, tuple[str, ...]] = {k: tuple(v) for k, v in orig.inputs.items()}
+        if inputs:
+            for k, v in inputs.items():
+                eff_inputs[k] = (v,) if isinstance(v, str) else tuple(str(x) for x in v)
+
+        new_payload = self._eval_procedural_phrase_payload(graph, orig.command, eff_inputs, eff_params)
+        new_lbl = str(new_payload.get("name") or "")
+        updated = graph.update_derivation_in_place(
+            node_id,
+            new_payload,
+            new_params=eff_params,
+            new_inputs=eff_inputs if inputs is not None else None,
+            new_label=new_lbl or None,
+            record_undo=True,
+        )
+
+        # Cascade instant (< 2 ms) CPU recompute to stale downstream `phrase.*` nodes so the entire Lab graph stays live!
+        cascaded: list[str] = []
+        ds_phrases = [
+            did
+            for did in graph.downstream(node_id, recursive=True)
+            if did in graph
+            and graph.is_stale(did)
+            and graph.get(did).kind == "phrase"
+            and isinstance(graph.get(did).origin, Derivation)
+            and graph.get(did).origin.command.startswith("phrase.")
+        ]
+        for did in graph.topological_order(ds_phrases):
+            dn = graph.get(did)
+            if not isinstance(dn.origin, Derivation):
+                continue
+            dp = self._eval_procedural_phrase_payload(graph, dn.origin.command, dn.origin.inputs, dn.origin.params)
+            graph.recompute_stale(did, dp, record_undo=False)
+            cascaded.append(did)
+        return graph.get(updated.id), tuple(cascaded)
 
     def synthesize_voice_reference(
         self,
@@ -2212,9 +2543,20 @@ class StudioRunner:
         if orig.command == "phrase.repeat":
             src = graph.get(orig.inputs["phrase"][0])
             payload = repeat_phrase(
-                src.payload,
+                self._named_payload(src),
                 times=int(orig.params.get("times", 2)),
                 name=str(node.name or node.payload.get("name", "")),
+            )
+            graph.recompute_stale(node_id, payload)
+            return True, ()
+
+        if orig.command in ("phrase.slice", "phrase.invert", "phrase.retrograde", "phrase.scale_time"):
+            payload = self._eval_procedural_phrase_payload(
+                graph,
+                orig.command,
+                orig.inputs,
+                orig.params,
+                custom_name=str(node.name or node.payload.get("name", "")),
             )
             graph.recompute_stale(node_id, payload)
             return True, ()

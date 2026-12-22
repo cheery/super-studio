@@ -13,6 +13,20 @@ import re
 from typing import Any, Mapping, Sequence
 
 
+def _beats_per_bar_local(time_sig: str | None) -> float:
+    s = str(time_sig or "4/4").strip()
+    if "/" not in s:
+        return 4.0
+    parts = s.split("/", 1)
+    try:
+        num, den = int(parts[0]), int(parts[1])
+        if num > 0 and den > 0:
+            return float(num) * (4.0 / float(den))
+    except ValueError:
+        pass
+    return 4.0
+
+
 NOTE_TO_PC: dict[str, int] = {
     "C": 0,
     "C#": 1,
@@ -127,6 +141,7 @@ def _make_note(
     dur_beats: float,
     velocity: int = 90,
     syllable: str = "",
+    shells: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "pitch": _clamp_pitch(pitch),
@@ -136,6 +151,8 @@ def _make_note(
     }
     if syllable:
         out["syllable"] = syllable
+    if shells:
+        out["shells"] = [dict(s) for s in shells]
     return out
 
 
@@ -926,3 +943,199 @@ def repeat_phrase(
         raise ValueError(f"repeat `times` must be in [2, 16], got {times}")
     base_name = str(src_payload.get("name") or "Phrase")
     return concat_phrases([src_payload] * t, name=name or f"{base_name} (×{t})")
+
+
+def slice_phrase(
+    src_payload: Mapping[str, Any],
+    *,
+    start_bar: float = 0.0,
+    end_bar: float | None = None,
+    name: str = "",
+) -> dict[str, Any]:
+    """Extract bars `[start_bar, end_bar)` from `src_payload`, shifting note starts to beat 0 (`SPEC-034`)."""
+    src_bars = _phrase_bars(src_payload)
+    sb = float(start_bar)
+    eb = float(src_bars if end_bar is None else end_bar)
+    if sb < 0.0:
+        raise ValueError(f"slice `start_bar` must be >= 0, got {start_bar}")
+    if sb >= src_bars:
+        raise ValueError(f"slice `start_bar` ({sb:g}) must be < source length ({src_bars:g} bars)")
+    if eb <= sb:
+        raise ValueError(f"slice `end_bar` ({eb:g}) must be > `start_bar` ({sb:g})")
+    eb = min(eb, src_bars)
+
+    ts = str(src_payload.get("time_sig") or "4/4")
+    bpb = _beats_per_bar_local(ts)
+    start_beat = sb * bpb
+    end_beat = eb * bpb
+    span_beats = end_beat - start_beat
+    notes: list[dict[str, Any]] = []
+    for nt in src_payload.get("notes") or ():
+        ns = _note_start(nt)
+        nd = _note_dur(nt)
+        ne = ns + nd
+        if ne <= start_beat + 1e-6 or ns >= end_beat - 1e-6:
+            continue
+        clipped_s = max(ns, start_beat) - start_beat
+        clipped_e = min(ne, end_beat) - start_beat
+        clipped_d = max(0.03125, min(span_beats - clipped_s, clipped_e - clipped_s))
+        notes.append(
+            _make_note(
+                int(nt["pitch"]),
+                clipped_s,
+                clipped_d,
+                velocity=_note_vel(nt),
+                syllable=str(nt.get("syllable", "")),
+                shells=nt.get("shells"),
+            )
+        )
+    notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    base_name = str(src_payload.get("name") or "Phrase")
+    out: dict[str, Any] = {
+        "name": name or f"{base_name} (Slice {sb:g}-{eb:g})",
+        "length_bars": _dec(eb - sb),
+        "language": str(src_payload.get("language", "")),
+        "lyrics_text": "",
+        "notes": notes,
+    }
+    if ts and ts != "4/4":
+        out["time_sig"] = ts
+    return out
+
+
+def invert_phrase(
+    src_payload: Mapping[str, Any],
+    *,
+    axis_pitch: int | None = None,
+    key: str = "C major",
+    diatonic: bool = True,
+    name: str = "",
+) -> dict[str, Any]:
+    """Mirror/invert melody pitches around `axis_pitch` (diatonically in `key` or chromatically) (`SPEC-034`)."""
+    raw_notes = list(src_payload.get("notes") or ())
+    if axis_pitch is None:
+        if raw_notes:
+            first_nt = min(raw_notes, key=lambda n: (_note_start(n), int(n["pitch"])))
+            axis = _clamp_pitch(int(first_nt["pitch"]))
+        else:
+            axis = 60
+    else:
+        axis = _clamp_pitch(int(axis_pitch))
+
+    scale_notes: list[int] = []
+    axis_idx = 0
+    if diatonic:
+        root_pc, mode = parse_key_signature(key)
+        scale = SCALE_INTERVALS.get(mode, SCALE_INTERVALS["major"])
+        scale_notes = [m for m in range(128) if ((m - root_pc) % 12) in scale]
+        axis_idx = min(range(len(scale_notes)), key=lambda i: (abs(scale_notes[i] - axis), i))
+
+    notes: list[dict[str, Any]] = []
+    for nt in raw_notes:
+        p = int(nt["pitch"])
+        if diatonic and scale_notes:
+            p_idx = min(range(len(scale_notes)), key=lambda i: (abs(scale_notes[i] - p), i))
+            inv_idx = max(0, min(len(scale_notes) - 1, 2 * axis_idx - p_idx))
+            new_p = scale_notes[inv_idx]
+        else:
+            new_p = _clamp_pitch(2 * axis - p)
+        notes.append(
+            _make_note(
+                new_p,
+                _note_start(nt),
+                _note_dur(nt),
+                velocity=_note_vel(nt),
+                syllable=str(nt.get("syllable", "")),
+                shells=nt.get("shells"),
+            )
+        )
+    notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    base_name = str(src_payload.get("name") or "Phrase")
+    ts = str(src_payload.get("time_sig") or "4/4")
+    out: dict[str, Any] = {
+        "name": name or f"{base_name} (Invert{' dia' if diatonic else ' chr'})",
+        "length_bars": _dec(_phrase_bars(src_payload)),
+        "language": str(src_payload.get("language", "")),
+        "lyrics_text": str(src_payload.get("lyrics_text", "")),
+        "notes": notes,
+    }
+    if ts and ts != "4/4":
+        out["time_sig"] = ts
+    return out
+
+
+def retrograde_phrase(
+    src_payload: Mapping[str, Any],
+    *,
+    name: str = "",
+) -> dict[str, Any]:
+    """Reverse a phrase in time within its bar span (`SPEC-034`)."""
+    bars = _phrase_bars(src_payload)
+    ts = str(src_payload.get("time_sig") or "4/4")
+    bpb = _beats_per_bar_local(ts)
+    total_beats = bars * bpb
+    notes: list[dict[str, Any]] = []
+    for nt in src_payload.get("notes") or ():
+        ns = _note_start(nt)
+        nd = _note_dur(nt)
+        new_s = max(0.0, total_beats - (ns + nd))
+        notes.append(
+            _make_note(
+                int(nt["pitch"]),
+                new_s,
+                nd,
+                velocity=_note_vel(nt),
+                syllable=str(nt.get("syllable", "")),
+                shells=nt.get("shells"),
+            )
+        )
+    notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    base_name = str(src_payload.get("name") or "Phrase")
+    out: dict[str, Any] = {
+        "name": name or f"{base_name} (Retro)",
+        "length_bars": _dec(bars),
+        "language": str(src_payload.get("language", "")),
+        "lyrics_text": "",
+        "notes": notes,
+    }
+    if ts and ts != "4/4":
+        out["time_sig"] = ts
+    return out
+
+
+def scale_time_phrase(
+    src_payload: Mapping[str, Any],
+    *,
+    factor: float = 0.5,
+    name: str = "",
+) -> dict[str, Any]:
+    """Scale note timing & duration by `factor` (`0.5` = double-time, `2.0` = half-time) (`SPEC-034`)."""
+    f = float(factor)
+    if not (0.125 <= f <= 8.0):
+        raise ValueError(f"scale_time `factor` must be in [0.125, 8.0], got {factor}")
+    bars = max(0.25, _phrase_bars(src_payload) * f)
+    ts = str(src_payload.get("time_sig") or "4/4")
+    notes: list[dict[str, Any]] = []
+    for nt in src_payload.get("notes") or ():
+        notes.append(
+            _make_note(
+                int(nt["pitch"]),
+                _note_start(nt) * f,
+                _note_dur(nt) * f,
+                velocity=_note_vel(nt),
+                syllable=str(nt.get("syllable", "")),
+                shells=nt.get("shells"),
+            )
+        )
+    notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    base_name = str(src_payload.get("name") or "Phrase")
+    out: dict[str, Any] = {
+        "name": name or f"{base_name} (×{f:g}t)",
+        "length_bars": _dec(bars),
+        "language": str(src_payload.get("language", "")),
+        "lyrics_text": str(src_payload.get("lyrics_text", "")),
+        "notes": notes,
+    }
+    if ts and ts != "4/4":
+        out["time_sig"] = ts
+    return out
