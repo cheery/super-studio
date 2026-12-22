@@ -46,10 +46,14 @@ from core import (
     VALID_NOTE_SHELL_TYPES,
     beat_subdivision,
     beats_per_bar,
+    compute_phrase_mask_spans,
     compute_track_bar_grid,
     engrave_phrase_to_measures,
     find_note_shell,
     note_shell_badges,
+    phrase_mask_is_allowed,
+    phrase_mask_max_dur,
+    phrase_mask_nearest_pitch,
     slide_pitch_offset_st,
     steps_per_bar,
     track_total_beats_from_grid,
@@ -410,6 +414,8 @@ class GessoStudioApp:
 
         # Active Piano Roll drag state
         self._pr_drag: dict[str, Any] | None = None
+        self.pr_mask_phrase_id: str | None = None
+        self.pr_mask_enforce: bool = True
         self._active_shell_type: str = "slide"
         self._pr_rect: tuple[float, float, float, float] = (12.0, 124.0, 840.0, 510.0)
         self._last_render_error: str | None = None
@@ -531,6 +537,8 @@ class GessoStudioApp:
                 "focus_kind": self._focus_kind,
                 "view_zoom": self._set_zoom,
                 "view_snap": self._set_snap,
+                "view_mask": self._set_mask,
+                "view_mask_enforce": self._set_mask_enforce,
                 "view_seed": self._set_seed,
                 "view_select_voice": self._set_voice,
                 "view_toggle_hidden": self._set_show_hidden,
@@ -1011,6 +1019,52 @@ class GessoStudioApp:
 
     def _set_snap(self, snap_beats: float) -> None:
         self.snap_beats = max(0.0625, float(snap_beats))
+
+    def _set_mask(self, phrase_id: str | None) -> None:
+        """Persist Phrase Mask reference onto the active `phrase` node's metadata (`SPEC-037`)."""
+        p = self._active_phrase()
+        if p is None:
+            self.pr_mask_phrase_id = phrase_id if (phrase_id and phrase_id in self.controller.graph) else None
+            return
+        if phrase_id and phrase_id in self.controller.graph and phrase_id != p.id:
+            patch: dict[str, Any] = {"mask_phrase_id": phrase_id}
+            if "mask_enforce" not in p.metadata:
+                patch["mask_enforce"] = True
+            self.controller.update_metadata(p.id, patch)
+            self.pr_mask_phrase_id = phrase_id
+            self.pr_mask_enforce = bool(self.controller.graph.get(p.id).metadata.get("mask_enforce", True))
+        else:
+            self.controller.update_metadata(p.id, {"mask_phrase_id": None, "mask_enforce": None})
+            self.pr_mask_phrase_id = None
+            self.pr_mask_enforce = True
+
+    def _set_mask_enforce(self, enforce: bool) -> None:
+        """Persist Phrase Mask `Lock`/`Free` mode onto the active `phrase` node's metadata (`SPEC-037`)."""
+        self.pr_mask_enforce = bool(enforce)
+        p = self._active_phrase()
+        if p is not None and p.metadata.get("mask_phrase_id"):
+            self.controller.update_metadata(p.id, {"mask_enforce": bool(enforce)})
+
+    def _active_mask_phrase(self, active_phrase: Node | None = None) -> Node | None:
+        """Return the active `phrase` node's persisted Phrase Mask (`SPEC-037`), ignoring deleted/self refs."""
+        p = active_phrase if active_phrase is not None else self._active_phrase()
+        if p is None:
+            return None
+        mid = str(p.metadata.get("mask_phrase_id") or "").strip()
+        if not mid or mid == p.id or mid not in self.controller.graph:
+            return None
+        mn = self.controller.graph.get(mid)
+        if mn.kind != "phrase":
+            return None
+        self.pr_mask_phrase_id = mn.id
+        self.pr_mask_enforce = bool(p.metadata.get("mask_enforce", True))
+        return mn
+
+    def _active_mask_enforced(self, active_phrase: Node | None = None) -> bool:
+        p = active_phrase if active_phrase is not None else self._active_phrase()
+        if p is None:
+            return bool(self.pr_mask_enforce)
+        return bool(p.metadata.get("mask_enforce", True))
 
     def _ensure_seed_node(self) -> Node:
         """Return the real DAG `decimal` node backing the Render Bar's RNG/Seed field (`BUG-021`)."""
@@ -4433,6 +4487,24 @@ class GessoStudioApp:
             if p is not None and p.is_editable and ts and ts != self._phrase_time_sig(p):
                 self.run_command(format_command("phrase.set_meter", p.id, ts), ctx=ctx)
 
+        @nb.on_change("pr_mask_sel")
+        def _on_pr_mask_sel(ctx: Any) -> None:
+            p = self._active_phrase()
+            raw = str(ctx.value("pr_mask_sel")).strip()
+            if p is not None:
+                self.run_command(format_command("phrase.set_mask", p.id, raw or "off"), ctx=ctx, toast=False)
+            else:
+                self.run_command(format_command("view.mask", raw or "off"), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_pr_mask_enforce")
+        def _on_pr_mask_enforce(ctx: Any) -> None:
+            p = self._active_phrase()
+            if p is not None:
+                cur_enf = self._active_mask_enforced(p)
+                self.run_command(format_command("phrase.set_mask", p.id, enforce=not cur_enf), ctx=ctx, toast=False)
+            else:
+                self.run_command(format_command("view.mask", enforce=not self.pr_mask_enforce), ctx=ctx, toast=False)
+
         @nb.on_change("track_meter_sel")
         def _on_track_meter_sel(ctx: Any) -> None:
             tr = self._active_track()
@@ -5695,13 +5767,21 @@ class GessoStudioApp:
                 self.selected_note_indices.clear()
                 return
 
-            # Empty grid click: add note through CommandBus
+            # Empty grid click: add note through CommandBus (enforcing Phrase Mask when active — `SPEC-037`)
             if not phrase.is_editable:
                 ctx.toast("Phrase is derived/immutable — right-click or click Thaw to edit")
                 return
             beat, pitch = self._local_to_beat_pitch(lx, ly)
             snapped_beat = self._snap(beat)
             dur = max(self.snap_beats, 0.5)
+            mask_node = self._active_mask_phrase(phrase)
+            if mask_node is not None and self._active_mask_enforced(phrase):
+                if not phrase_mask_is_allowed(mask_node.payload, snapped_beat, pitch):
+                    ctx.toast("Blocked by Phrase Mask — click Free to place non-chord tones")
+                    return
+                max_d = phrase_mask_max_dur(mask_node.payload, snapped_beat, pitch, dur)
+                if max_d >= 0.125:
+                    dur = min(dur, max_d)
             res = self.run_command(
                 format_command("note.add", phrase.id, beat=snapped_beat, dur=dur, pitch=pitch, vel=96),
                 ctx=ctx,
@@ -5896,6 +5976,19 @@ class GessoStudioApp:
                 step_db = raw_db - float(self._pr_drag["applied_db"])
                 step_dp = raw_dp - int(self._pr_drag["applied_dp"])
                 if abs(step_db) > 1e-6 or step_dp != 0:
+                    mask_node = self._active_mask_phrase(phrase)
+                    if mask_node is not None and self.pr_mask_enforce:
+                        cur_notes = list(phrase.payload.get("notes") or [])
+                        all_ok = True
+                        for ni in self._pr_drag["indices"]:
+                            if 0 <= ni < len(cur_notes):
+                                nb_t = max(0.0, float(cur_notes[ni].get("start_beat", 0.0)) + step_db)
+                                np_t = max(0, min(127, int(cur_notes[ni].get("pitch", 60)) + step_dp))
+                                if not phrase_mask_is_allowed(mask_node.payload, nb_t, np_t):
+                                    all_ok = False
+                                    break
+                        if not all_ok:
+                            return
                     self._pr_drag["applied_db"] = raw_db
                     self._pr_drag["applied_dp"] = raw_dp
                     idx_s = ",".join(str(i) for i in self._pr_drag["indices"])
@@ -5946,23 +6039,43 @@ class GessoStudioApp:
             if mode == "resize":
                 raw_end = max(self._pr_drag["orig_start"] + self.snap_beats, beat)
                 new_dur = max(self.snap_beats, self._snap(raw_end - self._pr_drag["orig_start"]))
+                mask_node = self._active_mask_phrase(phrase)
+                if mask_node is not None and self.pr_mask_enforce:
+                    max_d = phrase_mask_max_dur(
+                        mask_node.payload,
+                        float(self._pr_drag["orig_start"]),
+                        int(self._pr_drag["orig_pitch"]),
+                        new_dur,
+                    )
+                    if max_d >= 0.125:
+                        new_dur = min(new_dur, max_d)
                 if abs(new_dur - float(self._pr_drag["last_dur"])) > 1e-6:
                     self._pr_drag["last_dur"] = new_dur
                     self.run_command(format_command("note.resize", phrase.id, idx=idx, dur=new_dur), ctx=ctx, toast=False)
             else:
                 delta_b = beat - float(self._pr_drag["start_beat"])
                 new_start = self._snap(max(0.0, float(self._pr_drag["orig_start"]) + delta_b))
-                if abs(new_start - float(self._pr_drag["last_start"])) > 1e-6 or pitch != int(self._pr_drag["last_pitch"]):
+                eff_pitch = pitch
+                mask_node = self._active_mask_phrase(phrase)
+                if mask_node is not None and self.pr_mask_enforce:
+                    if not phrase_mask_is_allowed(mask_node.payload, new_start, eff_pitch):
+                        snapped_p = phrase_mask_nearest_pitch(mask_node.payload, new_start, eff_pitch)
+                        if snapped_p is None:
+                            return
+                        if eff_pitch == int(self._pr_drag["last_pitch"]) and abs(new_start - float(self._pr_drag["last_start"])) > 1e-6:
+                            return
+                        eff_pitch = snapped_p
+                if abs(new_start - float(self._pr_drag["last_start"])) > 1e-6 or eff_pitch != int(self._pr_drag["last_pitch"]):
                     self._pr_drag["last_start"] = new_start
                     prev_pitch = int(self._pr_drag["last_pitch"])
-                    self._pr_drag["last_pitch"] = pitch
+                    self._pr_drag["last_pitch"] = eff_pitch
                     self.run_command(
-                        format_command("note.move", phrase.id, idx=idx, beat=new_start, pitch=pitch),
+                        format_command("note.move", phrase.id, idx=idx, beat=new_start, pitch=eff_pitch),
                         ctx=ctx,
                         toast=False,
                     )
-                    if pitch != prev_pitch and self.audio is not None:
-                        self.audio.audition_note(pitch, velocity=0.8, duration_sec=0.22)
+                    if eff_pitch != prev_pitch and self.audio is not None:
+                        self.audio.audition_note(eff_pitch, velocity=0.8, duration_sec=0.22)
 
         @nb.on_event("pointer_up")
         def _on_pointer_up(_ctx: Any, _ev: dict[str, Any]) -> None:
@@ -10581,6 +10694,7 @@ class GessoStudioApp:
         grid_h = self._pr_grid_h()
         row_h = max(12.0, grid_h / VISIBLE_PITCH_ROWS)
         in_scale = parse_scale_pcs(self._get_key())
+        mask_node = self._active_mask_phrase(phrase)
         grid_x = px + KEY_RAIL_W
         grid_w = max(40.0, pw - KEY_RAIL_W)
 
@@ -10601,14 +10715,56 @@ class GessoStudioApp:
                     midi_name(pitch), font_size=10.0, mono=True,
                     color=C.from_hex(0x38BDF8 if pc == 0 else 0xCBD5E1),
                 )
-            row_col = (
-                C.from_hex(0x132036)
-                if in_key and not is_black
-                else (C.from_hex(0x0E1728) if in_key else C.from_hex(0x090F1C))
-            )
+            if mask_node is not None:
+                row_col = C.from_hex(0x060A14 if is_black else 0x080D1A)
+            else:
+                row_col = (
+                    C.from_hex(0x132036)
+                    if in_key and not is_black
+                    else (C.from_hex(0x0E1728) if in_key else C.from_hex(0x090F1C))
+                )
             sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=row_col)
 
         sc.push_clip(grid_x, py + PR_HEADER_H, grid_w - 1, grid_h)
+        if mask_node is not None:
+            m_spans, m_total = compute_phrase_mask_spans(mask_node.payload)
+            if m_spans and m_total > 0.0:
+                vis_start_b = max(0.0, self.pr_left_beat)
+                vis_end_b = min(total_beats, self.pr_left_beat + grid_w / max(10.0, self.pr_px_per_beat) + 1.0)
+                k_start = max(0, int(math.floor(vis_start_b / m_total)))
+                k_end = int(math.ceil(vis_end_b / m_total))
+                oct_fill = C(16, 185, 129, 54)
+                exact_fill = C(52, 211, 153, 96)
+                exact_bdr = C(110, 231, 183, 130)
+                for k_rep in range(k_start, k_end + 1):
+                    off_b = k_rep * m_total
+                    if off_b >= total_beats - 1e-4:
+                        break
+                    for sp in m_spans:
+                        s_b = off_b + float(sp["start_beat"])
+                        e_b = min(total_beats, off_b + float(sp["end_beat"]))
+                        if e_b <= vis_start_b or s_b >= vis_end_b:
+                            continue
+                        mx0 = max(grid_x, grid_x + (s_b - self.pr_left_beat) * self.pr_px_per_beat)
+                        mx1 = min(px + pw, grid_x + (e_b - self.pr_left_beat) * self.pr_px_per_beat)
+                        mw_s = mx1 - mx0
+                        if mw_s <= 1.0:
+                            continue
+                        pcs_s = sp["pcs"]
+                        exact_ps = sp["pitches"]
+                        for r in range(VISIBLE_PITCH_ROWS):
+                            pitch = self.pr_top_pitch - r
+                            if (pitch % 12) not in pcs_s:
+                                continue
+                            ry = py + PR_HEADER_H + r * row_h
+                            is_exact = pitch in exact_ps
+                            sc.rounded_rect(
+                                mx0 + 0.5, ry + 0.5, max(2.0, mw_s - 1.0), max(2.0, row_h - 2.0),
+                                corner_radius=2.0,
+                                fill=exact_fill if is_exact else oct_fill,
+                                border_width=0.8 if is_exact else 0.0,
+                                border_color=exact_bdr if is_exact else C(0, 0, 0, 0),
+                            )
         ts = self._phrase_time_sig(phrase)
         bpb = beats_per_bar(ts)
         b_step = beat_subdivision(ts)
@@ -10660,12 +10816,25 @@ class GessoStudioApp:
             is_sel = idx in self.selected_note_indices
             shells = list(nt.get("shells") or [])
             badges = note_shell_badges(shells)
-            base_col = 0xD97706 if (phrase is not None and phrase.is_derived) else (0x0EA5E9 if is_sel else 0x0284C7)
+            is_outside_mask = (
+                mask_node is not None
+                and not phrase_mask_is_allowed(mask_node.payload, float(nt.get("start_beat", 0.0)), pitch)
+            )
+            if phrase is not None and phrase.is_derived:
+                base_col = 0xD97706
+                bdr_default = 0xFCD34D
+            elif is_outside_mask:
+                # Non-chord passing/tension tone: distinct warm violet (musical color, not an error!)
+                base_col = 0xA855F7 if is_sel else 0x9333EA
+                bdr_default = 0xE9D5FF
+            else:
+                base_col = 0x0EA5E9 if is_sel else 0x0284C7
+                bdr_default = 0x7DD3FC
             sc.rounded_rect(
                 nx, ny, nw, nh, corner_radius=4.0,
                 fill=C.from_hex(base_col),
                 border_width=1.8 if (is_sel or shells) else 1.0,
-                border_color=C.from_hex(0xF8FAFC if is_sel else (0xFDE047 if shells else 0x7DD3FC)),
+                border_color=C.from_hex(0xF8FAFC if is_sel else (0xFDE047 if shells else bdr_default)),
             )
             syl_info = syl_by_note_idx.get(idx)
             badge_prefix = f"{badges} " if badges else ""
@@ -10874,9 +11043,11 @@ class GessoStudioApp:
 
         # --- Piano Roll / Step Sequencer Card ---
         px, py, pw, ph = self._pr_geometry(vw, vh)
+        active_mask_pr = self._active_mask_phrase(phrase)
         sc.rounded_rect(
             px, py, pw, ph, corner_radius=8,
-            fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x334155),
+            fill=C.from_hex(0x0B1220), border_width=1.4 if active_mask_pr is not None else 1.2,
+            border_color=C.from_hex(0x10B981 if active_mask_pr is not None else 0x334155),
         )
         sc.rounded_rect(px, py, pw, PR_HEADER_H, corner_radius=0, fill=C.from_hex(0x111827))
         length_bars = float(phrase.payload.get("length_bars", 4.0)) if phrase else 4.0
@@ -10913,14 +11084,36 @@ class GessoStudioApp:
             )
             self._render_phrase_score_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars, lyrics_text)
         else:
-            sc.text(
-                px + 228, py + 7,
-                self._trunc(
-                    f"{midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)} · {len(notes)}n · {length_bars:.0f}b{derived_mark}",
-                    max(70.0, pw - 512.0), 10.5,
-                ),
-                font_size=10.5, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
-            )
+            # Phrase Mask Selector ("Fraasimaski" — `SPEC-037`): chord phrases sorted first!
+            mask_cands = [p for p in self._phrases() if phrase is None or p.id != phrase.id]
+            mask_cands.sort(key=lambda p: (0 if (p.is_derived and getattr(p.origin, "command", "") == "phrase.chords") else 1, p.id))
+            mask_opts: list[tuple[str, str]] = [("off", "Mask: Off")]
+            for mp_n in mask_cands:
+                is_chd_m = mp_n.is_derived and getattr(mp_n.origin, "command", "") == "phrase.chords"
+                mp_lbl = ("♫ " if is_chd_m else "") + _display_name(mp_n)
+                mask_opts.append((mp_n.id, self._trunc(mp_lbl, 118.0, 9.5)))
+            cur_mask_val = active_mask_pr.id if active_mask_pr is not None else "off"
+            mask_enforced = self._active_mask_enforced(phrase)
+            nb.dropdown("pr_mask_sel", "", mask_opts, value=cur_mask_val, rect=(px + 226.0, py + 3.0, 134.0, 22.0))
+            hdr_info_x = px + 366.0
+            if active_mask_pr is not None:
+                nb.button(
+                    "btn_pr_mask_enforce",
+                    "Lock" if mask_enforced else "Free",
+                    accent=C.from_hex(0x059669 if mask_enforced else 0x7C3AED),
+                    rect=(px + 363.0, py + 3.0, 36.0, 22.0),
+                )
+                hdr_info_x = px + 404.0
+            rem_hdr_w = (px + pw - 284.0) - hdr_info_x
+            if rem_hdr_w >= 48.0:
+                sc.text(
+                    hdr_info_x, py + 7,
+                    self._trunc(
+                        f"{midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)} · {len(notes)}n · {length_bars:.0f}b{derived_mark}",
+                        rem_hdr_w, 10.0,
+                    ),
+                    font_size=10.0, bold=True, color=C.from_hex(0x34D399 if (active_mask_pr is not None and mask_enforced) else (0xC084FC if active_mask_pr is not None else (0xFBBF24 if derived_mark else 0xE2E8F0))),
+                )
 
             # Compact Piano Roll Octave Transpose (`-8va`/`+8va`), Bar Length (`−b`/`+b`), and Zoom (`−`/`+`)
             if pw >= 620.0:
@@ -11802,7 +11995,17 @@ class GessoStudioApp:
         def _on_lab_qfx_harm(ctx: Any) -> None:
             _add_fx_to_sel(ctx, "harmonize", degree=3, include_source=True)
 
-        for _si in range(4):
+        @nb.on_click("btn_lab_fx_scroll_up")
+        def _on_lab_fx_scroll_up(ctx: Any) -> None:
+            self._lab_fx_scroll = max(0, self._lab_fx_scroll - 1)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_lab_fx_scroll_dn")
+        def _on_lab_fx_scroll_dn(ctx: Any) -> None:
+            self._lab_fx_scroll += 1
+            self._render_studio(ctx)
+
+        for _si in range(8):
             def _make_fx_slot_handlers(slot_i: int) -> None:
                 @nb.on_click(f"btn_lab_fx_tog_{slot_i}")
                 def _on_tog(ctx: Any) -> None:
@@ -12241,7 +12444,7 @@ class GessoStudioApp:
         max_rows_p = max(1, int(list_h // row_h_p))
         max_sc_p = max(0, len(pal_phrases) - max_rows_p)
         self._lab_pal_scroll = max(0, min(self._lab_pal_scroll, max_sc_p))
-        sc.hit_region("lab_palette", cx, list_y, pal_w, list_h, capture_drag=False)
+        sc.hit_region("lab_palette", cx, list_y, pal_w, list_h, capture_drag=False, capture_wheel=True)
 
         for ri, pnode in enumerate(pal_phrases[self._lab_pal_scroll : self._lab_pal_scroll + max_rows_p]):
             ry = list_y + ri * row_h_p
@@ -12503,13 +12706,33 @@ class GessoStudioApp:
         fx_list = list(sel_blk.get("fx") or ())
         rack_y = qy + 26.0
         rack_h = max(80.0, (body_y + body_h) - rack_y - 6.0)
-        sc.hit_region("lab_fx_rack", insp_x, rack_y, insp_w, rack_h, capture_drag=False)
+        sc.hit_region("lab_fx_rack", insp_x, rack_y, insp_w, rack_h, capture_drag=False, capture_wheel=True)
 
         if not fx_list:
             sc.text(ix + 2.0, rack_y + 10.0, "No stacked FX yet.\nClick + Add or a preset above\nto stack Voicing, Arp, Rhythm...", font_size=9.0, mono=True, color=C.from_hex(0x64748B))
             return
 
-        max_fx_sc = max(0, len(fx_list) - 4)
+        def _fx_card_h(m: Mapping[str, Any]) -> float:
+            k_m = str(m.get("kind") or "")
+            return 28.0 if k_m == "retrograde" else (80.0 if k_m in ("voicing", "arp") else 54.0)
+
+        card_hs = [_fx_card_h(m) for m in fx_list]
+        total_fx_h = sum(card_hs) + max(0, len(card_hs) - 1) * 6.0
+        needs_scroll = total_fx_h > (rack_h - 4.0)
+        avail_h = (rack_h - 28.0) if needs_scroll else (rack_h - 4.0)
+        # Compute exact largest start index that still fills the bottom viewport cleanly
+        max_fx_sc = 0
+        if needs_scroll:
+            acc_tail = 0.0
+            for idx_b in range(len(card_hs) - 1, -1, -1):
+                need_b = card_hs[idx_b] + (6.0 if acc_tail > 0.0 else 0.0)
+                if acc_tail + need_b > avail_h and acc_tail > 0.0:
+                    max_fx_sc = idx_b + 1
+                    break
+                acc_tail += need_b
+            else:
+                max_fx_sc = 0
+            max_fx_sc = max(1, max_fx_sc)
         self._lab_fx_scroll = max(0, min(self._lab_fx_scroll, max_fx_sc))
 
         rhy_cands = self._lab_rhythm_phrase_candidates(board)
@@ -12528,21 +12751,22 @@ class GessoStudioApp:
             "transpose": ("± Transpose", 0x38BDF8),
         }
 
+        card_w = iw - (8.0 if needs_scroll else 0.0)
         cur_y = rack_y
-        hw_f = (iw - 14.0) / 2.0
-        for slot_i, mod in enumerate(fx_list[self._lab_fx_scroll : self._lab_fx_scroll + 4]):
+        hw_f = (card_w - 14.0) / 2.0
+        shown_n = 0
+        for slot_i, mod in enumerate(fx_list[self._lab_fx_scroll : self._lab_fx_scroll + 8]):
             mk = str(mod.get("kind") or "")
             mp = mod.get("params") or {}
             is_en = bool(mod.get("enabled", True))
-            two_rows = mk in ("voicing", "arp")
-            no_rows = mk == "retrograde"
-            card_h = 28.0 if no_rows else (80.0 if two_rows else 54.0)
-            if cur_y + card_h > body_y + body_h - 4.0:
+            card_h = _fx_card_h(mod)
+            if cur_y + card_h > rack_y + avail_h + 1.0 and shown_n > 0:
                 break
+            shown_n += 1
 
             title_s, accent_c = kind_titles.get(mk, (mk, 0x38BDF8))
             sc.rounded_rect(
-                ix, cur_y, iw, card_h, corner_radius=6.0,
+                ix, cur_y, card_w, card_h, corner_radius=6.0,
                 fill=C.from_hex(0x131C31 if is_en else 0x0B111F),
                 border_width=1.0,
                 border_color=C.from_hex(accent_c if is_en else 0x1E293B),
@@ -12553,10 +12777,10 @@ class GessoStudioApp:
                 f"{self._lab_fx_scroll + slot_i + 1}. {title_s}",
                 font_size=9.2, bold=True, color=C.from_hex(0xF8FAFC if is_en else 0x64748B),
             )
-            nb.button(f"btn_lab_fx_tog_{slot_i}", "●" if is_en else "○", accent=C.from_hex(0x22C55E if is_en else 0x334155), rect=(ix + iw - 78.0, cur_y + 3.0, 18.0, 19.0))
-            nb.button(f"btn_lab_fx_up_{slot_i}", "↑", accent=C.from_hex(0x1E293B), rect=(ix + iw - 58.0, cur_y + 3.0, 17.0, 19.0))
-            nb.button(f"btn_lab_fx_dn_{slot_i}", "↓", accent=C.from_hex(0x1E293B), rect=(ix + iw - 39.0, cur_y + 3.0, 17.0, 19.0))
-            nb.button(f"btn_lab_fx_del_{slot_i}", "×", accent=C.from_hex(0x7F1D1D), rect=(ix + iw - 20.0, cur_y + 3.0, 17.0, 19.0))
+            nb.button(f"btn_lab_fx_tog_{slot_i}", "●" if is_en else "○", accent=C.from_hex(0x22C55E if is_en else 0x334155), rect=(ix + card_w - 78.0, cur_y + 3.0, 18.0, 19.0))
+            nb.button(f"btn_lab_fx_up_{slot_i}", "↑", accent=C.from_hex(0x1E293B), rect=(ix + card_w - 58.0, cur_y + 3.0, 17.0, 19.0))
+            nb.button(f"btn_lab_fx_dn_{slot_i}", "↓", accent=C.from_hex(0x1E293B), rect=(ix + card_w - 39.0, cur_y + 3.0, 17.0, 19.0))
+            nb.button(f"btn_lab_fx_del_{slot_i}", "×", accent=C.from_hex(0x7F1D1D), rect=(ix + card_w - 20.0, cur_y + 3.0, 17.0, 19.0))
 
             r1_y = cur_y + 26.0
             r2_y = cur_y + 52.0
@@ -12636,21 +12860,21 @@ class GessoStudioApp:
                     f"lab_fx_sel1_{slot_i}", "",
                     [("diatonic", "Diatonic (Key)"), ("chromatic", "Chromatic")],
                     value="diatonic" if bool(mp.get("diatonic", True)) else "chromatic",
-                    rect=(ix + 5.0, r1_y, iw - 10.0, 22.0),
+                    rect=(ix + 5.0, r1_y, card_w - 10.0, 22.0),
                 )
             elif mk == "time_scale":
                 nb.dropdown(
                     f"lab_fx_sel1_{slot_i}", "",
                     [("0.5", "×0.5 (2× Fast)"), ("0.75", "×0.75"), ("1.5", "×1.5"), ("2", "×2.0 (Half)")],
                     value=f"{float(mp.get('factor', 0.5)):g}",
-                    rect=(ix + 5.0, r1_y, iw - 10.0, 22.0),
+                    rect=(ix + 5.0, r1_y, card_w - 10.0, 22.0),
                 )
             elif mk == "repeat":
                 nb.dropdown(
                     f"lab_fx_sel1_{slot_i}", "",
                     [("2", "Repeat ×2"), ("3", "Repeat ×3"), ("4", "Repeat ×4")],
                     value=str(int(mp.get("times", 2) or 2)),
-                    rect=(ix + 5.0, r1_y, iw - 10.0, 22.0),
+                    rect=(ix + 5.0, r1_y, card_w - 10.0, 22.0),
                 )
             elif mk == "humanize":
                 t_val = float(mp.get("timing", 0.02) or 0.02)
@@ -12683,8 +12907,33 @@ class GessoStudioApp:
 
             cur_y += card_h + 6.0
 
-        if len(fx_list) > 4:
-            sc.text(ix, body_y + body_h - 16.0, f"Showing {self._lab_fx_scroll + 1}–{min(len(fx_list), self._lab_fx_scroll + 4)} of {len(fx_list)} FX (scroll)", font_size=8.2, mono=True, color=C.from_hex(0x64748B))
+        if needs_scroll:
+            # Visual right-edge scroll track + thumb
+            tr_x = ix + card_w + 3.0
+            tr_h = max(24.0, avail_h)
+            sc.rounded_rect(tr_x, rack_y, 4.0, tr_h, corner_radius=2.0, fill=C.from_hex(0x1E293B))
+            th_h = max(18.0, tr_h * min(1.0, shown_n / max(1, len(fx_list))))
+            frac_s = self._lab_fx_scroll / max(1, max_fx_sc)
+            th_y = rack_y + frac_s * max(0.0, tr_h - th_h)
+            sc.rounded_rect(tr_x, th_y, 4.0, th_h, corner_radius=2.0, fill=C.from_hex(0x38BDF8))
+
+            # Explicit compact bottom scroll strip (`↑` | `1–4 / 6` | `↓`)
+            sb_y = body_y + body_h - 26.0
+            nb.button(
+                "btn_lab_fx_scroll_up", "↑",
+                accent=C.from_hex(0x334155 if self._lab_fx_scroll > 0 else 0x1E293B),
+                rect=(ix, sb_y, 34.0, 21.0),
+            )
+            sc.text(
+                ix + 44.0, sb_y + 4.0,
+                f"FX {self._lab_fx_scroll + 1}–{min(len(fx_list), self._lab_fx_scroll + shown_n)} / {len(fx_list)}",
+                font_size=8.8, mono=True, color=C.from_hex(0x94A3B8),
+            )
+            nb.button(
+                "btn_lab_fx_scroll_dn", "↓",
+                accent=C.from_hex(0x334155 if self._lab_fx_scroll < max_fx_sc else 0x1E293B),
+                rect=(ix + iw - 34.0, sb_y, 34.0, 21.0),
+            )
 
     # --- Scoped Local Lineage View (with optional Full Graph toggle — `WRK-020`) ---
 
@@ -12727,6 +12976,13 @@ class GessoStudioApp:
                 | set(g.upstream(focal.id, recursive=True, include_structural=True))
                 | set(g.downstream(focal.id, recursive=True))
             )
+            # Include persisted Phrase Mask provenance links (`tällä on tehty tämä`) in Local Lineage!
+            mask_ref_f = str(focal.metadata.get("mask_phrase_id") or "").strip()
+            if mask_ref_f and mask_ref_f in g:
+                sub_ids.add(mask_ref_f)
+            for pn in g.nodes(kind="phrase"):
+                if str(pn.metadata.get("mask_phrase_id") or "").strip() == focal.id:
+                    sub_ids.add(pn.id)
             nodes = [g.get(nid) for nid in g.topological_order(list(sub_ids)) if nid in g]
             scope_hint = f"Local Lineage of {_display_name(focal)} ({len(nodes)} connected nodes)"
         else:
@@ -12803,6 +13059,10 @@ class GessoStudioApp:
                     ws.add_metric(cidx, "VAL", f"{n.payload.get('value')} {n.payload.get('unit', '')}".strip(), C.from_hex(0xFBBF24))
                 elif n.kind == "phrase":
                     ws.add_metric(cidx, "NOTES", str(len(n.payload.get("notes") or ())), C.from_hex(0x22C55E))
+                    mid_doc = str(n.metadata.get("mask_phrase_id") or "").strip()
+                    if mid_doc and mid_doc in g:
+                        enf_tag = "Lock" if bool(n.metadata.get("mask_enforce", True)) else "Free"
+                        ws.add_metric(cidx, "MASK", f"{_display_name(g.get(mid_doc))[:18]} ({enf_tag})", C.from_hex(0x10B981))
                 ws.add_metric(cidx, "HASH", n.content_hash[:8], C.from_hex(0x94A3B8))
 
                 # World-space hit_region enables right-clicking ANY card at any zoom/pan!
@@ -12861,6 +13121,11 @@ class GessoStudioApp:
                 from_idx = card_idx_by_id.get(ref_id)
                 if from_idx is not None:
                     ws.add_edge(from_idx, to_idx, C.from_hex(0x6366F1), 1.8)
+            # Persisted Phrase Mask documentation edge (`mask_phrase -> phrase`, emerald)
+            if n.kind == "phrase":
+                mid_doc = str(n.metadata.get("mask_phrase_id") or "").strip()
+                if mid_doc and mid_doc != n.id and mid_doc in card_idx_by_id and mid_doc not in deriv_ups:
+                    ws.add_edge(card_idx_by_id[mid_doc], to_idx, C.from_hex(0x10B981), 1.8)
 
         # Right-side Node Inspector (bottom clearance for minimap + Command Bar)
         iw = 304.0

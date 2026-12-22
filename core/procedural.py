@@ -1711,3 +1711,141 @@ def arrange_phrases(
     if time_sig and time_sig != "4/4":
         out["time_sig"] = time_sig
     return out
+
+
+def compute_phrase_mask_spans(
+    mask_payload: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], float]:
+    """Compute contiguous `(start_beat, end_beat, pcs, pitches)` spans for a Phrase Mask (`SPEC-037`).
+
+    Bridges small trailing legato gate breaths (`<= 0.30` beat) on sustained notes (`dur >= 1.0` beat)
+    so chord phrases generated with `gate=0.95` cover their full bar cleanly, while genuine rests
+    remain strictly empty (`pcs = frozenset()`).
+    """
+    ts = str(mask_payload.get("time_sig") or "4/4")
+    bpb = _beats_per_bar_local(ts)
+    total_beats = max(0.25, _phrase_bars(mask_payload) * bpb)
+    raw_notes = list(mask_payload.get("notes") or ())
+    if not raw_notes:
+        return [], total_beats
+
+    # Collect onset & barline boundaries for smart legato gate-breath bridging
+    bounds: set[float] = {total_beats}
+    bar_t = bpb
+    while bar_t < total_beats + 1e-4:
+        bounds.add(round(min(total_beats, bar_t), 5))
+        bar_t += bpb
+    parsed: list[tuple[float, float, float, int]] = []
+    for nt in raw_notes:
+        ns = max(0.0, _note_start(nt))
+        if ns >= total_beats - 1e-5:
+            continue
+        nd = max(0.03125, _note_dur(nt))
+        ne = min(total_beats, ns + nd)
+        parsed.append((ns, ne, nd, int(nt["pitch"])))
+        bounds.add(round(ns, 5))
+    sorted_bounds = sorted(bounds)
+
+    intervals: list[tuple[float, float, int]] = []
+    event_pts: set[float] = {0.0, round(total_beats, 5)}
+    for ns, ne, nd, pitch in parsed:
+        eff_end = ne
+        if nd >= 1.0:
+            for b_cand in sorted_bounds:
+                if b_cand > ns + 1e-4 and b_cand >= ne - 1e-4:
+                    if 0.0 < (b_cand - ne) <= 0.30 + 1e-5:
+                        eff_end = b_cand
+                    break
+        intervals.append((ns, eff_end, pitch))
+        event_pts.add(round(ns, 5))
+        event_pts.add(round(eff_end, 5))
+
+    pts = sorted(event_pts)
+    spans: list[dict[str, Any]] = []
+    for a, b in zip(pts, pts[1:]):
+        if b - a <= 1e-5:
+            continue
+        mid = (a + b) * 0.5
+        active_pitches = frozenset(p for ns, ne, p in intervals if ns <= mid < ne)
+        if not active_pitches:
+            continue
+        active_pcs = frozenset(p % 12 for p in active_pitches)
+        if (
+            spans
+            and abs(spans[-1]["end_beat"] - a) <= 1e-4
+            and spans[-1]["pcs"] == active_pcs
+            and spans[-1]["pitches"] == active_pitches
+        ):
+            spans[-1]["end_beat"] = b
+        else:
+            spans.append({
+                "start_beat": a,
+                "end_beat": b,
+                "pcs": active_pcs,
+                "pitches": active_pitches,
+            })
+    return spans, total_beats
+
+
+def phrase_mask_allowed_pcs(mask_payload: Mapping[str, Any], beat: float) -> frozenset[int]:
+    """Return the set of allowed pitch classes (`0..11`) at `beat` under `mask_payload` (`SPEC-037`)."""
+    spans, total_b = compute_phrase_mask_spans(mask_payload)
+    if not spans or total_b <= 0.0:
+        return frozenset()
+    b_mod = float(beat) % total_b
+    if abs(b_mod - total_b) <= 1e-6:
+        b_mod = 0.0
+    for sp in spans:
+        if sp["start_beat"] - 1e-5 <= b_mod < sp["end_beat"] - 1e-5:
+            return sp["pcs"]
+    return frozenset()
+
+
+def phrase_mask_is_allowed(mask_payload: Mapping[str, Any], beat: float, pitch: int) -> bool:
+    """Return True iff `pitch` (in any octave) is permitted at `beat` by `mask_payload` (`SPEC-037`)."""
+    return (int(pitch) % 12) in phrase_mask_allowed_pcs(mask_payload, beat)
+
+
+def phrase_mask_nearest_pitch(
+    mask_payload: Mapping[str, Any],
+    beat: float,
+    target_pitch: int,
+) -> int | None:
+    """Return the nearest MIDI pitch in `0..127` whose pitch class is allowed at `beat`, or None in a rest."""
+    pcs = phrase_mask_allowed_pcs(mask_payload, beat)
+    if not pcs:
+        return None
+    tp = max(0, min(127, int(target_pitch)))
+    return min((m for m in range(128) if (m % 12) in pcs), key=lambda m: (abs(m - tp), m))
+
+
+def phrase_mask_max_dur(
+    mask_payload: Mapping[str, Any],
+    beat: float,
+    pitch: int,
+    requested_dur: float,
+) -> float:
+    """Clamp `requested_dur` to the contiguous span from `beat` where `pitch % 12` stays allowed (`SPEC-037`)."""
+    req = max(0.0, float(requested_dur))
+    spans, total_b = compute_phrase_mask_spans(mask_payload)
+    if not spans or total_b <= 0.0 or req <= 1e-6:
+        return 0.0
+    pc = int(pitch) % 12
+    cur = float(beat)
+    acc = 0.0
+    for _ in range(128):
+        if acc >= req - 1e-5:
+            return round(req, 4)
+        b_mod = cur % total_b
+        if abs(b_mod - total_b) <= 1e-6:
+            b_mod = 0.0
+        matched = next((sp for sp in spans if sp["start_beat"] - 1e-5 <= b_mod < sp["end_beat"] - 1e-5), None)
+        if matched is None or pc not in matched["pcs"]:
+            break
+        step_avail = max(0.0, matched["end_beat"] - b_mod)
+        if step_avail <= 1e-5:
+            break
+        take = min(req - acc, step_avail)
+        acc += take
+        cur += take
+    return round(acc, 4)

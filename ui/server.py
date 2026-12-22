@@ -617,7 +617,12 @@ class StudioApp:
         with self._lock:
             existing = self.graph.get(node_id)
             merged = dict(existing.metadata)
-            merged.update(body.get("metadata") if "metadata" in body else body)
+            patch = body.get("metadata") if "metadata" in body else body
+            for k, v in patch.items():
+                if v is None:
+                    merged.pop(k, None)
+                else:
+                    merged[k] = v
             node = self.graph.set_metadata(node_id, merged)
             self._save()
             return {"node": self._serialize_node(node)}

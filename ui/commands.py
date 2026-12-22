@@ -3710,6 +3710,58 @@ class CommandBus:
             self._call_hook("view_snap", sb)
             return f"Snap {sb:g} beats", {"snap_beats": sb}, False, format_command("view.snap", sb)
 
+        if v == "phrase.set_mask":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.set_mask <phrase_id> [<mask_phrase_id|off>] [enforce=true|false]")
+            pid = self._resolve_node_ref(args[0])
+            pnode = g.get(pid)
+            if pnode.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{pnode.kind}` ({pid})")
+            raw_m = (args[1] if len(args) >= 2 else kw.get("mask", "")).strip()
+            enf_arg = _as_bool(kw.get("enforce"), True) if "enforce" in kw else None
+            patch: dict[str, Any] = {}
+            if raw_m:
+                if raw_m.lower() in ("off", "none", "clear"):
+                    patch["mask_phrase_id"] = None
+                    patch["mask_enforce"] = None
+                else:
+                    mid = self._resolve_node_ref(raw_m)
+                    mn = g.get(mid)
+                    if mn.kind != "phrase":
+                        raise TypeError(f"Expected `phrase` node for mask, got `{mn.kind}` ({mid})")
+                    if mid == pid:
+                        raise ValueError("A phrase cannot mask itself")
+                    patch["mask_phrase_id"] = mid
+                    if enf_arg is None and "mask_enforce" not in pnode.metadata:
+                        patch["mask_enforce"] = True
+            if enf_arg is not None:
+                patch["mask_enforce"] = enf_arg
+            res = c.update_metadata(pid, patch)
+            self._call_hook("on_graph_changed")
+            saved_m = res["node"]["metadata"].get("mask_phrase_id")
+            saved_e = bool(res["node"]["metadata"].get("mask_enforce", True))
+            lbl_s = f"Phrase mask on `{pid}`: {saved_m} ({'Lock' if saved_e else 'Free'})" if saved_m else f"Cleared phrase mask on `{pid}`"
+            canon = format_command("phrase.set_mask", pid, saved_m or "off", enforce=saved_e if saved_m else None)
+            return lbl_s, {"node": res["node"], "mask_phrase_id": saved_m, "enforce": saved_e}, True, canon
+
+        if v == "view.mask":
+            raw_m = (args[0] if args else kw.get("phrase", "")).strip()
+            enf_arg = _as_bool(kw.get("enforce"), True) if "enforce" in kw else None
+            if not raw_m and enf_arg is not None:
+                self._call_hook("view_mask_enforce", enf_arg)
+                return f"Phrase mask {'locked' if enf_arg else 'free (guide only)'}", {"enforce": enf_arg}, False, format_command("view.mask", enforce=enf_arg)
+            if not raw_m or raw_m.lower() in ("off", "none", "clear"):
+                self._call_hook("view_mask", None)
+                return "Phrase mask off", {"mask_phrase_id": None}, False, "view.mask off"
+            mid = self._resolve_node_ref(raw_m)
+            mn = g.get(mid)
+            if mn.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node for mask, got `{mn.kind}` ({mid})")
+            self._call_hook("view_mask", mid)
+            if enf_arg is not None:
+                self._call_hook("view_mask_enforce", enf_arg)
+            return f"Phrase mask: {mn.name or mn.label or mid}", {"mask_phrase_id": mid, "enforce": enf_arg}, False, format_command("view.mask", mid, enforce=enf_arg)
+
         if v == "view.seed":
             if len(args) < 1:
                 raise ValueError("Usage: view.seed <int>")

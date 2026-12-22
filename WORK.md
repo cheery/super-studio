@@ -30,6 +30,11 @@
 
 ## Done
 
+### WRK-043: Phrase Mask ("Fraasimaski") in Phrase Editor & Scrollable `ƒ FX` Stack in `ƒ Lab` (`SPEC-037`)
+- **Because:** Composing melodies or counter-lines over a chord progression in the Phrase Editor currently relies on static key-scale shading rather than time-varying harmonic chord tones, letting off-chord notes slip in; meanwhile `ƒ Lab`'s stackable `ƒ FX` rack lacked `capture_wheel=True` and explicit scroll controls when stacking >3–4 modules.
+- **Spec:** `specs/037-phrase-mask-and-scrollable-fx-stack.md`
+- **Postcondition:** Shipped pure stdlib Phrase Mask interval & pitch-class evaluator (`compute_phrase_mask_spans` with smart `<= 0.30`-beat legato gate-breath bridging on sustained chords while keeping real rests blocked, `phrase_mask_allowed_pcs`, `phrase_mask_is_allowed`, `phrase_mask_nearest_pitch`, `phrase_mask_max_dur`) in `core/procedural.py` (`G06` clean), wired `view.mask` in `ui/commands.py`, added the Piano Roll `Mask:` picker (`pr_mask_sel`, sorting `phrase.chords` first), translucent octave-wide emerald allowed zones (with brighter exact source chord reference tones + darkened forbidden zones), and strict draw/move/resize/group-move enforcement in `ui/gesso_app.py`, and made `ƒ Lab`'s `ƒ FX` stack smoothly scrollable via wheel (`capture_wheel=True` on `lab_fx_rack` & `lab_palette`), dynamic card-height calculation (up to 8 visible slots), right-edge cyan scroll thumb, and explicit `↑`/`↓` bottom scroll controls; verified by `tests/test_phrase_mask.py` (2 passed), visual high-res PNG inspection of `/tmp/phrase_mask_piano_roll.png` & `/tmp/phrase_lab_fx_scroll.png`, full `pytest -q tests` (`212 passed, 9 skipped`), and `tools/gate.py` 7/7 green.
+
 ### WRK-042: `ƒ Lab` Interactive Cut Tool, Universal Voicing/Octave Shaper, Stackable Block FX Rack & Inline Chords/Euclidean Editors (`SPEC-036`)
 - **Because:** `ƒ Lab`'s focused Piano-Roll Motif Board (`WRK-040`) only split blocks at a fixed midpoint, had 1-click preset-only `+ Chd`/`+ Euc` buttons without parameter editors, supported only flat non-stackable single-toggle block transforms, and lacked a universal chord/phrase voicing & octave spreading/doubling shaper — leaving expressive parity with `ƒ Gen` incomplete.
 - **Spec:** `specs/036-motif-lab-cut-voicing-stack-and-editors.md`
