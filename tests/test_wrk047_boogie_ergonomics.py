@@ -281,6 +281,15 @@ def test_drum_map_auto_frame_and_visual_snapshots(tmp_path: Path) -> None:
                 Path("/tmp/wrk047_drum_map.png").write_bytes(ui.render_png())
 
             app.run_command(f"view.focus {tid} open_editor=true", toast=False)
+            app._tr_selected_marker_beat = 16.0
+            ui.apply(app.notebook.build_update_messages())
+            # Inline rename + color change via bottom Marker Editor
+            app.notebook.handle_event({"type": "widget_event", "id": "tr_marker_label_in", "kind": "text_input", "value": "Kertosäe 1", "submitted": True})
+            m_renamed = next(m for m in app.controller.graph.get(tid).payload["markers"] if abs(float(m["beat"]) - 16.0) < 0.05)
+            assert m_renamed["label"] == "Kertosäe 1"
+            app.notebook.handle_event({"type": "widget_event", "id": "tr_marker_color_sel", "kind": "dropdown", "value": "#EC4899"})
+            m_recol = next(m for m in app.controller.graph.get(tid).payload["markers"] if abs(float(m["beat"]) - 16.0) < 0.05)
+            assert m_recol["color"] == "#EC4899"
             ui.apply(app.notebook.build_update_messages())
             if os.environ.get("SUPER_STUDIO_DUMP_PNG") == "1":
                 Path("/tmp/wrk047_track_markers.png").write_bytes(ui.render_png())

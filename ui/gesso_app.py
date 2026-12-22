@@ -440,6 +440,7 @@ class GessoStudioApp:
         self.tr_scroll_y: float = 0.0
         self._tr_rect: tuple[float, float, float, float] = (212.0, 124.0, 1050.0, 460.0)
         self._tr_selected_lane_id: str | None = None
+        self._tr_selected_marker_beat: float | None = None
         self._tr_derived_lane_ms: dict[str, dict[str, tuple[bool, bool]]] = {}
         self._tr_selected_clip_ids: set[str] = set()
         self._tr_selected_auto_ids: set[str] = set()
@@ -4637,6 +4638,51 @@ class GessoStudioApp:
             lid = self._tr_selected_lane_id
             if tr is not None and tr.is_editable and lid:
                 self.run_command(format_command("track.move_lane", tr.id, lane_id=lid, dir="up"), ctx=ctx, toast=False)
+
+        @nb.on_change("tr_marker_label_in")
+        def _on_tr_marker_label(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            mb = self._tr_selected_marker_beat
+            val = str(ev.get("value", "")).strip()
+            if tr is None or not tr.is_editable or mb is None or not val:
+                return
+            cur_mk = next((m for m in (tr.payload.get("markers") or ()) if abs(float(m.get("beat", -999)) - mb) <= 0.05), None)
+            col = str(cur_mk.get("color") or "").strip() if cur_mk else ""
+            self.run_command(
+                format_command("track.add_marker", tr.id, beat=round(mb, 4), label=val, color=col or None),
+                ctx=ctx,
+            )
+
+        @nb.on_change("tr_marker_color_sel")
+        def _on_tr_marker_color(ctx: Any) -> None:
+            tr = self._active_track()
+            mb = self._tr_selected_marker_beat
+            col = str(ctx.value("tr_marker_color_sel") or "").strip()
+            if tr is None or not tr.is_editable or mb is None or not col:
+                return
+            cur_mk = next((m for m in (tr.payload.get("markers") or ()) if abs(float(m.get("beat", -999)) - mb) <= 0.05), None)
+            if cur_mk is None:
+                return
+            self.run_command(
+                format_command("track.add_marker", tr.id, beat=round(mb, 4), label=str(cur_mk.get("label", "Section")), color=col),
+                ctx=ctx,
+                toast=False,
+            )
+
+        @nb.on_click("btn_tr_marker_del")
+        def _on_tr_marker_del(ctx: Any) -> None:
+            tr = self._active_track()
+            mb = self._tr_selected_marker_beat
+            if tr is not None and tr.is_editable and mb is not None:
+                self.run_command(format_command("track.remove_marker", tr.id, beat=round(mb, 4)), ctx=ctx)
+                self._tr_selected_marker_beat = None
+
+        @nb.on_click("btn_tr_marker_done")
+        def _on_tr_marker_done(ctx: Any) -> None:
+            self._tr_selected_marker_beat = None
+            self._render_studio(ctx)
 
         @nb.on_click("btn_tr_lane_down")
         def _on_tr_lane_down(ctx: Any) -> None:
@@ -9175,41 +9221,51 @@ class GessoStudioApp:
         self._tr_selected_auto_ids = sel_a
 
     def _handle_track_ruler_pointer_down(self, ctx: Any, lx: float, _ly: float, btn: str) -> None:
-        """Click/right-click on the Track Timeline Ruler (`WRK-047`): right-click adds/removes Section Markers."""
+        """Click/right-click on the Track Timeline Ruler (`WRK-047`): select, rename, add, or remove Section Markers."""
         tr = self._active_track()
         if tr is None:
             return
-        beat = max(0.0, self.tr_left_beat + lx / max(10.0, self.tr_px_per_beat))
+        px_per_b = max(10.0, self.tr_px_per_beat)
+        beat = max(0.0, self.tr_left_beat + lx / px_per_b)
+        markers = list(tr.payload.get("markers") or [])
+
+        def _hit_marker() -> dict[str, Any] | None:
+            for mk in reversed(markers):
+                mb = float(mk.get("beat", 0.0))
+                mx = (mb - self.tr_left_beat) * px_per_b
+                mlbl = f"▶ {str(mk.get('label', 'Sec'))}"
+                pill_w = max(34.0, min(110.0, len(mlbl) * 5.8 + 8.0))
+                if mx - 4.0 <= lx <= mx + pill_w + 4.0:
+                    return mk
+            return None
+
+        hit_mk = _hit_marker()
         if btn == "right":
             if not tr.is_editable:
                 ctx.toast("Thaw derived track to edit markers")
                 return
-            markers = list(tr.payload.get("markers") or [])
-            # Check if near an existing marker (within ~18 px)
-            hit_mk = None
-            for mk in markers:
-                mb = float(mk.get("beat", 0.0))
-                if abs((mb - beat) * max(10.0, self.tr_px_per_beat)) <= 18.0:
-                    hit_mk = mk
-                    break
             if hit_mk is not None:
-                self.run_command(
-                    format_command("track.remove_marker", tr.id, beat=round(float(hit_mk.get("beat", 0.0)), 4)),
-                    ctx=ctx,
-                )
+                hb = round(float(hit_mk.get("beat", 0.0)), 4)
+                self.run_command(format_command("track.remove_marker", tr.id, beat=hb), ctx=ctx)
+                if self._tr_selected_marker_beat is not None and abs(self._tr_selected_marker_beat - hb) <= 0.05:
+                    self._tr_selected_marker_beat = None
             else:
                 bpb = beats_per_bar(str(tr.payload.get("time_sig") or "4/4"))
                 snap_b = round(round(beat / max(1.0, bpb)) * max(1.0, bpb), 4)
                 used_lbls = {str(m.get("label", "")) for m in markers}
                 presets = ("Intro", "Verse", "Chorus", "Solo", "Bridge", "Outro")
                 lbl = next((p for p in presets if p not in used_lbls), f"Section {len(markers) + 1}")
-                self.run_command(
-                    format_command("track.add_marker", tr.id, beat=snap_b, label=lbl),
-                    ctx=ctx,
-                )
+                res = self.run_command(format_command("track.add_marker", tr.id, beat=snap_b, label=lbl), ctx=ctx)
+                if res.ok:
+                    self._tr_selected_marker_beat = snap_b
+                    self._render_studio(ctx)
             return
-        # Left-click seeks playhead cleanly
         if btn == "left":
+            if hit_mk is not None and tr.is_editable:
+                self._tr_selected_marker_beat = round(float(hit_mk.get("beat", 0.0)), 4)
+                self._render_studio(ctx)
+                return
+            self._tr_selected_marker_beat = None
             bpm = max(20.0, float(self._get_bpm()))
             target_f = max(0, int(round(beat * (60.0 / bpm) * self.audio.sample_rate)))
             self.audio.seek(target_f)
@@ -9217,6 +9273,7 @@ class GessoStudioApp:
     def _handle_track_pointer_down(
         self, ctx: Any, lx: float, ly: float, btn: str, sx: float, sy: float, *, shift_held: bool = False
     ) -> None:
+        self._tr_selected_marker_beat = None
         tr = self._active_track()
         if tr is None:
             return
@@ -9696,7 +9753,13 @@ class GessoStudioApp:
                     pass
             mlbl = f"▶ {str(mk.get('label', 'Sec'))}"
             pill_w = max(34.0, min(110.0, len(mlbl) * 5.8 + 8.0))
-            sc.rounded_rect(mx, ruler_top + 1.5, pill_w, 15.0, corner_radius=3.0, fill=C.from_hex(col_hex))
+            is_sel_mk = self._tr_selected_marker_beat is not None and abs(self._tr_selected_marker_beat - mb) <= 0.05
+            sc.rounded_rect(
+                mx, ruler_top + 1.5, pill_w, 15.0, corner_radius=3.0,
+                fill=C.from_hex(col_hex),
+                border_width=1.6 if is_sel_mk else 0.0,
+                border_color=C.from_hex(0xF8FAFC) if is_sel_mk else C(0, 0, 0, 0),
+            )
             sc.text(
                 mx + 4.0, ruler_top + 3.0,
                 self._trunc(mlbl, pill_w - 6.0, 8.8, bold=True),
@@ -10040,11 +10103,43 @@ class GessoStudioApp:
             sc.pop_clip()
         sc.hit_region("track_hscroll", grid_x, hs_y, grid_w, TR_HSCROLL_H, capture_drag=True, capture_wheel=True, cursor="pointer")
 
-        # Bottom Selected Lane Editor + Active Take Bar (`WRK-026`)
+        # Bottom Selected Marker or Lane Editor + Active Take Bar (`WRK-026` + `WRK-047`)
         bar_y = ty + th + 6.0
         sc.rounded_rect(tx, bar_y, tw, 32.0, corner_radius=6, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B))
         sel_lane_obj = next((ln for ln in lanes if str(ln.get("lane_id")) == self._tr_selected_lane_id), None)
+        sel_marker_obj = (
+            next((m for m in tr_markers if abs(float(m.get("beat", -999)) - self._tr_selected_marker_beat) <= 0.05), None)
+            if (self._tr_selected_marker_beat is not None and track.is_editable)
+            else None
+        )
         lx_b = tx + 8.0
+        if sel_marker_obj is not None:
+            mk_b = float(sel_marker_obj.get("beat", 0.0))
+            mk_bar = int(round(mk_b / max(1.0, beats_per_bar(base_ts)))) + 1
+            sc.text(lx_b, bar_y + 9.0, f"▶ Marker B{mk_bar}", font_size=9.5, mono=True, bold=True, color=C.from_hex(0xFBBF24))
+            lx_b += 78.0
+            mk_in_w = 160.0 if not compact else 128.0
+            nb.text_input("tr_marker_label_in", "", value=str(sel_marker_obj.get("label", "")), placeholder="Section name + Enter", rect=(lx_b, bar_y + 3.0, mk_in_w, 26.0))
+            lx_b += mk_in_w + 8.0
+            cur_mk_c = str(sel_marker_obj.get("color") or "#F59E0B").upper()
+            mk_col_opts = [
+                ("#F59E0B", "Amber"),
+                ("#10B981", "Emerald"),
+                ("#38BDF8", "Sky"),
+                ("#EC4899", "Pink"),
+                ("#A855F7", "Violet"),
+                ("#F97316", "Orange"),
+            ]
+            if not any(k == cur_mk_c for k, _ in mk_col_opts):
+                cur_mk_c = "#F59E0B"
+            nb.dropdown("tr_marker_color_sel", "", mk_col_opts, value=cur_mk_c, rect=(lx_b, bar_y + 3.0, 88.0, 26.0))
+            lx_b += 94.0
+            nb.button("btn_tr_marker_del", "× Del", accent=C.from_hex(0xDC2626), rect=(lx_b, bar_y + 3.0, 50.0, 26.0))
+            lx_b += 54.0
+            nb.button("btn_tr_marker_done", "✓ Done", accent=C.from_hex(0x334155), rect=(lx_b, bar_y + 3.0, 58.0, 26.0))
+            lx_b += 64.0
+            sc.text(lx_b, bar_y + 9.0, "Type name + Enter", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
+            return
         if sel_lane_obj is not None and track.is_editable:
             sc.text(lx_b, bar_y + 9.0, "Lane", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
             lx_b += 34.0
@@ -10091,7 +10186,7 @@ class GessoStudioApp:
             if take_rem_w > 20.0:
                 sc.hit_region(f"node:{rn.id}", lx_b, bar_y, take_rem_w, 32.0, capture_drag=False)
         elif take_rem_w > 80.0:
-            tip_txt = self._trunc("Click green + in DAG to add Take or nested Track · Drag lane headers to reorder", take_rem_w + 90.0, 10.0, mono=True)
+            tip_txt = self._trunc("Right-click ruler: add/remove Marker · Click Marker pill to rename · Green + in DAG adds clips", take_rem_w + 90.0, 10.0, mono=True)
             sc.text(lx_b, bar_y + 9.0, tip_txt, font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
 
     # --- Mixer Console + Bottom Horizontal FX Rack Helpers & Renderer (`SPEC-017`) ---
