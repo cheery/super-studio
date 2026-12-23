@@ -159,5 +159,18 @@ def test_spec050_pos01_pos03_neg01_studio_mic_record_commit_undo_and_modal(tmp_p
             assert "Live Microphone / Audio Recorder" in blob
             assert "Mock Studio Condenser Mic" in blob
             Path("/tmp/wrk054_mic_modal.png").write_bytes(ui.render_png())
+
+            # BUG-060 regression: NaN samples never poison meter; real click on `btn_mic_rec_toggle` starts recording & shows `Stop & Place`
+            bad_blk = np.array([float("nan"), float("inf"), 0.25, -0.25], dtype=np.float32)
+            mock.push_pcm(bad_blk)
+            time.sleep(0.04)
+            snap_nan = studio.mic.meter_snapshot()
+            assert np.isfinite(snap_nan.peak) and np.isfinite(snap_nan.rms) and np.isfinite(snap_nan.peak_dbfs)
+
+            ui.click(480, 433)
+            assert studio.mic.is_recording is True
+            msgs_rec = studio.notebook.build_update_messages()
+            assert "Stop & Place" in str(msgs_rec)
+            studio.run_command("mic.rec_stop")
     finally:
         studio.close()

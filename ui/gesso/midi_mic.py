@@ -398,6 +398,7 @@ class GessoMidiMicMixin:
         @nb.on_click("btn_mic_rescan")
         def _on_mic_rescan(ctx: Any) -> None:
             self.run_command("mic.devices", ctx=ctx)
+            self._render_studio(ctx)
 
         @nb.on_change("mic_dev_sel")
         def _on_mic_dev_sel(ctx: Any) -> None:
@@ -429,6 +430,7 @@ class GessoMidiMicMixin:
         def _on_mic_monitor_tog(ctx: Any) -> None:
             want = "off" if self.mic.is_monitoring else "on"
             self.run_command(format_command("mic.monitor", want, device=self._mic_device_id), ctx=ctx)
+            self._render_studio(ctx)
 
         @nb.on_click("btn_mic_rec_toggle")
         def _on_mic_rec_toggle(ctx: Any) -> None:
@@ -449,6 +451,7 @@ class GessoMidiMicMixin:
                     ),
                     ctx=ctx,
                 )
+            self._render_studio(ctx)
 
         @nb.on_click("btn_close_midi")
         def _on_close_midi(ctx: Any) -> None:
@@ -485,6 +488,7 @@ class GessoMidiMicMixin:
                     format_command("midi.rec_start", pid, quantize=self._midi_quantize, mode=self._midi_rec_mode),
                     ctx=ctx,
                 )
+            self._render_studio(ctx)
 
     # --- Live MIDI Popover Renderer (`z_layer=10`) ---
 
@@ -496,6 +500,7 @@ class GessoMidiMicMixin:
         my = max(92.0, vh - mh - 96.0)
 
         ov = self.gesso.ScreenCanvas()
+        ctx.screen.hit_region("midi_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
         ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(2, 6, 23, 120))
         ov.rounded_rect(
             mx, my, mw, mh, corner_radius=10.0,
@@ -597,6 +602,7 @@ class GessoMidiMicMixin:
 
         snap = self.mic.meter_snapshot()
         ov = self.gesso.ScreenCanvas()
+        ctx.screen.hit_region("mic_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
         ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(2, 6, 23, 125))
         ov.rounded_rect(
             mx, my, mw, mh, corner_radius=10.0,
@@ -684,9 +690,18 @@ class GessoMidiMicMixin:
             self._trunc(tr_lbl, 250.0, 10.0, mono=True),
             font_size=10.0, mono=True, color=C.from_hex(0xFBBF24 if (tr and not tr.is_editable) else 0xCBD5E1),
         )
+        if snap.last_error:
+            foot_txt = f"⚠ Capture error: {snap.last_error}"
+            foot_col = 0xF87171
+        elif snap.recording:
+            foot_txt = f"● RECORDING · {snap.captured_frames / 48000.0:.1f}s captured ({snap.captured_frames} smp)"
+            foot_col = 0xFCA5A5
+        else:
+            foot_txt = "Saves portable 48 kHz WAV into audio/<sha256>.wav · Full Mixer FX & Undo support"
+            foot_col = 0x64748B
         ov.text(
             mx + 14.0, my + 220.0,
-            "Saves portable 48 kHz WAV into audio/<sha256>.wav · Full Mixer FX & Undo support",
-            font_size=9.2, mono=True, color=C.from_hex(0x64748B),
+            self._trunc(foot_txt, mw - 28.0, 9.2, mono=True),
+            font_size=9.2, mono=True, color=C.from_hex(foot_col),
         )
         ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)

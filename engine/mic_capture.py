@@ -25,13 +25,14 @@ DEFAULT_MIC_BLOCK_FRAMES = 512
 DEFAULT_MIC_LATENCY_MS = 45.0
 
 _ARECORD_CARD_RE = re.compile(r"^card\s+(\d+):\s+([^\[]+)\[([^\]]+)\],\s+device\s+(\d+):\s+([^\[]+)")
+_WPCTL_SOURCE_RE = re.compile(r"^\s*[│|]*\s*(\*?)\s*(\d+)\.\s+(.+?)(?:\s+\[vol:[^\]]+\])?\s*$")
 
 
 @dataclass(frozen=True)
 class AudioInputDevice:
     """One discovered Linux audio capture input device."""
 
-    device_id: str  # "default", "hw:0,1", "mock:0"
+    device_id: str  # "default", "pw:64", "hw:0,1", "mock:0"
     name: str
     backend: str = "pipewire"
 
@@ -45,9 +46,11 @@ class MicMeterSnapshot:
     peak_dbfs: float = -96.0
     clipping: bool = False
     elapsed_sec: float = 0.0
+    captured_frames: int = 0
     monitoring: bool = False
     recording: bool = False
     device_id: str = "default"
+    last_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -65,9 +68,48 @@ class MicCommitResult:
     rms_dbfs: float
 
 
+def _list_pipewire_audio_sources() -> list[AudioInputDevice]:
+    """Parse PipeWire Audio `Sources:` from `wpctl status` (`BUG-060`: avoids ALSA `hw:` busy conflicts)."""
+    if not shutil.which("wpctl"):
+        return []
+    try:
+        out = subprocess.check_output(["wpctl", "status"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+    except Exception:
+        return []
+    in_audio = False
+    in_sources = False
+    found: list[AudioInputDevice] = []
+    for raw_line in out.splitlines():
+        line = raw_line.rstrip()
+        if line.startswith("Audio"):
+            in_audio = True
+            in_sources = False
+            continue
+        if in_audio and line and not line[0].isspace() and not line.startswith("├") and not line.startswith("└") and not line.startswith("│"):
+            # Reached Video / Settings section
+            break
+        if in_audio and "Sources:" in line:
+            in_sources = True
+            continue
+        if in_sources and ("Filters:" in line or "Streams:" in line or "Sinks:" in line or "Devices:" in line):
+            in_sources = False
+            continue
+        if in_sources:
+            m = _WPCTL_SOURCE_RE.match(line)
+            if m:
+                is_def, node_id, desc = m.groups()
+                clean = desc.strip()
+                if not clean:
+                    continue
+                tag = " (Default)" if is_def == "*" else ""
+                found.append(AudioInputDevice(device_id=f"pw:{node_id}", name=f"{clean}{tag}", backend="pipewire"))
+    return found
+
+
 def list_audio_inputs() -> list[AudioInputDevice]:
-    """List default PipeWire/ALSA mic plus discovered hardware ALSA capture devices via `arecord -l`."""
-    primary_bk = "pipewire" if shutil.which("pw-record") else "alsa"
+    """List default PipeWire/ALSA mic plus discovered capture sources (PipeWire `wpctl` primary, `arecord -l` fallback)."""
+    has_pw = shutil.which("pw-record") is not None
+    primary_bk = "pipewire" if has_pw else "alsa"
     devices: list[AudioInputDevice] = [
         AudioInputDevice(
             device_id="default",
@@ -75,6 +117,10 @@ def list_audio_inputs() -> list[AudioInputDevice]:
             backend=primary_bk,
         )
     ]
+    pw_sources = _list_pipewire_audio_sources() if has_pw else []
+    if pw_sources:
+        devices.extend(pw_sources)
+        return devices
     if shutil.which("arecord"):
         try:
             out = subprocess.check_output(["arecord", "-l"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
@@ -92,29 +138,36 @@ def list_audio_inputs() -> list[AudioInputDevice]:
 
 
 class PipeWireAlsaInputBackend:
-    """Streaming float32 48 kHz mono capture via `pw-record` (primary) or `arecord` (ALSA fallback)."""
+    """Streaming raw float32 48 kHz mono capture via `pw-record --raw` (primary) or `arecord` (ALSA fallback)."""
 
     def __init__(self, *, sample_rate: int = DEFAULT_MIC_SAMPLE_RATE, channels: int = 1) -> None:
         self.sample_rate = int(sample_rate)
         self.channels = max(1, min(2, int(channels)))
         self._proc: subprocess.Popen[bytes] | None = None
         self._fmt: str = "f32"
+        self.last_error: str = ""
 
     def list_devices(self) -> list[AudioInputDevice]:
         return list_audio_inputs()
 
     def open(self, device_id: str = "default") -> None:
         self.close()
+        self.last_error = ""
         dev = (device_id or "default").strip() or "default"
-        use_pw = dev == "default" and shutil.which("pw-record") is not None
+        has_pw = shutil.which("pw-record") is not None
+        use_pw = has_pw and (dev == "default" or dev.startswith("pw:"))
         if use_pw:
             cmd = [
                 "pw-record",
+                "--raw",
+                "--latency=20ms",
                 "--format=f32",
                 f"--rate={self.sample_rate}",
                 f"--channels={self.channels}",
-                "-",
             ]
+            if dev.startswith("pw:"):
+                cmd.append(f"--target={dev[3:]}")
+            cmd.append("-")
             self._fmt = "f32"
         elif shutil.which("arecord"):
             cmd = [
@@ -139,7 +192,7 @@ class PipeWireAlsaInputBackend:
         self._proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             bufsize=0,
         )
 
@@ -151,6 +204,12 @@ class PipeWireAlsaInputBackend:
         n_bytes = int(frames) * self.channels * bytes_per_sample
         raw = proc.stdout.read(n_bytes)
         if not raw:
+            if proc.poll() is not None and not self.last_error:
+                try:
+                    err_s = (proc.stderr.read() if proc.stderr is not None else b"").decode("utf-8", "replace").strip()
+                except Exception:
+                    err_s = ""
+                self.last_error = err_s or f"Capture process exited (rc={proc.returncode})"
             return None
         usable = (len(raw) // (self.channels * bytes_per_sample)) * (self.channels * bytes_per_sample)
         if usable <= 0:
@@ -175,11 +234,12 @@ class PipeWireAlsaInputBackend:
                     proc.kill()
                 except Exception:
                     pass
-            try:
-                if proc.stdout is not None:
-                    proc.stdout.close()
-            except Exception:
-                pass
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    if pipe is not None:
+                        pipe.close()
+                except Exception:
+                    pass
 
 
 class MockAudioInputBackend:
@@ -300,6 +360,8 @@ class LiveMicRecorder:
         self._peak: float = 0.0
         self._rms: float = 0.0
         self._clipping: bool = False
+        self._captured_frames: int = 0
+        self._last_error: str = ""
         self._closed: bool = False
 
     def list_devices(self) -> list[AudioInputDevice]:
@@ -320,19 +382,22 @@ class LiveMicRecorder:
 
     def meter_snapshot(self) -> MicMeterSnapshot:
         with self._lock:
-            pk = float(self._peak)
-            rms = float(self._rms)
+            pk = float(self._peak) if math.isfinite(self._peak) else 0.0
+            rms = float(self._rms) if math.isfinite(self._rms) else 0.0
             dbfs = round(20.0 * math.log10(max(pk, 1e-5)), 1)
             elapsed = (time.monotonic() - self._rec_start_mono) if self._recording else 0.0
+            err = self._last_error or str(getattr(self._backend, "last_error", "") or "")
             return MicMeterSnapshot(
                 peak=pk,
                 rms=rms,
                 peak_dbfs=dbfs,
                 clipping=bool(self._clipping),
                 elapsed_sec=max(0.0, elapsed),
+                captured_frames=int(self._captured_frames),
                 monitoring=self._monitoring,
                 recording=self._recording,
                 device_id=self._device_id,
+                last_error=err,
             )
 
     def _ensure_stream(self, device_id: str) -> None:
@@ -379,6 +444,8 @@ class LiveMicRecorder:
             return
         with self._lock:
             self._chunks.clear()
+            self._captured_frames = 0
+            self._last_error = ""
             self._latency_ms = max(0.0, min(500.0, float(latency_ms)))
             self._rec_start_mono = time.monotonic()
             self._recording = True
@@ -432,15 +499,24 @@ class LiveMicRecorder:
                 continue
             if blk.size == 0:
                 continue
+            if not np.all(np.isfinite(blk)):
+                blk = np.nan_to_num(blk, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
             pk = float(np.max(np.abs(blk)))
             rms = float(np.sqrt(np.mean(blk * blk) + 1e-12))
+            if not math.isfinite(pk):
+                pk = 0.0
+            if not math.isfinite(rms):
+                rms = 0.0
             with self._lock:
                 # Smooth release decay on peak meter so UI reads cleanly at 30 Hz
-                self._peak = max(pk, self._peak * 0.82)
-                self._rms = 0.35 * rms + 0.65 * self._rms
+                prev_pk = self._peak if math.isfinite(self._peak) else 0.0
+                prev_rms = self._rms if math.isfinite(self._rms) else 0.0
+                self._peak = max(pk, prev_pk * 0.82)
+                self._rms = 0.35 * rms + 0.65 * prev_rms
                 self._clipping = pk >= 0.98 or self._peak >= 0.98
                 if self._recording:
                     self._chunks.append(blk.copy())
+                    self._captured_frames += int(blk.shape[0])
 
     def close(self) -> None:
         self._closed = True

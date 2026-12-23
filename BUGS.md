@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-060: Live Mic Recording (`● Record Mic Take`) Produces `NaN` Meter / 0 Frames on PipeWire Desktops (`pw-record` Missing `--raw`, Exclusive ALSA `hw:` Devices & Missing Modal Backdrop)
+- **Status:** fixed (2026-12-23)
+- **Symptom:** Clicking `● Record Mic Take` in the `◉ Mic` modal appeared to do nothing on a real PipeWire desktop: `pw-record` without `--raw` wrote a 44-byte RIFF/WAVE header (`0xFFFFFFFF` = IEEE-754 `NaN` float32) poisoning the VU meter (`rms=nan`), selecting hardware ALSA `hw:0,*` devices failed silently (`Device or resource busy`, 0 frames captured), and the Mic/MIDI modals lacked a full-screen `layer=10` backdrop hit region and visible backend error status.
+- **Root cause:** (1) `PipeWireAlsaInputBackend.open()` in `engine/mic_capture.py` omitted `--raw` when spawning `pw-record`, causing a 44-byte WAV header whose `0xFFFFFFFF` size word parsed as IEEE-754 `NaN` float32 and poisoned `self._peak`/`self._rms` permanently; (2) `list_audio_inputs()` listed exclusive ALSA `hw:0,*` devices on PipeWire desktops instead of PipeWire `wpctl status` audio sources (`pw:<id>` via `--target=`); (3) `PipeWireAlsaInputBackend` discarded `stderr` on failure and `_render_mic_modal()` / `_render_midi_modal()` omitted `layer=10` backdrop hit regions, `Escape` handling, and explicit redraws on `btn_mic_rec_toggle`. Fixed all four across `engine/mic_capture.py`, `ui/gesso/midi_mic.py`, `ui/gesso/handlers_input.py`, and `ui/gesso_app.py`.
+- **Verification:** Verified directly on live PipeWire hardware (`default` `-20.2 dBFS`, `pw:64` Digital Microphone `-14.5 dBFS`, 0 `NaN` samples, `> 15k` frames in `0.45 s`), added `BUG-060` NaN-sanitization + `ui.click` `btn_mic_rec_toggle` regression assertions in `tests/test_wrk054_live_mic_recording.py`, ran `pytest -q tests/test_wrk054_live_mic_recording.py tests/test_wrk029_live_midi_input.py`, and confirmed `tools/gate.py` 7/7 + `--self-test` green.
+
 ### BUG-059: Topbar Key Selector (`top_key_sel`) and `key "..."` Fail With `ImmutableNodeError` After `Detect Key` (`key.detect`) Because `handlers_editors.py` Invoked Nonexistent `tag.bind`
 - **Status:** fixed (2026-12-23)
 - **Symptom:** After running `Detect Key` (`key.detect`, which binds `#project.key` to a derived immutable `text` node), selecting a new key in the Topbar dropdown (`top_key_sel`) or running `key "<new key>"` failed with `Derived node '...' is immutable; call thaw(...) to create an editable copy`.

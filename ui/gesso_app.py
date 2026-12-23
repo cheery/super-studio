@@ -526,7 +526,19 @@ class GessoStudioApp(
                 self.status_message = res.summary
             else:
                 self.status_message = "Saved"
-            if res.verb not in ("transport.play", "transport.stop"):
+            if res.verb not in (
+                "transport.play",
+                "transport.stop",
+                "mic.devices",
+                "mic.monitor",
+                "mic.rec_start",
+                "midi.ports",
+                "midi.connect",
+                "midi.rec_start",
+                "midi.note_on",
+                "midi.note_off",
+                "midi.cc",
+            ):
                 is_wasm_voice_update = False
                 if res.verb == "voice.update" and isinstance(res.data, Mapping):
                     nd = res.data.get("node")

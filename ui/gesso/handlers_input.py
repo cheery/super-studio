@@ -1489,6 +1489,10 @@ class GessoInputHandlersMixin:
                     self.show_projects_modal = False
                 elif self.show_export_modal:
                     self.show_export_modal = False
+                elif self.show_midi_modal:
+                    self.show_midi_modal = False
+                elif self.show_mic_modal:
+                    self.show_mic_modal = False
                 elif self.show_song_info:
                     self._flush_song_info_drafts(ctx=ctx, toast=False)
                     self.show_song_info = False
@@ -1509,6 +1513,8 @@ class GessoInputHandlersMixin:
                     or self.show_voice_designer
                     or self.show_projects_modal
                     or self.show_export_modal
+                    or self.show_midi_modal
+                    or self.show_mic_modal
                     or self.show_song_info
                     or self.show_help
                 ):
