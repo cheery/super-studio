@@ -1,0 +1,100 @@
+# @id: gestate_epiano_v1
+# @name: Gestate Electric Piano (Rhodes FM, 8-Voice)
+# @style: keyboard_synth
+# @tail_sec: 1.6
+# Eight-voice 4-operator FM Electric Piano (Rhodes / Tine) adapted from Gestate's `fmpoly.ges`,
+# enhanced with velocity-sensitive tine chime, warm body FM, classic Rhodes tremolo, and hall reverb.
+
+Key := Key Int Int
+
+voices keys 8 tineVoice : Sig Float
+
+# ── User Knobs (distinct Chan Float prevents CSE merge) ──────────────────
+tineChan : Chan Float
+tineChan = chan
+tineAmt : Sig Float
+tineAmt = 0.55 ::: mkSig (wait tineChan)
+
+warmthChan : Chan Float
+warmthChan = chan
+warmth : Sig Float
+warmth = 0.50 ::: mkSig (wait warmthChan)
+
+tremoloChan : Chan Float
+tremoloChan = chan
+tremolo : Sig Float
+tremolo = 0.25 ::: mkSig (wait tremoloChan)
+
+reverbMixChan : Chan Float
+reverbMixChan = chan
+reverbMix : Sig Float
+reverbMix = 0.28 ::: mkSig (wait reverbMixChan)
+
+# ── FM Electric Piano Patch (Body 1:1 + Tine 14x) ────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+piano : Patch
+piano = Patch (Quad 1.0 1.0 1.0 14.0)
+              (modulates 2 1 0.78 (modulates 2 2 0.06
+                  (modulates 4 3 0.40 noWiring)))
+              (Quad 0.90 0.0 0.28 0.0)
+
+bodyEnv : Adsr
+bodyEnv = Adsr 0.003 2.6 0.32 0.48
+
+bodyModEnv : Adsr
+bodyModEnv = Adsr 0.002 0.85 0.06 0.24
+
+tineEnv : Adsr
+tineEnv = Adsr 0.001 0.34 0.0 0.12
+
+tineModEnv : Adsr
+tineModEnv = Adsr 0.001 0.14 0.0 0.08
+
+tineHz : Key -> Float
+tineHz q = case q of
+    Key k v -> keyHz k
+
+velOfKey : Key -> Float
+velOfKey q = case q of
+    Key k v -> toFloat v / 127.0 * 0.50
+
+velScale : Key -> Float
+velScale q = case q of
+    Key k v -> 0.45 + 0.65 * (toFloat v / 127.0)
+
+# Dynamic 4-operator levels modulated by `warmth` (body FM), `tineAmt` (bell attack), & key velocity
+voiceLevels : Sig Gate -> Sig Key -> Sig Quad
+voiceLevels g s =
+    let b1 = adsr bodyEnv g
+        b2 = zip (e w => e * (0.40 + 1.05 * unit w)) (adsr bodyModEnv g) warmth
+        t1 = zip (e a => e * (0.12 + 1.35 * unit a)) (zip (e vs => e * vs) (adsr tineEnv g) (map velScale s)) tineAmt
+        t2 = zip (e a => e * (0.18 + 1.20 * unit a)) (adsr tineModEnv g) tineAmt
+    in zip (q1 q2 => case q1 of
+        Both x y -> case q2 of
+            Both z w -> Quad x y z w)
+        (zip Both b1 b2) (zip Both t1 t2)
+
+tineVoice : Sig Gate -> Sig Key -> Sig Float
+tineVoice g s = fm piano (map tineHz s) (voiceLevels g s) * map velOfKey s
+
+# ── Warm Rhodes Stage Chain: Lowpass + Classic 4.6 Hz Tremolo + Hall ─────
+rawDry : Sig Float
+rawDry = dcBlock (lowpassSvf 5400.0 0.12 (gain 0.34 keys))
+
+lfo : Sig Float
+lfo = sine 4.6
+
+# Apply smooth sinusoidal tremolo scaled by `tremolo` knob
+modulated : Sig Float
+modulated = zip (x m => x * m) rawDry (zip (tr l => 1.0 - 0.38 * unit tr * (0.5 + 0.5 * l)) tremolo lfo)
+
+wetHall : Sig Float
+wetHall = reverb 0.62 0.055 modulated
+
+mixPair : Sig (Both Float Float)
+mixPair = zip Both modulated reverbMix
+
+sound : Sig Float
+sound = brickwall 0.92 (zip (dm w => case dm of Both d m -> d + (0.65 * unit m) * w) mixPair wetHall)

@@ -1,0 +1,99 @@
+# @id: gestate_stereopad_v1
+# @name: Gestate Lush Stereo Pad (6-Voice)
+# @style: keyboard_synth
+# @tail_sec: 2.2
+# Six-voice lush stereo pad adapted from Gestate's `stereopad.ges`, with key-tracked stereo
+# field spread, slow-beating detuned triangle pairs, resonant SVF filter bloom, and space hall.
+
+Key := Key Int Int
+
+voices pad 6 padVoice : Sig Stereo
+
+# ── User Knobs (distinct Chan Float prevents CSE merge) ──────────────────
+brightnessChan : Chan Float
+brightnessChan = chan
+brightness : Sig Float
+brightness = 0.52 ::: mkSig (wait brightnessChan)
+
+detuneChan : Chan Float
+detuneChan = chan
+detuneAmt : Sig Float
+detuneAmt = 0.45 ::: mkSig (wait detuneChan)
+
+spreadChan : Chan Float
+spreadChan = chan
+spreadAmt : Sig Float
+spreadAmt = 0.62 ::: mkSig (wait spreadChan)
+
+reverbMixChan : Chan Float
+reverbMixChan = chan
+reverbMix : Sig Float
+reverbMix = 0.38 ::: mkSig (wait reverbMixChan)
+
+# ── Envelopes & Pitch Helpers ────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+padEnv : Adsr
+padEnv = Adsr 0.24 1.1 0.68 0.95
+
+filtEnv : Adsr
+filtEnv = Adsr 0.55 1.4 0.38 0.85
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> keyHz k
+
+levelOf : Key -> Float
+levelOf q = case q of
+    Key k v -> toFloat v / 127.0 * 0.38
+
+panOfKey : Key -> Float
+panOfKey q = case q of
+    Key k v -> clamp (negate 0.85) 0.85 (toFloat (k - 60) / 36.0)
+
+oscillators : Sig Float -> Sig Float
+oscillators hz =
+    0.5 * triangle (zip (h d => centsHz (negate (2.0 + 16.0 * unit d)) h) hz detuneAmt)
+  + 0.5 * triangle (zip (h d => centsHz (2.0 + 16.0 * unit d) h) hz detuneAmt)
+
+cutoff : Sig Gate -> Sig Float
+cutoff g =
+    zip (b e => clamp 80.0 nyquist (180.0 + (700.0 + 4800.0 * unit b * unit b) * (0.22 + 0.78 * e)))
+        brightness (adsr filtEnv g)
+
+placeWith : Float -> Float -> Float -> Stereo
+placeWith v c sp =
+    panOf (clamp (negate 1.0) 1.0 (c - (0.075 + 0.40 * unit sp))) v
+  + panOf (clamp (negate 1.0) 1.0 (c + (0.075 + 0.40 * unit sp))) v
+
+place : Sig Float -> Sig Float -> Sig Stereo
+place x p =
+    zip (vp sp => case vp of Both v c -> placeWith v c sp) (zip Both x p) spreadAmt
+
+padVoice : Sig Gate -> Sig Key -> Sig Stereo
+padVoice g s =
+    place (lowpassSvf (cutoff g) 0.32 (oscillators (!hzOf s))
+           * adsr padEnv g * !levelOf s) (!panOfKey s)
+
+# ── Stereo Mix + Lush Hall Reverb ────────────────────────────────────────
+dryL : Sig Float
+dryL = dcBlock (gain 0.72 (map (st => case st of Stereo l r -> l) pad))
+
+dryR : Sig Float
+dryR = dcBlock (gain 0.72 (map (st => case st of Stereo l r -> r) pad))
+
+wetL : Sig Float
+wetL = reverb 0.74 0.06 dryL
+
+wetR : Sig Float
+wetR = reverb 0.76 0.068 dryR
+
+outL : Sig Float
+outL = brickwall 0.92 (zip (dm w => case dm of Both d m -> d + (0.75 * unit m) * w) (zip Both dryL reverbMix) wetL)
+
+outR : Sig Float
+outR = brickwall 0.92 (zip (dm w => case dm of Both d m -> d + (0.75 * unit m) * w) (zip Both dryR reverbMix) wetR)
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

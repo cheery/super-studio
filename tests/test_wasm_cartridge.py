@@ -325,3 +325,59 @@ def test_gesso_voice_editor_wasm_cartridge_picker_knobs_and_screenshot(tmp_path:
             assert app.run_command(f"voice.update {vid} model=gestate_drums_v1").ok
             ui.apply(app.notebook.build_update_messages())
             (snap_dir / "wasm_drumkit_editor.png").write_bytes(ui.render_png())
+
+
+def test_polyphonic_midi_playable_epiano_and_stereopad_cartridges(tmp_path: Path) -> None:
+    """Verify Gestate Electric Piano & Lush Stereo Pad cartridges render cleanly & sustain in live MIDI preview."""
+    from engine.wasm_audition import WasmLiveAuditionCache
+
+    carts = {c.id: c for c in discover_cartridges()}
+    for cid, expected_ch in (("gestate_epiano_v1", 1), ("gestate_stereopad_v1", 2)):
+        assert cid in carts, f"Missing cartridge {cid}"
+        c = carts[cid]
+        assert c.channels == expected_ch
+        assert c.polyphony_mode == "voice_bank"
+        assert len(c.knobs) == 4
+        assert len(c.presets) == 5
+        zpath = WASM_LIB_DIR / f"{cid}.sswasm.zip"
+        assert zpath.is_file()
+        imported = import_sswasm_archive(zpath, dest_root=tmp_path / f"imp_{cid}")
+        assert imported.wasm_sha256 == c.wasm_sha256
+
+    g = ProvenanceGraph()
+    store = AudioBlobStore(tmp_path / "blobs")
+    eng = WasmSynthEngine(persistent=True)
+    cache = WasmLiveAuditionCache()
+    try:
+        runner = StudioRunner(store, engines={"wasm_synth": eng})
+        g.create_node("song_map", {"bpm": 90.0, "key": "F major", "time_sig": "4/4"})
+        chord_notes = [
+            {"start_beat": 0.0, "dur_beats": 3.5, "pitch": p, "velocity": 92}
+            for p in (53, 57, 60, 64, 69)
+        ]
+        ph = g.create_node("phrase", {"name": "Fmaj9 Chord", "length_bars": 1.0, "notes": chord_notes})
+
+        for cid in ("gestate_epiano_v1", "gestate_stereopad_v1"):
+            v = g.create_node(
+                "voice",
+                {"name": cid, "role": "instrument", "engine_id": "wasm_synth", "model_ref": cid, "default_params": {}},
+            )
+            ex = runner.render_realization(g, ph.id, v.id, seed=42)
+            arr, _sr = store.get_audio(ex.node.payload["audio_sha256"])
+            assert ex.node.payload["metrics"]["wasm_nonfinite_samples"] == 0
+            peak = float(np.max(np.abs(arr)))
+            assert 0.15 < peak < 0.96, f"{cid} chord peak out of clean range: {peak}"
+
+            got = cache.get_note_sample(
+                {"engine_id": "wasm_synth", "model_ref": cid, "params": {"knobs": dict(carts[cid].presets[0].knobs)}},
+                60,
+                sync_if_missing=True,
+            )
+            assert got is not None
+            pcm, is_perc = got
+            assert not is_perc
+            assert pcm.shape[0] >= int(1.5 * 48000)
+            assert 0.15 < float(np.max(np.abs(pcm))) < 0.95
+    finally:
+        cache.close()
+        eng.close()

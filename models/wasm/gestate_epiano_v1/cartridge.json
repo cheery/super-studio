@@ -1,0 +1,220 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_epiano_v1",
+  "name": "Gestate Electric Piano (Rhodes FM, 8-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 1.6,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "779a5f71349530cafddc20cdb6127313d629025c5677aa274680b32abc4e6097",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 188040,
+    "slot_count": 36,
+    "slot_types": [
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 5,
+      "id": "tine_amt",
+      "label": "Tine Amt",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "warmth",
+      "label": "Warmth",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 34,
+      "id": "tremolo",
+      "label": "Tremolo",
+      "default": 0.25,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 35,
+      "id": "reverb_mix",
+      "label": "Reverb Mix",
+      "default": 0.28,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "keys": [
+        [
+          0,
+          1,
+          2,
+          3
+        ],
+        [
+          6,
+          7,
+          8,
+          9
+        ],
+        [
+          10,
+          11,
+          12,
+          13
+        ],
+        [
+          14,
+          15,
+          16,
+          17
+        ],
+        [
+          18,
+          19,
+          20,
+          21
+        ],
+        [
+          22,
+          23,
+          24,
+          25
+        ],
+        [
+          26,
+          27,
+          28,
+          29
+        ],
+        [
+          30,
+          31,
+          32,
+          33
+        ]
+      ]
+    }
+  },
+  "presets": [
+    {
+      "id": "classic_rhodes",
+      "name": "Classic Rhodes",
+      "description": "Warm harmonic body with balanced metallic tine & subtle tremolo",
+      "knobs": {
+        "tine_amt": 0.55,
+        "warmth": 0.5,
+        "tremolo": 0.25,
+        "reverb_mix": 0.28
+      }
+    },
+    {
+      "id": "velvet_ballad",
+      "name": "Velvet Ballad",
+      "description": "Soft intimate ballad keys with mellow low-mid warmth & lush hall",
+      "knobs": {
+        "tine_amt": 0.28,
+        "warmth": 0.42,
+        "tremolo": 0.18,
+        "reverb_mix": 0.48
+      }
+    },
+    {
+      "id": "crystal_dx_bell",
+      "name": "Crystal DX Bell",
+      "description": "Sparkling glassy 80s FM bell tine with spacious reverb",
+      "knobs": {
+        "tine_amt": 0.92,
+        "warmth": 0.65,
+        "tremolo": 0.12,
+        "reverb_mix": 0.44
+      }
+    },
+    {
+      "id": "soul_suitcase",
+      "name": "Soul Suitcase",
+      "description": "Expressive suitcase Rhodes with rich bark & classic 4.6 Hz tremolo",
+      "knobs": {
+        "tine_amt": 0.62,
+        "warmth": 0.78,
+        "tremolo": 0.68,
+        "reverb_mix": 0.24
+      }
+    },
+    {
+      "id": "dry_studio_tine",
+      "name": "Dry Studio Tine",
+      "description": "Clean close-mic electric piano ready for custom Mixer FX",
+      "knobs": {
+        "tine_amt": 0.52,
+        "warmth": 0.48,
+        "tremolo": 0.0,
+        "reverb_mix": 0.0
+      }
+    }
+  ]
+}

@@ -235,9 +235,9 @@ class WasmLiveAuditionCache:
                 self._engine = WasmSynthEngine(persistent=True)
             cart = resolve_cartridge(cartridge_id)
             perc = _is_percussive_cartridge(cart)
-            # Keep single-note renders snappy (~70-120 ms) while preserving natural shimmer/sustain
-            tail_s = 0.95 if perc else 0.45
-            dur_beats = 0.5 if perc else 1.5
+            # Keep single-note renders snappy (~90-180 ms) while preserving natural shimmer/sustain
+            tail_s = 0.95 if perc else 0.65
+            dur_beats = 0.5 if perc else 3.0
             len_bars = 0.5 if perc else 1.0
             req_params = dict(params)
             req_params["cartridge"] = cartridge_id
@@ -260,6 +260,11 @@ class WasmLiveAuditionCache:
             )
             res = self._engine.render(req)
             arr = ensure_stereo_f32(res.audio)
+            # Gentle makeup gain for polyphonic-headroom synths (up to +6 dB, target 0.38 peak)
+            # so single-note MIDI preview feels responsive while keeping chord headroom clean.
+            peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+            if 1e-4 < peak < 0.35:
+                arr = np.ascontiguousarray(arr * min(2.0, 0.38 / peak), dtype=np.float32)
             return _trim_silence_tail(arr, self.sample_rate, min_sec=0.25)
         except Exception:
             return None
