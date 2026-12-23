@@ -1372,6 +1372,87 @@ class ProvenanceGraph:
         self._nodes[node_id] = updated
         return updated
 
+    def rewire_derivation_input(
+        self,
+        node_id: str,
+        input_key: str,
+        new_input_ids: Sequence[str],
+        *,
+        new_command: str | None = None,
+        new_params: Mapping[str, Any] | None = None,
+        record_undo: bool = True,
+    ) -> Node:
+        """Rewire one derivation input slot in-place (e.g. `take.set_voice` — `SPEC-043`).
+
+        Preserves `node_id` and all downstream wiring, validates acyclicity and input existence,
+        clears `invocation_hash` so `is_stale(node_id)` turns `True` until recomputed, and refreshes
+        the node's auto-generated name/label when not explicitly customized by the user.
+        """
+        existing = self.get(node_id)
+        if not isinstance(existing.origin, Derivation):
+            raise ValueError(f"Node `{node_id}` is not a derived node and cannot rewire inputs")
+        key = str(input_key or "").strip()
+        if not key:
+            raise ValueError("`input_key` must be non-empty")
+        ids_tuple = tuple(str(x).strip() for x in new_input_ids if str(x).strip())
+        if not ids_tuple:
+            raise ValueError(f"Rewiring `{key}` requires at least one target node id")
+        for uid in ids_tuple:
+            if uid not in self._nodes:
+                raise MissingNodeError(f"Input slot `{key}` references missing node `{uid}`")
+
+        new_inputs = dict(existing.origin.inputs)
+        new_inputs[key] = ids_tuple
+        norm_inputs = normalize_inputs(new_inputs)
+        all_up = [uid for ids in norm_inputs.values() for uid in ids]
+        self._assert_no_cycle(node_id, all_up)
+        self._validate_vocal_lyrics_contract(existing.kind, norm_inputs)
+
+        eff_cmd = str(new_command).strip() if new_command else existing.origin.command
+        eff_params = (
+            normalize_json_value(dict(new_params))
+            if new_params is not None
+            else deepcopy(existing.origin.params)
+        )
+        old_auto = self._compute_derived_auto_label(existing)
+
+        rewired = Node(
+            id=existing.id,
+            kind=existing.kind,
+            payload=deepcopy(existing.payload),
+            content_hash=existing.content_hash,
+            origin=Derivation(
+                command=eff_cmd,
+                inputs=norm_inputs,
+                output_key=existing.origin.output_key,
+                params=eff_params,
+                recipe_hash="",
+                invocation_hash="",
+            ),
+            name=existing.name,
+            label=existing.label,
+            metadata=deepcopy(existing.metadata),
+        )
+        new_auto = self._compute_derived_auto_label(rewired)
+        if new_auto and (not existing.name or (old_auto and existing.name == old_auto)):
+            rewired = Node(
+                id=rewired.id,
+                kind=rewired.kind,
+                payload=rewired.payload,
+                content_hash=rewired.content_hash,
+                origin=rewired.origin,
+                name=new_auto if existing.name else "",
+                label=new_auto,
+                metadata=rewired.metadata,
+            )
+
+        if record_undo:
+            self._push_undo()
+        else:
+            self._invalidate_caches()
+        self._nodes[node_id] = rewired
+        return rewired
+
     # ------------------------------------------------------------------
     # Thaw (editable copy with detachable ThawOrigin)
     # ------------------------------------------------------------------

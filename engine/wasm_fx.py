@@ -29,9 +29,11 @@ import numpy as np
 from .audio_io import ensure_stereo_f32, resample_linear
 from .wasm_cartridge import (
     CartridgeKnob,
+    CartridgePreset,
     MAX_STATE_BYTES,
     UnsafeWasmImportError,
     WasmCartridgeError,
+    parse_cartridge_presets,
     validate_wasm_imports,
 )
 
@@ -74,10 +76,18 @@ class WasmFxCartridge:
     slot_types: tuple[str, ...]
     imports: tuple[str, ...]
     knobs: tuple[CartridgeKnob, ...] = ()
+    presets: tuple[CartridgePreset, ...] = ()
     source_path: Path | None = None
 
     def default_knob_values(self) -> dict[str, float]:
         return {k.id: float(k.default) for k in self.knobs}
+
+    def resolve_preset(self, preset_id: str) -> CartridgePreset | None:
+        key = str(preset_id or "").strip().lower()
+        for p in self.presets:
+            if p.id.lower() == key or p.label.lower() == key:
+                return p
+        return None
 
     def resolve_knobs(self, overrides: Mapping[str, Any] | None = None) -> dict[str, float]:
         out = self.default_knob_values()
@@ -115,6 +125,7 @@ class WasmFxCartridge:
             "wasm_sha256": self.wasm_sha256,
             "manifest_sha256": self.manifest_sha256,
             "knobs": [k.to_dict() for k in self.knobs],
+            "presets": [p.to_dict() for p in self.presets],
             "has_source": self.source_path is not None and self.source_path.is_file(),
         }
 
@@ -258,6 +269,7 @@ def load_fx_cartridge(path: Path | str) -> WasmFxCartridge:
         slot_types=slot_types,
         imports=actual_imports,
         knobs=tuple(knobs),
+        presets=parse_cartridge_presets(data.get("presets"), knobs),
         source_path=src_cand if src_cand.is_file() else None,
     )
 

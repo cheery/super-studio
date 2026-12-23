@@ -689,6 +689,17 @@ class CmdPhraseVoiceScoreMixin:
                 dp["expression_strength"] = max(0.0, min(2.0, round(float(kw["expression"]), 3)))
             if kw.get("reset_knobs", "").strip().lower() in ("1", "true", "yes"):
                 dp.pop("knobs", None)
+            if "preset" in kw and str(kw["preset"]).strip():
+                preset_key = str(kw["preset"]).strip()
+                cart_id = str(vp.get("model_ref") or dp.get("cartridge_id") or "").strip()
+                cart_obj = resolve_cartridge(cart_id)
+                p_obj = cart_obj.resolve_preset(preset_key)
+                if p_obj is None:
+                    avail = ", ".join(p.id for p in cart_obj.presets) or "(none)"
+                    raise ValueError(f"Unknown preset `{preset_key}` for `{cart_obj.id}` (available: {avail})")
+                knobs_d = cart_obj.default_knob_values()
+                knobs_d.update(p_obj.knobs)
+                dp["knobs"] = knobs_d
             knob_updates: dict[str, float] = {}
             for k_key, k_val in kw.items():
                 if k_key.startswith("knob."):
@@ -732,6 +743,47 @@ class CmdPhraseVoiceScoreMixin:
                 canon_kw[f"knob.{kid}"] = kval
             canon = format_command("voice.update", vid, **canon_kw)
             return f"Updated voice {voice.name or vid}", res, True, canon
+
+        if v == "take.set_voice":
+            if len(args) < 2:
+                raise ValueError("Usage: take.set_voice <take_id> <voice_id> [async=true|false]")
+            tid = self._resolve_node_ref(args[0])
+            vid = self._resolve_node_ref(args[1])
+            take = g.get(tid)
+            if take.kind != "realization" or not take.is_derived or not isinstance(take.origin, Derivation):
+                raise ValueError(f"Expected derived `realization` node, got `{take.kind}` ({tid})")
+            if "voice" not in take.origin.inputs:
+                raise ValueError(f"Realization `{tid}` has no `voice` input slot to rewire")
+            voice = g.get(vid)
+            if voice.kind != "voice":
+                raise ValueError(f"Expected `voice` node, got `{voice.kind}` ({vid})")
+            new_eng = str(voice.payload.get("engine_id") or "guide_synth").strip() or "guide_synth"
+            cur_cmd = str(take.origin.command or "")
+            new_cmd = cur_cmd if cur_cmd == "audio.render.guide_synth" else f"audio.render.{new_eng}"
+            undo_depth_before = len(g._undo_stack)
+            g.rewire_derivation_input(tid, "voice", (vid,), new_command=new_cmd)
+            c._save()
+            if _as_bool(kw.get("async"), False) and "enqueue_nodes" in self.view_hooks:
+                self._call_hook("enqueue_nodes", [tid])
+                res = {"node": g.get(tid).to_dict(), "queued": True, "voice_id": vid}
+                return (
+                    f"Switched voice -> {voice.name or vid} (queued recompute)",
+                    res,
+                    True,
+                    format_command("take.set_voice", tid, vid, **{"async": True}),
+                )
+            res = c.recompute_node(tid)
+            # Collapse rewire + recompute into 1 atomic Undo step!
+            while len(g._undo_stack) > undo_depth_before + 1:
+                g._undo_stack.pop()
+            res["voice_id"] = vid
+            self._call_hook("on_rendered", {"node": g.get(tid).to_dict()})
+            return (
+                f"Switched voice -> {voice.name or vid} ({tid})",
+                res,
+                True,
+                format_command("take.set_voice", tid, vid),
+            )
 
         if v == "wasm.import":
             if len(args) < 1:

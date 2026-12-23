@@ -785,6 +785,13 @@ class GessoTrackMixerMixin:
             auto_r = (play_tr_r[0] - 60.0, 87.0, 54.0, 28.0)
             pre_w = 94.0 if compact else 108.0
             pre_r = (auto_r[0] - pre_w - 4.0, 87.0, pre_w, 28.0)
+            # Track Bar Shift / Insert buttons (`SPEC-043`) whenever space exists between Loop and Automation Preset
+            if bx + 78.0 <= pre_r[0] - 4.0:
+                nb.button("btn_tr_ins_intro", "+4b Intro", accent=C.from_hex(0x0F766E), rect=(bx, 87.0, 74.0, 28.0))
+                bx += 78.0
+            if bx + 78.0 <= pre_r[0] - 4.0:
+                nb.button("btn_tr_ins_cur", "+4b @Cur", accent=C.from_hex(0x0369A1), rect=(bx, 87.0, 74.0, 28.0))
+                bx += 78.0
             pre_opts = [(k, str(v["label"])) for k, v in AUTOMATION_PRESETS.items()]
             nb.dropdown("tr_auto_preset_sel", "", pre_opts, value=self._tr_auto_preset, rect=pre_r)
             q_cnt_tr2 = self.render_queue_count()
@@ -1860,11 +1867,29 @@ class GessoTrackMixerMixin:
                             nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x3B2A54), rect=inc_r)
                             row_y += 20.0
                         if wasm_fx_carts and row_y + 20.0 <= card_y + card_h - 2.0:
-                            sw_opts = [(c.id, c.name[:16]) for c in wasm_fx_carts]
-                            nb.dropdown(
-                                f"fx_wasm_cart_{mi}", "", sw_opts, value=wc_obj.id,
-                                rect=(mx_c + 8.0, card_y + card_h - 23.0, card_w - 16.0, 19.0),
-                            )
+                            sw_opts = [(c.id, c.name[:14]) for c in wasm_fx_carts]
+                            if wc_obj.presets:
+                                half_l = max(72.0, (card_w - 20.0) * 0.54)
+                                half_r = max(62.0, (card_w - 20.0) - half_l)
+                                nb.dropdown(
+                                    f"fx_wasm_cart_{mi}", "", sw_opts, value=wc_obj.id,
+                                    rect=(mx_c + 8.0, card_y + card_h - 23.0, half_l, 19.0),
+                                )
+                                matched_fxp = ""
+                                for fxp in wc_obj.presets:
+                                    if fxp.knobs and all(abs(float(knobs_d.get(k, 0.0)) - float(v)) <= 0.02 for k, v in fxp.knobs.items()):
+                                        matched_fxp = fxp.id
+                                        break
+                                fxp_opts = [("", "Preset")] + [(fxp.id, fxp.label[:12]) for fxp in wc_obj.presets]
+                                nb.dropdown(
+                                    f"fx_wasm_preset_{mi}", "", fxp_opts, value=matched_fxp,
+                                    rect=(mx_c + 12.0 + half_l, card_y + card_h - 23.0, half_r, 19.0),
+                                )
+                            else:
+                                nb.dropdown(
+                                    f"fx_wasm_cart_{mi}", "", sw_opts, value=wc_obj.id,
+                                    rect=(mx_c + 8.0, card_y + card_h - 23.0, card_w - 16.0, 19.0),
+                                )
                     else:
                         specs = FX_MODULE_PARAMS.get(mtype) or []
                         for pi, (pkey, slbl, unit, step, lo, hi) in enumerate(specs[:4]):

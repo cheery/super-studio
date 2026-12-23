@@ -133,6 +133,20 @@ class GessoMixHandlersMixin:
         def _on_tr_loop_clear(ctx: Any) -> None:
             self.run_command("view.loop off", ctx=ctx, toast=False)
 
+        @nb.on_click("btn_tr_ins_intro")
+        def _on_tr_ins_intro(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and tr.is_editable:
+                self.run_command(format_command("track.insert_bars", tr.id, 4, at_bar=1), ctx=ctx)
+
+        @nb.on_click("btn_tr_ins_cur")
+        def _on_tr_ins_cur(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and tr.is_editable:
+                bpb = max(1.0, beats_per_bar(str(tr.payload.get("time_sig") or "4/4")))
+                cur_bar = max(1, int(self.playhead_beat // bpb) + 1)
+                self.run_command(format_command("track.insert_bars", tr.id, 4, at_bar=cur_bar), ctx=ctx)
+
         @nb.on_click("btn_tr_lane_down")
         def _on_tr_lane_down(ctx: Any) -> None:
             tr = self._active_track()
@@ -738,6 +752,21 @@ class GessoMixHandlersMixin:
                 return _h
 
             nb.on_change(f"fx_wasm_cart_{_fi}")(_make_fx_wasm_swap(_fi))
+
+            def _make_fx_wasm_preset(mod_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if not fid or fid not in self.controller.graph:
+                        return
+                    pid = str(ctx.value(f"fx_wasm_preset_{mod_idx}")).strip()
+                    if pid:
+                        self.run_command(
+                            format_command("fx.set_param", fid, idx=mod_idx, key="preset", value=pid),
+                            ctx=ctx,
+                        )
+                return _h
+
+            nb.on_change(f"fx_wasm_preset_{_fi}")(_make_fx_wasm_preset(_fi))
 
             for _pi in range(4):
                 def _make_fx_step(mod_idx: int, param_idx: int, direction: int) -> Any:

@@ -1067,6 +1067,18 @@ class GessoEditorHandlersMixin:
                 if v is not None and str(v.payload.get("engine_id", "")) == "wasm_synth":
                     self._schedule_wasm_live_recompute(v.id)
 
+        @nb.on_change("voice_wasm_preset_sel")
+        def _on_voice_wasm_preset_sel(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is None or not v.is_editable:
+                return
+            pid = str(ctx.value("voice_wasm_preset_sel")).strip()
+            if not pid:
+                return
+            self._wasm_pending_kwargs.pop(v.id, None)
+            self.run_command(format_command("voice.update", v.id, preset=pid), ctx=ctx)
+            self._schedule_wasm_live_recompute(v.id)
+
         for _ki in range(8):
             def _make_wasm_knob_handler(idx: int) -> Any:
                 def _h(ctx: Any) -> None:
@@ -1125,7 +1137,20 @@ class GessoEditorHandlersMixin:
                 self.toast = f"Queued {len(targets)} take(s) for `{_display_name(v)}` in place"
                 self._render_studio(ctx)
 
-        # --- Value / Take / Generic Editor Handlers (`SPEC-016`) ---
+        # --- Value / Take / Generic Editor Handlers (`SPEC-016` + `SPEC-043`) ---
+
+        @nb.on_change("take_voice_sel")
+        def _on_take_voice_sel(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is None or f.kind != "realization" or not f.is_derived:
+                return
+            new_vid = str(ctx.value("take_voice_sel")).strip()
+            cur_vid = str((getattr(f.origin, "inputs", {}).get("voice") or ("",))[0])
+            if new_vid and new_vid != cur_vid:
+                self.run_command(
+                    format_command("take.set_voice", f.id, new_vid, **{"async": True}),
+                    ctx=ctx,
+                )
 
         @nb.on_change("val_editor_input")
         def _on_val_editor_input(ctx: Any, ev: dict[str, Any]) -> None:

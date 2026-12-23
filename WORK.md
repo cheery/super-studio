@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — ready to promote `WRK-029`, `WRK-050`, or a Modal training card.)*
+*(Queue open — ready to promote `WRK-029`, `WRK-050`, `WRK-051`, or a Modal training card.)*
 
 ## Next (Ordered Roadmap)
 
@@ -55,7 +55,12 @@
 
 ## Done
 
-> Showing the 8 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 9 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-056: Composer Flow Ergonomics — Take Voice Switch, Track Bar Shift/Insert, WASM Cartridge Presets & `ƒ Lab` Punch/Overlay FX (`SPEC-043`)
+- **Because:** Real songwriting in `ravit_teknomaailmaan` surfaced four concrete workflow bottlenecks in `#project.notes`: swapping an instrument on an existing Take required re-wiring clips; adding a forgotten intro forced dragging clips/automations/markers separately; WASM cartridges lacked named starting presets; and punching a recurring turnaround motif into a derived `ƒ Lab` melody forced `Thaw`.
+- **Spec:** `specs/043-composer-flow-ergonomics.md`
+- **Postcondition:** Shipped `ProvenanceGraph.rewire_derivation_input()` + atomic-Undo `take.set_voice` (Take Inspector `Switch Voice` dropdown + Take right-click `♪ Voice →` menu), pure `shift_track_payload_bars()` + `track.insert_bars` (`+4b Intro` / `+4b @Cur` Track toolbar buttons), optional `presets[]` on `WasmCartridge` & `WasmFxCartridge` + 50 curated presets across all 10 synth & 4 FX cartridges (`voice.update preset=` / `fx.set_param preset=` + Voice/Mixer preset pickers), and pure `punch_overlay_phrase()` + cycle-safe stackable `punch` FX in `ƒ Lab`; verified by `tests/test_wrk056_composer_flow_ergonomics.py` (`4 passed`, all `POS-01..04` & `NEG-01..04`), visual GPU PNG inspection across all 5 views (`/tmp/wrk056_*.png`), targeted UI/WASM regression suites, and `tools/gate.py` 7/7 + `--self-test` (0 lamps) green.
 
 ### WRK-034: Project Format Compatibility, Golden Fixtures & Self-Contained Project Bundle (`SPEC-042`)
 - **Because:** Real music projects (`winter_album/*`, `boogie_woogie`, `kesy_kissa`, `kelkun_full`, `musiikki_elaa`, `kokeilu3_kaleidoskooppi`, `skies_symphonic`, `test`, `test2`) live in `studio.json` + `audio/` and must keep opening cleanly and portably across future schema, voice-library, and WASM cartridge updates.

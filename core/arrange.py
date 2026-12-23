@@ -1,6 +1,7 @@
 """Pure stdlib Motif Board (`phrase.arrange`), stackable block FX, and Phrase Mask evaluators."""
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any, Mapping, Sequence
 
@@ -46,6 +47,7 @@ def default_block_fx_module(kind: str, *, fx_id: str = "fx1") -> dict[str, Any]:
         "arp": {"pattern": "up", "rate": 0.5, "octaves": 1, "gate": 0.85, "seed": 42},
         "rhythm": {"phrase_id": "", "mode": "chord"},
         "follow_chords": {"phrase_id": "", "mode": "root"},
+        "punch": {"phrase_id": "", "every_bars": 1.0, "at_beat": 1.0, "window_beats": 1.0, "mode": "replace"},
         "swing": {"amount": 0.667, "grid_beats": 0.5},
         "harmonize": {"degree": 3, "include_source": True},
         "invert": {"diatonic": True},
@@ -102,6 +104,17 @@ def normalize_block_fx_module(raw: Mapping[str, Any], *, fallback_id: str = "fx1
         params = {
             "phrase_id": str(rp.get("phrase_id") or "").strip(),
             "mode": fc_mode,
+        }
+    elif k == "punch":
+        p_mode = str(rp.get("mode") or "replace").strip().lower()
+        if p_mode not in ("replace", "layer"):
+            p_mode = "replace"
+        params = {
+            "phrase_id": str(rp.get("phrase_id") or "").strip(),
+            "every_bars": max(0.5, min(16.0, round(float(Decimal(str(rp.get("every_bars", 1.0)))), 4))),
+            "at_beat": max(0.0, min(64.0, round(float(Decimal(str(rp.get("at_beat", 1.0)))), 4))),
+            "window_beats": max(0.25, min(16.0, round(float(Decimal(str(rp.get("window_beats", 1.0)))), 4))),
+            "mode": p_mode,
         }
     elif k == "swing":
         params = {
@@ -337,6 +350,18 @@ def evaluate_arrange_block(
                     cur_pl,
                     c_src,
                     mode=str(mp.get("mode") or "root"),
+                )
+        elif mk == "punch":
+            ppid = str(mp.get("phrase_id") or "").strip()
+            p_src = (sources_by_id or {}).get(ppid)
+            if p_src is not None:
+                cur_pl = punch_overlay_phrase(
+                    cur_pl,
+                    p_src,
+                    every_bars=float(mp.get("every_bars", 1.0) or 1.0),
+                    at_beat=float(mp.get("at_beat", 1.0) or 1.0),
+                    window_beats=float(mp.get("window_beats", 1.0) or 1.0),
+                    mode=str(mp.get("mode") or "replace"),
                 )
         elif mk == "swing":
             cur_pl = swing_phrase(
@@ -609,3 +634,166 @@ def phrase_mask_max_dur(
         acc += take
         cur += take
     return round(acc, 4)
+
+
+def punch_overlay_phrase(
+    base_payload: Mapping[str, Any],
+    overlay_payload: Mapping[str, Any],
+    *,
+    every_bars: float = 1.0,
+    at_beat: float = 1.0,
+    window_beats: float = 1.0,
+    mode: str = "replace",
+) -> dict[str, Any]:
+    """Procedurally punch-in (replace or layer) `overlay_payload` across recurring beat slots (`SPEC-043`)."""
+    p_mode = str(mode or "replace").strip().lower()
+    if p_mode not in ("replace", "layer"):
+        raise ValueError(f"Unsupported punch mode `{mode}`, expected 'replace' or 'layer'")
+    bpb = _beats_per_bar_local(base_payload)
+    bars = _phrase_bars(base_payload)
+    total_beats = bars * bpb
+    period = max(0.25, float(every_bars) * bpb)
+    offset = max(0.0, float(at_beat))
+    win = max(0.25, float(window_beats))
+
+    # Build recurring target slots [slot_start, slot_end)
+    slots: list[tuple[float, float]] = []
+    k = 0
+    while True:
+        s0 = k * period + offset
+        if s0 >= total_beats - 1e-6:
+            break
+        s1 = min(total_beats, s0 + win)
+        if s1 > s0 + 1e-6:
+            slots.append((s0, s1))
+        k += 1
+
+    base_notes = list(base_payload.get("notes") or ())
+    overlay_notes = list(overlay_payload.get("notes") or ())
+    # Normalize overlay notes relative to beat 0 (preserve local rhythm within [0, win))
+    out_notes: list[dict[str, Any]] = []
+    for nt in base_notes:
+        st = _note_start(nt)
+        if p_mode == "replace" and any(s0 - 1e-6 <= st < s1 - 1e-6 for s0, s1 in slots):
+            continue
+        out_notes.append(
+            _make_note(
+                int(nt["pitch"]),
+                st,
+                _note_dur(nt),
+                velocity=_note_vel(nt),
+                syllable=str(nt.get("syllable", "")),
+                shells=nt.get("shells"),
+            )
+        )
+
+    for s0, s1 in slots:
+        slot_len = s1 - s0
+        for ont in overlay_notes:
+            ost = _note_start(ont)
+            if ost < -1e-6 or ost >= slot_len - 1e-6:
+                continue
+            out_notes.append(
+                _make_note(
+                    int(ont["pitch"]),
+                    s0 + ost,
+                    _note_dur(ont),
+                    velocity=_note_vel(ont),
+                    syllable=str(ont.get("syllable", "")),
+                    shells=ont.get("shells"),
+                )
+            )
+
+    out_notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    out = dict(base_payload)
+    out["notes"] = out_notes
+    return out
+
+
+def shift_track_payload_bars(
+    payload: Mapping[str, Any],
+    *,
+    at_bar: int = 1,
+    delta_bars: int = 4,
+) -> dict[str, Any]:
+    """Shift clips, automations, markers, and meter changes on a `track` by `delta_bars` from `at_bar` (`SPEC-043`)."""
+    if int(at_bar) < 1:
+        raise ValueError(f"`at_bar` must be >= 1, got {at_bar}")
+    d_bars = int(delta_bars)
+    out = copy.deepcopy(dict(payload))
+    if d_bars == 0:
+        return out
+
+    old_bars = max(1, int(round(float(Decimal(str(out.get("length_bars", "8")))))))
+    base_ts = str(out.get("time_sig") or "4/4")
+    meter_changes = list(out.get("meter_changes") or ())
+    from .kinds import compute_track_bar_grid
+    grid_bars = max(old_bars + abs(d_bars) + 2, int(at_bar) + abs(d_bars) + 2)
+    grid = compute_track_bar_grid(grid_bars, base_ts, meter_changes)
+    target_entry = grid[int(at_bar) - 1]
+    at_beat = float(target_entry["start_beat"])
+    bar_beats = float(target_entry["dur_beats"])
+    delta_beats = d_bars * bar_beats
+
+    if d_bars < 0:
+        if int(at_bar) + d_bars < 1 and at_beat + delta_beats < -1e-6:
+            # Verify no existing item would be pushed below beat 0
+            for clip in out.get("clips") or ():
+                sb = float(Decimal(str(clip.get("start_beat", "0"))))
+                if sb >= at_beat - 1e-6 and sb + delta_beats < -1e-6:
+                    raise ValueError(
+                        f"Cannot shift track by {d_bars} bars at bar {at_bar}: "
+                        f"clip `{clip.get('clip_id', '')}` at beat {sb:g} would become negative"
+                    )
+            for au in out.get("automations") or ():
+                sb = float(Decimal(str(au.get("start_beat", "0"))))
+                if sb >= at_beat - 1e-6 and sb + delta_beats < -1e-6:
+                    raise ValueError(
+                        f"Cannot shift track by {d_bars} bars at bar {at_bar}: "
+                        f"automation `{au.get('auto_id', '')}` at beat {sb:g} would become negative"
+                    )
+            for mk in out.get("markers") or ():
+                mb = float(Decimal(str(mk.get("beat", "0"))))
+                if mb >= at_beat - 1e-6 and mb + delta_beats < -1e-6:
+                    raise ValueError(
+                        f"Cannot shift track by {d_bars} bars at bar {at_bar}: "
+                        f"marker `{mk.get('label', '')}` at beat {mb:g} would become negative"
+                    )
+        else:
+            min_allowed = max(0.0, at_beat + delta_beats)
+            for clip in out.get("clips") or ():
+                sb = float(Decimal(str(clip.get("start_beat", "0"))))
+                if sb >= at_beat - 1e-6 and sb + delta_beats < min_allowed - 1e-6:
+                    raise ValueError(f"Shift would move clip `{clip.get('clip_id', '')}` before beat {min_allowed:g}")
+
+    from .hashing import canonical_decimal_str
+    for clip in out.get("clips") or ():
+        sb = float(Decimal(str(clip.get("start_beat", "0"))))
+        if sb >= at_beat - 1e-6:
+            clip["start_beat"] = canonical_decimal_str(_dec(max(0.0, sb + delta_beats)))
+
+    for au in out.get("automations") or ():
+        sb = float(Decimal(str(au.get("start_beat", "0"))))
+        if sb >= at_beat - 1e-6:
+            au["start_beat"] = canonical_decimal_str(_dec(max(0.0, sb + delta_beats)))
+
+    for mk in out.get("markers") or ():
+        mb = float(Decimal(str(mk.get("beat", "0"))))
+        if mb >= at_beat - 1e-6:
+            mk["beat"] = canonical_decimal_str(_dec(max(0.0, mb + delta_beats)))
+
+    if meter_changes:
+        shifted_mc = []
+        for mc in meter_changes:
+            b = int(mc.get("bar", 2))
+            if b >= int(at_bar):
+                nb = b + d_bars
+                if nb >= 2:
+                    shifted_mc.append({"bar": nb, "time_sig": str(mc.get("time_sig", base_ts))})
+            else:
+                shifted_mc.append(mc)
+        out["meter_changes"] = shifted_mc
+
+    new_bars = max(1, old_bars + d_bars)
+    out["length_bars"] = canonical_decimal_str(Decimal(new_bars))
+    return out

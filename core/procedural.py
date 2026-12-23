@@ -1182,6 +1182,7 @@ VALID_BLOCK_FX_KINDS: tuple[str, ...] = (
     "arp",
     "rhythm",
     "follow_chords",
+    "punch",
     "swing",
     "harmonize",
     "invert",
@@ -1517,4 +1518,6 @@ from .arrange import (  # noqa: E402,F401
     phrase_mask_is_allowed,
     phrase_mask_nearest_pitch,
     phrase_mask_max_dur,
+    punch_overlay_phrase,
+    shift_track_payload_bars,
 )

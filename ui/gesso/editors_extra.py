@@ -306,7 +306,26 @@ class GessoExtraEditorsMixin:
             )
             cur_knobs = dict(dp.get("knobs") or {})
             pending_v = self._wasm_pending_kwargs.get(voice.id) or {}
-            ky = ly + 56.0
+            ky = ly + 54.0
+            if active_cart.presets:
+                # Detect if current knobs match a preset (`SPEC-043`)
+                cur_eff = {
+                    kdef.id: float(pending_v.get(f"knob.{kdef.id}", cur_knobs.get(kdef.id, kdef.default)))
+                    for kdef in active_cart.knobs
+                }
+                matched_pid = ""
+                for pr in active_cart.presets:
+                    if pr.knobs and all(abs(cur_eff.get(k, 0.0) - float(v)) <= 0.015 for k, v in pr.knobs.items()):
+                        matched_pid = pr.id
+                        break
+                preset_opts = [("", "Preset: Custom")] + [(pr.id, f"★ {pr.label}") for pr in active_cart.presets]
+                sc.text(rx + 14, ky + 6, "Preset", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+                nb.dropdown(
+                    "voice_wasm_preset_sel", "", preset_opts,
+                    value=matched_pid,
+                    rect=(rx + 70.0, ky, rw - 84.0, 26.0),
+                )
+                ky += 34.0
             if not active_cart.knobs:
                 sc.text(rx + 14, ky + 6, "This cartridge declares no user knobs.", font_size=11.0, color=C.from_hex(0x94A3B8))
             for kidx, kdef in enumerate(active_cart.knobs[:8]):
@@ -400,9 +419,29 @@ class GessoExtraEditorsMixin:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
             bx += bw + 10.0
 
+        # 1-Click Switch Voice row (`SPEC-043`): rewire `inputs["voice"]` & recompute in-place!
+        inp_y = py + 132.0
+        cur_vid = ""
+        if real.origin is not None and hasattr(real.origin, "inputs"):
+            v_ids = real.origin.inputs.get("voice", ())
+            if v_ids:
+                cur_vid = str(v_ids[0])
+        all_voices = self._voices()
+        if cur_vid and all_voices:
+            sw_y = py + 120.0
+            sc.text(px + 18, sw_y + 7, "Switch Voice", font_size=11.0, bold=True, color=C.from_hex(0x7DD3FC))
+            v_opts = [(vn.id, f"{_display_name(vn)} ({vn.payload.get('engine_id', '?')})") for vn in all_voices]
+            nb.dropdown("take_voice_sel", "", v_opts, value=cur_vid, rect=(px + 116.0, sw_y, min(360.0, pw - 140.0), 28.0))
+            sc.text(
+                px + 116.0 + min(360.0, pw - 140.0) + 12.0, sw_y + 7,
+                "Recomputes in-place (Track clips stay wired!)",
+                font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+            )
+            inp_y = py + 164.0
+
         # Clickable Provenance Inputs Card
-        sc.text(px + 18, py + 132, "Derivation Recipe Inputs (click to edit · right-click for DAG menu):", font_size=12.0, bold=True, color=C.from_hex(0xCBD5E1))
-        cy = py + 162.0
+        sc.text(px + 18, inp_y, "Derivation Recipe Inputs (click to edit · right-click for DAG menu):", font_size=12.0, bold=True, color=C.from_hex(0xCBD5E1))
+        cy = inp_y + 30.0
         if real.origin is not None and hasattr(real.origin, "inputs"):
             for slot, ids in sorted(real.origin.inputs.items()):
                 for uid in ids:

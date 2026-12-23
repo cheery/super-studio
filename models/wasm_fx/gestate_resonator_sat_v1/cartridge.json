@@ -73,5 +73,40 @@
       "curve": "linear",
       "type": "Float"
     }
+  ],
+  "presets": [
+    {
+      "id": "warm_tube",
+      "label": "Warm Tube",
+      "knobs": {
+        "wet": 0.35,
+        "drive": 0.35,
+        "resonance": 0.2,
+        "width": 0.45
+      },
+      "description": "Subtle analog harmonic glue"
+    },
+    {
+      "id": "techno_grit",
+      "label": "Techno Grit",
+      "knobs": {
+        "wet": 0.65,
+        "drive": 0.78,
+        "resonance": 0.55,
+        "width": 0.7
+      },
+      "description": "Punchy saturated stereo bite"
+    },
+    {
+      "id": "metallic_comb",
+      "label": "Metallic Resonator",
+      "knobs": {
+        "wet": 0.55,
+        "drive": 0.4,
+        "resonance": 0.8,
+        "width": 0.85
+      },
+      "description": "Wide resonant stereo shimmer"
+    }
   ]
 }

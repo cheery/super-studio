@@ -681,6 +681,27 @@ class CmdTrackMixerMixin:
             canon = format_command("track.render", tid, mixer=mid)
             return f"Rendered arrangement {res['node']['id']}", res, not bool(res.get("cache_hit")), canon
 
+        if v in ("track.insert_bars", "track.shift_bars"):
+            if len(args) < 2:
+                raise ValueError("Usage: track.insert_bars <track_id> <delta_bars> [at_bar=1]")
+            tid = self._resolve_node_ref(args[0])
+            delta_b = int(round(float(args[1])))
+            at_bar = int(kw.get("at_bar", "1"))
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
+            new_tp = shift_track_payload_bars(tr.payload_copy(), at_bar=at_bar, delta_bars=delta_b)
+            res = c.update_node(tid, {"payload": new_tp})
+            verb_txt = f"Inserted +{delta_b} bars" if delta_b > 0 else f"Shifted {delta_b} bars"
+            return (
+                f"{verb_txt} @ B{at_bar} (len {new_tp['length_bars']}b)",
+                res,
+                True,
+                format_command("track.insert_bars", tid, delta_b, at_bar=at_bar),
+            )
+
         if v == "track.set_bars":
             if len(args) < 2:
                 raise ValueError("Usage: track.set_bars <track_id> <bars>")
@@ -977,6 +998,24 @@ class CmdTrackMixerMixin:
             if not (0 <= idx < len(mods)):
                 raise IndexError(f"FX module index {idx} out of range")
             mod = mods[idx]
+            if str(mod.get("type", "")).lower() == "wasm_fx" and key == "preset":
+                preset_key = str(kw["value"]).strip()
+                cart = resolve_fx_cartridge(str(mod.get("cartridge_id") or ""))
+                p_obj = cart.resolve_preset(preset_key)
+                if p_obj is None:
+                    avail = ", ".join(p.id for p in cart.presets) or "(none)"
+                    raise ValueError(f"Unknown preset `{preset_key}` for `{cart.id}` (available: {avail})")
+                knobs_d = cart.default_knob_values()
+                knobs_d.update(p_obj.knobs)
+                mod["knobs"] = knobs_d
+                fp["modules"] = mods
+                res = c.update_node(fid, {"payload": fp})
+                return (
+                    f"WASM FX Preset -> {p_obj.label}",
+                    res,
+                    True,
+                    format_command("fx.set_param", fid, idx=idx, key="preset", value=p_obj.id),
+                )
             if str(mod.get("type", "")).lower() == "wasm_fx" and key == "cartridge_id":
                 cart = resolve_fx_cartridge(str(kw["value"]).strip())
                 mod["cartridge_id"] = cart.id

@@ -76,5 +76,40 @@
       "curve": "linear",
       "type": "Float"
     }
+  ],
+  "presets": [
+    {
+      "id": "surf_drip",
+      "label": "Surf Spring",
+      "knobs": {
+        "wet": 0.42,
+        "dwell": 0.72,
+        "boing": 0.78,
+        "tone": 0.68
+      },
+      "description": "Classic splashy spring tank"
+    },
+    {
+      "id": "subtle_guitar",
+      "label": "Guitar Room Spring",
+      "knobs": {
+        "wet": 0.16,
+        "dwell": 0.42,
+        "boing": 0.3,
+        "tone": 0.6
+      },
+      "description": "Tight studio amp spring"
+    },
+    {
+      "id": "dub_tank",
+      "label": "Dub Tank",
+      "knobs": {
+        "wet": 0.58,
+        "dwell": 0.88,
+        "boing": 0.85,
+        "tone": 0.42
+      },
+      "description": "Long dark dub resonance"
+    }
   ]
 }

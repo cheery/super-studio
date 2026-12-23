@@ -76,5 +76,40 @@
       "curve": "linear",
       "type": "Float"
     }
+  ],
+  "presets": [
+    {
+      "id": "lush_synth",
+      "label": "Lush Synth",
+      "knobs": {
+        "wet": 0.4,
+        "rate": 0.65,
+        "depth": 0.55,
+        "feedback": 0.18
+      },
+      "description": "Wide stereo Juno-style chorus"
+    },
+    {
+      "id": "subtle_widener",
+      "label": "Subtle Widener",
+      "knobs": {
+        "wet": 0.22,
+        "rate": 0.35,
+        "depth": 0.3,
+        "feedback": 0.08
+      },
+      "description": "Gentle stereo thickening"
+    },
+    {
+      "id": "wobbly_tape",
+      "label": "Wobbly Tape",
+      "knobs": {
+        "wet": 0.68,
+        "rate": 2.4,
+        "depth": 0.82,
+        "feedback": 0.45
+      },
+      "description": "Expressive lo-fi tape modulation"
+    }
   ]
 }

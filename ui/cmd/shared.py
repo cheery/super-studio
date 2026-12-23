@@ -26,6 +26,7 @@ from core import (
     find_note_shell,
     parse_key_signature,
     remove_note_shell,
+    shift_track_payload_bars,
     toggle_note_shell,
 )
 from core.rhythm_grid import (
@@ -39,7 +40,7 @@ from engine.audio_io import ensure_stereo_f32, read_audio_file, write_audio_file
 from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INST_TO_ID, resolve_stem_instrument
-from engine.wasm_cartridge import discover_cartridges, import_sswasm_archive
+from engine.wasm_cartridge import discover_cartridges, import_sswasm_archive, resolve_cartridge
 from engine.wasm_fx import discover_fx_cartridges, import_sswasmfx_archive, resolve_fx_cartridge
 from ..server import StudioApp
 
@@ -382,9 +383,11 @@ __all__ = [
     "re",
     "read_audio_file",
     "remove_note_shell",
+    "resolve_cartridge",
     "resolve_fx_cartridge",
     "resolve_stem_instrument",
     "set_grid_span",
+    "shift_track_payload_bars",
     "toggle_note_shell",
     "write_audio_file",
 ]

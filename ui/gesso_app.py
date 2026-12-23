@@ -1540,6 +1540,25 @@ class GessoStudioApp(
                 items.append((f"× Delete Score (+{len(deps)} deps)", format_command("node.delete", nid, cascade=True), 0xEF4444))
             else:
                 items.append(("× Delete Score", format_command("node.delete", nid), 0xEF4444))
+        elif node.kind == "realization":
+            items.append(("◉ Open Take Inspector", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
+            if node.is_derived and hasattr(node.origin, "inputs") and "voice" in node.origin.inputs:
+                cur_vid = str((node.origin.inputs.get("voice") or ("",))[0])
+                other_vs = [vn for vn in self._voices() if vn.id != cur_vid][:4]
+                for vn in other_vs:
+                    items.append((
+                        f"♪ Voice → {_display_name(vn)[:18]}",
+                        format_command("take.set_voice", nid, vn.id, **{"async": True}),
+                        0x10B981,
+                    ))
+            if node.is_derived:
+                items.append(("↻ Recompute", format_command("node.recompute", nid, **{"async": True}), 0x0EA5E9))
+            items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
+            deps = self.controller.graph.downstream(nid, recursive=True)
+            if deps:
+                items.append((f"× Delete Take (+{len(deps)} deps)", format_command("node.delete", nid, cascade=True), 0xEF4444))
+            else:
+                items.append(("× Delete Take", format_command("node.delete", nid), 0xEF4444))
         else:
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid, rebind_tags=True), 0xF59E0B))

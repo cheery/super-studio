@@ -76,5 +76,40 @@
       "curve": "linear",
       "type": "Float"
     }
+  ],
+  "presets": [
+    {
+      "id": "subtle_halo",
+      "label": "Subtle Halo",
+      "knobs": {
+        "wet": 0.24,
+        "decay": 0.52,
+        "shimmer": 0.3,
+        "tone": 0.6
+      },
+      "description": "Clean airy mix sheen"
+    },
+    {
+      "id": "cathedral_shimmer",
+      "label": "Cathedral Shimmer",
+      "knobs": {
+        "wet": 0.48,
+        "decay": 0.84,
+        "shimmer": 0.68,
+        "tone": 0.72
+      },
+      "description": "Lush octave-blooming cathedral tail"
+    },
+    {
+      "id": "dark_plate",
+      "label": "Dark Plate",
+      "knobs": {
+        "wet": 0.32,
+        "decay": 0.62,
+        "shimmer": 0.08,
+        "tone": 0.32
+      },
+      "description": "Warm non-shimmer vintage tail"
+    }
   ]
 }

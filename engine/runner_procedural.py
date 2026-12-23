@@ -855,7 +855,7 @@ class RunnerProceduralMixin:
                 sources_by_id[pid] = self._named_payload(pnode)
                 src_ids_ordered.append(pid)
             for fx_m in blk.get("fx") or ():
-                if fx_m.get("kind") in ("rhythm", "follow_chords"):
+                if fx_m.get("kind") in ("rhythm", "follow_chords", "punch"):
                     rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
                     if rpid and rpid in graph and rpid not in sources_by_id:
                         rpnode = graph.get(rpid)
@@ -1079,7 +1079,7 @@ class RunnerProceduralMixin:
                 if pid and pid in graph and pid not in sources_by_id:
                     sources_by_id[pid] = self._named_payload(graph.get(pid), graph)
                 for fx_m in raw.get("fx") or ():
-                    if isinstance(fx_m, Mapping) and fx_m.get("kind") in ("rhythm", "follow_chords"):
+                    if isinstance(fx_m, Mapping) and fx_m.get("kind") in ("rhythm", "follow_chords", "punch"):
                         rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
                         if rpid and rpid in graph and rpid not in sources_by_id:
                             sources_by_id[rpid] = self._named_payload(graph.get(rpid), graph)
@@ -1168,7 +1168,7 @@ class RunnerProceduralMixin:
                 if pid and pid not in uniq_pids:
                     uniq_pids.append(pid)
                 for fx_m in raw_b.get("fx") or ():
-                    if isinstance(fx_m, Mapping) and fx_m.get("kind") in ("rhythm", "follow_chords"):
+                    if isinstance(fx_m, Mapping) and fx_m.get("kind") in ("rhythm", "follow_chords", "punch"):
                         rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
                         if rpid and rpid not in uniq_pids:
                             uniq_pids.append(rpid)

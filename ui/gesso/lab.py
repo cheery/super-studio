@@ -458,6 +458,10 @@ class GessoLabMixin:
                 cands = self._lab_chord_phrase_candidates(bd)
                 if cands:
                     kw["phrase_id"] = cands[0].id
+            if kind == "punch" and not kw.get("phrase_id"):
+                cands = self._lab_rhythm_phrase_candidates(bd)
+                if cands:
+                    kw["phrase_id"] = cands[0].id
             res = self.run_command(
                 format_command("lab.fx_add", bd.id, block_id=str(blk["block_id"]), kind=kind, **kw),
                 ctx=ctx,
@@ -802,6 +806,17 @@ class GessoLabMixin:
                                 kw_u["phrase_id"] = val
                             elif p_idx == 2:
                                 kw_u["mode"] = val
+                        elif mk == "punch":
+                            if p_idx == 1:
+                                kw_u["phrase_id"] = val
+                            elif p_idx == 2:
+                                kw_u["every_bars"] = float(val)
+                            elif p_idx == 3:
+                                kw_u["at_beat"] = float(val)
+                            elif p_idx == 4:
+                                w_s, m_s = val.split(":", 1)
+                                kw_u["window_beats"] = float(w_s)
+                                kw_u["mode"] = m_s
                         elif mk == "harmonize":
                             if p_idx == 1:
                                 kw_u["degree"] = int(val)
@@ -1438,6 +1453,7 @@ class GessoLabMixin:
                 ("arp", "♫ Arpeggiate"),
                 ("rhythm", "⚡ Apply Rhythm"),
                 ("follow_chords", "♬ Follow Chords"),
+                ("punch", "✦ Punch / Overlay"),
                 ("swing", "♪ Swing / Shuffle"),
                 ("harmonize", "♯ Harmonize"),
                 ("invert", "↕ Invert"),
@@ -1477,7 +1493,7 @@ class GessoLabMixin:
 
         def _fx_card_h(m: Mapping[str, Any]) -> float:
             k_m = str(m.get("kind") or "")
-            return 28.0 if k_m == "retrograde" else (80.0 if k_m in ("voicing", "arp") else 54.0)
+            return 28.0 if k_m == "retrograde" else (80.0 if k_m in ("voicing", "arp", "punch") else 54.0)
 
         card_hs = [_fx_card_h(m) for m in fx_list]
         total_fx_h = sum(card_hs) + max(0, len(card_hs) - 1) * 6.0
@@ -1508,6 +1524,7 @@ class GessoLabMixin:
             "arp": ("♫ Arpeggiate", 0x8B5CF6),
             "rhythm": ("⚡ Apply Rhythm", 0xA855F7),
             "follow_chords": ("♬ Follow Chords", 0x06B6D4),
+            "punch": ("✦ Punch / Overlay", 0xEC4899),
             "swing": ("♪ Swing / Shuffle", 0xF59E0B),
             "harmonize": ("♯ Harmonize", 0x6366F1),
             "invert": ("↕ Invert", 0xEC4899),
@@ -1642,6 +1659,37 @@ class GessoLabMixin:
                     value=str(mp.get("mode") or "root"),
                     rect=(ix + 23.0 + hw_f, r1_y, hw_f - 14.0, 22.0),
                 )
+            elif mk == "punch":
+                cur_pp = str(mp.get("phrase_id") or "")
+                nb.dropdown(
+                    f"lab_fx_sel1_{slot_i}", "",
+                    rhy_opts,
+                    value=cur_pp if any(k == cur_pp for k, _ in rhy_opts) else rhy_opts[0][0],
+                    rect=(ix + 5.0, r1_y, hw_f + 14.0, 22.0),
+                )
+                eb_v = f"{float(mp.get('every_bars', 1.0) or 1.0):g}"
+                eb_opts = [("0.5", "Ev 0.5b"), ("1", "Ev 1b"), ("2", "Ev 2b"), ("4", "Ev 4b"), ("8", "Ev 8b")]
+                if not any(k == eb_v for k, _ in eb_opts):
+                    eb_opts.insert(0, (eb_v, f"Ev {eb_v}b"))
+                nb.dropdown(f"lab_fx_sel2_{slot_i}", "", eb_opts, value=eb_v, rect=(ix + 23.0 + hw_f, r1_y, hw_f - 14.0, 22.0))
+                ab_v = f"{float(mp.get('at_beat', 1.0) or 1.0):g}"
+                ab_opts = [("0", "@ Beat 0"), ("1", "@ Beat 1"), ("2", "@ Beat 2"), ("3", "@ Beat 3"), ("4", "@ Beat 4"), ("8", "@ Beat 8"), ("12", "@ Beat 12")]
+                if not any(k == ab_v for k, _ in ab_opts):
+                    ab_opts.insert(0, (ab_v, f"@ Beat {ab_v}"))
+                nb.dropdown(f"lab_fx_sel3_{slot_i}", "", ab_opts, value=ab_v, rect=(ix + 5.0, r2_y, hw_f, 22.0))
+                wm_v = f"{float(mp.get('window_beats', 1.0) or 1.0):g}:{str(mp.get('mode') or 'replace')}"
+                wm_opts = [
+                    ("0.5:replace", "0.5b Repl"),
+                    ("1:replace", "1b Repl"),
+                    ("2:replace", "2b Repl"),
+                    ("4:replace", "4b Repl"),
+                    ("1:layer", "1b Layer"),
+                    ("2:layer", "2b Layer"),
+                    ("4:layer", "4b Layer"),
+                ]
+                if not any(k == wm_v for k, _ in wm_opts):
+                    wm_opts.insert(0, (wm_v, wm_v.replace(":", " ")))
+                nb.dropdown(f"lab_fx_sel4_{slot_i}", "", wm_opts, value=wm_v, rect=(ix + 9.0 + hw_f, r2_y, hw_f, 22.0))
             elif mk == "harmonize":
                 nb.dropdown(
                     f"lab_fx_sel1_{slot_i}", "",

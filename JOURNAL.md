@@ -4,7 +4,7 @@
 
 ## 2026-12-23 — Session 033: 5S Lean Maintenance Audit, `BUG-056` Fail-Closed Gate Fix, `DECISIONS.md` Split & Monolith Modularization
 
-- **Decisions:** `DEC-068`, `DEC-069` (see [DECISIONS.md](DECISIONS.md)); also logged commit `3342a2b` (Song Title `#project.title` & Memories `#project.notes` canonical text nodes).
+- **Decisions:** `DEC-068`, `DEC-069`, `DEC-070` (see [DECISIONS.md](DECISIONS.md)); also logged commit `3342a2b` (Song Title `#project.title` & Memories `#project.notes` canonical text nodes).
 
 ### Kaizen
 

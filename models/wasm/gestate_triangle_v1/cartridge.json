@@ -126,5 +126,51 @@
     "80": "Muted Triangle",
     "81": "Open Triangle",
     "82": "Bright Apex"
-  }
+  },
+  "presets": [
+    {
+      "id": "concert_steel",
+      "label": "Concert Steel",
+      "knobs": {
+        "tri_size": 0.48,
+        "shimmer": 0.62,
+        "ring_knob": 0.65,
+        "beater": 0.58
+      },
+      "description": "Balanced orchestral steel triangle"
+    },
+    {
+      "id": "tiny_sparkle",
+      "label": "Tiny Sparkle",
+      "knobs": {
+        "tri_size": 0.15,
+        "shimmer": 0.82,
+        "ring_knob": 0.48,
+        "beater": 0.82
+      },
+      "description": "High delicate bell-like glint"
+    },
+    {
+      "id": "large_bronze",
+      "label": "Large Ringing",
+      "knobs": {
+        "tri_size": 0.85,
+        "shimmer": 0.72,
+        "ring_knob": 0.88,
+        "beater": 0.42
+      },
+      "description": "Deep long-sustaining triangle"
+    },
+    {
+      "id": "soft_brush",
+      "label": "Soft Accent",
+      "knobs": {
+        "tri_size": 0.55,
+        "shimmer": 0.35,
+        "ring_knob": 0.32,
+        "beater": 0.22
+      },
+      "description": "Gentle muted rhythmic tap"
+    }
+  ]
 }

@@ -929,6 +929,18 @@ class CmdProceduralLabMixin:
                         mp["phrase_id"] = self._resolve_node_ref(raw_cp) if raw_cp else ""
                     if "mode" in kws:
                         mp["mode"] = str(kws["mode"]).strip().lower()
+                elif kind_m == "punch":
+                    if "phrase_id" in kws or "phrase" in kws or "overlay" in kws:
+                        raw_pp = kws.get("phrase_id", kws.get("phrase", kws.get("overlay", ""))).strip()
+                        mp["phrase_id"] = self._resolve_node_ref(raw_pp) if raw_pp else ""
+                    if "every_bars" in kws:
+                        mp["every_bars"] = float(kws["every_bars"])
+                    if "at_beat" in kws:
+                        mp["at_beat"] = float(kws["at_beat"])
+                    if "window_beats" in kws:
+                        mp["window_beats"] = float(kws["window_beats"])
+                    if "mode" in kws:
+                        mp["mode"] = str(kws["mode"]).strip().lower()
                 mod["params"] = mp
                 return normalize_block_fx_module(mod, fallback_id=str(mod.get("id") or "fx1"))
 

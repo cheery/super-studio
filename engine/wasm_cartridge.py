@@ -114,6 +114,63 @@ class CartridgeKnob:
 
 
 @dataclass(frozen=True)
+class CartridgePreset:
+    id: str
+    label: str
+    knobs: dict[str, float]
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "id": str(self.id),
+            "label": str(self.label),
+            "knobs": {str(k): float(v) for k, v in self.knobs.items()},
+        }
+        if self.description:
+            d["description"] = str(self.description)
+        return d
+
+
+def parse_cartridge_presets(
+    raw_presets: Any,
+    knobs: Sequence[CartridgeKnob],
+) -> tuple[CartridgePreset, ...]:
+    """Parse optional `presets[]` from a WASM synth or FX manifest (`SPEC-043`)."""
+    if not isinstance(raw_presets, list):
+        return ()
+    knob_by_id = {k.id: k for k in knobs}
+    out: list[CartridgePreset] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw_presets):
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or f"preset_{idx + 1}").strip()
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        label = str(item.get("label") or pid).strip() or pid
+        raw_k = item.get("knobs")
+        resolved: dict[str, float] = {}
+        if isinstance(raw_k, dict):
+            for kid, val in raw_k.items():
+                spec = knob_by_id.get(str(kid))
+                if spec is not None:
+                    try:
+                        resolved[spec.id] = spec.clamp_value(float(val))
+                    except (TypeError, ValueError):
+                        pass
+        out.append(
+            CartridgePreset(
+                id=pid,
+                label=label,
+                knobs=resolved,
+                description=str(item.get("description") or "").strip(),
+            )
+        )
+    return tuple(out)
+
+
+@dataclass(frozen=True)
 class WasmCartridge:
     id: str
     name: str
@@ -136,6 +193,7 @@ class WasmCartridge:
     imports: tuple[str, ...]
     gesture_bindings: tuple[GestureBinding, ...] = ()
     knobs: tuple[CartridgeKnob, ...] = ()
+    presets: tuple[CartridgePreset, ...] = ()
     polyphony_mode: str = "monophonic"  # "monophonic" | "voice_bank"
     polyphony_banks: dict[str, tuple[tuple[int, ...], ...]] = field(default_factory=dict)
     drum_map: dict[int, str] = field(default_factory=dict)
@@ -143,6 +201,13 @@ class WasmCartridge:
 
     def default_knob_values(self) -> dict[str, float]:
         return {k.id: float(k.default) for k in self.knobs}
+
+    def resolve_preset(self, preset_id: str) -> CartridgePreset | None:
+        key = str(preset_id or "").strip().lower()
+        for p in self.presets:
+            if p.id.lower() == key or p.label.lower() == key:
+                return p
+        return None
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -159,6 +224,7 @@ class WasmCartridge:
             "wasm_sha256": self.wasm_sha256,
             "manifest_sha256": self.manifest_sha256,
             "knobs": [k.to_dict() for k in self.knobs],
+            "presets": [p.to_dict() for p in self.presets],
             "drum_map": {str(k): v for k, v in sorted(self.drum_map.items())},
             "wasm_url": f"/api/wasm-cartridges/{self.id}/module.wasm",
             "has_source": self.source_path is not None and self.source_path.is_file(),
@@ -476,6 +542,7 @@ def load_cartridge(path_or_dir: Path | str, *, verify_sha: bool = True) -> WasmC
         imports=tuple(sorted(set(binary_imports) | set(str(x) for x in (declared_imports or ())))),
         gesture_bindings=tuple(bindings),
         knobs=tuple(knobs),
+        presets=parse_cartridge_presets(doc.get("presets"), knobs),
         polyphony_mode=poly_mode,
         polyphony_banks=banks_out,
         drum_map=drum_map,
