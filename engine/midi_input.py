@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 import math
 import select
+import sys
 import threading
 import time
 from typing import Any, Callable, Sequence
@@ -535,8 +536,8 @@ class LiveMidiController:
         if cb is not None:
             try:
                 cb(ev)
-            except Exception:
-                pass
+            except Exception as exc:
+                sys.stderr.write(f"[super-studio:midi] callback error: {exc!r}\n")
 
     def _poll_loop(self) -> None:
         while not self._stop_ev.is_set():

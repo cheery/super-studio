@@ -242,3 +242,50 @@ def test_midi_preview_revolver_wasm_triangle_and_c_sample_audition(tmp_path: Pat
         assert r_syn.ok and r_syn.data["source"] == "synth"
     finally:
         studio.close()
+
+
+def test_bug061_desktop_mode_midi_and_mic_use_audio_position_sec(tmp_path: Path) -> None:
+    """BUG-061 regression: when desktop audio output is active (`backend != 'headless'`), live MIDI recording & mic start beat read `audio.position_sec` without AttributeError."""
+    from ui.gesso_app import GessoStudioApp
+
+    studio = GessoStudioApp(tmp_path / "bug061_desktop_midi", enable_audio=True, start_audio_device=False)
+    try:
+        assert studio.audio is not None
+        studio.audio.publish_scene(channels=[], notes=[])
+        # Simulate live desktop PipeWire/ALSA backend advancing playback (`position_sec`)
+        studio.audio._backend = "alsa"
+        studio.audio.advancing = True
+        studio.audio.playing = True
+        studio.is_playing = True
+
+        r_p = studio.run_command('phrase.create name="Live Desktop MIDI" bars=4')
+        assert r_p.ok
+        pid = str(r_p.data["node"]["id"])
+        assert studio.run_command(f"midi.rec_start {pid} quantize=0.25 mode=overdub").ok
+
+        # Advance audio engine 0.5 s (= 1.0 beat at 120 BPM) -> press C4 -> advance 0.5 s (= 2.0 beat) -> release C4
+        studio.audio.fill(24000)
+        assert abs(studio._current_midi_beat() - 1.0) < 0.05
+        assert studio.run_command("midi.note_on 60 vel=100").ok
+        studio.audio.fill(24000)
+        assert abs(studio._current_midi_beat() - 2.0) < 0.05
+        assert studio.run_command("midi.note_off 60").ok
+
+        r_stop = studio.run_command("midi.rec_stop")
+        assert r_stop.ok and r_stop.data["recorded_count"] == 1
+        notes = studio.controller.graph.get(pid).payload["notes"]
+        assert len(notes) == 1
+        assert int(notes[0]["pitch"]) == 60
+        assert float(notes[0]["start_beat"]) == 1.0
+        assert float(notes[0]["dur_beats"]) == 1.0
+
+        # Also verify `_hook_mic_rec_start` reads `position_sec` cleanly when `beat=None` on desktop!
+        studio.mic.close()
+        from engine.mic_capture import LiveMicRecorder, MockAudioInputBackend
+
+        studio.mic = LiveMicRecorder(backend=MockAudioInputBackend())
+        r_mic = studio.run_command("mic.rec_start backing=false")
+        assert r_mic.ok and abs(float(r_mic.data["start_beat"]) - 2.0) < 0.1
+        studio.run_command("mic.rec_stop")
+    finally:
+        studio.close()

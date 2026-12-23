@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-061: Live MIDI Recording (and Desktop Mic Start Beat) Fails Silently Because `ui/gesso/midi_mic.py` Read Nonexistent `audio.current_time_sec` Instead of `audio.position_sec`
+- **Status:** fixed (2026-12-23)
+- **Symptom:** On a live desktop session (where `audio.backend != "headless"`), live MIDI preview auditioned normally, but clicking `● Record into Phrase` and playing MIDI notes recorded zero notes (and failed on Stop), because `_current_midi_beat()` raised `AttributeError: 'LiveAudioEngine' object has no attribute 'current_time_sec'` which `LiveMidiController._dispatch()` silently swallowed; `_hook_mic_rec_start()` had the same typo when resolving the default start beat.
+- **Root cause:** `ui/gesso/midi_mic.py` accessed `self.audio.current_time_sec` instead of `LiveAudioEngine.position_sec` in `_current_midi_beat()` and `_hook_mic_rec_start()` (masked in headless tests where `audio.backend == "headless"` fell back to `time.monotonic()`), and `LiveMidiController._dispatch()` silently swallowed callback exceptions. Fixed both call sites to read `self.audio.position_sec`, logged callback exceptions to `sys.stderr`, added live coral MIDI preview notes on the Piano Roll (`ui/gesso/phrase_score.py`), live `● REC · Beat X.X · N note(s)` readout, and clean transport stop on `midi.rec_stop` when recording initiated playback.
+- **Verification:** Added `test_bug061_desktop_mode_midi_and_mic_use_audio_position_sec` in `tests/test_wrk029_live_midi_input.py` simulating active desktop audio (`backend="alsa"`, advancing `position_sec` via `fill()`), verified live MIDI note capture (`start_beat=1.0`, `dur_beats=1.0`) and desktop mic start beat (`beat=2.0`), ran `pytest -q tests/test_wrk029_live_midi_input.py tests/test_wrk054_live_mic_recording.py` + `tools/gate.py` 7/7 + `--self-test` green.
+
 ### BUG-060: Live Mic Recording (`● Record Mic Take`) Produces `NaN` Meter / 0 Frames on PipeWire Desktops (`pw-record` Missing `--raw`, Exclusive ALSA `hw:` Devices & Missing Modal Backdrop)
 - **Status:** fixed (2026-12-23)
 - **Symptom:** Clicking `● Record Mic Take` in the `◉ Mic` modal appeared to do nothing on a real PipeWire desktop: `pw-record` without `--raw` wrote a 44-byte RIFF/WAVE header (`0xFFFFFFFF` = IEEE-754 `NaN` float32) poisoning the VU meter (`rms=nan`), selecting hardware ALSA `hw:0,*` devices failed silently (`Device or resource busy`, 0 frames captured), and the Mic/MIDI modals lacked a full-screen `layer=10` backdrop hit region and visible backend error status.

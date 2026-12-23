@@ -19,6 +19,7 @@ class GessoMidiMicMixin:
         self._midi_quantize: str = "snap"  # "off" | "snap" | "0.25" | "0.5" | "1.0"
         self._midi_rec_mode: str = "overdub"  # "overdub" | "replace"
         self._midi_session: MidiRecordingSession | None = None
+        self._midi_started_playback: bool = False
         self._midi_rec_start_mono: float = 0.0
         self._midi_rec_start_beat: float = 0.0
         self._midi_ports_cache: list[MidiPortInfo] = []
@@ -133,7 +134,7 @@ class GessoMidiMicMixin:
             return max(0.0, float(self._midi_beat_override))
         bpm = max(30.0, float(self._get_bpm()))
         if self.is_playing and self.audio is not None and self.audio.backend != "headless":
-            return max(0.0, float(self.audio.current_time_sec) * bpm / 60.0)
+            return max(0.0, float(self.audio.position_sec) * bpm / 60.0)
         elapsed = max(0.0, time.monotonic() - self._midi_rec_start_mono)
         return self._midi_rec_start_beat + elapsed * bpm / 60.0
 
@@ -145,6 +146,7 @@ class GessoMidiMicMixin:
         self._midi_rec_mode = mode
         self._midi_rec_start_mono = time.monotonic()
         self._midi_rec_start_beat = 0.0
+        self._midi_started_playback = False
         self._midi_session = MidiRecordingSession(
             phrase_id=phrase_id,
             quantize_beats=q_beats,
@@ -155,6 +157,7 @@ class GessoMidiMicMixin:
         if not self.is_playing and self.audio is not None and self.audio.backend != "headless":
             try:
                 self._start_playback(mode="melody")
+                self._midi_started_playback = True
             except Exception:
                 pass
         return {
@@ -167,10 +170,17 @@ class GessoMidiMicMixin:
 
     def _hook_midi_rec_stop(self) -> dict[str, Any]:
         sess = self._midi_session
+        started_pb = self._midi_started_playback
         self._midi_session = None
+        self._midi_started_playback = False
         if sess is None:
             return {"recording": False, "phrase_id": "", "recorded_count": 0}
         end_beat = self._current_midi_beat()
+        if started_pb and self.is_playing:
+            try:
+                self.stop_playback()
+            except Exception:
+                pass
         g = self.controller.graph
         if sess.phrase_id not in g:
             return {"recording": False, "phrase_id": sess.phrase_id, "recorded_count": 0}
@@ -265,6 +275,10 @@ class GessoMidiMicMixin:
         if self._midi_dirty_ui:
             self._midi_dirty_ui = False
             self._push_notebook_update()
+        elif self._midi_session is not None:
+            self._mic_meter_tick += 1
+            if self._mic_meter_tick % 3 == 0:
+                self._push_notebook_update()
         if self.show_mic_modal and (self.mic.is_monitoring or self.mic.is_recording):
             self._mic_meter_tick += 1
             if self._mic_meter_tick % 2 == 0:
@@ -310,7 +324,7 @@ class GessoMidiMicMixin:
             if self._tr_loop_enabled and self._tr_loop_range is not None:
                 start_b = float(self._tr_loop_range[0])
             elif self.audio is not None and self.audio.backend != "headless":
-                start_b = max(0.0, float(self.audio.current_time_sec) * max(30.0, self._get_bpm()) / 60.0)
+                start_b = max(0.0, float(self.audio.position_sec) * max(30.0, self._get_bpm()) / 60.0)
         self._mic_rec_meta = {
             "track_id": track_id,
             "lane_id": lane_id or self._mic_target_lane_id or self._tr_selected_lane_id or "",
@@ -666,11 +680,15 @@ class GessoMidiMicMixin:
             rect=(mx + 14.0, my + 156.0, 224.0, 30.0),
             layer=10,
         )
-        target_lbl = f"Target: {_display_name(phr)}" if phr is not None else "Target: (no editable phrase)"
+        target_lbl = (
+            f"● REC · Beat {self._current_midi_beat():.1f} · {rec_n} note(s)"
+            if is_rec
+            else (f"Target: {_display_name(phr)}" if phr is not None else "Target: (no editable phrase)")
+        )
         ov.text(
             mx + 248.0, my + 165.0,
             self._trunc(target_lbl, 252.0, 10.0, mono=True),
-            font_size=10.0, mono=True, color=C.from_hex(0xFBBF24 if (phr and not phr.is_editable) else 0xCBD5E1),
+            font_size=10.0, mono=True, color=C.from_hex(0xFCA5A5 if is_rec else (0xFBBF24 if (phr and not phr.is_editable) else 0xCBD5E1)),
         )
 
         # Row 5: Live Monitor Bar (Held Keys + Sustain Pedal)

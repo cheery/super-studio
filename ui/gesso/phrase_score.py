@@ -1047,6 +1047,21 @@ class GessoPhraseScoreMixin:
                             stroke_width=1.4,
                             stroke_color=C.from_hex(0xF8FAFC),
                         )
+        # Live MIDI recording preview notes (`SPEC-049` / `BUG-061`)
+        if self._midi_session is not None and phrase is not None and self._midi_session.phrase_id == phrase.id:
+            cur_mb = self._current_midi_beat()
+            for mn in self._midi_session.preview_notes(cur_mb):
+                mp = int(mn["pitch"])
+                mrow = self.pr_top_pitch - mp
+                if 0 <= mrow < VISIBLE_PITCH_ROWS:
+                    mnx = grid_x + (float(mn["start_beat"]) - self.pr_left_beat) * px_b
+                    mnw = max(8.0, float(mn["dur_beats"]) * px_b)
+                    mny = grid_y0 + mrow * row_h + 1.5
+                    if mnx + mnw >= grid_x and mnx <= grid_x + grid_w:
+                        sc.rounded_rect(
+                            mnx, mny, mnw, max(6.0, row_h - 3.0), corner_radius=4.0,
+                            fill=C(244, 63, 94, 215), border_width=1.2, border_color=C.from_hex(0xFDA4AF),
+                        )
         if self._pr_marquee is not None:
             mx0 = px + min(self._pr_marquee["x0"], self._pr_marquee["x1"])
             my0 = grid_y0 + min(self._pr_marquee["y0"], self._pr_marquee["y1"])
