@@ -1,10 +1,34 @@
 """Phrase Editor (Piano Roll, Step Sequencer, Phrase Score) and Multi-Stave Partituuri Score Editor."""
 from __future__ import annotations
 
+from core.instrument_ranges import (
+    InstrumentRangeSpec,
+    PlayabilityReport,
+    analyze_phrase_playability,
+    resolve_instrument_range,
+)
 from .shared import *  # noqa: F401,F403
 
 
 class GessoPhraseScoreMixin:
+    def _active_playability_report(
+        self,
+        voice: Node | None,
+        notes: Sequence[Mapping[str, Any]],
+        *,
+        has_drum_map: bool = False,
+    ) -> tuple[InstrumentRangeSpec | None, PlayabilityReport | None]:
+        """Resolve non-blocking instrument pitch register & playability diagnostics."""
+        if voice is None:
+            return None, None
+        spec = resolve_instrument_range(
+            voice.payload,
+            voice_label=_display_name(voice),
+            has_drum_map=has_drum_map,
+        )
+        if spec is None:
+            return None, None
+        return spec, analyze_phrase_playability(notes, spec)
     def _resolve_step_lane_mode(self, phrase: Node | None, voice: Node | None) -> str:
         if self.step_lane_mode in ("kit", "scale"):
             return self.step_lane_mode
@@ -705,6 +729,8 @@ class GessoPhraseScoreMixin:
         phrase: Node | None,
         notes: list[dict[str, Any]],
         report: Any,
+        inst_spec: InstrumentRangeSpec | None = None,
+        play_rep: PlayabilityReport | None = None,
     ) -> None:
         sc = ctx.screen
         C = self.gesso.Color
@@ -810,9 +836,33 @@ class GessoPhraseScoreMixin:
             is_black = pc in BLACK_PCS
             in_key = pc in in_scale
             drum_lbl = drum_map.get(pitch)
+            is_oor = (
+                inst_spec is not None
+                and not drum_lbl
+                and (pitch < inst_spec.min_pitch or pitch > inst_spec.max_pitch)
+            )
+            is_ext = (
+                inst_spec is not None
+                and not drum_lbl
+                and not is_oor
+                and (pitch < inst_spec.comfort_min or pitch > inst_spec.comfort_max)
+            )
+            is_range_edge = (
+                inst_spec is not None
+                and not drum_lbl
+                and pitch in (inst_spec.min_pitch, inst_spec.comfort_max, inst_spec.max_pitch)
+            )
+            if drum_lbl:
+                key_fill = 0x2D1F4B
+            elif is_oor:
+                key_fill = 0x2B1019 if is_black else 0x3D1522
+            elif is_ext:
+                key_fill = 0x2A2013 if is_black else 0x3A2C18
+            else:
+                key_fill = 0x1E293B if is_black else 0x334155
             sc.rounded_rect(
                 px + 1, ry, KEY_RAIL_W - 2, row_h - 1,
-                fill=C.from_hex(0x2D1F4B if drum_lbl else (0x1E293B if is_black else 0x334155)),
+                fill=C.from_hex(key_fill),
             )
             if drum_lbl:
                 sc.text(
@@ -820,16 +870,30 @@ class GessoPhraseScoreMixin:
                     self._trunc(drum_lbl, KEY_RAIL_W - 8.0, 9.0, mono=True),
                     font_size=9.0, mono=True, bold=True, color=C.from_hex(0xFDE047),
                 )
-            elif pc == 0 or r % 3 == 0:
+            elif is_range_edge or pc == 0 or r % 3 == 0:
+                if is_oor:
+                    key_txt_col = 0x9F6B7A
+                elif inst_spec is not None and pitch == inst_spec.min_pitch:
+                    key_txt_col = 0xFDA4AF
+                elif inst_spec is not None and pitch in (inst_spec.comfort_max, inst_spec.max_pitch):
+                    key_txt_col = 0xFCD34D
+                elif pc == 0:
+                    key_txt_col = 0x38BDF8
+                else:
+                    key_txt_col = 0xCBD5E1
                 sc.text(
                     px + 6, ry + max(1.0, (row_h - 10.0) * 0.4),
-                    midi_name(pitch), font_size=10.0, mono=True,
-                    color=C.from_hex(0x38BDF8 if pc == 0 else 0xCBD5E1),
+                    midi_name(pitch), font_size=10.0, mono=True, bold=is_range_edge,
+                    color=C.from_hex(key_txt_col),
                 )
-            if mask_node is not None:
+            if is_oor:
+                row_col = C.from_hex(0x160A10 if is_black else 0x1D0D15)
+            elif mask_node is not None:
                 row_col = C.from_hex(0x060A14 if is_black else 0x080D1A)
             elif drum_lbl:
                 row_col = C.from_hex(0x18132B)
+            elif is_ext:
+                row_col = C.from_hex(0x17141F if in_key else 0x110F18)
             else:
                 row_col = (
                     C.from_hex(0x132036)
@@ -837,6 +901,27 @@ class GessoPhraseScoreMixin:
                     else (C.from_hex(0x0E1728) if in_key else C.from_hex(0x090F1C))
                 )
             sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=row_col)
+
+        # Non-blocking register boundary hairlines (physical floor/ceiling in rose, comfort ceiling in amber)
+        if inst_spec is not None and not drum_map:
+            r_min = self.pr_top_pitch - inst_spec.min_pitch
+            if 0 <= r_min < VISIBLE_PITCH_ROWS:
+                y_floor = grid_y0 + (r_min + 1) * row_h - 1.5
+                sc.rounded_rect(px + 1, y_floor, pw - 2, 1.8, fill=C(244, 63, 94, 190))
+            r_max = self.pr_top_pitch - inst_spec.max_pitch
+            if 0 <= r_max < VISIBLE_PITCH_ROWS:
+                y_ceil = grid_y0 + r_max * row_h
+                sc.rounded_rect(px + 1, y_ceil, pw - 2, 1.8, fill=C(244, 63, 94, 190))
+            if inst_spec.comfort_max < inst_spec.max_pitch:
+                r_cmax = self.pr_top_pitch - inst_spec.comfort_max
+                if 0 <= r_cmax < VISIBLE_PITCH_ROWS:
+                    y_cmax = grid_y0 + r_cmax * row_h
+                    sc.rounded_rect(px + 1, y_cmax, pw - 2, 1.3, fill=C(245, 158, 11, 135))
+            if inst_spec.comfort_min > inst_spec.min_pitch:
+                r_cmin = self.pr_top_pitch - inst_spec.comfort_min
+                if 0 <= r_cmin < VISIBLE_PITCH_ROWS:
+                    y_cmin = grid_y0 + (r_cmin + 1) * row_h - 1.2
+                    sc.rounded_rect(px + 1, y_cmin, pw - 2, 1.2, fill=C(245, 158, 11, 120))
 
         sc.push_clip(grid_x, grid_y0, grid_w - 1, grid_h)
         # Subtle warm amber highlight over custom tuplet / weighted rhythm cells (`SPEC-041`)
@@ -959,7 +1044,12 @@ class GessoPhraseScoreMixin:
                 mask_node is not None
                 and not phrase_mask_is_allowed(mask_node.payload, float(nt.get("start_beat", 0.0)), pitch)
             )
-            if phrase is not None and phrase.is_derived:
+            play_sev = play_rep.note_severity.get(idx) if play_rep is not None else None
+            if play_sev == "impossible":
+                # Non-blocking realism alert: out-of-range pitch or unplayable violin double/multi-stop
+                base_col = 0xE11D48 if is_sel else 0xBE123C
+                bdr_default = 0xFB7185
+            elif phrase is not None and phrase.is_derived:
                 base_col = 0xD97706
                 bdr_default = 0xFCD34D
             elif is_outside_mask:
@@ -969,14 +1059,24 @@ class GessoPhraseScoreMixin:
             else:
                 base_col = 0x0EA5E9 if is_sel else 0x0284C7
                 bdr_default = 0x7DD3FC
+            if play_sev == "impossible":
+                bdr_w = 2.0
+                bdr_hex = 0xFFE4E6 if is_sel else 0xFB7185
+            elif play_sev == "warn":
+                bdr_w = 1.8
+                bdr_hex = 0xF8FAFC if is_sel else 0xF59E0B
+            else:
+                bdr_w = 1.8 if (is_sel or shells) else 1.0
+                bdr_hex = 0xF8FAFC if is_sel else (0xFDE047 if shells else bdr_default)
             sc.rounded_rect(
                 nx, ny, nw, nh, corner_radius=4.0,
                 fill=C.from_hex(base_col),
-                border_width=1.8 if (is_sel or shells) else 1.0,
-                border_color=C.from_hex(0xF8FAFC if is_sel else (0xFDE047 if shells else bdr_default)),
+                border_width=bdr_w,
+                border_color=C.from_hex(bdr_hex),
             )
             syl_info = syl_by_note_idx.get(idx)
-            badge_prefix = f"{badges} " if badges else ""
+            play_prefix = "! " if play_sev == "impossible" else ("~ " if play_sev == "warn" else "")
+            badge_prefix = f"{play_prefix}{badges} " if badges else play_prefix
             note_lbl_base = drum_map.get(pitch) or midi_name(pitch)
             if syl_info is not None and nw >= 20.0:
                 syl_raw, is_mel = syl_info
@@ -987,16 +1087,16 @@ class GessoPhraseScoreMixin:
                 sc.text(
                     nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
                     shown_lbl, font_size=10.0, mono=True, bold=True,
-                    color=C.from_hex(0xE2E8F0 if is_mel else 0xFEF08A),
+                    color=C.from_hex(0xFFE4E6 if play_sev == "impossible" else (0xFDE68A if play_sev == "warn" else (0xE2E8F0 if is_mel else 0xFEF08A))),
                 )
             elif nw >= 20.0:
-                lbl_txt = f"{badge_prefix}{note_lbl_base}" if nw >= 38.0 else (badges or note_lbl_base)
+                lbl_txt = f"{badge_prefix}{note_lbl_base}" if nw >= 38.0 else (play_prefix.strip() + (badges or note_lbl_base))
                 max_ch = max(2, int((nw - 6.0) // 6.0))
                 shown_lbl = lbl_txt if len(lbl_txt) <= max_ch else lbl_txt[: max(1, max_ch - 1)] + "…"
                 sc.text(
                     nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
                     shown_lbl, font_size=10.0, mono=True, bold=True,
-                    color=C.from_hex(0xFDE047 if (pitch in drum_map) else (0xFEF08A if badges else 0xF8FAFC)),
+                    color=C.from_hex(0xFFE4E6 if play_sev == "impossible" else (0xFDE68A if play_sev == "warn" else (0xFDE047 if (pitch in drum_map) else (0xFEF08A if badges else 0xF8FAFC)))),
                 )
 
             # Zero-collision Slide Curves & Draggable Diamond Handles — rendered ONLY for notes wearing `slide` shell!
@@ -1243,6 +1343,9 @@ class GessoPhraseScoreMixin:
         lyrics_text = self._phrase_lyrics(phrase) if phrase else ""
         report = align_lyrics_to_notes(lyrics_text, notes)
         derived_mark = " · ƒ DERIVED" if (phrase is not None and phrase.is_derived) else ""
+        inst_spec, play_rep = self._active_playability_report(
+            voice, notes, has_drum_map=bool(self._active_drum_map()),
+        )
 
         # View Mode Toggle: Piano Roll | Step Sequencer | Sheet Music (`SPEC-022` / `SPEC-032`) + Meter Selector (`WRK-027`)
         nb.segmented_tabs(
@@ -1299,14 +1402,44 @@ class GessoPhraseScoreMixin:
                 if self._pr_grid_sel is not None:
                     g_lbl = f"Grid [{self._pr_grid_sel[0]:g}..{self._pr_grid_sel[1]:g}b]"
                     sc.text(hdr_info_x, py + 7, self._trunc(g_lbl, rem_hdr_w, 10.0), font_size=10.0, bold=True, color=C.from_hex(0x38BDF8))
+                elif play_rep is not None and (play_rep.impossible_count > 0 or play_rep.warn_count > 0):
+                    sel_one = sorted(i for i in self.selected_note_indices if 0 <= i < len(notes))
+                    sel_reason = play_rep.note_reason.get(sel_one[0]) if len(sel_one) == 1 else None
+                    sel_sev = play_rep.note_severity.get(sel_one[0]) if len(sel_one) == 1 else None
+                    if sel_reason and sel_sev in ("impossible", "warn"):
+                        pfx = "!" if sel_sev == "impossible" else "~"
+                        hdr_msg = f"{pfx} {play_rep.spec.label}: {sel_reason}"
+                        is_imp_hdr = sel_sev == "impossible"
+                    else:
+                        hdr_msg = play_rep.summary
+                        is_imp_hdr = play_rep.impossible_count > 0
+                    pill_w = min(rem_hdr_w - 4.0, max(72.0, len(hdr_msg) * 6.0 + 14.0))
+                    sc.rounded_rect(
+                        hdr_info_x, py + 3.5, pill_w, 21.0, corner_radius=4.0,
+                        fill=C(190, 18, 60, 115) if is_imp_hdr else C(180, 83, 9, 95),
+                        border_width=1.0,
+                        border_color=C.from_hex(0xFB7185 if is_imp_hdr else 0xF59E0B),
+                    )
+                    sc.text(
+                        hdr_info_x + 6.0, py + 7.5,
+                        self._trunc(hdr_msg, pill_w - 10.0, 9.5, mono=True),
+                        font_size=9.5, mono=True, bold=True,
+                        color=C.from_hex(0xFFE4E6 if is_imp_hdr else 0xFEF3C7),
+                    )
                 else:
+                    clean_info = (
+                        f"✓ {inst_spec.label} {inst_spec.range_text()} · {len(notes)}n · {length_bars:.0f}b{derived_mark}"
+                        if inst_spec is not None
+                        else f"{midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)} · {len(notes)}n · {length_bars:.0f}b{derived_mark}"
+                    )
+                    clean_col = (
+                        0x34D399 if (active_mask_pr is not None and mask_enforced)
+                        else (0xC084FC if active_mask_pr is not None else (0xFBBF24 if derived_mark else (0x5EEAD4 if inst_spec is not None else 0xE2E8F0)))
+                    )
                     sc.text(
                         hdr_info_x, py + 7,
-                        self._trunc(
-                            f"{midi_name(self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1)}..{midi_name(self.pr_top_pitch)} · {len(notes)}n · {length_bars:.0f}b{derived_mark}",
-                            rem_hdr_w, 10.0,
-                        ),
-                        font_size=10.0, bold=True, color=C.from_hex(0x34D399 if (active_mask_pr is not None and mask_enforced) else (0xC084FC if active_mask_pr is not None else (0xFBBF24 if derived_mark else 0xE2E8F0))),
+                        self._trunc(clean_info, rem_hdr_w, 10.0),
+                        font_size=10.0, bold=True, color=C.from_hex(clean_col),
                     )
 
             # When a beat/span is selected on the Grid Ruler, show inline hierarchical split pills (`SPEC-041`),
@@ -1343,7 +1476,10 @@ class GessoPhraseScoreMixin:
             z_in_r = (px + pw - 30.0, py + 3.0, 24.0, 22.0)
             nb.button("btn_pr_zoom_out", "−", accent=C.from_hex(0x475569), rect=z_out_r)
             nb.button("btn_pr_zoom_in", "+", accent=C.from_hex(0x475569), rect=z_in_r)
-            self._render_piano_roll_grid(ctx, px, py, pw, ph, phrase, notes, report)
+            self._render_piano_roll_grid(
+                ctx, px, py, pw, ph, phrase, notes, report,
+                inst_spec=inst_spec, play_rep=play_rep,
+            )
 
         # --- Bottom Realization Take Bar (right-clickable! + unobtrusive `▦ MIDI` pill, `SPEC-049`) ---
         bar_y = py + ph + 6.0
@@ -1624,9 +1760,22 @@ class GessoPhraseScoreMixin:
                 font_size=11.5, bold=True, color=C.from_hex(0xF8FAFC),
             )
             sc.text(
-                rx + 18, vy + 28,
+                rx + 18, vy + 26,
                 f"Engine: {voice.payload.get('engine_id', '?')} · {voice.payload.get('model_ref', '')}",
-                font_size=10.5, mono=True, color=C.from_hex(0x94A3B8), max_width=rw - 36,
+                font_size=10.0, mono=True, color=C.from_hex(0x94A3B8), max_width=rw - 36,
             )
+            if play_rep is not None:
+                rng_col = 0xFDA4AF if play_rep.impossible_count > 0 else (0xFCD34D if play_rep.warn_count > 0 else 0x5EEAD4)
+                rng_line = (
+                    f"Range {play_rep.spec.range_text()} · {play_rep.summary}"
+                    if (play_rep.impossible_count > 0 or play_rep.warn_count > 0)
+                    else f"Range {play_rep.spec.range_text()} · ✓ playable"
+                )
+                sc.text(
+                    rx + 18, vy + 43,
+                    self._trunc(rng_line, rw - 36.0, 9.5, mono=True),
+                    font_size=9.5, mono=True, bold=(play_rep.impossible_count > 0),
+                    color=C.from_hex(rng_col),
+                )
             sc.hit_region(f"node:{voice.id}", rx + 10, vy, rw - 20, 62.0, capture_drag=False)
 

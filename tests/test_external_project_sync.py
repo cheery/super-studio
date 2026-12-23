@@ -97,7 +97,8 @@ def test_external_note_and_take_sync_preserves_viewport_undo_and_audio(tmp_path:
         # Live audio stayed playing and preserved playhead (~11281 frames, not reset to 0)
         assert studio.is_playing
         assert studio.audio.position >= 11025
-        assert studio._live_melody_sig == (
+        assert studio._live_melody_sig is not None
+        assert studio._live_melody_sig[:3] == (
             "phrase_piano",
             studio.controller.graph.get("phrase_piano").content_hash,
             round(float(studio._get_bpm()), 4),

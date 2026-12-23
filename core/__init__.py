@@ -25,6 +25,17 @@ from .graph import (
     migrate_graph_dict,
 )
 from .hashing import canonical_decimal_str, canonical_json, sha256_hex
+from .instrument_ranges import (
+    ChordPlayabilityResult,
+    INSTRUMENT_RANGES,
+    InstrumentRangeSpec,
+    PlayabilityIssue,
+    PlayabilityReport,
+    analyze_phrase_playability,
+    check_bowed_string_chord,
+    pitch_label,
+    resolve_instrument_range,
+)
 from .interchange import (
     MidiDocument,
     MidiTrackData,
@@ -137,6 +148,7 @@ from .shells import (
 )
 
 __all__ = [
+    "ChordPlayabilityResult",
     "CoreError",
     "CycleError",
     "Derivation",
@@ -149,7 +161,11 @@ __all__ = [
     "EngravedRest",
     "EngravedStaff",
     "ExternalSyncDiff",
+    "INSTRUMENT_RANGES",
+    "InstrumentRangeSpec",
     "KeySignatureInfo",
+    "PlayabilityIssue",
+    "PlayabilityReport",
     "MidiDocument",
     "MidiTrackData",
     "StaffExportSpec",
@@ -193,6 +209,7 @@ __all__ = [
     "VALID_RHYTHM_MODES",
     "VALID_SLIDE_CURVES",
     "VALID_VOICINGS",
+    "analyze_phrase_playability",
     "apply_note_shell",
     "apply_rhythm_to_phrase",
     "arpeggiate_phrase",
@@ -203,6 +220,7 @@ __all__ = [
     "canonical_decimal_str",
     "canonical_json",
     "canonical_time_sig",
+    "check_bowed_string_chord",
     "chord_presets_for_key",
     "compute_content_hash",
     "compute_invocation_hash",
@@ -232,10 +250,12 @@ __all__ = [
     "parse_key_signature",
     "parse_progression",
     "parse_time_signature",
+    "pitch_label",
     "punch_overlay_phrase",
     "remove_note_shell",
     "repeat_phrase",
     "resolve_chord_symbol_name",
+    "resolve_instrument_range",
     "retrograde_phrase",
     "scale_time_phrase",
     "sha256_hex",

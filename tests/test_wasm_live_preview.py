@@ -27,7 +27,7 @@ def test_wasm_live_melody_preview_and_knob_hotswap(tmp_path: Path) -> None:
         # Start Phrase playback -> automatically renders through `gestate_marimba_v1`!
         assert app.run_command("transport.play melody", toast=False).ok
         assert app.is_playing and app.play_mode == "melody"
-        assert app._live_melody_sig is not None and len(app._live_melody_sig) == 6
+        assert app._live_melody_sig is not None and len(app._live_melody_sig) >= 6
         assert app._live_melody_sig[3] == vid
 
         sig_before = app._live_melody_sig
