@@ -2,6 +2,16 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
+## 2026-12-23 — Session 034: Ship `docs/learning/` + `WRK-051` Project Switcher/Export, `WRK-052` C Monitor A/B, `WRK-053` Zen Mode & `WRK-055` Zero-Dep MIDI/MusicXML/PDF
+
+- **Decisions:** `DEC-071`, `DEC-072`, `DEC-073`, `DEC-074` (see [DECISIONS.md](DECISIONS.md)).
+
+### Kaizen
+
+- **Learned:** (1) Keeping new UI features in dedicated mixins (`ui/gesso/projects_modal.py`, `ui/gesso/zen_transport.py`) and pure stdlib modules (`core/interchange.py`, `engine/project_io.py`) after Session 033's modularization let four full roadmap cards ship cleanly with zero `L02-vertical-file-size` lamps; (2) rendering real `pdftoppm` PNGs of our zero-dep PDF exporter immediately caught tight 4-flat header spacing and touching adjacent syllables (`"nemars"` → `"nen  mars"`).
+- **Mistakes & mechanism:** (1) Initial `WRK-051` Topbar layout shifted `?` away from `vw - 210` (caught by `tests/test_mixer_complete.py::test_in_context_help_popover_adapts_by_view_and_stays_compact`) → restored canonical `?`/`Undo`/`Redo` anchors with responsive `◫`/`⬇`/`¶` sizing across `1219 px`–`1440+ px`; (2) `WRK-053` `track.resync` initially called `cascade_stale_procedural_phrases(g)` without `root_id` (caught immediately by `tests/test_wrk053_zen_mode_and_resync.py`) → switched to direct derived-phrase stale refresh before take recompute; (3) `L01-cold-start-size` caught `DECISIONS.md` crossing `40.8 KB` → archived `DEC-050..059` verbatim to `docs/archive/DECISIONS-2026-12-early.md`.
+- **Next:** Ready to pull `WRK-050` (Finnish SVS word-boundary & quantity clarity), `WRK-029` (Live MIDI controller input), or `WRK-054` (Live mic/audio recording).
+
 ## 2026-12-23 — Session 033: 5S Lean Maintenance Audit, `BUG-056` Fail-Closed Gate Fix, `DECISIONS.md` Split & Monolith Modularization
 
 - **Decisions:** `DEC-068`, `DEC-069`, `DEC-070` (see [DECISIONS.md](DECISIONS.md)); also logged commit `3342a2b` (Song Title `#project.title` & Memories `#project.notes` canonical text nodes).
@@ -91,13 +101,3 @@
 - **Learned:** (1) Gestate's `audioextract` CSE merges multiple `mkKnob` calls that share the same initial literal (e.g., `mkKnob 0.0`); declaring explicit named `Chan Float` channels (`0.0 ::: mkSig (wait gAmpChan)`) guarantees unique control slots for every gesture & knob parameter. (2) Gestate's `slew` takes a `0..1` per-sample coefficient (not Hz/sec) — our `wasm_nonfinite_samples` safety counter caught the NaN blowup on the very first smoke test! (3) Python's stdlib `wave` module only reads PCM format tag `1` (not IEEE float tag `3`); emitting PCM16 WAV from `wasm_worker.mjs` ensures zero-dependency compatibility even without `soundfile`.
 - **Mistakes & mechanism:** (1) `ui/commands.py:_tokenize_raw_kv` initially disallowed `.` in kwarg keys, dropping `knob.body_warmth=0.88` -> caught immediately by `tests/test_wasm_cartridge.py` and fixed in 1 line (`[A-Za-z0-9_.]*`). (2) Visual inspection of `wasm_voice_editor.png` caught duplicate slider value readouts (`nb.slider` draws its own value) -> cleaned up immediately and re-verified on `wasm_voice_editor.png`, `step_sequencer_kit.png`, and `step_sequencer_scale.png`.
 - **Next:** Ready to compose beats & melodies with Gestate WASM cartridges + Step Sequencer right now (and pull `WRK-007-full` Neural Drums on Modal next month when budget refreshes!).
-
-## 2026-12-21 — Session 024: Ship `WRK-024` Parametric Voice Sample Synthesizer & Timbre Designer (`SPEC-021`) + `BUG-027`
-
-- **Decisions:** `DEC-032` (archived in [DECISIONS-2026-12-early.md](docs/archive/DECISIONS-2026-12-early.md)).
-
-### Kaizen
-
-- **Learned:** Separating log-magnitude STFT frames via real cepstral liftering (`lifter_order=34`) makes `formant_shift`, `pitch_bias`, and dual-voice `morph` completely orthogonal in ~40 lines of pure NumPy with zero muddy double-echo artifacts.
-- **Mistakes & mechanism:** (1) `nb.slider(...)` takes `value=` as a keyword-only arg -> caught in 2 s by `tests/test_voice_designer.py`; (2) visual PNG inspection of `voice_designer_modal.png` caught color emoji rendering as a missing-glyph box in DejaVuSans and `"Preset: smoky"` brushing `☰ DAG` in the Topbar -> swapped to bundled glyph `◉` and bounded Topbar status via `self._trunc(..., 48.0)` cleanly.
-- **Next:** Commit `WRK-024` and enjoy composing *"Itse tehty"* — ready to fix any real songwriting wrinkles as they appear!

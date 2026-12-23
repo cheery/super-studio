@@ -25,6 +25,17 @@ from .graph import (
     migrate_graph_dict,
 )
 from .hashing import canonical_decimal_str, canonical_json, sha256_hex
+from .interchange import (
+    MidiDocument,
+    MidiTrackData,
+    StaffExportSpec,
+    export_musicxml,
+    export_sheet_pdf,
+    parse_midi_bytes,
+    read_midi_file,
+    write_midi_bytes,
+    write_midi_file,
+)
 from .kinds import (
     KindSpec,
     NodeKindRegistry,
@@ -136,6 +147,15 @@ __all__ = [
     "EngravedStaff",
     "ExternalSyncDiff",
     "KeySignatureInfo",
+    "MidiDocument",
+    "MidiTrackData",
+    "StaffExportSpec",
+    "export_musicxml",
+    "export_sheet_pdf",
+    "parse_midi_bytes",
+    "read_midi_file",
+    "write_midi_bytes",
+    "write_midi_file",
     "PERCUSSION_STAFF_MAP",
     "VALID_CLEFS",
     "clef_bottom_diatonic",

@@ -1534,6 +1534,9 @@ class GessoStudioApp(
             ))
             items.append(("Repeat ×2", format_command("phrase.repeat", nid, times=2), 0x6366F1))
             items.append(("Detect Key → #key", format_command("key.detect", nid, bind=True), 0x818CF8))
+            items.append(("⬇ Export MIDI (.mid)", format_command("export.midi", nid), 0x16A34A))
+            items.append(("⬇ Export MusicXML", format_command("export.musicxml", nid), 0x0284C7))
+            items.append(("⬇ Export Sheet PDF", format_command("export.pdf", nid), 0x7C3AED))
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid), 0xF59E0B))
                 items.append(("↻ Recompute", format_command("node.recompute", nid, **{"async": True}), 0x0EA5E9))
@@ -1548,6 +1551,9 @@ class GessoStudioApp(
         elif node.kind == "score":
             items.append(("♬ Open Partituuri", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
             items.append(("✦ Render → Track", format_command("score.to_track", nid, seed=self.seed_value, **{"async": True}), 0xA855F7))
+            items.append(("⬇ Export MIDI (.mid)", format_command("export.midi", nid), 0x16A34A))
+            items.append(("⬇ Export MusicXML", format_command("export.musicxml", nid), 0x0284C7))
+            items.append(("⬇ Export Sheet PDF", format_command("export.pdf", nid), 0x7C3AED))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
             deps = self.controller.graph.downstream(nid, recursive=True)
             if deps:
@@ -1574,6 +1580,8 @@ class GessoStudioApp(
             else:
                 items.append(("× Delete Take", format_command("node.delete", nid), 0xEF4444))
         else:
+            if node.kind == "track":
+                items.append(("⬇ Export MIDI (.mid)", format_command("export.midi", nid), 0x16A34A))
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid, rebind_tags=True), 0xF59E0B))
                 items.append(("↻ Recompute", format_command("node.recompute", nid, **{"async": True}), 0x0EA5E9))

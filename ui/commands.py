@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .cmd import (
+    CmdInterchangeMixin,
     CmdPhraseVoiceScoreMixin,
     CmdProceduralLabMixin,
     CmdTrackMixerMixin,
@@ -9,7 +10,7 @@ from .cmd import (
 from .cmd.shared import *  # noqa: F401,F403
 
 
-class CommandBus(CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerMixin):
+class CommandBus(CmdInterchangeMixin, CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerMixin):
     """Single command execution & transcript recording bus for Super Studio (`SPEC-015`)."""
 
     def __init__(
@@ -99,6 +100,7 @@ class CommandBus(CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerM
         g = c.graph
 
         for handler in (
+            self._dispatch_interchange,
             self._dispatch_procedural_lab,
             self._dispatch_phrase_voice_score,
             self._dispatch_track_mixer,

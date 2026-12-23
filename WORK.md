@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — ready to promote `WRK-055`, `WRK-050`, `WRK-029`, or `WRK-054`.)*
+*(Queue open — ready to promote `WRK-050`, `WRK-029`, `WRK-054`, or a Modal training card.)*
 
 ## Next (Ordered Roadmap)
 
@@ -32,10 +32,6 @@
 - **Because:** Singing a rough melody, recording real Finnish vocals, or tracking an acoustic guitar/percussion take directly into Super Studio — with backing Track/Loop playback in headphones and full access to Gestate WASM FX, Mixer sends, and future vocal/transcriber models — unlocks genuine human+AI hybrid production.
 - **Postcondition:** Lock-free native C ALSA/PipeWire audio-input capture thread (with input level meter, armed-track/count-in backing playback, configurable round-trip latency offset, and automatic content-addressed WAV commit into canonical `realization` nodes wired onto the active Track with Undo/Redo), verified by mock PCM capture stream tests + `tools/gate.py` 7/7 green.
 
-### WRK-055: Unobtrusive Standard MIDI (`.mid`) Import/Export & Partituuri MusicXML / Vector PDF Export
-- **Because:** Collaborating with other musicians, printing clean sheet music from `score` Partituuri nodes, or bringing existing `.mid` sketches into Super Studio requires standard interchange formats — without adding toolbar bloat to daily composing.
-- **Postcondition:** Pure stdlib SMF `.mid` reader/writer and MusicXML + vector PDF exporter in `core/` (`G06` clean, zero external dependencies), surfaced completely out of the way via drag-and-drop `.mid` import onto the window, right-click context menu (`Export MIDI / MusicXML / PDF`) on `phrase`/`score`/`track` nodes, Project Export dialog (`WRK-051`), and CLI commands (`import.midi`, `export.midi`, `export.musicxml`, `export.pdf`), verified by round-trip MIDI + MusicXML/PDF tests + `tools/gate.py` 7/7 green.
-
 ### WRK-048: [Optional / Future] Out-of-Process CLAP / LV2 / VST3 Plugin Worker Bridge (`SPEC-040`)
 - **Because:** External musicians/collaborators occasionally want existing CLAP, LV2, or VST3/VSTi synths and effects, yet loading binary plugins in-process or embedding native plugin GUIs inside Gesso would compromise Super Studio's crash isolation, zero-GIL C audio engine, clean GPU UI, and provenance-first portability.
 - **Spec:** `specs/040-optional-out-of-process-plugin-host.md`
@@ -43,7 +39,12 @@
 
 ## Done
 
-> Showing the 12 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 13 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-055: Unobtrusive Standard MIDI (`.mid`) Import/Export & Partituuri MusicXML / Vector PDF Export (`SPEC-047`)
+- **Because:** Collaborating with other musicians, printing clean sheet music from `score` Partituuri nodes, or pulling existing `.mid` sketches (e.g. from Reaper) into Super Studio required standard interchange formats without adding toolbar bloat.
+- **Spec:** `specs/047-midi-musicxml-pdf-interchange.md`
+- **Postcondition:** Shipped zero-dependency pure stdlib `core/interchange.py` (`G06-core-boundary` clean: SMF Format 0 & 1 `.mid` reader/writer with VLQ/running-status/tempo/meter/key/lyrics support, MusicXML 4.0 Partwise exporter with `divisions=240`, and multi-page A4 Vector PDF 1.4 sheet music writer with WinAnsi Finnish support, vector clefs, key/time signatures, tilted elliptical noteheads, beams, ties, tuplets & lyrics), `import.midi` / `export.{midi,musicxml,pdf}` `CommandBus` verbs (`ui/cmd/interchange.py`), drag-and-drop `.mid`/`.midi` import (`ui/gesso/handlers_mix.py`), right-click context menu export items on `phrase`/`score`/`track` (`ui/gesso_app.py`), and slim Notation/MIDI export buttons inside the Project Export modal (`ui/gesso/projects_modal.py`); verified by `tests/test_wrk055_midi_musicxml_pdf.py` (`POS-01..04`, `NEG-01`), visual inspection of `pdftoppm`-rendered PDF `/tmp/wrk055_sheet_sample.png` & `/tmp/wrk055_export_modal_with_notation.png`, `tests/test_wrk051_project_switcher_and_export.py` + `tests/test_notation_and_score.py` (`9 passed`), and `tools/gate.py` 7/7 + `--self-test` (0 lamps) green.
 
 ### WRK-053: Focus / Zen Mode with Pinned Background Track/Loop Transport & `↻ Resync` Bar (`SPEC-046`)
 - **Because:** Musicians editing a Phrase, Lyrics, Score, or `ƒ Lab` board wanted a calm, uncluttered Focus/Zen canvas while keeping a pinned backing Track/Loop playing continuously underneath with a 1-click `↻ Resync` button to pull fresh edits into the backing arrangement on demand.

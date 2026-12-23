@@ -290,9 +290,9 @@ class GessoProjectsModalMixin:
         C = self.gesso.Color
 
         mw = min(540.0, vw - 48.0)
-        mh = min(344.0, vh - 96.0)
+        mh = min(392.0, vh - 84.0)
         mx = max(24.0, (vw - mw) * 0.5)
-        my = max(58.0, (vh - mh) * 0.42)
+        my = max(50.0, (vh - mh) * 0.42)
 
         sc.hit_region("export_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
         ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(4, 8, 18, 165))
@@ -343,8 +343,15 @@ class GessoProjectsModalMixin:
             nb.button(bid, blbl, accent=C.from_hex(bcol), rect=(bx + 8.0, by + 8.0, col_w - 16.0, 28.0), layer=10)
             ov.text(bx + 10.0, by + 42.0, self._trunc(bdesc, col_w - 20.0, 9.2), font_size=9.2, color=C.from_hex(0x94A3B8))
 
+        # Slim Score / Phrase Interchange row (MIDI / MusicXML / Sheet PDF) (`WRK-055`)
+        not_y = row2_y + 72.0
+        not_w = (mw - 48.0) / 3.0
+        nb.button("btn_exp_midi", "⬇ MIDI (.mid)", accent=C.from_hex(0x0F766E), rect=(mx + 16.0, not_y, not_w, 26.0), layer=10)
+        nb.button("btn_exp_musicxml", "⬇ MusicXML", accent=C.from_hex(0x1D4ED8), rect=(mx + 24.0 + not_w, not_y, not_w, 26.0), layer=10)
+        nb.button("btn_exp_pdf", "⬇ Sheet PDF", accent=C.from_hex(0x6D28D9), rect=(mx + 32.0 + not_w * 2.0, not_y, not_w, 26.0), layer=10)
+
         # Status / result banner at bottom
-        stat_y = row2_y + 78.0
+        stat_y = not_y + 34.0
         ov.rounded_rect(
             mx + 16.0, stat_y, mw - 32.0, 44.0, corner_radius=6.0,
             fill=C.from_hex(0x090F1E), border_width=1.0,
@@ -492,3 +499,30 @@ class GessoProjectsModalMixin:
             ("btn_exp_zip", "zip"),
         ):
             nb.on_click(_bid)(_make_export_handler(_mode))
+
+        def _make_notation_export_handler(verb: str) -> Any:
+            def _h(ctx: Any) -> None:
+                focal = self._focal_node()
+                target = (
+                    focal
+                    if (focal is not None and focal.kind in ("score", "phrase"))
+                    else (self._active_score() or self._active_phrase())
+                )
+                if target is None:
+                    self._export_modal_err = "No Score or Phrase available to export."
+                    return
+                self._export_modal_err = ""
+                res = self.run_command(format_command(verb, target.id), ctx=ctx)
+                if res.ok:
+                    self._export_modal_status = res.summary
+                    self._last_export_summary = res.summary
+                else:
+                    self._export_modal_err = res.error or res.summary
+            return _h
+
+        for _bid, _verb in (
+            ("btn_exp_midi", "export.midi"),
+            ("btn_exp_musicxml", "export.musicxml"),
+            ("btn_exp_pdf", "export.pdf"),
+        ):
+            nb.on_click(_bid)(_make_notation_export_handler(_verb))

@@ -839,6 +839,9 @@ class GessoMixHandlersMixin:
             if not paths:
                 return
             first_path = str(paths[0])
+            if first_path.lower().endswith((".mid", ".midi")):
+                self.run_command(format_command("import.midi", first_path), ctx=ctx)
+                return
             if first_path.lower().endswith(".sswasmfx.zip"):
                 self._wasm_fx_cart_cache = None
                 self.run_command(format_command("wasm_fx.import", first_path), ctx=ctx)
