@@ -1140,13 +1140,18 @@ class RunnerProceduralMixin:
                 if cur_prog_id and cur_prog_id in graph and graph.get(cur_prog_id).is_editable:
                     ds_prog = graph.downstream(cur_prog_id, recursive=False)
                     if set(ds_prog) <= {node_id}:
-                        graph.update_node(cur_prog_id, {"value": prog_txt, "language": "", "role": "chords"}, label=f"Chords ({prog_txt[:28]})")
+                        graph.update_node(
+                            cur_prog_id,
+                            {"value": prog_txt, "language": "", "role": "chords"},
+                            name=f"Chords: {prog_txt[:20]}",
+                            label=f"Chords ({prog_txt[:28]})",
+                        )
                     else:
-                        new_p = graph.create_node("text", {"value": prog_txt, "language": "", "role": "chords"}, name="", label=f"Chords ({prog_txt[:28]})")
+                        new_p = graph.create_node("text", {"value": prog_txt, "language": "", "role": "chords"}, name=f"Chords: {prog_txt[:20]}", label=f"Chords ({prog_txt[:28]})")
                         eff_inputs["progression"] = (new_p.id,)
                         inputs_changed = True
                 else:
-                    new_p = graph.create_node("text", {"value": prog_txt, "language": "", "role": "chords"}, name="", label=f"Chords ({prog_txt[:28]})")
+                    new_p = graph.create_node("text", {"value": prog_txt, "language": "", "role": "chords"}, name=f"Chords: {prog_txt[:20]}", label=f"Chords ({prog_txt[:28]})")
                     eff_inputs["progression"] = (new_p.id,)
                     inputs_changed = True
         if orig.command == "phrase.euclidean":

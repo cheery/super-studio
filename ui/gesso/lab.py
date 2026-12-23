@@ -880,21 +880,18 @@ class GessoLabMixin:
         def _on_lab_chd_gate(ctx: Any) -> None:
             self._lab_chd_gate = str(ctx.value("lab_chd_gate"))
 
-        for _pid_btn, _prog_str in (
-            ("btn_lab_chd_p1", "C | G | Am | F"),
-            ("btn_lab_chd_p2", "Am | F | C | G"),
-            ("btn_lab_chd_p3", "Dm7 | G7 | Cmaj7 | Cmaj7"),
-        ):
-            def _make_chd_preset(ps: str) -> Any:
+        for _p_idx, _pid_btn in enumerate(("btn_lab_chd_p1", "btn_lab_chd_p2", "btn_lab_chd_p3")):
+            def _make_chd_preset(idx: int) -> Any:
                 def _h(ctx: Any) -> None:
-                    self._lab_chd_prog = ps
+                    presets = chord_presets_for_key(self._get_key())
+                    self._lab_chd_prog = presets[idx][1]
                     self._render_studio(ctx)
                 return _h
-            nb.on_click(_pid_btn)(_make_chd_preset(_prog_str))
+            nb.on_click(_pid_btn)(_make_chd_preset(_p_idx))
 
         @nb.on_click("btn_lab_chd_create")
         def _on_lab_chd_create(ctx: Any) -> None:
-            prog = self._lab_chd_prog.strip() or "Am | F | C | G"
+            prog = self._lab_chd_prog.strip() or chord_presets_for_key(self._get_key())[0][1]
             raw_b = (self._lab_chd_bars or "auto").strip().lower()
             bars_v: float | str = "auto" if raw_b in ("", "auto", "none") else float(raw_b)
             oct_v = int(self._lab_chd_oct or "3")
@@ -926,7 +923,7 @@ class GessoLabMixin:
             if not (src.is_derived and getattr(src.origin, "command", "") == "phrase.chords"):
                 ctx.toast("Selected block source is not a Chord phrase")
                 return
-            prog = self._lab_chd_prog.strip() or "Am | F | C | G"
+            prog = self._lab_chd_prog.strip() or chord_presets_for_key(self._get_key())[0][1]
             raw_b = (self._lab_chd_bars or "auto").strip().lower()
             bars_v: float | str = "auto" if raw_b in ("", "auto", "none") else float(raw_b)
             self.run_command(
@@ -1312,17 +1309,44 @@ class GessoLabMixin:
         iw = insp_w - 16.0
 
         if self._lab_right_tab == "chords":
-            # === Inline Chords Editor ===
+            # === Inline Chords Editor (`BUG-058`: key- & mode-aware Roman presets + live preview) ===
+            cur_key = self._get_key()
+            chd_presets = chord_presets_for_key(cur_key)
             sc.text(ix, iy, "Chord Progression", font_size=10.0, bold=True, color=C.from_hex(0x34D399))
-            nb.text_input("lab_chd_prog", "", value=self._lab_chd_prog, placeholder="Am | F | C | G or i | VI | III | VII", rect=(ix, iy + 16.0, iw, 26.0))
+            key_badge = f"Key: {cur_key}"
+            sc.text(
+                ix + max(108.0, iw - len(key_badge) * 5.6), iy + 1.0,
+                self._trunc(key_badge, max(60.0, iw - 108.0), 8.8),
+                font_size=8.8, mono=True, bold=True, color=C.from_hex(0x38BDF8),
+            )
+            nb.text_input("lab_chd_prog", "", value=self._lab_chd_prog, placeholder="I | V | vi | IV  or  F | C | Dm | Bb", rect=(ix, iy + 16.0, iw, 26.0))
             pw_c = (iw - 8.0) / 3.0
-            nb.button("btn_lab_chd_p1", "I-V-vi-IV", accent=C.from_hex(0x1E293B), rect=(ix, iy + 47.0, pw_c, 22.0))
-            nb.button("btn_lab_chd_p2", "i-VI-III", accent=C.from_hex(0x1E293B), rect=(ix + pw_c + 4.0, iy + 47.0, pw_c, 22.0))
-            nb.button("btn_lab_chd_p3", "ii-V-I", accent=C.from_hex(0x1E293B), rect=(ix + (pw_c + 4.0) * 2.0, iy + 47.0, pw_c, 22.0))
+            for _pi, (_pbtn, (_plbl, _pprog)) in enumerate(zip(("btn_lab_chd_p1", "btn_lab_chd_p2", "btn_lab_chd_p3"), chd_presets)):
+                is_cur_p = self._lab_chd_prog.strip() == _pprog
+                nb.button(
+                    _pbtn, _plbl,
+                    accent=C.from_hex(0x0F766E if is_cur_p else 0x1E293B),
+                    rect=(ix + (pw_c + 4.0) * _pi, iy + 47.0, pw_c, 22.0),
+                )
+
+            raw_prog_s = self._lab_chd_prog.strip()
+            preview_s = format_progression_preview(raw_prog_s, key=cur_key) if raw_prog_s else ""
+            if preview_s and preview_s != raw_prog_s:
+                sc.text(
+                    ix, iy + 74.0,
+                    self._trunc(f"→ {preview_s}", iw, 8.8),
+                    font_size=8.8, mono=True, color=C.from_hex(0x5EEAD4),
+                )
+            else:
+                sc.text(
+                    ix, iy + 74.0,
+                    self._trunc("Literal chords · use I/V/vi/IV to follow Key", iw, 8.2),
+                    font_size=8.2, mono=True, color=C.from_hex(0x64748B),
+                )
 
             hw = (iw - 6.0) / 2.0
-            sc.text(ix, iy + 78.0, "Bars", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
-            sc.text(ix + hw + 6.0, iy + 78.0, "Octave", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
+            sc.text(ix, iy + 94.0, "Bars", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
+            sc.text(ix + hw + 6.0, iy + 94.0, "Octave", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
             prog_n = count_progression_bars(self._lab_chd_prog)
             chd_bar_opts: list[tuple[str, str]] = [
                 ("auto", f"Auto ({prog_n}b)"),
@@ -1341,30 +1365,30 @@ class GessoLabMixin:
             ]
             if self._lab_chd_bars and not any(k == self._lab_chd_bars for k, _ in chd_bar_opts):
                 chd_bar_opts.append((self._lab_chd_bars, f"{self._lab_chd_bars} bars"))
-            nb.dropdown("lab_chd_bars", "", chd_bar_opts, value=self._lab_chd_bars, rect=(ix, iy + 92.0, hw, 26.0))
-            nb.dropdown("lab_chd_oct", "", [("2", "Oct 2"), ("3", "Oct 3"), ("4", "Oct 4"), ("5", "Oct 5")], value=self._lab_chd_oct, rect=(ix + hw + 6.0, iy + 92.0, hw, 26.0))
+            nb.dropdown("lab_chd_bars", "", chd_bar_opts, value=self._lab_chd_bars, rect=(ix, iy + 108.0, hw, 26.0))
+            nb.dropdown("lab_chd_oct", "", [("2", "Oct 2"), ("3", "Oct 3"), ("4", "Oct 4"), ("5", "Oct 5")], value=self._lab_chd_oct, rect=(ix + hw + 6.0, iy + 108.0, hw, 26.0))
 
-            sc.text(ix, iy + 126.0, "Base Voicing", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
-            sc.text(ix + hw + 6.0, iy + 126.0, "Gate", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
+            sc.text(ix, iy + 142.0, "Base Voicing", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
+            sc.text(ix + hw + 6.0, iy + 142.0, "Gate", font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
             nb.dropdown(
                 "lab_chd_voicing", "",
                 [("close", "Close"), ("open", "Open"), ("drop2", "Drop2"), ("shell", "Shell"), ("power", "Power"), ("spread", "Spread")],
                 value=self._lab_chd_voicing,
-                rect=(ix, iy + 140.0, hw, 26.0),
+                rect=(ix, iy + 156.0, hw, 26.0),
             )
             nb.dropdown(
                 "lab_chd_gate", "",
                 [("0.5", "0.50"), ("0.8", "0.80"), ("0.95", "0.95"), ("1", "1.00")],
                 value=self._lab_chd_gate,
-                rect=(ix + hw + 6.0, iy + 140.0, hw, 26.0),
+                rect=(ix + hw + 6.0, iy + 156.0, hw, 26.0),
             )
 
-            nb.button("btn_lab_chd_create", "✦ Create + Drop on Board", accent=C.from_hex(0x10B981), rect=(ix, iy + 178.0, iw, 28.0))
+            nb.button("btn_lab_chd_create", "✦ Create + Drop on Board", accent=C.from_hex(0x10B981), rect=(ix, iy + 194.0, iw, 28.0))
             sel_src = g.get(str(sel_blk["phrase_id"])) if (sel_blk and str(sel_blk.get("phrase_id")) in g) else None
             can_upd_chd = sel_src is not None and sel_src.is_derived and getattr(sel_src.origin, "command", "") == "phrase.chords"
             if can_upd_chd:
-                nb.button("btn_lab_chd_update", "↻ Update Selected Chords", accent=C.from_hex(0x0284C7), rect=(ix, iy + 212.0, iw, 28.0))
-            tip_y = iy + (252.0 if can_upd_chd else 218.0)
+                nb.button("btn_lab_chd_update", "↻ Update Selected Chords", accent=C.from_hex(0x0284C7), rect=(ix, iy + 228.0, iw, 28.0))
+            tip_y = iy + (268.0 if can_upd_chd else 234.0)
             if self._lab_chd_bars != "auto":
                 try:
                     sel_b_num = float(self._lab_chd_bars)

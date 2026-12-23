@@ -380,6 +380,124 @@ def count_progression_bars(progression: str) -> int:
     return max(1, len(toks))
 
 
+_SHARP_PC_NAMES: tuple[str, ...] = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+_FLAT_PC_NAMES: tuple[str, ...] = ("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
+_FLAT_MAJOR_PCS: frozenset[int] = frozenset({5, 10, 3, 8, 1})  # F, Bb, Eb, Ab, Db
+_FLAT_MINOR_PCS: frozenset[int] = frozenset({2, 7, 0, 5, 10, 3})  # Dm, Gm, Cm, Fm, Bbm, Ebm
+_MINOR_FAMILY_MODES: frozenset[str] = frozenset({"minor", "dorian", "phrygian", "locrian"})
+
+
+def _prefer_flats_for_key(key: str) -> bool:
+    raw = (key or "C major").strip()
+    if raw and "b" in raw.split()[0]:
+        return True
+    if raw and "#" in raw.split()[0]:
+        return False
+    key_pc, mode = parse_key_signature(raw)
+    if mode in _MINOR_FAMILY_MODES:
+        return key_pc in _FLAT_MINOR_PCS
+    return key_pc in _FLAT_MAJOR_PCS
+
+
+def chord_presets_for_key(key: str = "C major") -> list[tuple[str, str]]:
+    """Return 3 mode-aware `(button_label, roman_progression)` presets that track `#project.key`.
+
+    Using Roman numerals keeps generated `phrase.chords` nodes dynamically linked to `#project.key`
+    so changing the song's key automatically transposes the progression without rewriting chords.
+    """
+    _, mode = parse_key_signature(key or "C major")
+    if mode in _MINOR_FAMILY_MODES:
+        return [
+            ("i-VI-III", "i | VI | III | VII"),
+            ("i-iv-v-i", "i | iv | v | i"),
+            ("i-VII-V7", "i | VII | VI | V7"),
+        ]
+    return [
+        ("I-V-vi-IV", "I | V | vi | IV"),
+        ("vi-IV-I-V", "vi | IV | I | V"),
+        ("ii-V-I", "ii7 | V7 | Imaj7 | Imaj7"),
+    ]
+
+
+def resolve_chord_symbol_name(token: str, *, key: str = "C major") -> str:
+    """Resolve a Roman numeral chord token (e.g. `vi` in `F major` -> `'Dm'`) for live UI preview.
+
+    Literal letter chords (`Am7`, `G`, `C/E`), rests (`_`, `NC`), or incomplete mid-edit tokens
+    are returned unchanged so the preview never errors while the user is typing.
+    """
+    raw = (token or "").strip()
+    if not raw or raw.lower() in ("_", ".", "-", "nc", "n.c.", "rest"):
+        return raw
+
+    chord_part = raw
+    slash_part = ""
+    if "/" in raw:
+        chord_part, bass_part = raw.split("/", 1)
+        chord_part = chord_part.strip()
+        slash_part = "/" + bass_part.strip() if bass_part.strip() else ""
+
+    rm = _ROMAN_RE.match(chord_part)
+    if not rm:
+        return raw
+
+    acc, numeral, suffix = rm.group(1), rm.group(2), rm.group(3).strip()
+    if suffix and suffix not in CHORD_QUALITIES:
+        return raw
+
+    key_pc, mode = parse_key_signature(key or "C major")
+    scale = SCALE_INTERVALS[mode]
+    deg = ROMAN_DEGREE[numeral.upper()]
+    acc_semi = 1 if acc == "#" else (-1 if acc == "b" else 0)
+    root_pc = (key_pc + scale[deg] + acc_semi) % 12
+    is_lower = numeral.islower()
+
+    if acc == "b":
+        root_name = _FLAT_PC_NAMES[root_pc]
+    elif acc == "#":
+        root_name = _SHARP_PC_NAMES[root_pc]
+    else:
+        root_name = (_FLAT_PC_NAMES if _prefer_flats_for_key(key) else _SHARP_PC_NAMES)[root_pc]
+
+    if suffix:
+        if is_lower and suffix in ("7", "9", "6"):
+            qual_str = f"m{suffix}"
+        else:
+            qual_str = suffix
+    else:
+        third_iv = (scale[(deg + 2) % 7] - scale[deg]) % 12
+        fifth_iv = (scale[(deg + 4) % 7] - scale[deg]) % 12
+        if is_lower and third_iv == 4:
+            third_iv = 3
+        elif (not is_lower) and third_iv == 3:
+            third_iv = 4
+        if (third_iv, fifth_iv) == (3, 6):
+            qual_str = "dim"
+        elif (third_iv, fifth_iv) == (4, 8):
+            qual_str = "aug"
+        elif third_iv == 3:
+            qual_str = "m"
+        else:
+            qual_str = ""
+
+    return f"{root_name}{qual_str}{slash_part}"
+
+
+def format_progression_preview(progression: str, *, key: str = "C major") -> str:
+    """Resolve Roman numerals in a chord progression string into sounding chord names for `key`."""
+    raw = (progression or "").strip()
+    if not raw:
+        return ""
+    if "|" in raw:
+        bars = []
+        for seg in raw.split("|"):
+            s = seg.strip()
+            if not s:
+                continue
+            bars.append(" ".join(resolve_chord_symbol_name(tok, key=key) for tok in s.split()))
+        return " | ".join(bars)
+    return " ".join(resolve_chord_symbol_name(tok, key=key) for tok in raw.split())
+
+
 def generate_chord_phrase(
     progression: str,
     *,

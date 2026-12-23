@@ -94,11 +94,11 @@ class GessoEditorHandlersMixin:
                 return
             kn = self._key_node()
             if kn is not None and not kn.is_editable:
-                # Rebind `#project.key` to a fresh editable copy so 1-click key changes always work after `key.detect`
-                res = self.run_command(format_command("node.thaw", kn.id), ctx=ctx, toast=False)
+                # Rebind `#project.key` + downstream consumers to an editable copy after `key.detect` (`BUG-059`)
+                res = self.run_command(format_command("node.thaw", kn.id, bind_tag="project.key"), ctx=ctx, toast=False)
                 new_id = str((res.data or {}).get("node", {}).get("id") or "")
                 if new_id:
-                    self.run_command(format_command("tag.bind", "project.key", new_id), ctx=ctx, toast=False)
+                    self.run_command(format_command("node.replace", kn.id, new_id), ctx=ctx, toast=False)
             self.run_command(format_command("node.set", "#project.key", val), ctx=ctx)
 
         @nb.on_click("btn_play")
@@ -637,7 +637,7 @@ class GessoEditorHandlersMixin:
 
         @nb.on_click("btn_gen_chords")
         def _on_gen_chords(ctx: Any) -> None:
-            prog = self._comp_chords.strip() or "Am | F | C | G"
+            prog = self._comp_chords.strip() or chord_presets_for_key(self._get_key())[0][1]
             res = self.run_command(
                 format_command("phrase.chords", prog, bars="auto", voicing=self._comp_voicing),
                 ctx=ctx,

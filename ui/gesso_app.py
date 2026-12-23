@@ -170,7 +170,7 @@ class GessoStudioApp(
         self._vd_warmth: float = 0.1
         self._vd_vib: float = 18.0
         self._vd_last_info: str = ""
-        self._comp_chords: str = "Am | F | C | G"
+        self._comp_chords: str = "I | V | vi | IV"
         self._comp_voicing: str = "close"
         self._comp_euc_k: str = "5"
         self._comp_euc_n: str = "8"
@@ -311,7 +311,7 @@ class GessoStudioApp(
         self._lab_fx_add_kind: str = "voicing"
         self._lab_fx_scroll: int = 0
         self._lab_fx_scroll_accum: float = 0.0
-        self._lab_chd_prog: str = "Am | F | C | G"
+        self._lab_chd_prog: str = "I | V | vi | IV"
         self._lab_chd_bars: str = "auto"
         self._lab_chd_oct: str = "3"
         self._lab_chd_voicing: str = "close"

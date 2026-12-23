@@ -696,3 +696,120 @@ def test_bug053_chord_generator_auto_bars_and_non_power_of_two_lengths(tmp_path:
             assert len(chd_7) == 1
     finally:
         studio.close()
+
+
+def test_bug058_bug059_key_aware_chord_presets_live_transpose_and_post_detect_key_change(tmp_path: Path) -> None:
+    """BUG-058 & BUG-059: `ƒ Lab` chord presets follow `#project.key` & mode, live-transpose on key change, and `top_key_sel`/`key` work after `key.detect`."""
+    from core.procedural import chord_presets_for_key, format_progression_preview
+    from ui.gesso_app import GessoStudioApp
+
+    gesso = _import_gesso()
+
+    # 1) Pure core: mode-aware presets + sharp/flat-aware live chord preview
+    maj_presets = chord_presets_for_key("F major")
+    assert [p[1] for p in maj_presets] == [
+        "I | V | vi | IV",
+        "vi | IV | I | V",
+        "ii7 | V7 | Imaj7 | Imaj7",
+    ]
+    assert format_progression_preview("I | V | vi | IV", key="F major") == "F | C | Dm | Bb"
+    assert format_progression_preview("vi | IV | I | V", key="F major") == "Dm | Bb | F | C"
+    assert format_progression_preview("ii7 | V7 | Imaj7 | Imaj7", key="F major") == "Gm7 | C7 | Fmaj7 | Fmaj7"
+    assert format_progression_preview("I | V | vi | IV", key="G major") == "G | D | Em | C"
+    assert format_progression_preview("ii7 | V7 | Imaj7 | Imaj7", key="D major") == "Em7 | A7 | Dmaj7 | Dmaj7"
+    assert format_progression_preview("G | F", key="F major") == "G | F"
+
+    min_presets = chord_presets_for_key("D minor")
+    assert [p[1] for p in min_presets] == [
+        "i | VI | III | VII",
+        "i | iv | v | i",
+        "i | VII | VI | V7",
+    ]
+    assert format_progression_preview("i | VI | III | VII", key="D minor") == "Dm | Bb | F | C"
+    assert format_progression_preview("i | iv | v | i", key="D minor") == "Dm | Gm | Am | Dm"
+    assert format_progression_preview("i | VII | VI | V7", key="D minor") == "Dm | C | Bb | A7"
+
+    studio = GessoStudioApp(tmp_path / "bug058_chords", enable_audio=True, start_audio_device=False)
+    try:
+        # 2) Reproduce `avaruuden_tutkimus`: `key.detect` binds `#project.key` to a derived immutable node
+        r_det = studio.run_command("key.detect phrase_piano bind=true")
+        assert r_det.ok
+        det_kn = studio._key_node()
+        assert det_kn is not None and not det_kn.is_editable
+
+        # Create a Roman-numeral chord phrase while `#project.key` is STILL the derived `key.detect` node
+        assert studio.run_command("view.lab").ok
+        studio._lab_right_tab = "chords"
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 780, software=True) as ui:
+            ui.apply(studio.notebook.build_update_messages())
+
+            # BUG-059: Selecting `F major` via Topbar `top_key_sel` after `key.detect` must succeed cleanly!
+            studio.notebook.handle_event({"type": "widget_event", "id": "top_key_sel", "kind": "dropdown", "value": "F major"})
+            assert studio._get_key() == "F major"
+            assert studio._key_node() is not None and studio._key_node().is_editable
+
+            # BUG-058: Clicking preset buttons in `F major` sets Roman numerals (NEVER hardcoded `C | G | Am | F`)
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_lab_chd_p2", "kind": "button"})
+            assert studio._lab_chd_prog == "vi | IV | I | V"
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_lab_chd_p3", "kind": "button"})
+            assert studio._lab_chd_prog == "ii7 | V7 | Imaj7 | Imaj7"
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_lab_chd_p1", "kind": "button"})
+            assert studio._lab_chd_prog == "I | V | vi | IV"
+
+            # Render PNG in F major (`Key: F major` + `→ F | C | Dm | Bb`)
+            msgs_f = studio.notebook.build_update_messages()
+            ui.apply(msgs_f)
+            Path("/tmp/bug058_lab_chords_f_major.png").write_bytes(ui.render_png())
+
+            # Click `btn_lab_chd_create` -> generates F major chords (`F, C, Dm, Bb`), NOT C major!
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_lab_chd_create", "kind": "button"})
+            chd_nodes = [
+                n for n in studio.controller.graph.nodes(kind="phrase")
+                if n.is_derived and getattr(n.origin, "command", "") == "phrase.chords"
+            ]
+            assert len(chd_nodes) == 1
+            chd_id = chd_nodes[0].id
+            bar1_pcs_f = {int(n["pitch"]) % 12 for n in chd_nodes[0].payload["notes"] if float(n["start_beat"]) == 0.0}
+            bar4_pcs_f = {int(n["pitch"]) % 12 for n in chd_nodes[0].payload["notes"] if float(n["start_beat"]) == 12.0}
+            assert bar1_pcs_f == {5, 9, 0}, f"Expected F major triad {{5,9,0}}, got {bar1_pcs_f}"
+            assert bar4_pcs_f == {10, 2, 5}, f"Expected Bb major triad {{10,2,5}}, got {bar4_pcs_f}"
+
+            # Changing `#project.key` -> `G major` instantaneously transposes the Roman-numeral chord phrase!
+            studio.notebook.handle_event({"type": "widget_event", "id": "top_key_sel", "kind": "dropdown", "value": "G major"})
+            assert studio._get_key() == "G major"
+            assert not studio.controller.graph.is_stale(chd_id)
+            chd_g = studio.controller.graph.get(chd_id)
+            bar1_pcs_g = {int(n["pitch"]) % 12 for n in chd_g.payload["notes"] if float(n["start_beat"]) == 0.0}
+            assert bar1_pcs_g == {7, 11, 2}, f"Expected G major triad {{7,11,2}}, got {bar1_pcs_g}"
+
+            # Also test `key.detect` followed by CLI `key "D minor"` (`BUG-059`) + minor presets (`BUG-058`)
+            assert studio.run_command("key.detect phrase_piano bind=true").ok
+            assert not studio._key_node().is_editable
+            r_cli_key = studio.run_command('key "D minor"')
+            assert r_cli_key.ok, f"CLI key command failed after key.detect: {r_cli_key.message}"
+            assert studio._get_key() == "D minor"
+
+            studio._lab_right_tab = "chords"
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_lab_chd_p1", "kind": "button"})
+            assert studio._lab_chd_prog == "i | VI | III | VII"
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_lab_chd_p2", "kind": "button"})
+            assert studio._lab_chd_prog == "i | iv | v | i"
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_lab_chd_p3", "kind": "button"})
+            assert studio._lab_chd_prog == "i | VII | VI | V7"
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_lab_chd_p1", "kind": "button"})
+
+            msgs_dm = studio.notebook.build_update_messages()
+            ui.apply(msgs_dm)
+            Path("/tmp/bug058_lab_chords_d_minor.png").write_bytes(ui.render_png())
+
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_lab_chd_create", "kind": "button"})
+            chd_nodes_2 = [
+                n for n in studio.controller.graph.nodes(kind="phrase")
+                if n.is_derived and getattr(n.origin, "command", "") == "phrase.chords" and n.id != chd_id
+            ]
+            assert len(chd_nodes_2) == 1
+            bar1_pcs_dm = {int(n["pitch"]) % 12 for n in chd_nodes_2[0].payload["notes"] if float(n["start_beat"]) == 0.0}
+            assert bar1_pcs_dm == {2, 5, 9}, f"Expected D minor triad {{2,5,9}}, got {bar1_pcs_dm}"
+    finally:
+        studio.close()

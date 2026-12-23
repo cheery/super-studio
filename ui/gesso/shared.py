@@ -58,7 +58,13 @@ from core import (
     steps_per_bar,
     track_total_beats_from_grid,
 )
-from core.procedural import SCALE_INTERVALS, count_progression_bars, parse_key_signature
+from core.procedural import (
+    SCALE_INTERVALS,
+    chord_presets_for_key,
+    count_progression_bars,
+    format_progression_preview,
+    parse_key_signature,
+)
 from core.rhythm_grid import (
     cell_at_beat,
     is_default_grid,
@@ -347,6 +353,7 @@ __all__ = [
     "beat_subdivision",
     "beats_per_bar",
     "cell_at_beat",
+    "chord_presets_for_key",
     "compute_phrase_mask_spans",
     "compute_staff_header_width",
     "compute_track_bar_grid",
@@ -361,6 +368,7 @@ __all__ = [
     "find_note_shell",
     "forced_role_for_engine",
     "format_command",
+    "format_progression_preview",
     "is_default_grid",
     "json",
     "list_ruler_badges",

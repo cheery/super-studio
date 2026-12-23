@@ -305,14 +305,15 @@ class GessoChromeMixin:
         ov.rounded_rect(mx + 10.0, my + 35.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
 
         # --- Section 1: Create Source Phrase ---
-        ov.text(mx + 14.0, my + 42.0, "1. CREATE SOURCE PHRASE (live DAG inputs)", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+        cur_k_gen = self._get_key()
+        ov.text(mx + 14.0, my + 42.0, f"1. CREATE SOURCE PHRASE (live DAG · Key: {cur_k_gen})", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
 
         # Chords row
         ov.text(mx + 14.0, my + 65.0, "Chords", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
         nb.text_input(
             "compose_chords_in", "",
             value=self._comp_chords,
-            placeholder="Am | F | C | G  or  i | VI | III | VII",
+            placeholder="I | V | vi | IV  or  i | VI | III | VII",
             rect=(mx + 64.0, my + 58.0, 224.0, 26.0),
             layer=10,
         )

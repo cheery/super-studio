@@ -18,10 +18,19 @@ class CmdProceduralLabMixin:
                 canon = format_command("node.set", args[0], val_str)
                 return f"Set {node.name or nid} = {val_str}", res, True, canon
             if node.kind == "text":
+                # Auto-thaw derived `#project.key` (e.g. from `key.detect`) when user changes the song key (`BUG-059`)
+                if args[0].strip().lower() == "#project.key" and not node.is_editable:
+                    thaw_res = c.thaw_node(nid, {})
+                    new_kid = str(thaw_res["node"]["id"])
+                    c.bind_tag({"tag": "project.key", "node_id": new_kid})
+                    c.replace_node(nid, {"new_id": new_kid, "delete_old": False})
+                    self._call_hook("on_node_replaced", nid, new_kid)
+                    nid = new_kid
+                    node = c.graph.get(nid)
                 p = node.payload_copy()
                 p["value"] = val_str
                 res = c.update_node(nid, {"payload": p})
-                if str(p.get("role", "")).lower() == "lyrics":
+                if str(p.get("role", "")).lower() in ("lyrics", "key"):
                     with c._lock:
                         casc = c.runner.cascade_stale_procedural_phrases(c.graph, nid)
                         if casc:
