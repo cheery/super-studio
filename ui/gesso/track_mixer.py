@@ -1561,8 +1561,9 @@ class GessoTrackMixerMixin:
             db = self._channel_gain_db(node)
             sends_list = node.payload.get("sends") if (not is_master and isinstance(node.payload.get("sends"), list)) else []
             has_send = bool(sends_list)
+            extra_bottom = (24.0 if has_send else 0.0) + (24.0 if is_preview else 0.0)
             fader_y = sy + 40.0
-            fader_h = max(62.0, sh - ((148.0 if has_send else 124.0) if not is_master else 118.0))
+            fader_h = max(56.0, sh - ((124.0 + extra_bottom) if not is_master else 118.0))
             fader_x = sx + 22.0
             fader_w = 34.0
             sc.rounded_rect(fader_x + 13.0, fader_y, 8.0, fader_h, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x1E293B))
@@ -1623,6 +1624,11 @@ class GessoTrackMixerMixin:
                     nb.button(f"btn_mix_mute_{slot_idx}", "M", accent=C.from_hex(0xEF4444 if is_m else 0x334155), rect=mr)
                     nb.button(f"btn_mix_solo_{slot_idx}", "S", accent=C.from_hex(0xF59E0B if is_s else 0x334155), rect=sr_r)
 
+                next_y = ms_y + 26.0
+                if is_preview:
+                    nb.button("btn_mix_preview_ring", "∞ Ring ON" if self._midi_preview_ring else "∞ Ring", accent=C.from_hex(0x14B8A6 if self._midi_preview_ring else 0x334155), rect=(sx + 8.0, next_y, sw - 16.0, 20.0))
+                    next_y += 24.0
+
                 # Interactive Send level mini-bar (`SPEC-018`)
                 if sends_list:
                     s0 = sends_list[0]
@@ -1631,7 +1637,7 @@ class GessoTrackMixerMixin:
                     lvl0 = float(g.get(lnid0).as_decimal()) if (lnid0 and lnid0 in g and g.get(lnid0).kind == "decimal") else float(s0.get("level", 0.0))
                     tgt_id = str(s0.get("target_channel_id") or "")
                     tgt_lbl = _display_name(g.get(tgt_id)).replace(" (Send)", "")[:8] if tgt_id in g else "Send"
-                    snd_y = ms_y + 26.0
+                    snd_y = next_y
                     snd_x = sx + 8.0
                     snd_w = sw - 16.0
                     sc.rounded_rect(snd_x, snd_y, snd_w, 16.0, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x334155))

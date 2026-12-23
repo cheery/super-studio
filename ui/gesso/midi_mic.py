@@ -14,6 +14,7 @@ class GessoMidiMicMixin:
         self._wasm_audition = WasmLiveAuditionCache()
         self.show_midi_modal: bool = False
         self._midi_preview_source: str = "revolver"  # "revolver" | "synth"
+        self._midi_preview_ring: bool = False  # True -> let MIDI preview ring out full FX tail after key-up!
         self._midi_last_prewarmed_voice_sig: tuple[Any, ...] | None = None
         self._midi_perc_pitches: set[int] = set()
         self._midi_quantize: str = "snap"  # "off" | "snap" | "0.25" | "0.5" | "1.0"
@@ -123,14 +124,31 @@ class GessoMidiMicMixin:
                         self._midi_last_prewarmed_voice_sig = sig
                         self._wasm_audition.prewarm_voice(v.payload, fx_spec=fx_spec)
                     return
-        # Built-in synth (or non-WASM voice) routed through `preview` Mixer FX chain
-        if fx_spec is not None and fx_spec["has_fx"]:
+        # Built-in synth (or non-WASM voice) routed through `preview` Mixer FX chain (or Ring mode)
+        if (fx_spec is not None and fx_spec["has_fx"]) or self._midi_preview_ring:
             sig = (BUILTIN_SYNTH_CARTRIDGE_ID, fx_sig)
             if sig != self._midi_last_prewarmed_voice_sig:
                 self._midi_last_prewarmed_voice_sig = sig
                 self._wasm_audition.prewarm_voice(
                     {"engine_id": BUILTIN_SYNTH_CARTRIDGE_ID}, fx_spec=fx_spec
                 )
+
+    def _toggle_preview_ring(self, ctx: Any | None = None, *, enabled: bool | None = None) -> bool:
+        """Toggle `Preview` channel long-ring tail mode; turning OFF smoothly stops ringing tails."""
+        new_val = (not self._midi_preview_ring) if enabled is None else bool(enabled)
+        self._midi_preview_ring = new_val
+        if new_val:
+            self._maybe_prewarm_midi_voice()
+        elif self.audio is not None:
+            # Release all currently ringing sample preview voices cleanly over 80 ms
+            self.audio.audition_sample_off(-1)
+        if ctx is not None:
+            try:
+                ctx.toast("Preview Ring ON (full FX tails)" if new_val else "Preview Ring OFF (key release stops)")
+            except Exception:
+                pass
+            self._render_studio(ctx)
+        return new_val
 
     def _hook_midi_default_phrase_id(self) -> str:
         phr = self._active_phrase()
@@ -277,7 +295,7 @@ class GessoMidiMicMixin:
                                 else:
                                     self._midi_perc_pitches.discard(int(ev.pitch))
                                 played_sample = True
-                    if not played_sample and fx_spec is not None and fx_spec["has_fx"]:
+                    if not played_sample and ((fx_spec is not None and fx_spec["has_fx"]) or self._midi_preview_ring):
                         hit = self._wasm_audition.get_note_sample(
                             {"engine_id": BUILTIN_SYNTH_CARTRIDGE_ID}, ev.pitch, fx_spec=fx_spec
                         )
@@ -291,7 +309,11 @@ class GessoMidiMicMixin:
                         self.audio.audition_note_on(ev.pitch, velocity=min(1.5, eff_gain))
             elif ev.kind == "note_off" or (ev.kind == "note_on" and ev.velocity == 0):
                 p_int = int(ev.pitch)
-                if p_int in self._midi_perc_pitches:
+                if self._midi_preview_ring:
+                    # Ring mode ON: let cached WASM/FX sample voices ring out their full Tape/Reverb tail!
+                    self._midi_perc_pitches.discard(p_int)
+                    self.audio.audition_note_off(p_int)
+                elif p_int in self._midi_perc_pitches:
                     # Percussive WASM hit (Triangle / Drums / Marimba / Bell): let metallic shimmer ring out!
                     self._midi_perc_pitches.discard(p_int)
                 else:
@@ -597,6 +619,10 @@ class GessoMidiMicMixin:
             self.run_command(format_command("midi.preview", val), ctx=ctx, toast=False)
             self._render_studio(ctx)
 
+        @nb.on_click("btn_midi_preview_ring")
+        def _on_midi_preview_ring(ctx: Any) -> None:
+            self._toggle_preview_ring(ctx)
+
         @nb.on_click("btn_midi_preview_fx")
         def _on_midi_preview_fx(ctx: Any) -> None:
             pv = self._preview_mixer_channel()
@@ -741,19 +767,26 @@ class GessoMidiMicMixin:
             pv_btn_lbl = "+ Preview Ch"
             pv_btn_acc = 0x0284C7
         ov.rounded_rect(
-            mx + 92.0, my + 114.0, 296.0, 24.0, corner_radius=5.0,
+            mx + 92.0, my + 114.0, 224.0, 24.0, corner_radius=5.0,
             fill=C.from_hex(0x0B1220), border_width=1.0, border_color=C.from_hex(rt_border),
         )
         ov.text(
             mx + 100.0, my + 120.0,
-            self._trunc(rt_s, 282.0, 9.4, mono=True),
-            font_size=9.4, mono=True, color=C.from_hex(rt_txt),
+            self._trunc(rt_s, 210.0, 9.2, mono=True),
+            font_size=9.2, mono=True, color=C.from_hex(rt_txt),
+        )
+        nb.button(
+            "btn_midi_preview_ring",
+            "∞ Ring ON" if self._midi_preview_ring else "∞ Ring",
+            accent=C.from_hex(0x14B8A6 if self._midi_preview_ring else 0x334155),
+            rect=(mx + 322.0, my + 114.0, 74.0, 24.0),
+            layer=10,
         )
         nb.button(
             "btn_midi_preview_fx",
             pv_btn_lbl,
             accent=C.from_hex(pv_btn_acc),
-            rect=(mx + 394.0, my + 114.0, 108.0, 24.0),
+            rect=(mx + 402.0, my + 114.0, 100.0, 24.0),
             layer=10,
         )
 

@@ -524,6 +524,10 @@ class GessoMixHandlersMixin:
                         self._mixer_strip_scroll = max(0, cids.index(self.selected_mixer_channel_id) - 3)
                     self._render_studio(ctx)
 
+        @nb.on_click("btn_mix_preview_ring")
+        def _on_mix_preview_ring(ctx: Any) -> None:
+            self._toggle_preview_ring(ctx)
+
         @nb.on_click("btn_mix_bounce")
         def _on_mix_bounce(ctx: Any) -> None:
             bd = self._active_mix_board()
@@ -553,7 +557,16 @@ class GessoMixHandlersMixin:
             def _make_mute_h(slot_idx: int) -> Any:
                 def _h(ctx: Any) -> None:
                     if 0 <= slot_idx < len(self._mixer_channel_slots):
-                        self.run_command(format_command("mixer.toggle_mute", self._mixer_channel_slots[slot_idx]), ctx=ctx, toast=False)
+                        cid = self._mixer_channel_slots[slot_idx]
+                        self.run_command(format_command("mixer.toggle_mute", cid), ctx=ctx, toast=False)
+                        cn = self.controller.graph.get(cid) if cid in self.controller.graph else None
+                        if (
+                            cn is not None
+                            and str(cn.payload.get("channel_key") or "").strip().lower() == "preview"
+                            and bool(cn.payload.get("mute", False))
+                            and self.audio is not None
+                        ):
+                            self.audio.audition_sample_off(-1)
                 return _h
 
             def _make_solo_h(slot_idx: int) -> Any:

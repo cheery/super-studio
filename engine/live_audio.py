@@ -115,7 +115,7 @@ class StudioControlBlock(ctypes.Structure):
         ("mon_laptop", ctypes.c_int32),
         ("smp_write", ctypes.c_uint32),
         ("smp_read", ctypes.c_uint32),
-        ("smp_ring", StudioSampleCmd * 32),
+        ("smp_ring", StudioSampleCmd * 64),
     ]
 
 

@@ -21,9 +21,9 @@
 
 #define STUDIO_MAX_CHANNELS 32
 #define STUDIO_MAX_VOICES 16
-#define STUDIO_MAX_SAMPLE_VOICES 16
+#define STUDIO_MAX_SAMPLE_VOICES 32
 #define STUDIO_AUDITION_RING 64
-#define STUDIO_SAMPLE_RING 32
+#define STUDIO_SAMPLE_RING 64
 #define STUDIO_TWO_PI 6.28318530717958647692
 
 typedef struct {
@@ -443,7 +443,7 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
             if (scmd.release_only) {
                 for (int si = 0; si < STUDIO_MAX_SAMPLE_VOICES; si++) {
                     studio_sample_voice *sv = &st->sample_voices[si];
-                    if (sv->active && sv->pitch == scmd.pitch && !sv->releasing) {
+                    if (sv->active && (scmd.pitch < 0 || sv->pitch == scmd.pitch) && !sv->releasing) {
                         sv->releasing = 1;
                     }
                 }

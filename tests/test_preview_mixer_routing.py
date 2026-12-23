@@ -149,13 +149,24 @@ def test_gesso_preview_mixer_channel_routing_ui_and_live_audio(tmp_path: Path) -
             snap_dir.mkdir(parents=True, exist_ok=True)
             (snap_dir / "midi_modal_preview_fx.png").write_bytes(ui.render_png())
 
-            # Verify Mixer view highlights `preview · LIVE` strip + `♬ Preview` toolbar button
+            # Verify Mixer view highlights `preview · LIVE` strip + `♬ Preview` + `∞ Ring` buttons
             app.show_midi_modal = False
+            app._toggle_preview_ring(enabled=True)
             assert app.run_command(f"view.focus {pv_id} open_editor=true").ok
             ui.apply(app.notebook.build_update_messages())
             st_mix = ui.inspect()
             assert "btn_mix_add_preview" in st_mix.get("widgets", {})
+            assert "btn_mix_preview_ring" in st_mix.get("widgets", {})
             (snap_dir / "mixer_preview_channel.png").write_bytes(ui.render_png())
+
+            # Also verify MIDI modal renders `∞ Ring ON` toggle cleanly
+            app.show_midi_modal = True
+            ui.apply(app.notebook.build_update_messages())
+            st_midi2 = ui.inspect()
+            assert "btn_midi_preview_ring" in st_midi2.get("widgets", {})
+            (snap_dir / "midi_modal_preview_fx.png").write_bytes(ui.render_png())
+            app.show_midi_modal = False
+            app._toggle_preview_ring(enabled=False)
 
             # 3. Phrase/Melody playback routes through channel key `"preview"` with FX applied!
             app._start_playback(mode="melody")
@@ -187,7 +198,26 @@ def test_gesso_preview_mixer_channel_routing_ui_and_live_audio(tmp_path: Path) -
             assert not app.is_playing
             ov_idle = app._build_transport_overlay(meters_idle)
             assert len(ov_idle.commands) >= 4
+            # With Ring OFF (default), releasing the key fades out cleanly within ~125 ms
             assert app.run_command("midi.note_off 60").ok
+            _ = app.audio.fill(6000)
+            after_rel_off = app.audio.fill(2048)
+            assert float(np.max(np.abs(after_rel_off))) < 1e-3
+
+            # With `∞ Ring` ON, releasing the key lets the full FX tail keep ringing!
+            app._toggle_preview_ring(enabled=True)
+            assert app.run_command("midi.note_on 60 velocity=110").ok
+            _ = app.audio.fill(2048)
+            assert app.run_command("midi.note_off 60").ok
+            _ = app.audio.fill(8000)
+            after_rel_ring = app.audio.fill(2048)
+            assert float(np.max(np.abs(after_rel_ring))) > 0.02, "Ring ON must let FX tail ring out after key release"
+
+            # Toggling `∞ Ring` OFF smoothly stops all ringing preview tails!
+            app._toggle_preview_ring(enabled=False)
+            _ = app.audio.fill(6000)
+            after_cut = app.audio.fill(2048)
+            assert float(np.max(np.abs(after_cut))) < 1e-3
 
             # 4. Track bounce / mix stays completely clean (unused `preview` channel never leaks)
             r_b = app.run_command(f"mixer.bounce {bd.id}")
