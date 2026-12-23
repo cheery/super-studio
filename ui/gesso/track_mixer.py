@@ -1469,8 +1469,15 @@ class GessoTrackMixerMixin:
         sc.hit_region(f"node:{board.id}", *bd_r, capture_drag=False)
 
         q_cnt_mx = self.render_queue_count()
+        pv_ch = self._preview_mixer_channel()
         for wid, lbl, acc, rect in [
             ("btn_mix_add_ch", "+ Channel", 0x38BDF8, (cx + 196.0, 87.0, 84.0, 28.0)),
+            (
+                "btn_mix_add_preview",
+                "♬ Preview" if pv_ch is not None else "+ Preview",
+                0x0F766E if pv_ch is not None else 0x14B8A6,
+                (cx + 286.0, 87.0, 86.0, 28.0),
+            ),
             (
                 "btn_play_track",
                 "⏳ Loading" if self._play_loading else ("■ Stop" if (self.is_playing and self.play_mode == "track") else "▶ Play Mix"),
@@ -1488,12 +1495,13 @@ class GessoTrackMixerMixin:
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
-        if self._mon_mono or self._mon_laptop:
+        badge_x = cx + 380.0
+        if (self._mon_mono or self._mon_laptop) and badge_x + 128.0 < vw - 390.0:
             mon_tag = "MON: " + "+".join(p for p, on in (("MONO", self._mon_mono), ("LAPTOP", self._mon_laptop)) if on)
-            sc.rounded_rect(cx + 286.0, 91.0, 126.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x451A03), border_width=1.0, border_color=C.from_hex(0xF59E0B))
-            sc.text(cx + 292.0, 95.0, mon_tag, font_size=9.5, mono=True, bold=True, color=C.from_hex(0xFCD34D))
-        elif self._last_export_summary and cw > 760.0:
-            sc.text(cx + 290.0, 95.0, self._last_export_summary[:38], font_size=9.5, mono=True, color=C.from_hex(0x4ADE80))
+            sc.rounded_rect(badge_x, 91.0, 126.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x451A03), border_width=1.0, border_color=C.from_hex(0xF59E0B))
+            sc.text(badge_x + 6.0, 95.0, mon_tag, font_size=9.5, mono=True, bold=True, color=C.from_hex(0xFCD34D))
+        elif self._last_export_summary and badge_x + 180.0 < vw - 390.0:
+            sc.text(badge_x + 4.0, 95.0, self._last_export_summary[:30], font_size=9.5, mono=True, color=C.from_hex(0x4ADE80))
 
         # Layout split: Upper Console + Channel Inspector (~56%) + Lower Horizontal All-Param FX Rack (~42%)
         body_y = 124.0
@@ -1531,21 +1539,22 @@ class GessoTrackMixerMixin:
         def _draw_strip(node: Node, sx: float, sw: float, *, is_master: bool = False, slot_idx: int = -1) -> None:
             sel_key = "__master__" if is_master else node.id
             is_sel = self.selected_mixer_channel_id == sel_key
+            is_preview = (not is_master) and str(node.payload.get("channel_key") or "").strip().lower() == "preview"
             sy = body_y + 8.0
             sh = deck_h - 16.0
             sc.rounded_rect(
                 sx, sy, sw, sh, corner_radius=7.0,
-                fill=C.from_hex(0x132036 if is_sel else (0x161B2E if is_master else 0x0F172A)),
-                border_width=1.4 if is_sel else 1.0,
-                border_color=C.from_hex(0x38BDF8 if is_sel else (0xA855F7 if is_master else 0x1E293B)),
+                fill=C.from_hex(0x0E242B if (is_preview and is_sel) else (0x0C1D24 if is_preview else (0x132036 if is_sel else (0x161B2E if is_master else 0x0F172A)))),
+                border_width=1.5 if (is_sel or is_preview) else 1.0,
+                border_color=C.from_hex(0x2DD4BF if (is_preview and is_sel) else (0x14B8A6 if is_preview else (0x38BDF8 if is_sel else (0xA855F7 if is_master else 0x1E293B)))),
             )
             # Strip header (left-click selects FX Rack, right-click opens NodeContextMenu!)
             hdr_h = 34.0
             raw_t = "MASTER BUS" if is_master else _display_name(node).replace("Mix: ", "")
             title = (raw_t[:13] + "…") if len(raw_t) > 14 else raw_t
-            sc.text(sx + 8.0, sy + 7.0, title, font_size=11.0, bold=True, color=C.from_hex(0xE9D5FF if is_master else 0xF8FAFC))
-            sub = f"LUFS {self._resolve_decimal_param(node, 'target_lufs_node_id', 'target_lufs', -14.0):.0f}" if is_master else str(node.payload.get("channel_key", ""))[:14]
-            sc.text(sx + 8.0, sy + 21.0, sub, font_size=9.0, mono=True, color=C.from_hex(0x94A3B8))
+            sc.text(sx + 8.0, sy + 7.0, title, font_size=11.0, bold=True, color=C.from_hex(0xE9D5FF if is_master else (0x99F6E4 if is_preview else 0xF8FAFC)))
+            sub = f"LUFS {self._resolve_decimal_param(node, 'target_lufs_node_id', 'target_lufs', -14.0):.0f}" if is_master else ("preview · LIVE" if is_preview else str(node.payload.get("channel_key", ""))[:14])
+            sc.text(sx + 8.0, sy + 21.0, sub, font_size=9.0, mono=True, color=C.from_hex(0x5EEAD4 if is_preview else 0x94A3B8))
             sc.hit_region(f"mix_sel:{sel_key}", sx + 2, sy + 2, sw - 4, hdr_h, capture_drag=(not is_master), cursor="pointer")
 
             # Vertical GPU Fader + Stereo VU Meter Track
@@ -1563,7 +1572,7 @@ class GessoTrackMixerMixin:
             # Active fill + thumb
             ratio = self._db_to_fader_ratio(db)
             thumb_y = fader_y + (1.0 - ratio) * (fader_h - 12.0)
-            sc.rounded_rect(fader_x + 14.0, thumb_y + 6.0, 6.0, max(2.0, fader_y + fader_h - (thumb_y + 6.0)), corner_radius=3.0, fill=C.from_hex(0xA855F7 if is_master else 0x0284C7))
+            sc.rounded_rect(fader_x + 14.0, thumb_y + 6.0, 6.0, max(2.0, fader_y + fader_h - (thumb_y + 6.0)), corner_radius=3.0, fill=C.from_hex(0xA855F7 if is_master else (0x14B8A6 if is_preview else 0x0284C7)))
             sc.rounded_rect(fader_x + 4.0, thumb_y, 26.0, 12.0, corner_radius=3.0, fill=C.from_hex(0xE2E8F0), border_width=1.0, border_color=C.from_hex(0x38BDF8))
             self._mixer_fader_rects[node.id] = (fader_x, fader_y, fader_w, fader_h)
             sc.hit_region(f"fader:{node.id}", fader_x, fader_y, fader_w, fader_h, capture_drag=True, cursor="pointer")

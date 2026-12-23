@@ -1,10 +1,175 @@
 """Live audio sync, playback transport, WASM preview, and async render queue mixin."""
 from __future__ import annotations
 
+from engine.wasm_audition import apply_preview_fx_pipeline
+
 from .shared import *  # noqa: F401,F403
 
 
 class GessoAudioMixin:
+    # --- Preview Mixer Channel Routing (`Key: preview`) ---
+
+    def _preview_mixer_channel(self) -> Node | None:
+        """Return the active MixBoard channel whose routing key is `preview` (case-insensitive), if any."""
+        board = self._active_mix_board()
+        if board is None:
+            return None
+        g = self.controller.graph
+        for cid in board.payload.get("channel_ids") or ():
+            scid = str(cid)
+            if scid not in g:
+                continue
+            cn = g.get(scid)
+            if str(cn.payload.get("channel_key") or "").strip().lower() == "preview":
+                return cn
+        return None
+
+    def _build_preview_fx_spec(self, *, include_pan_in_sig: bool = False) -> dict[str, Any] | None:
+        """Collect the `preview` Mixer channel's FX chain, sends, Master FX, and live controls."""
+        cn = self._preview_mixer_channel()
+        if cn is None:
+            return None
+        board = self._active_mix_board()
+        g = self.controller.graph
+        fx_modules = [dict(m) for m in self._channel_fx_modules(cn) if bool(m.get("enabled", True))]
+        gain_db = float(self._channel_gain_db(cn))
+        pan = float(self._channel_pan(cn))
+        muted = bool(cn.payload.get("mute", False))
+
+        sends_out: list[dict[str, Any]] = []
+        sends_sig: list[tuple[Any, ...]] = []
+        raw_sends = cn.payload.get("sends")
+        if isinstance(raw_sends, list):
+            for sd in raw_sends:
+                tgt_id = str(sd.get("target_channel_id") or "")
+                if not tgt_id or tgt_id not in g:
+                    continue
+                tgt_cn = g.get(tgt_id)
+                lvl_nid = str(sd.get("level_node_id") or "")
+                if lvl_nid and lvl_nid in g and g.get(lvl_nid).kind == "decimal":
+                    lvl = float(g.get(lvl_nid).as_decimal())
+                else:
+                    lvl = float(Decimal(str(sd.get("level", "0"))))
+                if lvl <= 1e-4:
+                    continue
+                pre = bool(sd.get("pre_fader", False))
+                tgt_mods = [dict(m) for m in self._channel_fx_modules(tgt_cn) if bool(m.get("enabled", True))]
+                tgt_db = float(self._channel_gain_db(tgt_cn))
+                tgt_pan = float(self._channel_pan(tgt_cn))
+                tgt_mute = bool(tgt_cn.payload.get("mute", False))
+                sends_out.append(
+                    {
+                        "target_id": tgt_id,
+                        "level": lvl,
+                        "pre_fader": pre,
+                        "modules": tgt_mods,
+                        "gain_db": tgt_db,
+                        "pan": tgt_pan,
+                        "mute": tgt_mute,
+                    }
+                )
+                sends_sig.append(
+                    (
+                        tgt_id,
+                        round(lvl, 4),
+                        pre,
+                        json.dumps(tgt_mods, sort_keys=True),
+                        round(tgt_db, 2),
+                        round(tgt_pan, 3),
+                        tgt_mute,
+                    )
+                )
+
+        master_modules: list[dict[str, Any]] = []
+        master_gain_db = 0.0
+        if board is not None:
+            master_gain_db = float(self._channel_gain_db(board))
+            for mm in self._channel_fx_modules(board):
+                mt = str(mm.get("type", "")).lower()
+                if bool(mm.get("enabled", True)) and mt in ("eq3", "room", "delay", "drive", "stereo_width", "wasm_fx"):
+                    master_modules.append(dict(mm))
+
+        fx_json = json.dumps(fx_modules, sort_keys=True)
+        master_json = json.dumps(master_modules, sort_keys=True)
+        sig_parts: list[Any] = [cn.id, fx_json, tuple(sends_sig), master_json]
+        if sends_out:
+            sig_parts.append((round(gain_db, 2), round(pan, 3)))
+        elif include_pan_in_sig:
+            sig_parts.append(round(pan, 3))
+
+        return {
+            "channel_id": cn.id,
+            "channel_key": "preview",
+            "name": _display_name(cn),
+            "gain_db": gain_db,
+            "pan": pan,
+            "mute": muted,
+            "master_gain_db": master_gain_db,
+            "fx_modules": fx_modules,
+            "sends": sends_out,
+            "master_modules": master_modules,
+            "fx_count": len(fx_modules),
+            "send_count": len(sends_out),
+            "master_fx_count": len(master_modules),
+            "has_fx": bool(fx_modules or sends_out or master_modules),
+            "sig": tuple(sig_parts),
+        }
+
+    def _publish_preview_audio(
+        self,
+        pcm: np.ndarray,
+        *,
+        fallback_key: str,
+        trim_db: float = 0.0,
+        start_frame: int | None = None,
+        loop_frames: int | None = None,
+        apply_loop_taper: bool = False,
+    ) -> int:
+        """Publish preview PCM through the `preview` Mixer channel (when present) or `fallback_key`.
+
+        Returns the published buffer length in frames.
+        """
+        arr = ensure_stereo_f32(pcm)
+        if abs(trim_db) > 1e-6:
+            arr = np.ascontiguousarray(arr * float(10.0 ** (trim_db / 20.0)), dtype=np.float32)
+
+        fx_spec = self._build_preview_fx_spec()
+        if fx_spec is not None and arr.shape[0] > 0:
+            if fx_spec["has_fx"]:
+                arr = apply_preview_fx_pipeline(
+                    arr,
+                    self.audio.sample_rate,
+                    fx_spec,
+                    apply_pan=False,
+                    apply_gain=False,
+                    extend_tail=True,
+                )
+            ch_cfg: dict[str, Any] = {
+                "key": "preview",
+                "audio": arr,
+                "gain_db": float(fx_spec["gain_db"]),
+                "pan": float(fx_spec["pan"]),
+                "mute": bool(fx_spec["mute"]),
+                "solo": False,
+            }
+            self.audio.set_master_gain_db(float(fx_spec["master_gain_db"]))
+        else:
+            ch_cfg = {"key": fallback_key, "audio": arr, "gain_db": 0.0}
+
+        if apply_loop_taper and loop_frames is not None and loop_frames > 512:
+            out_buf = np.array(ch_cfg["audio"][: max(len(ch_cfg["audio"]), loop_frames)], dtype=np.float32, copy=True)
+            if len(out_buf) >= loop_frames:
+                fade_n = min(384, loop_frames // 8)
+                ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))
+                out_buf[loop_frames - fade_n : loop_frames] *= ramp_out[:, None]
+                fade_in = min(96, loop_frames // 16)
+                ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_in, dtype=np.float32)))
+                out_buf[:fade_in] *= ramp_in[:, None]
+            ch_cfg["audio"] = out_buf
+
+        self.audio.publish_scene(channels=[ch_cfg], start_frame=start_frame)
+        return int(len(ch_cfg["audio"]))
+
     # --- Audio Playback & Live Overlay ---
 
     def _active_wasm_voice(self) -> tuple[Node, WasmCartridge] | None:
@@ -124,9 +289,9 @@ class GessoAudioMixin:
         if pcm is None or len(pcm) == 0:
             return False
         self._warm_track_sig = None
-        self.audio.publish_scene(channels=[{"key": "wasm_audition", "audio": pcm, "gain_db": -6.0}], start_frame=0)
+        pub_len = self._publish_preview_audio(pcm, fallback_key="wasm_audition", trim_db=-6.0, start_frame=0)
         self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
-        self.audio.set_loop(0, len(pcm))
+        self.audio.set_loop(0, max(1, pub_len))
         self.audio.seek(0)
         self.audio.advancing = True
         self.audio.playing = True
@@ -271,11 +436,13 @@ class GessoAudioMixin:
         phrase = self._active_phrase()
         if phrase is None:
             return None
+        pv_spec = self._build_preview_fx_spec()
+        pv_sig = pv_spec["sig"] if pv_spec is not None else ()
         wv_pair = self._active_wasm_voice()
         if wv_pair is not None:
             wv, cart = wv_pair
-            return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), wv.id, wv.content_hash, cart.wasm_sha256)
-        return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4))
+            return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), wv.id, wv.content_hash, cart.wasm_sha256, pv_sig)
+        return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), pv_sig)
 
     def _active_track_live_sig(self) -> tuple[Any, ...] | None:
         track = self._playback_track()
@@ -374,13 +541,15 @@ class GessoAudioMixin:
         if self.play_mode == "melody":
             sig = self._active_melody_live_sig()
             if sig is not None and sig != self._live_melody_sig:
-                if not from_worker and (active_drag or (self._meter_thread is not None and self._active_wasm_voice() is not None)):
+                if not from_worker and (active_drag or (self._meter_thread is not None and (self._active_wasm_voice() is not None or self._preview_mixer_channel() is not None))):
                     self._live_audio_sync_dirty = True
                     self._live_audio_sync_at = time.monotonic()
                     return
                 same_phrase = self._live_melody_sig is not None and self._live_melody_sig[0] == sig[0]
                 self._sync_audio_for_melody(preserve_position=same_phrase)
                 self._patch_live_transport_overlay(from_worker=from_worker)
+            elif verb in ("history.undo", "history.redo", "node.set", "external.reload"):
+                self._push_mixer_controls_to_live_audio()
         elif self.play_mode == "track":
             tsig = self._active_track_live_sig()
             if tsig is not None and tsig != self._live_track_sig:
@@ -407,14 +576,18 @@ class GessoAudioMixin:
             if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
                 rn = self.controller.graph.get(self.selected_realization_id)
                 sha = str(rn.payload.get("audio_sha256", ""))
-                rsig = (rn.id, sha)
+                pv_spec = self._build_preview_fx_spec()
+                pv_sig = pv_spec["sig"] if pv_spec is not None else ()
+                rsig = (rn.id, sha, pv_sig)
                 if sha and rsig != self._live_realization_sig and self.controller.blob_store.has(sha):
                     pcm, _sr = read_audio_file(self.controller.blob_store.path_for(sha))
-                    self.audio.publish_scene(channels=[{"key": "take", "audio": pcm}], start_frame=0)
-                    self.audio.set_loop(0, len(pcm))
+                    pub_len = self._publish_preview_audio(pcm, fallback_key="take", start_frame=0)
+                    self.audio.set_loop(0, max(1, pub_len))
                     self.audio.seek(0)
                     self._live_realization_sig = rsig
                     self._patch_live_transport_overlay(from_worker=from_worker)
+                elif verb in ("history.undo", "history.redo", "node.set", "external.reload"):
+                    self._push_mixer_controls_to_live_audio()
 
     def flush_live_audio_sync(self, *, force: bool = False) -> bool:
         """Execute any deferred live Track/Score/WASM audio rebuild off the UI thread once drag settles (`BUG-045`)."""
@@ -473,6 +646,9 @@ class GessoAudioMixin:
                 need_seek = True
             target_frame = cur_pos
 
+        pv_spec = self._build_preview_fx_spec()
+        pv_sig = pv_spec["sig"] if pv_spec is not None else ()
+
         # If the chambered Voice is a Gestate WASM cartridge (`SPEC-031`), render live straight through
         # that cartridge (~40-200 ms, cached) so Piano Roll & Step Sequencer play the real instrument!
         wv_pair = self._active_wasm_voice()
@@ -488,18 +664,13 @@ class GessoAudioMixin:
                 sample_rate=self.audio.sample_rate,
             )
             if pcm is not None and len(pcm) > 0:
-                # Apply short 8 ms cosine loop-boundary taper so ringing WASM tails wrap cleanly without clicking (`BUG-041`)
-                loop_pcm = np.array(pcm[: max(len(pcm), loop_frames)], dtype=np.float32, copy=True)
-                if len(loop_pcm) >= loop_frames and loop_frames > 512:
-                    fade_n = min(384, loop_frames // 8)
-                    ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))
-                    loop_pcm[loop_frames - fade_n : loop_frames] *= ramp_out[:, None]
-                    fade_in = min(96, loop_frames // 16)
-                    ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_in, dtype=np.float32)))
-                    loop_pcm[:fade_in] *= ramp_in[:, None]
-                self.audio.publish_scene(
-                    channels=[{"key": "melody_wasm", "audio": loop_pcm, "gain_db": -6.0}],
+                self._publish_preview_audio(
+                    pcm,
+                    fallback_key="melody_wasm",
+                    trim_db=-6.0,
                     start_frame=target_frame if need_seek else None,
+                    loop_frames=loop_frames,
+                    apply_loop_taper=True,
                 )
                 self.audio.set_loop(0, loop_frames)
                 if need_seek:
@@ -511,12 +682,14 @@ class GessoAudioMixin:
                     wv.id,
                     wv.content_hash,
                     cart.wasm_sha256,
+                    pv_sig,
                 )
                 return
 
-        # If any note wears composable Note Shells (`slide`, `vibrato`, `tremolo`, `volume`, `swell`, `accent`, `staccato`),
-        # render via instant (<15 ms) shell-aware guide synth so Piano Roll Space playback plays exact slides & shells!
-        if any(nt.get("shells") for nt in raw_notes):
+        # If any note wears composable Note Shells OR a `preview` Mixer channel exists,
+        # render via instant (<15 ms) shell-aware guide synth so Piano Roll Space playback routes
+        # through exact Note Shells AND the `preview` Mixer channel's FX pipeline!
+        if raw_notes and (any(nt.get("shells") for nt in raw_notes) or pv_spec is not None):
             g_notes, core_dur = phrase_notes_to_guide_notes(
                 raw_notes, bpm=bpm, length_bars=length_bars, beats_per_bar=bpb
             )
@@ -524,14 +697,17 @@ class GessoAudioMixin:
             pcm = render_notes_to_guide(
                 g_notes, dur, sample_rate=self.audio.sample_rate, sec_per_beat=60.0 / max(30.0, bpm)
             )
-            self.audio.publish_scene(
-                channels=[{"key": "melody_shells", "audio": pcm}],
+            self._publish_preview_audio(
+                pcm,
+                fallback_key="melody_shells",
                 start_frame=target_frame if need_seek else None,
+                loop_frames=loop_frames,
+                apply_loop_taper=(pv_spec is not None and pv_spec["has_fx"]),
             )
             self.audio.set_loop(0, loop_frames)
             if need_seek:
                 self.audio.seek(target_frame)
-            self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4))
+            self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4), pv_sig)
             return
         norm_notes = [
             {
@@ -550,7 +726,7 @@ class GessoAudioMixin:
         self.audio.set_loop(0, loop_frames)
         if need_seek:
             self.audio.seek(target_frame)
-        self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4))
+        self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4), pv_sig)
 
     def _active_score_live_sig(self) -> tuple[Any, ...] | None:
         sc = self._active_score()
@@ -1175,9 +1351,11 @@ class GessoAudioMixin:
                 if sha and self.controller.blob_store.has(sha):
                     wav_path = self.controller.blob_store.path_for(sha)
                     pcm, _sr = read_audio_file(wav_path)
-                    self.audio.publish_scene(channels=[{"key": "take", "audio": pcm}], start_frame=0)
-                    self.audio.set_loop(0, len(pcm))
-                    self._live_realization_sig = (rn.id, sha)
+                    pv_spec = self._build_preview_fx_spec()
+                    pv_sig = pv_spec["sig"] if pv_spec is not None else ()
+                    pub_len = self._publish_preview_audio(pcm, fallback_key="take", start_frame=0)
+                    self.audio.set_loop(0, max(1, pub_len))
+                    self._live_realization_sig = (rn.id, sha, pv_sig)
                 else:
                     self._sync_audio_for_melody()
             else:

@@ -497,6 +497,33 @@ class GessoMixHandlersMixin:
                 if res.ok and res.data.get("node"):
                     self.selected_mixer_channel_id = str(res.data["node"]["id"])
 
+        @nb.on_click("btn_mix_add_preview")
+        def _on_mix_add_preview(ctx: Any) -> None:
+            pv = self._preview_mixer_channel()
+            if pv is not None:
+                self.selected_mixer_channel_id = pv.id
+                bd = self._active_mix_board()
+                if bd is not None:
+                    cids = [str(c) for c in (bd.payload.get("channel_ids") or ()) if str(c) in self.controller.graph]
+                    if pv.id in cids:
+                        idx = cids.index(pv.id)
+                        if idx < self._mixer_strip_scroll or idx >= self._mixer_strip_scroll + 4:
+                            self._mixer_strip_scroll = max(0, idx)
+                self._render_studio(ctx)
+                return
+            bd = self._active_mix_board()
+            if bd is not None and bd.is_editable:
+                res = self.run_command(
+                    format_command("mixer.create_channel", bd.id, name="Preview", key="preview"),
+                    ctx=ctx,
+                )
+                if res.ok and res.data.get("node"):
+                    self.selected_mixer_channel_id = str(res.data["node"]["id"])
+                    cids = [str(c) for c in (self.controller.graph.get(bd.id).payload.get("channel_ids") or ())]
+                    if self.selected_mixer_channel_id in cids:
+                        self._mixer_strip_scroll = max(0, cids.index(self.selected_mixer_channel_id) - 3)
+                    self._render_studio(ctx)
+
         @nb.on_click("btn_mix_bounce")
         def _on_mix_bounce(ctx: Any) -> None:
             bd = self._active_mix_board()

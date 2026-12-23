@@ -1,9 +1,11 @@
-"""Low-latency live WASM Revolver Voice audition cache for MIDI controllers (`engine/wasm_audition.py`).
+"""Low-latency live WASM & Preview-FX audition cache for MIDI controllers (`engine/wasm_audition.py`).
 
 Renders short single-note stereo float32 buffers via a dedicated warm `WasmSynthEngine`
-worker and caches them by `(cartridge_id, knobs_signature, pitch)` so tapping a MIDI keyboard
-or pad plays real physical-modeling Gestate WASM instruments (Triangle, Drums, Marimba,
-Bronze Bell, Polysaw, Violin, Windpipe, Bottleneck, Cymbal Plate, Membrane) in `< 1 ms`.
+worker (or warm NumPy built-in synth when routing Built-in Synth through the Mixer's
+`preview` channel FX chain) and caches them by `(cartridge_id, knobs_signature, fx_sig, pitch)`
+so tapping a MIDI keyboard or pad plays real physical-modeling Gestate WASM instruments AND
+your Mixer `preview` channel FX pipeline (`hpf`/`eq3`/`comp`/`drive`/`chorus`/`delay`/`room`/
+`limiter` + sends) in `< 1 ms`.
 """
 from __future__ import annotations
 
@@ -16,9 +18,12 @@ from typing import Any, Mapping
 import numpy as np
 
 from .audio_io import ensure_stereo_f32
+from .mixer_dsp import process_fx_chain
 from .protocol import RenderRequest
 from .wasm_cartridge import WasmCartridge, resolve_cartridge
 from .wasm_synth_engine import WasmSynthEngine
+
+BUILTIN_SYNTH_CARTRIDGE_ID = "__builtin_synth__"
 
 _PERCUSSIVE_CARTRIDGE_HINTS = (
     "triangle",
@@ -47,6 +52,122 @@ def _knobs_signature(params: Mapping[str, Any] | None) -> tuple[tuple[str, float
             continue
     items.sort()
     return tuple(items)
+
+
+def _fx_signature(fx_spec: Mapping[str, Any] | None) -> Any:
+    if not isinstance(fx_spec, Mapping):
+        return ()
+    return fx_spec.get("sig") or ()
+
+
+def _equal_power_pan(stereo: np.ndarray, pan: float) -> np.ndarray:
+    p = max(-1.0, min(1.0, float(pan)))
+    if abs(p) < 1e-4:
+        return stereo
+    ang = (p + 1.0) * (math.pi * 0.25)
+    out = stereo.copy()
+    # Normalize unity at center (cos(pi/4) == sin(pi/4) == 0.7071 -> scale by sqrt(2))
+    out[:, 0] = stereo[:, 0] * float(math.cos(ang) * math.sqrt(2.0))
+    out[:, 1] = stereo[:, 1] * float(math.sin(ang) * math.sqrt(2.0))
+    return out
+
+
+def apply_preview_fx_pipeline(
+    stereo: np.ndarray,
+    sample_rate: int,
+    fx_spec: Mapping[str, Any] | None,
+    *,
+    apply_pan: bool = False,
+    apply_gain: bool = False,
+    extend_tail: bool = True,
+) -> np.ndarray:
+    """Process a stereo preview buffer through the Mixer's `preview` channel FX, sends & master FX."""
+    arr = ensure_stereo_f32(stereo)
+    if arr.shape[0] == 0 or not isinstance(fx_spec, Mapping):
+        return arr
+
+    # 1. Channel insert FX chain (`hpf`, `eq3`, `comp`, `drive`, `chorus`, `delay`, `room`, `limiter`)
+    fx_mods = list(fx_spec.get("fx_modules") or ())
+    if fx_mods:
+        ch_out, _ = process_fx_chain(arr, int(sample_rate), fx_mods, extend_tail=extend_tail)
+    else:
+        ch_out = arr
+
+    # 2. Optional channel sends (`preview` -> reverb/delay/etc. return buses)
+    sends = list(fx_spec.get("sends") or ())
+    mix_out = ch_out
+    if sends:
+        ch_gain_lin = 10.0 ** (float(fx_spec.get("gain_db", 0.0)) / 20.0)
+        ch_pan = float(fx_spec.get("pan", 0.0))
+        send_returns: list[np.ndarray] = []
+        for s in sends:
+            if bool(s.get("mute", False)):
+                continue
+            lvl = max(0.0, min(2.0, float(s.get("level", 0.0))))
+            if lvl <= 1e-4:
+                continue
+            pre = bool(s.get("pre_fader", False))
+            src = ch_out if pre else _equal_power_pan(ch_out * ch_gain_lin, ch_pan)
+            raw_send = np.ascontiguousarray(src * lvl, dtype=np.float32)
+            tgt_mods = list(s.get("modules") or ())
+            if tgt_mods:
+                s_proc, _ = process_fx_chain(raw_send, int(sample_rate), tgt_mods, extend_tail=extend_tail)
+            else:
+                s_proc = raw_send
+            tgt_gain = 10.0 ** (float(s.get("gain_db", 0.0)) / 20.0)
+            s_proc = _equal_power_pan(s_proc * tgt_gain, float(s.get("pan", 0.0)))
+            send_returns.append(s_proc)
+
+        if send_returns:
+            max_len = max([ch_out.shape[0]] + [r.shape[0] for r in send_returns])
+            dry_bus = ch_out
+            if apply_gain:
+                dry_bus = dry_bus * ch_gain_lin
+            if apply_pan:
+                dry_bus = _equal_power_pan(dry_bus, ch_pan)
+            acc = np.zeros((max_len, 2), dtype=np.float32)
+            acc[: dry_bus.shape[0]] += dry_bus
+            for r in send_returns:
+                acc[: r.shape[0]] += r
+            mix_out = acc
+            apply_gain = False
+            apply_pan = False
+
+    if apply_gain:
+        mix_out = mix_out * float(10.0 ** (float(fx_spec.get("gain_db", 0.0)) / 20.0))
+    if apply_pan:
+        mix_out = _equal_power_pan(mix_out, float(fx_spec.get("pan", 0.0)))
+
+    # 3. Master bus FX chain (e.g. mastering EQ / glue comp / limiter)
+    master_mods = list(fx_spec.get("master_modules") or ())
+    if master_mods:
+        mix_out, _ = process_fx_chain(mix_out, int(sample_rate), master_mods, extend_tail=extend_tail)
+
+    return np.ascontiguousarray(mix_out, dtype=np.float32)
+
+
+def _render_builtin_synth_note(pitch: int, sample_rate: int) -> np.ndarray:
+    """Fast (< 2 ms) warm 3-harmonic stereo note matching the native C audition synth."""
+    sr = max(8000, int(sample_rate))
+    hold_s = 1.5
+    rel_s = 0.35
+    n_hold = int(round(hold_s * sr))
+    n_rel = int(round(rel_s * sr))
+    n_tot = n_hold + n_rel
+    t = np.arange(n_tot, dtype=np.float64) / float(sr)
+    freq = 440.0 * (2.0 ** ((float(pitch) - 69.0) / 12.0))
+    ph = 2.0 * math.pi * freq * t
+    sig = 0.62 * np.sin(ph) + 0.25 * np.sin(2.0 * ph) + 0.13 * np.sin(3.0 * ph)
+    env = np.ones(n_tot, dtype=np.float64)
+    atk_n = max(1, int(round(0.008 * sr)))
+    env[:atk_n] = np.linspace(0.0, 1.0, atk_n, dtype=np.float64)
+    # Gentle natural hold decay + cosine release
+    decay_t = np.maximum(0.0, t - 0.008)
+    env *= np.exp(-0.55 * decay_t)
+    rel_ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, n_rel, dtype=np.float64)))
+    env[n_hold:] *= rel_ramp
+    mono = (sig * env * 0.36).astype(np.float32)
+    return np.ascontiguousarray(np.stack([mono, mono], axis=1), dtype=np.float32)
 
 
 def _is_percussive_cartridge(cart: WasmCartridge) -> bool:
@@ -89,16 +210,16 @@ def _trim_silence_tail(stereo: np.ndarray, sample_rate: int, *, min_sec: float =
 
 
 class WasmLiveAuditionCache:
-    """Background-warmed per-note WASM PCM cache for `< 1 ms` Revolver Voice MIDI auditioning."""
+    """Background-warmed per-note WASM & Preview-FX PCM cache for `< 1 ms` live MIDI auditioning."""
 
     def __init__(self, *, sample_rate: int = 48000, max_entries: int = 128) -> None:
         self.sample_rate = int(sample_rate)
         self.max_entries = max(16, int(max_entries))
         self._lock = threading.Lock()
-        self._cache: OrderedDict[tuple[str, tuple[tuple[str, float], ...], int], np.ndarray] = OrderedDict()
-        self._inflight: set[tuple[str, tuple[tuple[str, float], ...], int]] = set()
+        self._cache: OrderedDict[tuple[str, tuple[tuple[str, float], ...], Any, int], np.ndarray] = OrderedDict()
+        self._inflight: set[tuple[str, tuple[tuple[str, float], ...], Any, int]] = set()
         self._engine: WasmSynthEngine | None = None
-        self._queue: queue.Queue[tuple[str, dict[str, Any], int] | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[str, dict[str, Any], dict[str, Any] | None, int] | None] = queue.Queue()
         self._worker: threading.Thread | None = None
         self._closed = False
 
@@ -113,10 +234,15 @@ class WasmLiveAuditionCache:
                 self._worker.start()
 
     @staticmethod
-    def voice_cartridge_spec(voice_payload: Mapping[str, Any] | None) -> tuple[str, dict[str, Any], WasmCartridge] | None:
+    def voice_cartridge_spec(
+        voice_payload: Mapping[str, Any] | None,
+    ) -> tuple[str, dict[str, Any], WasmCartridge | None] | None:
         if not isinstance(voice_payload, Mapping):
             return None
-        if str(voice_payload.get("engine_id") or "") != "wasm_synth":
+        eng_id = str(voice_payload.get("engine_id") or "")
+        if eng_id == BUILTIN_SYNTH_CARTRIDGE_ID:
+            return BUILTIN_SYNTH_CARTRIDGE_ID, {}, None
+        if eng_id != "wasm_synth":
             return None
         ref = str(voice_payload.get("model_ref") or "").strip()
         if not ref:
@@ -125,51 +251,65 @@ class WasmLiveAuditionCache:
             cart = resolve_cartridge(ref)
         except Exception:
             return None
-        params = dict(voice_payload.get("params") or {})
+        params = dict(voice_payload.get("default_params") or voice_payload.get("params") or {})
         return cart.id, params, cart
 
-    def status_for_voice(self, voice_payload: Mapping[str, Any] | None) -> tuple[bool, int, int]:
-        """Return `(is_wasm, cached_count, target_warm_count)` for UI status display."""
+    def status_for_voice(
+        self,
+        voice_payload: Mapping[str, Any] | None,
+        *,
+        fx_spec: Mapping[str, Any] | None = None,
+    ) -> tuple[bool, int, int]:
+        """Return `(is_cached_source, cached_count, target_warm_count)` for UI status display."""
         spec = self.voice_cartridge_spec(voice_payload)
         if spec is None:
             return False, 0, 0
         cid, params, cart = spec
         ksig = _knobs_signature(params)
+        fsig = _fx_signature(fx_spec)
         targets = self._warm_pitches(cart)
         with self._lock:
-            cached = sum(1 for p in targets if (cid, ksig, p) in self._cache)
-        return True, cached, len(targets)
+            cached = sum(1 for p in targets if (cid, ksig, fsig, p) in self._cache)
+        return (cid != BUILTIN_SYNTH_CARTRIDGE_ID), cached, len(targets)
 
     @staticmethod
-    def _warm_pitches(cart: WasmCartridge) -> list[int]:
-        if cart.drum_map:
+    def _warm_pitches(cart: WasmCartridge | None) -> list[int]:
+        if cart is not None and cart.drum_map:
             pitches = sorted(int(k) for k in cart.drum_map.keys())
             if 60 not in pitches:
                 pitches.append(60)
             return pitches[:10]
         return list(_ANCHOR_PITCHES)
 
-    def prewarm_voice(self, voice_payload: Mapping[str, Any] | None) -> None:
+    def prewarm_voice(
+        self,
+        voice_payload: Mapping[str, Any] | None,
+        *,
+        fx_spec: Mapping[str, Any] | None = None,
+    ) -> None:
         """Schedule asynchronous pre-rendering of key pitches for `voice_payload` (zero UI block)."""
         spec = self.voice_cartridge_spec(voice_payload)
         if spec is None or self._closed:
             return
         cid, params, cart = spec
         ksig = _knobs_signature(params)
+        fsig = _fx_signature(fx_spec)
+        fx_copy = dict(fx_spec) if isinstance(fx_spec, Mapping) else None
         self._ensure_worker()
         for pitch in self._warm_pitches(cart):
-            key = (cid, ksig, int(pitch))
+            key = (cid, ksig, fsig, int(pitch))
             with self._lock:
                 if key in self._cache or key in self._inflight:
                     continue
                 self._inflight.add(key)
-            self._queue.put((cid, dict(params), int(pitch)))
+            self._queue.put((cid, dict(params), fx_copy, int(pitch)))
 
     def get_note_sample(
         self,
         voice_payload: Mapping[str, Any] | None,
         pitch: int,
         *,
+        fx_spec: Mapping[str, Any] | None = None,
         sync_if_missing: bool = False,
     ) -> tuple[np.ndarray, bool] | None:
         """Return `(stereo_f32, is_percussive)` in `< 1 ms` if warm (or pitch-shifted from nearest anchor).
@@ -181,27 +321,29 @@ class WasmLiveAuditionCache:
             return None
         cid, params, cart = spec
         ksig = _knobs_signature(params)
+        fsig = _fx_signature(fx_spec)
+        fx_copy = dict(fx_spec) if isinstance(fx_spec, Mapping) else None
         p_int = max(0, min(127, int(pitch)))
-        perc = _is_percussive_cartridge(cart)
-        key = (cid, ksig, p_int)
+        perc = _is_percussive_cartridge(cart) if cart is not None else False
+        key = (cid, ksig, fsig, p_int)
 
         with self._lock:
             if key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key], perc
-            # Look for nearest cached pitch of the exact same `(cartridge, knobs)`
+            # Look for nearest cached pitch of the exact same `(cartridge, knobs, fx_sig)`
             best_p: int | None = None
             best_dist = 999
-            for (c_k, k_k, p_k) in self._cache.keys():
-                if c_k == cid and k_k == ksig:
+            for (c_k, k_k, f_k, p_k) in self._cache.keys():
+                if c_k == cid and k_k == ksig and f_k == fsig:
                     d = abs(p_k - p_int)
                     if d < best_dist:
                         best_dist = d
                         best_p = p_k
-            nearest_pcm = self._cache[(cid, ksig, best_p)] if best_p is not None else None
+            nearest_pcm = self._cache[(cid, ksig, fsig, best_p)] if best_p is not None else None
 
         if sync_if_missing:
-            pcm = self._render_single_note(cid, params, p_int)
+            pcm = self._render_single_note(cid, params, p_int, fx_spec=fx_copy)
             if pcm is not None:
                 self._store(key, pcm)
                 return pcm, perc
@@ -211,17 +353,16 @@ class WasmLiveAuditionCache:
         with self._lock:
             if key not in self._cache and key not in self._inflight:
                 self._inflight.add(key)
-                self._queue.put((cid, dict(params), p_int))
+                self._queue.put((cid, dict(params), fx_copy, p_int))
 
         if nearest_pcm is not None and best_p is not None:
-            if cart.drum_map:
-                # For drum/triangle cartridges, map uncached keys cleanly to nearest articulation without weird extreme shifts
+            if cart is not None and cart.drum_map:
                 return nearest_pcm, perc
             if best_dist <= 12:
                 return _pitch_shift_resample(nearest_pcm, float(p_int - best_p)), perc
         return None
 
-    def _store(self, key: tuple[str, tuple[tuple[str, float], ...], int], pcm: np.ndarray) -> None:
+    def _store(self, key: tuple[str, tuple[tuple[str, float], ...], Any, int], pcm: np.ndarray) -> None:
         with self._lock:
             self._cache[key] = pcm
             self._cache.move_to_end(key)
@@ -229,42 +370,62 @@ class WasmLiveAuditionCache:
                 self._cache.popitem(last=False)
             self._inflight.discard(key)
 
-    def _render_single_note(self, cartridge_id: str, params: dict[str, Any], pitch: int) -> np.ndarray | None:
+    def _render_single_note(
+        self,
+        cartridge_id: str,
+        params: dict[str, Any],
+        pitch: int,
+        *,
+        fx_spec: Mapping[str, Any] | None = None,
+    ) -> np.ndarray | None:
         try:
-            if self._engine is None:
-                self._engine = WasmSynthEngine(persistent=True)
-            cart = resolve_cartridge(cartridge_id)
-            perc = _is_percussive_cartridge(cart)
-            # Keep single-note renders snappy (~90-180 ms) while preserving natural shimmer/sustain
-            tail_s = 0.95 if perc else 0.65
-            dur_beats = 0.5 if perc else 3.0
-            len_bars = 0.5 if perc else 1.0
-            req_params = dict(params)
-            req_params["cartridge"] = cartridge_id
-            req_params["tail_sec"] = tail_s
-            req_params["skip_eval"] = True
-            req_params["use_physics_fallback"] = True
-            req = RenderRequest(
-                phrase_notes=[{"start_beat": 0.0, "dur_beats": dur_beats, "pitch": int(pitch), "velocity": 108}],
-                lyrics_text="",
-                bpm=240.0 if perc else 120.0,
-                key="C major",
-                length_bars=len_bars,
-                voice_name=cart.name,
-                voice_role="instrument",
-                caption="",
-                model_ref=cartridge_id,
-                seed=42,
-                sample_rate=self.sample_rate,
-                params=req_params,
-            )
-            res = self._engine.render(req)
-            arr = ensure_stereo_f32(res.audio)
-            # Gentle makeup gain for polyphonic-headroom synths (up to +6 dB, target 0.38 peak)
-            # so single-note MIDI preview feels responsive while keeping chord headroom clean.
-            peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-            if 1e-4 < peak < 0.35:
-                arr = np.ascontiguousarray(arr * min(2.0, 0.38 / peak), dtype=np.float32)
+            if cartridge_id == BUILTIN_SYNTH_CARTRIDGE_ID:
+                arr = _render_builtin_synth_note(int(pitch), self.sample_rate)
+            else:
+                if self._engine is None:
+                    self._engine = WasmSynthEngine(persistent=True)
+                cart = resolve_cartridge(cartridge_id)
+                perc = _is_percussive_cartridge(cart)
+                # Keep single-note renders snappy (~90-180 ms) while preserving natural shimmer/sustain
+                tail_s = 0.95 if perc else 0.65
+                dur_beats = 0.5 if perc else 3.0
+                len_bars = 0.5 if perc else 1.0
+                req_params = dict(params)
+                req_params["cartridge"] = cartridge_id
+                req_params["tail_sec"] = tail_s
+                req_params["skip_eval"] = True
+                req_params["use_physics_fallback"] = True
+                req = RenderRequest(
+                    phrase_notes=[{"start_beat": 0.0, "dur_beats": dur_beats, "pitch": int(pitch), "velocity": 108}],
+                    lyrics_text="",
+                    bpm=240.0 if perc else 120.0,
+                    key="C major",
+                    length_bars=len_bars,
+                    voice_name=cart.name,
+                    voice_role="instrument",
+                    caption="",
+                    model_ref=cartridge_id,
+                    seed=42,
+                    sample_rate=self.sample_rate,
+                    params=req_params,
+                )
+                res = self._engine.render(req)
+                arr = ensure_stereo_f32(res.audio)
+                # Gentle makeup gain for polyphonic-headroom synths (up to +6 dB, target 0.38 peak)
+                # so single-note MIDI preview feels responsive while keeping chord headroom clean.
+                peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+                if 1e-4 < peak < 0.35:
+                    arr = np.ascontiguousarray(arr * min(2.0, 0.38 / peak), dtype=np.float32)
+
+            if fx_spec:
+                arr = apply_preview_fx_pipeline(
+                    arr,
+                    self.sample_rate,
+                    fx_spec,
+                    apply_pan=True,
+                    apply_gain=False,
+                    extend_tail=True,
+                )
             return _trim_silence_tail(arr, self.sample_rate, min_sec=0.25)
         except Exception:
             return None
@@ -277,10 +438,11 @@ class WasmLiveAuditionCache:
                 continue
             if item is None or self._closed:
                 break
-            cid, params, pitch = item
+            cid, params, fx_spec, pitch = item
             ksig = _knobs_signature(params)
-            key = (cid, ksig, pitch)
-            pcm = self._render_single_note(cid, params, pitch)
+            fsig = _fx_signature(fx_spec)
+            key = (cid, ksig, fsig, pitch)
+            pcm = self._render_single_note(cid, params, pitch, fx_spec=fx_spec)
             if pcm is not None:
                 self._store(key, pcm)
             else:

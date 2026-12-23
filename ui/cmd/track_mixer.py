@@ -838,14 +838,15 @@ class CmdTrackMixerMixin:
         # ---- Mixer & FX Rack Commands (`SPEC-017`) ----
         if v == "mixer.create_channel":
             if len(args) < 1:
-                raise ValueError("Usage: mixer.create_channel <board_id> name=<str> [preset=...]")
+                raise ValueError("Usage: mixer.create_channel <board_id> name=<str> [key=<str>] [preset=...]")
             bid = self._resolve_node_ref(args[0])
             name = kw.get("name") or f"Channel {len(g.nodes(kind='mix_channel')) + 1}"
+            ch_key = str(kw.get("key") or kw.get("channel_key") or "").strip()
             preset = kw.get("preset", "")
-            res = c.command_create_channel({"board_id": bid, "name": name, "preset": preset})
+            res = c.command_create_channel({"board_id": bid, "name": name, "channel_key": ch_key, "preset": preset})
             cid = str(res["node"]["id"])
             self._call_hook("on_graph_changed")
-            canon = format_command("mixer.create_channel", bid, name=name, preset=preset or None)
+            canon = format_command("mixer.create_channel", bid, name=name, key=ch_key or None, preset=preset or None)
             return f"Added mixer channel {name} ({cid})", res, True, canon
 
         if v == "mixer.delete_channel":
