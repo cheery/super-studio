@@ -1,0 +1,559 @@
+"""Zero-dependency Linux ALSA Sequencer MIDI controller input & recorder (`SPEC-049` / `WRK-029`).
+
+Uses pure Python stdlib `ctypes` against `libasound.so.2` (zero external pip dependencies)
+with an injectable mock backend so live MIDI recording, CC 64 sustain pedal, and beat
+quantization are 100% offline-testable without physical MIDI hardware.
+"""
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass, field
+from decimal import Decimal
+import math
+import select
+import threading
+import time
+from typing import Any, Callable, Sequence
+
+from core.kinds import beats_per_bar
+
+# Verified x86_64/arm64 Linux ALSA Sequencer constants (`/usr/include/alsa/seq*.h`)
+_SND_SEQ_OPEN_INPUT = 2
+_SND_SEQ_NONBLOCK = 1
+_SND_SEQ_PORT_CAP_READ = 1 << 0
+_SND_SEQ_PORT_CAP_WRITE = 1 << 1
+_SND_SEQ_PORT_CAP_SUBS_READ = 1 << 5
+_SND_SEQ_PORT_CAP_SUBS_WRITE = 1 << 6
+_SND_SEQ_PORT_TYPE_APPLICATION = 1 << 20
+_SND_SEQ_EVENT_NOTEON = 6
+_SND_SEQ_EVENT_NOTEOFF = 7
+_SND_SEQ_EVENT_CONTROLLER = 10
+_POLLIN = 0x0001
+
+
+class _PollFD(ctypes.Structure):
+    _fields_ = [("fd", ctypes.c_int), ("events", ctypes.c_short), ("revents", ctypes.c_short)]
+
+
+@dataclass(frozen=True)
+class MidiPortInfo:
+    """One discovered ALSA or virtual MIDI input source port."""
+
+    port_id: str  # e.g. "20:0" or "mock:0"
+    client_id: int
+    port_num: int
+    name: str
+
+
+@dataclass(frozen=True)
+class MidiEvent:
+    """Normalized live MIDI input event."""
+
+    kind: str  # "note_on" | "note_off" | "cc"
+    pitch: int = 0
+    velocity: int = 0
+    channel: int = 0
+    cc: int = 0
+    value: int = 0
+    timestamp_sec: float = 0.0
+
+
+def _load_libasound() -> ctypes.CDLL | None:
+    try:
+        lib = ctypes.CDLL("libasound.so.2")
+    except OSError:
+        return None
+    if not hasattr(lib, "snd_seq_open"):
+        return None
+    # Configure return/arg types for safe 64-bit pointer marshaling
+    c_vp = ctypes.c_void_p
+    c_i = ctypes.c_int
+    c_cp = ctypes.c_char_p
+    c_sz = ctypes.c_size_t
+    lib.snd_seq_open.argtypes = [ctypes.POINTER(c_vp), c_cp, c_i, c_i]
+    lib.snd_seq_open.restype = c_i
+    lib.snd_seq_close.argtypes = [c_vp]
+    lib.snd_seq_close.restype = c_i
+    lib.snd_seq_set_client_name.argtypes = [c_vp, c_cp]
+    lib.snd_seq_set_client_name.restype = c_i
+    lib.snd_seq_client_id.argtypes = [c_vp]
+    lib.snd_seq_client_id.restype = c_i
+    lib.snd_seq_create_simple_port.argtypes = [c_vp, c_cp, ctypes.c_uint, ctypes.c_uint]
+    lib.snd_seq_create_simple_port.restype = c_i
+    lib.snd_seq_connect_from.argtypes = [c_vp, c_i, c_i, c_i]
+    lib.snd_seq_connect_from.restype = c_i
+    lib.snd_seq_disconnect_from.argtypes = [c_vp, c_i, c_i, c_i]
+    lib.snd_seq_disconnect_from.restype = c_i
+    lib.snd_seq_client_info_sizeof.argtypes = []
+    lib.snd_seq_client_info_sizeof.restype = c_sz
+    lib.snd_seq_client_info_set_client.argtypes = [c_vp, c_i]
+    lib.snd_seq_client_info_get_client.argtypes = [c_vp]
+    lib.snd_seq_client_info_get_client.restype = c_i
+    lib.snd_seq_client_info_get_name.argtypes = [c_vp]
+    lib.snd_seq_client_info_get_name.restype = c_cp
+    lib.snd_seq_query_next_client.argtypes = [c_vp, c_vp]
+    lib.snd_seq_query_next_client.restype = c_i
+    lib.snd_seq_port_info_sizeof.argtypes = []
+    lib.snd_seq_port_info_sizeof.restype = c_sz
+    lib.snd_seq_port_info_set_client.argtypes = [c_vp, c_i]
+    lib.snd_seq_port_info_set_port.argtypes = [c_vp, c_i]
+    lib.snd_seq_port_info_get_port.argtypes = [c_vp]
+    lib.snd_seq_port_info_get_port.restype = c_i
+    lib.snd_seq_port_info_get_name.argtypes = [c_vp]
+    lib.snd_seq_port_info_get_name.restype = c_cp
+    lib.snd_seq_port_info_get_capability.argtypes = [c_vp]
+    lib.snd_seq_port_info_get_capability.restype = ctypes.c_uint
+    lib.snd_seq_query_next_port.argtypes = [c_vp, c_vp]
+    lib.snd_seq_query_next_port.restype = c_i
+    lib.snd_seq_poll_descriptors_count.argtypes = [c_vp, ctypes.c_short]
+    lib.snd_seq_poll_descriptors_count.restype = c_i
+    lib.snd_seq_poll_descriptors.argtypes = [c_vp, ctypes.POINTER(_PollFD), ctypes.c_uint, ctypes.c_short]
+    lib.snd_seq_poll_descriptors.restype = c_i
+    lib.snd_seq_event_input.argtypes = [c_vp, ctypes.POINTER(c_vp)]
+    lib.snd_seq_event_input.restype = c_i
+    lib.snd_seq_event_input_pending.argtypes = [c_vp, c_i]
+    lib.snd_seq_event_input_pending.restype = c_i
+    return lib
+
+
+class AlsaSeqMidiBackend:
+    """Zero-dependency Linux ALSA Sequencer MIDI input backend via `libasound.so.2`."""
+
+    def __init__(self, client_name: str = "Super Studio") -> None:
+        self.client_name = client_name
+        self._lib = _load_libasound()
+        self._seq: ctypes.c_void_p | None = None
+        self._my_client: int = -1
+        self._my_port: int = -1
+        self._connected: tuple[int, int] | None = None
+
+    @property
+    def available(self) -> bool:
+        return self._lib is not None
+
+    def _ensure_open(self) -> bool:
+        if self._lib is None:
+            return False
+        if self._seq is not None:
+            return True
+        handle = ctypes.c_void_p()
+        rc = self._lib.snd_seq_open(
+            ctypes.byref(handle),
+            b"default",
+            _SND_SEQ_OPEN_INPUT,
+            _SND_SEQ_NONBLOCK,
+        )
+        if rc < 0 or not handle.value:
+            return False
+        self._seq = handle
+        self._lib.snd_seq_set_client_name(self._seq, self.client_name.encode("utf-8", errors="ignore"))
+        self._my_client = int(self._lib.snd_seq_client_id(self._seq))
+        port = int(
+            self._lib.snd_seq_create_simple_port(
+                self._seq,
+                b"MIDI In",
+                _SND_SEQ_PORT_CAP_WRITE | _SND_SEQ_PORT_CAP_SUBS_WRITE,
+                _SND_SEQ_PORT_TYPE_APPLICATION,
+            )
+        )
+        if port < 0:
+            self.close()
+            return False
+        self._my_port = port
+        return True
+
+    def list_ports(self) -> list[MidiPortInfo]:
+        if not self._ensure_open() or self._lib is None or self._seq is None:
+            return []
+        lib = self._lib
+        cinfo = ctypes.create_string_buffer(lib.snd_seq_client_info_sizeof())
+        pinfo = ctypes.create_string_buffer(lib.snd_seq_port_info_sizeof())
+        lib.snd_seq_client_info_set_client(cinfo, -1)
+        want_caps = _SND_SEQ_PORT_CAP_READ | _SND_SEQ_PORT_CAP_SUBS_READ
+        out: list[MidiPortInfo] = []
+        while lib.snd_seq_query_next_client(self._seq, cinfo) >= 0:
+            cid = int(lib.snd_seq_client_info_get_client(cinfo))
+            if cid == self._my_client or cid == 0:
+                continue  # Skip self and ALSA System Timer/Announce client 0
+            raw_cname = lib.snd_seq_client_info_get_name(cinfo)
+            cname = raw_cname.decode("utf-8", errors="replace") if raw_cname else f"Client {cid}"
+            lib.snd_seq_port_info_set_client(pinfo, cid)
+            lib.snd_seq_port_info_set_port(pinfo, -1)
+            while lib.snd_seq_query_next_port(self._seq, pinfo) >= 0:
+                caps = int(lib.snd_seq_port_info_get_capability(pinfo))
+                if (caps & want_caps) != want_caps:
+                    continue
+                pid = int(lib.snd_seq_port_info_get_port(pinfo))
+                raw_pname = lib.snd_seq_port_info_get_name(pinfo)
+                pname = raw_pname.decode("utf-8", errors="replace") if raw_pname else f"Port {pid}"
+                label = pname if cname.lower() in pname.lower() else f"{cname}: {pname}"
+                out.append(MidiPortInfo(port_id=f"{cid}:{pid}", client_id=cid, port_num=pid, name=label))
+        return out
+
+    def connect(self, client_id: int, port_num: int) -> None:
+        if not self._ensure_open() or self._lib is None or self._seq is None:
+            raise RuntimeError("ALSA MIDI sequencer is unavailable on this system")
+        self.disconnect()
+        rc = int(self._lib.snd_seq_connect_from(self._seq, self._my_port, int(client_id), int(port_num)))
+        if rc < 0:
+            raise RuntimeError(f"Could not connect ALSA MIDI port {client_id}:{port_num} (rc={rc})")
+        self._connected = (int(client_id), int(port_num))
+
+    def disconnect(self) -> None:
+        if self._connected is not None and self._lib is not None and self._seq is not None:
+            cid, pid = self._connected
+            self._lib.snd_seq_disconnect_from(self._seq, self._my_port, cid, pid)
+        self._connected = None
+
+    def poll_events(self, timeout_sec: float = 0.05) -> list[MidiEvent]:
+        if self._lib is None or self._seq is None or self._connected is None:
+            time.sleep(min(0.05, max(0.005, timeout_sec)))
+            return []
+        lib = self._lib
+        n_fds = int(lib.snd_seq_poll_descriptors_count(self._seq, _POLLIN))
+        if n_fds <= 0:
+            time.sleep(min(0.05, max(0.005, timeout_sec)))
+            return []
+        arr = (_PollFD * n_fds)()
+        lib.snd_seq_poll_descriptors(self._seq, arr, n_fds, _POLLIN)
+        fds = [int(arr[i].fd) for i in range(n_fds) if int(arr[i].fd) >= 0]
+        if fds:
+            try:
+                ready, _, _ = select.select(fds, [], [], max(0.005, float(timeout_sec)))
+            except (OSError, ValueError):
+                return []
+            if not ready:
+                return []
+
+        events: list[MidiEvent] = []
+        ev_ptr = ctypes.c_void_p()
+        now = time.monotonic()
+        while True:
+            rc = int(lib.snd_seq_event_input(self._seq, ctypes.byref(ev_ptr)))
+            if rc < 0 or not ev_ptr.value:
+                break
+            raw = ctypes.string_at(ev_ptr.value, 28)
+            ev_type = raw[0]
+            if ev_type == _SND_SEQ_EVENT_NOTEON:
+                ch, pitch, vel = int(raw[16]), int(raw[17]), int(raw[18])
+                if vel == 0:
+                    events.append(MidiEvent(kind="note_off", pitch=pitch, velocity=0, channel=ch, timestamp_sec=now))
+                else:
+                    events.append(MidiEvent(kind="note_on", pitch=pitch, velocity=vel, channel=ch, timestamp_sec=now))
+            elif ev_type == _SND_SEQ_EVENT_NOTEOFF:
+                ch, pitch, vel = int(raw[16]), int(raw[17]), int(raw[18])
+                events.append(MidiEvent(kind="note_off", pitch=pitch, velocity=vel, channel=ch, timestamp_sec=now))
+            elif ev_type == _SND_SEQ_EVENT_CONTROLLER:
+                ch = int(raw[16])
+                param = int.from_bytes(raw[20:24], "little", signed=False)
+                val = int.from_bytes(raw[24:28], "little", signed=True)
+                events.append(MidiEvent(kind="cc", channel=ch, cc=param, value=max(0, min(127, val)), timestamp_sec=now))
+            if int(lib.snd_seq_event_input_pending(self._seq, 0)) <= 0:
+                break
+        return events
+
+    def close(self) -> None:
+        self.disconnect()
+        if self._lib is not None and self._seq is not None:
+            self._lib.snd_seq_close(self._seq)
+        self._seq = None
+        self._my_port = -1
+        self._my_client = -1
+
+
+class MockMidiBackend:
+    """Deterministic in-memory MIDI backend for offline testing and virtual keyboard demos."""
+
+    def __init__(self, ports: Sequence[MidiPortInfo] | None = None) -> None:
+        self._ports = list(
+            ports
+            if ports is not None
+            else [MidiPortInfo(port_id="mock:0", client_id=99, port_num=0, name="Virtual MIDI Keyboard")]
+        )
+        self._connected: tuple[int, int] | None = None
+        self._queue: list[MidiEvent] = []
+        self._lock = threading.Lock()
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    def list_ports(self) -> list[MidiPortInfo]:
+        return list(self._ports)
+
+    def connect(self, client_id: int, port_num: int) -> None:
+        if not any(p.client_id == client_id and p.port_num == port_num for p in self._ports):
+            raise RuntimeError(f"Unknown mock MIDI port {client_id}:{port_num}")
+        self._connected = (client_id, port_num)
+
+    def disconnect(self) -> None:
+        self._connected = None
+
+    def push_event(self, ev: MidiEvent) -> None:
+        with self._lock:
+            self._queue.append(ev)
+
+    def poll_events(self, timeout_sec: float = 0.02) -> list[MidiEvent]:
+        with self._lock:
+            if self._queue:
+                out = list(self._queue)
+                self._queue.clear()
+                return out
+        time.sleep(min(0.02, max(0.002, timeout_sec)))
+        return []
+
+    def close(self) -> None:
+        self.disconnect()
+
+
+def _quantize_beat(beat: float, step: float | None) -> float:
+    b = max(0.0, float(beat))
+    if step is None or step <= 0.0:
+        return round(b * 64.0) / 64.0
+    return max(0.0, round(b / step) * step)
+
+
+def _quantize_dur(dur: float, step: float | None) -> float:
+    d = max(0.0625, float(dur))
+    if step is None or step <= 0.0:
+        return max(0.0625, round(d * 64.0) / 64.0)
+    return max(step, round(d / step) * step)
+
+
+@dataclass
+class MidiRecordingSession:
+    """Captures polyphonic live MIDI events (including CC 64 sustain pedal) into canonical `phrase` notes."""
+
+    phrase_id: str
+    quantize_beats: float | None = None
+    mode: str = "overdub"  # "overdub" | "replace"
+    time_sig: str = "4/4"
+    active_notes: dict[int, tuple[float, int]] = field(default_factory=dict)  # pitch -> (start_beat, vel)
+    sustained_notes: dict[int, tuple[float, int]] = field(default_factory=dict)  # released while CC64 >= 64
+    sustain_down: bool = False
+    completed_notes: list[dict[str, Any]] = field(default_factory=list)
+
+    def _finalize_note(self, pitch: int, start_beat: float, vel: int, end_beat: float) -> None:
+        q = self.quantize_beats
+        st = _quantize_beat(start_beat, q)
+        raw_dur = max(0.0625, float(end_beat) - float(start_beat))
+        if q is not None and q > 0.0:
+            q_end = _quantize_beat(end_beat, q)
+            dur = max(q, q_end - st) if q_end > st else _quantize_dur(raw_dur, q)
+        else:
+            dur = _quantize_dur(raw_dur, None)
+        self.completed_notes.append(
+            {
+                "start_beat": Decimal(f"{st:.4f}".rstrip("0").rstrip(".") or "0"),
+                "dur_beats": Decimal(f"{dur:.4f}".rstrip("0").rstrip(".") or "0.25"),
+                "pitch": max(0, min(127, int(pitch))),
+                "velocity": max(1, min(127, int(vel))),
+            }
+        )
+
+    def on_event(self, ev: MidiEvent, beat: float) -> None:
+        cur_b = max(0.0, float(beat))
+        if ev.kind == "note_on" and ev.velocity > 0:
+            p = max(0, min(127, int(ev.pitch)))
+            # Retrigger cleanly if already active or sustained
+            if p in self.active_notes:
+                old_st, old_v = self.active_notes.pop(p)
+                self._finalize_note(p, old_st, old_v, cur_b)
+            if p in self.sustained_notes:
+                old_st, old_v = self.sustained_notes.pop(p)
+                self._finalize_note(p, old_st, old_v, cur_b)
+            self.active_notes[p] = (cur_b, max(1, min(127, int(ev.velocity))))
+        elif ev.kind == "note_off" or (ev.kind == "note_on" and ev.velocity == 0):
+            p = max(0, min(127, int(ev.pitch)))
+            if p in self.active_notes:
+                st_b, vel = self.active_notes.pop(p)
+                if self.sustain_down:
+                    self.sustained_notes[p] = (st_b, vel)
+                else:
+                    self._finalize_note(p, st_b, vel, cur_b)
+        elif ev.kind == "cc" and int(ev.cc) == 64:
+            down = int(ev.value) >= 64
+            if self.sustain_down and not down:
+                # Sustain pedal lifted -> close all held sustained notes at cur_b
+                for p, (st_b, vel) in list(self.sustained_notes.items()):
+                    self._finalize_note(p, st_b, vel, cur_b)
+                self.sustained_notes.clear()
+            self.sustain_down = down
+
+    def preview_notes(self, cur_beat: float) -> list[dict[str, Any]]:
+        """Return live preview notes (completed + currently held) for Piano Roll rendering."""
+        out = [
+            {
+                "start_beat": float(n["start_beat"]),
+                "dur_beats": float(n["dur_beats"]),
+                "pitch": int(n["pitch"]),
+                "velocity": int(n["velocity"]),
+            }
+            for n in self.completed_notes
+        ]
+        cb = max(0.0, float(cur_beat))
+        for p, (st_b, vel) in list(self.active_notes.items()) + list(self.sustained_notes.items()):
+            out.append(
+                {
+                    "start_beat": float(st_b),
+                    "dur_beats": max(0.125, cb - float(st_b)),
+                    "pitch": int(p),
+                    "velocity": int(vel),
+                }
+            )
+        return out
+
+    def finish(
+        self,
+        end_beat: float,
+        existing_notes: Sequence[dict[str, Any]],
+        *,
+        existing_length_bars: float = 4.0,
+    ) -> tuple[list[dict[str, Any]], float, int]:
+        """Close open notes, merge (`overdub` or `replace`), and compute updated `(notes, length_bars, recorded_count)`."""
+        eb = max(0.0, float(end_beat))
+        for p, (st_b, vel) in list(self.active_notes.items()):
+            self._finalize_note(p, st_b, vel, max(eb, st_b + 0.125))
+        self.active_notes.clear()
+        for p, (st_b, vel) in list(self.sustained_notes.items()):
+            self._finalize_note(p, st_b, vel, max(eb, st_b + 0.125))
+        self.sustained_notes.clear()
+        self.sustain_down = False
+
+        recorded = list(self.completed_notes)
+        n_rec = len(recorded)
+        if n_rec == 0:
+            return list(existing_notes), float(existing_length_bars), 0
+
+        merged = list(recorded) if self.mode == "replace" else list(existing_notes) + recorded
+        merged.sort(key=lambda n: (float(n.get("start_beat", 0.0)), int(n.get("pitch", 60))))
+
+        bpb = max(1.0, beats_per_bar(self.time_sig))
+        max_end = max(float(n.get("start_beat", 0.0)) + float(n.get("dur_beats", 0.25)) for n in merged)
+        needed_bars = float(max(1, int(math.ceil((max_end - 1e-6) / bpb))))
+        new_bars = max(float(existing_length_bars), needed_bars)
+        return merged, new_bars, n_rec
+
+
+class LiveMidiController:
+    """Thread-safe MIDI port manager & event dispatcher for Super Studio (`SPEC-049`)."""
+
+    def __init__(
+        self,
+        *,
+        backend: AlsaSeqMidiBackend | MockMidiBackend | None = None,
+        on_event: Callable[[MidiEvent], None] | None = None,
+    ) -> None:
+        self._backend: AlsaSeqMidiBackend | MockMidiBackend = (
+            backend if backend is not None else AlsaSeqMidiBackend()
+        )
+        self._on_event = on_event
+        self._lock = threading.Lock()
+        self._connected_port: MidiPortInfo | None = None
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._held_pitches: set[int] = set()
+        self._closed = False
+
+    @property
+    def connected_port(self) -> MidiPortInfo | None:
+        with self._lock:
+            return self._connected_port
+
+    @property
+    def held_pitches(self) -> tuple[int, ...]:
+        with self._lock:
+            return tuple(sorted(self._held_pitches))
+
+    def set_callback(self, cb: Callable[[MidiEvent], None] | None) -> None:
+        with self._lock:
+            self._on_event = cb
+
+    def list_ports(self) -> list[MidiPortInfo]:
+        if self._closed:
+            return []
+        try:
+            return self._backend.list_ports()
+        except Exception:
+            return []
+
+    def connect(self, port_spec: str = "auto") -> MidiPortInfo | None:
+        spec = (port_spec or "auto").strip()
+        if spec.lower() in ("off", "none", "disconnect", ""):
+            self.disconnect()
+            return None
+        ports = self.list_ports()
+        if not ports:
+            raise RuntimeError("No MIDI input ports detected (connect a USB MIDI keyboard or virtual port)")
+        chosen: MidiPortInfo | None = None
+        if spec.lower() == "auto":
+            chosen = ports[0]
+        else:
+            for p in ports:
+                if p.port_id == spec or p.name.lower() == spec.lower() or spec.lower() in p.name.lower():
+                    chosen = p
+                    break
+        if chosen is None:
+            avail = ", ".join(f"{p.port_id} ({p.name})" for p in ports)
+            raise RuntimeError(f"Unknown MIDI port `{spec}` (available: {avail})")
+
+        self.disconnect()
+        self._backend.connect(chosen.client_id, chosen.port_num)
+        with self._lock:
+            self._connected_port = chosen
+            self._held_pitches.clear()
+        self._stop_ev.clear()
+        self._thread = threading.Thread(target=self._poll_loop, name="super-studio-midi-in", daemon=True)
+        self._thread.start()
+        return chosen
+
+    def disconnect(self) -> None:
+        self._stop_ev.set()
+        th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.3)
+        self._thread = None
+        try:
+            self._backend.disconnect()
+        except Exception:
+            pass
+        with self._lock:
+            self._connected_port = None
+            self._held_pitches.clear()
+
+    def inject_event(self, ev: MidiEvent) -> None:
+        """Deliver a MIDI event directly (used by CLI `midi.note_on/off`, virtual keyboard, and tests)."""
+        self._dispatch(ev)
+
+    def _dispatch(self, ev: MidiEvent) -> None:
+        with self._lock:
+            if ev.kind == "note_on" and ev.velocity > 0:
+                self._held_pitches.add(int(ev.pitch))
+            elif ev.kind == "note_off" or (ev.kind == "note_on" and ev.velocity == 0):
+                self._held_pitches.discard(int(ev.pitch))
+            cb = self._on_event
+        if cb is not None:
+            try:
+                cb(ev)
+            except Exception:
+                pass
+
+    def _poll_loop(self) -> None:
+        while not self._stop_ev.is_set():
+            try:
+                evs = self._backend.poll_events(timeout_sec=0.04)
+            except Exception:
+                time.sleep(0.05)
+                continue
+            for ev in evs:
+                if self._stop_ev.is_set():
+                    break
+                self._dispatch(ev)
+
+    def close(self) -> None:
+        self._closed = True
+        self.disconnect()
+        try:
+            self._backend.close()
+        except Exception:
+            pass

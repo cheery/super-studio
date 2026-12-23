@@ -702,6 +702,31 @@ class LiveAudioEngine:
             max(0.03, float(duration_sec)),
         )
 
+    def audition_note_on(self, midi_pitch: float, *, velocity: float = 0.85) -> None:
+        """Trigger a sustained lock-free MIDI Note-On until `audition_note_off(midi_pitch)` (`SPEC-049`)."""
+        if self._closed:
+            return
+        vel = float(velocity)
+        if vel > 1.0:
+            vel = min(1.0, vel / 127.0)
+        self.lib.studio_control_push_audition(
+            ctypes.byref(self.control),
+            midi_to_hz(midi_pitch),
+            max(0.05, min(1.0, vel)),
+            -1.0,
+        )
+
+    def audition_note_off(self, midi_pitch: float) -> None:
+        """Release any sustained audition voice matching `midi_pitch` with click-free 80 ms fade (`SPEC-049`)."""
+        if self._closed:
+            return
+        self.lib.studio_control_push_audition(
+            ctypes.byref(self.control),
+            midi_to_hz(midi_pitch),
+            0.0,
+            0.0,
+        )
+
     # --- Transport & Metering (delegated directly to Gestate host.c) ---
 
     def set_transport_gates(self, *, mix_enabled: bool, notes_enabled: bool) -> None:

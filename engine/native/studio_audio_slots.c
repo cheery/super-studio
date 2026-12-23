@@ -146,13 +146,19 @@ void studio_control_init(studio_control_block *ctrl) {
 
 void studio_control_push_audition(studio_control_block *ctrl, double freq_hz,
                                   float velocity, float dur_sec) {
-    if (!ctrl || !(freq_hz > 10.0) || !(velocity > 0.0f)) return;
+    if (!ctrl || !(freq_hz > 10.0)) return;
+    if (dur_sec != 0.0f && !(velocity > 0.0f)) return;
     uint32_t w = ctrl->aud_write;
     uint32_t next = (w + 1u) % STUDIO_AUDITION_RING;
     if (next == ctrl->aud_read) return; /* ring full — drop cleanly */
     ctrl->aud_ring[w].freq_hz = freq_hz;
     ctrl->aud_ring[w].velocity = velocity;
-    ctrl->aud_ring[w].dur_sec = dur_sec > 0.02f ? dur_sec : 0.25f;
+    /* dur_sec > 0: one-shot; dur_sec < 0: sustained MIDI Note-On; dur_sec == 0: MIDI Note-Off (`SPEC-049`) */
+    if (dur_sec > 0.0f) {
+        ctrl->aud_ring[w].dur_sec = dur_sec > 0.02f ? dur_sec : 0.25f;
+    } else {
+        ctrl->aud_ring[w].dur_sec = dur_sec;
+    }
     __sync_synchronize();
     ctrl->aud_write = next;
 }
@@ -330,16 +336,40 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
                         double g0, double g1) {
     if (!st || !out || n <= 0) return;
 
-    /* 1. Drain any free-running instant audition commands from Python */
+    /* 1. Drain any free-running instant audition & live MIDI Note-On/Off commands (`SPEC-049`) */
     if (ctrl) {
+        double inc_tol = STUDIO_TWO_PI * 0.5 / (double)st->sample_rate;
         while (ctrl->aud_read != ctrl->aud_write) {
             uint32_t r = ctrl->aud_read;
             studio_audition_cmd cmd = ctrl->aud_ring[r];
             __sync_synchronize();
             ctrl->aud_read = (r + 1u) % STUDIO_AUDITION_RING;
-            int64_t max_f = (int64_t)(cmd.dur_sec * (float)st->sample_rate);
-            if (max_f < 256) max_f = 256;
-            spawn_voice(st, cmd.freq_hz, cmd.velocity, 0, -1, max_f);
+            double target_inc = STUDIO_TWO_PI * cmd.freq_hz / (double)st->sample_rate;
+            if (cmd.dur_sec == 0.0f) {
+                /* Release matching sustained free-running voice(s) cleanly */
+                for (int vi = 0; vi < STUDIO_MAX_VOICES; vi++) {
+                    studio_voice *v = &st->voices[vi];
+                    if (v->active && !v->scheduled && v->release_start < 0 &&
+                        fabs(v->phase_inc - target_inc) <= inc_tol) {
+                        v->release_start = v->age_frames;
+                    }
+                }
+            } else if (cmd.dur_sec < 0.0f) {
+                /* Sustained MIDI Note-On: release duplicate pitch then spawn up to 15 s safety hold */
+                for (int vi = 0; vi < STUDIO_MAX_VOICES; vi++) {
+                    studio_voice *v = &st->voices[vi];
+                    if (v->active && !v->scheduled && v->release_start < 0 &&
+                        fabs(v->phase_inc - target_inc) <= inc_tol) {
+                        v->release_start = v->age_frames;
+                    }
+                }
+                int64_t max_f = (int64_t)st->sample_rate * 15;
+                spawn_voice(st, cmd.freq_hz, cmd.velocity, 0, -1, max_f);
+            } else {
+                int64_t max_f = (int64_t)(cmd.dur_sec * (float)st->sample_rate);
+                if (max_f < 256) max_f = 256;
+                spawn_voice(st, cmd.freq_hz, cmd.velocity, 0, -1, max_f);
+            }
         }
     }
 

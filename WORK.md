@@ -4,13 +4,9 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — ready to finish `avaruuden_tutkimus` or promote `WRK-029`, `WRK-054`, or a Modal training card.)*
+*(Queue open — ready to promote `WRK-054` Live Audio / Microphone Recording.)*
 
 ## Next (Ordered Roadmap)
-
-### WRK-029: Live MIDI Controller Input & Recording into Canonical `phrase` Nodes
-- **Because:** Entering expressive melodies, chords, and drum grooves by mouse click alone is slower than playing a physical MIDI keyboard/pad controller, and live MIDI capture also establishes the input pipeline for `WRK-012` (Streaming MIDI-to-Score Partituuri Transcriber).
-- **Postcondition:** Zero-heavy-dependency Linux ALSA/MIDI input listener wired to instant live auditioning (Gestate `AuditionSynthSlot` / active WASM cartridge) and record-into-`phrase` with Undo/Redo and optional snap quantization, verified by mock MIDI event stream tests + `tools/gate.py` 7/7 green.
 
 ### WRK-007-full: [Modal — Month 3] Expressive Neural Drums & Percussion + Polyphonic MPE Pitch-Bend (`pitch_frac` / `f0_hz`) + Cross-Element Context-Conditioned Stem Synth (~200–300M)
 - **Because:** `WRK-007-light` covered 12 pitched instruments on a discrete 88-key MIDI grid with zero drums/percussion (not even a triangle!) and no native continuous per-note pitch bend (currently bridged by post-render phase-vocoder DSP in `SPEC-026`), yet expressive drumming (ghost notes, hi-hat sizzle/openness, rimshots, brush/cymbal swells, percussion, and band-locked groove micro-timing), native polyphonic per-note MPE pitch slides/vibrato (`pitch_frac ∈ [-0.5, +0.5]` semitone channel per key + continuous `f0_hz` on solo URMP strings/brass/woodwinds/bass), and cross-element groove/harmony context conditioning (piano/bass/drums listening to each other & vocals) are central to cohesive full-band music without 4B models.
@@ -35,7 +31,12 @@
 
 ## Done
 
-> Showing the 14 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 15 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-029: Live MIDI Controller Input & Recording into Canonical `phrase` Nodes (`SPEC-049`)
+- **Because:** Entering expressive melodies, chords, and drum grooves by mouse click alone is slower than playing a physical MIDI keyboard/pad controller, and live MIDI capture also establishes the input pipeline for `WRK-012` (Streaming MIDI-to-Score Partituuri Transcriber).
+- **Spec:** `specs/049-live-midi-controller-input.md`
+- **Postcondition:** Shipped zero-dependency Linux ALSA Sequencer MIDI input (`libasound.so.2` via stdlib `ctypes`) + `MockMidiBackend` + polyphonic `MidiRecordingSession` (CC 64 sustain pedal, `note_on(vel=0)` handling, optional beat quantization, overdub/replace, auto bar expansion) in `engine/midi_input.py`; added ABI-compatible sustained Note-On / Note-Off (`dur_sec < 0` / `dur_sec == 0`) in `engine/native/studio_audio_slots.c` & `engine/live_audio.py`; wired `midi.{ports,connect,rec_start,rec_stop,note_on,note_off,cc}` in `ui/cmd/live_io.py` with 1-step atomic Undo commits; and added the unobtrusive Take Bar `▦ MIDI` pill + floating Live MIDI modal in `ui/gesso/midi_mic.py`; verified by `tests/test_wrk029_live_midi_input.py` + `tests/test_live_audio.py` + `tests/test_gesso_studio_headless.py` (`18 passed`), visual PNG `/tmp/wrk029_midi_modal.png`, and `tools/gate.py` 7/7 + `--self-test` (0 lamps) green.
 
 ### WRK-050: Finnish SVS Prosody & Word-Boundary Clarity (Glottal Vowel Onsets, Quantity Weighting & Legato Breathing) (`SPEC-048`)
 - **Because:** Real Finnish songwriting in Super Studio (`musiikki_elaa`, `kesy_kissa`) showed that touching legato notes across Finnish word boundaries before vowel-initial words can smear a preceding consonant/nasal into the new word (e.g. `"ja esteet"` drifting toward `"nesteet"`), and mismatches between note duration and Finnish phonemic quantity (short vs. long vowels and geminate consonants) can blur diction unless manually nudged by ear.

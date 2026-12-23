@@ -29,6 +29,7 @@ from .gesso import (
     GessoExtraEditorsMixin,
     GessoInputHandlersMixin,
     GessoLabMixin,
+    GessoMidiMicMixin,
     GessoMixHandlersMixin,
     GessoPhraseScoreMixin,
     GessoProjectsModalMixin,
@@ -50,6 +51,7 @@ class GessoStudioApp(
     GessoTrackMixerMixin,
     GessoPhraseScoreMixin,
     GessoLabMixin,
+    GessoMidiMicMixin,
 ):
     """Command-oriented Canvas-First Super Studio desktop UI on Gesso v3 + Gestate Audio."""
 
@@ -331,9 +333,11 @@ class GessoStudioApp(
         self._lab_wheel_accum: float = 0.0
 
         # Single CommandBus backing all GUI gestures, Command Bar, and `.ss` transcripts
+        self._init_live_io_state()
         self.bus = CommandBus(
             self.controller,
             view_hooks={
+                **self._live_io_view_hooks(),
                 "on_node_selected": self._hook_node_selected,
                 "on_node_replaced": self._hook_node_replaced,
                 "on_node_deleted": self._hook_node_deleted,
@@ -488,6 +492,7 @@ class GessoStudioApp(
         if self._meter_thread is not None:
             self._meter_thread.join(timeout=1.0)
             self._meter_thread = None
+        self._close_live_io()
         try:
             self.recorder.close()
         except Exception:
@@ -1653,6 +1658,7 @@ class GessoStudioApp(
         self._wire_input_handlers(nb)
         self._wire_projects_modal_handlers(nb)
         self._wire_zen_handlers(nb)
+        self._wire_live_io_handlers(nb)
 
     # --- Layout & Text Metrics Helpers (Gesso SPEC-021 native modal layers & text metrics) ---
 
@@ -1874,6 +1880,8 @@ class GessoStudioApp(
             self._render_projects_modal(ctx, vw, vh)
         elif self.show_export_modal:
             self._render_export_modal(ctx, vw, vh)
+        elif self.show_midi_modal:
+            self._render_midi_modal(ctx, vw, vh)
         elif self.show_song_info:
             self._render_song_info_modal(ctx, vw, vh)
         elif self.show_help:
@@ -1932,6 +1940,7 @@ class GessoStudioApp(
                     self.flush_live_audio_sync()
                 except Exception:
                     pass
+            self._poll_live_io_ui()
             if self._auto_sync_external:
                 now = time.monotonic()
                 if now - self._last_external_sync_check >= self._external_sync_interval_sec:

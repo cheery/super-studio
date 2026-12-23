@@ -1330,12 +1330,17 @@ class GessoPhraseScoreMixin:
             nb.button("btn_pr_zoom_in", "+", accent=C.from_hex(0x475569), rect=z_in_r)
             self._render_piano_roll_grid(ctx, px, py, pw, ph, phrase, notes, report)
 
-        # --- Bottom Realization Take Bar (right-clickable!) ---
+        # --- Bottom Realization Take Bar (right-clickable! + unobtrusive `▦ MIDI` pill, `SPEC-049`) ---
         bar_y = py + ph + 6.0
         sc.rounded_rect(
             px, bar_y, pw, 32.0, corner_radius=6,
             fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B),
         )
+        midi_rec_on = self._midi_session is not None
+        midi_conn_on = self.midi.connected_port is not None
+        midi_btn_w = 72.0
+        midi_lbl = "● MIDI" if midi_rec_on else "▦ MIDI"
+        midi_acc = 0xDC2626 if midi_rec_on else (0x059669 if midi_conn_on else 0x334155)
         if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
             rn = self.controller.graph.get(self.selected_realization_id)
             dur_s = float(rn.payload.get("duration_sec", 0.0))
@@ -1356,7 +1361,7 @@ class GessoPhraseScoreMixin:
             prefix = "◆ Anchored:" if self._anchor_hit else "Take:"
             take_bar_txt = self._trunc(
                 f"{prefix} {_display_name(rn)} ({eng_id}, {dur_s:.1f}s){state_txt} · {self.render_status}",
-                max(80.0, pw - 126.0),
+                max(80.0, pw - 204.0),
                 11.0,
                 mono=True,
             )
@@ -1365,15 +1370,22 @@ class GessoPhraseScoreMixin:
                 take_bar_txt,
                 font_size=11.0, mono=True, color=C.from_hex(bar_col),
             )
+            nb.button("btn_midi_modal", midi_lbl, accent=C.from_hex(midi_acc), rect=(px + pw - 184.0, bar_y + 2.0, midi_btn_w, 28.0))
             pt_r = (px + pw - 106.0, bar_y + 2.0, 96.0, 28.0)
             nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
-            sc.hit_region(f"node:{rn.id}", px, bar_y, pw - 112.0, 32.0, capture_drag=False)
+            sc.hit_region(f"node:{rn.id}", px, bar_y, pw - 190.0, 32.0, capture_drag=False)
         else:
             sc.text(
                 px + 12, bar_y + 9,
-                f"No clip for seed={self.seed_value} — click ⚡ Guide or ✦ Render · {self.render_status}",
+                self._trunc(
+                    f"No clip for seed={self.seed_value} — click ⚡ Guide or ✦ Render · {self.render_status}",
+                    max(80.0, pw - 96.0),
+                    11.0,
+                    mono=True,
+                ),
                 font_size=11.0, mono=True, color=C.from_hex(0x94A3B8),
             )
+            nb.button("btn_midi_modal", midi_lbl, accent=C.from_hex(midi_acc), rect=(px + pw - 82.0, bar_y + 2.0, midi_btn_w, 28.0))
 
         # --- Right Dock: Finnish Lyrics & Syllable Guard ---
         rx = px + pw + 12.0
