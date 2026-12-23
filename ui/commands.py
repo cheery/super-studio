@@ -460,6 +460,58 @@ class CommandBus(CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerM
                 msg = f"Project check: {', '.join(issues)} — run `project.bundle`"
             return msg, rep, False, "project.check"
 
+        if v == "project.open":
+            target = str(kw.get("path") or (args[0] if args else "")).strip()
+            if not target:
+                raise ValueError("Usage: project.open <path_or_name>")
+            self._call_hook("before_project_switch")
+            res = c.switch_project(target, create_new=False)
+            self._undo_labels.clear()
+            self._redo_labels.clear()
+            self._call_hook("on_project_switched", res)
+            disp = res.get("title") or res.get("dir_name") or target
+            return f"Opened project: {disp}", res, False, format_command("project.open", res["project_dir"])
+
+        if v == "project.new":
+            target = str(kw.get("name") or kw.get("path") or (args[0] if args else "")).strip()
+            if not target:
+                raise ValueError("Usage: project.new <name_or_path> [title=...] [bpm=120] [key=\"C major\"]")
+            self._call_hook("before_project_switch")
+            bpm_arg = float(kw["bpm"]) if kw.get("bpm") else None
+            key_arg = str(kw.get("key") or "").strip()
+            title_arg = str(kw.get("title") or "").strip()
+            res = c.switch_project(
+                target,
+                create_new=True,
+                title=title_arg,
+                bpm=bpm_arg,
+                key=key_arg,
+            )
+            self._undo_labels.clear()
+            self._redo_labels.clear()
+            self._call_hook("on_project_switched", res)
+            disp = res.get("title") or res.get("dir_name") or target
+            canon = format_command("project.new", target, title=title_arg or None, bpm=bpm_arg, key=key_arg or None)
+            return f"Created project: {disp}", res, False, canon
+
+        if v == "project.export":
+            mode = str(kw.get("mode") or (args[0] if args else "wav")).strip().lower()
+            tid = self._resolve_node_ref(kw["track"]) if kw.get("track") else None
+            mid = self._resolve_node_ref(kw["mixer"]) if kw.get("mixer") else None
+            out_p = str(kw.get("path") or "").strip() or None
+            res = c.command_export_project(mode=mode, track_id=tid, mixer_id=mid, path=out_p)
+            if mode == "zip":
+                self._call_hook("on_graph_changed")
+                summary = f"Exported portable .zip -> {Path(res['path']).name}"
+            elif mode == "stems":
+                summary = f"Exported {res['count']} stem(s) -> {Path(res['path']).name}/ ({res['duration_sec']:.1f}s)"
+            elif mode == "mp3":
+                summary = f"Exported {Path(res['path']).name} (320k MP3 · {res['duration_sec']:.1f}s · peak {res['peak_dbfs']:+.1f} dBFS)"
+            else:
+                summary = f"Exported {Path(res['path']).name} ({res['duration_sec']:.1f}s · peak {res['peak_dbfs']:+.1f} dBFS · RMS {res['rms_db']:+.1f} dB)"
+            canon = format_command("project.export", mode=mode, track=tid, mixer=mid, path=out_p)
+            return summary, res, False, canon
+
         if v == "project.set_title":
             val = str(kw["value"]) if "value" in kw else (" ".join(args) if args else "")
             res = c.command_set_project_text(

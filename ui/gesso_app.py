@@ -31,6 +31,7 @@ from .gesso import (
     GessoLabMixin,
     GessoMixHandlersMixin,
     GessoPhraseScoreMixin,
+    GessoProjectsModalMixin,
     GessoTrackMixerMixin,
 )
 from .gesso.shared import *  # noqa: F401,F403
@@ -42,6 +43,7 @@ class GessoStudioApp(
     GessoMixHandlersMixin,
     GessoInputHandlersMixin,
     GessoChromeMixin,
+    GessoProjectsModalMixin,
     GessoExtraEditorsMixin,
     GessoTrackMixerMixin,
     GessoPhraseScoreMixin,
@@ -149,6 +151,7 @@ class GessoStudioApp(
         self.show_song_info: bool = False
         self._song_title_draft: str = ""
         self._song_notes_draft: str = ""
+        self._init_projects_modal_state()
         self.show_compose: bool = False
         self.show_voice_designer: bool = False
         self._vd_mode: str = "synth"
@@ -330,6 +333,8 @@ class GessoStudioApp(
                 "on_node_replaced": self._hook_node_replaced,
                 "on_node_deleted": self._hook_node_deleted,
                 "on_external_sync": self._hook_external_sync,
+                "before_project_switch": self._guard_project_switch,
+                "on_project_switched": self._hook_project_switched,
                 "on_graph_changed": self._ensure_selections,
                 "on_rendered": self._hook_rendered,
                 "on_mixer_live_update": self._hook_mixer_live_update,
@@ -1631,6 +1636,7 @@ class GessoStudioApp(
         self._wire_editor_handlers(nb)
         self._wire_mix_handlers(nb)
         self._wire_input_handlers(nb)
+        self._wire_projects_modal_handlers(nb)
 
     # --- Layout & Text Metrics Helpers (Gesso SPEC-021 native modal layers & text metrics) ---
 
@@ -1782,15 +1788,41 @@ class GessoStudioApp(
             rec_acc = 0x991B1B
         nb.button("btn_rec_video", rec_lbl, accent=C.from_hex(rec_acc), rect=(812.0, 11.0, 74.0, 28.0))
 
+        # Project Switcher (`◫ Proj`), 1-Click Export (`⬇ Export`), and Song Notes (`¶`) (`WRK-051`)
+        # Keep `?` (`vw-210`), `↶ Undo` (`vw-176`), and `↷ Redo` (`vw-92`) at their exact canonical coordinates.
+        right_edge = vw - 216.0
+        avail_mid = max(96.0, right_edge - 892.0)
+        if avail_mid < 140.0:
+            proj_w, proj_lbl = 38.0, "◫"
+            exp_w, exp_lbl = 38.0, "⬇"
+        elif avail_mid < 200.0:
+            proj_w, proj_lbl = 58.0, "◫ Proj"
+            exp_w, exp_lbl = 56.0, "⬇ Exp"
+        else:
+            proj_w, proj_lbl = 68.0, "◫ Proj"
+            exp_w, exp_lbl = 72.0, "⬇ Export"
+        nb.button(
+            "btn_open_projects",
+            proj_lbl,
+            accent=C.from_hex(0x0284C7 if self.show_projects_modal else 0x334155),
+            rect=(892.0, 11.0, proj_w, 28.0),
+        )
+        nb.button(
+            "btn_open_export",
+            exp_lbl,
+            accent=C.from_hex(0x16A34A if self.show_export_modal else 0x1E3A5F),
+            rect=(892.0 + proj_w + 4.0, 11.0, exp_w, 28.0),
+        )
+
         song_title_val = self._get_song_title()
         song_notes_val = self._get_song_notes()
         has_song_meta = bool(song_title_val or song_notes_val)
-        song_w = max(76.0, min(156.0, (vw - 216.0) - 892.0))
-        song_x = vw - 216.0 - song_w
-        song_lbl = self._trunc(
-            f"¶ {song_title_val}" if song_title_val else "¶ Song Notes",
-            song_w - 14.0,
-            10.5,
+        song_x = 892.0 + proj_w + 4.0 + exp_w + 4.0
+        song_w = max(24.0, min(156.0, right_edge - song_x))
+        song_lbl = (
+            "¶"
+            if song_w < 54.0
+            else self._trunc(f"¶ {song_title_val}" if song_title_val else "¶ Notes", song_w - 12.0, 10.0)
         )
         song_acc = 0x0284C7 if self.show_song_info else (0x1E3A5F if has_song_meta else 0x334155)
         nb.button("btn_toggle_song_info", song_lbl, accent=C.from_hex(song_acc), rect=(song_x, 11.0, song_w, 28.0))
@@ -1822,6 +1854,10 @@ class GessoStudioApp(
             self._render_voice_designer_modal(ctx, vw, vh)
         elif self.show_compose:
             self._render_compose_modal(ctx, vw, vh)
+        elif self.show_projects_modal:
+            self._render_projects_modal(ctx, vw, vh)
+        elif self.show_export_modal:
+            self._render_export_modal(ctx, vw, vh)
         elif self.show_song_info:
             self._render_song_info_modal(ctx, vw, vh)
         elif self.show_help:

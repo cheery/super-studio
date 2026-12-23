@@ -147,6 +147,8 @@ class GessoEditorHandlersMixin:
             self._context_menu = None
             self.show_compose = False
             self.show_voice_designer = False
+            self.show_projects_modal = False
+            self.show_export_modal = False
             if self.show_song_info:
                 self._flush_song_info_drafts()
                 self.show_song_info = False
@@ -161,6 +163,8 @@ class GessoEditorHandlersMixin:
             self._context_menu = None
             self.show_compose = False
             self.show_voice_designer = False
+            self.show_projects_modal = False
+            self.show_export_modal = False
             self.show_help = False
             if self.show_song_info:
                 self._flush_song_info_drafts()

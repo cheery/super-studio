@@ -35,6 +35,12 @@ class GessoInputHandlersMixin:
                 self._flush_song_info_drafts(ctx=ctx, toast=False)
                 self.show_song_info = False
                 return
+            if rid == "projects_backdrop":
+                self.show_projects_modal = False
+                return
+            if rid == "export_backdrop":
+                self.show_export_modal = False
+                return
 
             # Universal right-click on ANY node surface (`node:<id>`, `crumb:<id>`, `card:<id>`)
             if rid.startswith("node:"):
@@ -1198,6 +1204,18 @@ class GessoInputHandlersMixin:
             rid = str(ev.get("region_id") or "")
             dx = float(ev.get("dx", 0.0))
             dy = float(ev.get("dy", 0.0))
+            if rid == "projects_list_scroll":
+                self._proj_scroll_accum += dy
+                steps = 0
+                while self._proj_scroll_accum >= 0.45:
+                    steps -= 1
+                    self._proj_scroll_accum -= 0.45
+                while self._proj_scroll_accum <= -0.45:
+                    steps += 1
+                    self._proj_scroll_accum += 0.45
+                if steps != 0:
+                    self._proj_scroll = max(0, self._proj_scroll + steps)
+                return
             if rid == "outliner_scroll":
                 self._outliner_scroll_accum += dy
                 steps = 0
@@ -1455,6 +1473,10 @@ class GessoInputHandlersMixin:
                     self.show_compose = False
                 elif self.show_voice_designer:
                     self.show_voice_designer = False
+                elif self.show_projects_modal:
+                    self.show_projects_modal = False
+                elif self.show_export_modal:
+                    self.show_export_modal = False
                 elif self.show_song_info:
                     self._flush_song_info_drafts(ctx=ctx, toast=False)
                     self.show_song_info = False

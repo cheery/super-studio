@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — ready to promote `WRK-029`, `WRK-050`, `WRK-051`, or a Modal training card.)*
+*(Queue open — ready to promote `WRK-052`, `WRK-053`, `WRK-055`, `WRK-050`, or `WRK-029`.)*
 
 ## Next (Ordered Roadmap)
 
@@ -27,10 +27,6 @@
 ### WRK-050: Finnish SVS Prosody & Word-Boundary Clarity (Glottal Vowel Onsets, Quantity Weighting & Legato Breathing)
 - **Because:** Real Finnish songwriting in Super Studio (`musiikki_elaa`, `kesy_kissa`) showed that touching legato notes across Finnish word boundaries before vowel-initial words can smear a preceding consonant/nasal into the new word (e.g. `"ja esteet"` drifting toward `"nesteet"`), and mismatches between note duration and Finnish phonemic quantity (short vs. long vowels and geminate consonants) can blur diction unless manually nudged by ear.
 - **Postcondition:** Finnish-aware planner & SVS alignment pass (`engine/finnish.py`, `engine/svs_planner.py`, and optional v3 training labels) inserting subtle word-boundary micro-breaths / explicit glottal-onset cues before vowel-initial words on legato joins, improving short/long vowel & geminate consonant duration allocation within each note, and surfacing optional gentle Phrase Editor quantity/boundary hints — verified by targeted Finnish minimal-pair & vowel-onset tests, ear-check on `"ja esteet"` / `"opetat ja koulutat"`, and `tools/gate.py` 7/7 green.
-
-### WRK-051: UI Project Switcher, New Project Dialog & 1-Click `Export WAV / MP3 / Stems`
-- **Because:** Switching between songs in `~/super-studio-projects/`, creating a new project, or exporting a finished master WAV/MP3 or per-channel stems currently requires restarting Super Studio from the terminal or running helper scripts.
-- **Postcondition:** Clean Project switcher/creator modal (browsing recent projects & `~/super-studio-projects/` with safe hot-swap of `StudioApp` + live audio + project-local WASM roots) and 1-click `Export` dialog (`Master WAV`, `MP3 320k`, `Stems folder`, `Self-contained .zip bundle`) wired to `CommandBus` (`project.open`, `project.new`, `project.export`), verified by headless tests + `tools/gate.py` 7/7 green.
 
 ### WRK-052: Mixer Master A/B Monitoring Modes (`Mono` & `Laptop Sim`)
 - **Because:** Mixing on headphones or full-range monitors can hide upper-bass masking (`150–400 Hz`) and `2–6 kHz` vocal/shimmer harshness that immediately jump out on small laptop speakers (as discovered in `kokeilu3_kaleidoskooppi`).
@@ -55,7 +51,12 @@
 
 ## Done
 
-> Showing the 9 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 10 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-051: UI Project Switcher, New Project Dialog & 1-Click `Export WAV / MP3 / Stems` (`SPEC-044`)
+- **Because:** Switching between songs in `~/super-studio-projects/`, creating a new project, or exporting a finished master WAV/MP3 or per-channel stems required restarting Super Studio from the terminal or running helper scripts.
+- **Spec:** `specs/044-project-switcher-new-and-export.md`
+- **Postcondition:** Shipped `engine/project_io.py` (project discovery, recent history, fail-closed slug/path validation, and 4-mode exporter for `wav`, `mp3` 320 kbps via `ffmpeg`, sample-aligned per-channel FX `stems`, and portable `.zip` bundles), fail-closed zero-restart `StudioApp.switch_project()` + `command_export_project()` in `ui/server.py` (preserving warm GPU/XPU engine workers and refreshing project-local `wasm/` & `wasm_fx/` roots), `project.{open,new,export}` verbs in `ui/commands.py`, and dedicated Gesso modals (`◫ Proj` & `⬇ Export`) in `ui/gesso/projects_modal.py` with active-recording/render safety guards; verified by `tests/test_wrk051_project_switcher_and_export.py` (`POS-01..04` & `NEG-01..04`), visual PNG inspection (`/tmp/wrk051_projects_modal.png`, `/tmp/wrk051_export_modal.png`, `/tmp/wrk051_topbar_compact_1219.png`), full offline `pytest -q tests` (`249 passed, 9 skipped`), and `tools/gate.py` 7/7 + `--self-test` (0 lamps) green.
 
 ### WRK-056: Composer Flow Ergonomics — Take Voice Switch, Track Bar Shift/Insert, WASM Cartridge Presets & `ƒ Lab` Punch/Overlay FX (`SPEC-043`)
 - **Because:** Real songwriting in `ravit_teknomaailmaan` surfaced four concrete workflow bottlenecks in `#project.notes`: swapping an instrument on an existing Take required re-wiring clips; adding a forgotten intro forced dragging clips/automations/markers separately; WASM cartridges lacked named starting presets; and punching a recurring turnaround motif into a derived `ƒ Lab` melody forced `Thaw`.

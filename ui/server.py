@@ -40,6 +40,14 @@ from engine.mixer_dsp import FX_ROLE_PRESETS
 from engine.protocol import AudioEngine, GuideSynthEngine
 from engine.registry import list_available_adapters
 from engine.bundle import audit_project, bundle_project
+from engine.project_io import (
+    default_projects_root,
+    export_project_outputs,
+    list_projects,
+    record_recent_project,
+    resolve_new_project_dir,
+    resolve_open_project_dir,
+)
 from engine.runner import StudioRunner
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF, StemSynthEngine
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
@@ -414,6 +422,7 @@ class StudioApp:
         else:
             self.graph = build_starter_graph()
             self._save()
+        record_recent_project(self.project_dir)
 
     @staticmethod
     def _stat_sig(path: Path) -> tuple[int, int, int] | None:
@@ -497,6 +506,130 @@ class StudioApp:
             self._save_gen += 1
             self._record_disk_signature()
             return res.to_dict()
+
+    def list_available_projects(
+        self,
+        *,
+        projects_root: Path | str | None = None,
+        recent_file: Path | str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List discovered & recent Super Studio projects (`SPEC-044`)."""
+        with self._lock:
+            return list_projects(
+                projects_root=projects_root,
+                current_dir=self.project_dir,
+                recent_file=recent_file,
+            )
+
+    def switch_project(
+        self,
+        target: Path | str,
+        *,
+        create_new: bool = False,
+        title: str = "",
+        bpm: float | Decimal | None = None,
+        key: str = "",
+        projects_root: Path | str | None = None,
+        recent_file: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Fail-closed zero-restart hot-swap into an existing or newly created Super Studio project (`SPEC-044`)."""
+        with self._lock:
+            if create_new:
+                new_dir, inferred_title = resolve_new_project_dir(str(target), projects_root=projects_root)
+                new_graph = build_starter_graph()
+                eff_title = str(title or inferred_title).strip()
+                if eff_title:
+                    t_node = new_graph.create_node(
+                        "text",
+                        {"value": eff_title, "language": "fi", "role": "project_title"},
+                        name="Song Title",
+                        label="Song Title",
+                    )
+                    new_graph.bind_tag("project.title", t_node.id)
+                if bpm is not None:
+                    b_val = Decimal(str(bpm))
+                    if b_val <= 0 or b_val > Decimal("400"):
+                        raise ValueError(f"BPM must be in (0, 400], got {bpm}")
+                    b_node = new_graph.get_tag_node("project.bpm")
+                    if b_node is not None:
+                        bp = b_node.payload_copy()
+                        bp["value"] = b_val
+                        new_graph.update_node(b_node.id, bp)
+                if key and str(key).strip():
+                    k_node = new_graph.get_tag_node("project.key")
+                    if k_node is not None:
+                        kp = k_node.payload_copy()
+                        kp["value"] = str(key).strip()
+                        new_graph.update_node(k_node.id, kp)
+                new_graph._undo_stack.clear()
+                new_graph._redo_stack.clear()
+                new_dir.mkdir(parents=True, exist_ok=True)
+                new_gpath = new_dir / "studio.json"
+                new_graph.save_json(new_gpath)
+            else:
+                new_dir = resolve_open_project_dir(str(target), projects_root=projects_root)
+                new_gpath = new_dir / "studio.json"
+                # Load & validate completely BEFORE mutating active controller state (fail-closed!)
+                new_graph = ProvenanceGraph.load_json(new_gpath)
+
+            self.project_dir = new_dir
+            self.graph_path = new_gpath
+            self.blob_store = AudioBlobStore(self.project_dir / "audio")
+            self.runner.blob_store = self.blob_store
+            self.graph = new_graph
+
+            # Update project-local WASM synth & FX search roots immediately!
+            set_project_wasm_search_root(self.project_dir / "wasm")
+            set_project_wasm_fx_search_dir(self.project_dir / "wasm_fx")
+            try:
+                wasm_eng = self.runner.get_engine("wasm_synth")
+            except KeyError:
+                wasm_eng = None
+            if wasm_eng is not None and hasattr(wasm_eng, "search_roots"):
+                try:
+                    wasm_eng.search_roots = list(default_wasm_search_roots())
+                except Exception:
+                    pass
+
+            self._save_gen += 1
+            self._record_disk_signature()
+            record_recent_project(self.project_dir, recent_file=recent_file)
+
+            t_n = self.graph.get_tag_node("project.title")
+            t_str = t_n.as_text().strip() if (t_n is not None and t_n.kind == "text") else ""
+            return {
+                "project_dir": str(self.project_dir),
+                "dir_name": self.project_dir.name,
+                "title": t_str,
+                "created": bool(create_new),
+                "node_count": len(self.graph.nodes()),
+            }
+
+    def command_export_project(
+        self,
+        *,
+        mode: str = "wav",
+        track_id: str | None = None,
+        mixer_id: str | None = None,
+        path: str | Path | None = None,
+        sample_rate: int = 48000,
+    ) -> dict[str, Any]:
+        """Export active project as `wav`, `mp3` (320k), `stems`, or self-contained `zip` (`SPEC-044`)."""
+        with self._lock:
+            res = export_project_outputs(
+                self.project_dir,
+                self.graph,
+                self.runner,
+                mode=mode,
+                track_id=track_id,
+                mixer_id=mixer_id,
+                out_path=path,
+                sample_rate=sample_rate,
+            )
+            if str(mode).strip().lower() == "zip":
+                self._save_gen += 1
+                self._record_disk_signature()
+            return res
 
     def disk_has_external_change(self) -> bool:
         """Fast `O(1)` lock-free `stat()` check for external `studio.json` edits (`SPEC-030`)."""

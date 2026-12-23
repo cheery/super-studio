@@ -1,0 +1,493 @@
+"""Project Switcher, New Project Dialog & 1-Click Export Modals (`SPEC-044` / `WRK-051`)."""
+from __future__ import annotations
+
+from engine.project_io import default_projects_root
+from .shared import *  # noqa: F401,F403
+
+_PROJ_VISIBLE_ROWS = 7
+
+
+class GessoProjectsModalMixin:
+    def _init_projects_modal_state(self) -> None:
+        self.show_projects_modal: bool = False
+        self.show_export_modal: bool = False
+        self._proj_catalog: list[dict[str, Any]] = []
+        self._proj_visible_paths: list[str] = []
+        self._proj_search: str = ""
+        self._proj_scroll: int = 0
+        self._proj_scroll_accum: float = 0.0
+        self._proj_new_name: str = ""
+        self._proj_new_bpm: str = "120"
+        self._proj_new_key: str = "C major"
+        self._proj_modal_err: str = ""
+        self._export_modal_status: str = ""
+        self._export_modal_err: str = ""
+
+    def _refresh_projects_catalog(self) -> None:
+        try:
+            self._proj_catalog = self.controller.list_available_projects()
+        except Exception:
+            self._proj_catalog = []
+
+    def _guard_project_switch(self) -> None:
+        if self.recorder.is_recording or self.recorder.is_exporting:
+            raise RuntimeError("Stop or finish the active video recording before switching projects.")
+        if self.render_busy:
+            raise RuntimeError("Wait for the active background render to finish before switching projects.")
+        if self.show_song_info:
+            self._flush_song_info_drafts(toast=False)
+
+    def _hook_project_switched(self, info: dict[str, Any] | None = None) -> None:
+        """Reset live audio, caches, selections, and transient UI state after hot-swapping projects."""
+        try:
+            self.stop_playback()
+        except Exception:
+            self.is_playing = False
+            self._play_loading = False
+
+        # Clear all per-project audio/render/UI caches
+        self._live_melody_sig = None
+        self._live_track_sig = None
+        self._warm_track_sig = None
+        self._live_realization_sig = None
+        self._live_score_sig = None
+        self._live_pcm_cache.clear()
+        self._live_fx_cache.clear()
+        self._wasm_preview_cache.clear()
+        self._waveform_cache.clear()
+        self._wasm_cart_cache = None
+        self._wasm_cart_cache_ts = 0.0
+        self._wasm_fx_cart_cache = None
+        self._wasm_fx_cart_cache_ts = 0.0
+        self._wasm_live_dirty_voice_id = None
+        self._wasm_pending_kwargs.clear()
+        self._fx_pending_edits.clear()
+        self._anchor_cache_key = None
+        self._hygiene_cache_ver = -1
+        self._last_render_error = None
+        self._last_export_summary = ""
+        self._export_modal_status = ""
+        self._export_modal_err = ""
+
+        # Reset selections, scrolls, loops, and modals cleanly for the newly loaded project
+        self.focal_node_id = None
+        self.selection_by_kind.clear()
+        self.selected_seed_node_id = None
+        self.selected_note_indices.clear()
+        self._tr_selected_clip_ids.clear()
+        self._tr_selected_auto_ids.clear()
+        self._tr_selected_lane_id = None
+        self._tr_selected_marker_beat = None
+        self._tr_loop_range = None
+        self._tr_loop_enabled = False
+        self._tr_loop_max_frames = 0
+        self._tr_derived_lane_ms.clear()
+        self._tr_left_beat = 0.0
+        self._tr_scroll_y = 0.0
+        self.pr_left_beat = 0.0
+        self.sc_left_beat = 0.0
+        self.sc_scroll_y = 0.0
+        self._outliner_scroll = 0
+        self.selected_mixer_channel_id = None
+        self._mixer_strip_scroll = 0
+        self._fx_active_chain_id = None
+        self._fx_rack_scroll = 0
+        self._context_menu = None
+        self.show_projects_modal = False
+        self.show_export_modal = False
+        self.show_song_info = False
+        self.show_compose = False
+        self.show_voice_designer = False
+        self.show_help = False
+        self.pr_mask_phrase_id = None
+        self._val_edit_node_id = None
+        self._voice_ref_node_id = None
+        self._last_drum_framed_voice_id = None
+        self.render_status = "Idle"
+        self.status_message = "Loaded"
+        self._ensure_selections()
+        self._load_song_info_drafts()
+        self._refresh_projects_catalog()
+
+    def _filtered_projects(self) -> list[dict[str, Any]]:
+        q = self._proj_search.strip().lower()
+        if not q:
+            return list(self._proj_catalog)
+        return [
+            p for p in self._proj_catalog
+            if q in str(p.get("display_name", "")).lower()
+            or q in str(p.get("dir_name", "")).lower()
+            or q in str(p.get("key", "")).lower()
+        ]
+
+    def _render_projects_modal(self, ctx: Any, vw: float, vh: float) -> None:
+        nb = self.notebook
+        sc = ctx.screen
+        ov = self.gesso.ScreenCanvas()
+        C = self.gesso.Color
+
+        mw = min(640.0, vw - 48.0)
+        mh = min(504.0, vh - 84.0)
+        mx = max(24.0, (vw - mw) * 0.5)
+        my = max(50.0, (vh - mh) * 0.44)
+
+        sc.hit_region("projects_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
+        ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(4, 8, 18, 165))
+        ov.rounded_rect(
+            mx, my, mw, mh, corner_radius=10.0,
+            fill=C(11, 17, 32, 252), border_width=1.5, border_color=C.from_hex(0x38BDF8),
+        )
+        ov.text(
+            mx + 14.0, my + 10.0,
+            "◫  Projects — Switch or Create New",
+            font_size=13.0, bold=True, color=C.from_hex(0x38BDF8),
+        )
+        nb.button(
+            "btn_close_projects",
+            "×",
+            accent=C.from_hex(0x475569),
+            rect=(mx + mw - 34.0, my + 7.0, 26.0, 24.0),
+            layer=10,
+        )
+        ov.rounded_rect(mx + 10.0, my + 36.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+
+        # Active folder readout + search filter
+        cur_lbl = self._trunc(f"Current: {self.controller.project_dir}", mw - 32.0, 9.5, mono=True)
+        ov.text(mx + 14.0, my + 43.0, cur_lbl, font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+
+        nb.text_input(
+            "proj_search_in",
+            "",
+            value=self._proj_search,
+            placeholder="Filter projects by title, folder, or key...",
+            rect=(mx + 14.0, my + 60.0, mw - 102.0, 26.0),
+            layer=10,
+        )
+        nb.button(
+            "btn_proj_refresh",
+            "↻ Refresh",
+            accent=C.from_hex(0x334155),
+            rect=(mx + mw - 82.0, my + 60.0, 68.0, 26.0),
+            layer=10,
+        )
+
+        # Scrollable project list
+        items = self._filtered_projects()
+        list_y = my + 94.0
+        row_h = 34.0
+        vis_rows = min(_PROJ_VISIBLE_ROWS, max(3, int((mh - 234.0) // row_h)))
+        list_h = vis_rows * row_h + 4.0
+        max_scroll = max(0, len(items) - vis_rows)
+        self._proj_scroll = max(0, min(self._proj_scroll, max_scroll))
+
+        ov.rounded_rect(
+            mx + 14.0, list_y, mw - 28.0, list_h, corner_radius=6.0,
+            fill=C.from_hex(0x090F1E), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        sc.hit_region("projects_list_scroll", mx + 14.0, list_y, mw - 28.0, list_h, capture_drag=False, capture_wheel=True, layer=10)
+
+        self._proj_visible_paths = []
+        if not items:
+            empty_msg = f"No matching projects in {default_projects_root()}"
+            ov.text(mx + 26.0, list_y + 14.0, self._trunc(empty_msg, mw - 56.0, 10.5, mono=True), font_size=10.5, mono=True, color=C.from_hex(0x64748B))
+        else:
+            ry = list_y + 3.0
+            for slot_idx, it in enumerate(items[self._proj_scroll : self._proj_scroll + vis_rows]):
+                is_cur = bool(it.get("is_current"))
+                self._proj_visible_paths.append(str(it["path"]))
+                row_fill = 0x132642 if is_cur else 0x0F172A
+                row_bdr = 0x38BDF8 if is_cur else 0x1E293B
+                ov.rounded_rect(
+                    mx + 18.0, ry, mw - 36.0, row_h - 4.0, corner_radius=5.0,
+                    fill=C.from_hex(row_fill), border_width=1.0, border_color=C.from_hex(row_bdr),
+                )
+                name_s = str(it.get("display_name") or it.get("dir_name") or "")
+                folder_s = str(it.get("dir_name") or "")
+                title_part = f"{name_s}  ({folder_s})" if name_s != folder_s else folder_s
+                meta_part = f"{it.get('bpm', '120')} BPM · {it.get('key') or '—'} · {it.get('clip_count', 0)} clips"
+                ov.text(
+                    mx + 26.0, ry + 3.0,
+                    self._trunc(title_part, mw - 134.0, 10.5, bold=True),
+                    font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC if is_cur else 0xE2E8F0),
+                )
+                ov.text(
+                    mx + 26.0, ry + 17.0,
+                    self._trunc(meta_part, mw - 134.0, 9.0, mono=True),
+                    font_size=9.0, mono=True, color=C.from_hex(0x7DD3FC if is_cur else 0x94A3B8),
+                )
+                if is_cur:
+                    ov.rounded_rect(mx + mw - 94.0, ry + 5.0, 68.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x0284C7))
+                    ov.text(mx + mw - 82.0, ry + 9.0, "ACTIVE", font_size=9.0, mono=True, bold=True, color=C.from_hex(0xF8FAFC))
+                else:
+                    nb.button(
+                        f"btn_proj_open_{slot_idx}",
+                        "Open",
+                        accent=C.from_hex(0x16A34A),
+                        rect=(mx + mw - 94.0, ry + 3.0, 68.0, 24.0),
+                        layer=10,
+                    )
+                ry += row_h
+
+        # New Project Creator Footer
+        new_y = list_y + list_h + 12.0
+        ov.rounded_rect(mx + 14.0, new_y - 6.0, mw - 28.0, 1.0, fill=C.from_hex(0x1E293B))
+        ov.text(
+            mx + 14.0, new_y,
+            f"✦  New Project (created in {default_projects_root().name}/)",
+            font_size=10.5, bold=True, color=C.from_hex(0x4ADE80),
+        )
+        form_y = new_y + 20.0
+        name_w = max(180.0, mw - 296.0)
+        nb.text_input(
+            "proj_new_name_in",
+            "",
+            value=self._proj_new_name,
+            placeholder="Song name (e.g. Kesäinen Valssi)...",
+            rect=(mx + 14.0, form_y, name_w, 28.0),
+            layer=10,
+        )
+        bpm_x = mx + 20.0 + name_w
+        nb.text_input(
+            "proj_new_bpm_in",
+            "",
+            value=self._proj_new_bpm,
+            placeholder="120",
+            rect=(bpm_x, form_y, 56.0, 28.0),
+            layer=10,
+        )
+        key_x = bpm_x + 62.0
+        key_opts = [(k, lbl) for k, lbl in SCORE_KEY_OPTIONS if k]
+        nb.dropdown(
+            "proj_new_key_sel",
+            "",
+            key_opts,
+            value=self._proj_new_key or "C major",
+            rect=(key_x, form_y, 92.0, 28.0),
+            layer=10,
+        )
+        nb.button(
+            "btn_proj_create",
+            "✦ Create",
+            accent=C.from_hex(0x22C55E),
+            rect=(key_x + 98.0, form_y, 102.0, 28.0),
+            layer=10,
+        )
+
+        # Bottom status / error line
+        status_y = my + mh - 24.0
+        if self._proj_modal_err:
+            ov.text(mx + 14.0, status_y, self._trunc(self._proj_modal_err, mw - 28.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0xF87171))
+        else:
+            cnt_s = f"{len(items)} project(s) · Wheel to scroll · Hot-swap keeps GPU engines warm"
+            ov.text(mx + 14.0, status_y, self._trunc(cnt_s, mw - 28.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0x64748B))
+        ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
+
+    def _render_export_modal(self, ctx: Any, vw: float, vh: float) -> None:
+        nb = self.notebook
+        sc = ctx.screen
+        ov = self.gesso.ScreenCanvas()
+        C = self.gesso.Color
+
+        mw = min(540.0, vw - 48.0)
+        mh = min(344.0, vh - 96.0)
+        mx = max(24.0, (vw - mw) * 0.5)
+        my = max(58.0, (vh - mh) * 0.42)
+
+        sc.hit_region("export_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
+        ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(4, 8, 18, 165))
+        ov.rounded_rect(
+            mx, my, mw, mh, corner_radius=10.0,
+            fill=C(11, 17, 32, 252), border_width=1.5, border_color=C.from_hex(0x22C55E),
+        )
+        ov.text(
+            mx + 14.0, my + 10.0,
+            "⬇  Export Project",
+            font_size=13.0, bold=True, color=C.from_hex(0x4ADE80),
+        )
+        nb.button(
+            "btn_close_export",
+            "×",
+            accent=C.from_hex(0x475569),
+            rect=(mx + mw - 34.0, my + 7.0, 26.0, 24.0),
+            layer=10,
+        )
+        ov.rounded_rect(mx + 10.0, my + 36.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+
+        tr = self._active_track()
+        bd = self._active_mix_board()
+        title = self._get_song_title() or self.controller.project_dir.name
+        info_1 = f"Project: {title}  ({self.controller.project_dir.name}/exports/)"
+        info_2 = f"Source:  Track={_display_name(tr) if tr else '—'} · Mixer={_display_name(bd) if bd else '—'} · {self._get_bpm():.0f} BPM"
+        ov.text(mx + 16.0, my + 46.0, self._trunc(info_1, mw - 32.0, 10.5, bold=True), font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC))
+        ov.text(mx + 16.0, my + 65.0, self._trunc(info_2, mw - 32.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+
+        # 2×2 clean export action cards
+        col_w = (mw - 42.0) * 0.5
+        col_l = mx + 16.0
+        col_r = col_l + col_w + 10.0
+        row1_y = my + 92.0
+        row2_y = row1_y + 74.0
+
+        cards = [
+            ("btn_exp_wav", "⬇  Master WAV (48 kHz)", "Lossless 48 kHz stereo master bounce", 0x16A34A, col_l, row1_y),
+            ("btn_exp_mp3", "⬇  MP3 320 kbps", "High-quality stereo MP3 via ffmpeg", 0x0284C7, col_r, row1_y),
+            ("btn_exp_stems", "⬇  Stems Folder (WAV)", "Sample-aligned per-channel FX stems", 0x7C3AED, col_l, row2_y),
+            ("btn_exp_zip", "⊞  Portable .zip Bundle", "Self-contained DAG + audio + WASM", 0xD97706, col_r, row2_y),
+        ]
+        for bid, blbl, bdesc, bcol, bx, by in cards:
+            ov.rounded_rect(
+                bx, by, col_w, 64.0, corner_radius=7.0,
+                fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
+            )
+            nb.button(bid, blbl, accent=C.from_hex(bcol), rect=(bx + 8.0, by + 8.0, col_w - 16.0, 28.0), layer=10)
+            ov.text(bx + 10.0, by + 42.0, self._trunc(bdesc, col_w - 20.0, 9.2), font_size=9.2, color=C.from_hex(0x94A3B8))
+
+        # Status / result banner at bottom
+        stat_y = row2_y + 78.0
+        ov.rounded_rect(
+            mx + 16.0, stat_y, mw - 32.0, 44.0, corner_radius=6.0,
+            fill=C.from_hex(0x090F1E), border_width=1.0,
+            border_color=C.from_hex(0xEF4444 if self._export_modal_err else (0x22C55E if self._export_modal_status else 0x1E293B)),
+        )
+        if self._export_modal_err:
+            ov.text(mx + 24.0, stat_y + 14.0, self._trunc(self._export_modal_err, mw - 48.0, 9.8, mono=True), font_size=9.8, mono=True, color=C.from_hex(0xF87171))
+        elif self._export_modal_status:
+            ov.text(mx + 24.0, stat_y + 14.0, self._trunc(self._export_modal_status, mw - 48.0, 9.8, mono=True), font_size=9.8, mono=True, color=C.from_hex(0x4ADE80))
+        else:
+            ov.text(mx + 24.0, stat_y + 14.0, "Click any format above to export into this project's exports/ folder.", font_size=9.8, mono=True, color=C.from_hex(0x64748B))
+
+        nb.button(
+            "btn_export_done",
+            "Done",
+            accent=C.from_hex(0x475569),
+            rect=(mx + mw - 88.0, my + mh - 36.0, 72.0, 26.0),
+            layer=10,
+        )
+        ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
+
+    def _wire_projects_modal_handlers(self, nb: Any) -> None:
+        @nb.on_click("btn_open_projects")
+        def _on_open_projects(_ctx: Any) -> None:
+            self._context_menu = None
+            self.show_compose = False
+            self.show_voice_designer = False
+            self.show_song_info = False
+            self.show_help = False
+            self.show_export_modal = False
+            self.show_projects_modal = not self.show_projects_modal
+            if self.show_projects_modal:
+                self._proj_modal_err = ""
+                self._refresh_projects_catalog()
+
+        @nb.on_click("btn_close_projects")
+        def _on_close_projects(_ctx: Any) -> None:
+            self.show_projects_modal = False
+
+        @nb.on_click("btn_proj_refresh")
+        def _on_proj_refresh(_ctx: Any) -> None:
+            self._proj_modal_err = ""
+            self._refresh_projects_catalog()
+
+        @nb.on_change("proj_search_in")
+        def _on_proj_search(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._proj_search = str(ev.get("value", ""))
+            self._proj_scroll = 0
+
+        @nb.on_change("proj_new_name_in")
+        def _on_proj_new_name(ctx: Any, ev: dict[str, Any]) -> None:
+            self._proj_new_name = str(ev.get("value", ""))
+            if ev.get("submitted") and self._proj_new_name.strip():
+                _do_create_project(ctx)
+
+        @nb.on_change("proj_new_bpm_in")
+        def _on_proj_new_bpm(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._proj_new_bpm = str(ev.get("value", ""))
+
+        @nb.on_change("proj_new_key_sel")
+        def _on_proj_new_key(ctx: Any) -> None:
+            self._proj_new_key = str(ctx.value("proj_new_key_sel"))
+
+        def _do_create_project(ctx: Any) -> None:
+            name = self._proj_new_name.strip()
+            if not name:
+                self._proj_modal_err = "Enter a name for the new project."
+                return
+            self._proj_modal_err = ""
+            bpm_s = self._proj_new_bpm.strip() or "120"
+            key_s = self._proj_new_key.strip() or "C major"
+            res = self.run_command(
+                format_command("project.new", name, bpm=bpm_s, key=key_s),
+                ctx=ctx,
+            )
+            if res.ok:
+                self._proj_new_name = ""
+                self._proj_modal_err = ""
+                self.show_projects_modal = False
+            else:
+                self._proj_modal_err = res.error or res.summary
+
+        @nb.on_click("btn_proj_create")
+        def _on_proj_create(ctx: Any) -> None:
+            _do_create_project(ctx)
+
+        # Per-row Open buttons using 1-arg closure factory (Trap T01!)
+        def _make_open_proj_handler(slot_idx: int) -> Any:
+            def _h(ctx: Any) -> None:
+                if 0 <= slot_idx < len(self._proj_visible_paths):
+                    target = self._proj_visible_paths[slot_idx]
+                    self._proj_modal_err = ""
+                    res = self.run_command(format_command("project.open", target), ctx=ctx)
+                    if not res.ok:
+                        self._proj_modal_err = res.error or res.summary
+            return _h
+
+        for _pi in range(_PROJ_VISIBLE_ROWS):
+            nb.on_click(f"btn_proj_open_{_pi}")(_make_open_proj_handler(_pi))
+
+        # Export Modal handlers
+        @nb.on_click("btn_open_export")
+        def _on_open_export(_ctx: Any) -> None:
+            self._context_menu = None
+            self.show_compose = False
+            self.show_voice_designer = False
+            self.show_song_info = False
+            self.show_help = False
+            self.show_projects_modal = False
+            self.show_export_modal = not self.show_export_modal
+            if self.show_export_modal:
+                self._export_modal_err = ""
+
+        def _on_close_export(_ctx: Any) -> None:
+            self.show_export_modal = False
+
+        nb.on_click("btn_close_export")(_on_close_export)
+        nb.on_click("btn_export_done")(_on_close_export)
+
+        def _make_export_handler(exp_mode: str) -> Any:
+            def _h(ctx: Any) -> None:
+                tr = self._active_track()
+                bd = self._active_mix_board()
+                self._export_modal_err = ""
+                res = self.run_command(
+                    format_command(
+                        "project.export",
+                        mode=exp_mode,
+                        track=tr.id if tr else None,
+                        mixer=bd.id if bd else None,
+                    ),
+                    ctx=ctx,
+                )
+                if res.ok:
+                    self._export_modal_status = res.summary
+                    self._last_export_summary = res.summary
+                else:
+                    self._export_modal_err = res.error or res.summary
+            return _h
+
+        for _bid, _mode in (
+            ("btn_exp_wav", "wav"),
+            ("btn_exp_mp3", "mp3"),
+            ("btn_exp_stems", "stems"),
+            ("btn_exp_zip", "zip"),
+        ):
+            nb.on_click(_bid)(_make_export_handler(_mode))
