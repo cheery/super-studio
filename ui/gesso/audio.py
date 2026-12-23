@@ -278,7 +278,7 @@ class GessoAudioMixin:
         return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4))
 
     def _active_track_live_sig(self) -> tuple[Any, ...] | None:
-        track = self._active_track()
+        track = self._playback_track()
         if track is None:
             return None
         g = self.controller.graph
@@ -670,7 +670,7 @@ class GessoAudioMixin:
         """Publish all Track clips onto Gestate `LiveAudioEngine` channels with FX chains, Sends & live Mixer settings."""
         if self.audio is None:
             return False
-        track = self._active_track()
+        track = self._playback_track()
         if track is None:
             return False
         g = self.controller.graph
@@ -1393,6 +1393,15 @@ class GessoAudioMixin:
                             fill=self.gesso.Color.from_hex(0xEF4444 if lv > 0.92 else 0x22C55E),
                         )
 
+        # Zen Mode Pinned Track Scrubber playhead (`SPEC-046`)
+        if self.zen_mode and self.play_mode == "track" and self._zen_scrub_rect[2] > 10.0:
+            zx, zy, zw, zh = self._zen_scrub_rect
+            ptr = self._pinned_track()
+            tot_b = max(4.0, self._tr_total_beats(ptr)) if ptr is not None else 16.0
+            frac = max(0.0, min(1.0, beat / tot_b))
+            hx = zx + frac * zw
+            ov.rounded_rect(hx - 1.5, zy + 2.0, 3.0, zh - 4.0, fill=self.gesso.Color.from_hex(0x22D3EE))
+
         vw, _vh = self._logical_viewport()
         meter_x = min(vw - 296.0, 816.0)
         ov.rounded_rect(
@@ -1417,6 +1426,15 @@ class GessoAudioMixin:
         t = time.monotonic() if now is None else float(now)
         elapsed = max(0.0, t - self._render_started_at)
         phase = (elapsed * 0.55) % 1.0
+        # Zen Mode Pinned Track Scrubber playhead (`SPEC-046`)
+        if self.zen_mode and self.play_mode == "track" and self._zen_scrub_rect[2] > 10.0:
+            zx, zy, zw, zh = self._zen_scrub_rect
+            ptr = self._pinned_track()
+            tot_b = max(4.0, self._tr_total_beats(ptr)) if ptr is not None else 16.0
+            frac = max(0.0, min(1.0, beat / tot_b))
+            hx = zx + frac * zw
+            ov.rounded_rect(hx - 1.5, zy + 2.0, 3.0, zh - 4.0, fill=self.gesso.Color.from_hex(0x22D3EE))
+
         vw, _vh = self._logical_viewport()
 
         # 1. Persistent Topbar animated rendering pill (cleanly to the right of `● Rec` at x=812..886!)

@@ -41,6 +41,10 @@ class GessoInputHandlersMixin:
             if rid == "export_backdrop":
                 self.show_export_modal = False
                 return
+            if rid == "zen_scrubber" and btn == "left":
+                self._zen_scrub_drag = True
+                self._seek_zen_scrubber(sx)
+                return
 
             # Universal right-click on ANY node surface (`node:<id>`, `crumb:<id>`, `card:<id>`)
             if rid.startswith("node:"):
@@ -844,6 +848,11 @@ class GessoInputHandlersMixin:
                 scr_m = ev.get("screen")
                 if isinstance(scr_m, list) and len(scr_m) >= 2:
                     self.recorder.record_cursor(float(scr_m[0]), float(scr_m[1]), clicked=False)
+            if self._zen_scrub_drag:
+                scr_z = ev.get("screen")
+                if isinstance(scr_z, list) and len(scr_z) >= 2:
+                    self._seek_zen_scrubber(float(scr_z[0]))
+                return
             if self._sc_hscroll_drag and ev.get("dragging"):
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 1:
@@ -1160,6 +1169,9 @@ class GessoInputHandlersMixin:
 
         @nb.on_event("pointer_up")
         def _on_pointer_up(_ctx: Any, _ev: dict[str, Any]) -> None:
+            if self._zen_scrub_drag:
+                self._zen_scrub_drag = False
+                return
             was_drag = bool(self._tr_drag or self._mixer_drag or self._pr_drag or self._score_drag)
             was_fx_drag = bool(self._mixer_drag and self._mixer_drag.get("kind") == "fx_bar")
             ruler_drag = self._tr_ruler_drag
@@ -1484,9 +1496,24 @@ class GessoInputHandlersMixin:
                     self.show_help = False
                 elif self.show_transcript:
                     self.show_transcript = False
+                elif self.zen_mode:
+                    self.run_command("view.zen off", ctx=ctx, toast=False)
                 elif self.view_mode == "editor":
                     self.run_command("view.canvas", ctx=ctx, toast=False)
                 return
+
+            if key == "Tab" and not ctrl and not shift and not bool(mods.get("alt")):
+                if not (
+                    self._context_menu
+                    or self.show_compose
+                    or self.show_voice_designer
+                    or self.show_projects_modal
+                    or self.show_export_modal
+                    or self.show_song_info
+                    or self.show_help
+                ):
+                    self.run_command("view.zen toggle", ctx=ctx, toast=False)
+                    return
 
             if self.view_mode == "lab" and not ctrl and not bool(mods.get("alt")) and key.lower() == "c":
                 self._lab_tool = "select" if self._lab_tool == "cut" else "cut"

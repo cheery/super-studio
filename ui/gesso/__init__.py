@@ -9,6 +9,7 @@ from .lab import GessoLabMixin
 from .phrase_score import GessoPhraseScoreMixin
 from .projects_modal import GessoProjectsModalMixin
 from .track_mixer import GessoTrackMixerMixin
+from .zen_transport import GessoZenTransportMixin
 
 __all__ = [
     "GessoAudioMixin",
@@ -21,4 +22,5 @@ __all__ = [
     "GessoPhraseScoreMixin",
     "GessoProjectsModalMixin",
     "GessoTrackMixerMixin",
+    "GessoZenTransportMixin",
 ]

@@ -565,6 +565,9 @@ class GessoChromeMixin:
         ctx.patch_overlay("modal_popover", ov, z_layer=10)
 
     def _render_command_bar(self, ctx: Any, vw: float, vh: float) -> None:
+        if self.zen_mode:
+            self._render_zen_transport_bar(ctx, vw, vh)
+            return
         nb = self.notebook
         sc = ctx.screen
         C = self.gesso.Color
@@ -739,6 +742,9 @@ class GessoChromeMixin:
     # --- Revolver Chamber Strip + Provenance Lineage Bar (`SPEC-016`) ---
 
     def _render_revolver_bar(self, ctx: Any, vw: float, focal: Node | None) -> None:
+        if self.zen_mode:
+            self._render_zen_header_bar(ctx, vw, focal)
+            return
         nb = self.notebook
         sc = ctx.screen
         C = self.gesso.Color
@@ -793,7 +799,7 @@ class GessoChromeMixin:
 
         def _draw_chip(nid: str, *, active: bool = False) -> None:
             nonlocal cx
-            if nid not in g or cx > vw - 120.0:
+            if nid not in g or cx > vw - 184.0:
                 return
             node = g.get(nid)
             q_st = self.render_node_status(nid)
@@ -801,7 +807,7 @@ class GessoChromeMixin:
             raw_lbl = f"{q_pre}{_display_name(node)}"
             lbl = (raw_lbl[:17] + "…") if len(raw_lbl) > 18 else raw_lbl
             cw = max(68.0, min(168.0, len(lbl) * 6.8 + 18.0))
-            if cx + cw > vw - 18.0:
+            if cx + cw > vw - 90.0:
                 return
             if q_st == "rendering":
                 fill_hex, bdr_hex = 0x2E1065, 0xC084FC
@@ -830,10 +836,18 @@ class GessoChromeMixin:
 
         _draw_chip(focal.id, active=True)
 
-        if down_ids and cx + 80.0 < vw - 24.0:
+        if down_ids and cx + 80.0 < vw - 90.0:
             sc.text(cx - 1, 59, "→", font_size=10.5, color=C.from_hex(0x64748B))
             cx += 13.0
             _draw_chip(down_ids[0])
+
+        # 1-click Focus / Zen Mode toggle (`SPEC-046` / `WRK-053`, hotkey `Tab`)
+        nb.button(
+            "btn_toggle_zen",
+            "✦ Zen",
+            accent=C.from_hex(0x065F46),
+            rect=(vw - 82.0, 53.0, 64.0, 24.0),
+        )
 
     # --- Collapsible Left DAG Outliner Rail (`WRK-020`) ---
 

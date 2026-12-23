@@ -191,6 +191,39 @@ class CommandBus(CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerM
             canon = format_command("view.toggle_outliner", val) if val is not None else "view.toggle_outliner"
             return "Toggled DAG outliner", {"value": val}, False, canon
 
+        if v == "view.zen":
+            act = str(args[0]).strip().lower() if args else "toggle"
+            if act not in ("on", "off", "toggle", "true", "false", "1", "0"):
+                raise ValueError(f"Usage: view.zen [on|off|toggle], got `{act}`")
+            is_on = bool(self._call_hook("view_zen", act))
+            return f"Zen Focus {'ON' if is_on else 'OFF'}", {"zen_mode": is_on}, False, format_command("view.zen", "on" if is_on else "off")
+
+        if v == "view.pin_track":
+            raw_t = str(args[0]).strip() if args else "auto"
+            if raw_t.lower() in ("auto", "off", "none", "clear"):
+                self._call_hook("view_pin_track", None)
+                return "Pinned track: auto", {"track_id": None}, False, "view.pin_track auto"
+            tid = self._resolve_node_ref(raw_t)
+            tn = g.get(tid)
+            if tn.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tn.kind}` ({tid})")
+            self._call_hook("view_pin_track", tid)
+            return f"Pinned backing track: {tn.name or tn.label or tid}", {"track_id": tid}, False, format_command("view.pin_track", tid)
+
+        if v == "track.resync":
+            tid = self._resolve_node_ref(args[0]) if args else (self._resolve_node_ref(kw["track"]) if kw.get("track") else None)
+            async_m = _as_bool(kw.get("async"), False)
+            res = self._call_hook("track_resync", track_id=tid, async_heavy=async_m)
+            if not isinstance(res, dict):
+                res = {"track_id": tid, "refreshed_ids": [], "queued_ids": [], "hot_swapped": False}
+            n_ref = len(res.get("refreshed_ids") or ())
+            n_q = len(res.get("queued_ids") or ())
+            if n_ref or n_q:
+                msg = f"Resynced {n_ref} take(s)" + (f" (+{n_q} queued)" if n_q else "")
+            else:
+                msg = "Backing track synced"
+            return msg, res, bool(n_ref), format_command("track.resync", res.get("track_id"), **{"async": async_m if async_m else None})
+
         if v == "view.focus":
             if len(args) < 1:
                 raise ValueError("Usage: view.focus <node_id>")

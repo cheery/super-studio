@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — ready to promote `WRK-053`, `WRK-055`, `WRK-050`, `WRK-029`, or `WRK-054`.)*
+*(Queue open — ready to promote `WRK-055`, `WRK-050`, `WRK-029`, or `WRK-054`.)*
 
 ## Next (Ordered Roadmap)
 
@@ -28,10 +28,6 @@
 - **Because:** Real Finnish songwriting in Super Studio (`musiikki_elaa`, `kesy_kissa`) showed that touching legato notes across Finnish word boundaries before vowel-initial words can smear a preceding consonant/nasal into the new word (e.g. `"ja esteet"` drifting toward `"nesteet"`), and mismatches between note duration and Finnish phonemic quantity (short vs. long vowels and geminate consonants) can blur diction unless manually nudged by ear.
 - **Postcondition:** Finnish-aware planner & SVS alignment pass (`engine/finnish.py`, `engine/svs_planner.py`, and optional v3 training labels) inserting subtle word-boundary micro-breaths / explicit glottal-onset cues before vowel-initial words on legato joins, improving short/long vowel & geminate consonant duration allocation within each note, and surfacing optional gentle Phrase Editor quantity/boundary hints — verified by targeted Finnish minimal-pair & vowel-onset tests, ear-check on `"ja esteet"` / `"opetat ja koulutat"`, and `tools/gate.py` 7/7 green.
 
-### WRK-053: Focus / Zen Mode with Pinned Background Track/Loop Transport & `↻ Resync` Bar
-- **Because:** As views have grown rich with mouse-first tools, musicians sometimes want a calm, uncluttered Focus/Zen canvas while editing a Phrase, Lyrics, or Score — yet still want a chosen Track or Loop section playing continuously underneath and a 1-click `↻ Resync` button to pull their latest phrase/take edits into the backing arrangement on demand.
-- **Postcondition:** 1-click / `Tab`-toggleable Focus/Zen mode hiding non-essential chrome plus a sleek slim bottom pinned Track/Loop mini-transport (`Pin Track`, loop range readout, `▶/■`, playhead scrubber, and `↻ Resync` to rebuild/hot-swap the pinned Track with the latest takes/edits without leaving Phrase/Score/`ƒ Lab`), verified by headless Gesso + live audio tests + `tools/gate.py` 7/7 green.
-
 ### WRK-054: Live Audio / Microphone Recording into Canonical `realization` Nodes
 - **Because:** Singing a rough melody, recording real Finnish vocals, or tracking an acoustic guitar/percussion take directly into Super Studio — with backing Track/Loop playback in headphones and full access to Gestate WASM FX, Mixer sends, and future vocal/transcriber models — unlocks genuine human+AI hybrid production.
 - **Postcondition:** Lock-free native C ALSA/PipeWire audio-input capture thread (with input level meter, armed-track/count-in backing playback, configurable round-trip latency offset, and automatic content-addressed WAV commit into canonical `realization` nodes wired onto the active Track with Undo/Redo), verified by mock PCM capture stream tests + `tools/gate.py` 7/7 green.
@@ -47,7 +43,12 @@
 
 ## Done
 
-> Showing the 11 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 12 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-053: Focus / Zen Mode with Pinned Background Track/Loop Transport & `↻ Resync` Bar (`SPEC-046`)
+- **Because:** Musicians editing a Phrase, Lyrics, Score, or `ƒ Lab` board wanted a calm, uncluttered Focus/Zen canvas while keeping a pinned backing Track/Loop playing continuously underneath with a 1-click `↻ Resync` button to pull fresh edits into the backing arrangement on demand.
+- **Spec:** `specs/046-focus-zen-mode-and-pinned-transport.md`
+- **Postcondition:** Shipped `ui/gesso/zen_transport.py` (`GessoZenTransportMixin`: `Tab` / `✦ Zen` Focus mode hiding DAG Outliner, busy Revolver lineage, and Command Bar; slim `✦ ZEN FOCUS` header; bottom Pinned Background Track/Loop Mini-Transport with `▶ Backing / ■ Stop`, `zen_pin_track_sel`, `↻ B1–B4` loop toggle, clickable/draggable `zen_scrubber` with 30 Hz live cyan playhead needle, and stale-aware `↻ Resync (N)` recomputing stale takes and hot-swapping backing Track audio cleanly without interrupting playback), `view.zen`, `view.pin_track`, and `track.resync` `CommandBus` verbs (`ui/commands.py`), and pinned-track playback routing (`ui/gesso/audio.py`); verified by `tests/test_wrk053_zen_mode_and_resync.py` (`POS-01..03`, `NEG-01`), visual PNG `/tmp/wrk053_zen_mode_phrase.png`, `tests/test_wrk049_track_loop_and_outliner.py` + `tests/test_gesso_studio_headless.py` (`9 passed`), and `tools/gate.py` 7/7 + `--self-test` (0 lamps) green.
 
 ### WRK-052: Mixer Master A/B Monitoring Modes (`Mono` & `Laptop Sim`) (`SPEC-045`)
 - **Because:** Mixing on headphones or full-range monitors hid upper-bass masking (`150–400 Hz`) and `2–6 kHz` vocal/shimmer harshness that jump out on small laptop speakers.

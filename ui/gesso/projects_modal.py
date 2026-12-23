@@ -81,6 +81,7 @@ class GessoProjectsModalMixin:
         self._tr_loop_range = None
         self._tr_loop_enabled = False
         self._tr_loop_max_frames = 0
+        self._pinned_track_id = None
         self._tr_derived_lane_ms.clear()
         self._tr_left_beat = 0.0
         self._tr_scroll_y = 0.0

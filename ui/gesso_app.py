@@ -33,6 +33,7 @@ from .gesso import (
     GessoPhraseScoreMixin,
     GessoProjectsModalMixin,
     GessoTrackMixerMixin,
+    GessoZenTransportMixin,
 )
 from .gesso.shared import *  # noqa: F401,F403
 
@@ -44,6 +45,7 @@ class GessoStudioApp(
     GessoInputHandlersMixin,
     GessoChromeMixin,
     GessoProjectsModalMixin,
+    GessoZenTransportMixin,
     GessoExtraEditorsMixin,
     GessoTrackMixerMixin,
     GessoPhraseScoreMixin,
@@ -152,6 +154,7 @@ class GessoStudioApp(
         self._song_title_draft: str = ""
         self._song_notes_draft: str = ""
         self._init_projects_modal_state()
+        self._init_zen_state()
         self.show_compose: bool = False
         self.show_voice_designer: bool = False
         self._vd_mode: str = "synth"
@@ -358,6 +361,9 @@ class GessoStudioApp(
                 "view_select_voice": self._set_voice,
                 "view_toggle_hidden": self._set_show_hidden,
                 "view_toggle_outliner": self._set_show_outliner,
+                "view_zen": self._set_zen_mode,
+                "view_pin_track": self._set_pinned_track,
+                "track_resync": self._resync_pinned_track,
                 "studio_rec_start": self.start_video_recording,
                 "studio_rec_stop": self.stop_video_recording,
             },
@@ -1640,6 +1646,7 @@ class GessoStudioApp(
         self._wire_mix_handlers(nb)
         self._wire_input_handlers(nb)
         self._wire_projects_modal_handlers(nb)
+        self._wire_zen_handlers(nb)
 
     # --- Layout & Text Metrics Helpers (Gesso SPEC-021 native modal layers & text metrics) ---
 
