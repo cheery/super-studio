@@ -72,6 +72,25 @@ def test_pos01_pos02_pos03_neg01_zen_mode_pinned_transport_scrub_and_resync(tmp_
             audio_chunk = studio.audio.fill(2048)
             assert float(np.max(np.abs(audio_chunk))) > 1e-3
 
+            # BUG-057: While `play_mode == "track"` in Zen Mode on a Phrase, NO ghost playhead
+            # may sweep across the Piano Roll — only the bottom Zen scrubber shows the playhead!
+            ov_tr = studio._build_transport_overlay({"position_sec": 1.0, "master_peak": 0.4})
+            pr_y0, pr_y1 = studio._pr_rect[1], studio._pr_rect[1] + studio._pr_rect[3]
+            ghost_pr_heads = [
+                c for c in ov_tr.commands
+                if c.get("type") == "rounded_rect"
+                and float(c.get("w", 0.0)) == pytest.approx(3.0, abs=0.5)
+                and pr_y0 <= float(c.get("y", 0.0)) <= pr_y1
+            ]
+            assert ghost_pr_heads == [], f"Unexpected ghost playhead on Phrase editor during track playback: {ghost_pr_heads}"
+            zen_heads = [
+                c for c in ov_tr.commands
+                if c.get("type") == "rounded_rect"
+                and float(c.get("w", 0.0)) == pytest.approx(3.0, abs=0.5)
+                and float(c.get("y", 0.0)) >= studio._zen_scrub_rect[1]
+            ]
+            assert len(zen_heads) == 1
+
             # Scrub playhead by clicking at 15% along `zen_scrubber` (beat 4.8, inside the [0..8] loop)
             zx, zy, zw, zh = studio._zen_scrub_rect
             assert zw > 100.0

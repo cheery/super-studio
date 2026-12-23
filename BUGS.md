@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-057: Ghost Playhead Sweeps Across Phrase / Score / `ƒ Lab` Canvas While Pinned Backing Track Plays (`play_mode == "track"` in Zen Mode)
+- **Status:** fixed (2026-12-23)
+- **Symptom:** When a backing Track plays in Focus / Zen Mode (`play_mode == "track"`) while editing a Phrase, Score, or `ƒ Lab` board, a cyan playhead swept across the Piano Roll / Steps / Score even though that phrase was not playing at that timeline position.
+- **Root cause:** `GessoAudioMixin._build_transport_overlay()` in `ui/gesso/audio.py` checked only `view_mode` and `focal.kind` without gating on `self.play_mode`, drawing the backing Track's beat position across Phrase / Score / `ƒ Lab` canvases whenever `self.is_playing` was True. Gated `lab` and `phrase` playheads to `play_mode in ("melody", "realization")`, `score` playhead to `play_mode == "score"`, and `track` playhead to `play_mode == "track"` (keeping the Zen bottom scrubber playhead active on `zen_mode and play_mode == "track"`).
+- **Verification:** Added `BUG-057` overlay assertions in `tests/test_wrk053_zen_mode_and_resync.py` confirming zero playhead rects appear over `_pr_rect` while `play_mode == "track"` in Zen Mode and exactly 1 playhead rect renders inside `_zen_scrub_rect`; verified `tests/test_wrk053_zen_mode_and_resync.py` + `tests/test_gesso_studio_headless.py` + `tests/test_wrk055_midi_musicxml_pdf.py` + `tools/gate.py` 7/7 green.
+
 ### BUG-056: `G04-bugs-schema` Silently Fails Open on `Status: fixed (YYYY-MM-DD)` Entries (Checking `0/55` Bugs Despite Passing `--self-test`)
 - **Status:** fixed (2026-12-23)
 - **Symptom:** All 55 fixed entries in `BUGS.md` used `Status: fixed (YYYY-MM-DD)`, yet `tools/gate.py::check_bugs_schema()` checked `if status == "fixed":` — silently validating `0/55` bugs while `tools/gate.py --self-test` stayed green on bare `Status: fixed`.

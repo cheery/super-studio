@@ -1291,9 +1291,9 @@ class GessoAudioMixin:
         bpm = self._get_bpm()
         beat = pos_sec * bpm / 60.0
 
-        # BUG-026 fix: scope vertical cyan playhead strictly to the active timeline editor!
+        # BUG-026 + BUG-057 fix: scope vertical cyan playhead strictly to the active editor AND matching `play_mode`!
         focal = self._focal_node()
-        if self.view_mode == "lab" and self._lab_board_out is not None:
+        if self.view_mode == "lab" and self.play_mode in ("melody", "realization") and self._lab_board_out is not None:
             bout = self._lab_board_out
             hx = bout.grid_x + (beat - bout.left_beat) * bout.px_per_beat
             if bout.grid_x <= hx <= bout.grid_x + bout.grid_w:
@@ -1305,7 +1305,7 @@ class GessoAudioMixin:
                     fill=self.gesso.Color.from_hex(0x22D3EE),
                 )
         elif self.view_mode == "editor" and focal is not None:
-            if focal.kind == "phrase":
+            if focal.kind == "phrase" and self.play_mode in ("melody", "realization"):
                 if self.phrase_view_mode == "steps":
                     gx, gy, gw, gh = self._step_grid_rect
                     ts = self._phrase_time_sig(focal)
@@ -1351,7 +1351,7 @@ class GessoAudioMixin:
                             self._pr_grid_h(),
                             fill=self.gesso.Color.from_hex(0x22D3EE),
                         )
-            elif focal.kind == "score":
+            elif focal.kind == "score" and self.play_mode == "score":
                 sx, sy, sw, sh = self._sc_rect
                 mx0 = self._sc_shared_measure_x0
                 mw = self._sc_shared_measure_w
@@ -1364,7 +1364,7 @@ class GessoAudioMixin:
                         max(40.0, sh - SC_HSCROLL_H - 4.0),
                         fill=self.gesso.Color.from_hex(0x22D3EE),
                     )
-            elif focal.kind == "track":
+            elif focal.kind == "track" and self.play_mode == "track":
                 tx, ty, tw, th = self._tr_rect
                 grid_x = tx + TR_LANE_W
                 grid_w = max(40.0, tw - TR_LANE_W)
