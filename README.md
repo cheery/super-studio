@@ -114,5 +114,6 @@ Juuri siksi Super Studio pitää kaikki nämä työtavat saman yhtenäisen DAG-g
 - [DECISIONS.md](DECISIONS.md) — Lukitut arkkitehtuuripäätökset (`DEC-NNN`, `Why` + `Rejected`).
 - [JOURNAL.md](JOURNAL.md) — Rullaava sessiopäiväkirja (`<= 10` merkintää) ja 3-kysymyksen Kaizen.
 - [docs/gates.md](docs/gates.md) — Mekaaniset portit, neuvovat lamput ja sokeat pisteet.
+- [docs/learning/](docs/learning/README.md) — Oppimiskirjasto: luova autonomia, oman äänen suojeleminen, vanhojen projektien hyödyntäminen, vähentävä sovittaminen ja B-osat.
 - [specs/](specs/) — Rajapintaspeksit toimivine POS/NEG-esimerkkeineen (ml. [WASM-kasettispeksi](specs/013-wasm-gesture-synth-cartridges.md) ja [projektiformaatti & paketointi](specs/042-project-format-compatibility-and-bundle.md)).
 - [tools/](tools/) — Rakenteellinen portti (`gate.py`), projektipaketointi (`bundle_project.py`), 1080p-tallennustyökalu (`record_youtube_demo.py`), mallijulkaisu (`publish_models.py`, `publish_loras.py`) ja toistettavat esimerkkibiisigeneraattorit ([tools/songs/](tools/songs/)).

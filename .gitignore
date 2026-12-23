@@ -22,3 +22,4 @@ eval_stem_*/
 *.safetensors
 *.pt
 *.ckpt
+*.pdf
