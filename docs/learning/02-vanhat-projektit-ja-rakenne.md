@@ -1,10 +1,12 @@
-# 02 — Vanhojen projektien hyödyntäminen, vähentävä sovittaminen ja B-osat
+# 02 — Vanhojen projektien hyödyntäminen, oppimispolku ja B-osat
 
-Tämä opas yhdistää kolme käytännön taitoa, joilla irrallisista ideoista ja 8 tahdin loopeista syntyy kokonaisia, hengittäviä kappaleita:
+Tämä opas kokoaa kolme käytännön työkalua ideoiden käynnistämiseen ja kappaleen kehittämiseen:
 
 1. Miten vanhaa keskeneräisten projektien arkistoa (esim. Reaper) hyödynnetään ilman luovuuden tukehtumista.
-2. Miten **vähentävä sovittaminen** (*subtractive arrangement*) purkaa 8 tahdin loop-kirouksen.
+2. Missä järjestyksessä elektronisen musiikintuotannon **5 osa-aluetta** kannattaa opetella.
 3. Miten **B-osa / Breakdown** sävelletään niin, että kontrasti on iso mutta kappale pysyy yhtenäisenä.
+
+> Kun haluat purkaa 8 tahdin loop-kirouksen ja veistää loopista kokonaisen kappaleen kaaren, jatka erilliseen oppaaseen: **[03 — Vähentävä sovittaminen](03-vahentava-sovittaminen.md)**.
 
 ---
 
@@ -29,7 +31,7 @@ Jos haluat kehittyä järjestelmällisesti, opettele osa-alueet tässä järjest
 
 | Järjestys | Osa-alue | Miksi juuri tässä kohtaa? |
 |---|---|---|
-| **1** | **Rakenne ja sovitus** (*Arrangement*) | Ratkaisee 8 tahdin loop-kirouksen: energian nousut, laskut, dropit ja mikrovaihtelu joka 8.–16. tahti. |
+| **1** | **Rakenne ja sovitus** (*Arrangement*) | Ratkaisee 8 tahdin loop-kirouksen: energian nousut, laskut, dropit ja mikrovaihtelu joka 8.–16. tahti. Katso [opas 03 — Vähentävä sovittaminen](03-vahentava-sovittaminen.md). |
 | **2** | **Soundivalinta ja sound design** | Hyvä miksaus alkaa ennen yhtäkään efektiä: kun soittimet istuvat omiin taajuustaskuihinsa, ne eivät riitele. (Oskillaattorit, suotimet, verhokäyrät, LFO:t, kerrostaminen.) |
 | **3** | **Rytmi, groove ja basso–rumpu-suhde** | Velocity, swing/mikroajoitus, haamuiskut (*ghost notes*) sekä potkun ja basson hengitys yhdessä. |
 | **4** | **Miksaus ja tilantuntu** | 80 % äänenvoimakkuustasoja (faderit), 20 % EQ:ta (mudan siivous), dynamiikkaa (kompressio/sidechain) ja syvyyttä (kaiku/viive). |
@@ -37,56 +39,7 @@ Jos haluat kehittyä järjestelmällisesti, opettele osa-alueet tässä järjest
 
 ---
 
-## 3. Vähentävä sovittaminen (*Subtractive Arrangement*)
-
-Moni jää jumiin siihen, että 8 tahdin looppi kuulostaa hyvältä mutta kappale ei etene. **Vähentävä sovittaminen** kääntää ongelman ympäri: sen sijaan että yrittäisit keksiä jatkuvasti uutta tyhjään aikajanaan, teet ensin täyden huippukohdan ja **veistät siitä biisin esiin**.
-
-### 5 vaihetta loopista kokonaiseksi kappaleeksi
-
-1. **Rakenna 8 tahdin looppi huippukohdaksi (Drop / Kertosäe):**
-   Laita kaikki pääelementit soimaan yhtä aikaa — rummut, basso, päämelodia/soinnut ja taustatekstuuri (pad/jouset).
-2. **Monista koko kappaleen mittaiseksi ("marmorilohkare"):**
-   Kopioi 8 tahdin looppi esimerkiksi 96–128 tahdin mittaiseksi (~3–4 minuuttia). Nyt sinulla on koko biisin raakamateriaali aikajanalla.
-3. **Veistä elementtejä pois 8 ja 16 tahdin lohkoina:**
-   - **Intro:** Jätä vain rummut *tai* pelkkä pad + basso. Tuo uusia elementtejä sisään yksi kerrallaan.
-   - **Breakdown (suvantokohta):** Poista potku ja basso — anna melodian, sointujen ja tilan hengittää.
-   - **Drop:** Tuo kaikki elementit takaisin täydellä voimalla.
-   - **Outro:** Riisu yksi elementti pois joka 8. tahti, kunnes biisi laskeutuu rauhallisesti alas.
-4. **Rakenna siirtymät ja jännite osien väliin:**
-   - **Suodinautomaatio (LPF):** Avaa alipäästösuodinta vähitellen 8 tahdin aikana kohti Droppia.
-   - **Rytminen kiihdytys:** Tihennä virveliä tai taputusta nousun lopussa (`1/4` → `1/8` → `1/16`).
-   - **Hiljaisuus / tauko:** Jätä viimeinen isku tai puoli tahtia täysin tyhjäksi juuri ennen Droppia — hiljaisuus saa Dropin tuntumaan tuplasti isommalta.
-5. **Lisää mikrovaihtelu joka 8.–16. tahti:**
-   Älä toista täsmälleen identtistä 8 tahdin looppia yli kahta kertaa peräkkäin. Pienikin muutos pitää korvan hereillä:
-   - Tuo hi-hat tai perkussio sisään vasta toisella puoliskolla.
-   - Muuta bassolinjan viimeistä nuottia joka toisessa kierrossa.
-   - Lisää pieni siirtymä-ääni (*ear candy* / filli / kelloisku) aina uuden jakson alkuun.
-
-### Klassinen 128 tahdin elektroninen runko
-
-| Osio | Tahdit | Rooli ja energia |
-|---|---:|---|
-| **Intro** | 16–32 | Asettaa tempon, tunnelman ja ensimmäiset 1–2 elementtiä. |
-| **Breakdown 1** | 16 | Potku ja basso pois; melodia, soinnut tai tekstuurit esiin. |
-| **Build-up 1** | 8–16 | Suodin aukeaa, rytmi tihenee, lyhyt tauko ennen iskua. |
-| **Drop 1** | 32 | Täysi energia (tee mikromuutos tahdin 16 kohdalla). |
-| **Breakdown 2** | 16–32 | Syvempi kontrasti tai B-osa (katso osio 4 alla). |
-| **Build-up 2** | 8–16 | Ennakoi pääloopin paluuta ja kasvata jännite huippuun. |
-| **Drop 2** | 32 | Huipennus — tuo mukaan vielä yksi uusi lisäkerros tai vierailijaelementti. |
-| **Outro** | 16–32 | Riisu elementtejä pois 8 tahdin portain. |
-
-### Näin teet sen Super Studiossa
-- **Marmorilohkare nopeasti:** Kopioi/monista klipit aikajanalla (`Copy` / `Dup`) tai rakenna peruskierto `ƒ Lab`:n `repeat`-ketjulla.
-- **Tilaa introlle tai uudelle jaksolle kesken kaiken:** Käytä Track-näkymän **`+4b Intro`** / **`+4b @Cur`** (`track.insert_bars`) -toimintoa, joka siirtää myöhemmät klipit, osiomerkinnät ja automaatiot kerralla eteenpäin.
-- **Mikrovaihtelut rikkomatta pääfraasia:** Luo `ƒ Lab`:ssä **`punch`**-kerros, joka korvaa vain viimeisen tahdin tai parin iskun nuotit (filli tai lopetusmuunnos) pääloopin päälle.
-- **Jännite ja siirtymät:** Piirrä `Curve`-automaatio suotimelle (`LPF`) tai äänenvoimakkuudelle ja tarkista kontrasti nopeasti raitojen `M` / `S` -napeilla.
-
-### 30 minuutin harjoitus
-Valitse yksi vanha 8 tahdin looppi ja pakota itsesi rakentamaan siitä **kokonaisen kappaleen raakaversio 30 minuutissa** yllä olevan rungon mukaan. Älä säädä miksausta tai yksittäisiä efektejä täydellisiksi — tavoite on harjoitella pelkkää kaarta ja päätöksentekoa alusta loppuun.
-
----
-
-## 4. B-osan ja Breakdownin säveltäminen — "Ankkuri-sääntö"
+## 3. B-osan ja Breakdownin säveltäminen: "Ankkuri-sääntö"
 
 Hyvä B-osa tuntuu raikkaalta hengähdykseltä, mutta ei kuulosta siltä kuin olisi hypätty täysin toiseen kappaleeseen. Salaisuus on **Ankkuri-sääntö**:
 
