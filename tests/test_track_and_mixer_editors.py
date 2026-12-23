@@ -52,8 +52,9 @@ def test_bug026_playhead_scoped_strictly_to_active_timeline_editor(tmp_path: Pat
             ov_phrase = studio._build_transport_overlay({"position_sec": 0.5, "master_peak": 0.3})
             assert _has_cyan_playhead(ov_phrase) is True
 
-            # 3. Rotate to Track Editor -> cyan playhead draws inside Track Timeline!
+            # 3. Rotate to Track Editor + play track -> cyan playhead draws inside Track Timeline (`BUG-026` + `BUG-057`)!
             assert studio.run_command("focus track_song open_editor=true").ok
+            assert studio.run_command("transport.play track").ok
             ui.apply(studio.notebook.build_update_messages())
             ov_track = studio._build_transport_overlay({"position_sec": 0.5, "master_peak": 0.3})
             assert _has_cyan_playhead(ov_track) is True

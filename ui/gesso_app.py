@@ -1882,6 +1882,8 @@ class GessoStudioApp(
             self._render_export_modal(ctx, vw, vh)
         elif self.show_midi_modal:
             self._render_midi_modal(ctx, vw, vh)
+        elif self.show_mic_modal:
+            self._render_mic_modal(ctx, vw, vh)
         elif self.show_song_info:
             self._render_song_info_modal(ctx, vw, vh)
         elif self.show_help:

@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — ready to promote `WRK-054` Live Audio / Microphone Recording.)*
+*(Queue open — all local studio roadmap cards complete! Remaining items are Month-3 Modal GPU training cards `WRK-007-full` / `WRK-012` / `WRK-013` and optional future plugin bridge `WRK-048`.)*
 
 ## Next (Ordered Roadmap)
 
@@ -20,10 +20,6 @@
 - **Because:** `finnish_svs_v2` conditions frame-by-frame only on phonemes + F0 (guessing uniform loudness and vocal-fold effort across a phrase) and excluded GTSinger's `Pharyngeal`/`Breathy` expressive subsets; adding the exact 3 continuous physical control curves already produced by `WRK-011` (`amplitude`, `brightness`, `noisiness`, trained with 20% conditioning dropout so consonants stay crisp) unlocks continuous whisper → intimate → belting/gritty emotional transitions within a single phrase via a macro slider or Super Studio `curve` automation.
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
-### WRK-054: Live Audio / Microphone Recording into Canonical `realization` Nodes
-- **Because:** Singing a rough melody, recording real Finnish vocals, or tracking an acoustic guitar/percussion take directly into Super Studio — with backing Track/Loop playback in headphones and full access to Gestate WASM FX, Mixer sends, and future vocal/transcriber models — unlocks genuine human+AI hybrid production.
-- **Postcondition:** Lock-free native C ALSA/PipeWire audio-input capture thread (with input level meter, armed-track/count-in backing playback, configurable round-trip latency offset, and automatic content-addressed WAV commit into canonical `realization` nodes wired onto the active Track with Undo/Redo), verified by mock PCM capture stream tests + `tools/gate.py` 7/7 green.
-
 ### WRK-048: [Optional / Future] Out-of-Process CLAP / LV2 / VST3 Plugin Worker Bridge (`SPEC-040`)
 - **Because:** External musicians/collaborators occasionally want existing CLAP, LV2, or VST3/VSTi synths and effects, yet loading binary plugins in-process or embedding native plugin GUIs inside Gesso would compromise Super Studio's crash isolation, zero-GIL C audio engine, clean GPU UI, and provenance-first portability.
 - **Spec:** `specs/040-optional-out-of-process-plugin-host.md`
@@ -31,7 +27,12 @@
 
 ## Done
 
-> Showing the 15 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 16 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-054: Live Audio / Microphone Recording into Canonical `realization` Nodes (`SPEC-050`)
+- **Because:** Singing a rough melody, recording real Finnish vocals, or tracking an acoustic guitar/percussion take directly into Super Studio — with backing Track/Loop playback in headphones and full access to Gestate WASM FX, Mixer sends, and future vocal/transcriber models — unlocks genuine human+AI hybrid production.
+- **Spec:** `specs/050-live-microphone-recording.md`
+- **Postcondition:** Shipped zero-dependency Linux PipeWire/ALSA streaming microphone capture (`pw-record` primary + `arecord` fallback + `MockAudioInputBackend`), device discovery (`list_audio_inputs`), live 30 Hz peak/RMS/clipping VU meter, exact round-trip latency trimming (`apply_latency_trim_and_fades`, 8 ms / 12 ms click-free micro-fades), and atomic `AudioBlobStore.put_audio()` commit in `engine/mic_capture.py`; wired `mic.{devices,monitor,rec_start,rec_stop}` in `ui/cmd/live_io.py` creating canonical source `realization` nodes (`metrics.engine_id == "mic_record"`) auto-placed onto the armed editable Track lane with Undo/Redo; and added the unobtrusive Track header `◉ Mic` pill + floating Live Microphone modal in `ui/gesso/{midi_mic,track_mixer}.py`; verified by `tests/test_wrk054_live_mic_recording.py` + `tests/test_wrk029_live_midi_input.py` + `tests/test_track_and_mixer_editors.py`, visual PNG `/tmp/wrk054_mic_modal.png`, and `tools/gate.py` 7/7 + `--self-test` (0 lamps) green.
 
 ### WRK-029: Live MIDI Controller Input & Recording into Canonical `phrase` Nodes (`SPEC-049`)
 - **Because:** Entering expressive melodies, chords, and drum grooves by mouse click alone is slower than playing a physical MIDI keyboard/pad controller, and live MIDI capture also establishes the input pipeline for `WRK-012` (Streaming MIDI-to-Score Partituuri Transcriber).

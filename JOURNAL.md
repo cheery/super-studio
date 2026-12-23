@@ -2,15 +2,15 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
-## 2026-12-23 — Session 035: Fix `BUG-057`/`058`/`059` + Ship `WRK-050` Finnish SVS Prosody & Word-Boundary Clarity (`SPEC-048`)
+## 2026-12-23 — Session 035: Fix `BUG-057`/`058`/`059` + Ship `WRK-050` Finnish SVS Prosody, `WRK-029` Live MIDI & `WRK-054` Live Mic Recording
 
-- **Decisions:** `DEC-075` (see [DECISIONS.md](DECISIONS.md)).
+- **Decisions:** `DEC-075`, `DEC-076`, `DEC-077` (see [DECISIONS.md](DECISIONS.md)).
 
 ### Kaizen
 
-- **Learned:** (1) Literally ear-checking `finnish_svs_v2` A/B renders immediately caught a subtle acoustic trap that unit tests could never see: a `32 ms` `<sil>` gap between two vowels (`ja | es`) mimics an unvoiced stop closure (`t`) to the flow-matching model (`ja-t-esteet`), whereas `75–90 ms` (`6–8` frames) synthesizes a clean, natural glottal/breath reset (`-23.0 -> -38.5 dB`) with zero phantom consonants and eliminates `"kun aamu"` → `"ku-naa-mu"` smearing; (2) checking `engine/training/alignment.py` before coding revealed geminates (`tulli`, `kissa`) put `lː`/`sː` in syllable 0's coda leaving syllable 1 onsetless (`["i"]`), so gating glottal resets strictly on `is_word_start or has_apostrophe_hiatus` kept every mid-word geminate seamless; (3) checking `engine/svs_worker.py` showed `expression_mode="flow"` forces `humanize=0.0`, so `word_boundary_clarity` had to run independently of `humanize`.
-- **Mistakes & mechanism:** (1) Initial `BUG-058` helper imports were added to `ui/gesso/shared.py` without appending them to `__all__` (caught immediately by `tests/test_phrase_lab.py`) -> added to `__all__` cleanly; (2) initial `WRK-050` glottal gap was `32 ms`, which ear-check revealed sounded like a brief `t` -> ran a `0/55/75/95 ms` real SVS 2.0 sweep, calibrated `68–105 ms` thresholds with a hard `>= 60 ms` floor, and locked in `tests/test_wrk050_finnish_prosody_and_word_boundaries.py`.
-- **Next:** Ready to finish `/home/henri/super-studio-projects/avaruuden_tutkimus/` with Henri (while he writes lyrics!) and then pull `WRK-029` (Live MIDI input) or `WRK-054` (Live audio/mic recording).
+- **Learned:** (1) Literally ear-checking `finnish_svs_v2` A/B renders caught a subtle acoustic trap unit tests couldn't see: a `32 ms` `<sil>` gap between vowels (`ja | es`) mimics an unvoiced stop closure (`ja-t-esteet`), whereas `75–90 ms` (`6–8` frames) synthesizes a clean glottal/breath reset (`-23.0 -> -38.5 dB`) and eliminates `"kun aamu"` → `"ku-naa-mu"` smearing; (2) probing exact `snd_seq_event_t` byte offsets with `clang` (`sizeof=28, off_data=16`) let `WRK-029` talk directly to Linux `libasound.so.2` via stdlib `ctypes` with zero pip dependencies; (3) routing `WRK-054` mic commits through existing `AudioBlobStore.put_audio()` gave live human vocal/instrument takes automatic Mixer FX, Undo/Redo, and `project.bundle` portability out of the box.
+- **Mistakes & mechanism:** (1) Initial `BUG-058` helpers weren't added to `ui/gesso/shared.py::__all__` -> fixed immediately; (2) initial `WRK-050` glottal gap (`32 ms`) sounded like a brief `t` -> ear-swept `0/55/75/95 ms` on real `finnish_svs_v2` and calibrated `68–105 ms` thresholds with a `>= 60 ms` floor; (3) `BUG-057`'s `play_mode == "track"` gate broke `test_bug026`'s Track playhead assertion which hadn't switched from `transport.play melody` to `transport.play track` -> updated `test_bug026` to switch playback mode cleanly.
+- **Next:** All local roadmap cards in `WORK.md` are shipped (`WRK-050`, `WRK-029`, `WRK-054`); ready to help Henri finish `/home/henri/super-studio-projects/avaruuden_tutkimus/` with live lyrics/vocals!
 
 ## 2026-12-23 — Session 034: Ship `docs/learning/` + `WRK-051` Project Switcher/Export, `WRK-052` C Monitor A/B, `WRK-053` Zen Mode & `WRK-055` Zero-Dep MIDI/MusicXML/PDF
 

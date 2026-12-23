@@ -103,4 +103,60 @@ class CmdLiveIOMixin:
             canon = format_command("midi.cc", cc, val)
             return f"MIDI CC {cc}={val}", dict(res or {}), False, canon
 
+        # --- Live Audio / Microphone Recording (`SPEC-050` / `WRK-054`) ---
+
+        if v == "mic.devices":
+            devs = self._call_hook("mic_devices")
+            if devs is None:
+                from engine.mic_capture import list_audio_inputs
+
+                devs = [{"device_id": d.device_id, "name": d.name, "backend": d.backend} for d in list_audio_inputs()]
+            return f"Found {len(devs)} audio input device(s)", {"devices": devs}, False, "mic.devices"
+
+        if v == "mic.monitor":
+            if len(args) < 1:
+                raise ValueError("Usage: mic.monitor <on|off> [device=default]")
+            enabled = _as_bool(args[0], False)
+            dev = kw.get("device", "default").strip() or "default"
+            res = self._call_hook("mic_monitor", enabled, dev)
+            if res is None:
+                raise RuntimeError("Live microphone hook is not active in this headless bus")
+            canon = format_command("mic.monitor", "on" if enabled else "off", device=dev)
+            return f"Mic input monitor {'ON' if enabled else 'OFF'} ({dev})", res, False, canon
+
+        if v == "mic.rec_start":
+            raw_tid = args[0] if args else kw.get("track", "")
+            tid = self._resolve_node_ref(raw_tid) if raw_tid else str(self._call_hook("mic_default_track_id") or "")
+            lane_id = kw.get("lane", "").strip()
+            beat_val = float(kw["beat"]) if "beat" in kw else None
+            dev = kw.get("device", "default").strip() or "default"
+            lat_ms = float(kw.get("latency_ms", "45.0"))
+            backing = _as_bool(kw.get("backing"), True)
+            take_name = kw.get("name", "Mic Take").strip() or "Mic Take"
+            res = self._call_hook("mic_rec_start", tid, lane_id, beat_val, dev, lat_ms, backing, take_name)
+            if res is None:
+                raise RuntimeError("Live microphone hook is not active in this headless bus")
+            canon = format_command(
+                "mic.rec_start",
+                tid or None,
+                lane=lane_id or None,
+                beat=beat_val,
+                device=dev,
+                latency_ms=lat_ms,
+                backing=backing,
+                name=take_name,
+            )
+            return f"Mic recording started ({dev}, latency={lat_ms:g}ms)", res, False, canon
+
+        if v == "mic.rec_stop":
+            res = self._call_hook("mic_rec_stop")
+            if res is None:
+                raise RuntimeError("Live microphone hook is not active in this headless bus")
+            rid = str(res.get("realization_id") or "")
+            if not rid:
+                return "Mic recording stopped (0 frames captured — no changes)", res, False, "mic.rec_stop"
+            dur_s = float(res.get("duration_sec", 0.0))
+            tr_note = f" -> placed on {res['track_id']} @{res.get('start_beat', 0):g}b" if res.get("placed") else ""
+            return f"Recorded mic take {rid} ({dur_s:.2f}s){tr_note}", res, True, "mic.rec_stop"
+
         return None

@@ -1,6 +1,7 @@
 """Live MIDI Controller Input (`SPEC-049` / `WRK-029`) and Live Mic Capture (`WRK-054`) Gesso mixin."""
 from __future__ import annotations
 
+from engine.mic_capture import AudioInputDevice, LiveMicRecorder
 from engine.midi_input import LiveMidiController, MidiEvent, MidiPortInfo, MidiRecordingSession
 
 from .shared import *  # noqa: F401,F403
@@ -19,11 +20,27 @@ class GessoMidiMicMixin:
         self._midi_dirty_ui: bool = False
         self._midi_beat_override: float | None = None
 
+        # Live Audio / Microphone Recording (`SPEC-050` / `WRK-054`)
+        self.mic = LiveMicRecorder()
+        self.show_mic_modal: bool = False
+        self._mic_devices_cache: list[AudioInputDevice] = []
+        self._mic_device_id: str = "default"
+        self._mic_latency_ms: float = 45.0
+        self._mic_play_backing: bool = True
+        self._mic_target_lane_id: str = ""
+        self._mic_rec_meta: dict[str, Any] | None = None
+        self._mic_meter_tick: int = 0
+
     def _close_live_io(self) -> None:
         try:
             self._midi_session = None
             if getattr(self, "midi", None) is not None:
                 self.midi.close()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "mic", None) is not None:
+                self.mic.close()
         except Exception:
             pass
 
@@ -35,6 +52,11 @@ class GessoMidiMicMixin:
             "midi_rec_start": self._hook_midi_rec_start,
             "midi_rec_stop": self._hook_midi_rec_stop,
             "midi_inject": self._hook_midi_inject,
+            "mic_devices": self._hook_mic_devices,
+            "mic_monitor": self._hook_mic_monitor,
+            "mic_default_track_id": self._hook_mic_default_track_id,
+            "mic_rec_start": self._hook_mic_rec_start,
+            "mic_rec_stop": self._hook_mic_rec_stop,
         }
 
     # --- CommandBus Hooks (`SPEC-049`) ---
@@ -178,6 +200,166 @@ class GessoMidiMicMixin:
         if self._midi_dirty_ui:
             self._midi_dirty_ui = False
             self._push_notebook_update()
+        if self.show_mic_modal and (self.mic.is_monitoring or self.mic.is_recording):
+            self._mic_meter_tick += 1
+            if self._mic_meter_tick % 2 == 0:
+                self._push_notebook_update()
+
+    # --- Mic Recording Hooks (`SPEC-050` / `WRK-054`) ---
+
+    def _hook_mic_devices(self) -> list[dict[str, Any]]:
+        self._mic_devices_cache = self.mic.list_devices()
+        return [
+            {"device_id": d.device_id, "name": d.name, "backend": d.backend}
+            for d in self._mic_devices_cache
+        ]
+
+    def _hook_mic_monitor(self, enabled: bool, device_id: str) -> dict[str, Any]:
+        self._mic_device_id = device_id or "default"
+        if enabled:
+            self.mic.start_monitor(self._mic_device_id)
+        else:
+            self.mic.stop_monitor()
+        snap = self.mic.meter_snapshot()
+        return {"monitoring": snap.monitoring, "device_id": snap.device_id, "peak_dbfs": snap.peak_dbfs}
+
+    def _hook_mic_default_track_id(self) -> str:
+        tr = self._active_track()
+        return tr.id if tr is not None else ""
+
+    def _hook_mic_rec_start(
+        self,
+        track_id: str,
+        lane_id: str,
+        beat: float | None,
+        device_id: str,
+        latency_ms: float,
+        backing: bool,
+        take_name: str,
+    ) -> dict[str, Any]:
+        self._mic_device_id = device_id or "default"
+        self._mic_latency_ms = max(0.0, min(500.0, float(latency_ms)))
+        self._mic_play_backing = bool(backing)
+        start_b = float(beat) if beat is not None else 0.0
+        if beat is None:
+            if self._tr_loop_enabled and self._tr_loop_range is not None:
+                start_b = float(self._tr_loop_range[0])
+            elif self.audio is not None and self.audio.backend != "headless":
+                start_b = max(0.0, float(self.audio.current_time_sec) * max(30.0, self._get_bpm()) / 60.0)
+        self._mic_rec_meta = {
+            "track_id": track_id,
+            "lane_id": lane_id or self._mic_target_lane_id or self._tr_selected_lane_id or "",
+            "start_beat": round(max(0.0, start_b), 4),
+            "take_name": take_name,
+            "backing": bool(backing),
+        }
+        self.mic.start_recording(device_id=self._mic_device_id, latency_ms=self._mic_latency_ms)
+        if backing and not self.is_playing and self.audio is not None and self.audio.backend != "headless":
+            try:
+                self._start_playback(mode="track")
+            except Exception:
+                pass
+        return {
+            "recording": True,
+            "device_id": self._mic_device_id,
+            "latency_ms": self._mic_latency_ms,
+            "track_id": track_id,
+            "start_beat": self._mic_rec_meta["start_beat"],
+        }
+
+    def _hook_mic_rec_stop(self) -> dict[str, Any]:
+        meta = self._mic_rec_meta or {}
+        self._mic_rec_meta = None
+        commit = self.mic.stop_recording_and_commit(self.controller.blob_store)
+        if meta.get("backing") and self.is_playing and self.play_mode == "track":
+            try:
+                self.stop_playback()
+            except Exception:
+                pass
+        if commit is None:
+            return {"recording": False, "realization_id": "", "placed": False}
+
+        g = self.controller.graph
+        n_mic = sum(
+            1
+            for n in g.nodes(kind="realization")
+            if str((n.payload.get("metrics") or {}).get("engine_id", "")) == "mic_record"
+        )
+        base_name = str(meta.get("take_name") or "Mic Take")
+        disp = base_name if n_mic == 0 else f"{base_name} #{n_mic + 1}"
+        real_payload = {
+            "audio_sha256": commit.audio_sha256,
+            "sample_rate": commit.sample_rate,
+            "duration_sec": Decimal(f"{commit.duration_sec:.4f}"),
+            "lead_in_sec": Decimal("0"),
+            "tail_sec": Decimal("0"),
+            "section_name": disp,
+            "metrics": {
+                "engine_id": "mic_record",
+                "device": self._mic_device_id,
+                "latency_ms": commit.latency_ms,
+                "trimmed_frames": commit.trimmed_frames,
+                "peak_dbfs": commit.peak_dbfs,
+                "rms_dbfs": commit.rms_dbfs,
+            },
+        }
+        created = self.controller.create_node({"kind": "realization", "name": disp, "label": disp, "payload": real_payload})
+        rid = str(created["node"]["id"])
+        self.selected_realization_id = rid
+
+        # Automatically place on the target editable Track lane if available (NEG-01: never mutate derived Track)
+        tid = str(meta.get("track_id") or "")
+        start_b = float(meta.get("start_beat", 0.0))
+        placed = False
+        placed_lane = ""
+        if tid and tid in g and g.get(tid).kind == "track" and g.get(tid).is_editable:
+            tr = g.get(tid)
+            tr_p = tr.payload_copy()
+            lanes = list(tr_p.get("lanes") or [])
+            want_lid = str(meta.get("lane_id") or "")
+            if not any(str(ln.get("lane_id")) == want_lid for ln in lanes):
+                want_lid = str(lanes[0]["lane_id"]) if lanes else "lane_mic"
+                if not lanes:
+                    lanes.append({"lane_id": want_lid, "name": "Mic / Vocal", "channel": "vocal", "mute": False, "solo": False})
+                    tr_p["lanes"] = lanes
+            clips = list(tr_p.get("clips") or [])
+            clip_id = f"clip_mic_{len(clips) + 1}_{commit.audio_sha256[:6]}"
+            clips.append(
+                {
+                    "clip_id": clip_id,
+                    "lane_id": want_lid,
+                    "source_node_id": rid,
+                    "start_beat": Decimal(f"{start_b:.4f}".rstrip("0").rstrip(".") or "0"),
+                    "gain_db": Decimal("0"),
+                    "mute": False,
+                    "label": disp,
+                }
+            )
+            tr_p["clips"] = clips
+            bpb = max(1.0, beats_per_bar(str(tr_p.get("time_sig") or "4/4")))
+            dur_beats = commit.duration_sec * max(30.0, self._get_bpm()) / 60.0
+            need_bars = float(max(1, int(math.ceil((start_b + dur_beats) / bpb))))
+            cur_bars = float(tr_p.get("length_bars", 8.0))
+            if need_bars > cur_bars:
+                tr_p["length_bars"] = Decimal(f"{need_bars:g}")
+            self.controller.update_node(tid, {"payload": tr_p})
+            placed = True
+            placed_lane = want_lid
+            self._sync_live_audio_if_needed()
+
+        return {
+            "recording": False,
+            "realization_id": rid,
+            "audio_sha256": commit.audio_sha256,
+            "wav_path": commit.wav_path,
+            "duration_sec": commit.duration_sec,
+            "trimmed_frames": commit.trimmed_frames,
+            "latency_ms": commit.latency_ms,
+            "track_id": tid,
+            "lane_id": placed_lane,
+            "start_beat": start_b,
+            "placed": placed,
+        }
 
     # --- Widget Handlers ---
 
@@ -187,12 +369,86 @@ class GessoMidiMicMixin:
             self.show_midi_modal = not self.show_midi_modal
             if self.show_midi_modal:
                 self._midi_ports_cache = self.midi.list_ports()
+                self.show_mic_modal = False
                 self.show_help = False
                 self.show_compose = False
                 self.show_projects_modal = False
                 self.show_export_modal = False
                 self.show_song_info = False
             self._render_studio(ctx)
+
+        @nb.on_click("btn_mic_modal")
+        def _on_mic_modal(ctx: Any) -> None:
+            self.show_mic_modal = not self.show_mic_modal
+            if self.show_mic_modal:
+                self._mic_devices_cache = self.mic.list_devices()
+                self.show_midi_modal = False
+                self.show_help = False
+                self.show_compose = False
+                self.show_projects_modal = False
+                self.show_export_modal = False
+                self.show_song_info = False
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_close_mic")
+        def _on_close_mic(ctx: Any) -> None:
+            self.show_mic_modal = False
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_mic_rescan")
+        def _on_mic_rescan(ctx: Any) -> None:
+            self.run_command("mic.devices", ctx=ctx)
+
+        @nb.on_change("mic_dev_sel")
+        def _on_mic_dev_sel(ctx: Any) -> None:
+            val = str(ctx.value("mic_dev_sel")).strip() or "default"
+            self._mic_device_id = val
+            if self.mic.is_monitoring:
+                self.run_command(format_command("mic.monitor", "on", device=val), ctx=ctx, toast=False)
+            self._render_studio(ctx)
+
+        @nb.on_change("mic_lane_sel")
+        def _on_mic_lane_sel(ctx: Any) -> None:
+            self._mic_target_lane_id = str(ctx.value("mic_lane_sel")).strip()
+            self._render_studio(ctx)
+
+        @nb.on_change("mic_lat_sel")
+        def _on_mic_lat_sel(ctx: Any) -> None:
+            try:
+                self._mic_latency_ms = float(ctx.value("mic_lat_sel"))
+            except ValueError:
+                self._mic_latency_ms = 45.0
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_mic_backing_tog")
+        def _on_mic_backing_tog(ctx: Any) -> None:
+            self._mic_play_backing = not self._mic_play_backing
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_mic_monitor_tog")
+        def _on_mic_monitor_tog(ctx: Any) -> None:
+            want = "off" if self.mic.is_monitoring else "on"
+            self.run_command(format_command("mic.monitor", want, device=self._mic_device_id), ctx=ctx)
+
+        @nb.on_click("btn_mic_rec_toggle")
+        def _on_mic_rec_toggle(ctx: Any) -> None:
+            if self.mic.is_recording:
+                self.run_command("mic.rec_stop", ctx=ctx)
+            else:
+                tr = self._active_track()
+                tid = tr.id if tr is not None else ""
+                lid = self._mic_target_lane_id or self._tr_selected_lane_id or ""
+                self.run_command(
+                    format_command(
+                        "mic.rec_start",
+                        tid or None,
+                        lane=lid or None,
+                        device=self._mic_device_id,
+                        latency_ms=self._mic_latency_ms,
+                        backing=self._mic_play_backing,
+                    ),
+                    ctx=ctx,
+                )
 
         @nb.on_click("btn_close_midi")
         def _on_close_midi(ctx: Any) -> None:
@@ -328,5 +584,109 @@ class GessoMidiMicMixin:
             mx + 22.0, my + 183.0,
             self._trunc(f"Held keys: {held_s}{sus_s}  ·  CC64 sustain supported", mw - 44.0, 9.5, mono=True),
             font_size=9.5, mono=True, color=C.from_hex(0x38BDF8 if held else 0x64748B),
+        )
+        ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
+
+    def _render_mic_modal(self, ctx: Any, vw: float, vh: float) -> None:
+        """Render the floating Live Audio / Microphone Recorder modal (`SPEC-050` / `WRK-054`)."""
+        nb = self.notebook
+        C = self.gesso.Color
+        mw, mh = 532.0, 248.0
+        mx = max(16.0, (vw - mw) * 0.5)
+        my = max(92.0, (vh - mh) * 0.45)
+
+        snap = self.mic.meter_snapshot()
+        ov = self.gesso.ScreenCanvas()
+        ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(2, 6, 23, 125))
+        ov.rounded_rect(
+            mx, my, mw, mh, corner_radius=10.0,
+            fill=C.from_hex(0x0F172A), border_width=1.6,
+            border_color=C.from_hex(0xEF4444 if snap.recording else 0x14B8A6),
+        )
+        ov.text(mx + 14.0, my + 12.0, "◉ Live Microphone / Audio Recorder", font_size=12.0, bold=True, color=C.from_hex(0xF8FAFC))
+        nb.button("btn_close_mic", "×", accent=C.from_hex(0x475569), rect=(mx + mw - 34.0, my + 8.0, 24.0, 22.0), layer=10)
+        ov.rounded_rect(mx + 10.0, my + 36.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+
+        # Row 1: Audio Input Device + Scan
+        devs = self._mic_devices_cache or self.mic.list_devices()
+        dev_opts = [(d.device_id, self._trunc(d.name, 250.0, 10.0)) for d in devs]
+        if not any(k == self._mic_device_id for k, _ in dev_opts):
+            dev_opts.insert(0, (self._mic_device_id, self._mic_device_id))
+        ov.text(mx + 14.0, my + 52.0, "Input Mic", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        nb.dropdown("mic_dev_sel", "", dev_opts, value=self._mic_device_id, rect=(mx + 92.0, my + 45.0, 348.0, 26.0), layer=10)
+        nb.button("btn_mic_rescan", "↻ Scan", accent=C.from_hex(0x334155), rect=(mx + 446.0, my + 45.0, 72.0, 26.0), layer=10)
+
+        # Row 2: Target Track Lane + Latency Offset
+        tr = self._active_track()
+        lanes = list(tr.payload.get("lanes") or []) if tr is not None else []
+        lane_opts = [(str(ln["lane_id"]), self._trunc(str(ln.get("name") or ln["lane_id"]), 130.0, 10.0)) for ln in lanes] or [("", "(New Mic Lane)")]
+        cur_lid = self._mic_target_lane_id or self._tr_selected_lane_id or lane_opts[0][0]
+        if not any(k == cur_lid for k, _ in lane_opts):
+            cur_lid = lane_opts[0][0]
+        ov.text(mx + 14.0, my + 88.0, "Lane", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        nb.dropdown("mic_lane_sel", "", lane_opts, value=cur_lid, rect=(mx + 92.0, my + 81.0, 160.0, 26.0), layer=10)
+
+        ov.text(mx + 264.0, my + 88.0, "Latency", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        lat_s = f"{int(round(self._mic_latency_ms))}"
+        lat_opts = [("0", "0 ms"), ("25", "25 ms"), ("45", "45 ms"), ("65", "65 ms"), ("90", "90 ms"), ("120", "120 ms")]
+        if not any(k == lat_s for k, _ in lat_opts):
+            lat_opts.append((lat_s, f"{lat_s} ms"))
+        nb.dropdown("mic_lat_sel", "", lat_opts, value=lat_s, rect=(mx + 320.0, my + 81.0, 88.0, 26.0), layer=10)
+        nb.button(
+            "btn_mic_backing_tog",
+            "▶ Backing" if self._mic_play_backing else "○ Solo Mic",
+            accent=C.from_hex(0x0284C7 if self._mic_play_backing else 0x334155),
+            rect=(mx + 414.0, my + 81.0, 104.0, 26.0),
+            layer=10,
+        )
+
+        # Row 3: Live Input VU Meter Bar + Monitor Toggle
+        ov.rounded_rect(
+            mx + 14.0, my + 118.0, mw - 28.0, 46.0, corner_radius=6.0,
+            fill=C.from_hex(0x111827), border_width=1.0,
+            border_color=C.from_hex(0xEF4444 if snap.clipping else 0x1E293B),
+        )
+        ov.text(
+            mx + 22.0, my + 124.0,
+            f"Input Level  {snap.peak_dbfs:5.1f} dBFS" + ("  · CLIP!" if snap.clipping else ""),
+            font_size=9.8, mono=True, bold=snap.clipping,
+            color=C.from_hex(0xF87171 if snap.clipping else 0xCBD5E1),
+        )
+        nb.button(
+            "btn_mic_monitor_tog",
+            "● Monitor ON" if snap.monitoring else "○ Monitor",
+            accent=C.from_hex(0x0F766E if snap.monitoring else 0x334155),
+            rect=(mx + mw - 122.0, my + 122.0, 102.0, 22.0),
+            layer=10,
+        )
+        bar_x, bar_y, bar_w, bar_h = mx + 22.0, my + 147.0, mw - 44.0, 10.0
+        ov.rounded_rect(bar_x, bar_y, bar_w, bar_h, corner_radius=4.0, fill=C.from_hex(0x1E293B))
+        norm_lvl = max(0.0, min(1.0, (snap.peak_dbfs + 60.0) / 60.0))
+        fill_w = bar_w * norm_lvl
+        if fill_w > 1.5:
+            lvl_col = 0xEF4444 if snap.clipping else (0xF59E0B if snap.peak_dbfs > -9.0 else 0x10B981)
+            ov.rounded_rect(bar_x, bar_y, fill_w, bar_h, corner_radius=4.0, fill=C.from_hex(lvl_col))
+
+        # Row 4: Record Take / Stop & Place + Elapsed Time
+        mins = int(snap.elapsed_sec // 60)
+        secs = snap.elapsed_sec % 60.0
+        rec_lbl = f"■ Stop & Place ({mins:02d}:{secs:04.1f})" if snap.recording else "● Record Mic Take"
+        nb.button(
+            "btn_mic_rec_toggle",
+            rec_lbl,
+            accent=C.from_hex(0xDC2626 if snap.recording else 0x10B981),
+            rect=(mx + 14.0, my + 178.0, 240.0, 32.0),
+            layer=10,
+        )
+        tr_lbl = f"Track: {_display_name(tr)}" if tr is not None else "Saves to DAG (realization)"
+        ov.text(
+            mx + 266.0, my + 188.0,
+            self._trunc(tr_lbl, 250.0, 10.0, mono=True),
+            font_size=10.0, mono=True, color=C.from_hex(0xFBBF24 if (tr and not tr.is_editable) else 0xCBD5E1),
+        )
+        ov.text(
+            mx + 14.0, my + 220.0,
+            "Saves portable 48 kHz WAV into audio/<sha256>.wav · Full Mixer FX & Undo support",
+            font_size=9.2, mono=True, color=C.from_hex(0x64748B),
         )
         ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
