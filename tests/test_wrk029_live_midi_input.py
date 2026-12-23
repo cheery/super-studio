@@ -171,3 +171,74 @@ def test_spec049_pos01_pos03_neg01_neg02_live_midi_recording_undo_and_ui(tmp_pat
             Path("/tmp/wrk029_midi_modal.png").write_bytes(ui.render_png())
     finally:
         studio.close()
+
+
+def test_midi_preview_revolver_wasm_triangle_and_c_sample_audition(tmp_path: Path) -> None:
+    """MIDI preview plays the active Revolver WASM Voice (e.g. Steel Triangle!) via zero-GIL C sample voices."""
+    from ui.gesso_app import GessoStudioApp
+
+    # 1) Native C `audition_sample` + `audition_sample_off` verification
+    eng = LiveAudioEngine(sample_rate=48000, fade_in=False)
+    try:
+        eng.publish_scene(channels=[], notes=[])
+        t = np.arange(48000, dtype=np.float32) / 48000.0
+        tone = (0.5 * np.sin(2.0 * np.pi * 880.0 * t)).astype(np.float32)
+        eng.audition_sample(tone, gain=0.9, pitch=81)
+        buf_on = eng.fill(int(0.20 * 48000))
+        assert float(np.sqrt(np.mean(buf_on * buf_on))) > 0.10
+
+        eng.audition_sample_off(81)
+        buf_off = eng.fill(int(0.25 * 48000))
+        tail = buf_off[int(0.15 * 48000) :]
+        assert float(np.sqrt(np.mean(tail * tail))) < 1e-3
+    finally:
+        eng.close()
+
+    # 2) Real `gestate_triangle_v1` Revolver Voice MIDI preview + percussive ring-out + PNG check
+    gesso = _import_gesso()
+    studio = GessoStudioApp(tmp_path / "wrk029_triangle", enable_audio=True, start_audio_device=False)
+    try:
+        r_v = studio.run_command('voice.create "Steel Triangle" role=instrument engine=wasm_synth cartridge=gestate_triangle_v1')
+        assert r_v.ok
+        vid = str(r_v.data["node"]["id"])
+        studio.selected_voice_id = vid
+        assert studio.audio is not None
+        studio.audio.publish_scene(channels=[], notes=[])
+
+        r_prev = studio.run_command("midi.preview revolver")
+        assert r_prev.ok and r_prev.data["source"] == "revolver" and r_prev.data["wasm_live"] is True
+
+        # Wait up to 4s for background prewarm of `gestate_triangle_v1` hits (`79..82, 60`)
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            _is_w, c_n, t_n = studio._wasm_audition.status_for_voice(studio.controller.graph.get(vid).payload)
+            if c_n >= t_n and t_n > 0:
+                break
+            time.sleep(0.05)
+        is_w, c_n, t_n = studio._wasm_audition.status_for_voice(studio.controller.graph.get(vid).payload)
+        assert is_w and c_n == t_n and t_n >= 4
+
+        # Tap Open Triangle (MIDI 81) and release immediately -> percussive metallic shimmer rings out!
+        assert studio.run_command("midi.note_on 81 vel=115").ok
+        assert 81 in studio._midi_perc_pitches
+        assert studio.run_command("midi.note_off 81").ok
+        buf_tri = studio.audio.fill(int(0.45 * 48000))
+        assert float(np.max(np.abs(buf_tri))) > 0.15
+        # Still ringing softly at 0.25..0.40s even after note_off!
+        ring_rms = float(np.sqrt(np.mean(buf_tri[int(0.25 * 48000) : int(0.40 * 48000)] ** 2)))
+        assert ring_rms > 0.005, f"Expected triangle shimmer to ring out after note_off, got RMS={ring_rms}"
+
+        # Switching to Built-in Synth works cleanly too
+        with gesso.HeadlessSession(studio.notebook, 1280, 780, software=True) as ui:
+            studio.show_midi_modal = True
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            blob = str(msgs)
+            assert "Revolver Voice" in blob
+            assert "Steel Triangle (WASM · ready)" in blob
+            Path("/tmp/wrk029_midi_revolver_triangle.png").write_bytes(ui.render_png())
+
+        r_syn = studio.run_command("midi.preview synth")
+        assert r_syn.ok and r_syn.data["source"] == "synth"
+    finally:
+        studio.close()

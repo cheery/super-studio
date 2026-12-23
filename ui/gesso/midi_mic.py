@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from engine.mic_capture import AudioInputDevice, LiveMicRecorder
 from engine.midi_input import LiveMidiController, MidiEvent, MidiPortInfo, MidiRecordingSession
+from engine.wasm_audition import WasmLiveAuditionCache
 
 from .shared import *  # noqa: F401,F403
 
@@ -10,7 +11,11 @@ from .shared import *  # noqa: F401,F403
 class GessoMidiMicMixin:
     def _init_live_io_state(self) -> None:
         self.midi = LiveMidiController(on_event=self._on_midi_event)
+        self._wasm_audition = WasmLiveAuditionCache()
         self.show_midi_modal: bool = False
+        self._midi_preview_source: str = "revolver"  # "revolver" | "synth"
+        self._midi_last_prewarmed_voice_sig: tuple[Any, ...] | None = None
+        self._midi_perc_pitches: set[int] = set()
         self._midi_quantize: str = "snap"  # "off" | "snap" | "0.25" | "0.5" | "1.0"
         self._midi_rec_mode: str = "overdub"  # "overdub" | "replace"
         self._midi_session: MidiRecordingSession | None = None
@@ -43,11 +48,17 @@ class GessoMidiMicMixin:
                 self.mic.close()
         except Exception:
             pass
+        try:
+            if getattr(self, "_wasm_audition", None) is not None:
+                self._wasm_audition.close()
+        except Exception:
+            pass
 
     def _live_io_view_hooks(self) -> dict[str, Any]:
         return {
             "midi_ports": self._hook_midi_ports,
             "midi_connect": self._hook_midi_connect,
+            "midi_preview": self._hook_midi_preview,
             "midi_default_phrase_id": self._hook_midi_default_phrase_id,
             "midi_rec_start": self._hook_midi_rec_start,
             "midi_rec_stop": self._hook_midi_rec_stop,
@@ -73,7 +84,37 @@ class GessoMidiMicMixin:
         self._midi_ports_cache = self.midi.list_ports()
         if port is None:
             return {"connected": False, "port_id": "", "name": ""}
+        self._maybe_prewarm_midi_voice()
         return {"connected": True, "port_id": port.port_id, "name": port.name}
+
+    def _hook_midi_preview(self, mode: str) -> dict[str, Any]:
+        self._midi_preview_source = "synth" if mode == "synth" else "revolver"
+        if self._midi_preview_source == "revolver":
+            self._maybe_prewarm_midi_voice()
+        v = self._active_voice()
+        is_w, cached_n, tot_n = self._wasm_audition.status_for_voice(v.payload if v is not None else None)
+        return {
+            "source": self._midi_preview_source,
+            "voice_id": v.id if v is not None else "",
+            "voice_name": _display_name(v) if v is not None else "",
+            "wasm_live": is_w,
+            "cached": cached_n,
+            "target": tot_n,
+        }
+
+    def _maybe_prewarm_midi_voice(self) -> None:
+        if self._midi_preview_source != "revolver":
+            return
+        v = self._active_voice()
+        if v is None:
+            return
+        sig = (v.id, v.content_hash)
+        if sig == self._midi_last_prewarmed_voice_sig:
+            return
+        is_w, _c, _t = self._wasm_audition.status_for_voice(v.payload)
+        if is_w:
+            self._midi_last_prewarmed_voice_sig = sig
+            self._wasm_audition.prewarm_voice(v.payload)
 
     def _hook_midi_default_phrase_id(self) -> str:
         phr = self._active_phrase()
@@ -184,12 +225,34 @@ class GessoMidiMicMixin:
         }
 
     def _on_midi_event(self, ev: MidiEvent) -> None:
-        # 1. Instant zero-GIL sustained C auditioning (< 10 ms!)
+        # 1. Instant zero-GIL live auditioning: Revolver WASM Voice (when selected) or Built-in C Synth (< 10 ms!)
         if self.audio is not None:
             if ev.kind == "note_on" and ev.velocity > 0:
-                self.audio.audition_note_on(ev.pitch, velocity=max(0.08, ev.velocity / 127.0))
+                vel_f = max(0.08, ev.velocity / 127.0)
+                played_sample = False
+                if self._midi_preview_source == "revolver":
+                    v = self._active_voice()
+                    if v is not None:
+                        hit = self._wasm_audition.get_note_sample(v.payload, ev.pitch)
+                        if hit is not None:
+                            pcm, is_perc = hit
+                            self.audio.audition_sample(pcm, gain=vel_f, pitch=ev.pitch)
+                            if is_perc:
+                                self._midi_perc_pitches.add(int(ev.pitch))
+                            else:
+                                self._midi_perc_pitches.discard(int(ev.pitch))
+                            played_sample = True
+                if not played_sample:
+                    self._midi_perc_pitches.discard(int(ev.pitch))
+                    self.audio.audition_note_on(ev.pitch, velocity=vel_f)
             elif ev.kind == "note_off" or (ev.kind == "note_on" and ev.velocity == 0):
-                self.audio.audition_note_off(ev.pitch)
+                p_int = int(ev.pitch)
+                if p_int in self._midi_perc_pitches:
+                    # Percussive WASM hit (Triangle / Drums / Marimba / Bell): let metallic shimmer ring out!
+                    self._midi_perc_pitches.discard(p_int)
+                else:
+                    self.audio.audition_sample_off(p_int)
+                    self.audio.audition_note_off(p_int)
         # 2. Capture into active recording session if armed
         sess = self._midi_session
         if sess is not None:
@@ -197,6 +260,8 @@ class GessoMidiMicMixin:
         self._midi_dirty_ui = True
 
     def _poll_live_io_ui(self) -> None:
+        if self.midi.connected_port is not None or self.show_midi_modal:
+            self._maybe_prewarm_midi_voice()
         if self._midi_dirty_ui:
             self._midi_dirty_ui = False
             self._push_notebook_update()
@@ -369,6 +434,7 @@ class GessoMidiMicMixin:
             self.show_midi_modal = not self.show_midi_modal
             if self.show_midi_modal:
                 self._midi_ports_cache = self.midi.list_ports()
+                self._maybe_prewarm_midi_voice()
                 self.show_mic_modal = False
                 self.show_help = False
                 self.show_compose = False
@@ -477,6 +543,12 @@ class GessoMidiMicMixin:
             self._midi_rec_mode = str(ctx.value("midi_mode_sel")).strip() or "overdub"
             self._render_studio(ctx)
 
+        @nb.on_change("midi_preview_sel")
+        def _on_midi_preview_sel(ctx: Any) -> None:
+            val = str(ctx.value("midi_preview_sel")).strip() or "revolver"
+            self.run_command(format_command("midi.preview", val), ctx=ctx, toast=False)
+            self._render_studio(ctx)
+
         @nb.on_click("btn_midi_rec_toggle")
         def _on_midi_rec_toggle(ctx: Any) -> None:
             if self._midi_session is not None:
@@ -495,7 +567,7 @@ class GessoMidiMicMixin:
     def _render_midi_modal(self, ctx: Any, vw: float, vh: float) -> None:
         nb = self.notebook
         C = self.gesso.Color
-        mw, mh = 510.0, 212.0
+        mw, mh = 516.0, 248.0
         mx = max(16.0, (vw - mw) * 0.5)
         my = max(92.0, vh - mh - 96.0)
 
@@ -523,13 +595,43 @@ class GessoMidiMicMixin:
             "midi_port_sel", "",
             port_opts,
             value=conn.port_id if conn is not None else "off",
-            rect=(mx + 92.0, my + 45.0, 326.0, 26.0),
+            rect=(mx + 92.0, my + 45.0, 332.0, 26.0),
             layer=10,
         )
-        nb.button("btn_midi_rescan", "↻ Scan", accent=C.from_hex(0x334155), rect=(mx + 424.0, my + 45.0, 72.0, 26.0), layer=10)
+        nb.button("btn_midi_rescan", "↻ Scan", accent=C.from_hex(0x334155), rect=(mx + 430.0, my + 45.0, 72.0, 26.0), layer=10)
 
-        # Row 2: Quantize + Mode
-        ov.text(mx + 14.0, my + 89.0, "Quantize", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        # Row 2: Live Preview Sound (Revolver Voice vs Built-in Synth) + Active Voice status
+        v_cur = self._active_voice()
+        is_w, w_c, w_t = self._wasm_audition.status_for_voice(v_cur.payload if v_cur is not None else None)
+        ov.text(mx + 14.0, my + 89.0, "Preview", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        nb.dropdown(
+            "midi_preview_sel", "",
+            [("revolver", "Revolver Voice"), ("synth", "Built-in Synth")],
+            value=self._midi_preview_source,
+            rect=(mx + 92.0, my + 82.0, 152.0, 26.0),
+            layer=10,
+        )
+        if self._midi_preview_source == "synth":
+            v_stat_s = "C Audition Synth (< 10 ms)"
+            v_stat_c = 0x94A3B8
+        elif v_cur is not None and is_w:
+            rdy_s = "ready" if w_c >= w_t and w_t > 0 else f"warming {w_c}/{w_t}"
+            v_stat_s = f"♬ {_display_name(v_cur)} (WASM · {rdy_s})"
+            v_stat_c = 0x34D399 if (w_c >= w_t and w_t > 0) else 0x38BDF8
+        elif v_cur is not None:
+            v_stat_s = f"♪ {_display_name(v_cur)} (Synth preview)"
+            v_stat_c = 0xCBD5E1
+        else:
+            v_stat_s = "No Revolver voice selected"
+            v_stat_c = 0x64748B
+        ov.text(
+            mx + 252.0, my + 89.0,
+            self._trunc(v_stat_s, 250.0, 9.6, mono=True),
+            font_size=9.6, mono=True, color=C.from_hex(v_stat_c),
+        )
+
+        # Row 3: Quantize + Mode
+        ov.text(mx + 14.0, my + 125.0, "Quantize", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
         nb.dropdown(
             "midi_quant_sel", "",
             [
@@ -540,19 +642,19 @@ class GessoMidiMicMixin:
                 ("1.0", "1/4 Grid"),
             ],
             value=self._midi_quantize,
-            rect=(mx + 92.0, my + 82.0, 152.0, 26.0),
+            rect=(mx + 92.0, my + 118.0, 152.0, 26.0),
             layer=10,
         )
-        ov.text(mx + 258.0, my + 89.0, "Mode", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        ov.text(mx + 258.0, my + 125.0, "Mode", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
         nb.dropdown(
             "midi_mode_sel", "",
             [("overdub", "Overdub"), ("replace", "Replace")],
             value=self._midi_rec_mode,
-            rect=(mx + 302.0, my + 82.0, 194.0, 26.0),
+            rect=(mx + 302.0, my + 118.0, 200.0, 26.0),
             layer=10,
         )
 
-        # Row 3: Live Record Toggle + Status
+        # Row 4: Live Record Toggle + Status
         is_rec = self._midi_session is not None
         phr = self._active_phrase()
         rec_n = len(self._midi_session.completed_notes) + len(self._midi_session.active_notes) if is_rec else 0
@@ -561,19 +663,19 @@ class GessoMidiMicMixin:
             "btn_midi_rec_toggle",
             rec_lbl,
             accent=C.from_hex(0xDC2626 if is_rec else 0x10B981),
-            rect=(mx + 14.0, my + 120.0, 224.0, 30.0),
+            rect=(mx + 14.0, my + 156.0, 224.0, 30.0),
             layer=10,
         )
         target_lbl = f"Target: {_display_name(phr)}" if phr is not None else "Target: (no editable phrase)"
         ov.text(
-            mx + 248.0, my + 129.0,
-            self._trunc(target_lbl, 248.0, 10.0, mono=True),
+            mx + 248.0, my + 165.0,
+            self._trunc(target_lbl, 252.0, 10.0, mono=True),
             font_size=10.0, mono=True, color=C.from_hex(0xFBBF24 if (phr and not phr.is_editable) else 0xCBD5E1),
         )
 
-        # Row 4: Live Monitor Bar (Held Keys + Sustain Pedal)
+        # Row 5: Live Monitor Bar (Held Keys + Sustain Pedal)
         ov.rounded_rect(
-            mx + 14.0, my + 162.0, mw - 28.0, 36.0, corner_radius=6.0,
+            mx + 14.0, my + 198.0, mw - 28.0, 36.0, corner_radius=6.0,
             fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B),
         )
         held = self.midi.held_pitches
@@ -581,12 +683,12 @@ class GessoMidiMicMixin:
         sus_s = " · PEDAL" if (self._midi_session is not None and self._midi_session.sustain_down) else ""
         conn_s = f"● {conn.name}" if conn is not None else "○ Disconnected (connect USB MIDI & Scan)"
         ov.text(
-            mx + 22.0, my + 168.0,
+            mx + 22.0, my + 204.0,
             self._trunc(conn_s, mw - 44.0, 9.5, mono=True),
             font_size=9.5, mono=True, color=C.from_hex(0x34D399 if conn is not None else 0x94A3B8),
         )
         ov.text(
-            mx + 22.0, my + 183.0,
+            mx + 22.0, my + 219.0,
             self._trunc(f"Held keys: {held_s}{sus_s}  ·  CC64 sustain supported", mw - 44.0, 9.5, mono=True),
             font_size=9.5, mono=True, color=C.from_hex(0x38BDF8 if held else 0x64748B),
         )

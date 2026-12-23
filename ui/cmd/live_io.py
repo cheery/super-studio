@@ -39,6 +39,17 @@ class CmdLiveIOMixin:
                 return f"MIDI connected: {res['name']} ({res['port_id']})", res, False, canon
             return "MIDI input disconnected", res, False, canon
 
+        if v == "midi.preview":
+            mode = (args[0] if args else kw.get("source", "revolver")).strip().lower()
+            if mode not in ("revolver", "synth"):
+                raise ValueError(f"`midi.preview` expects `revolver` or `synth`, got `{mode}`")
+            res = self._call_hook("midi_preview", mode)
+            if res is None:
+                raise RuntimeError("Live MIDI preview hook is not active in this headless bus")
+            canon = format_command("midi.preview", mode)
+            lbl = "Revolver Voice" if mode == "revolver" else "Built-in Synth"
+            return f"MIDI preview source: {lbl}", res, False, canon
+
         if v == "midi.rec_start":
             raw_pid = args[0] if args else kw.get("phrase", "")
             pid = self._resolve_node_ref(raw_pid) if raw_pid else ""

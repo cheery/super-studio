@@ -21,7 +21,9 @@
 
 #define STUDIO_MAX_CHANNELS 32
 #define STUDIO_MAX_VOICES 16
+#define STUDIO_MAX_SAMPLE_VOICES 16
 #define STUDIO_AUDITION_RING 64
+#define STUDIO_SAMPLE_RING 32
 #define STUDIO_TWO_PI 6.28318530717958647692
 
 typedef struct {
@@ -29,6 +31,14 @@ typedef struct {
     float velocity;
     float dur_sec;
 } studio_audition_cmd;
+
+typedef struct {
+    const float *pcm;     /* Interleaved stereo float32 (length == frames * 2) */
+    int64_t frames;
+    float gain;
+    int32_t pitch;
+    int32_t release_only; /* 0 = trigger one-shot/sustained sample; 1 = release voices matching pitch */
+} studio_sample_cmd;
 
 /* Lock-free control block allocated once in Python (`Host.control`) and read in C. */
 typedef struct {
@@ -58,6 +68,11 @@ typedef struct {
     /* Non-destructive live monitoring A/B switches (`SPEC-045` / `WRK-052`, live output only). */
     volatile int32_t mon_mono;
     volatile int32_t mon_laptop;
+
+    /* Lock-free polyphonic PCM sample audition ring (live Revolver WASM voice MIDI preview). */
+    volatile uint32_t smp_write;
+    volatile uint32_t smp_read;
+    studio_sample_cmd smp_ring[STUDIO_SAMPLE_RING];
 } studio_control_block;
 
 extern int64_t gestate_host_frames(void *h);
@@ -97,6 +112,17 @@ typedef struct {
 } studio_voice;
 
 typedef struct {
+    int active;
+    const float *pcm;
+    int64_t frames;
+    int64_t pos;
+    float gain;
+    int32_t pitch;
+    int32_t releasing;
+    float env;
+} studio_sample_voice;
+
+typedef struct {
     double b0, b1, b2, a1, a2;
     double z1_l, z2_l;
     double z1_r, z2_r;
@@ -115,6 +141,7 @@ typedef struct {
     int64_t last_sched_t;
 
     studio_voice voices[STUDIO_MAX_VOICES];
+    studio_sample_voice sample_voices[STUDIO_MAX_SAMPLE_VOICES];
     double smooth_coeff;
     double master_smooth;
 
@@ -161,6 +188,23 @@ void studio_control_push_audition(studio_control_block *ctrl, double freq_hz,
     }
     __sync_synchronize();
     ctrl->aud_write = next;
+}
+
+void studio_control_push_sample(studio_control_block *ctrl, const float *pcm,
+                                int64_t frames, float gain, int32_t pitch,
+                                int32_t release_only) {
+    if (!ctrl) return;
+    if (!release_only && (!pcm || frames <= 0 || !(gain > 0.0f))) return;
+    uint32_t w = ctrl->smp_write;
+    uint32_t next = (w + 1u) % STUDIO_SAMPLE_RING;
+    if (next == ctrl->smp_read) return; /* ring full — drop cleanly */
+    ctrl->smp_ring[w].pcm = pcm;
+    ctrl->smp_ring[w].frames = frames;
+    ctrl->smp_ring[w].gain = gain;
+    ctrl->smp_ring[w].pitch = pitch;
+    ctrl->smp_ring[w].release_only = release_only;
+    __sync_synchronize();
+    ctrl->smp_write = next;
 }
 
 static void biquad_set_hpf(studio_biquad_stereo *bq, double sr, double fc, double q) {
@@ -371,6 +415,45 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
                 spawn_voice(st, cmd.freq_hz, cmd.velocity, 0, -1, max_f);
             }
         }
+        /* 1b. Drain lock-free polyphonic PCM sample triggers/releases (live Revolver WASM MIDI preview) */
+        while (ctrl->smp_read != ctrl->smp_write) {
+            uint32_t sr_i = ctrl->smp_read;
+            studio_sample_cmd scmd = ctrl->smp_ring[sr_i];
+            __sync_synchronize();
+            ctrl->smp_read = (sr_i + 1u) % STUDIO_SAMPLE_RING;
+            if (scmd.release_only) {
+                for (int si = 0; si < STUDIO_MAX_SAMPLE_VOICES; si++) {
+                    studio_sample_voice *sv = &st->sample_voices[si];
+                    if (sv->active && sv->pitch == scmd.pitch && !sv->releasing) {
+                        sv->releasing = 1;
+                    }
+                }
+            } else if (scmd.pcm && scmd.frames > 0) {
+                int pick = -1;
+                int64_t oldest_pos = -1;
+                for (int si = 0; si < STUDIO_MAX_SAMPLE_VOICES; si++) {
+                    if (!st->sample_voices[si].active) {
+                        pick = si;
+                        break;
+                    }
+                    if (st->sample_voices[si].pos > oldest_pos) {
+                        oldest_pos = st->sample_voices[si].pos;
+                        pick = si;
+                    }
+                }
+                if (pick >= 0) {
+                    studio_sample_voice *sv = &st->sample_voices[pick];
+                    sv->active = 1;
+                    sv->pcm = scmd.pcm;
+                    sv->frames = scmd.frames;
+                    sv->pos = 0;
+                    sv->gain = scmd.gain;
+                    sv->pitch = scmd.pitch;
+                    sv->releasing = 0;
+                    sv->env = 1.0f;
+                }
+            }
+        }
     }
 
     int64_t t0 = st->t;
@@ -530,6 +613,30 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
         }
         sum_l += synth_sum;
         sum_r += synth_sum;
+
+        /* 4b. Mix active polyphonic live sample audition voices (WASM Revolver Voice MIDI preview) */
+        for (int si = 0; si < STUDIO_MAX_SAMPLE_VOICES; si++) {
+            studio_sample_voice *sv = &st->sample_voices[si];
+            if (!sv->active || !sv->pcm || sv->pos >= sv->frames) {
+                sv->active = 0;
+                continue;
+            }
+            if (sv->releasing) {
+                sv->env -= rel_step;
+                if (sv->env <= 0.0f) {
+                    sv->env = 0.0f;
+                    sv->active = 0;
+                    continue;
+                }
+            }
+            double g_sv = (double)sv->gain * (double)sv->env;
+            sum_l += (double)sv->pcm[sv->pos * 2] * g_sv;
+            sum_r += (double)sv->pcm[sv->pos * 2 + 1] * g_sv;
+            sv->pos++;
+            if (sv->pos >= sv->frames) {
+                sv->active = 0;
+            }
+        }
 
         /* 5. Smooth master gain + optional host crossfade ramp */
         st->master_smooth += k_sm * (target_master - st->master_smooth);

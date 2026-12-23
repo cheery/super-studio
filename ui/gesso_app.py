@@ -534,6 +534,7 @@ class GessoStudioApp(
                 "mic.rec_start",
                 "midi.ports",
                 "midi.connect",
+                "midi.preview",
                 "midi.rec_start",
                 "midi.note_on",
                 "midi.note_off",

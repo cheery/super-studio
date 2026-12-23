@@ -12,6 +12,7 @@ GIL contention, zero GC pauses):
 from __future__ import annotations
 
 import atexit
+from collections import deque
 import ctypes
 import hashlib
 import os
@@ -80,6 +81,16 @@ class StudioAuditionCmd(ctypes.Structure):
     ]
 
 
+class StudioSampleCmd(ctypes.Structure):
+    _fields_ = [
+        ("pcm", ctypes.c_void_p),
+        ("frames", ctypes.c_int64),
+        ("gain", ctypes.c_float),
+        ("pitch", ctypes.c_int32),
+        ("release_only", ctypes.c_int32),
+    ]
+
+
 class StudioControlBlock(ctypes.Structure):
     _fields_ = [
         ("master_gain", ctypes.c_double),
@@ -102,6 +113,9 @@ class StudioControlBlock(ctypes.Structure):
         ("rec_last_host_frame", ctypes.c_int64),
         ("mon_mono", ctypes.c_int32),
         ("mon_laptop", ctypes.c_int32),
+        ("smp_write", ctypes.c_uint32),
+        ("smp_read", ctypes.c_uint32),
+        ("smp_ring", StudioSampleCmd * 32),
     ]
 
 
@@ -277,6 +291,8 @@ def _bind_symbols(lib: ctypes.CDLL) -> None:
     lib.studio_control_init.restype = None
     lib.studio_control_push_audition.argtypes = [c_vp, c_f64, c_f32, c_f32]
     lib.studio_control_push_audition.restype = None
+    lib.studio_control_push_sample.argtypes = [c_vp, c_vp, c_i64, c_f32, c_i32, c_i32]
+    lib.studio_control_push_sample.restype = None
     lib.studio_slot_new.argtypes = [c_i32]
     lib.studio_slot_new.restype = c_vp
     lib.studio_slot_free.argtypes = [c_vp]
@@ -393,6 +409,7 @@ class LiveAudioEngine:
         self._current_slot = _SlotAllocation(self.lib, self.sample_rate)
         self._retired_slots: list[tuple[_SlotAllocation, int]] = []
         self._channel_index: dict[str, int] = {}
+        self._audition_pcm_keepalive: deque[np.ndarray] = deque(maxlen=256)
         self.lib.gestate_host_install(
             self._host, self._render_addr, self._mix_addr, self._current_slot.ptr
         )
@@ -725,6 +742,42 @@ class LiveAudioEngine:
             midi_to_hz(midi_pitch),
             0.0,
             0.0,
+        )
+
+    def audition_sample(
+        self,
+        audio: np.ndarray,
+        *,
+        gain: float = 0.9,
+        pitch: int = -1,
+    ) -> None:
+        """Trigger a zero-GIL polyphonic stereo float32 PCM sample in C (live Revolver WASM MIDI preview)."""
+        if self._closed:
+            return
+        arr = np.ascontiguousarray(ensure_stereo_f32(audio), dtype=np.float32)
+        if arr.shape[0] <= 0:
+            return
+        self._audition_pcm_keepalive.append(arr)
+        self.lib.studio_control_push_sample(
+            ctypes.byref(self.control),
+            arr.ctypes.data,
+            int(arr.shape[0]),
+            float(max(0.01, min(2.0, gain))),
+            int(pitch),
+            0,
+        )
+
+    def audition_sample_off(self, pitch: int) -> None:
+        """Smoothly release any active live sample audition voices matching `pitch` (80 ms fade)."""
+        if self._closed:
+            return
+        self.lib.studio_control_push_sample(
+            ctypes.byref(self.control),
+            0,
+            0,
+            0.0,
+            int(pitch),
+            1,
         )
 
     # --- Transport & Metering (delegated directly to Gestate host.c) ---
