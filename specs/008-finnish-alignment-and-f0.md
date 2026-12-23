@@ -1,5 +1,5 @@
 # Spec 008: Finnish Forced Alignment & F0 Extraction (`WRK-005a`)
-- **Status:** approved (`WRK-005a` shipped on `daw-instrument-vol`: 6,915/6,920 OK, 16.33 h, `mean_ok_align_score=0.9425`)
+- **Status:** Verified (shipped)
 
 ## Problem & Scope
 

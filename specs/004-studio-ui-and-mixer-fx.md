@@ -1,5 +1,5 @@
 # Spec 004: 3-Lens Studio UI, REST API & WebAudio Mixer FX Rack (`ui/`)
-- **Status:** approved (`WRK-004`)
+- **Status:** Verified (shipped)
 
 ## Problem & Scope
 

@@ -1,7 +1,7 @@
 # SPEC-037 — Phrase Mask ("Fraasimaski") in Phrase Editor & Scrollable `ƒ FX` Stack in `ƒ Lab`
 
 - **Work Card:** `WRK-043`
-- **Status:** Active
+- **Status:** Verified (shipped)
 - **Seams:** `core/procedural.py`, `core/__init__.py`, `ui/commands.py`, `ui/gesso_app.py`
 
 ## 1. Goals

@@ -1,5 +1,7 @@
 # Spec 016: Revolver Selection Model & Kind-Driven Studio Editors (`WRK-019`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Verified (`2026-12-21`).
 > **Depends on:** [specs/014-gesso-studio-ui-and-gestate-audio.md](014-gesso-studio-ui-and-gestate-audio.md), [specs/015-command-oriented-canvas-dag-ui.md](015-command-oriented-canvas-dag-ui.md).
 

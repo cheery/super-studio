@@ -1,6 +1,6 @@
 # Spec 010: SVS 2.0 `v2` — Human-Singing Fine-Tune & Flow-Matching F0/Duration Expression
 
-- **Status:** approved *(requested by user after live 2-minute A/B ear-check on `yon_kirkas_kaiku_SVS_40k.wav`)*
+- **Status:** Verified (shipped)
 - **Work Card:** `WRK-006` (v2 milestone)
 - **Depends On:** `specs/008-finnish-alignment-and-f0.md`, `specs/009-finnish-flow-matching-svs.md`
 - **Core Boundary:** Pure PyTorch/NumPy modules live strictly in `engine/` and `engine/training/`; `core/` remains 100% pure Python (`G06-core-boundary`).

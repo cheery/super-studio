@@ -1,5 +1,7 @@
 # SPEC-030: Live External Project Sync & Smooth Hot-Reload (`WRK-035`)
 
+**Status:** Verified (shipped)
+
 > Shared seam across `core/graph.py` (`ProvenanceGraph.apply_external_snapshot`), `ui/server.py` (`StudioApp` disk-change detection & race protection), `ui/commands.py` (`project.reload`), and `ui/gesso_app.py` (background watcher, drag deferral, viewport/selection preservation, live audio hot-swap, and thread-safe `push_update`).
 
 ## Motivation

@@ -1,7 +1,7 @@
 # SPEC-036 — `ƒ Lab` Interactive Cut Tool, Universal Voicing/Octave Shaper, Stackable Block FX Rack & Inline Chords/Euclidean Editors
 
 - **Work Card:** `WRK-042`
-- **Status:** Active
+- **Status:** Verified (shipped)
 - **Supersedes / Extends:** `SPEC-035` (`WRK-040`)
 - **Seams:** `core/procedural.py`, `core/__init__.py`, `engine/runner.py`, `ui/server.py`, `ui/commands.py`, `ui/phrase_lab_draw.py`, `ui/gesso_app.py`
 

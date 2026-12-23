@@ -1,7 +1,7 @@
 # SPEC-020 — Composable Procedural Phrase Algebra (`WRK-016`)
 
 - **Work item:** `WRK-016`
-- **Status:** Verified
+- **Status:** Verified (shipped)
 - **Depends on:** `specs/001-provenance-dag.md`, `specs/015-command-oriented-canvas-dag-ui.md`, `specs/016-revolver-selection-and-kind-editors.md`, `specs/018-studio-ergonomics-phrase-track-mixer.md`
 
 ## Problem & Scope

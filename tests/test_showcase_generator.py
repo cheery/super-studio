@@ -1,4 +1,4 @@
-"""Offline tests for `tools/generate_svs_showcase.py` (2-minute SVS 2.0 vs. ACE-Step A/B project generator)."""
+"""Offline tests for `tools/songs/generate_svs_showcase.py` (2-minute SVS 2.0 vs. ACE-Step A/B project generator)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,7 +7,7 @@ import pytest
 
 from core import ProvenanceGraph
 from engine.finnish import align_lyrics_to_notes
-from tools.generate_svs_showcase import (
+from tools.songs.generate_svs_showcase import (
     BPM,
     TOTAL_BARS,
     VOCAL_PHRASES,

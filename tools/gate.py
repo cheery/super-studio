@@ -405,7 +405,7 @@ def collect_advisory_lamps(root: Path) -> list[tuple[str, str]]:
         if not base.is_dir():
             continue
         for dp, dns, fns in os.walk(base):
-            dns[:] = [d for d in dns if d not in IGNORED_DIRS]
+            dns[:] = [d for d in dns if d not in IGNORED_DIRS and not (sub == "ui" and d == "static")]
             for fn in fns:
                 p = Path(dp) / fn
                 if p.suffix not in SOURCE_LAMP_EXTS:

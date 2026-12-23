@@ -1,5 +1,7 @@
 # SPEC-039 — Live Lyrics Attachment on Derived & Generated Phrases (`WRK-045`)
 
+**Status:** Verified (shipped)
+
 > Shared-seam contract spanning `core/procedural.py`, `engine/runner.py`, `ui/commands.py`, and `ui/gesso_app.py`.
 
 ## Problem

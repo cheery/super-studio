@@ -1,5 +1,7 @@
 # SPEC-028: 1-Click Automation Presets & Interactive GPU `curve` Kind Editor (`WRK-028`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Active (`WRK-028`)
 > **Seams:** `ui/commands.py` ↔ `ui/gesso_app.py` (over canonical `core` `curve` + `track.automations`)
 

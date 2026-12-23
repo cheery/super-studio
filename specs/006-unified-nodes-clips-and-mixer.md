@@ -1,5 +1,5 @@
 # Spec 006: Unified Named/Unnamed Nodes, Lead-In/Tail AudioClips, FX Render & Recursive MixBoard
-- **Status:** approved (`WRK-009` — Phase 1: `core/` + `engine/`, Phase 2: `ui/`)
+- **Status:** Verified (shipped)
 
 ## Problem & Scope
 

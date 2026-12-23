@@ -1,6 +1,6 @@
 # SPEC-023: Non-Blocking Render & Recompute Queue, Queued/Rendering Visual States & Empty Take Placeholders
 
-**Status:** Implemented (`WRK-025`)
+**Status:** Verified (shipped)
 **Modules:** `core/kinds.py`, `core/graph.py`, `engine/runner.py`, `ui/server.py`, `ui/commands.py`, `ui/gesso_app.py`
 
 ## 1. Problem & Goals

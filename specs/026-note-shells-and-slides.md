@@ -1,5 +1,7 @@
 # SPEC-026: Composable Stackable Note Shells ("Nuottikuoret") & Lead-In/Tail-Out Note Slides (`WRK-032`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Active (`WRK-032`)
 > **Seams:** `core/{shells,kinds,__init__}.py` ↔ `engine/{protocol,guide_synth,gesture_schema,wasm_synth_engine,svs_planner,stem_planner}.py` ↔ `ui/{commands,gesso_app}.py`
 

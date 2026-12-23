@@ -1,7 +1,7 @@
 # Spec 018: Studio Ergonomics Across Phrase, Track & Mixer (`WRK-022`)
 
 - **Work Item:** `WRK-022`
-- **Status:** Verified
+- **Status:** Verified (shipped)
 - **Seams:** `ui/commands.py` ↔ `ui/gesso_app.py` ↔ `engine/mixer_dsp.py` ↔ `engine/live_audio.py` ↔ `engine/audio_io.py`
 - **Invariants Preserved:** `core/` remains 100% pure Python (`G06-core-boundary`); every edit compiles to a canonical `CommandBus` command with atomic Undo/Redo; live audio stays zero-GIL in C (`host.c`).
 

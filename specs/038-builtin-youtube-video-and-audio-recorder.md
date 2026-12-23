@@ -1,7 +1,7 @@
 # SPEC-038 — Built-in YouTube 1080p Video & Bit-Exact 48 kHz Audio Recorder
 
 - **Work Card:** `WRK-044`
-- **Status:** Active
+- **Status:** Verified (shipped)
 - **Seams:** `engine/native/studio_audio_slots.c`, `engine/live_audio.py`, `engine/recorder.py`, `ui/commands.py`, `ui/gesso_app.py`, `tools/record_youtube_demo.py`
 
 ## 1. Goals

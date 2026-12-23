@@ -1,5 +1,5 @@
 # Spec 009: Lightweight Finnish Flow-Matching SVS + Zero-Shot Timbre (`WRK-006`)
-- **Status:** approved (`WRK-006`)
+- **Status:** Verified (shipped)
 
 ## Problem & Scope
 

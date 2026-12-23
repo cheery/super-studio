@@ -1,0 +1,903 @@
+"""Widget event handlers for Track, Curve, Mixer, FX Rack, Inspector, Context Menu, and File Drop."""
+from __future__ import annotations
+
+from .shared import *  # noqa: F401,F403
+
+
+class GessoMixHandlersMixin:
+    def _wire_mix_handlers(self, nb: Any) -> None:
+        # --- Track Arrangement Timeline Handlers (`SPEC-017`) ---
+
+        @nb.on_change("track_sel")
+        def _on_track_sel(ctx: Any) -> None:
+            tid = str(ctx.value("track_sel"))
+            if tid in self.controller.graph:
+                self._tr_selected_clip_id = None
+                self.run_command(format_command("view.focus", tid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("track_rename")
+        def _on_track_rename(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            if tr is not None:
+                self.run_command(format_command("node.rename", tr.id, str(ev.get("value", "")).strip()), ctx=ctx)
+
+        @nb.on_click("btn_new_track")
+        def _on_new_track(ctx: Any) -> None:
+            n = len(self._tracks()) + 1
+            res = self.run_command(format_command("track.create", name=f"Arrangement {n}", bars=8), ctx=ctx)
+            if res.ok and res.data.get("node"):
+                self.run_command(format_command("view.focus", str(res.data["node"]["id"]), open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_add_lane")
+        def _on_tr_add_lane(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and tr.is_editable:
+                n = len(tr.payload.get("lanes") or []) + 1
+                self.run_command(format_command("track.add_lane", tr.id, label=f"Lane {n}", channel="piano"), ctx=ctx)
+
+        @nb.on_change("tr_lane_label_in")
+        def _on_tr_lane_label(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            lid = self._tr_selected_lane_id
+            val = str(ev.get("value", "")).strip()
+            if tr is not None and tr.is_editable and lid and val:
+                self.run_command(format_command("track.update_lane", tr.id, lane_id=lid, label=val), ctx=ctx)
+
+        @nb.on_change("tr_lane_ch_in")
+        def _on_tr_lane_ch(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            lid = self._tr_selected_lane_id
+            val = str(ev.get("value", "")).strip()
+            if tr is not None and tr.is_editable and lid and val:
+                self.run_command(format_command("track.update_lane", tr.id, lane_id=lid, channel=val), ctx=ctx)
+
+        @nb.on_click("btn_tr_lane_up")
+        def _on_tr_lane_up(ctx: Any) -> None:
+            tr = self._active_track()
+            lid = self._tr_selected_lane_id
+            if tr is not None and tr.is_editable and lid:
+                self.run_command(format_command("track.move_lane", tr.id, lane_id=lid, dir="up"), ctx=ctx, toast=False)
+
+        @nb.on_change("tr_marker_label_in")
+        def _on_tr_marker_label(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            mb = self._tr_selected_marker_beat
+            val = str(ev.get("value", "")).strip()
+            if tr is None or not tr.is_editable or mb is None or not val:
+                return
+            cur_mk = next((m for m in (tr.payload.get("markers") or ()) if abs(float(m.get("beat", -999)) - mb) <= 0.05), None)
+            col = str(cur_mk.get("color") or "").strip() if cur_mk else ""
+            self.run_command(
+                format_command("track.add_marker", tr.id, beat=round(mb, 4), label=val, color=col or None),
+                ctx=ctx,
+            )
+
+        @nb.on_change("tr_marker_color_sel")
+        def _on_tr_marker_color(ctx: Any) -> None:
+            tr = self._active_track()
+            mb = self._tr_selected_marker_beat
+            col = str(ctx.value("tr_marker_color_sel") or "").strip()
+            if tr is None or not tr.is_editable or mb is None or not col:
+                return
+            cur_mk = next((m for m in (tr.payload.get("markers") or ()) if abs(float(m.get("beat", -999)) - mb) <= 0.05), None)
+            if cur_mk is None:
+                return
+            self.run_command(
+                format_command("track.add_marker", tr.id, beat=round(mb, 4), label=str(cur_mk.get("label", "Section")), color=col),
+                ctx=ctx,
+                toast=False,
+            )
+
+        @nb.on_click("btn_tr_marker_del")
+        def _on_tr_marker_del(ctx: Any) -> None:
+            tr = self._active_track()
+            mb = self._tr_selected_marker_beat
+            if tr is not None and tr.is_editable and mb is not None:
+                self.run_command(format_command("track.remove_marker", tr.id, beat=round(mb, 4)), ctx=ctx)
+                self._tr_selected_marker_beat = None
+
+        @nb.on_click("btn_tr_marker_done")
+        def _on_tr_marker_done(ctx: Any) -> None:
+            self._tr_selected_marker_beat = None
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_tr_marker_loop")
+        def _on_tr_marker_loop(ctx: Any) -> None:
+            tr = self._active_track()
+            mb = self._tr_selected_marker_beat
+            if tr is None or mb is None:
+                return
+            markers = sorted(list(tr.payload.get("markers") or ()), key=lambda m: float(m.get("beat", 0.0)))
+            next_b = self._tr_total_beats(tr)
+            for mk in markers:
+                kb = float(mk.get("beat", 0.0))
+                if kb > mb + 0.05:
+                    next_b = kb
+                    break
+            if next_b > mb + 0.25:
+                self.run_command(format_command("view.loop", round(mb, 4), round(next_b, 4)), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_loop_toggle")
+        def _on_tr_loop_toggle(ctx: Any) -> None:
+            self.run_command("view.loop toggle", ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_loop_clear")
+        def _on_tr_loop_clear(ctx: Any) -> None:
+            self.run_command("view.loop off", ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_lane_down")
+        def _on_tr_lane_down(ctx: Any) -> None:
+            tr = self._active_track()
+            lid = self._tr_selected_lane_id
+            if tr is not None and tr.is_editable and lid:
+                self.run_command(format_command("track.move_lane", tr.id, lane_id=lid, dir="down"), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_lane_del")
+        def _on_tr_lane_del(ctx: Any) -> None:
+            tr = self._active_track()
+            lid = self._tr_selected_lane_id
+            if tr is not None and tr.is_editable and lid:
+                res = self.run_command(format_command("track.delete_lane", tr.id, lane_id=lid, reassign=True), ctx=ctx)
+                if res.ok and res.data.get("fallback_lane_id"):
+                    self._tr_selected_lane_id = str(res.data["fallback_lane_id"])
+
+        @nb.on_change("tr_auto_preset_sel")
+        def _on_tr_auto_preset_sel(ctx: Any) -> None:
+            val = str(ctx.value("tr_auto_preset_sel")).strip().lower()
+            if val in AUTOMATION_PRESETS:
+                self._tr_auto_preset = val
+
+        @nb.on_click("btn_tr_add_auto")
+        def _on_tr_add_auto(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not tr.is_editable:
+                return
+            lanes = list(tr.payload.get("lanes") or [])
+            lane_obj = next((ln for ln in lanes if ln.get("lane_id") == self._tr_selected_lane_id), None)
+            if lane_obj is None and lanes:
+                lane_obj = lanes[-1]
+            ch = str(lane_obj.get("default_channel", "master")) if lane_obj else "master"
+            lid = str(lane_obj.get("lane_id", "lane_auto")) if lane_obj else "lane_auto"
+            pkey = self._tr_auto_preset if self._tr_auto_preset in AUTOMATION_PRESETS else "fade_in"
+            param = str(AUTOMATION_PRESETS[pkey]["param"])
+            # Find first non-overlapping 4-beat slot for `(ch, param)`
+            next_b = 0.0
+            for au in tr.payload.get("automations") or ():
+                if au.get("channel") == ch and au.get("param") == param:
+                    next_b = max(next_b, float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)))
+            res = self.run_command(
+                format_command("track.add_auto_preset", tr.id, preset=pkey, lane=lid, beat=next_b, dur=4, channel=ch),
+                ctx=ctx,
+            )
+            if res.ok and res.data.get("auto_id"):
+                self._tr_selected_auto_id = str(res.data["auto_id"])
+                self._tr_selected_clip_id = None
+
+        @nb.on_click("btn_tr_edit_curve")
+        def _on_tr_edit_curve(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not self._tr_selected_auto_id:
+                return
+            au = next((a for a in (tr.payload.get("automations") or ()) if a.get("auto_id") == self._tr_selected_auto_id), None)
+            if au and au.get("curve_node_id") and str(au["curve_node_id"]) in self.controller.graph:
+                self._curve_selected_pt = 0
+                self.run_command(format_command("view.focus", str(au["curve_node_id"]), open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_copy")
+        def _on_tr_copy(ctx: Any) -> None:
+            self._track_copy_selected(ctx)
+
+        @nb.on_click("btn_tr_paste")
+        def _on_tr_paste(ctx: Any) -> None:
+            self._track_paste_clipboard(ctx)
+
+        @nb.on_click("btn_tr_dup")
+        def _on_tr_dup(ctx: Any) -> None:
+            self._track_duplicate_selected(ctx)
+
+        # --- Interactive GPU `curve` Kind Editor Handlers (`SPEC-028`) ---
+
+        @nb.on_change("curve_rename")
+        def _on_curve_rename(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            focal = self._focal_node()
+            val = str(ev.get("value", "")).strip()
+            if focal is not None and focal.kind == "curve" and val:
+                self.run_command(format_command("node.rename", focal.id, val), ctx=ctx)
+
+        def _make_cv_preset(pk: str) -> Any:
+            def _h(ctx: Any) -> None:
+                focal = self._focal_node()
+                if focal is not None and focal.kind == "curve" and focal.is_editable:
+                    self._curve_selected_pt = 0
+                    self.run_command(format_command("curve.apply_preset", focal.id, preset=pk), ctx=ctx)
+            return _h
+
+        for _cpk in AUTOMATION_PRESETS:
+            nb.on_click(f"btn_cv_pre_{_cpk}")(_make_cv_preset(_cpk))
+
+        @nb.on_click("btn_cv_tog_interp")
+        def _on_cv_tog_interp(ctx: Any) -> None:
+            focal = self._focal_node()
+            if focal is not None and focal.kind == "curve" and focal.is_editable and self._curve_selected_pt is not None:
+                self.run_command(format_command("curve.toggle_interp", focal.id, idx=self._curve_selected_pt), ctx=ctx)
+
+        @nb.on_click("btn_cv_del_pt")
+        def _on_cv_del_pt(ctx: Any) -> None:
+            focal = self._focal_node()
+            if focal is not None and focal.kind == "curve" and focal.is_editable and self._curve_selected_pt is not None:
+                idx = self._curve_selected_pt
+                res = self.run_command(format_command("curve.delete_point", focal.id, idx=idx), ctx=ctx)
+                if res.ok:
+                    pts = focal.payload.get("points") or []
+                    self._curve_selected_pt = max(0, min(idx - 1, len(pts) - 2)) if len(pts) > 1 else None
+
+        @nb.on_click("btn_cv_back_track")
+        def _on_cv_back_track(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None:
+                self.run_command(format_command("view.focus", tr.id, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_render")
+        def _on_tr_render(ctx: Any) -> None:
+            tr = self._active_track()
+            bd = self._active_mix_board()
+            if tr is not None:
+                self.run_command(
+                    format_command("track.render", tr.id, mixer=bd.id if bd else None, **{"async": True}),
+                    ctx=ctx,
+                )
+
+        @nb.on_click("btn_tr_zoom_out")
+        def _on_tr_zoom_out(_ctx: Any) -> None:
+            self.tr_px_per_beat = max(TR_ZOOM_MIN, round(self.tr_px_per_beat * 0.8))
+            self._set_tr_left_beat(self.tr_left_beat)
+
+        @nb.on_click("btn_tr_zoom_in")
+        def _on_tr_zoom_in(_ctx: Any) -> None:
+            self.tr_px_per_beat = min(TR_ZOOM_MAX, round(self.tr_px_per_beat * 1.25))
+            self._set_tr_left_beat(self.tr_left_beat)
+
+        @nb.on_click("btn_tr_bars_dec")
+        def _on_tr_bars_dec(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and tr.is_editable:
+                cur = int(round(float(tr.payload.get("length_bars", 8))))
+                self.run_command(format_command("track.set_bars", tr.id, max(1, cur - 4)), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_bars_inc")
+        def _on_tr_bars_inc(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and tr.is_editable:
+                cur = int(round(float(tr.payload.get("length_bars", 8))))
+                self.run_command(format_command("track.set_bars", tr.id, min(128, cur + 4)), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_pr_bars_dec")
+        def _on_pr_bars_dec(ctx: Any) -> None:
+            p = self._active_phrase()
+            if p is not None and p.is_editable:
+                cur = int(round(float(p.payload.get("length_bars", 4))))
+                self.run_command(format_command("phrase.set_bars", p.id, max(1, cur - 1)), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_pr_bars_inc")
+        def _on_pr_bars_inc(ctx: Any) -> None:
+            p = self._active_phrase()
+            if p is not None and p.is_editable:
+                cur = int(round(float(p.payload.get("length_bars", 4))))
+                self.run_command(format_command("phrase.set_bars", p.id, min(64, cur + 1)), ctx=ctx, toast=False)
+
+        @nb.on_change("phrase_meter_sel")
+        def _on_phrase_meter_sel(ctx: Any) -> None:
+            p = self._active_phrase()
+            ts = str(ctx.value("phrase_meter_sel")).strip()
+            if p is not None and p.is_editable and ts and ts != self._phrase_time_sig(p):
+                self.run_command(format_command("phrase.set_meter", p.id, ts), ctx=ctx)
+
+        @nb.on_change("pr_mask_sel")
+        def _on_pr_mask_sel(ctx: Any) -> None:
+            p = self._active_phrase()
+            raw = str(ctx.value("pr_mask_sel")).strip()
+            if p is not None:
+                self.run_command(format_command("phrase.set_mask", p.id, raw or "off"), ctx=ctx, toast=False)
+            else:
+                self.run_command(format_command("view.mask", raw or "off"), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_pr_mask_enforce")
+        def _on_pr_mask_enforce(ctx: Any) -> None:
+            p = self._active_phrase()
+            if p is not None:
+                cur_enf = self._active_mask_enforced(p)
+                self.run_command(format_command("phrase.set_mask", p.id, enforce=not cur_enf), ctx=ctx, toast=False)
+            else:
+                self.run_command(format_command("view.mask", enforce=not self.pr_mask_enforce), ctx=ctx, toast=False)
+
+        @nb.on_change("track_meter_sel")
+        def _on_track_meter_sel(ctx: Any) -> None:
+            tr = self._active_track()
+            ts = str(ctx.value("track_meter_sel")).strip()
+            if tr is not None and tr.is_editable and ts and ts != str(tr.payload.get("time_sig") or "4/4"):
+                self.run_command(format_command("track.set_meter", tr.id, ts), ctx=ctx)
+
+        @nb.on_change("tr_meter_bar_in")
+        def _on_tr_meter_bar_in(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._tr_meter_bar_str = str(ev.get("value", "5")).strip()
+
+        @nb.on_change("tr_meter_change_sel")
+        def _on_tr_meter_change_sel(ctx: Any) -> None:
+            self._tr_meter_change_ts = str(ctx.value("tr_meter_change_sel")).strip() or "3/4"
+
+        @nb.on_click("btn_tr_add_meter")
+        def _on_tr_add_meter(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not tr.is_editable:
+                return
+            try:
+                bar_no = int(self._tr_meter_bar_str)
+            except ValueError:
+                ctx.toast("Bar must be an integer >= 1")
+                return
+            self.run_command(format_command("track.set_meter", tr.id, self._tr_meter_change_ts, bar=bar_no), ctx=ctx)
+
+        @nb.on_click("btn_tr_rm_meter")
+        def _on_tr_rm_meter(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not tr.is_editable:
+                return
+            try:
+                bar_no = int(self._tr_meter_bar_str)
+            except ValueError:
+                ctx.toast("Bar must be an integer >= 2")
+                return
+            self.run_command(format_command("track.remove_meter", tr.id, bar=bar_no), ctx=ctx)
+
+        @nb.on_click("btn_pr_oct_down")
+        def _on_pr_oct_down(ctx: Any) -> None:
+            self._transpose_active_phrase_notes(ctx, -12)
+
+        @nb.on_click("btn_pr_oct_up")
+        def _on_pr_oct_up(ctx: Any) -> None:
+            self._transpose_active_phrase_notes(ctx, +12)
+
+        # --- Composable Note Shell ("Nuottikuori") Handlers (`SPEC-026`) ---
+
+        def _make_shell_toggle(sh_type: str) -> Any:
+            def _h(ctx: Any) -> None:
+                phrase = self._active_phrase()
+                if phrase is None or not phrase.is_editable or not self.selected_note_indices:
+                    return
+                idxs = sorted(i for i in self.selected_note_indices if 0 <= i < len(phrase.payload.get("notes") or []))
+                if not idxs:
+                    return
+                self._active_shell_type = sh_type
+                idx_s = ",".join(str(i) for i in idxs)
+                self.run_command(format_command("note.toggle_shell", phrase.id, idx=idx_s, type=sh_type), ctx=ctx)
+            return _h
+
+        for _st in VALID_NOTE_SHELL_TYPES:
+            nb.on_click(f"btn_shell_{_st}")(_make_shell_toggle(_st))
+
+        @nb.on_click("btn_shell_clear")
+        def _on_shell_clear(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None or not phrase.is_editable or not self.selected_note_indices:
+                return
+            idxs = sorted(i for i in self.selected_note_indices if 0 <= i < len(phrase.payload.get("notes") or []))
+            if not idxs:
+                return
+            self.run_command(
+                format_command("note.clear_shells", phrase.id, idx=",".join(str(i) for i in idxs)),
+                ctx=ctx,
+            )
+
+        def _shell_param_step(ctx: Any, slot_idx: int, direction: int) -> None:
+            phrase = self._active_phrase()
+            if phrase is None or not phrase.is_editable or not self.selected_note_indices:
+                return
+            notes = list(phrase.payload.get("notes") or [])
+            idxs = sorted(i for i in self.selected_note_indices if 0 <= i < len(notes))
+            if not idxs:
+                return
+            nt0 = notes[idxs[0]]
+            worn = list(nt0.get("shells") or [])
+            if not worn:
+                return
+            st = self._active_shell_type
+            sh = find_note_shell(worn, st)
+            if sh is None:
+                sh = dict(worn[0])
+                st = str(sh["type"])
+                self._active_shell_type = st
+            param_defs: dict[str, list[tuple[str, float, float, float]]] = {
+                "slide": [("in_st", 1.0, -12.0, 12.0), ("out_st", 1.0, -12.0, 12.0)],
+                "vibrato": [("depth_cents", 8.0, 5.0, 150.0), ("rate_hz", 0.5, 2.0, 12.0)],
+                "grace": [("in_st", 1.0, -7.0, 7.0), ("in_beats", 0.04, 0.04, 0.25)],
+                "fall": [("out_st", 1.0, -12.0, -1.0), ("out_beats", 0.1, 0.1, 1.0)],
+                "tremolo": [("depth", 0.1, 0.05, 0.95), ("rate_hz", 1.0, 3.0, 20.0)],
+                "volume": [("gain_db", 1.5, -18.0, 12.0)],
+                "swell": [("peak_pos", 0.1, 0.15, 0.9), ("min_gain", 0.1, 0.05, 0.9)],
+                "accent": [("boost", 0.1, 1.05, 1.8), ("decay_frac", 0.1, 0.1, 0.8)],
+                "staccato": [("gate", 0.1, 0.15, 0.85)],
+                "sustain": [("extra_beats", 0.5, 0.25, 4.0)],
+            }
+            pdefs = param_defs.get(st) or []
+            if slot_idx >= len(pdefs):
+                return
+            pkey, step, lo, hi = pdefs[slot_idx]
+            cur_v = float(sh.get(pkey, NOTE_SHELL_SPECS[st]["defaults"][pkey]))
+            nxt_v = round(max(lo, min(hi, cur_v + direction * step)), 3)
+            idx_s = ",".join(str(i) for i in idxs)
+            if st == "slide":
+                self.run_command(format_command("note.set_slide", phrase.id, idx=idx_s, **{pkey: nxt_v}), ctx=ctx, toast=False)
+            else:
+                self.run_command(format_command("note.set_shell", phrase.id, idx=idx_s, type=st, **{pkey: nxt_v}), ctx=ctx, toast=False)
+
+        def _make_shell_param_handler(slot_idx: int, direction: int) -> Any:
+            def _h(ctx: Any) -> None:
+                _shell_param_step(ctx, slot_idx, direction)
+            return _h
+
+        for _pi in range(2):
+            nb.on_click(f"btn_sh_p{_pi}_dec")(_make_shell_param_handler(_pi, -1))
+            nb.on_click(f"btn_sh_p{_pi}_inc")(_make_shell_param_handler(_pi, +1))
+
+        # --- Mixer Console & Bottom FX Rack Handlers (`SPEC-017` + `SPEC-018`) ---
+
+        @nb.on_change("mix_board_sel")
+        def _on_mix_board_sel(ctx: Any) -> None:
+            bid = str(ctx.value("mix_board_sel"))
+            if bid in self.controller.graph:
+                self.run_command(format_command("view.focus", bid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_mix_add_ch")
+        def _on_mix_add_ch(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            if bd is not None and bd.is_editable:
+                n = len(bd.payload.get("channel_ids") or []) + 1
+                res = self.run_command(format_command("mixer.create_channel", bd.id, name=f"Channel {n}"), ctx=ctx)
+                if res.ok and res.data.get("node"):
+                    self.selected_mixer_channel_id = str(res.data["node"]["id"])
+
+        @nb.on_click("btn_mix_bounce")
+        def _on_mix_bounce(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            if bd is not None:
+                self.run_command(format_command("mixer.bounce", bd.id), ctx=ctx)
+
+        @nb.on_click("btn_export_master")
+        def _on_export_master(ctx: Any) -> None:
+            tr = self._active_track()
+            bd = self._active_mix_board()
+            res = self.run_command(
+                format_command("export.master", track=tr.id if tr else None, mixer=bd.id if bd else None),
+                ctx=ctx,
+            )
+            if res.ok:
+                self._last_export_summary = res.summary
+
+        for _mi in range(8):
+            def _make_mute_h(slot_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    if 0 <= slot_idx < len(self._mixer_channel_slots):
+                        self.run_command(format_command("mixer.toggle_mute", self._mixer_channel_slots[slot_idx]), ctx=ctx, toast=False)
+                return _h
+
+            def _make_solo_h(slot_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    if 0 <= slot_idx < len(self._mixer_channel_slots):
+                        self.run_command(format_command("mixer.toggle_solo", self._mixer_channel_slots[slot_idx]), ctx=ctx, toast=False)
+                return _h
+
+            nb.on_click(f"btn_mix_mute_{_mi}")(_make_mute_h(_mi))
+            nb.on_click(f"btn_mix_solo_{_mi}")(_make_solo_h(_mi))
+
+        @nb.on_change("fx_preset_sel")
+        def _on_fx_preset_sel(ctx: Any) -> None:
+            fid = self._fx_active_chain_id
+            preset = str(ctx.value("fx_preset_sel")).strip()
+            if fid and fid in self.controller.graph and preset in FX_ROLE_PRESETS:
+                self.run_command(format_command("fx.apply_preset", fid, preset), ctx=ctx)
+
+        @nb.on_change("fx_add_sel")
+        def _on_fx_add_sel(ctx: Any) -> None:
+            self._fx_add_type = str(ctx.value("fx_add_sel")).strip().lower()
+
+        @nb.on_click("btn_fx_add")
+        def _on_fx_add(ctx: Any) -> None:
+            fid = self._fx_active_chain_id
+            if fid and fid in self.controller.graph:
+                self.run_command(format_command("fx.add_module", fid, type=self._fx_add_type or "room"), ctx=ctx)
+
+        # --- Selected Channel Inspector Handlers (`SPEC-019`) ---
+
+        def _selected_mix_owner() -> Node | None:
+            bd = self._active_mix_board()
+            if self.selected_mixer_channel_id == "__master__":
+                return bd
+            if self.selected_mixer_channel_id and self.selected_mixer_channel_id in self.controller.graph:
+                return self.controller.graph.get(self.selected_mixer_channel_id)
+            return bd
+
+        @nb.on_click("btn_mix_strip_prev")
+        def _on_mix_strip_prev(_ctx: Any) -> None:
+            self._mixer_strip_scroll = max(0, self._mixer_strip_scroll - 1)
+
+        @nb.on_click("btn_mix_strip_next")
+        def _on_mix_strip_next(_ctx: Any) -> None:
+            self._mixer_strip_scroll += 1
+
+        @nb.on_change("mix_ch_name")
+        def _on_mix_ch_name(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            owner = _selected_mix_owner()
+            if owner is not None:
+                self.run_command(format_command("node.rename", owner.id, str(ev.get("value", "")).strip()), ctx=ctx)
+
+        @nb.on_change("mix_ch_key")
+        def _on_mix_ch_key(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            owner = _selected_mix_owner()
+            if owner is not None and owner.kind == "mix_channel":
+                self.run_command(format_command("mixer.set_channel_key", owner.id, str(ev.get("value", "")).strip()), ctx=ctx)
+
+        @nb.on_click("btn_mix_del_ch")
+        def _on_mix_del_ch(ctx: Any) -> None:
+            owner = _selected_mix_owner()
+            if owner is not None and owner.kind == "mix_channel":
+                self.selected_mixer_channel_id = None
+                self.run_command(format_command("mixer.delete_channel", owner.id), ctx=ctx)
+
+        @nb.on_click("btn_mix_ch_left")
+        def _on_mix_ch_left(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            owner = _selected_mix_owner()
+            if bd is not None and owner is not None and owner.kind == "mix_channel":
+                res = self.run_command(format_command("mixer.move_channel", bd.id, owner.id, dir="left"), ctx=ctx, toast=False)
+                if res.ok and "index" in res.data:
+                    idx = int(res.data["index"])
+                    if idx < self._mixer_strip_scroll:
+                        self._mixer_strip_scroll = idx
+
+        @nb.on_click("btn_mix_ch_right")
+        def _on_mix_ch_right(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            owner = _selected_mix_owner()
+            if bd is not None and owner is not None and owner.kind == "mix_channel":
+                res = self.run_command(format_command("mixer.move_channel", bd.id, owner.id, dir="right"), ctx=ctx, toast=False)
+                if res.ok and "index" in res.data:
+                    idx = int(res.data["index"])
+                    if idx >= self._mixer_strip_scroll + max(1, len(self._mixer_channel_slots)):
+                        self._mixer_strip_scroll = max(0, idx - max(1, len(self._mixer_channel_slots)) + 1)
+
+        @nb.on_change("mix_ch_gain_in")
+        def _on_mix_ch_gain_in(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            owner = _selected_mix_owner()
+            if owner is not None:
+                try:
+                    val = float(str(ev.get("value", "0")).strip())
+                    self.run_command(format_command("mixer.set_gain", owner.id, val), ctx=ctx, toast=False)
+                except ValueError:
+                    ctx.toast("Gain must be a number in dB")
+
+        @nb.on_click("btn_mix_gain_zero")
+        def _on_mix_gain_zero(ctx: Any) -> None:
+            owner = _selected_mix_owner()
+            if owner is not None:
+                self.run_command(format_command("mixer.set_gain", owner.id, 0.0), ctx=ctx, toast=False)
+
+        @nb.on_change("mix_ch_pan_in")
+        def _on_mix_ch_pan_in(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            owner = _selected_mix_owner()
+            if owner is not None and owner.kind == "mix_channel":
+                try:
+                    val = float(str(ev.get("value", "0")).strip())
+                    self.run_command(format_command("mixer.set_pan", owner.id, val), ctx=ctx, toast=False)
+                except ValueError:
+                    ctx.toast("Pan must be in [-1, 1]")
+
+        @nb.on_click("btn_mix_pan_center")
+        def _on_mix_pan_center(ctx: Any) -> None:
+            owner = _selected_mix_owner()
+            if owner is not None and owner.kind == "mix_channel":
+                self.run_command(format_command("mixer.set_pan", owner.id, 0.0), ctx=ctx, toast=False)
+
+        @nb.on_change("mix_master_lufs_in")
+        def _on_mix_master_lufs_in(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            bd = self._active_mix_board()
+            if bd is not None:
+                try:
+                    val = float(str(ev.get("value", "-14")).strip())
+                    self.run_command(format_command("mixer.set_lufs", bd.id, val), ctx=ctx)
+                except ValueError:
+                    ctx.toast("LUFS must be in [-24, -6]")
+
+        @nb.on_click("btn_mix_lufs_dec")
+        def _on_mix_lufs_dec(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            if bd is not None:
+                cur = self._resolve_decimal_param(bd, "target_lufs_node_id", "target_lufs", -14.0)
+                self.run_command(format_command("mixer.set_lufs", bd.id, max(-24.0, round(cur - 1.0, 1))), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_mix_lufs_inc")
+        def _on_mix_lufs_inc(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            if bd is not None:
+                cur = self._resolve_decimal_param(bd, "target_lufs_node_id", "target_lufs", -14.0)
+                self.run_command(format_command("mixer.set_lufs", bd.id, min(-6.0, round(cur + 1.0, 1))), ctx=ctx, toast=False)
+
+        @nb.on_change("mix_send_target_sel")
+        def _on_mix_send_target_sel(ctx: Any) -> None:
+            self._mix_send_target_id = str(ctx.value("mix_send_target_sel")).strip()
+
+        @nb.on_click("btn_mix_add_send")
+        def _on_mix_add_send(ctx: Any) -> None:
+            owner = _selected_mix_owner()
+            if owner is not None and owner.kind == "mix_channel" and self._mix_send_target_id:
+                self.run_command(format_command("mixer.add_send", owner.id, target=self._mix_send_target_id, level=0.2), ctx=ctx)
+
+        for _si in range(3):
+            def _make_send_pre(s_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    if 0 <= s_idx < len(self._mix_insp_sends):
+                        ch_id, sid = self._mix_insp_sends[s_idx]
+                        self.run_command(format_command("mixer.toggle_send_pre", ch_id, send_id=sid), ctx=ctx, toast=False)
+                return _h
+
+            def _make_send_rm(s_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    if 0 <= s_idx < len(self._mix_insp_sends):
+                        ch_id, sid = self._mix_insp_sends[s_idx]
+                        self.run_command(format_command("mixer.remove_send", ch_id, send_id=sid), ctx=ctx)
+                return _h
+
+            nb.on_click(f"btn_send_pre_{_si}")(_make_send_pre(_si))
+            nb.on_click(f"btn_send_rm_{_si}")(_make_send_rm(_si))
+
+        @nb.on_click("btn_fx_scroll_left")
+        def _on_fx_scroll_left(ctx: Any) -> None:
+            self._fx_rack_scroll = max(0, self._fx_rack_scroll - 1)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_fx_scroll_right")
+        def _on_fx_scroll_right(ctx: Any) -> None:
+            self._fx_rack_scroll += 1
+            self._render_studio(ctx)
+
+        for _fi in range(12):
+            def _make_fx_tog(mod_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if fid and fid in self.controller.graph:
+                        self.run_command(format_command("fx.toggle_module", fid, idx=mod_idx), ctx=ctx, toast=False)
+                return _h
+
+            def _make_fx_rm(mod_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if fid and fid in self.controller.graph:
+                        self.run_command(format_command("fx.remove_module", fid, idx=mod_idx), ctx=ctx)
+                return _h
+
+            def _make_fx_mv(mod_idx: int, direction: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if fid and fid in self.controller.graph:
+                        self.run_command(format_command("fx.move_module", fid, idx=mod_idx, dir=direction), ctx=ctx, toast=False)
+                return _h
+
+            def _make_fx_sc(mod_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if not fid or fid not in self.controller.graph:
+                        return
+                    g = self.controller.graph
+                    fn = g.get(fid)
+                    mods = fn.payload.get("modules") or []
+                    if not (0 <= mod_idx < len(mods)):
+                        return
+                    owner = _selected_mix_owner()
+                    cur_sc = str(mods[mod_idx].get("sidechain_node_id") or "")
+                    cands = ["none"] + [ch.id for ch in g.nodes(kind="mix_channel") if owner is None or ch.id != owner.id]
+                    nxt = cands[(cands.index(cur_sc) + 1) % len(cands)] if cur_sc in cands else (cands[1] if len(cands) > 1 else "none")
+                    self.run_command(format_command("fx.set_sidechain", fid, idx=mod_idx, source=nxt), ctx=ctx)
+                return _h
+
+            nb.on_click(f"btn_fx_tog_{_fi}")(_make_fx_tog(_fi))
+            nb.on_click(f"btn_fx_rm_{_fi}")(_make_fx_rm(_fi))
+            nb.on_click(f"btn_fx_left_{_fi}")(_make_fx_mv(_fi, -1))
+            nb.on_click(f"btn_fx_right_{_fi}")(_make_fx_mv(_fi, +1))
+            nb.on_click(f"btn_fx_sc_{_fi}")(_make_fx_sc(_fi))
+
+            def _make_fx_wasm_swap(mod_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    fid = self._fx_active_chain_id
+                    if not fid or fid not in self.controller.graph:
+                        return
+                    cid = str(ctx.value(f"fx_wasm_cart_{mod_idx}")).strip()
+                    if cid:
+                        self.run_command(
+                            format_command("fx.set_param", fid, idx=mod_idx, key="cartridge_id", value=cid),
+                            ctx=ctx,
+                        )
+                return _h
+
+            nb.on_change(f"fx_wasm_cart_{_fi}")(_make_fx_wasm_swap(_fi))
+
+            for _pi in range(4):
+                def _make_fx_step(mod_idx: int, param_idx: int, direction: int) -> Any:
+                    def _h(ctx: Any) -> None:
+                        fid = self._fx_active_chain_id
+                        if not fid or fid not in self.controller.graph:
+                            return
+                        fn = self.controller.graph.get(fid)
+                        mods = fn.payload.get("modules") or []
+                        if not (0 <= mod_idx < len(mods)):
+                            return
+                        m = mods[mod_idx]
+                        mtype = str(m.get("type", "")).lower()
+                        if mtype == "wasm_fx":
+                            cid = str(m.get("cartridge_id") or "")
+                            cart = next((c for c in self._get_wasm_fx_cartridges() if c.id == cid), None)
+                            if cart is None or not (0 <= param_idx < len(cart.knobs)):
+                                return
+                            k = cart.knobs[param_idx]
+                            knobs_d = m.get("knobs") if isinstance(m.get("knobs"), Mapping) else {}
+                            staged_k = (fid, mod_idx, f"knob.{k.id}")
+                            cur = float(self._fx_pending_edits.pop(staged_k, knobs_d.get(k.id, k.default)))
+                            nxt = k.clamp_value(round(cur + direction * k.step, 4))
+                            self.run_command(
+                                format_command("fx.set_param", fid, idx=mod_idx, key=f"knob.{k.id}", value=nxt),
+                                ctx=ctx,
+                                toast=False,
+                            )
+                            return
+                        specs = FX_MODULE_PARAMS.get(mtype) or []
+                        if not (0 <= param_idx < len(specs)):
+                            return
+                        pkey, _sl, _unit, step, lo, hi = specs[param_idx]
+                        cur = float(self._fx_pending_edits.pop((fid, mod_idx, pkey), m.get(pkey, 0.0)))
+                        nxt = max(lo, min(hi, round(cur + direction * step, 3)))
+                        self.run_command(format_command("fx.set_param", fid, idx=mod_idx, key=pkey, value=nxt), ctx=ctx, toast=False)
+                    return _h
+
+                nb.on_click(f"btn_fx_dec_{_fi}_{_pi}")(_make_fx_step(_fi, _pi, -1))
+                nb.on_click(f"btn_fx_inc_{_fi}_{_pi}")(_make_fx_step(_fi, _pi, +1))
+
+        @nb.on_event("file_drop")
+        def _on_file_drop(ctx: Any, ev: dict[str, Any]) -> None:
+            paths = ev.get("paths") or []
+            if not paths:
+                return
+            first_path = str(paths[0])
+            if first_path.lower().endswith(".sswasmfx.zip"):
+                self._wasm_fx_cart_cache = None
+                self.run_command(format_command("wasm_fx.import", first_path), ctx=ctx)
+                return
+            focal = self._focal_node()
+            target_voice = focal if (focal is not None and focal.kind == "voice") else self._active_voice()
+            if first_path.lower().endswith((".sswasm.zip", ".zip")):
+                v_arg = target_voice.id if (target_voice is not None and target_voice.is_editable) else None
+                self._wasm_cart_cache = None
+                self.run_command(format_command("wasm.import", first_path, voice=v_arg), ctx=ctx)
+                return
+            if target_voice is not None and target_voice.is_editable:
+                self._voice_ref_buf = first_path
+                self._voice_ref_node_id = target_voice.id
+                self.run_command(format_command("voice.update", target_voice.id, ref=first_path), ctx=ctx)
+
+        # --- Canvas Actions & Inspector ---
+
+        @nb.on_change("chk_show_hidden")
+        def _on_toggle_hidden(ctx: Any) -> None:
+            self.run_command(format_command("view.toggle_hidden", bool(ctx.value("chk_show_hidden"))), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_refresh_stale")
+        def _on_refresh_stale(ctx: Any) -> None:
+            self.run_command("graph.refresh_stale active_only=true async=true", ctx=ctx)
+
+        @nb.on_click("btn_prune_unused")
+        def _on_prune_unused(ctx: Any) -> None:
+            self.run_command("graph.prune_unused", ctx=ctx)
+
+        @nb.on_click("btn_insp_open_editor")
+        def _on_insp_open_editor(ctx: Any) -> None:
+            nid = self.selected_entity_id
+            if nid and nid in self.controller.graph:
+                self.run_command(format_command("view.focus", nid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_insp_ctx_menu")
+        def _on_insp_ctx_menu(_ctx: Any) -> None:
+            nid = self.selected_entity_id
+            if nid and nid in self.controller.graph:
+                vw, _vh = self._logical_viewport()
+                self.open_context_menu(nid, vw - 630.0, 140.0)
+
+        @nb.on_click("btn_insp_thaw")
+        def _on_insp_thaw(ctx: Any) -> None:
+            nid = self.selected_entity_id
+            if nid and nid in self.controller.graph:
+                self.run_command(format_command("node.thaw", nid, rebind_tags=True), ctx=ctx)
+
+        @nb.on_click("btn_insp_detach")
+        def _on_insp_detach(ctx: Any) -> None:
+            nid = self.selected_entity_id
+            if nid and nid in self.controller.graph:
+                self.run_command(format_command("node.detach", nid), ctx=ctx)
+
+        @nb.on_click("btn_insp_recompute")
+        def _on_insp_recompute(ctx: Any) -> None:
+            nid = self.selected_entity_id
+            if nid and nid in self.controller.graph:
+                self.run_command(format_command("node.recompute", nid, **{"async": True}), ctx=ctx)
+
+        @nb.on_click("btn_insp_delete")
+        def _on_insp_delete(ctx: Any) -> None:
+            nid = self.selected_entity_id
+            if nid and nid in self.controller.graph:
+                self.run_command(format_command("node.delete", nid), ctx=ctx)
+
+        # Context menu inline Name field & Replace-with-Named controls
+        @nb.on_change("ctx_rename_input")
+        def _on_ctx_rename_change(ctx: Any, ev: dict[str, Any]) -> None:
+            self._ctx_rename_val = str(ev.get("value", ""))
+            if ev.get("submitted") and self._context_menu:
+                nid = str(self._context_menu["node_id"])
+                self._context_menu = None
+                self.run_command(format_command("node.rename", nid, self._ctx_rename_val.strip()), ctx=ctx)
+
+        @nb.on_click("btn_ctx_rename_save")
+        def _on_ctx_rename_save(ctx: Any) -> None:
+            if self._context_menu:
+                nid = str(self._context_menu["node_id"])
+                self._context_menu = None
+                self.run_command(format_command("node.rename", nid, self._ctx_rename_val.strip()), ctx=ctx)
+
+        @nb.on_change("ctx_replace_sel")
+        def _on_ctx_replace_sel(ctx: Any) -> None:
+            self._ctx_replace_target = str(ctx.value("ctx_replace_sel"))
+
+        @nb.on_click("btn_ctx_replace_apply")
+        def _on_ctx_replace_apply(ctx: Any) -> None:
+            if self._context_menu and self._ctx_replace_target:
+                old_id = str(self._context_menu["node_id"])
+                new_id = self._ctx_replace_target
+                self._context_menu = None
+                self.run_command(format_command("node.replace", old_id, new_id), ctx=ctx)
+
+        # Register up to 16 universal NodeContextMenu action button handlers (`BUG-027`)
+        for _i in range(16):
+            def _make_ctx_handler(idx: int) -> Any:
+                def _handler(ctx: Any) -> None:
+                    menu = self._context_menu
+                    if not menu:
+                        return
+                    items = menu.get("items") or []
+                    self._context_menu = None
+                    if 0 <= idx < len(items):
+                        _lbl, cmd_line, _col = items[idx]
+                        self.run_command(cmd_line, ctx=ctx)
+                return _handler
+            nb.on_click(f"ctx_item_{_i}")(_make_ctx_handler(_i))
+
+        @nb.on_event("card_select")
+        def _on_card_select(_ctx: Any, ev: dict[str, Any]) -> None:
+            cid = ev.get("card_id")
+            if cid and str(cid) in self.controller.graph:
+                self._hook_node_selected(str(cid))
+

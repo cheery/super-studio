@@ -1,5 +1,7 @@
 # Spec 014: Native Gesso Studio UI & Gestate Zero-GIL Audio Pipeline (`WRK-017`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Active — Phase 0 (`~/gesso` `SPEC-020`), Phase 1 (`engine/live_audio.py`), & Phase 2 (`ui/gesso_app.py` `python3 -m ui --gesso` Topbar + Lens 1 + Lens 5) verified (`2026-12-21`); ready for Wayland dogfooding & Phase 3 (Lenses 2/3/4).
 > **Depends on:**
 > - Super Studio core & engine contracts: [specs/001-provenance-dag.md](001-provenance-dag.md), [specs/004-studio-ui-and-mixer-fx.md](004-studio-ui-and-mixer-fx.md), [specs/007-track-against-mixer.md](007-track-against-mixer.md), [specs/013-wasm-gesture-synth-cartridges.md](013-wasm-gesture-synth-cartridges.md)

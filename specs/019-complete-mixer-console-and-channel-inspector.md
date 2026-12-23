@@ -1,7 +1,7 @@
 # Spec 019: Complete Mixer Console & Selected Channel Inspector (`WRK-023`)
 
 - **Work Item:** `WRK-023`
-- **Status:** Verified
+- **Status:** Verified (shipped)
 - **Seams:** `ui/commands.py` ↔ `ui/gesso_app.py` ↔ `engine/mixer_dsp.py` ↔ `engine/live_audio.py`
 - **Invariants Preserved:** `core/` remains 100% pure Python (`G06-core-boundary`); every parameter change compiles to a `CommandBus` command with atomic Undo/Redo; live Gain/Pan/Mute/Solo changes push `< 10 ms` to Gestate `LiveAudioEngine`; Send additions enforce DAG acyclicity.
 

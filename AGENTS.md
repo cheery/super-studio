@@ -11,10 +11,10 @@
 - `JOURNAL.md` — Newest-first rolling handoff (`<= 10` entries, `< 40 KB`) + 3-question Kaizen.
 - `specs/` — Pre-code contracts for shared seams with worked `POS`/`NEG` examples.
 - `docs/gates.md` — Mechanical gates, advisory lamps, and declared blind spots.
-- `core/` — Pure stdlib Provenance DAG (`graph`, `kinds`, `procedural`, `notation`, `rhythm_grid`, `shells`).
-- `engine/` — Super-Instrument 2.0 (`SVS 2.0`, `Stem Synth v1`, `GestureController v1`, Gestate WASM Synth/FX, native C ALSA/PipeWire live audio, 1080p recorder, project bundler).
-- `ui/` — Native Vulkan Gesso desktop studio (`gesso_app.py`, `commands.py`, `server.py`, `notation_draw.py`, `phrase_lab_draw.py`) + legacy web UI (`static/`).
-- `tools/gate.py` — Sub-second fail-closed structural gate + advisory lamps (`.githooks/pre-commit`).
+- `core/` — Pure stdlib Provenance DAG (`graph`, `kinds`, `procedural`, `arrange`, `notation`, `rhythm_grid`, `shells`).
+- `engine/` — Super-Instrument 2.0 (`runner*`, `SVS 2.0`, `Stem Synth v1`, `GestureController v1`, Gestate WASM Synth/FX, native C ALSA/PipeWire live audio, 1080p recorder, bundler).
+- `ui/` — Native Vulkan Gesso desktop studio (`gesso_app.py` + `ui/gesso/`, `commands.py` + `ui/cmd/`, `server.py` + `http_server.py`, `notation_draw.py`, `phrase_lab_draw.py`) + legacy web UI (`static/`).
+- `tools/` — Sub-second fail-closed `gate.py` (`.githooks/pre-commit`), `bundle_project.py`, `record_youtube_demo.py`, and reproducible song scripts (`tools/songs/`).
 
 ## Commands
 

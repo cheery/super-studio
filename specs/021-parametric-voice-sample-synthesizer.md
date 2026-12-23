@@ -1,7 +1,7 @@
 # SPEC-021 — Parametric Voice Sample Synthesizer & Timbre Designer (`WRK-024`)
 
 - **Work item:** `WRK-024`
-- **Status:** Verified
+- **Status:** Verified (shipped)
 - **Depends on:** `specs/009-finnish-flow-matching-svs.md`, `specs/016-revolver-selection-and-kind-editors.md`, `specs/019-complete-mixer-console-and-channel-inspector.md`
 
 ## Problem & Scope

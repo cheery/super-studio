@@ -1,5 +1,7 @@
 # Spec 015: Command-Oriented Canvas-First DAG UI, Universal Node Context Menu & Mutable→Derived Replacement (`WRK-018`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Verified (`2026-12-21`).
 > **Depends on:** [specs/001-provenance-dag.md](001-provenance-dag.md), [specs/006-unified-nodes-clips-and-mixer.md](006-unified-nodes-clips-and-mixer.md), [specs/014-gesso-studio-ui-and-gestate-audio.md](014-gesso-studio-ui-and-gestate-audio.md), `~/gesso/specs/020-interactive-app-surface-and-headless-session.md`.
 

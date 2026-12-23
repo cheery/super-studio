@@ -1,5 +1,7 @@
 # SPEC-041 — Moldable Hierarchical Per-Phrase Rhythm Grid, Score Tuplets & Groove Tools (`WRK-046`)
 
+**Status:** Verified (shipped)
+
 > Shared-seam contract spanning `core/rhythm_grid.py`, `core/procedural.py`, `core/notation.py`, `ui/notation_draw.py`, `ui/commands.py`, and `ui/gesso_app.py`.
 
 ## Problem

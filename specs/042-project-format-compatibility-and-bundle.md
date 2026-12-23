@@ -1,5 +1,7 @@
 # SPEC-042: Project Format Compatibility, Schema Migration, Golden Fixtures & Self-Contained Project Bundle (`WRK-034`)
 
+**Status:** Verified (shipped)
+
 ## 1. Problem & Goal
 
 Super Studio already has 20+ real songs living in `studio.json` + `audio/` folders (`winter_album/*`, `boogie_woogie`, `kesy_kissa`, `kelkun_full`, `musiikki_elaa`, `kokeilu3_kaleidoskooppi`, `skies_symphonic`, `test`, `test2`). Auditing those real projects exposed four concrete longevity risks:

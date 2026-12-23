@@ -1,5 +1,5 @@
 # Spec 001: Provenance-First Extensible DAG (`core/`)
-- **Status:** approved (refined with founder feedback on 2026-12-19)
+- **Status:** Verified (shipped)
 
 ## Problem & Scope
 

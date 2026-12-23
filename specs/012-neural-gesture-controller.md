@@ -1,5 +1,7 @@
 # Spec 012: Neural Expressive Gesture Controller (`WRK-011`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Draft for approval (`2026-12-20`).
 > **Goal:** Distill real human musical phrasing (bow swells, delayed vibrato, portamento glides, blues micro-bends, breath pauses, spectral brightness bloom, rosin/breath noise, and onset micro-timing) into a **universal, synth-agnostic 6-channel 100 Hz continuous performance signal (`super-studio-gesture/v1`)** generated from rigid MIDI notes by a compact **`~6.4M` OT-CFM `GestureFlowModel`**.
 

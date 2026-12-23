@@ -1,5 +1,7 @@
 # Spec 033: Portable Gestate WASM Audio FX Cartridges (`WRK-037`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Spec ready (`2026-12-22`).
 > **Goal:** Enable Gestate physical-modeling DSP programs (`allpass`, `damped`, `resonate`, `slide`, `wrapFold`, `softClip`, SVFs) to compile into tiny, sandboxed, portable audio-in → audio-out `.wasm` effect cartridges (`super-studio-wasm-fx/v1`) that plug directly into Super Studio's `fx_chain` nodes, offline `engine/mixer_dsp.py` bounces, and live Mixer FX Rack with dynamic manifest-driven knobs.
 

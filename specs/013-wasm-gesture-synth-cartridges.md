@@ -1,5 +1,7 @@
 # Spec 013: Portable WASM Gesture-Controlled Synth Cartridges (`WRK-014`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Spec ready (`2026-12-20`).
 > **Goal:** Let any synthesizer compiled to WebAssembly — starting natively with **Gestate** (`gestate/audiowasm.py`) and open to Rust/C/Zig/Faust — run as a portable, safely shareable **`~15 KB` Super-Instrument Cartridge** inside Super Studio, driven by our Neural Expressive Gesture Controller (`super-studio-gesture/v1` and future `v2/v3` expressive extensions) both **offline (`WasmSynthEngine`, `< 50 ms`)** and **live in the browser (`AudioWorklet`, 0-latency)**!
 

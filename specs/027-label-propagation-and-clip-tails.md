@@ -1,5 +1,7 @@
 # SPEC-027: Derived Node & Track Clip Label Propagation + Track Clip Lead-In/Tail Markers (`WRK-031`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Active (`WRK-031`)
 > **Seams:** `core/graph.py` ↔ `ui/{commands,gesso_app}.py`
 

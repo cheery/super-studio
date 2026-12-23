@@ -1,5 +1,5 @@
 # Spec 003: Named DAG Tags, Pluggable `AudioEngine` Protocol & ACE-Step Bridge
-- **Status:** approved (`WRK-003`)
+- **Status:** Verified (shipped)
 
 ## Problem & Scope
 

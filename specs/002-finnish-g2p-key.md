@@ -1,5 +1,5 @@
 # Spec 002: Finnish Syllabifier, IPA G2P & Auto Key-Detector (`engine/finnish.py`)
-- **Status:** approved (`WRK-002`)
+- **Status:** Verified (shipped)
 
 ## Problem & Scope
 

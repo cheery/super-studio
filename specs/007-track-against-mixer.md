@@ -1,5 +1,5 @@
 # Spec 007: Decoupled Track-Against-Mixer Rendering, Nested Tracks & Non-Overlapping Automation Curves
-- **Status:** approved (`WRK-010`)
+- **Status:** Verified (shipped)
 
 ## Problem & Scope
 

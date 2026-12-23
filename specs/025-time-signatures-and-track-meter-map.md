@@ -1,6 +1,6 @@
 # SPEC-025: Phrase Time Signatures & Mid-Track Time-Signature Changes (`meter_changes`)
 
-**Status:** Implemented (`WRK-027`)
+**Status:** Verified (shipped)
 **Modules:** `core/kinds.py`, `core/__init__.py`, `engine/protocol.py`, `engine/runner.py`, `ui/commands.py`, `ui/gesso_app.py`
 
 ## 1. Problem & Goals

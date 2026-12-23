@@ -1,0 +1,1167 @@
+"""Widget event handlers for Topbar, Revolver, Outliner, Phrase, Score, Voice, and Value editors."""
+from __future__ import annotations
+
+from .shared import *  # noqa: F401,F403
+
+
+class GessoEditorHandlersMixin:
+    def _wire_editor_handlers(self, nb: Any) -> None:
+        @nb.on_change("mode_tabs")
+        def _on_mode_tabs(ctx: Any) -> None:
+            val = str(ctx.value("mode_tabs"))
+            if val in ("canvas", "lineage"):
+                self.run_command("view.lineage", ctx=ctx, toast=False)
+            elif val == "lab":
+                self.run_command("view.lab", ctx=ctx, toast=False)
+            elif val == "editor":
+                focal = self._focal_node() or self._active_phrase()
+                if focal is not None:
+                    self.run_command(format_command("view.focus", focal.id, open_editor=True), ctx=ctx, toast=False)
+
+        self._wire_phrase_lab_handlers(nb)
+
+        @nb.on_click("btn_toggle_outliner")
+        def _on_toggle_outliner(ctx: Any) -> None:
+            self.run_command("view.toggle_outliner", ctx=ctx, toast=False)
+
+        @nb.on_click("btn_outliner_hidden")
+        def _on_outliner_hidden(ctx: Any) -> None:
+            self.run_command("view.toggle_hidden", ctx=ctx, toast=False)
+
+        @nb.on_change("outliner_search_in")
+        def _on_outliner_search(ctx: Any, ev: dict[str, Any]) -> None:
+            self._outliner_search = str(ev.get("value", ""))
+            self._outliner_scroll = 0
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_outliner_search_clr")
+        def _on_outliner_search_clr(ctx: Any) -> None:
+            self._outliner_search = ""
+            self._outliner_scroll = 0
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_outliner_takes_only")
+        def _on_outliner_takes_only(ctx: Any) -> None:
+            self._outliner_only_takes = not self._outliner_only_takes
+            self._outliner_scroll = 0
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_outliner_unplaced")
+        def _on_outliner_unplaced(ctx: Any) -> None:
+            self._outliner_only_unplaced = not self._outliner_only_unplaced
+            if self._outliner_only_unplaced:
+                self._outliner_only_takes = True
+            self._outliner_scroll = 0
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_outliner_sort")
+        def _on_outliner_sort(ctx: Any) -> None:
+            self._outliner_newest_first = not self._outliner_newest_first
+            self._outliner_scroll = 0
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_project_bundle")
+        def _on_project_bundle(ctx: Any) -> None:
+            self.run_command("project.bundle", ctx=ctx)
+
+        @nb.on_change("chk_lineage_all")
+        def _on_toggle_lineage_all(ctx: Any) -> None:
+            self.lineage_show_all = bool(ctx.value("chk_lineage_all"))
+
+        @nb.on_click("btn_back_canvas")
+        def _on_back_canvas(ctx: Any) -> None:
+            self.run_command("view.lineage", ctx=ctx, toast=False)
+
+        @nb.on_click("btn_back_editor")
+        def _on_back_editor(ctx: Any) -> None:
+            focal = self._focal_node() or self._active_phrase()
+            if focal is not None:
+                self.run_command(format_command("view.focus", focal.id, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("bpm_input")
+        def _on_bpm_change(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            raw = str(ev.get("value", "")).strip()
+            if not raw:
+                return
+            self.run_command(format_command("node.set", "#project.bpm", raw), ctx=ctx)
+
+        @nb.on_change("top_key_sel")
+        def _on_top_key_sel(ctx: Any) -> None:
+            val = str(ctx.value("top_key_sel")).strip()
+            if not val or val == self._get_key():
+                return
+            kn = self._key_node()
+            if kn is not None and not kn.is_editable:
+                # Rebind `#project.key` to a fresh editable copy so 1-click key changes always work after `key.detect`
+                res = self.run_command(format_command("node.thaw", kn.id), ctx=ctx, toast=False)
+                new_id = str((res.data or {}).get("node", {}).get("id") or "")
+                if new_id:
+                    self.run_command(format_command("tag.bind", "project.key", new_id), ctx=ctx, toast=False)
+            self.run_command(format_command("node.set", "#project.key", val), ctx=ctx)
+
+        @nb.on_click("btn_play")
+        def _on_btn_play(_ctx: Any) -> None:
+            focal = self._focal_node()
+            if focal is not None and focal.kind in ("track", "mix_board", "mix_channel", "fx_chain"):
+                mode = "track"
+            elif focal is not None and focal.kind == "score":
+                mode = "score"
+            elif focal is not None and focal.kind == "realization":
+                mode = "realization"
+            else:
+                mode = "melody"
+            self.toggle_playback(mode=mode, force_stop_any=True)
+
+        @nb.on_click("btn_rec_video")
+        def _on_btn_rec_video(ctx: Any) -> None:
+            self.toggle_video_recording(ctx=ctx)
+
+        @nb.on_click("btn_play_score")
+        def _on_btn_play_score(_ctx: Any) -> None:
+            self.toggle_playback(mode="score")
+
+        @nb.on_click("btn_play_track")
+        def _on_btn_play_track(_ctx: Any) -> None:
+            self.toggle_playback(mode="track")
+
+        @nb.on_click("btn_play_take")
+        def _on_btn_play_take(_ctx: Any) -> None:
+            self.toggle_playback(mode="realization")
+
+        @nb.on_click("btn_undo")
+        def _on_undo(ctx: Any) -> None:
+            self.run_command("history.undo", ctx=ctx)
+
+        @nb.on_click("btn_redo")
+        def _on_redo(ctx: Any) -> None:
+            self.run_command("history.redo", ctx=ctx)
+
+        @nb.on_click("btn_toggle_log")
+        def _on_toggle_log(_ctx: Any) -> None:
+            self.show_transcript = not self.show_transcript
+
+        @nb.on_click("btn_toggle_help")
+        def _on_toggle_help(_ctx: Any) -> None:
+            self._context_menu = None
+            self.show_compose = False
+            self.show_voice_designer = False
+            if self.show_song_info:
+                self._flush_song_info_drafts()
+                self.show_song_info = False
+            self.show_help = not self.show_help
+
+        @nb.on_click("btn_close_help")
+        def _on_close_help(_ctx: Any) -> None:
+            self.show_help = False
+
+        @nb.on_click("btn_toggle_song_info")
+        def _on_toggle_song_info(_ctx: Any) -> None:
+            self._context_menu = None
+            self.show_compose = False
+            self.show_voice_designer = False
+            self.show_help = False
+            if self.show_song_info:
+                self._flush_song_info_drafts()
+                self.show_song_info = False
+            else:
+                self._load_song_info_drafts()
+                self.show_song_info = True
+
+        @nb.on_click("btn_close_song_info")
+        def _on_close_song_info(_ctx: Any) -> None:
+            self._flush_song_info_drafts()
+            self.show_song_info = False
+
+        @nb.on_click("btn_song_info_save")
+        def _on_song_info_save(ctx: Any) -> None:
+            self._flush_song_info_drafts(ctx=ctx, toast=True)
+            self.show_song_info = False
+
+        @nb.on_click("btn_song_notes_open_dag")
+        def _on_song_notes_open_dag(ctx: Any) -> None:
+            self._flush_song_info_drafts(ctx=ctx, toast=False)
+            self.show_song_info = False
+            g = self.controller.graph
+            n_notes = self._resolve_optional_tag("project.notes") or self._resolve_optional_tag("project.title")
+            if n_notes is None:
+                self.run_command(format_command("project.set_notes", ""), ctx=ctx, toast=False)
+                n_notes = self._resolve_optional_tag("project.notes")
+            if n_notes is not None:
+                self.run_command(format_command("view.focus", n_notes.id, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("song_title_in")
+        def _on_song_title_in(ctx: Any, ev: dict[str, Any]) -> None:
+            self._song_title_draft = str(ev.get("value", ""))
+            if ev.get("submitted"):
+                self._flush_song_info_drafts(ctx=ctx, toast=True)
+
+        @nb.on_change("song_notes_in")
+        def _on_song_notes_in(ctx: Any, ev: dict[str, Any]) -> None:
+            self._song_notes_draft = str(ev.get("value", ""))
+            if ev.get("submitted"):
+                self._flush_song_info_drafts(ctx=ctx, toast=False)
+
+        # Parametric Voice Sample Synthesizer & Timbre Designer (`SPEC-021` / `WRK-024`)
+        def _toggle_voice_designer(_ctx: Any) -> None:
+            self._context_menu = None
+            self.show_help = False
+            self.show_compose = False
+            self.show_voice_designer = not self.show_voice_designer
+            if self.show_voice_designer:
+                self._hydrate_voice_designer_from_voice(self._active_voice())
+
+        nb.on_click("btn_open_voice_designer")(_toggle_voice_designer)
+        nb.on_click("btn_open_voice_designer_ref")(_toggle_voice_designer)
+
+        def _on_close_vd(_ctx: Any) -> None:
+            self.show_voice_designer = False
+
+        nb.on_click("btn_close_voice_designer")(_on_close_vd)
+        nb.on_click("btn_close_voice_designer_ok")(_on_close_vd)
+
+        @nb.on_change("vd_mode_tabs")
+        def _on_vd_mode(ctx: Any) -> None:
+            self._vd_mode = str(ctx.value("vd_mode_tabs"))
+
+        @nb.on_change("vd_source_a")
+        def _on_vd_src_a(ctx: Any) -> None:
+            self._vd_source_a = str(ctx.value("vd_source_a"))
+
+        @nb.on_change("vd_source_b")
+        def _on_vd_src_b(ctx: Any) -> None:
+            self._vd_source_b = str(ctx.value("vd_source_b"))
+
+        @nb.on_change("vd_formant")
+        def _on_vd_formant(ctx: Any) -> None:
+            self._vd_formant = round(float(ctx.value("vd_formant")), 2)
+
+        @nb.on_change("vd_pitch")
+        def _on_vd_pitch(ctx: Any) -> None:
+            self._vd_pitch = round(float(ctx.value("vd_pitch")), 2)
+
+        @nb.on_change("vd_breath")
+        def _on_vd_breath(ctx: Any) -> None:
+            self._vd_breath = round(float(ctx.value("vd_breath")), 2)
+
+        @nb.on_change("vd_grit")
+        def _on_vd_grit(ctx: Any) -> None:
+            self._vd_grit = round(float(ctx.value("vd_grit")), 2)
+
+        @nb.on_change("vd_bright")
+        def _on_vd_bright(ctx: Any) -> None:
+            self._vd_bright = round(float(ctx.value("vd_bright")), 2)
+
+        @nb.on_change("vd_warmth")
+        def _on_vd_warmth(ctx: Any) -> None:
+            self._vd_warmth = round(float(ctx.value("vd_warmth")), 2)
+
+        @nb.on_change("vd_nasal")
+        def _on_vd_nasal(ctx: Any) -> None:
+            self._vd_nasal = round(float(ctx.value("vd_nasal")), 2)
+
+        @nb.on_change("vd_morph")
+        def _on_vd_morph(ctx: Any) -> None:
+            self._vd_morph = round(float(ctx.value("vd_morph")), 2)
+
+        @nb.on_change("vd_vib")
+        def _on_vd_vib(ctx: Any) -> None:
+            self._vd_vib = round(float(ctx.value("vd_vib")), 1)
+
+        for _pk in VOICE_DESIGNER_PRESETS:
+            def _make_preset_cb(pk: str) -> Any:
+                def _cb(_ctx: Any) -> None:
+                    pr = VOICE_DESIGNER_PRESETS[pk]
+                    self._vd_formant = float(pr["formant_shift"])
+                    self._vd_pitch = float(pr["pitch_bias"])
+                    self._vd_breath = float(pr["breathiness"])
+                    self._vd_grit = float(pr["grit"])
+                    self._vd_bright = float(pr["brightness"])
+                    self._vd_nasal = float(pr["nasality"])
+                    self._vd_warmth = float(pr["warmth"])
+                    self._vd_vib = float(pr["vibrato_depth"])
+                    self.status_message = f"Preset: {pk}"
+                return _cb
+            nb.on_click(f"btn_vd_preset_{_pk}")(_make_preset_cb(_pk))
+
+        @nb.on_click("btn_vd_synth")
+        def _on_vd_synth(ctx: Any) -> None:
+            voice = self._active_voice()
+            if voice is None:
+                return
+            kw: dict[str, Any] = {
+                "mode": self._vd_mode,
+                "formant": self._vd_formant,
+                "pitch": self._vd_pitch,
+                "breath": self._vd_breath,
+                "grit": self._vd_grit,
+                "bright": self._vd_bright,
+                "nasal": self._vd_nasal,
+                "warmth": self._vd_warmth,
+                "vib": self._vd_vib,
+                "seed": self.seed_value,
+            }
+            if self._vd_mode in ("sculpt", "morph"):
+                kw["source_a"] = self._vd_source_a
+            if self._vd_mode == "morph":
+                kw["source_b"] = self._vd_source_b
+                kw["morph"] = self._vd_morph
+            res = self.run_command(format_command("voice.design", voice.id, **kw), ctx=ctx)
+            if res.ok and res.data.get("node"):
+                nd = res.data["node"]
+                m = (nd.get("payload") or {}).get("metrics") or {}
+                c_hz = float(m.get("spectral_centroid_hz", 0.0))
+                dur = float((nd.get("payload") or {}).get("duration_sec", 0.0))
+                self._vd_last_info = f"Synthesized {nd['id']} ({dur:.1f}s · centroid {c_hz:.0f} Hz)"
+                self._voice_ref_node_id = voice.id
+                self._voice_ref_buf = str(res.data.get("audio_path", ""))
+
+        def _audition_active_voice_ref(_ctx: Any) -> None:
+            voice = self._active_voice()
+            if voice is None:
+                return
+            ref = str(voice.payload.get("reference_audio_path") or "").strip()
+            if ref:
+                self._audition_audio_path(ref)
+            else:
+                self.status_message = "No ref audio on voice yet"
+
+        nb.on_click("btn_vd_audition")(_audition_active_voice_ref)
+        nb.on_click("btn_audition_voice_ref")(_audition_active_voice_ref)
+
+        # Composable Procedural Phrase Modal (`SPEC-020` / `WRK-016`)
+        @nb.on_click("btn_open_compose")
+        def _on_open_compose(_ctx: Any) -> None:
+            self._context_menu = None
+            self.show_help = False
+            self.show_compose = not self.show_compose
+
+        @nb.on_change("phrase_view_tabs")
+        def _on_phrase_view_tabs(ctx: Any) -> None:
+            mode = str(ctx.value("phrase_view_tabs")).strip().lower()
+            if mode in ("piano", "steps", "score"):
+                self.phrase_view_mode = mode
+                self._context_menu = None
+
+        @nb.on_change("phrase_score_clef_sel")
+        def _on_phrase_score_clef(ctx: Any) -> None:
+            cl = str(ctx.value("phrase_score_clef_sel")).strip().lower()
+            if cl in VALID_CLEFS:
+                self.phrase_score_clef = cl
+
+        @nb.on_change("phrase_score_dur_sel")
+        def _on_phrase_score_dur(ctx: Any) -> None:
+            try:
+                self.score_note_dur = max(0.25, min(4.0, float(ctx.value("phrase_score_dur_sel"))))
+            except (TypeError, ValueError):
+                pass
+
+        @nb.on_click("btn_phrase_score_dot")
+        def _on_phrase_score_dot(_ctx: Any) -> None:
+            self.score_note_dotted = not self.score_note_dotted
+
+        # --- Multi-Stave Partituuri (`score`) Editor Widget Handlers (`SPEC-032`) ---
+
+        @nb.on_change("score_ed_sel")
+        def _on_score_ed_sel(ctx: Any) -> None:
+            sid = str(ctx.value("score_ed_sel"))
+            if sid and sid in self.controller.graph:
+                self._sc_selected_staff_id = None
+                self.run_command(format_command("view.focus", sid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("score_rename")
+        def _on_score_rename(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            sc_node = self._active_score()
+            new_n = str(ev.get("value", "")).strip()
+            if sc_node is not None and new_n and new_n != _display_name(sc_node):
+                self.run_command(format_command("node.rename", sc_node.id, new_n), ctx=ctx)
+
+        @nb.on_click("btn_new_score")
+        def _on_new_score(ctx: Any) -> None:
+            ph = self._active_phrase()
+            vc = self._active_voice()
+            self._sc_selected_staff_id = None
+            self.run_command(
+                format_command(
+                    "score.create",
+                    name=f"Score {len(self._scores()) + 1}",
+                    phrase=(ph.id if ph else None),
+                    voice=(vc.id if vc else None),
+                    clef="auto",
+                ),
+                ctx=ctx,
+            )
+
+        @nb.on_change("score_key_sel")
+        def _on_score_key_sel(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is not None and sc_node.is_editable:
+                self.run_command(format_command("score.set_key", sc_node.id, str(ctx.value("score_key_sel"))), ctx=ctx, toast=False)
+
+        @nb.on_change("score_meter_sel")
+        def _on_score_meter_sel(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is not None and sc_node.is_editable:
+                self.run_command(format_command("score.set_meter", sc_node.id, str(ctx.value("score_meter_sel"))), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_sc_bars_dec")
+        def _on_sc_bars_dec(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is not None and sc_node.is_editable:
+                cur = int(round(float(Decimal(str(sc_node.payload.get("length_bars", 4))))))
+                self.run_command(format_command("score.set_bars", sc_node.id, max(1, cur - 1)), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_sc_bars_inc")
+        def _on_sc_bars_inc(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is not None and sc_node.is_editable:
+                cur = int(round(float(Decimal(str(sc_node.payload.get("length_bars", 4))))))
+                self.run_command(format_command("score.set_bars", sc_node.id, min(128, cur + 1)), ctx=ctx, toast=False)
+
+        @nb.on_change("score_dur_sel")
+        def _on_score_dur_sel(ctx: Any) -> None:
+            try:
+                self.score_note_dur = max(0.25, min(4.0, float(ctx.value("score_dur_sel"))))
+            except (TypeError, ValueError):
+                pass
+
+        @nb.on_click("btn_sc_dot")
+        def _on_sc_dot(_ctx: Any) -> None:
+            self.score_note_dotted = not self.score_note_dotted
+
+        @nb.on_click("btn_sc_zoom_out")
+        def _on_sc_zoom_out(_ctx: Any) -> None:
+            self.sc_px_per_beat = max(SC_ZOOM_MIN, round(self.sc_px_per_beat * 0.85, 1))
+            self._set_sc_left_beat(self.sc_left_beat)
+
+        @nb.on_click("btn_sc_zoom_in")
+        def _on_sc_zoom_in(_ctx: Any) -> None:
+            self.sc_px_per_beat = min(SC_ZOOM_MAX, round(self.sc_px_per_beat * 1.18, 1))
+            self._set_sc_left_beat(self.sc_left_beat)
+
+        @nb.on_click("btn_sc_add_staff")
+        def _on_sc_add_staff(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is None or not sc_node.is_editable:
+                return
+            staves = list(sc_node.payload.get("staves") or [])
+            used_p = {str(s.get("phrase_id", "")) for s in staves}
+            used_v = {str(s.get("voice_id", "")) for s in staves}
+            phrases = self._phrases()
+            voices = self._voices()
+            if not phrases:
+                ctx.toast("Create a Phrase first")
+                return
+            # Prefer next unused phrase; if all phrases used, reuse active phrase on next voice (multi-instrument doubling!)
+            pick_p = next((p for p in phrases if p.id not in used_p), self._active_phrase() or phrases[0])
+            pick_v = next((v for v in voices if v.id not in used_v), self._active_voice() or (voices[0] if voices else None))
+            res = self.run_command(
+                format_command(
+                    "score.add_staff",
+                    sc_node.id,
+                    phrase=pick_p.id,
+                    voice=(pick_v.id if pick_v else None),
+                    clef="auto",
+                ),
+                ctx=ctx,
+            )
+            if res.ok and res.data.get("staff_id"):
+                self._sc_selected_staff_id = str(res.data["staff_id"])
+
+        @nb.on_change("sc_staff_phrase_sel")
+        def _on_sc_staff_phrase(ctx: Any) -> None:
+            sc_node = self._active_score()
+            sid = self._sc_selected_staff_id
+            pid = str(ctx.value("sc_staff_phrase_sel"))
+            if sc_node is not None and sc_node.is_editable and sid and pid:
+                self.run_command(format_command("score.update_staff", sc_node.id, sid, phrase=pid), ctx=ctx, toast=False)
+
+        @nb.on_change("sc_staff_voice_sel")
+        def _on_sc_staff_voice(ctx: Any) -> None:
+            sc_node = self._active_score()
+            sid = self._sc_selected_staff_id
+            vid = str(ctx.value("sc_staff_voice_sel"))
+            if sc_node is not None and sc_node.is_editable and sid:
+                self.run_command(format_command("score.update_staff", sc_node.id, sid, voice=vid), ctx=ctx, toast=False)
+
+        @nb.on_change("sc_staff_clef_sel")
+        def _on_sc_staff_clef(ctx: Any) -> None:
+            sc_node = self._active_score()
+            sid = self._sc_selected_staff_id
+            cl = str(ctx.value("sc_staff_clef_sel")).strip().lower()
+            if sc_node is not None and sc_node.is_editable and sid and cl in VALID_CLEFS:
+                self.run_command(format_command("score.update_staff", sc_node.id, sid, clef=cl), ctx=ctx, toast=False)
+
+        @nb.on_change("sc_staff_channel_sel")
+        def _on_sc_staff_channel(ctx: Any) -> None:
+            sc_node = self._active_score()
+            sid = self._sc_selected_staff_id
+            ch_val = str(ctx.value("sc_staff_channel_sel")).strip()
+            if sc_node is not None and sc_node.is_editable and sid:
+                self.run_command(format_command("score.update_staff", sc_node.id, sid, channel=ch_val), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_sc_thaw_staff")
+        def _on_sc_thaw_staff(ctx: Any) -> None:
+            sc_node = self._active_score()
+            sid = self._sc_selected_staff_id
+            if sc_node is None or not sid:
+                return
+            st = next((s for s in (sc_node.payload.get("staves") or ()) if str(s.get("staff_id")) == sid), None)
+            if st is None:
+                return
+            pid = str(st.get("phrase_id", ""))
+            if pid in self.controller.graph and self.controller.graph.get(pid).is_derived:
+                res = self.run_command(format_command("node.thaw", pid), ctx=ctx)
+                if res.ok and res.data.get("node_id"):
+                    self.run_command(
+                        format_command("score.update_staff", sc_node.id, sid, phrase=str(res.data["node_id"])),
+                        ctx=ctx,
+                        toast=False,
+                    )
+
+        @nb.on_click("btn_score_to_track")
+        def _on_score_to_track(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is None:
+                return
+            if self.is_playing and self.play_mode == "score":
+                self.stop_playback()
+            self.run_command(
+                format_command("score.to_track", sc_node.id, seed=self.seed_value, **{"async": True}),
+                ctx=ctx,
+            )
+
+        @nb.on_click("btn_tr_open_source_score")
+        def _on_tr_open_source_score(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None:
+                return
+            src_sc = self._track_source_score_id(tr)
+            if src_sc and src_sc in self.controller.graph:
+                self.run_command(format_command("view.focus", src_sc, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_recompute")
+        def _on_tr_recompute(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and tr.is_derived:
+                self.run_command(format_command("node.recompute", tr.id, **{"async": True}), ctx=ctx)
+
+        @nb.on_click("btn_tr_thaw")
+        def _on_tr_thaw(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and not tr.is_editable:
+                self.run_command(format_command("node.thaw", tr.id), ctx=ctx)
+
+        @nb.on_change("step_lane_tabs")
+        def _on_step_lane_tabs(ctx: Any) -> None:
+            lm = str(ctx.value("step_lane_tabs")).strip().lower()
+            if lm in ("kit", "scale"):
+                self.step_lane_mode = lm
+
+        @nb.on_click("btn_step_bar_prev")
+        def _on_step_bar_prev(_ctx: Any) -> None:
+            self.step_bar_idx = max(0, self.step_bar_idx - 1)
+
+        @nb.on_click("btn_step_bar_next")
+        def _on_step_bar_next(_ctx: Any) -> None:
+            p = self._active_phrase()
+            max_bars = max(1, int(math.ceil(float(p.payload.get("length_bars", 4.0))))) if p else 4
+            self.step_bar_idx = min(max_bars - 1, self.step_bar_idx + 1)
+
+        @nb.on_click("btn_step_oct_down")
+        def _on_step_oct_down(_ctx: Any) -> None:
+            self.step_scale_octave = max(2, self.step_scale_octave - 1)
+
+        @nb.on_click("btn_step_oct_up")
+        def _on_step_oct_up(_ctx: Any) -> None:
+            self.step_scale_octave = min(6, self.step_scale_octave + 1)
+
+        @nb.on_click("btn_close_compose")
+        def _on_close_compose(_ctx: Any) -> None:
+            self.show_compose = False
+
+        @nb.on_change("compose_chords_in")
+        def _on_comp_chords(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._comp_chords = str(ev.get("value", ""))
+
+        @nb.on_change("compose_voicing_sel")
+        def _on_comp_voicing(ctx: Any) -> None:
+            self._comp_voicing = str(ctx.value("compose_voicing_sel"))
+
+        @nb.on_change("compose_euc_k")
+        def _on_comp_k(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._comp_euc_k = str(ev.get("value", ""))
+
+        @nb.on_change("compose_euc_n")
+        def _on_comp_n(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._comp_euc_n = str(ev.get("value", ""))
+
+        @nb.on_change("compose_euc_rot")
+        def _on_comp_rot(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._comp_euc_rot = str(ev.get("value", ""))
+
+        @nb.on_change("compose_euc_step")
+        def _on_comp_step(ctx: Any) -> None:
+            self._comp_euc_step = str(ctx.value("compose_euc_step"))
+
+        @nb.on_change("compose_arp_pat")
+        def _on_comp_arp_pat(ctx: Any) -> None:
+            self._comp_arp_pat = str(ctx.value("compose_arp_pat"))
+
+        @nb.on_change("compose_arp_rate")
+        def _on_comp_arp_rate(ctx: Any) -> None:
+            self._comp_arp_rate = str(ctx.value("compose_arp_rate"))
+
+        @nb.on_change("compose_arp_oct")
+        def _on_comp_arp_oct(ctx: Any) -> None:
+            self._comp_arp_oct = str(ctx.value("compose_arp_oct"))
+
+        @nb.on_change("compose_harm_deg")
+        def _on_comp_harm_deg(ctx: Any) -> None:
+            self._comp_harm_deg = str(ctx.value("compose_harm_deg"))
+
+        @nb.on_change("compose_partner_sel")
+        def _on_comp_partner(ctx: Any) -> None:
+            self._comp_partner_id = str(ctx.value("compose_partner_sel"))
+
+        @nb.on_change("compose_rhythm_mode")
+        def _on_comp_rmode(ctx: Any) -> None:
+            self._comp_rhythm_mode = str(ctx.value("compose_rhythm_mode"))
+
+        @nb.on_click("btn_gen_chords")
+        def _on_gen_chords(ctx: Any) -> None:
+            prog = self._comp_chords.strip() or "Am | F | C | G"
+            res = self.run_command(
+                format_command("phrase.chords", prog, bars="auto", voicing=self._comp_voicing),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_gen_euclid")
+        def _on_gen_euclid(ctx: Any) -> None:
+            try:
+                k_val = int(self._comp_euc_k.strip() or "5")
+                n_val = int(self._comp_euc_n.strip() or "8")
+                rot_val = int(self._comp_euc_rot.strip() or "0")
+                step_val = float(self._comp_euc_step or "0.5")
+            except ValueError:
+                self.status_message = "k, n, rot must be integers"
+                return
+            res = self.run_command(
+                format_command("phrase.euclidean", k_val, n_val, rot=rot_val, step=step_val, bars=1),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_arp")
+        def _on_do_arp(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            res = self.run_command(
+                format_command(
+                    "phrase.arpeggiate",
+                    phrase.id,
+                    pattern=self._comp_arp_pat,
+                    rate=float(self._comp_arp_rate or "0.25"),
+                    octaves=int(self._comp_arp_oct or "1"),
+                ),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_harm_layer")
+        def _on_do_harm_layer(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            res = self.run_command(
+                format_command("phrase.harmonize", phrase.id, degree=int(self._comp_harm_deg or "3"), include_source=True),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_harm_only")
+        def _on_do_harm_only(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            res = self.run_command(
+                format_command("phrase.harmonize", phrase.id, degree=int(self._comp_harm_deg or "3"), include_source=False),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_humanize")
+        def _on_do_humanize(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            res = self.run_command(format_command("phrase.humanize", phrase.id, timing=0.02, vel=10), ctx=ctx)
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_repeat")
+        def _on_do_repeat(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            res = self.run_command(format_command("phrase.repeat", phrase.id, times=2), ctx=ctx)
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_merge")
+        def _on_do_merge(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            partner = self._comp_partner_id
+            if phrase is None or not partner or partner not in self.controller.graph:
+                return
+            res = self.run_command(format_command("phrase.merge", phrase.id, partner), ctx=ctx)
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_apply_rhythm")
+        def _on_do_apply_rhythm(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            partner = self._comp_partner_id
+            if phrase is None or not partner or partner not in self.controller.graph:
+                return
+            res = self.run_command(
+                format_command("phrase.apply_rhythm", phrase.id, partner, mode=self._comp_rhythm_mode),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_click("btn_do_concat")
+        def _on_do_concat(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            partner = self._comp_partner_id
+            if phrase is None or not partner or partner not in self.controller.graph:
+                return
+            res = self.run_command(format_command("phrase.concat", phrase.id, partner), ctx=ctx)
+            if res.ok:
+                self.show_compose = False
+
+        @nb.on_change("cmd_bar")
+        def _on_cmd_bar(ctx: Any, ev: dict[str, Any]) -> None:
+            self._cmd_input = str(ev.get("value", ""))
+            if ev.get("submitted") and self._cmd_input.strip():
+                line = self._cmd_input.strip()
+                self._cmd_input = ""
+                self.run_command(line, ctx=ctx)
+
+        @nb.on_click("btn_cmd_run")
+        def _on_cmd_run(ctx: Any) -> None:
+            line = self._cmd_input.strip()
+            if line:
+                self._cmd_input = ""
+                self.run_command(line, ctx=ctx)
+
+        # Piano Roll explicit zoom buttons (`SPEC-015` §4.4)
+        @nb.on_click("btn_pr_zoom_out")
+        def _on_pr_zoom_out(ctx: Any) -> None:
+            new_z = max(PR_ZOOM_MIN, round(self.pr_px_per_beat * 0.8))
+            self.run_command(format_command("view.zoom", new_z), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_pr_zoom_in")
+        def _on_pr_zoom_in(ctx: Any) -> None:
+            new_z = min(PR_ZOOM_MAX, round(self.pr_px_per_beat * 1.25))
+            self.run_command(format_command("view.zoom", new_z), ctx=ctx, toast=False)
+
+        @nb.on_change("phrase_sel")
+        def _on_phrase_sel(ctx: Any) -> None:
+            pid = str(ctx.value("phrase_sel"))
+            if pid in self.controller.graph:
+                self.run_command(format_command("view.focus", pid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("phrase_rename")
+        def _on_phrase_rename(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            phrase = self._active_phrase()
+            if phrase is not None:
+                self.run_command(format_command("node.rename", phrase.id, str(ev.get("value", "")).strip()), ctx=ctx)
+
+        @nb.on_click("btn_new_phrase")
+        def _on_new_phrase(ctx: Any) -> None:
+            n = len(self._phrases()) + 1
+            res = self.run_command(format_command("phrase.create", name=f"Phrase {n}", bars=4), ctx=ctx)
+            if res.ok and res.data.get("node"):
+                nid = str(res.data["node"]["id"])
+                self.run_command(format_command("view.focus", nid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_detect_key")
+        def _on_detect_key(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is not None:
+                self.run_command(format_command("key.detect", phrase.id, bind=True), ctx=ctx)
+
+        @nb.on_click("btn_thaw_phrase")
+        def _on_thaw_phrase(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is not None and not phrase.is_editable:
+                self.run_command(format_command("node.thaw", phrase.id), ctx=ctx)
+
+        @nb.on_change("voice_sel")
+        def _on_voice_sel(ctx: Any) -> None:
+            vid = str(ctx.value("voice_sel"))
+            if vid in self.controller.graph:
+                self.run_command(format_command("view.select_voice", vid), ctx=ctx, toast=False)
+
+        @nb.on_change("snap_sel")
+        def _on_snap_sel(ctx: Any) -> None:
+            raw = str(ctx.value("snap_sel") or "").strip()
+            phrase = self._active_phrase()
+            if raw == "1/8T":
+                self.snap_beats = round(1.0 / 3.0, 4)
+                if phrase is not None:
+                    self.run_command(format_command("phrase.set_grid", phrase.id, default_subdiv=3, default_ratios="none"), ctx=ctx, toast=False)
+                return
+            if raw == "1/16T":
+                self.snap_beats = round(1.0 / 6.0, 4)
+                if phrase is not None:
+                    self.run_command(format_command("phrase.set_grid", phrase.id, default_subdiv=6, default_ratios="none"), ctx=ctx, toast=False)
+                return
+            if raw == "swing66":
+                self.snap_beats = 0.5
+                if phrase is not None:
+                    self.run_command(format_command("phrase.set_grid", phrase.id, default_subdiv=2, default_ratios="2,1"), ctx=ctx, toast=False)
+                return
+            try:
+                sb = float(raw)
+                self.run_command(format_command("view.snap", sb), ctx=ctx, toast=False)
+                if phrase is not None and self._active_rhythm_grid(phrase) is not None:
+                    ds = max(1, min(8, int(round(1.0 / max(0.125, sb)))))
+                    self.run_command(format_command("phrase.set_grid", phrase.id, default_subdiv=ds, default_ratios="none"), ctx=ctx, toast=False)
+            except ValueError:
+                pass
+
+        def _apply_grid_split(
+            ctx: Any,
+            *,
+            div: int | None = None,
+            ratios: str | None = None,
+            per_beat: bool = False,
+            clear: bool = False,
+        ) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            sel = self._pr_grid_sel
+            if clear:
+                if sel is not None:
+                    self.run_command(format_command("phrase.set_grid", phrase.id, clear_span=f"{sel[0]:g}:{sel[1]:g}"), ctx=ctx, toast=False)
+                    self._pr_grid_sel = None
+                else:
+                    self.run_command(format_command("phrase.set_grid", phrase.id, reset=True), ctx=ctx, toast=False)
+                return
+            assert div is not None
+            if sel is not None:
+                kw_g: dict[str, Any] = {"span": f"{sel[0]:g}:{sel[1]:g}", "div": div}
+                if ratios is not None:
+                    kw_g["ratios"] = ratios
+                    if per_beat and (sel[1] - sel[0]) > 1.0 + 1e-4:
+                        kw_g["per_beat"] = True
+                self.run_command(format_command("phrase.set_grid", phrase.id, **kw_g), ctx=ctx, toast=False)
+            else:
+                kw_g = {"default_subdiv": div, "default_ratios": ratios or "none"}
+                self.run_command(format_command("phrase.set_grid", phrase.id, **kw_g), ctx=ctx, toast=False)
+
+        nb.on_click("btn_grid_div2")(lambda ctx: _apply_grid_split(ctx, div=2))
+        nb.on_click("btn_grid_div3")(lambda ctx: _apply_grid_split(ctx, div=3))
+        nb.on_click("btn_grid_div4")(lambda ctx: _apply_grid_split(ctx, div=4))
+        nb.on_click("btn_grid_div5")(lambda ctx: _apply_grid_split(ctx, div=5))
+        nb.on_click("btn_grid_sw")(lambda ctx: _apply_grid_split(ctx, div=2, ratios="2,1", per_beat=True))
+        nb.on_click("btn_grid_sw_span")(lambda ctx: _apply_grid_split(ctx, div=2, ratios="2,1", per_beat=False))
+        nb.on_click("btn_grid_clr")(lambda ctx: _apply_grid_split(ctx, clear=True))
+
+        @nb.on_change("seed_input")
+        def _on_seed_change(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            try:
+                val = int(str(ev.get("value", "42")).strip())
+                self.run_command(format_command("view.seed", val), ctx=ctx, toast=False)
+            except ValueError:
+                ctx.toast("Seed must be an integer")
+
+        @nb.on_click("btn_roll_seed")
+        def _on_roll_seed(ctx: Any) -> None:
+            self.run_command(format_command("view.seed", random.randint(1, 99999)), ctx=ctx)
+
+        @nb.on_click("btn_preview_guide")
+        def _on_preview_guide(_ctx: Any) -> None:
+            if self._active_wasm_voice() is not None:
+                self.enqueue_render(engine_id="wasm_synth", async_mode=False)
+            else:
+                self.enqueue_render(engine_id="guide_synth", async_mode=False)
+
+        @nb.on_click("btn_render_voice")
+        def _on_render_voice(_ctx: Any) -> None:
+            self.enqueue_render(engine_id=None, async_mode=True)
+
+        @nb.on_change("lyrics_area")
+        def _on_lyrics_change(ctx: Any, ev: dict[str, Any]) -> None:
+            phrase = self._active_phrase()
+            if phrase is not None:
+                new_val = str(ev.get("value", ""))
+                if new_val == self._phrase_lyrics(phrase):
+                    return
+                self.run_command(format_command("lyrics.set", phrase.id, new_val), ctx=ctx, toast=False)
+
+        @nb.on_change("lyrics_source_sel")
+        def _on_lyrics_source_sel(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            sel = str(ctx.value("lyrics_source_sel") or "").strip()
+            cur_lnid = str(phrase.payload.get("lyrics_node_id") or "").strip()
+            if sel == cur_lnid:
+                return
+            if not sel:
+                self.run_command(format_command("lyrics.attach", phrase.id, "none"), ctx=ctx)
+            elif sel in self.controller.graph:
+                self.run_command(format_command("lyrics.attach", phrase.id, sel), ctx=ctx)
+
+        @nb.on_click("btn_lyrics_source_act")
+        def _on_lyrics_source_act(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            cur_lnid = str(phrase.payload.get("lyrics_node_id") or "").strip()
+            if cur_lnid and cur_lnid in self.controller.graph:
+                self.run_command(format_command("lyrics.attach", phrase.id, "none"), ctx=ctx)
+            else:
+                self.run_command(format_command("lyrics.attach", phrase.id, "new"), ctx=ctx)
+
+        # --- Voice Editor Handlers (`SPEC-016`) ---
+
+        @nb.on_change("voice_ed_sel")
+        def _on_voice_ed_sel(ctx: Any) -> None:
+            vid = str(ctx.value("voice_ed_sel"))
+            if vid in self.controller.graph:
+                self.run_command(format_command("view.focus", vid, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("voice_ed_rename")
+        def _on_voice_ed_rename(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            v = self._active_voice()
+            if v is not None:
+                self.run_command(format_command("node.rename", v.id, str(ev.get("value", "")).strip()), ctx=ctx)
+
+        @nb.on_click("btn_new_voice")
+        def _on_new_voice(ctx: Any) -> None:
+            n = len(self._voices()) + 1
+            res = self.run_command(format_command("voice.create", name=f"Voice {n}", role="vocal", engine="finnish_svs"), ctx=ctx)
+            if res.ok and res.data.get("node"):
+                self.run_command(format_command("view.focus", str(res.data["node"]["id"]), open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("voice_role_tabs")
+        def _on_voice_role(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                eng = str(v.payload.get("engine_id", ""))
+                mref = str(v.payload.get("model_ref", ""))
+                if forced_role_for_engine(eng, mref) is None:
+                    self.run_command(format_command("voice.update", v.id, role=str(ctx.value("voice_role_tabs"))), ctx=ctx)
+
+        @nb.on_change("voice_engine_sel")
+        def _on_voice_engine(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                eng = str(ctx.value("voice_engine_sel"))
+                if eng == "finnish_svs":
+                    self.run_command(format_command("voice.update", v.id, engine=eng, model="finnish_svs_v2"), ctx=ctx)
+                elif eng == "stem_synth":
+                    dp = dict(v.payload.get("default_params") or {})
+                    inst = resolve_stem_instrument(str(dp.get("instrument") or v.name or "piano"))
+                    self.run_command(
+                        format_command("voice.update", v.id, engine=eng, model=DEFAULT_STEM_MODEL_REF, instrument=inst),
+                        ctx=ctx,
+                    )
+                elif eng == "wasm_synth":
+                    carts = self._get_wasm_cartridges()
+                    cur_m = str(v.payload.get("model_ref", "")).strip()
+                    cart_id = cur_m if any(c.id == cur_m for c in carts) else (carts[0].id if carts else "")
+                    self.run_command(format_command("voice.update", v.id, engine=eng, model=cart_id), ctx=ctx)
+                elif eng == "guide_synth":
+                    self.run_command(format_command("voice.update", v.id, engine=eng, model="guide_synth"), ctx=ctx)
+                else:
+                    cur_role = str(v.payload.get("role", "instrument"))
+                    default_m = "stage5_fi_vocal_xl" if cur_role == "vocal" else "stage2_xl_super"
+                    self.run_command(format_command("voice.update", v.id, engine=eng, model=default_m), ctx=ctx)
+
+        @nb.on_change("voice_model_sel")
+        def _on_voice_model(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self.run_command(format_command("voice.update", v.id, model=str(ctx.value("voice_model_sel"))), ctx=ctx)
+
+        @nb.on_change("voice_stem_inst_sel")
+        def _on_voice_stem_inst(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                inst = str(ctx.value("voice_stem_inst_sel"))
+                self.run_command(
+                    format_command("voice.update", v.id, model=DEFAULT_STEM_MODEL_REF, instrument=inst),
+                    ctx=ctx,
+                )
+
+        @nb.on_change("voice_wasm_cart_sel")
+        def _on_voice_wasm_cart(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                cid = str(ctx.value("voice_wasm_cart_sel"))
+                self.run_command(format_command("voice.update", v.id, engine="wasm_synth", model=cid), ctx=ctx)
+
+        @nb.on_change("voice_wasm_style_sel")
+        def _on_voice_wasm_style(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                st = str(ctx.value("voice_wasm_style_sel"))
+                self.run_command(format_command("voice.update", v.id, gesture_style=st), ctx=ctx)
+
+        @nb.on_change("voice_wasm_intensity")
+        def _on_voice_wasm_intensity(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                val = round(float(ctx.value("voice_wasm_intensity")), 2)
+                self._stage_wasm_slider_change(v.id, "intensity", val, ctx=ctx)
+
+        @nb.on_change("voice_wasm_expr")
+        def _on_voice_wasm_expr(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                val = round(float(ctx.value("voice_wasm_expr")), 2)
+                self._stage_wasm_slider_change(v.id, "expression", val, ctx=ctx)
+
+        @nb.on_click("btn_wasm_reset_knobs")
+        def _on_wasm_reset_knobs(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self._wasm_pending_kwargs.pop(v.id, None)
+                self.run_command(format_command("voice.update", v.id, reset_knobs=True), ctx=ctx)
+
+        @nb.on_click("btn_wasm_audition")
+        def _on_wasm_audition(ctx: Any) -> None:
+            ok = self._audition_wasm_cartridge()
+            if not ok:
+                ctx.toast("No WASM cartridge active")
+
+        @nb.on_click("btn_wasm_live_toggle")
+        def _on_wasm_live_toggle(ctx: Any) -> None:
+            self.wasm_live_auto_recompute = not self.wasm_live_auto_recompute
+            ctx.toast(f"WASM Live Auto-Recompute: {'ON' if self.wasm_live_auto_recompute else 'OFF'}")
+            if self.wasm_live_auto_recompute:
+                v = self._active_voice()
+                if v is not None and str(v.payload.get("engine_id", "")) == "wasm_synth":
+                    self._schedule_wasm_live_recompute(v.id)
+
+        for _ki in range(8):
+            def _make_wasm_knob_handler(idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    v = self._active_voice()
+                    if v is None or not v.is_editable:
+                        return
+                    cart = self._active_wasm_cartridge(v)
+                    if cart is None or idx >= len(cart.knobs):
+                        return
+                    kdef = cart.knobs[idx]
+                    val = round(float(ctx.value(f"voice_wasm_knob_{idx}")), 3)
+                    self._stage_wasm_slider_change(v.id, f"knob.{kdef.id}", val, ctx=ctx)
+                return _h
+            nb.on_change(f"voice_wasm_knob_{_ki}")(_make_wasm_knob_handler(_ki))
+
+        @nb.on_change("voice_caption_area")
+        def _on_voice_caption(ctx: Any, ev: dict[str, Any]) -> None:
+            v = self._active_voice()
+            if v is not None:
+                self.run_command(format_command("voice.set_caption", v.id, str(ev.get("value", ""))), ctx=ctx, toast=False)
+
+        @nb.on_change("voice_ref_input")
+        def _on_voice_ref_input(ctx: Any, ev: dict[str, Any]) -> None:
+            self._voice_ref_buf = str(ev.get("value", ""))
+            if ev.get("submitted"):
+                v = self._active_voice()
+                if v is not None and v.is_editable:
+                    self.run_command(format_command("voice.update", v.id, ref=self._voice_ref_buf.strip()), ctx=ctx)
+
+        @nb.on_click("btn_voice_ref_apply")
+        def _on_voice_ref_apply(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self.run_command(format_command("voice.update", v.id, ref=self._voice_ref_buf.strip()), ctx=ctx)
+
+        @nb.on_click("btn_voice_edit_phrase")
+        def _on_voice_edit_phrase(ctx: Any) -> None:
+            self.run_command("focus.kind phrase open_editor=true", ctx=ctx, toast=False)
+
+        @nb.on_click("btn_voice_refresh_takes")
+        def _on_voice_refresh_takes(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is None:
+                return
+            g = self.controller.graph
+            targets: list[str] = []
+            for nid in g.downstream(v.id, recursive=False):
+                if nid not in g or not g.is_stale(nid):
+                    continue
+                dn = g.get(nid)
+                d_cmd = str(getattr(dn.origin, "command", ""))
+                if dn.kind == "realization" and dn.is_derived and d_cmd.startswith("audio.render.") and d_cmd != "audio.render.guide_synth":
+                    targets.append(nid)
+            if targets:
+                self._hook_enqueue_nodes(targets)
+                self.toast = f"Queued {len(targets)} take(s) for `{_display_name(v)}` in place"
+                self._render_studio(ctx)
+
+        # --- Value / Take / Generic Editor Handlers (`SPEC-016`) ---
+
+        @nb.on_change("val_editor_input")
+        def _on_val_editor_input(ctx: Any, ev: dict[str, Any]) -> None:
+            self._val_edit_buf = str(ev.get("value", ""))
+            if ev.get("submitted"):
+                f = self._focal_node()
+                if f is not None and f.is_editable and f.kind in ("decimal", "text"):
+                    self.run_command(format_command("node.set", f.id, self._val_edit_buf.strip()), ctx=ctx)
+
+        @nb.on_click("btn_val_apply")
+        def _on_val_apply(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is not None and f.is_editable and f.kind in ("decimal", "text"):
+                self.run_command(format_command("node.set", f.id, self._val_edit_buf.strip()), ctx=ctx)
+
+        @nb.on_click("btn_val_half")
+        def _on_val_half(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is not None and f.kind == "decimal":
+                self.run_command(format_command("decimal.derive", f.id, op="scale", factor="0.5", replace_id=f.id), ctx=ctx)
+
+        @nb.on_click("btn_val_double")
+        def _on_val_double(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is not None and f.kind == "decimal":
+                self.run_command(format_command("decimal.derive", f.id, op="scale", factor="2", replace_id=f.id), ctx=ctx)
+
+        @nb.on_click("btn_val_plus10")
+        def _on_val_plus10(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is not None and f.kind == "decimal":
+                self.run_command(format_command("decimal.derive", f.id, op="offset", delta="10", replace_id=f.id), ctx=ctx)
+
+        @nb.on_click("btn_val_minus10")
+        def _on_val_minus10(ctx: Any) -> None:
+            f = self._focal_node()
+            if f is not None and f.kind == "decimal":
+                self.run_command(format_command("decimal.derive", f.id, op="offset", delta="-10", replace_id=f.id), ctx=ctx)
+

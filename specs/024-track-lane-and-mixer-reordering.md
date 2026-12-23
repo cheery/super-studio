@@ -1,6 +1,6 @@
 # SPEC-024: Track Lane Editing & Reordering + Mixer Channel Strip Reordering
 
-**Status:** Implemented (`WRK-026`)
+**Status:** Verified (shipped)
 **Modules:** `ui/commands.py`, `ui/gesso_app.py`
 
 ## 1. Problem & Goals

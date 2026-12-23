@@ -1,5 +1,5 @@
 # Spec 005: Track Arrangement Nodes, Lossless Track Bounce & Dedicated Tracks Lens
-- **Status:** approved (`WRK-008`)
+- **Status:** Verified (shipped)
 
 ## Problem & Scope
 

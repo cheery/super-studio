@@ -1,5 +1,7 @@
 # SPEC-035 — Focused Piano-Roll Motif Board (`ƒ Lab` + `phrase.arrange`, `WRK-040`)
 
+**Status:** Verified (shipped)
+
 ## Problem
 
 A whole-project node-wire graph of all `phrase` nodes degrades into clutter once a song or album has 50–300 phrases, and node boxes with mini-thumbnails do not let the composer directly see harmonic/melodic alignment on a shared Time × Pitch grid.

@@ -1,0 +1,720 @@
+"""Kind editors for Voice, Realization (Take), Value (Decimal/Text/FX), and Curve Automation nodes."""
+from __future__ import annotations
+
+from .shared import *  # noqa: F401,F403
+
+
+class GessoExtraEditorsMixin:
+    def _render_voice_editor(self, ctx: Any, vw: float, vh: float, voice: Node) -> None:
+        """Kind Editor for `voice` nodes (`SPEC-016` §2): Engine, Model, Caption, Timbre Ref (`file_drop`), & Test Render."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        phrase = self._active_phrase()
+
+        # Toolbar
+        cx, cw = self._content_bounds(vw)
+        sc.rounded_rect(
+            cx, 84, cw, 34, corner_radius=7,
+            fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        v_opts = [
+            (v.id, (_display_name(v)[:18] + "…") if len(_display_name(v)) > 19 else _display_name(v))
+            for v in self._voices()
+        ]
+        v_sel_r = (cx + 6.0, 87.0, 198.0, 28.0)
+        nb.dropdown("voice_ed_sel", "Voice", v_opts, value=voice.id, rect=v_sel_r)
+        sc.hit_region(f"node:{voice.id}", *v_sel_r, capture_drag=False)
+
+        v_ren_r = (cx + 210.0, 87.0, 146.0, 28.0)
+        nb.text_input("voice_ed_rename", "", value=_display_name(voice), placeholder="Rename voice...", rect=v_ren_r)
+
+        new_v_r = (cx + 362.0, 87.0, 76.0, 28.0)
+        nb.button("btn_new_voice", "+ Voice", accent=C.from_hex(0x38BDF8), rect=new_v_r)
+        nb.button(
+            "btn_open_voice_designer",
+            "◉ Designer",
+            accent=C.from_hex(0x7C3AED if self.show_voice_designer else 0xA855F7),
+            rect=(cx + 444.0, 87.0, 96.0, 28.0),
+        )
+
+        # Right side: Test Guide & Test Render against chambered Phrase + Seed
+        seed_node = self._ensure_seed_node()
+        seed_derived = seed_node.is_derived
+        seed_box = (vw - 292.0, 86.0, 74.0, 30.0)
+        sc.rounded_rect(
+            *seed_box, corner_radius=5,
+            fill=C.from_hex(0x1E1B12 if seed_derived else 0x0F172A),
+            border_width=1.0, border_color=C.from_hex(0xF59E0B if seed_derived else 0x334155),
+        )
+        sc.text(vw - 288.0, 95.0, "ƒ#" if seed_derived else "#", font_size=10.0, mono=True, color=C.from_hex(0xFBBF24 if seed_derived else 0x94A3B8))
+        seed_r = (vw - 268.0, 87.0, 48.0, 28.0)
+        nb.text_input("seed_input", "", value=str(self.seed_value), rect=seed_r)
+        sc.hit_region(f"node:{seed_node.id}", *seed_box, capture_drag=False, cursor="pointer")
+
+        q_cnt = self.render_queue_count()
+        guide_lbl = "⚡ WASM" if self._active_wasm_voice() is not None else "⚡ Guide"
+        for wid, lbl, acc, rect in [
+            ("btn_roll_seed", "Rnd", 0x64748B, (vw - 212.0, 87.0, 38.0, 28.0)),
+            ("btn_preview_guide", guide_lbl, 0x10B981 if guide_lbl == "⚡ WASM" else 0x22C55E, (vw - 168.0, 87.0, 74.0, 28.0)),
+            (
+                "btn_render_voice",
+                f"✦ +Q ({q_cnt})" if q_cnt > 0 else "✦ Render",
+                0x7C3AED if q_cnt > 0 else 0xA855F7,
+                (vw - 88.0, 87.0, 76.0, 28.0),
+            ),
+        ]:
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+
+        # Left Panel: Voice Profile, Engine, Model & Zero-Shot Reference Audio Drop Zone
+        lx = cx
+        ly = 124.0
+        lw = max(400.0, (cw - 12.0) * 0.58)
+        lh = max(280.0, vh - ly - 48.0)
+        sc.rounded_rect(
+            lx, ly, lw, lh, corner_radius=8,
+            fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        sc.text(lx + 14, ly + 12, f"Voice & Instrument Profile · {voice.id}", font_size=13.0, bold=True, color=C.from_hex(0xF8FAFC))
+        stale_v_takes = [
+            nid
+            for nid in self.controller.graph.downstream(voice.id, recursive=False)
+            if nid in self.controller.graph
+            and self.controller.graph.is_stale(nid)
+            and self.controller.graph.get(nid).kind == "realization"
+            and str(getattr(self.controller.graph.get(nid).origin, "command", "")).startswith("audio.render.")
+            and str(getattr(self.controller.graph.get(nid).origin, "command", "")) != "audio.render.guide_synth"
+        ]
+        if stale_v_takes:
+            nb.button(
+                "btn_voice_refresh_takes",
+                f"↻ Sync {len(stale_v_takes)} Take{'s' if len(stale_v_takes) != 1 else ''}",
+                accent=C.from_hex(0xD97706),
+                rect=(lx + lw - 142.0, ly + 7.0, 128.0, 24.0),
+            )
+
+        role = str(voice.payload.get("role", "instrument"))
+        eng = str(voice.payload.get("engine_id", "stem_synth"))
+        model_ref = str(voice.payload.get("model_ref", ""))
+        dp = dict(voice.payload.get("default_params") or {})
+        ref_path = str(voice.payload.get("reference_audio_path") or "")
+        if self._voice_ref_node_id != voice.id:
+            self._voice_ref_node_id = voice.id
+            self._voice_ref_buf = ref_path
+
+        # 1. Engine FIRST (drives Model/Instrument choices and auto-forces Role when obvious)
+        sc.text(lx + 14, ly + 46, "Engine", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
+        eng_r = (lx + 110.0, ly + 40.0, min(296.0, lw - 126.0), 28.0)
+        nb.dropdown(
+            "voice_engine_sel",
+            "",
+            [
+                ("stem_synth", "Stem Synth v1 (58.5M · 12 Inst)"),
+                ("finnish_svs", "Finnish SVS 2.0 (78.9M · Vocal)"),
+                ("wasm_synth", "WASM Synth Cartridge (Gestate)"),
+                ("guide_synth", "Guide Synth (Instant)"),
+                ("acestep", "ACE-Step 1.5 Dual-LoRA (Legacy 4B)"),
+            ],
+            value=eng,
+            rect=eng_r,
+        )
+
+        # 2. Instrument (Stem Synth) | Cartridge (WASM Synth) | Model (SVS / ACE-Step / Guide)
+        active_cart: WasmCartridge | None = None
+        if eng == "stem_synth":
+            sc.text(lx + 14, ly + 86, "Instrument", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
+            cur_inst = resolve_stem_instrument(
+                str(dp.get("instrument", "")).strip()
+                or (model_ref if model_ref != DEFAULT_STEM_MODEL_REF else "")
+                or "piano"
+            )
+            inst_opts = [(ic, ic.replace("_", " ").title()) for ic in STEM_INSTRUMENTS]
+            inst_r = (lx + 110.0, ly + 80.0, min(220.0, lw - 210.0), 28.0)
+            nb.dropdown("voice_stem_inst_sel", "", inst_opts, value=cur_inst, rect=inst_r)
+            sc.text(
+                inst_r[0] + inst_r[2] + 10.0, ly + 88,
+                f"{DEFAULT_STEM_MODEL_REF}.pt",
+                font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+            )
+        elif eng == "wasm_synth":
+            sc.text(lx + 14, ly + 86, "Cartridge", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
+            carts = self._get_wasm_cartridges()
+            active_cart = self._active_wasm_cartridge(voice)
+            cart_opts = [(c.id, f"{c.name} ({c.wasm_path.stat().st_size / 1024.0:.0f} KB)") for c in carts]
+            if not cart_opts:
+                cart_opts = [("", "(No cartridges in models/wasm/)")]
+            cart_r = (lx + 110.0, ly + 80.0, min(320.0, lw - 126.0), 28.0)
+            nb.dropdown(
+                "voice_wasm_cart_sel", "", cart_opts,
+                value=active_cart.id if active_cart is not None else "",
+                rect=cart_r,
+            )
+        else:
+            sc.text(lx + 14, ly + 86, "Model", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
+            if eng == "finnish_svs":
+                model_opts = [("finnish_svs_v2", "finnish_svs_v2 (Human Singing)"), ("finnish_svs_v1", "finnish_svs_v1")]
+            elif eng == "guide_synth":
+                model_opts = [("guide_synth", "guide_synth (Dry Sine/Saw)")]
+            else:
+                model_opts = [
+                    ("stage5_fi_vocal_xl", "stage5_fi_vocal_xl (Finnish Vocal)"),
+                    ("stage2_xl_super", "stage2_xl_super (4B XL Instrument)"),
+                    ("stage2_turbo_super", "stage2_turbo_super (2B Fast Sketch)"),
+                ]
+            if model_ref and not any(k == model_ref for k, _ in model_opts):
+                model_opts.insert(0, (model_ref, model_ref))
+            mod_r = (lx + 110.0, ly + 80.0, min(320.0, lw - 126.0), 28.0)
+            nb.dropdown("voice_model_sel", "", model_opts, value=model_ref or model_opts[0][0], rect=mod_r)
+
+        # 3. Role BELOW Engine/Model (auto-forced & locked whenever Engine/Model makes it obvious!)
+        sc.text(lx + 14, ly + 126, "Role", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
+        forced_role = forced_role_for_engine(eng, model_ref)
+        role_r = (lx + 110.0, ly + 120.0, min(260.0, lw - 126.0), 28.0)
+        if forced_role is not None:
+            is_voc = forced_role == "vocal"
+            sc.rounded_rect(
+                *role_r, corner_radius=5,
+                fill=C.from_hex(0x1E1B12 if is_voc else 0x0F1D2E),
+                border_width=1.0,
+                border_color=C.from_hex(0xF59E0B if is_voc else 0x38BDF8),
+            )
+            lbl_r = "◆ Vocal · forced by engine" if is_voc else "◆ Instrument · forced by engine"
+            sc.text(
+                role_r[0] + 10.0, ly + 127.0, lbl_r,
+                font_size=10.5, mono=True, bold=True,
+                color=C.from_hex(0xFBBF24 if is_voc else 0x7DD3FC),
+            )
+        else:
+            nb.segmented_tabs("voice_role_tabs", [("vocal", "Vocal"), ("instrument", "Instrument")], value=role, rect=role_r)
+
+        # Reference Audio Drop Zone (or WASM Gesture & Cartridge Info Panel!)
+        ref_y = ly + 168.0
+        if eng == "wasm_synth":
+            sc.rounded_rect(
+                lx + 14, ref_y, lw - 28, 114.0, corner_radius=7,
+                fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x22C55E if active_cart else 0x334155),
+            )
+            if active_cart is not None and active_cart.polyphony_mode == "monophonic":
+                sc.text(lx + 24, ref_y + 10, "Neural Gesture Controller · Expressive Performance", font_size=11.0, bold=True, color=C.from_hex(0x38BDF8))
+                cur_style = str(dp.get("gesture_style") or active_cart.default_gesture_style)
+                style_opts = [(s, s.replace("_", " ").title()) for s in GESTURE_STYLES]
+                sc.text(lx + 24, ref_y + 42, "Style", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+                nb.dropdown("voice_wasm_style_sel", "", style_opts, value=cur_style, rect=(lx + 74.0, ref_y + 36.0, 168.0, 26.0))
+                pending_v = self._wasm_pending_kwargs.get(voice.id) or {}
+                cur_int = float(pending_v.get("intensity", dp.get("intensity", 0.72)))
+                cur_exp = float(pending_v.get("expression", dp.get("expression_strength", 1.0)))
+                sl_w = max(120.0, (lw - 64.0) * 0.46)
+                nb.slider("voice_wasm_intensity", "Intensity", 0.0, 1.0, value=cur_int, rect=(lx + 24.0, ref_y + 70.0, sl_w, 34.0))
+                ex_x = lx + 36.0 + sl_w
+                nb.slider("voice_wasm_expr", "Expression", 0.0, 1.5, value=cur_exp, rect=(ex_x, ref_y + 70.0, max(110.0, lw - (ex_x - lx) - 24.0), 34.0))
+            elif active_cart is not None:
+                n_v = sum(len(rows) for rows in active_cart.polyphony_banks.values())
+                sc.text(lx + 24, ref_y + 10, f"WASM Cartridge · {active_cart.name}", font_size=11.0, bold=True, color=C.from_hex(0x22C55E))
+                sc.text(
+                    lx + 24, ref_y + 36,
+                    f"ABI: {active_cart.abi} · {n_v}-Voice Bank · {active_cart.sample_rate // 1000} kHz · {len(active_cart.knobs)} Knobs",
+                    font_size=10.5, mono=True, color=C.from_hex(0xCBD5E1),
+                )
+                if active_cart.drum_map:
+                    dm_str = ", ".join(f"{k}:{v}" for k, v in list(sorted(active_cart.drum_map.items()))[:6])
+                    sc.text(lx + 24, ref_y + 60, self._trunc(f"GM Kit: {dm_str}", lw - 52.0, 10.0, mono=True), font_size=10.0, mono=True, color=C.from_hex(0xFBBF24))
+                sc.text(
+                    lx + 24, ref_y + 84,
+                    f"SHA: {active_cart.wasm_sha256[:12]} · Drop .sswasm.zip anywhere to import",
+                    font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+                )
+            else:
+                sc.text(lx + 24, ref_y + 14, "No WASM cartridges found — drop a .sswasm.zip archive anywhere", font_size=11.0, color=C.from_hex(0x94A3B8))
+        else:
+            sc.rounded_rect(
+                lx + 14, ref_y, lw - 28, 114.0, corner_radius=7,
+                fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x38BDF8 if ref_path else 0x334155),
+            )
+            sc.text(lx + 24, ref_y + 10, "Zero-Shot Timbre Reference Audio (Drop .WAV / .FLAC anywhere)", font_size=11.0, bold=True, color=C.from_hex(0x38BDF8))
+            ref_in_r = (lx + 24.0, ref_y + 36.0, lw - 122.0, 28.0)
+            nb.text_input("voice_ref_input", "", value=self._voice_ref_buf, placeholder="/path/to/singer_or_instrument.wav", rect=ref_in_r)
+            ref_btn_r = (lx + lw - 92.0, ref_y + 36.0, 68.0, 28.0)
+            nb.button("btn_voice_ref_apply", "Apply", accent=C.from_hex(0x0284C7), rect=ref_btn_r)
+            sc.text(
+                lx + 24, ref_y + 78,
+                self._trunc(f"Active ref: {Path(ref_path).name}" if ref_path else "Active ref: (none — default timbre)", lw - 240.0, 10.5, mono=True),
+                font_size=10.5, mono=True, color=C.from_hex(0x22C55E if ref_path else 0x64748B),
+            )
+            if ref_path:
+                nb.button("btn_audition_voice_ref", "▶ Audition", accent=C.from_hex(0x22C55E), rect=(lx + lw - 196.0, ref_y + 72.0, 82.0, 26.0))
+            nb.button("btn_open_voice_designer_ref", "◉ Design", accent=C.from_hex(0xA855F7), rect=(lx + lw - 108.0, ref_y + 72.0, 84.0, 26.0))
+
+        # Chambered Phrase + Ship-Anchored Test Take Summary at bottom of Left Panel
+        tp_y = ref_y + 130.0
+        sc.rounded_rect(
+            lx + 14, tp_y, lw - 28, 72.0, corner_radius=7,
+            fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        p_lbl = _display_name(phrase) if phrase is not None else "(no phrase)"
+        sc.text(lx + 24, tp_y + 10, f"Chambered Test Phrase: {p_lbl}", font_size=11.5, bold=True, color=C.from_hex(0xE2E8F0))
+        if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
+            rn = self.controller.graph.get(self.selected_realization_id)
+            dur_s = float(rn.payload.get("duration_sec", 0.0))
+            rn_lbl = _display_name(rn)
+            if len(rn_lbl) > 26:
+                rn_lbl = rn_lbl[:25] + "…"
+            sc.text(
+                lx + 24, tp_y + 39,
+                self._trunc(f"◆ Anchored: {rn_lbl} ({dur_s:.1f}s)", max(80.0, lw - 244.0), 10.5, mono=True),
+                font_size=10.5, mono=True, color=C.from_hex(0x38BDF8),
+            )
+            pt_r = (lx + lw - 208.0, tp_y + 32.0, 92.0, 28.0)
+            nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x22C55E), rect=pt_r)
+        else:
+            sc.text(
+                lx + 24, tp_y + 36,
+                f"No clip yet for seed={self.seed_value} — click ⚡ Guide or ✦ Render",
+                font_size=10.5, mono=True, color=C.from_hex(0x94A3B8),
+            )
+        ep_r = (lx + lw - 110.0, tp_y + 32.0, 86.0, 28.0)
+        nb.button("btn_voice_edit_phrase", "♪ Phrase", accent=C.from_hex(0x475569), rect=ep_r)
+
+        # Right Panel: Dynamic WASM Cartridge Knobs (when `wasm_synth`) OR Live Caption Editor
+        rx = lx + lw + 12.0
+        rw = max(260.0, vw - rx - 12.0)
+        sc.rounded_rect(
+            rx, ly, rw, lh, corner_radius=8,
+            fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        if eng == "wasm_synth" and active_cart is not None:
+            btn_reset_r = (rx + rw - 58.0, ly + 8.0, 46.0, 24.0)
+            btn_live_r = (btn_reset_r[0] - 60.0, ly + 8.0, 56.0, 24.0)
+            btn_aud_r = (btn_live_r[0] - 78.0, ly + 8.0, 74.0, 24.0)
+            title_max_w = max(48.0, btn_aud_r[0] - (rx + 14.0) - 6.0)
+            sc.text(
+                rx + 14, ly + 12,
+                self._trunc(f"Knobs · {active_cart.id}", title_max_w, 12.0, bold=True),
+                font_size=12.0, bold=True, color=C.from_hex(0xF8FAFC),
+            )
+            nb.button("btn_wasm_audition", "♪ Audition", accent=C.from_hex(0x0284C7), rect=btn_aud_r)
+            nb.button(
+                "btn_wasm_live_toggle",
+                "⚡ Live" if self.wasm_live_auto_recompute else "○ Live",
+                accent=C.from_hex(0x10B981 if self.wasm_live_auto_recompute else 0x475569),
+                rect=btn_live_r,
+            )
+            nb.button("btn_wasm_reset_knobs", "Reset", accent=C.from_hex(0x475569), rect=btn_reset_r)
+            sc.text(
+                rx + 14, ly + 32,
+                f"Author: {active_cart.author} · v{active_cart.version} · Sandboxed V8 WASM",
+                font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+            )
+            cur_knobs = dict(dp.get("knobs") or {})
+            pending_v = self._wasm_pending_kwargs.get(voice.id) or {}
+            ky = ly + 56.0
+            if not active_cart.knobs:
+                sc.text(rx + 14, ky + 6, "This cartridge declares no user knobs.", font_size=11.0, color=C.from_hex(0x94A3B8))
+            for kidx, kdef in enumerate(active_cart.knobs[:8]):
+                kval = float(pending_v.get(f"knob.{kdef.id}", cur_knobs.get(kdef.id, kdef.default)))
+                nb.slider(
+                    f"voice_wasm_knob_{kidx}",
+                    self._trunc(kdef.label, rw - 92.0, 11.0),
+                    float(kdef.min_val),
+                    float(kdef.max_val),
+                    value=kval,
+                    rect=(rx + 14.0, ky, rw - 28.0, 36.0),
+                )
+                ky += 44.0
+            if active_cart.gesture_bindings:
+                ky += 6.0
+                sc.text(rx + 14, ky, "Bound Gesture Channels:", font_size=10.5, bold=True, color=C.from_hex(0x94A3B8))
+                ky += 16.0
+                for b in active_cart.gesture_bindings[:7]:
+                    tag = " (opt)" if b.optional else ""
+                    sc.text(
+                        rx + 18, ky,
+                        self._trunc(f"slot {b.slot} <- {b.source}{tag}", rw - 32.0, 9.8, mono=True),
+                        font_size=9.8, mono=True, color=C.from_hex(0x64748B if b.optional else 0x7DD3FC),
+                    )
+                    ky += 14.0
+        else:
+            cap_nid = voice.payload.get("caption_node_id")
+            cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id
+            sc.text(rx + 14, ly + 12, "Timbre / Performance Caption", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
+            # BUG-022 fix: cover BOTH header AND caption TextArea so right-click works anywhere inside the box!
+            sc.hit_region(f"node:{cap_target}", rx, ly, rw, lh, capture_drag=False)
+            sc.text(
+                rx + 14, ly + 32,
+                f"Node: {cap_nid} (right-click header for DAG menu)" if cap_nid else "Inline voice caption",
+                font_size=10.0, mono=True, color=C.from_hex(0x64748B),
+            )
+            cap_r = (rx + 12.0, ly + 52.0, rw - 24.0, max(160.0, lh - 120.0))
+            nb.text_area(
+                "voice_caption_area",
+                "",
+                value=self._voice_caption_text(voice),
+                placeholder="Describe timbre, mic placement, and style...",
+                rect=cap_r,
+            )
+
+    def _render_realization_editor(self, ctx: Any, vw: float, vh: float, real: Node) -> None:
+        """Kind Editor for `realization` (Take) nodes (`SPEC-016` §2)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+        cx, cw = self._content_bounds(vw)
+        px, py, pw, ph = cx, 84.0, cw, vh - 128.0
+        sc.rounded_rect(
+            px, py, pw, ph, corner_radius=8,
+            fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        q_st = self.render_node_status(real.id)
+        q_pos = self.render_queue_position(real.id)
+        is_pending = bool(real.payload.get("pending"))
+        stale = g.is_stale(real.id)
+        dur_s = float(real.payload.get("duration_sec", 0.0))
+        sr = int(real.payload.get("sample_rate", 48000))
+        eng = str(real.payload.get("metrics", {}).get("engine_id") or "?")
+        model = str(real.payload.get("metrics", {}).get("model_ref") or "—")
+        if q_st == "rendering":
+            st_lbl, st_col = "◌ RENDERING...", 0xC084FC
+        elif q_st == "queued":
+            st_lbl, st_col = f"↻ QUEUED (#{q_pos})", 0x38BDF8
+        elif is_pending:
+            st_lbl, st_col = "○ EMPTY (PENDING)", 0x94A3B8
+        elif stale:
+            st_lbl, st_col = "STALE", 0xF59E0B
+        else:
+            st_lbl, st_col = "FRESH", 0x22C55E
+        sc.text(px + 18, py + 16, f"Take Inspector · {_display_name(real)}", font_size=15.0, bold=True, color=C.from_hex(0xF8FAFC))
+        sc.text(
+            px + 18, py + 44,
+            f"ID: {real.id} · Engine: {eng} ({model}) · {dur_s:.2f}s @ {sr} Hz · {st_lbl}",
+            font_size=11.5, mono=True, color=C.from_hex(st_col),
+        )
+        by = py + 78.0
+        bx = px + 18.0
+        for wid, lbl, acc, bw in [
+            ("btn_play_take", "■ Stop" if self.is_playing else "▶ Play Take", 0xEF4444 if self.is_playing else 0x22C55E, 116.0),
+            ("btn_insp_recompute", "↻ Recompute", 0x0EA5E9, 118.0),
+            ("btn_insp_ctx_menu", "⋮ Node Menu", 0x818CF8, 114.0),
+            ("btn_insp_delete", "× Delete Take", 0xEF4444, 118.0),
+        ]:
+            r = (bx, by, bw, 30.0)
+            nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+            bx += bw + 10.0
+
+        # Clickable Provenance Inputs Card
+        sc.text(px + 18, py + 132, "Derivation Recipe Inputs (click to edit · right-click for DAG menu):", font_size=12.0, bold=True, color=C.from_hex(0xCBD5E1))
+        cy = py + 162.0
+        if real.origin is not None and hasattr(real.origin, "inputs"):
+            for slot, ids in sorted(real.origin.inputs.items()):
+                for uid in ids:
+                    if uid not in g:
+                        continue
+                    un = g.get(uid)
+                    row_r = (px + 18.0, cy, min(520.0, pw - 36.0), 30.0)
+                    sc.rounded_rect(*row_r, corner_radius=6, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155))
+                    sc.text(px + 28, cy + 8, f"{slot:<10} ->  {_display_name(un)} ({un.kind} · {un.id})", font_size=11.0, mono=True, color=C.from_hex(0xE2E8F0))
+                    sc.hit_region(f"crumb:{un.id}", *row_r, capture_drag=False, cursor="pointer")
+                    cy += 38.0
+
+    def _render_value_editor(self, ctx: Any, vw: float, vh: float, node: Node) -> None:
+        """Kind Editor for `decimal` and `text` nodes (`SPEC-016` §2)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+        cx, cw = self._content_bounds(vw)
+        px, py, pw, ph = cx, 84.0, cw, vh - 128.0
+        sc.rounded_rect(
+            px, py, pw, ph, corner_radius=8,
+            fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
+        )
+        cur_val = str(node.payload.get("value", ""))
+        if self._val_edit_node_id != node.id:
+            self._val_edit_node_id = node.id
+            self._val_edit_buf = cur_val
+
+        tags = g.tags_for_node(node.id)
+        tag_s = f" · #{', #'.join(tags)}" if tags else ""
+        sc.text(px + 18, py + 16, f"{node.kind.title()} Editor · {_display_name(node)}", font_size=15.0, bold=True, color=C.from_hex(0xF8FAFC))
+        sc.text(
+            px + 18, py + 44,
+            f"ID: {node.id}{tag_s} · {'MUTABLE' if node.is_editable else 'DERIVED (immutable)'}",
+            font_size=11.5, mono=True, color=C.from_hex(0x22C55E if node.is_editable else 0xF59E0B),
+        )
+
+        y = py + 80.0
+        if node.is_editable:
+            in_h = 28.0 if node.kind == "decimal" else 110.0
+            in_r = (px + 18.0, y, min(420.0, pw - 130.0), in_h)
+            if node.kind == "decimal":
+                nb.text_input("val_editor_input", "", value=self._val_edit_buf, placeholder="Value...", rect=in_r)
+            else:
+                nb.text_area("val_editor_input", "", value=self._val_edit_buf, placeholder="Text value...", rect=in_r)
+            sc.hit_region(f"node:{node.id}", *in_r, capture_drag=False)
+            ap_r = (px + min(420.0, pw - 130.0) + 28.0, y, 86.0, 28.0)
+            nb.button("btn_val_apply", "Apply", accent=C.from_hex(0x22C55E), rect=ap_r)
+            y += in_h + 18.0
+        else:
+            cmd_txt = node.origin.command if (node.origin is not None and hasattr(node.origin, "command")) else "derived"
+            params_txt = str(getattr(node.origin, "params", {}))
+            sc.rounded_rect(px + 18, y, min(580.0, pw - 36), 62, corner_radius=6, fill=C.from_hex(0x1E1B12), border_width=1.0, border_color=C.from_hex(0xF59E0B))
+            sc.text(px + 28, y + 10, f"Current value: {cur_val}", font_size=12.5, mono=True, bold=True, color=C.from_hex(0xFBBF24))
+            sc.text(px + 28, y + 34, f"Formula: {cmd_txt} {params_txt}", font_size=10.5, mono=True, color=C.from_hex(0xCBD5E1))
+            y += 74.0
+            for idx, (wid, lbl, acc) in enumerate([
+                ("btn_insp_thaw", "Thaw Editable Copy", 0xF59E0B),
+                ("btn_insp_recompute", "↻ Recompute", 0x0EA5E9),
+            ]):
+                r = (px + 18.0 + idx * 158.0, y, 148.0, 28.0)
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+            y += 42.0
+
+        if node.kind == "decimal":
+            sc.text(px + 18, y, "Live Derivations (Derive & Replace in place):", font_size=11.5, bold=True, color=C.from_hex(0xCBD5E1))
+            y += 24.0
+            for idx, (wid, lbl, acc) in enumerate([
+                ("btn_val_half", "× 0.5 & Replace", 0xF59E0B),
+                ("btn_val_double", "× 2 & Replace", 0xF59E0B),
+                ("btn_val_plus10", "+ 10 & Replace", 0x38BDF8),
+                ("btn_val_minus10", "- 10 & Replace", 0x38BDF8),
+            ]):
+                r = (px + 18.0 + idx * 140.0, y, 130.0, 28.0)
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
+            y += 44.0
+
+        # Clickable upstream & downstream links
+        rel_ids = list(g.upstream(node.id, recursive=False, include_structural=True)) + list(g.downstream(node.id, recursive=False))
+        if rel_ids:
+            sc.text(px + 18, y, "Connected DAG Nodes (click to focus):", font_size=11.5, bold=True, color=C.from_hex(0x94A3B8))
+            y += 24.0
+            for rid in rel_ids[:5]:
+                if rid not in g:
+                    continue
+                rn = g.get(rid)
+                rr = (px + 18.0, y, min(480.0, pw - 36.0), 28.0)
+                sc.rounded_rect(*rr, corner_radius=5, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155))
+                sc.text(px + 28, y + 7, f"{_display_name(rn)} ({rn.kind} · {rn.id})", font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0))
+                sc.hit_region(f"crumb:{rn.id}", *rr, capture_drag=False, cursor="pointer")
+                y += 34.0
+
+    # --- Interactive GPU `curve` Kind Editor (`SPEC-028`) ---
+
+    @staticmethod
+    def _curve_domain(node: Node) -> tuple[float, float, float]:
+        """Return `(max_beat, v_min, v_max)` for displaying/editing a `curve` node."""
+        pts = list(node.payload.get("points") or ())
+        unit = str(node.payload.get("unit") or "").strip().lower()
+        max_b = max(4.0, max((float(pt.get("beat", 0.0)) for pt in pts), default=4.0))
+        if unit == "db":
+            v_min, v_max = -24.0, 6.0
+        elif unit == "pan":
+            v_min, v_max = -1.0, 1.0
+        elif unit in ("norm", "prob", "ratio"):
+            v_min, v_max = 0.0, 1.0
+        else:
+            vals = [float(pt.get("value", 0.0)) for pt in pts] or [0.0, 1.0]
+            v_min, v_max = min(vals) - 1.0, max(vals) + 1.0
+        for pt in pts:
+            v = float(pt.get("value", 0.0))
+            if v < v_min:
+                v_min = math.floor(v - 1.0)
+            if v > v_max:
+                v_max = math.ceil(v + 1.0)
+        if v_max <= v_min + 1e-4:
+            v_max = v_min + 1.0
+        return max_b, v_min, v_max
+
+    def _curve_local_to_bv(self, node: Node, lx: float, ly: float) -> tuple[float, float]:
+        _cx, _cy, cw, ch = self._curve_rect
+        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 26.0
+        plot_w = max(40.0, cw - pad_l - pad_r)
+        plot_h = max(40.0, ch - pad_t - pad_b)
+        max_b, v_min, v_max = self._curve_domain(node)
+        fx = max(0.0, min(1.0, (lx - pad_l) / plot_w))
+        fy = max(0.0, min(1.0, 1.0 - (ly - pad_t) / plot_h))
+        beat = round((fx * max_b) * 4.0) / 4.0
+        raw_v = v_min + fy * (v_max - v_min)
+        step_v = 0.5 if (v_max - v_min) > 4.0 else 0.05
+        val = round(raw_v / step_v) * step_v
+        return max(0.0, beat), round(val, 3)
+
+    def _curve_bv_to_local(self, node: Node, beat: float, value: float) -> tuple[float, float]:
+        _cx, _cy, cw, ch = self._curve_rect
+        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 26.0
+        plot_w = max(40.0, cw - pad_l - pad_r)
+        plot_h = max(40.0, ch - pad_t - pad_b)
+        max_b, v_min, v_max = self._curve_domain(node)
+        x = pad_l + (max(0.0, min(max_b, beat)) / max(0.01, max_b)) * plot_w
+        y = pad_t + (1.0 - (value - v_min) / max(1e-4, v_max - v_min)) * plot_h
+        return x, y
+
+    def _handle_curve_pointer_down(self, ctx: Any, lx: float, ly: float, btn: str) -> None:
+        focal = self._focal_node()
+        if focal is None or focal.kind != "curve" or not focal.is_editable:
+            return
+        pts = list(focal.payload.get("points") or ())
+        hit_idx: int | None = None
+        best_d = 12.0
+        for i, pt in enumerate(pts):
+            px_i, py_i = self._curve_bv_to_local(focal, float(pt.get("beat", 0.0)), float(pt.get("value", 0.0)))
+            d = math.hypot(lx - px_i, ly - py_i)
+            if d <= best_d:
+                best_d = d
+                hit_idx = i
+
+        if btn == "right":
+            if hit_idx is not None:
+                res = self.run_command(format_command("curve.delete_point", focal.id, idx=hit_idx), ctx=ctx)
+                if res.ok:
+                    self._curve_selected_pt = max(0, hit_idx - 1) if len(pts) > 1 else None
+            return
+
+        if btn != "left":
+            return
+
+        if hit_idx is not None:
+            self._curve_selected_pt = hit_idx
+            pt = pts[hit_idx]
+            self._curve_drag = {
+                "curve_id": focal.id,
+                "idx": hit_idx,
+                "last_b": float(pt.get("beat", 0.0)),
+                "last_v": float(pt.get("value", 0.0)),
+            }
+            return
+
+        # Left-click empty grid: add breakpoint!
+        beat, val = self._curve_local_to_bv(focal, lx, ly)
+        res = self.run_command(format_command("curve.add_point", focal.id, beat=beat, value=val), ctx=ctx, toast=False)
+        if res.ok:
+            new_idx = int(res.data.get("index", len(pts)))
+            self._curve_selected_pt = new_idx
+            self._curve_drag = {"curve_id": focal.id, "idx": new_idx, "last_b": beat, "last_v": val}
+
+    def _handle_curve_pointer_move(self, ctx: Any, lx: float, ly: float) -> None:
+        if not self._curve_drag:
+            return
+        cid = str(self._curve_drag["curve_id"])
+        if cid not in self.controller.graph:
+            return
+        cn = self.controller.graph.get(cid)
+        if cn.kind != "curve" or not cn.is_editable:
+            return
+        beat, val = self._curve_local_to_bv(cn, lx, ly)
+        if abs(beat - float(self._curve_drag["last_b"])) > 1e-4 or abs(val - float(self._curve_drag["last_v"])) > 1e-4:
+            idx = int(self._curve_drag["idx"])
+            res = self.run_command(format_command("curve.move_point", cid, idx=idx, beat=beat, value=val), ctx=ctx, toast=False)
+            if res.ok:
+                new_idx = int(res.data.get("index", idx))
+                self._curve_drag["idx"] = new_idx
+                self._curve_drag["last_b"] = beat
+                self._curve_drag["last_v"] = val
+                self._curve_selected_pt = new_idx
+
+    def _render_curve_editor(self, ctx: Any, vw: float, vh: float, node: Node) -> None:
+        """Interactive GPU Breakpoint Curve Editor (`SPEC-028`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        cx, cw = self._content_bounds(vw)
+
+        # Toolbar: Name + 6 1-click Presets + Point Interp / Del + Back to Track
+        sc.rounded_rect(
+            cx, 84, cw, 34, corner_radius=7,
+            fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        nb.button("btn_cv_back_track", "← Track", accent=C.from_hex(0x334155), rect=(cx + 6.0, 87.0, 66.0, 28.0))
+        nb.text_input("curve_rename", "", value=_display_name(node), placeholder="Curve name...", rect=(cx + 78.0, 87.0, 148.0, 28.0))
+        bx = cx + 232.0
+        short_lbls = {"fade_in": "Fade In", "fade_out": "Fade Out", "boost": "Boost", "duck": "Duck", "pan_lr": "Pan L→R", "pan_rl": "Pan R→L"}
+        for pkey, pspec in AUTOMATION_PRESETS.items():
+            pw_b = 68.0 if cw >= 980.0 else 58.0
+            if bx + pw_b < vw - 170.0:
+                nb.button(f"btn_cv_pre_{pkey}", short_lbls.get(pkey, str(pspec["label"])), accent=C.from_hex(0x4F46E5), rect=(bx, 87.0, pw_b, 28.0))
+                bx += pw_b + 4.0
+
+        pts = list(node.payload.get("points") or ())
+        sel_pt = pts[self._curve_selected_pt] if (self._curve_selected_pt is not None and 0 <= self._curve_selected_pt < len(pts)) else None
+        cur_interp = str(sel_pt.get("interp", "linear")).upper() if sel_pt is not None else "LIN"
+        nb.button("btn_cv_tog_interp", f"Mode: {cur_interp}", accent=C.from_hex(0x0284C7), rect=(vw - 166.0, 87.0, 84.0, 28.0))
+        nb.button("btn_cv_del_pt", "× Del Pt", accent=C.from_hex(0xDC2626 if len(pts) > 1 else 0x334155), rect=(vw - 78.0, 87.0, 66.0, 28.0))
+
+        # Main Breakpoint Canvas Card
+        gx, gy, gw = cx, 124.0, cw
+        gh = max(240.0, vh - gy - 62.0)
+        self._curve_rect = (gx, gy + 28.0, gw, gh - 28.0)
+        sc.rounded_rect(gx, gy, gw, gh, corner_radius=8, fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x334155))
+        sc.rounded_rect(gx, gy, gw, 28.0, corner_radius=0, fill=C.from_hex(0x111827))
+        unit = str(node.payload.get("unit") or "norm")
+        sel_txt = (
+            f" · Selected #{self._curve_selected_pt}: beat={float(sel_pt['beat']):g}, val={float(sel_pt['value']):g} {unit} ({cur_interp})"
+            if sel_pt is not None
+            else ""
+        )
+        sc.text(
+            gx + 12.0, gy + 7.0,
+            f"Curve Editor · {_display_name(node)} ({len(pts)} pts · {unit}){sel_txt} · Click=Add · Drag=Move · Right-Click=Delete",
+            font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0), max_width=gw - 24.0,
+        )
+
+        # Plot grid & axes
+        ccx, ccy, ccw, cch = self._curve_rect
+        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 26.0
+        plot_x = ccx + pad_l
+        plot_y = ccy + pad_t
+        plot_w = max(40.0, ccw - pad_l - pad_r)
+        plot_h = max(40.0, cch - pad_t - pad_b)
+        max_b, v_min, v_max = self._curve_domain(node)
+
+        sc.rounded_rect(plot_x, plot_y, plot_w, plot_h, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x1E293B))
+
+        # Horizontal value gridlines
+        n_rows = 6
+        for ri in range(n_rows + 1):
+            frac = ri / float(n_rows)
+            val = v_max - frac * (v_max - v_min)
+            yy = plot_y + frac * plot_h
+            is_zero = abs(val) < 0.05
+            sc.rounded_rect(plot_x, yy, plot_w, 1.4 if is_zero else 1.0, fill=C.from_hex(0x475569 if is_zero else 0x172033))
+            sc.text(ccx + 6.0, yy - 5.0, f"{val:+.1f}" if abs(v_max - v_min) <= 4.0 else f"{val:+.0f}", font_size=9.5, mono=True, color=C.from_hex(0xCBD5E1 if is_zero else 0x64748B))
+
+        # Vertical beat gridlines
+        n_beats_i = max(1, int(math.ceil(max_b)))
+        beat_step_g = 1 if n_beats_i <= 16 else (2 if n_beats_i <= 32 else 4)
+        for bi in range(0, n_beats_i + 1, beat_step_g):
+            xx = plot_x + (float(bi) / max(0.01, max_b)) * plot_w
+            sc.rounded_rect(xx, plot_y, 1.2 if bi % 4 == 0 else 1.0, plot_h, fill=C.from_hex(0x334155 if bi % 4 == 0 else 0x172033))
+            sc.text(xx - 4.0, plot_y + plot_h + 6.0, f"{bi}b", font_size=9.0, mono=True, color=C.from_hex(0x64748B))
+
+        # Curve polyline (honoring `linear` & `step`)
+        poly: list[tuple[float, float]] = []
+        screen_pts: list[tuple[float, float, int]] = []
+        for i, pt in enumerate(pts):
+            lx_p, ly_p = self._curve_bv_to_local(node, float(pt.get("beat", 0.0)), float(pt.get("value", 0.0)))
+            sx_p, sy_p = ccx + lx_p, ccy + ly_p
+            if i > 0 and str(pts[i - 1].get("interp", "linear")).lower() == "step":
+                poly.append((sx_p, poly[-1][1]))
+            poly.append((sx_p, sy_p))
+            screen_pts.append((sx_p, sy_p, i))
+        if len(poly) >= 2:
+            sc.polyline(poly, stroke_width=2.8, color=C.from_hex(0xA855F7))
+
+        # Breakpoint diamond handles
+        for sx_p, sy_p, i in screen_pts:
+            is_sel = i == self._curve_selected_pt
+            is_step = str(pts[i].get("interp", "linear")).lower() == "step"
+            r_pt = 7.0 if is_sel else 5.5
+            fill_c = 0x38BDF8 if is_sel else (0xF59E0B if is_step else 0xE9D5FF)
+            sc.polygon(
+                [(sx_p, sy_p - r_pt), (sx_p + r_pt, sy_p), (sx_p, sy_p + r_pt), (sx_p - r_pt, sy_p)],
+                fill=C.from_hex(fill_c),
+                stroke_width=1.6,
+                stroke_color=C.from_hex(0xF8FAFC),
+            )
+            if is_sel:
+                sc.text(
+                    sx_p + 10.0, sy_p - 12.0,
+                    f"({float(pts[i]['beat']):g}b, {float(pts[i]['value']):g})",
+                    font_size=9.5, mono=True, bold=True, color=C.from_hex(0x38BDF8),
+                )
+
+        sc.hit_region("curve_canvas", ccx, ccy, ccw, cch, capture_drag=True, cursor="crosshair")

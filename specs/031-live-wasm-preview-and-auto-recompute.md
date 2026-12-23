@@ -1,5 +1,7 @@
 # SPEC-031: Live WASM Cartridge Preview, Audition & Auto-Recompute (`WRK-036`)
 
+**Status:** Verified (shipped)
+
 > Shared seam across `engine/wasm_synth_engine.py` (`skip_eval=True` low-latency preview mode) and `ui/gesso_app.py` (live WASM Piano Roll / Step Sequencer playback, Voice Editor `♪ Audition` & `⚡ Live` debounced auto-recompute for stale WASM takes).
 
 ## Motivation

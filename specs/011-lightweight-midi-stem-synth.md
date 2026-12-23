@@ -1,6 +1,6 @@
 # Spec 011: `WRK-007-light` — Lightweight ~58M Polyphonic MIDI-to-Stem Flow-Matching Synth
 
-- **Status:** approved *(requested by user for remaining Month-2 Modal budget; `WRK-007-full` cross-element context + drums deferred to next month)*
+- **Status:** Verified (shipped)
 - **Work Card:** `WRK-007-light`
 - **Depends On:** `specs/009-finnish-flow-matching-svs.md`, `engine/svs_model.py` (`BigVGAN-v2 44.1 kHz / 128-mel` shared vocoder & `HybridDiTBlock` primitives)
 - **Core Boundary:** All ML/audio code lives strictly in `engine/` and `engine/training/`; `core/` remains 100% pure Python (`G06-core-boundary`).

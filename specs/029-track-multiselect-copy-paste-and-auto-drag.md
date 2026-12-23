@@ -1,5 +1,7 @@
 # SPEC-029: Track Timeline Multi-Select, Copy/Paste/Duplicate & Cross-Lane Automation Drag (`WRK-033`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Active (`WRK-033`)
 > **Seams:** `ui/commands.py` ↔ `ui/gesso_app.py`
 

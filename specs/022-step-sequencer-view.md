@@ -1,5 +1,7 @@
 # Spec 022: Interactive Step Sequencer View over Canonical `phrase` Notes (`WRK-015`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Spec ready (`2026-12-21`).
 > **Goal:** Add an interactive, tactile 16-step **Step Sequencer** view mode (`Piano | Steps`) directly inside Super Studio's Gesso Phrase Editor (`ui/gesso_app.py`), operating on the **exact same canonical `phrase.payload["notes"]`** with full Undo/Redo, supporting both **GM Drum Kit** lanes (paired natively with `gestate_drums_v1`) and **`#project.key` Diatonic Scale** lanes for melodic patterns.
 

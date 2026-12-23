@@ -1,5 +1,7 @@
 # Spec 032: Notation Editor (Sheet Music View) & Multi-Stave Partituuri (`score`) Node (`WRK-038`)
 
+**Status:** Verified (shipped)
+
 > **Status:** Spec ready (`2026-12-22`).
 > **Goal:** Add a pure-Python music-notation engraving engine (`core/notation.py`), a canonical multi-stave Partituuri (`score`) DAG node kind in `core/`, a `Piano | Steps | Score` view toggle inside the single-Phrase Editor, and a dedicated Gesso GPU Multi-Stave Partituuri Editor with vertical beat-aligned staves, live multi-instrument polyphonic preview, and 1-click **Score → Track** rendering.
 

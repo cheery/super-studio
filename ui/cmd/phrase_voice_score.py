@@ -1,0 +1,1077 @@
+"""CommandBus handlers for phrase.create, note.*, step.*, lyrics.*, voice.*, wasm.import, and score.*."""
+from __future__ import annotations
+
+from .shared import *  # noqa: F401,F403
+
+
+class CmdPhraseVoiceScoreMixin:
+    def _dispatch_phrase_voice_score(self, cmd: ParsedCommand, v: str, args: tuple[str, ...], kw: dict[str, str], c: StudioApp, g: Any) -> tuple[str, dict[str, Any], bool, str] | None:
+        # ---- Composer ----
+        if v == "phrase.create":
+            name = kw.get("name") or (args[0] if args else f"Phrase {len(g.nodes(kind='phrase')) + 1}")
+            bars = float(kw.get("bars", "4"))
+            lyrics = kw.get("lyrics", "")
+            node_id = kw.get("node_id")
+            res = c.create_node({
+                "kind": "phrase",
+                "node_id": node_id,
+                "name": name,
+                "label": name,
+                "payload": {
+                    "name": name,
+                    "length_bars": bars,
+                    "notes": [],
+                    "lyrics_text": lyrics,
+                    "language": kw.get("language", "fi"),
+                },
+            })
+            created_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", created_id)
+            canon = format_command(
+                "phrase.create",
+                name=name,
+                bars=int(bars) if bars.is_integer() else bars,
+                node_id=created_id,
+            )
+            return f"Created phrase {name} ({created_id})", res, True, canon
+
+        if v == "note.add":
+            if len(args) < 1:
+                raise ValueError("Usage: note.add <phrase_id> beat=0 dur=0.5 pitch=60 [vel=96]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            beat = float(kw.get("beat", "0"))
+            dur = float(kw.get("dur", "0.5"))
+            pitch = int(kw.get("pitch", "60"))
+            vel = int(kw.get("vel", "96"))
+            syl = kw.get("syllable", "")
+            p = phrase.payload_copy()
+            notes = list(p.get("notes") or [])
+            nt: dict[str, Any] = {"start_beat": beat, "dur_beats": dur, "pitch": pitch, "velocity": vel}
+            if syl:
+                nt["syllable"] = syl
+            notes.append(nt)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.add", pid, beat=beat, dur=dur, pitch=pitch, vel=vel)
+            return f"Added note pitch={pitch} @ beat {beat:g}", {"index": len(notes) - 1, **res}, True, canon
+
+        if v == "step.toggle":
+            if len(args) < 1:
+                raise ValueError("Usage: step.toggle <phrase_id> pitch=36 beat=0 [dur=0.25] [vel=104] [cycle=true]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            pitch = int(kw.get("pitch", "36"))
+            if not (0 <= pitch <= 127):
+                raise ValueError(f"MIDI pitch must be in 0..127, got {pitch}")
+            beat = round(float(kw.get("beat", "0")), 4)
+            if beat < 0.0:
+                raise ValueError(f"Step beat must be >= 0, got {beat}")
+            dur = round(float(kw.get("dur", "0.25")), 4)
+            if dur <= 0.0:
+                raise ValueError(f"Step duration must be > 0, got {dur}")
+            vel = max(1, min(127, int(kw.get("vel", "104"))))
+            cycle = kw.get("cycle", "true").strip().lower() not in ("0", "false", "no")
+
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            hit_idx = -1
+            for idx_n, n in enumerate(notes):
+                if int(n.get("pitch", -1)) == pitch and abs(float(Decimal(str(n.get("start_beat", 0)))) - beat) < 0.04:
+                    hit_idx = idx_n
+                    break
+
+            action = "added"
+            out_vel = vel
+            if hit_idx >= 0:
+                if not cycle:
+                    notes.pop(hit_idx)
+                    action = "off"
+                    out_vel = 0
+                else:
+                    cur_v = int(notes[hit_idx].get("velocity", 104))
+                    if 80 <= cur_v <= 115:
+                        notes[hit_idx]["velocity"] = 125
+                        action = "accent"
+                        out_vel = 125
+                    elif cur_v > 115:
+                        notes[hit_idx]["velocity"] = 56
+                        action = "ghost"
+                        out_vel = 56
+                    else:
+                        notes.pop(hit_idx)
+                        action = "off"
+                        out_vel = 0
+            else:
+                notes.append({"start_beat": beat, "dur_beats": dur, "pitch": pitch, "velocity": vel})
+                action = "on"
+                out_vel = vel
+
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("step.toggle", pid, pitch=pitch, beat=beat, dur=dur, vel=vel, cycle=cycle)
+            return f"Step p={pitch} @ {beat:g} -> {action}", {"action": action, "velocity": out_vel, "count": len(notes), **res}, True, canon
+
+        if v == "step.clear_row":
+            if len(args) < 1:
+                raise ValueError("Usage: step.clear_row <phrase_id> pitch=36 [bar=0]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            pitch = int(kw.get("pitch", "36"))
+            bar_filter = int(kw["bar"]) if "bar" in kw else None
+            p = phrase.payload_copy()
+            bpb = beats_per_bar(p.get("time_sig", "4/4"))
+            orig_notes = [dict(n) for n in (p.get("notes") or [])]
+            kept: list[dict[str, Any]] = []
+            removed = 0
+            for n in orig_notes:
+                npitch = int(n.get("pitch", -1))
+                nbeat = float(Decimal(str(n.get("start_beat", 0))))
+                in_bar = True if bar_filter is None else (bar_filter * bpb - 1e-4 <= nbeat < (bar_filter + 1) * bpb - 1e-4)
+                if npitch == pitch and in_bar:
+                    removed += 1
+                else:
+                    kept.append(n)
+            p["notes"] = kept
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("step.clear_row", pid, pitch=pitch, bar=bar_filter)
+            return f"Cleared {removed} step(s) on pitch={pitch}", {"removed": removed, "count": len(kept), **res}, True, canon
+
+        if v == "note.move":
+            if len(args) < 1:
+                raise ValueError("Usage: note.move <phrase_id> idx=0 beat=1.0 pitch=62")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idx = int(kw["idx"])
+            beat = float(kw["beat"])
+            pitch = int(kw["pitch"])
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            if not (0 <= idx < len(notes)):
+                raise IndexError(f"Note index {idx} out of range (0..{len(notes) - 1})")
+            notes[idx]["start_beat"] = beat
+            notes[idx]["pitch"] = pitch
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.move", pid, idx=idx, beat=beat, pitch=pitch)
+            return f"Moved note #{idx} -> beat {beat:g}, pitch {pitch}", res, True, canon
+
+        if v == "note.resize":
+            if len(args) < 1:
+                raise ValueError("Usage: note.resize <phrase_id> idx=0 dur=1.5")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idx = int(kw["idx"])
+            dur = float(kw["dur"])
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            if not (0 <= idx < len(notes)):
+                raise IndexError(f"Note index {idx} out of range")
+            notes[idx]["dur_beats"] = dur
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.resize", pid, idx=idx, dur=dur)
+            return f"Resized note #{idx} -> dur {dur:g}", res, True, canon
+
+        if v == "note.delete":
+            if len(args) < 1:
+                raise ValueError("Usage: note.delete <phrase_id> idx=0")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idx = int(kw["idx"])
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            if not (0 <= idx < len(notes)):
+                raise IndexError(f"Note index {idx} out of range")
+            notes.pop(idx)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.delete", pid, idx=idx)
+            return f"Deleted note #{idx}", res, True, canon
+
+        if v == "phrase.set_bars":
+            if len(args) < 2:
+                raise ValueError("Usage: phrase.set_bars <phrase_id> <bars>")
+            pid = self._resolve_node_ref(args[0])
+            bars = float(args[1])
+            if not (1.0 <= bars <= 64.0):
+                raise ValueError(f"Phrase length_bars must be in [1, 64], got {bars}")
+            phrase = g.get(pid)
+            p = phrase.payload_copy()
+            p["length_bars"] = int(bars) if bars.is_integer() else bars
+            res = c.update_node(pid, {"payload": p})
+            return f"Phrase length = {p['length_bars']} bars", res, True, format_command("phrase.set_bars", pid, p["length_bars"])
+
+        if v == "phrase.set_meter":
+            if len(args) < 2:
+                raise ValueError("Usage: phrase.set_meter <phrase_id> <num/den>")
+            pid = self._resolve_node_ref(args[0])
+            ts = canonical_time_sig(args[1])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            if not phrase.is_editable:
+                raise ValueError(f"Phrase `{pid}` is derived/immutable — thaw it first")
+            p = phrase.payload_copy()
+            if ts == "4/4":
+                p.pop("time_sig", None)
+            else:
+                p["time_sig"] = ts
+            res = c.update_node(pid, {"payload": p})
+            return f"Phrase meter = {ts}", res, True, format_command("phrase.set_meter", pid, ts)
+
+        if v == "note.move_many":
+            if len(args) < 1 or "indices" not in kw:
+                raise ValueError("Usage: note.move_many <phrase_id> indices=0,1 dbeat=1.0 dpitch=0")
+            pid = self._resolve_node_ref(args[0])
+            idxs = _parse_indices(kw["indices"])
+            dbeat = float(kw.get("dbeat", "0"))
+            dpitch = int(kw.get("dpitch", "0"))
+            phrase = g.get(pid)
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            if not idxs:
+                raise ValueError("No note indices specified")
+            min_b = min(float(notes[i].get("start_beat", 0.0)) for i in idxs if 0 <= i < len(notes))
+            eff_db = max(-min_b, dbeat)
+            for i in idxs:
+                if 0 <= i < len(notes):
+                    notes[i]["start_beat"] = max(0.0, round((float(notes[i].get("start_beat", 0.0)) + eff_db) * 16.0) / 16.0)
+                    notes[i]["pitch"] = max(0, min(127, int(notes[i].get("pitch", 60)) + dpitch))
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.move_many", pid, indices=",".join(str(i) for i in idxs), dbeat=eff_db, dpitch=dpitch)
+            return f"Moved {len(idxs)} note(s)", res, True, canon
+
+        if v == "note.delete_many":
+            if len(args) < 1 or "indices" not in kw:
+                raise ValueError("Usage: note.delete_many <phrase_id> indices=0,1")
+            pid = self._resolve_node_ref(args[0])
+            idxs = _parse_indices(kw["indices"])
+            phrase = g.get(pid)
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            idx_set = {i for i in idxs if 0 <= i < len(notes)}
+            if not idx_set:
+                raise IndexError("No valid note indices to delete")
+            p["notes"] = [n for i, n in enumerate(notes) if i not in idx_set]
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("note.delete_many", pid, indices=",".join(str(i) for i in sorted(idx_set)))
+            return f"Deleted {len(idx_set)} note(s)", res, True, canon
+
+        if v == "note.transpose":
+            if len(args) < 1 or "semitones" not in kw:
+                raise ValueError("Usage: note.transpose <phrase_id> semitones=12 [indices=0,1]")
+            pid = self._resolve_node_ref(args[0])
+            semi = int(kw["semitones"])
+            phrase = g.get(pid)
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            target_idxs = _parse_indices(kw["indices"]) if kw.get("indices") else list(range(len(notes)))
+            for i in target_idxs:
+                if 0 <= i < len(notes):
+                    notes[i]["pitch"] = max(0, min(127, int(notes[i].get("pitch", 60)) + semi))
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            sign = "+" if semi >= 0 else ""
+            canon = format_command("note.transpose", pid, semitones=semi, indices=kw.get("indices"))
+            return f"Transposed {len(target_idxs)} note(s) by {sign}{semi}st", res, True, canon
+
+        if v in ("note.set_shell", "note.toggle_shell"):
+            if len(args) < 1 or ("idx" not in kw and "indices" not in kw) or "type" not in kw:
+                raise ValueError(f"Usage: {v} <phrase_id> idx=0[,1] type=slide|vibrato|tremolo|volume|swell|accent|staccato [param=val ...]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            idxs = _parse_indices(str(kw.get("indices", kw.get("idx", ""))))
+            st = str(kw["type"]).strip().lower()
+            if st not in NOTE_SHELL_SPECS:
+                raise ValueError(f"Unknown note shell type `{st}` (valid: {', '.join(NOTE_SHELL_SPECS)})")
+            overrides: dict[str, Any] = {}
+            for k, val in kw.items():
+                if k in ("idx", "indices", "type"):
+                    continue
+                overrides[k] = val
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            valid_idxs = [i for i in idxs if 0 <= i < len(notes)]
+            if not valid_idxs:
+                raise IndexError("No valid note indices specified")
+            # For multi-select toggle: if ALL selected wear it (and no overrides), remove from all; else apply to all
+            if v == "note.toggle_shell" and not overrides:
+                all_have = all(find_note_shell(notes[i].get("shells"), st) is not None for i in valid_idxs)
+                for i in valid_idxs:
+                    cur = list(notes[i].get("shells") or [])
+                    nxt = remove_note_shell(cur, st) if all_have else apply_note_shell(cur, st)
+                    if nxt:
+                        notes[i]["shells"] = nxt
+                    else:
+                        notes[i].pop("shells", None)
+                verb_txt = "Removed" if all_have else "Applied"
+            else:
+                for i in valid_idxs:
+                    cur = list(notes[i].get("shells") or [])
+                    nxt = apply_note_shell(cur, st, **overrides) if v == "note.set_shell" else toggle_note_shell(cur, st, **overrides)
+                    if nxt:
+                        notes[i]["shells"] = nxt
+                    else:
+                        notes[i].pop("shells", None)
+                verb_txt = "Set"
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            idx_s = ",".join(str(i) for i in valid_idxs)
+            canon = format_command(v, pid, idx=idx_s, type=st, **overrides)
+            return f"{verb_txt} `{st}` shell on {len(valid_idxs)} note(s)", res, True, canon
+
+        if v == "note.remove_shell":
+            if len(args) < 1 or ("idx" not in kw and "indices" not in kw) or "type" not in kw:
+                raise ValueError("Usage: note.remove_shell <phrase_id> idx=0[,1] type=slide")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idxs = _parse_indices(str(kw.get("indices", kw.get("idx", ""))))
+            st = str(kw["type"]).strip().lower()
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            valid_idxs = [i for i in idxs if 0 <= i < len(notes)]
+            if not valid_idxs:
+                raise IndexError("No valid note indices specified")
+            for i in valid_idxs:
+                nxt = remove_note_shell(notes[i].get("shells"), st)
+                if nxt:
+                    notes[i]["shells"] = nxt
+                else:
+                    notes[i].pop("shells", None)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            idx_s = ",".join(str(i) for i in valid_idxs)
+            return f"Removed `{st}` shell from {len(valid_idxs)} note(s)", res, True, format_command("note.remove_shell", pid, idx=idx_s, type=st)
+
+        if v == "note.clear_shells":
+            if len(args) < 1 or ("idx" not in kw and "indices" not in kw):
+                raise ValueError("Usage: note.clear_shells <phrase_id> idx=0[,1]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idxs = _parse_indices(str(kw.get("indices", kw.get("idx", ""))))
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            valid_idxs = [i for i in idxs if 0 <= i < len(notes)]
+            if not valid_idxs:
+                raise IndexError("No valid note indices specified")
+            for i in valid_idxs:
+                notes[i].pop("shells", None)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            idx_s = ",".join(str(i) for i in valid_idxs)
+            return f"Cleared shells on {len(valid_idxs)} note(s)", res, True, format_command("note.clear_shells", pid, idx=idx_s)
+
+        if v == "note.set_slide":
+            if len(args) < 1 or ("idx" not in kw and "indices" not in kw):
+                raise ValueError("Usage: note.set_slide <phrase_id> idx=0 [in_st=-2] [in_beats=0.25] [out_st=0] [out_beats=0.25] [curve=smooth]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            idxs = _parse_indices(str(kw.get("indices", kw.get("idx", ""))))
+            slide_kw = {k: kw[k] for k in ("in_st", "in_beats", "out_st", "out_beats", "curve") if k in kw}
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            valid_idxs = [i for i in idxs if 0 <= i < len(notes)]
+            if not valid_idxs:
+                raise IndexError("No valid note indices specified")
+            for i in valid_idxs:
+                notes[i]["shells"] = apply_note_shell(notes[i].get("shells"), "slide", **slide_kw)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            idx_s = ",".join(str(i) for i in valid_idxs)
+            return f"Updated slide on {len(valid_idxs)} note(s)", res, True, format_command("note.set_slide", pid, idx=idx_s, **slide_kw)
+
+        if v == "note.paste":
+            if len(args) < 1 or "notes_json" not in kw:
+                raise ValueError("Usage: note.paste <phrase_id> notes_json=<json> [offset_beat=0]")
+            pid = self._resolve_node_ref(args[0])
+            raw_list = json.loads(kw["notes_json"])
+            if not isinstance(raw_list, list) or not raw_list:
+                raise ValueError("`notes_json` must be a non-empty JSON list of note dicts")
+            offset_b = float(kw.get("offset_beat", "0"))
+            phrase = g.get(pid)
+            p = phrase.payload_copy()
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            start_idx = len(notes)
+            for item in raw_list:
+                nt = dict(item)
+                nt["start_beat"] = max(0.0, float(nt.get("start_beat", 0.0)) + offset_b)
+                nt["dur_beats"] = max(0.0625, float(nt.get("dur_beats", nt.get("duration_beats", 0.5))))
+                nt["pitch"] = max(0, min(127, int(nt.get("pitch", 60))))
+                nt["velocity"] = max(1, min(127, int(nt.get("velocity", 96))))
+                notes.append(nt)
+            p["notes"] = notes
+            res = c.update_node(pid, {"payload": p})
+            new_idxs = list(range(start_idx, len(notes)))
+            canon = format_command("note.paste", pid, notes_json=kw["notes_json"], offset_beat=offset_b)
+            return f"Pasted {len(new_idxs)} note(s)", {"indices": new_idxs, **res}, True, canon
+
+        if v == "lyrics.set":
+            if len(args) < 2:
+                raise ValueError("Usage: lyrics.set <phrase_id> <text>")
+            pid = self._resolve_node_ref(args[0])
+            text = args[1]
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"`lyrics.set` expects a `phrase` node, got `{phrase.kind}` ({pid})")
+            lnid = phrase.payload.get("lyrics_node_id")
+            if lnid and str(lnid) in g and g.get(str(lnid)).is_editable:
+                ln = g.get(str(lnid))
+                lp = ln.payload_copy()
+                lp["value"] = text
+                res = c.update_node(ln.id, {"payload": lp})
+                with c._lock:
+                    casc = c.runner.cascade_stale_procedural_phrases(c.graph, ln.id)
+                    if casc:
+                        c._save()
+                        res = {**res, "cascaded_ids": list(casc), "state": c.get_state()}
+            elif phrase.is_editable:
+                pp = phrase.payload_copy()
+                pp["lyrics_text"] = text
+                res = c.update_node(pid, {"payload": pp})
+                with c._lock:
+                    casc = c.runner.cascade_stale_procedural_phrases(c.graph, pid)
+                    if casc:
+                        c._save()
+                        res = {**res, "cascaded_ids": list(casc), "state": c.get_state()}
+            else:
+                # Derived `phrase.*` node: auto-create an editable `text` lyrics node & attach via `origin.inputs["lyrics"]` (`SPEC-039`)
+                disp = phrase.name or phrase.label or str(phrase.payload.get("name") or pid)
+                lang = str(phrase.payload.get("language") or "fi").strip() or "fi"
+                lyr_name = f"Lyrics: {disp}"
+                created = c.create_node({
+                    "kind": "text",
+                    "name": lyr_name,
+                    "label": lyr_name,
+                    "payload": {"value": text, "language": lang, "role": "lyrics"},
+                })
+                new_tid = str(created["node"]["id"])
+                res = c.command_update_procedural_phrase({
+                    "node_id": pid,
+                    "inputs": {"lyrics": (new_tid,)},
+                })
+                res["lyrics_node_id"] = new_tid
+            self._call_hook("on_graph_changed")
+            canon = format_command("lyrics.set", pid, text)
+            return f"Updated lyrics on {pid}", res, True, canon
+
+        if v == "lyrics.attach":
+            if len(args) < 2:
+                raise ValueError("Usage: lyrics.attach <phrase_id> <text_node_id|new|none>")
+            pid = self._resolve_node_ref(args[0])
+            target_raw = str(args[1]).strip()
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"`lyrics.attach` expects a `phrase` node, got `{phrase.kind}` ({pid})")
+            low = target_raw.lower()
+            if low in ("none", "off", "detach", "clear", "auto", "inline"):
+                if phrase.is_editable:
+                    pp = phrase.payload_copy()
+                    old_lnid = pp.pop("lyrics_node_id", None)
+                    if old_lnid and str(old_lnid) in g and not str(pp.get("lyrics_text", "")).strip():
+                        pp["lyrics_text"] = g.get(str(old_lnid)).as_text()
+                    res = c.update_node(pid, {"payload": pp})
+                    with c._lock:
+                        casc = c.runner.cascade_stale_procedural_phrases(c.graph, pid)
+                        if casc:
+                            c._save()
+                            res = {**res, "cascaded_ids": list(casc), "state": c.get_state()}
+                else:
+                    res = c.command_update_procedural_phrase({
+                        "node_id": pid,
+                        "inputs": {"lyrics": ()},
+                    })
+                self._call_hook("on_graph_changed")
+                canon = format_command("lyrics.attach", pid, "none")
+                return f"Detached lyrics node from {pid}", res, True, canon
+
+            if low == "new":
+                disp = phrase.name or phrase.label or str(phrase.payload.get("name") or pid)
+                lang = str(phrase.payload.get("language") or "fi").strip() or "fi"
+                cur_txt = ""
+                old_lnid = phrase.payload.get("lyrics_node_id")
+                if old_lnid and str(old_lnid) in g:
+                    cur_txt = g.get(str(old_lnid)).as_text()
+                else:
+                    cur_txt = str(phrase.payload.get("lyrics_text", ""))
+                lyr_name = kw.get("name") or f"Lyrics: {disp}"
+                created = c.create_node({
+                    "kind": "text",
+                    "name": lyr_name,
+                    "label": lyr_name,
+                    "payload": {"value": cur_txt, "language": lang, "role": "lyrics"},
+                })
+                tid = str(created["node"]["id"])
+            else:
+                tid = self._resolve_node_ref(target_raw)
+                tnode = g.get(tid)
+                if tnode.kind != "text":
+                    raise TypeError(f"`lyrics.attach` target must be a `text` node, got `{tnode.kind}` ({tid})")
+
+            if phrase.is_editable:
+                pp = phrase.payload_copy()
+                pp["lyrics_node_id"] = tid
+                res = c.update_node(pid, {"payload": pp})
+                with c._lock:
+                    casc = c.runner.cascade_stale_procedural_phrases(c.graph, pid)
+                    if casc:
+                        c._save()
+                        res = {**res, "cascaded_ids": list(casc), "state": c.get_state()}
+            else:
+                res = c.command_update_procedural_phrase({
+                    "node_id": pid,
+                    "inputs": {"lyrics": (tid,)},
+                })
+            res["lyrics_node_id"] = tid
+            self._call_hook("on_graph_changed")
+            canon = format_command("lyrics.attach", pid, tid)
+            return f"Attached lyrics `{tid}` to {pid}", res, True, canon
+
+        # ---- Voice & Instrument Commands (`SPEC-016`) ----
+        if v == "voice.create":
+            name = kw.get("name") or (args[0] if args else f"Voice {len(g.nodes(kind='voice')) + 1}")
+            role = kw.get("role", "vocal").strip().lower()
+            if role not in ("vocal", "instrument"):
+                raise ValueError(f"Voice role must be 'vocal' or 'instrument', got `{role}`")
+            engine_id = kw.get("engine", "finnish_svs" if role == "vocal" else "stem_synth").strip()
+            wasm_default_ref = ""
+            if engine_id == "wasm_synth":
+                raw_cart = (kw.get("cartridge") or kw.get("cartridge_id") or kw.get("model") or "").strip()
+                if raw_cart:
+                    wasm_default_ref = raw_cart
+                else:
+                    try:
+                        carts = discover_cartridges()
+                        if carts:
+                            wasm_default_ref = carts[0].id
+                    except Exception:
+                        wasm_default_ref = ""
+            default_model = (
+                "finnish_svs_v2"
+                if engine_id == "finnish_svs"
+                else (
+                    DEFAULT_STEM_MODEL_REF
+                    if engine_id == "stem_synth"
+                    else (
+                        wasm_default_ref
+                        if engine_id == "wasm_synth"
+                        else ("guide_synth" if engine_id == "guide_synth" else ("stage5_fi_vocal_xl" if role == "vocal" else "stage2_xl_super"))
+                    )
+                )
+            )
+            model_ref = (kw.get("model") or kw.get("cartridge") or kw.get("cartridge_id") or default_model).strip()
+            default_params: dict[str, Any] = {}
+            if engine_id == "wasm_synth" and model_ref:
+                default_params["cartridge_id"] = model_ref
+            if engine_id == "stem_synth":
+                raw_inst = kw.get("instrument", "").strip()
+                if model_ref.lower() in _LEGACY_STEM_INST_ALIASES:
+                    raw_inst = raw_inst or model_ref
+                    model_ref = DEFAULT_STEM_MODEL_REF
+                default_params["instrument"] = resolve_stem_instrument(raw_inst or "piano")
+            forced = forced_role_for_engine(engine_id, model_ref)
+            if forced is not None:
+                role = forced
+            caption = kw.get("caption", "")
+            cap_res = c.create_node({
+                "kind": "text",
+                "name": "",
+                "label": f"{name} Caption",
+                "payload": {"value": caption, "language": "en", "role": "caption"},
+            })
+            cap_id = str(cap_res["node"]["id"])
+            res = c.create_node({
+                "kind": "voice",
+                "node_id": kw.get("node_id"),
+                "name": name,
+                "label": name,
+                "payload": {
+                    "name": name,
+                    "role": role,
+                    "caption": "",
+                    "caption_node_id": cap_id,
+                    "engine_id": engine_id,
+                    "model_ref": model_ref,
+                    "reference_audio_path": kw.get("ref", ""),
+                    "default_params": default_params,
+                },
+            })
+            created_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", created_id)
+            canon = format_command(
+                "voice.create",
+                name=name,
+                role=role,
+                engine=engine_id,
+                model=model_ref,
+                instrument=default_params.get("instrument"),
+                caption=caption if caption else None,
+                node_id=created_id,
+            )
+            return f"Created voice {name} ({created_id})", res, True, canon
+
+        if v == "voice.design":
+            if len(args) < 1:
+                raise ValueError("Usage: voice.design <voice_id> [mode=synth|sculpt|morph] [formant=0] [pitch=0] [breath=0.15] [grit=0.08]")
+            vid = self._resolve_node_ref(args[0])
+            spec_d: dict[str, Any] = {
+                "mode": str(kw.get("mode", "synth")).strip().lower(),
+                "source_a": str(kw.get("source_a", "")).strip(),
+                "source_b": str(kw.get("source_b", "")).strip(),
+                "morph": float(kw.get("morph", "0.5")),
+                "formant_shift": float(kw.get("formant", kw.get("formant_shift", "0.0"))),
+                "pitch_bias": float(kw.get("pitch", kw.get("pitch_bias", "0.0"))),
+                "breathiness": float(kw.get("breath", kw.get("breathiness", "0.15"))),
+                "grit": float(kw.get("grit", "0.08")),
+                "brightness": float(kw.get("bright", kw.get("brightness", "0.0"))),
+                "nasality": float(kw.get("nasal", kw.get("nasality", "0.0"))),
+                "warmth": float(kw.get("warmth", "0.1")),
+                "vibrato_depth": float(kw.get("vib", kw.get("vibrato_depth", "18.0"))),
+                "duration_sec": float(kw.get("duration", kw.get("duration_sec", "5.0"))),
+                "seed": int(kw.get("seed", "42")),
+            }
+            res = c.command_design_voice({
+                "voice_id": vid,
+                "spec": spec_d,
+                "bind_to_voice": _as_bool(kw.get("bind"), True),
+                "name": kw.get("name", ""),
+            })
+            ref_id = str(res["node"]["id"])
+            canon = format_command(
+                "voice.design",
+                vid,
+                mode=spec_d["mode"],
+                source_a=spec_d["source_a"] or None,
+                source_b=spec_d["source_b"] or None,
+                morph=spec_d["morph"] if spec_d["mode"] == "morph" else None,
+                formant=spec_d["formant_shift"],
+                pitch=spec_d["pitch_bias"],
+                breath=spec_d["breathiness"],
+                grit=spec_d["grit"],
+                bright=spec_d["brightness"],
+                nasal=spec_d["nasality"],
+                warmth=spec_d["warmth"],
+                vib=spec_d["vibrato_depth"],
+                seed=spec_d["seed"],
+                name=kw.get("name"),
+            )
+            return f"Designed voice ref {ref_id} ({spec_d['mode']}) -> {vid}", res, True, canon
+
+        if v == "voice.update":
+            if len(args) < 1:
+                raise ValueError("Usage: voice.update <voice_id> [engine=...] [model=...] [instrument=...] [role=...] [ref=...]")
+            vid = self._resolve_node_ref(args[0])
+            voice = g.get(vid)
+            if voice.kind != "voice":
+                raise TypeError(f"Expected `voice` node, got `{voice.kind}` ({vid})")
+            vp = voice.payload_copy()
+            dp = dict(vp.get("default_params") or {})
+            if "role" in kw:
+                vp["role"] = kw["role"].strip().lower()
+            if "engine" in kw:
+                vp["engine_id"] = kw["engine"].strip()
+            if "model" in kw:
+                vp["model_ref"] = kw["model"].strip()
+            if "instrument" in kw:
+                dp["instrument"] = resolve_stem_instrument(kw["instrument"].strip())
+            if "gesture_style" in kw:
+                dp["gesture_style"] = kw["gesture_style"].strip().lower()
+            if "intensity" in kw:
+                dp["intensity"] = max(0.0, min(1.0, round(float(kw["intensity"]), 3)))
+            if "expression" in kw:
+                dp["expression_strength"] = max(0.0, min(2.0, round(float(kw["expression"]), 3)))
+            if kw.get("reset_knobs", "").strip().lower() in ("1", "true", "yes"):
+                dp.pop("knobs", None)
+            knob_updates: dict[str, float] = {}
+            for k_key, k_val in kw.items():
+                if k_key.startswith("knob."):
+                    kid = k_key[len("knob.") :].strip()
+                    if kid:
+                        knob_updates[kid] = round(float(k_val), 4)
+            if knob_updates:
+                knobs_d = dict(dp.get("knobs") or {})
+                knobs_d.update(knob_updates)
+                dp["knobs"] = knobs_d
+            if "ref" in kw:
+                vp["reference_audio_path"] = kw["ref"].strip()
+            if str(vp.get("engine_id", "")).strip() == "stem_synth":
+                m_cur = str(vp.get("model_ref", "")).strip()
+                if not m_cur or m_cur.lower() in _LEGACY_STEM_INST_ALIASES:
+                    if m_cur and ("instrument" not in kw and ("model" in kw or not dp.get("instrument"))):
+                        dp["instrument"] = resolve_stem_instrument(m_cur)
+                    vp["model_ref"] = DEFAULT_STEM_MODEL_REF
+                dp.setdefault("instrument", "piano")
+            elif str(vp.get("engine_id", "")).strip() == "wasm_synth":
+                if not str(vp.get("model_ref", "")).strip():
+                    carts = discover_cartridges()
+                    if carts:
+                        vp["model_ref"] = carts[0].id
+            vp["default_params"] = dp
+            forced = forced_role_for_engine(str(vp.get("engine_id", "")), str(vp.get("model_ref", "")))
+            if forced is not None:
+                vp["role"] = forced
+            res = c.update_node(vid, {"payload": vp})
+            canon_kw: dict[str, Any] = {
+                "role": vp.get("role") if ("role" in kw or forced is not None) else None,
+                "engine": kw.get("engine"),
+                "model": vp.get("model_ref") if ("model" in kw or str(vp.get("engine_id", "")) in ("stem_synth", "wasm_synth")) else None,
+                "instrument": dp.get("instrument") if "instrument" in kw else None,
+                "gesture_style": dp.get("gesture_style") if "gesture_style" in kw else None,
+                "intensity": dp.get("intensity") if "intensity" in kw else None,
+                "expression": dp.get("expression_strength") if "expression" in kw else None,
+                "ref": kw.get("ref"),
+            }
+            for kid, kval in knob_updates.items():
+                canon_kw[f"knob.{kid}"] = kval
+            canon = format_command("voice.update", vid, **canon_kw)
+            return f"Updated voice {voice.name or vid}", res, True, canon
+
+        if v == "wasm.import":
+            if len(args) < 1:
+                raise ValueError("Usage: wasm.import <archive.sswasm.zip> [voice=<voice_id>]")
+            cart = import_sswasm_archive(args[0])
+            res_data: dict[str, Any] = {"cartridge": cart.to_summary_dict()}
+            if kw.get("voice"):
+                vid = self._resolve_node_ref(kw["voice"])
+                voice = g.get(vid)
+                if voice.kind == "voice" and voice.is_editable:
+                    vp = voice.payload_copy()
+                    vp["engine_id"] = "wasm_synth"
+                    vp["model_ref"] = cart.id
+                    vp["role"] = "instrument"
+                    c.update_node(vid, {"payload": vp})
+                    res_data["voice_id"] = vid
+            canon = format_command("wasm.import", args[0], voice=kw.get("voice"))
+            return f"Imported WASM cartridge {cart.name} ({cart.id})", res_data, True, canon
+
+        if v == "voice.set_caption":
+            if len(args) < 2:
+                raise ValueError("Usage: voice.set_caption <voice_id> <text>")
+            vid = self._resolve_node_ref(args[0])
+            text = args[1]
+            voice = g.get(vid)
+            if voice.kind != "voice":
+                raise TypeError(f"Expected `voice` node, got `{voice.kind}` ({vid})")
+            cid = voice.payload.get("caption_node_id")
+            if cid and str(cid) in g and g.get(str(cid)).is_editable:
+                cn = g.get(str(cid))
+                cp = cn.payload_copy()
+                cp["value"] = text
+                res = c.update_node(cn.id, {"payload": cp})
+            else:
+                vp = voice.payload_copy()
+                vp["caption"] = text
+                res = c.update_node(vid, {"payload": vp})
+            canon = format_command("voice.set_caption", vid, text)
+            return f"Updated caption on {voice.name or vid}", res, True, canon
+
+        # ---- Multi-Stave Partituuri (`score`) Nodes (`SPEC-032`) ----
+        if v == "score.create":
+            name = kw.get("name") or (args[0] if args else "") or f"Score {len(g.nodes(kind='score')) + 1}"
+            bars = int(round(float(kw.get("bars", 4))))
+            ts = canonical_time_sig(kw.get("time_sig", "4/4"))
+            key_override = str(kw.get("key", "")).strip()
+            if key_override:
+                parse_key_signature(key_override)
+            staves: list[dict[str, Any]] = []
+            if kw.get("phrase"):
+                pid = self._resolve_node_ref(kw["phrase"])
+                pnode = g.get(pid)
+                if pnode.kind != "phrase":
+                    raise TypeError(f"Expected `phrase` node, got `{pnode.kind}`")
+                vid = self._resolve_node_ref(kw["voice"]) if kw.get("voice") else ""
+                if vid and g.get(vid).kind != "voice":
+                    raise TypeError(f"Expected `voice` node, got `{g.get(vid).kind}`")
+                clef = str(kw.get("clef", "auto")).strip().lower()
+                if clef not in VALID_CLEFS:
+                    raise ValueError(f"Invalid clef `{clef}` (expected one of {', '.join(VALID_CLEFS)})")
+                st_lbl = str(kw.get("label", "")).strip() or (g.get(vid).name if vid else pnode.name) or "Staff 1"
+                staves.append(
+                    {
+                        "staff_id": "staff_1",
+                        "label": st_lbl,
+                        "phrase_id": pid,
+                        "voice_id": vid,
+                        "clef": clef,
+                        "channel": str(kw.get("channel", "")).strip(),
+                        "mute": False,
+                        "solo": False,
+                    }
+                )
+                bars = max(bars, int(round(float(Decimal(str(pnode.payload.get("length_bars", 4)))))))
+            payload: dict[str, Any] = {
+                "name": name,
+                "length_bars": Decimal(str(max(1, bars))),
+                "key": key_override,
+                "staves": staves,
+            }
+            if ts != "4/4":
+                payload["time_sig"] = ts
+            res = c.create_node({"kind": "score", "name": name, "label": name, "payload": payload})
+            nid = res["node"]["id"]
+            self._call_hook("on_node_selected", nid)
+            self._call_hook("on_graph_changed")
+            canon = format_command(
+                "score.create",
+                name=name,
+                bars=max(1, bars),
+                time_sig=(ts if ts != "4/4" else None),
+                key=(key_override or None),
+                phrase=(staves[0]["phrase_id"] if staves else None),
+                voice=(staves[0]["voice_id"] if staves and staves[0]["voice_id"] else None),
+                clef=(staves[0]["clef"] if staves else None),
+            )
+            return f"Created score `{name}` ({nid})", {"node_id": nid, "node": res["node"]}, True, canon
+
+        if v == "score.add_staff":
+            if len(args) < 1:
+                raise ValueError("Usage: score.add_staff <score_id> phrase=<pid> [voice=<vid>] [clef=auto] [label=...]")
+            sid = self._resolve_node_ref(args[0])
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            raw_pid = kw.get("phrase") or (args[1] if len(args) > 1 else "")
+            if not raw_pid:
+                raise ValueError("score.add_staff requires `phrase=<phrase_id>`")
+            pid = self._resolve_node_ref(raw_pid)
+            pnode = g.get(pid)
+            if pnode.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{pnode.kind}`")
+            vid = self._resolve_node_ref(kw["voice"]) if kw.get("voice") else ""
+            if vid and g.get(vid).kind != "voice":
+                raise TypeError(f"Expected `voice` node, got `{g.get(vid).kind}`")
+            clef = str(kw.get("clef", "auto")).strip().lower()
+            if clef not in VALID_CLEFS:
+                raise ValueError(f"Invalid clef `{clef}` (expected one of {', '.join(VALID_CLEFS)})")
+            payload = sc_node.payload_copy()
+            staves = list(payload.get("staves") or [])
+            used_ids = {str(s.get("staff_id", "")) for s in staves}
+            n_idx = len(staves) + 1
+            while f"staff_{n_idx}" in used_ids:
+                n_idx += 1
+            staff_id = kw.get("staff_id") or f"staff_{n_idx}"
+            lbl = str(kw.get("label", "")).strip() or (
+                (g.get(vid).name or g.get(vid).label) if vid else (pnode.name or pnode.label or f"Staff {n_idx}")
+            )
+            staves.append(
+                {
+                    "staff_id": staff_id,
+                    "label": lbl,
+                    "phrase_id": pid,
+                    "voice_id": vid,
+                    "clef": clef,
+                    "channel": str(kw.get("channel", "")).strip(),
+                    "mute": False,
+                    "solo": False,
+                }
+            )
+            payload["staves"] = staves
+            p_bars = float(Decimal(str(pnode.payload.get("length_bars", 4))))
+            s_bars = float(Decimal(str(payload.get("length_bars", 4))))
+            if p_bars > s_bars:
+                payload["length_bars"] = Decimal(str(int(round(p_bars)) if p_bars.is_integer() else round(p_bars, 4)))
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command(
+                "score.add_staff", sid, phrase=pid, voice=(vid or None), clef=clef, label=lbl,
+                channel=(kw.get("channel") or None),
+            )
+            return f"Added staff `{lbl}` ({staff_id})", {"score_id": sid, "staff_id": staff_id}, True, canon
+
+        if v == "score.update_staff":
+            if len(args) < 2:
+                raise ValueError("Usage: score.update_staff <score_id> <staff_id> [phrase=...] [voice=...] [clef=...] [label=...] [mute=...] [solo=...]")
+            sid = self._resolve_node_ref(args[0])
+            staff_id = args[1]
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            staves = list(payload.get("staves") or [])
+            target = next((s for s in staves if str(s.get("staff_id")) == staff_id), None)
+            if target is None:
+                raise LookupError(f"Staff `{staff_id}` not found on score `{sid}`")
+            if "phrase" in kw:
+                pid = self._resolve_node_ref(kw["phrase"])
+                pnode = g.get(pid)
+                if pnode.kind != "phrase":
+                    raise TypeError(f"Expected `phrase` node, got `{pnode.kind}`")
+                target["phrase_id"] = pid
+                p_bars = float(Decimal(str(pnode.payload.get("length_bars", 4))))
+                s_bars = float(Decimal(str(payload.get("length_bars", 4))))
+                if p_bars > s_bars:
+                    payload["length_bars"] = Decimal(str(int(round(p_bars)) if p_bars.is_integer() else round(p_bars, 4)))
+            if "voice" in kw:
+                raw_v = str(kw["voice"]).strip()
+                if raw_v:
+                    vid = self._resolve_node_ref(raw_v)
+                    if g.get(vid).kind != "voice":
+                        raise TypeError(f"Expected `voice` node, got `{g.get(vid).kind}`")
+                    target["voice_id"] = vid
+                else:
+                    target["voice_id"] = ""
+            if "clef" in kw:
+                cl = str(kw["clef"]).strip().lower()
+                if cl not in VALID_CLEFS:
+                    raise ValueError(f"Invalid clef `{cl}`")
+                target["clef"] = cl
+            if "label" in kw:
+                target["label"] = str(kw["label"])
+            if "channel" in kw:
+                target["channel"] = str(kw["channel"]).strip()
+            if "mute" in kw:
+                target["mute"] = _as_bool(kw["mute"], False)
+            if "solo" in kw:
+                target["solo"] = _as_bool(kw["solo"], False)
+            payload["staves"] = staves
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.update_staff", sid, staff_id, **kw)
+            return f"Updated staff `{staff_id}`", {"score_id": sid, "staff_id": staff_id}, True, canon
+
+        if v == "score.move_staff":
+            if len(args) < 2:
+                raise ValueError("Usage: score.move_staff <score_id> <staff_id> delta=<-1|1>")
+            sid = self._resolve_node_ref(args[0])
+            staff_id = args[1]
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            staves = list(payload.get("staves") or [])
+            idx = next((i for i, s in enumerate(staves) if str(s.get("staff_id")) == staff_id), -1)
+            if idx < 0:
+                raise LookupError(f"Staff `{staff_id}` not found on score `{sid}`")
+            if "to" in kw:
+                dst = max(0, min(len(staves) - 1, int(kw["to"])))
+            else:
+                delta = int(kw.get("delta", 0))
+                dst = max(0, min(len(staves) - 1, idx + delta))
+            if dst != idx:
+                item = staves.pop(idx)
+                staves.insert(dst, item)
+                payload["staves"] = staves
+                c.update_node(sid, {"payload": payload})
+                self._call_hook("on_graph_changed")
+            canon = format_command("score.move_staff", sid, staff_id, to=dst)
+            return f"Moved staff `{staff_id}` -> #{dst + 1}", {"score_id": sid, "staff_id": staff_id, "index": dst}, dst != idx, canon
+
+        if v == "score.remove_staff":
+            if len(args) < 2:
+                raise ValueError("Usage: score.remove_staff <score_id> <staff_id>")
+            sid = self._resolve_node_ref(args[0])
+            staff_id = args[1]
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            staves = list(payload.get("staves") or [])
+            new_staves = [s for s in staves if str(s.get("staff_id")) != staff_id]
+            if len(new_staves) == len(staves):
+                raise LookupError(f"Staff `{staff_id}` not found on score `{sid}`")
+            payload["staves"] = new_staves
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.remove_staff", sid, staff_id)
+            return f"Removed staff `{staff_id}`", {"score_id": sid, "staff_id": staff_id}, True, canon
+
+        if v == "score.set_bars":
+            if len(args) < 2:
+                raise ValueError("Usage: score.set_bars <score_id> <bars>")
+            sid = self._resolve_node_ref(args[0])
+            bars = max(1, min(128, int(round(float(args[1])))))
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            payload["length_bars"] = Decimal(str(bars))
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.set_bars", sid, bars)
+            return f"Set score length to {bars} bars", {"score_id": sid, "length_bars": bars}, True, canon
+
+        if v == "score.set_meter":
+            if len(args) < 2:
+                raise ValueError("Usage: score.set_meter <score_id> <time_sig>")
+            sid = self._resolve_node_ref(args[0])
+            ts = canonical_time_sig(args[1])
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            if ts == "4/4":
+                payload.pop("time_sig", None)
+            else:
+                payload["time_sig"] = ts
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.set_meter", sid, ts)
+            return f"Set score meter to {ts}", {"score_id": sid, "time_sig": ts}, True, canon
+
+        if v == "score.set_key":
+            if len(args) < 1:
+                raise ValueError("Usage: score.set_key <score_id> [key]")
+            sid = self._resolve_node_ref(args[0])
+            raw_key = (args[1] if len(args) > 1 else kw.get("key", "")).strip()
+            if raw_key:
+                parse_key_signature(raw_key)
+            sc_node = g.get(sid)
+            if sc_node.kind != "score":
+                raise TypeError(f"Expected `score` node, got `{sc_node.kind}`")
+            payload = sc_node.payload_copy()
+            payload["key"] = raw_key
+            c.update_node(sid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.set_key", sid, raw_key)
+            lbl_k = raw_key or "#project.key"
+            return f"Set score key to {lbl_k}", {"score_id": sid, "key": raw_key}, True, canon
+
+        if v == "score.to_track":
+            if len(args) < 1:
+                raise ValueError("Usage: score.to_track <score_id> [seed=42] [engine=...] [name=...] [async=true]")
+            sid = self._resolve_node_ref(args[0])
+            seed = int(kw.get("seed", 42))
+            eng = kw.get("engine") or None
+            t_name = str(kw.get("name", ""))
+            tid = self._resolve_node_ref(kw["track"]) if kw.get("track") else None
+            async_m = _as_bool(kw.get("async"), False)
+            body = {
+                "score_id": sid,
+                "seed": seed,
+                "engine_id": eng,
+                "track_name": t_name,
+                "track_id": tid,
+            }
+            if async_m and "enqueue_nodes" in self.view_hooks:
+                res = c.prepare_score_to_track_async(body)
+                self._call_hook("on_node_selected", res["track_id"])
+                self._call_hook("on_graph_changed")
+                q_ids = list(res.get("queued_ids") or [])
+                if q_ids:
+                    self._call_hook("enqueue_nodes", q_ids)
+                canon = format_command("score.to_track", sid, seed=seed, engine=eng, name=(t_name or None))
+                return (
+                    f"Score → Track `{res['track_id']}` ({len(q_ids)} queued, {res['reused_count']} cached)",
+                    res,
+                    True,
+                    canon,
+                )
+            res = c.command_score_to_track(body)
+            self._call_hook("on_node_selected", res["track_id"])
+            self._call_hook("on_graph_changed")
+            canon = format_command("score.to_track", sid, seed=seed, engine=eng, name=(t_name or None))
+            return (
+                f"Score → Track `{res['track_id']}` ({res['rendered_count']} rendered, {res['reused_count']} cached)",
+                res,
+                True,
+                canon,
+            )
+
+        return None

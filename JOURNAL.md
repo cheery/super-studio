@@ -2,15 +2,15 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
-## 2026-12-23 — Session 033: 5S Lean Maintenance Audit, `BUG-056` Fail-Closed Gate Fix & `DECISIONS.md` Split
+## 2026-12-23 — Session 033: 5S Lean Maintenance Audit, `BUG-056` Fail-Closed Gate Fix, `DECISIONS.md` Split & Monolith Modularization
 
-- **Decisions:** `DEC-068` (see [DECISIONS.md](DECISIONS.md)); also logged commit `3342a2b` (Song Title `#project.title` & Memories `#project.notes` canonical text nodes).
+- **Decisions:** `DEC-068`, `DEC-069` (see [DECISIONS.md](DECISIONS.md)); also logged commit `3342a2b` (Song Title `#project.title` & Memories `#project.notes` canonical text nodes).
 
 ### Kaizen
 
-- **Learned:** Applying `~/lean/LEAN.md` Session 002's 5S hygiene audit directly to `super-studio` caught four silent governance drifts: `G04-bugs-schema` had checked `0/55` dated `fixed (YYYY-MM-DD)` bugs despite a green `--self-test`, cold-start ledgers had grown to `225 KB` combined (overflowing `~46 KB` tool reads and rolling `DEC-001..DEC-028` out of `JOURNAL.md`), `albums/` (`670 MB`) was untracked outside `.gitignore`, and Day-1 docs (`AGENTS.md`, `CHARTER.md`, `docs/gates.md`, `README.md`) still described the retired 3-lens browser/WebAudio UI.
-- **Mistakes & mechanism:** `check_bugs_schema()` matched bare `status == "fixed"` and failed open on unrecognized statuses (`BUG-056`) -> upgraded `tools/gate.py` to fail closed via `BUG_STATUS_RE` + expanded `--self-test` (10 mutations), split `DECISIONS.md` (`G05` validated), archived old `Done`/`Fixed` history under `docs/archive/`, added non-blocking `L01-cold-start-size` & `L02-vertical-file-size` advisory lamps, and added `albums/` to `.gitignore`.
-- **Next:** Working tree clean on `main`; pick next feature card from `WORK.md` (`WRK-029`, `WRK-050`, `WRK-051`, or modular extraction of `ui/gesso_app.py` flagged by `L02-vertical-file-size`).
+- **Learned:** Applying `~/lean/LEAN.md` Session 002's 5S hygiene audit directly to `super-studio` caught four silent governance drifts (`G04` checking `0/55` dated bugs, `225 KB` cold-start ledgers, untracked `670 MB` `albums/`, stale Day-1 docs) and surfaced five vertical monoliths led by `ui/gesso_app.py` (`14,924 L`). Mixin + shared-export decomposition split all five below `2,000 L` with zero API churn.
+- **Mistakes & mechanism:** `check_bugs_schema()` matched bare `status == "fixed"` and failed open on unrecognized statuses (`BUG-056`) -> upgraded `tools/gate.py` to fail closed via `BUG_STATUS_RE` + 10-mutation `--self-test`, split `DECISIONS.md` (`G05` validated), archived old `Done`/`Fixed` history under `docs/archive/`, added non-blocking `L01`/`L02` advisory lamps, added `albums/` to `.gitignore`, modularized `ui/gesso/`, `ui/cmd/`, `engine/runner_*`, `ui/http_server.py`, and `core/arrange.py`, moved song scripts into `tools/songs/`, and standardized `specs/` status headers.
+- **Next:** Factory floor spotless (`0` `L01`/`L02` lamps, `7/7` gates, `242` tests); ready to pull the next roadmap feature card from `WORK.md` (`WRK-029`, `WRK-050`, or `WRK-051`).
 
 ## 2026-12-22 — Session 032: Ship `WRK-038` Notation Editor & Partituuri (`SPEC-032`) + `WRK-037` Portable Gestate WASM Audio FX Cartridges (`SPEC-033`)
 

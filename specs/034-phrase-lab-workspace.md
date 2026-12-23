@@ -1,5 +1,7 @@
 # SPEC-034 — `ƒ Lab`: Graphical Procedural Phrase Algebra Workbench (`WRK-039`)
 
+**Status:** Verified (shipped)
+
 ## Problem
 
 Super Studio's Provenance-First DAG already supports rich procedural composition (`phrase.chords`, `phrase.euclidean`, `phrase.arpeggiate`, `phrase.apply_rhythm`, `phrase.harmonize`, `phrase.concat`, `phrase.merge`, `phrase.repeat`, `phrase.humanize`, `phrase.transpose`), yet:

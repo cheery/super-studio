@@ -1,7 +1,7 @@
 # Spec 017: Revolver Track Arrangement Timeline (`▤ Track`) & Mixer + FX Rack (`⊞ Mixer`)
 
 - **Work Item:** `WRK-021` (also fixes `BUG-026`)
-- **Status:** Verified
+- **Status:** Verified (shipped)
 - **Seams:** `ui/commands.py` (`track.*`, `mixer.*`, `fx.*`) ↔ `ui/gesso_app.py` (`_render_track_editor`, `_render_mixer_editor`, `_build_transport_overlay`) ↔ `ui/server.py` (`StudioApp`) ↔ `engine/live_audio.py` (`LiveAudioEngine`)
 - **Invariants Preserved:** `core/` remains 100% pure Python (`G06-core-boundary`); every UI gesture executes through `CommandBus` with full Undo/Redo and auto-persistence; universal right-click `NodeContextMenu` works on Track, Clip source, Automation Curve, MixBoard, MixChannel, Gain/Pan Decimal nodes, and FXChain nodes.
 
