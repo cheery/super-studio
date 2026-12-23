@@ -152,6 +152,10 @@ typedef struct {
     studio_biquad_stereo mon_hpf;
     studio_biquad_stereo mon_shelf;
     studio_biquad_stereo mon_lpf;
+
+    /* Live audition / MIDI preview stereo VU peaks (drives Mixer `preview` channel meter!) */
+    volatile float audition_peak_l;
+    volatile float audition_peak_r;
 } studio_slot_state;
 
 int32_t studio_control_block_size(void) {
@@ -327,6 +331,21 @@ void studio_slot_take_channel_peak(studio_slot_state *st, int32_t ch_idx,
     float r = ch->peak_r;
     ch->peak_l = 0.0f;
     ch->peak_r = 0.0f;
+    if (out_l) *out_l = l;
+    if (out_r) *out_r = r;
+}
+
+void studio_slot_take_audition_peak(studio_slot_state *st,
+                                    float *out_l, float *out_r) {
+    if (!st) {
+        if (out_l) *out_l = 0.0f;
+        if (out_r) *out_r = 0.0f;
+        return;
+    }
+    float l = st->audition_peak_l;
+    float r = st->audition_peak_r;
+    st->audition_peak_l = 0.0f;
+    st->audition_peak_r = 0.0f;
     if (out_l) *out_l = l;
     if (out_r) *out_r = r;
 }
@@ -611,8 +630,8 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
             if (v->phase > STUDIO_TWO_PI) v->phase -= STUDIO_TWO_PI;
             v->age_frames++;
         }
-        sum_l += synth_sum;
-        sum_r += synth_sum;
+        double aud_l = synth_sum;
+        double aud_r = synth_sum;
 
         /* 4b. Mix active polyphonic live sample audition voices (WASM Revolver Voice MIDI preview) */
         for (int si = 0; si < STUDIO_MAX_SAMPLE_VOICES; si++) {
@@ -630,13 +649,19 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
                 }
             }
             double g_sv = (double)sv->gain * (double)sv->env;
-            sum_l += (double)sv->pcm[sv->pos * 2] * g_sv;
-            sum_r += (double)sv->pcm[sv->pos * 2 + 1] * g_sv;
+            aud_l += (double)sv->pcm[sv->pos * 2] * g_sv;
+            aud_r += (double)sv->pcm[sv->pos * 2 + 1] * g_sv;
             sv->pos++;
             if (sv->pos >= sv->frames) {
                 sv->active = 0;
             }
         }
+        sum_l += aud_l;
+        sum_r += aud_r;
+        float a_pl = (float)fabs(aud_l);
+        float a_pr = (float)fabs(aud_r);
+        if (a_pl > st->audition_peak_l) st->audition_peak_l = a_pl;
+        if (a_pr > st->audition_peak_r) st->audition_peak_r = a_pr;
 
         /* 5. Smooth master gain + optional host crossfade ramp */
         st->master_smooth += k_sm * (target_master - st->master_smooth);

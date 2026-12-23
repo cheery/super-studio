@@ -308,6 +308,12 @@ def _bind_symbols(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(c_f32),
     ]
     lib.studio_slot_take_channel_peak.restype = None
+    lib.studio_slot_take_audition_peak.argtypes = [
+        c_vp,
+        ctypes.POINTER(c_f32),
+        ctypes.POINTER(c_f32),
+    ]
+    lib.studio_slot_take_audition_peak.restype = None
     lib.studio_biquad_cascade_f64.argtypes = [c_vp, c_i64, c_vp, c_i32]
     lib.studio_biquad_cascade_f64.restype = None
     lib.studio_compressor_env_f64.argtypes = [c_vp, c_vp, c_i64, c_f64, c_f64]
@@ -863,11 +869,21 @@ class LiveAudioEngine:
                 self._current_slot.ptr, idx, ctypes.byref(pl), ctypes.byref(pr)
             )
             ch_peaks[key] = (float(pl.value), float(pr.value))
+        al = ctypes.c_float(0.0)
+        ar = ctypes.c_float(0.0)
+        self.lib.studio_slot_take_audition_peak(
+            self._current_slot.ptr, ctypes.byref(al), ctypes.byref(ar)
+        )
+        aud_l, aud_r = float(al.value), float(ar.value)
+        if aud_l > 0.0 or aud_r > 0.0:
+            prev_l, prev_r = ch_peaks.get("preview", (0.0, 0.0))
+            ch_peaks["preview"] = (max(prev_l, aud_l), max(prev_r, aud_r))
         return {
             "position_frames": self.position,
             "position_sec": self.position_sec,
             "master_peak": float(self.lib.gestate_host_peak(self._host)),
             "master_rms": float(self.lib.gestate_host_rms(self._host)),
+            "audition_peak": (aud_l, aud_r),
             "bands": bands,
             "channel_peaks": ch_peaks,
             "underruns": self.underruns,

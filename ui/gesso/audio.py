@@ -1461,17 +1461,19 @@ class GessoAudioMixin:
 
     def _build_transport_overlay(self, meters: Mapping[str, Any] | None = None) -> Any:
         ov = self.gesso.ScreenCanvas()
-        if not self.is_playing:
-            return ov
         m = dict(meters) if meters is not None else (self.audio.poll_meters() if self.audio else {})
-        pos_sec = float(m.get("position_sec", 0.0))
         peak = max(0.0, min(1.0, float(m.get("master_peak", 0.0))))
+        aud_pair = m.get("audition_peak") or (0.0, 0.0)
+        aud_lv = max(float(aud_pair[0]), float(aud_pair[1])) if isinstance(aud_pair, (list, tuple)) and len(aud_pair) >= 2 else 0.0
+        if not self.is_playing and peak <= 0.005 and aud_lv <= 0.005:
+            return ov
+        pos_sec = float(m.get("position_sec", 0.0))
         bpm = self._get_bpm()
         beat = pos_sec * bpm / 60.0
 
         # BUG-026 + BUG-057 fix: scope vertical cyan playhead strictly to the active editor AND matching `play_mode`!
         focal = self._focal_node()
-        if self.view_mode == "lab" and self.play_mode in ("melody", "realization") and self._lab_board_out is not None:
+        if self.is_playing and self.view_mode == "lab" and self.play_mode in ("melody", "realization") and self._lab_board_out is not None:
             bout = self._lab_board_out
             hx = bout.grid_x + (beat - bout.left_beat) * bout.px_per_beat
             if bout.grid_x <= hx <= bout.grid_x + bout.grid_w:
@@ -1483,7 +1485,7 @@ class GessoAudioMixin:
                     fill=self.gesso.Color.from_hex(0x22D3EE),
                 )
         elif self.view_mode == "editor" and focal is not None:
-            if focal.kind == "phrase" and self.play_mode in ("melody", "realization"):
+            if self.is_playing and focal.kind == "phrase" and self.play_mode in ("melody", "realization"):
                 if self.phrase_view_mode == "steps":
                     gx, gy, gw, gh = self._step_grid_rect
                     ts = self._phrase_time_sig(focal)
@@ -1529,7 +1531,7 @@ class GessoAudioMixin:
                             self._pr_grid_h(),
                             fill=self.gesso.Color.from_hex(0x22D3EE),
                         )
-            elif focal.kind == "score" and self.play_mode == "score":
+            elif self.is_playing and focal.kind == "score" and self.play_mode == "score":
                 sx, sy, sw, sh = self._sc_rect
                 mx0 = self._sc_shared_measure_x0
                 mw = self._sc_shared_measure_w
@@ -1542,7 +1544,7 @@ class GessoAudioMixin:
                         max(40.0, sh - SC_HSCROLL_H - 4.0),
                         fill=self.gesso.Color.from_hex(0x22D3EE),
                     )
-            elif focal.kind == "track" and self.play_mode == "track":
+            elif self.is_playing and focal.kind == "track" and self.play_mode == "track":
                 tx, ty, tw, th = self._tr_rect
                 grid_x = tx + TR_LANE_W
                 grid_w = max(40.0, tw - TR_LANE_W)
@@ -1559,20 +1561,25 @@ class GessoAudioMixin:
                 ch_peaks = m.get("channel_peaks") or {}
                 for ch_key, (mx, my, mw, mh) in self._mixer_meter_rects.items():
                     if ch_key == "__master__":
-                        lv = peak
+                        lv = max(peak, aud_lv)
+                    elif ch_key.strip().lower() == "preview":
+                        pair = ch_peaks.get(ch_key) or ch_peaks.get("preview")
+                        ch_lv = max(float(pair[0]), float(pair[1])) if isinstance(pair, (list, tuple)) and len(pair) >= 2 else 0.0
+                        lv = max(ch_lv, aud_lv)
                     else:
                         pair = ch_peaks.get(ch_key)
                         lv = max(float(pair[0]), float(pair[1])) if isinstance(pair, (list, tuple)) and len(pair) >= 2 else 0.0
                     lv = max(0.0, min(1.0, lv))
                     if lv > 0.005:
                         fh = max(2.0, (mh - 2.0) * lv)
+                        bar_col = 0xEF4444 if lv > 0.92 else (0x2DD4BF if ch_key.strip().lower() == "preview" else 0x22C55E)
                         ov.rounded_rect(
                             mx + 1.0, my + mh - 1.0 - fh, max(2.0, mw - 2.0), fh, corner_radius=2.0,
-                            fill=self.gesso.Color.from_hex(0xEF4444 if lv > 0.92 else 0x22C55E),
+                            fill=self.gesso.Color.from_hex(bar_col),
                         )
 
         # Zen Mode Pinned Track Scrubber playhead (`SPEC-046`)
-        if self.zen_mode and self.play_mode == "track" and self._zen_scrub_rect[2] > 10.0:
+        if self.is_playing and self.zen_mode and self.play_mode == "track" and self._zen_scrub_rect[2] > 10.0:
             zx, zy, zw, zh = self._zen_scrub_rect
             ptr = self._pinned_track()
             tot_b = max(4.0, self._tr_total_beats(ptr)) if ptr is not None else 16.0
@@ -1588,10 +1595,11 @@ class GessoAudioMixin:
             border_width=1.0,
             border_color=self.gesso.Color.from_hex(0x334155),
         )
-        fill_w = max(2.0, 70.0 * peak)
+        top_lv = max(peak, aud_lv)
+        fill_w = max(2.0, 70.0 * top_lv)
         ov.rounded_rect(
             meter_x + 2.0, 17.0, fill_w, 10.0, corner_radius=3.0,
-            fill=self.gesso.Color.from_hex(0xEF4444 if peak > 0.92 else 0x22C55E),
+            fill=self.gesso.Color.from_hex(0xEF4444 if top_lv > 0.92 else 0x22C55E),
         )
         return ov
 

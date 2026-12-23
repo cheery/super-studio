@@ -1931,51 +1931,6 @@ class GessoStudioApp(
 
     # --- Live Desktop Launch ---
 
-    def _meter_push_loop(self) -> None:
-        tick = 0
-        while not self._stop_meter_ev.is_set():
-            tick += 1
-            if self.is_playing and self.audio is not None:
-                meters = self.audio.poll_meters()
-                self.notebook.push_overlay("live_transport", self._build_transport_overlay(meters))
-            if self.render_busy and (tick % 3 == 0):
-                self.notebook.push_overlay("live_render", self._build_render_overlay())
-            if self._wasm_live_dirty_voice_id is not None:
-                try:
-                    self.flush_wasm_live_recompute()
-                except Exception:
-                    pass
-            if self._fx_pending_edits:
-                try:
-                    self.flush_fx_slider_edits()
-                except Exception:
-                    pass
-            if self._live_audio_sync_dirty:
-                try:
-                    self.flush_live_audio_sync()
-                except Exception:
-                    pass
-            self._poll_live_io_ui()
-            if self._auto_sync_external:
-                now = time.monotonic()
-                if now - self._last_external_sync_check >= self._external_sync_interval_sec:
-                    self._last_external_sync_check = now
-                    try:
-                        self.sync_external_changes(from_worker=True, push_ui=True)
-                    except Exception:
-                        pass
-                if self.recorder.is_recording:
-                    cur_sec = int(self.recorder.elapsed_sec)
-                    if cur_sec != self._rec_last_sec_drawn:
-                        self._rec_last_sec_drawn = cur_sec
-                        self._push_notebook_update()
-                elif self.recorder.is_exporting:
-                    cur_pct = int(round(self.recorder.export_progress * 20.0))
-                    if cur_pct != self._rec_last_sec_drawn:
-                        self._rec_last_sec_drawn = cur_pct
-                        self._push_notebook_update()
-            self._stop_meter_ev.wait(1.0 / 30.0)
-
     def run(self) -> int:
         """Open the native Wayland/X11 Gesso studio window with live Gestate audio output."""
         if self.audio is not None and self.audio.backend == "headless":

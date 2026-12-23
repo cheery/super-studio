@@ -180,6 +180,13 @@ def test_gesso_preview_mixer_channel_routing_ui_and_live_audio(tmp_path: Path) -
             assert app.run_command("midi.note_on 60 velocity=110").ok
             midi_pcm = app.audio.fill(4096)
             assert float(np.max(np.abs(midi_pcm))) > 0.02
+            meters_idle = app.audio.poll_meters()
+            assert max(meters_idle["audition_peak"]) > 0.02
+            assert max(meters_idle["channel_peaks"].get("preview", (0.0, 0.0))) > 0.02
+            # Verify stopped-transport Mixer overlay draws live Preview + Master VU bars!
+            assert not app.is_playing
+            ov_idle = app._build_transport_overlay(meters_idle)
+            assert len(ov_idle.commands) >= 4
             assert app.run_command("midi.note_off 60").ok
 
             # 4. Track bounce / mix stays completely clean (unused `preview` channel never leaks)
