@@ -2,6 +2,16 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
+## 2026-12-23 — Session 036: Fix `BUG-060`/`061`, Ship Live Revolver WASM MIDI + `Key: preview` FX Pipeline + `∞ Ring`, 5 New Gestate WASM Cartridges & *Musiikki elää taas* YouTube Album
+
+- **Decisions:** `DEC-078` (see [DECISIONS.md](DECISIONS.md)).
+
+### Kaizen
+
+- **Learned:** (1) Ear-checking newly compiled Gestate `.ges` synths and FX on dense polyphonic chords (`Fmaj7 → Dm9 → Bbmaj7 → C9`) immediately caught `gestate_epiano_v1` pushing slightly hot into `brickwall 0.92` — lowering FM index & polyphonic headroom transformed it into velvety vintage Rhodes warmth; (2) real live MIDI jamming with `Tape Memory 5s` exposed two UX gaps unit tests didn't flag: stopped-transport VU meters stayed dark (`audition_peak` + idle meter polling fixed it) and `note_off` cut off 16-second tape tails (resolved cleanly by the `∞ Ring` toggle + 32-voice C sample bank + smooth `pitch=-1` fade-cut); (3) inspecting `~/gestate/examples/super/tapeloop.ges` revealed that a 5-second `slide (seconds 5.0)` buffer at `0.958` feedback + `±55 ms` slow warp + `reverb 3.5` produces true Basinski-grade decaying memory vs. a short 0.6 s cassette echo.
+- **Mistakes & mechanism:** (1) `pw-record` without `--raw` wrote a 44-byte WAV header whose `0xFFFFFFFF` size parsed as IEEE-754 `NaN`, poisoning the live mic meter (`BUG-060`), and `ui/gesso/midi_mic.py` read nonexistent `audio.current_time_sec` instead of `audio.position_sec` (`BUG-061`) -> fixed both with desktop-mode regression tests; (2) `tools/export_gestate_fx.py` had a ternary precedence bug ignoring `# @id:` when compiling non-`source.ges` files -> fixed with explicit parentheses; (3) `L02-vertical-file-size` caught `ui/gesso_app.py` (2,009 L) and `ui/gesso/track_mixer.py` (2,002 L) crossing 2,000 L -> moved `_meter_push_loop` into `ui/gesso/zen_transport.py` and trimmed whitespace, returning to 0 lamps.
+- **Next:** All local studio roadmap cards complete (`WORK.md` `## Now` open, 0 open bugs, *Musiikki elää taas* 11-track 1080p YouTube album packaged). Next session can pick either Modal GPU model training (`WRK-013` SVS v3 continuous emotion or `WRK-012` streaming MIDI-to-Score) or a local creative paradigm from `README.md` (`MIDI CC-learn / Mod Wheel / Pitch Bend`, `Sampler & Transient Slicer`, or `Step Parameter Locks`).
+
 ## 2026-12-23 — Session 035: Fix `BUG-057`/`058`/`059` + Ship `WRK-050` Finnish SVS Prosody, `WRK-029` Live MIDI & `WRK-054` Live Mic Recording
 
 - **Decisions:** `DEC-075`, `DEC-076`, `DEC-077` (see [DECISIONS.md](DECISIONS.md)).
@@ -91,13 +101,3 @@
 - **Learned:** (1) Auditing `StudioApp._lock` caught the hidden freeze that a simple background thread wouldn't solve: snapshotting immutable `RenderRequest`s (and an isolated `ProvenanceGraph.from_dict(graph.to_dict())` copy for DSP arrangement/mix bounces) makes heavy work 100% lock-free in `< 2 ms` with zero race conditions. (2) Keeping `_sync_render_anchor()` aware of matching `pending=True` placeholders prevents the Phrase Editor's bottom Take Bar from clearing while a freshly queued placeholder is rendering.
 - **Mistakes & mechanism:** First visual check of `queued_and_rendering_track.png` caught that `live_render` Topbar overlay wasn't re-emitted inside `_render_studio()` when `render_busy` was True -> added a 2-line patch inside `_render_studio()` + queue status in Canvas Node Inspector and re-verified both PNGs (`RENDERING 0.3s · Acoustic Piano +1q` clean and zero overlap).
 - **Next:** Ready to commit `WRK-025` and enjoy lag-free scrolling + non-blocking queued rendering while composing!
-
-## 2026-12-21 — Session 026: Eliminate Track Timeline Scroll Lag (`BUG-029` / Gesso `BUG-003`) — 28× Faster Scroll + Fast PCM24 Peaks + Vertical Lane Scroll
-
-- **Decisions:** `DEC-035` (archived in [DECISIONS-2026-12-early.md](docs/archive/DECISIONS-2026-12-early.md)).
-
-### Kaizen
-
-- **Learned:** Always profile BOTH sides of the IPC boundary (Python frame builder AND Rust `HeadlessSession.apply()`) on real multi-clip projects: Python `build_update_messages()` looked fast (`~4 ms`) once warm, while Rust `parse_json()` was quietly burning `350–390 ms/frame` in an `O(N²)` `from_utf8(&self.bytes[self.pos..])` loop! Also checking real project WAV headers revealed `PCM_24` (`sampwidth=3`, 10 MB files) as the common format, so subsampling raw 3-byte frames before bit-unpacking yielded a 15× cold-scroll speedup.
-- **Mistakes & mechanism:** Initially checked `ev.get("local")` in `_on_wheel` for lane-rail vertical scrolling, which is only sent on pointer events while `CanvasEvent::Wheel` sends logical `screen: [x, y]` -> caught immediately by the headless rail-wheel verification run (`tr_scroll_y = 0.0`), switched to `ev.get("screen")[0] < tx + TR_LANE_W`, and locked in `test_bug029_fast_track_scroll_peaks_and_vertical_lanes`.
-- **Next:** Ready for smooth 60+ FPS arranging & scrolling on `/home/henri/super-studio-projects/test`!
