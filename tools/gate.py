@@ -23,13 +23,18 @@ from typing import Callable
 IGNORED_DIRS = {".git", ".venv", ".venvs", "__pycache__", "target", "node_modules", "outputs", "loras", "albums", "models", ".pytest_cache"}
 LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
-CARD_RE = re.compile(r"^###\s+(WRK-\d+):")
+CARD_RE = re.compile(r"^###\s+(WRK-\d+(?:-[a-z0-9]+)?):")
 BUG_RE = re.compile(r"^###\s+(BUG-\d+):")
+BUG_STATUS_RE = re.compile(r"^(?:open|fixed(?:\s*\(\d{4}-\d{2}-\d{2}\))?)$")
 SESSION_RE = re.compile(r"^##\s+(\d{4}-\d{2}-\d{2})\s+—\s+Session\s+\d+:")
 DEC_RE = re.compile(r"^\s*-\s+\*\*(DEC-\d+)\*\*:")
 
 FORBIDDEN_CORE_IMPORTS = {"ui", "torch", "torchaudio", "acestep", "peft", "daw_core", "daw_instrument"}
 PLACEHOLDERS = {"", "tbd", "todo", "n/a", "none", "..."}
+COLD_START_LEDGER_WARN_BYTES = 40 * 1024
+VERTICAL_SOURCE_WARN_LINES = 2000
+SOURCE_LAMP_ROOTS = ("core", "engine", "ui")
+SOURCE_LAMP_EXTS = {".py", ".c", ".js", ".mjs"}
 
 
 @dataclass(frozen=True)
@@ -186,8 +191,15 @@ def check_bugs_schema(root: Path) -> list[str]:
     def flush_bug() -> None:
         if cur_bug is None:
             return
-        status = fields.get("Status", "").strip().lower()
-        if status == "fixed":
+        raw_status = fields.get("Status", "").strip()
+        status = raw_status.lower()
+        if not BUG_STATUS_RE.match(status):
+            errs.append(
+                f"BUGS.md: `{cur_bug}` has unrecognized or missing `Status:` `{raw_status or '<missing>'}` "
+                "(expected `open`, `fixed`, or `fixed (YYYY-MM-DD)`)"
+            )
+            return
+        if status.startswith("fixed"):
             for req in ("Root cause", "Verification"):
                 val = fields.get(req, "").strip().lower()
                 if val in PLACEHOLDERS or len(val) < 6:
@@ -209,6 +221,40 @@ def check_bugs_schema(root: Path) -> list[str]:
             if fm:
                 fields[fm.group(1)] = fm.group(2).strip()
     flush_bug()
+    return errs
+
+
+def _validate_dec_blocks(lines: list[str], source_label: str, *, require_unique: bool = False) -> list[str]:
+    errs: list[str] = []
+    seen_decs: set[str] = set()
+    dec_cur: str | None = None
+    dec_buf: list[str] = []
+
+    def flush_dec() -> None:
+        if dec_cur is None:
+            return
+        joined = "\n".join(dec_buf)
+        if "**Why:**" not in joined or "**Rejected:**" not in joined:
+            errs.append(f"{source_label}: `{dec_cur}` must declare both `**Why:**` and `**Rejected:**`")
+
+    for bln in lines:
+        dm = DEC_RE.match(bln)
+        if dm:
+            flush_dec()
+            did = dm.group(1)
+            if require_unique and did in seen_decs:
+                errs.append(f"{source_label}: duplicate decision id `{did}`")
+            seen_decs.add(did)
+            dec_cur = did
+            dec_buf = [bln]
+        elif dec_cur is not None:
+            if bln.startswith("## ") or bln.startswith("### "):
+                flush_dec()
+                dec_cur = None
+                dec_buf = []
+            else:
+                dec_buf.append(bln)
+    flush_dec()
     return errs
 
 
@@ -248,31 +294,14 @@ def check_journal_kaizen(root: Path) -> list[str]:
         for kfield in ("**Learned:**", "**Mistakes & mechanism:**", "**Next:**"):
             if kfield not in txt:
                 errs.append(f"JOURNAL.md: session {dt} (#{idx}) missing Kaizen field `{kfield}`")
-        # Every DEC-NNN must include Why: and Rejected:
-        dec_cur: str | None = None
-        dec_buf: list[str] = []
-        for bln in body:
-            dm = DEC_RE.match(bln)
-            if dm:
-                if dec_cur is not None:
-                    joined = "\n".join(dec_buf)
-                    if "**Why:**" not in joined or "**Rejected:**" not in joined:
-                        errs.append(f"JOURNAL.md: `{dec_cur}` must declare both `**Why:**` and `**Rejected:**`")
-                dec_cur = dm.group(1)
-                dec_buf = [bln]
-            elif dec_cur is not None:
-                if bln.startswith("### "):
-                    joined = "\n".join(dec_buf)
-                    if "**Why:**" not in joined or "**Rejected:**" not in joined:
-                        errs.append(f"JOURNAL.md: `{dec_cur}` must declare both `**Why:**` and `**Rejected:**`")
-                    dec_cur = None
-                    dec_buf = []
-                else:
-                    dec_buf.append(bln)
-        if dec_cur is not None:
-            joined = "\n".join(dec_buf)
-            if "**Why:**" not in joined or "**Rejected:**" not in joined:
-                errs.append(f"JOURNAL.md: `{dec_cur}` must declare both `**Why:**` and `**Rejected:**`")
+        errs.extend(_validate_dec_blocks(body, "JOURNAL.md"))
+
+    decisions_file = root / "DECISIONS.md"
+    if decisions_file.is_file():
+        dlines = decisions_file.read_text(encoding="utf-8").splitlines()
+        if not any(DEC_RE.match(ln) for ln in dlines):
+            errs.append("DECISIONS.md: contains no `DEC-NNN` entries")
+        errs.extend(_validate_dec_blocks(dlines, "DECISIONS.md", require_unique=True))
     return errs
 
 
@@ -356,6 +385,44 @@ GATES: tuple[Gate, ...] = (
 )
 
 
+def collect_advisory_lamps(root: Path) -> list[tuple[str, str]]:
+    """Non-blocking advisory lamps for cold-start ledger size and vertical monolith growth."""
+    lamps: list[tuple[str, str]] = []
+    for name in ("WORK.md", "BUGS.md", "JOURNAL.md", "DECISIONS.md"):
+        p = root / name
+        if p.is_file():
+            sz = p.stat().st_size
+            if sz > COLD_START_LEDGER_WARN_BYTES:
+                lamps.append(
+                    (
+                        "L01-cold-start-size",
+                        f"{name} is {sz / 1024:.1f} KB (> {COLD_START_LEDGER_WARN_BYTES // 1024} KB; archive older history to keep cold starts fast)",
+                    )
+                )
+    big_sources: list[tuple[int, str]] = []
+    for sub in SOURCE_LAMP_ROOTS:
+        base = root / sub
+        if not base.is_dir():
+            continue
+        for dp, dns, fns in os.walk(base):
+            dns[:] = [d for d in dns if d not in IGNORED_DIRS]
+            for fn in fns:
+                p = Path(dp) / fn
+                if p.suffix not in SOURCE_LAMP_EXTS:
+                    continue
+                n_lines = len(p.read_text(encoding="utf-8", errors="replace").splitlines())
+                if n_lines > VERTICAL_SOURCE_WARN_LINES:
+                    big_sources.append((n_lines, p.relative_to(root).as_posix()))
+    for n_lines, rel in sorted(big_sources, reverse=True):
+        lamps.append(
+            (
+                "L02-vertical-file-size",
+                f"{rel} is {n_lines:,} lines (> {VERTICAL_SOURCE_WARN_LINES:,} L; candidate for modular extraction)",
+            )
+        )
+    return lamps
+
+
 def run_self_test(repo_root: Path) -> int:
     """Mutation-test every gate: inject each target violation into a temp copy and prove the gate turns RED."""
     tmp = Path(tempfile.mkdtemp(prefix="super-studio-gate-selftest-"))
@@ -369,10 +436,11 @@ def run_self_test(repo_root: Path) -> int:
             )
             return dst
 
-        mutations: list[tuple[str, Callable[[Path], None]]] = [
-            ("G01-agents-budget", lambda r: (r / "AGENTS.md").write_text("\n".join(["line"] * 80), encoding="utf-8")),
-            ("G02-markdown-links", lambda r: (r / "CHARTER.md").write_text("[broken](does/not/exist.md)\n", encoding="utf-8")),
+        mutations: list[tuple[str, str, Callable[[Path], None]]] = [
+            ("G01-agents-budget", "G01-agents-budget", lambda r: (r / "AGENTS.md").write_text("\n".join(["line"] * 80), encoding="utf-8")),
+            ("G02-markdown-links", "G02-markdown-links", lambda r: (r / "CHARTER.md").write_text("[broken](does/not/exist.md)\n", encoding="utf-8")),
             (
+                "G03-work-wip-schema",
                 "G03-work-wip-schema",
                 lambda r: (r / "WORK.md").write_text(
                     "## Now\n### WRK-001: A\n- **Because:** x\n- **Postcondition:** y\n"
@@ -381,6 +449,7 @@ def run_self_test(repo_root: Path) -> int:
                 ),
             ),
             (
+                "G04-bugs-schema (bare fixed)",
                 "G04-bugs-schema",
                 lambda r: (r / "BUGS.md").write_text(
                     "### BUG-001: Bad fix\n- **Status:** fixed\n- **Root cause:** TBD\n- **Verification:** none\n",
@@ -388,6 +457,23 @@ def run_self_test(repo_root: Path) -> int:
                 ),
             ),
             (
+                "G04-bugs-schema (dated fixed BUG-056)",
+                "G04-bugs-schema",
+                lambda r: (r / "BUGS.md").write_text(
+                    "### BUG-001: Dated bad fix\n- **Status:** fixed (2026-12-22)\n- **Root cause:** TBD\n- **Verification:** none\n",
+                    encoding="utf-8",
+                ),
+            ),
+            (
+                "G04-bugs-schema (fail-closed unknown status)",
+                "G04-bugs-schema",
+                lambda r: (r / "BUGS.md").write_text(
+                    "### BUG-001: Unknown status\n- **Status:** resolved\n- **Root cause:** real cause\n- **Verification:** pytest\n",
+                    encoding="utf-8",
+                ),
+            ),
+            (
+                "G05-journal-kaizen (JOURNAL)",
                 "G05-journal-kaizen",
                 lambda r: (r / "JOURNAL.md").write_text(
                     "## 2026-12-19 — Session 001: Bad\n- **DEC-001**: X\n  - **Why:** good\n",
@@ -395,10 +481,20 @@ def run_self_test(repo_root: Path) -> int:
                 ),
             ),
             (
+                "G05-journal-kaizen (DECISIONS)",
+                "G05-journal-kaizen",
+                lambda r: (r / "DECISIONS.md").write_text(
+                    "# Decisions\n- **DEC-001**: X\n  - **Why:** good\n",
+                    encoding="utf-8",
+                ),
+            ),
+            (
+                "G06-core-boundary",
                 "G06-core-boundary",
                 lambda r: (r / "core" / "_bad_probe.py").write_text("import torch\n", encoding="utf-8"),
             ),
             (
+                "G07-gate-honesty",
                 "G07-gate-honesty",
                 lambda r: (r / "docs" / "gates.md").write_text("# Empty\n", encoding="utf-8"),
             ),
@@ -406,14 +502,14 @@ def run_self_test(repo_root: Path) -> int:
 
         gate_map = {g.id: g for g in GATES}
         failures = 0
-        for gid, mutate in mutations:
-            sandbox = make_copy(gid)
+        for idx, (label, gid, mutate) in enumerate(mutations):
+            sandbox = make_copy(f"{idx:02d}-{gid}")
             mutate(sandbox)
             errs = gate_map[gid].fn(sandbox)
             if errs:
-                print(f"[SELF-TEST PASS] {gid} caught injected violation ({errs[0]})")
+                print(f"[SELF-TEST PASS] {label} caught injected violation ({errs[0]})")
             else:
-                print(f"[SELF-TEST FAIL] {gid} stayed GREEN despite injected violation!")
+                print(f"[SELF-TEST FAIL] {label} stayed GREEN despite injected violation!")
                 failures += 1
         return 1 if failures else 0
     finally:
@@ -425,11 +521,14 @@ def main() -> int:
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     ap.add_argument("--explain", action="store_true", help="Print declared blind spots for every gate")
     ap.add_argument("--self-test", action="store_true", help="Mutation-test every gate on temp fixtures")
+    ap.add_argument("--no-lamps", action="store_true", help="Suppress non-blocking advisory lamps")
     args = ap.parse_args()
 
     if args.explain:
         for g in GATES:
             print(f"- {g.id}\n    does_not_see: {g.does_not_see}")
+        print("- L01-cold-start-size (advisory lamp)\n    does_not_see: Flags file size (> 40 KB), not information density or relevance.")
+        print("- L02-vertical-file-size (advisory lamp)\n    does_not_see: Flags line count (> 2,000 L), not cohesion or clean modular seams.")
         return 0
     if args.self_test:
         return run_self_test(args.root)
@@ -446,7 +545,14 @@ def main() -> int:
             print(f"  does_not_see: {g.does_not_see}")
             bad += 1
     ms = (time.perf_counter() - t0) * 1000.0
+    if not args.no_lamps:
+        lamps = collect_advisory_lamps(args.root)
+        for lid, msg in lamps:
+            print(f"[LAMP] {lid}: {msg}")
     print(f"Done in {ms:.1f} ms")
+    if ms >= 1000.0:
+        print("FAIL [G00-latency-budget]: gate suite exceeded 1000 ms budget")
+        return 1
     return 1 if bad else 0
 
 

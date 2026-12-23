@@ -1,7 +1,7 @@
 # Super Studio — Project Charter (`CHARTER.md`)
 
 > **Origin:** Distilled from `~/daw` v1 after shipping the 9-track Finnish album *Kaikukone — Autonominen Kaaos* with the ACE-Step 1.5 XL Stage 5 Dual-LoRA Super-Instrument.  
-> **Maturity Level:** Lean Level 2 (Multi-Session / Feature Build), derived from `~/lean/LEAN.md`.
+> **Maturity Level:** Lean Level 2 (Multi-Session / Feature Build with `DECISIONS.md` split & `docs/archive/`), derived from `~/lean/LEAN.md`.
 
 ---
 
@@ -10,22 +10,22 @@
 Build a **Provenance-First, Element-Centric AI Music Studio** paired with a **lightweight, modular Super-Instrument 2.0 audio engine** where a human creator without studio vocal chops can compose, iterate, mix, and publish expressive music (especially crystal-clear Finnish vocals) in seconds rather than fighting a 1970s tape-recorder UI or a 4B-parameter monolith.
 
 Two cleanly separated pillars live in one cohesive repo:
-1. **Provenance-First Studio (`core/` + `ui/`):** The fundamental unit is NOT "Track 4, Clip 2, Take 7", but live, reusable, auto-saved nodes in a **Provenance DAG** (`SongMap`, `Phrase + Syllables`, `Voice/Profile`, `Realization`, `MixChain`), viewed through three focused lenses:
-   - **Composer & Lyrics Canvas** *(primary view — no giant tracklist in the way)*
-   - **Provenance & Recipe Graph** *(inspect, edit, fork, A/B compare, batch-upgrade to new models)*
-   - **Arrangement & Mixer** *(vertical clean Channel Strips + one horizontal bottom FX Rack)*
-2. **Super-Instrument 2.0 (`engine/`):** Replace the single heavy 4B full-song diffusion model with specialized, **10–50× lighter, near-realtime** neural instruments:
-   - **Finnish SVS (~50–100M)** taking explicit Finnish IPA phonemes + F0/notes → zero stuttering, ~0.5–2 s render.
-   - **Zero-Shot SVC (~50–150M)** for consistent artist timbre & vocal personas across an entire album.
-   - **Lightweight Stem Synth (~150–400M / DDSP+reamp)** for individual dry instruments, plus clean compatibility with our existing **ACE-Step 1.5 Stage 5 Dual-LoRA** and **2B Turbo** weights on Day 1.
+1. **Provenance-First Studio (`core/` + `ui/`):** The fundamental unit is NOT "Track 4, Clip 2, Take 7", but live, reusable, auto-saved nodes in a **Provenance DAG** (`phrase`, `voice`, `realization`, `score`, `track`, `mix_board`, `fx_chain`, `curve`, `text`), edited through our **Native Vulkan Gesso Desktop Studio** (`python3 -m ui --gesso`, plus legacy web server):
+   - **Revolver Kind Editors** (`Phrase` Piano Roll / Step Sequencer / Sheet Music Score + Phrase Mask + Moldable Rhythm Grid + Note Shells, `Voice` & Parametric Designer, `Take`, Multi-Stave `Score` Partituuri, `Track` Timeline with Loop & Markers, `Mixer` Console + Bottom Horizontal WASM FX Rack, `Curve` Automation)
+   - **`ƒ Lab` Motif Board** *(focused procedural phrase algebra workbench with live DAG links, cut tool, stackable FX, and Chords/Euclidean/Follow-Chords editors)*
+   - **Provenance & Local Lineage Graph** *(inspect, edit, fork, recompute stale takes in place, and export self-contained bundles)*
+2. **Super-Instrument 2.0 (`engine/`):** Specialized, **10–60× lighter, near-realtime** local neural & physical-modeling instruments running under `2.5 GB` VRAM (or pure CPU/WASM):
+   - **Finnish SVS 2.0 (`78.9M` + `9.4M` Flow Expression)** taking explicit Finnish IPA phonemes + 100 Hz F0 + Note Shells + zero-shot vocal cloning.
+   - **Lightweight Stem Synth v1 (`58.5M`)** rendering 12 dry polyphonic studio instruments from 88-key MIDI, plus **Gesture Controller v1 (`5.75M`)** for 6-channel 100 Hz physical expression curves.
+   - **Portable Gestate WASM Synth & Audio FX Cartridges** (`10` physical-modeling instruments + `4` stereo DSP FX cartridges running sandboxed via V8 WebAssembly) paired with a **zero-GIL native C ALSA/PipeWire live audio engine** and built-in **1080p YouTube video + bit-exact 48 kHz audio recorder** (with legacy ACE-Step 1.5 compatibility retained).
 
 ---
 
 ## 2. Explicit Non-Goals (Scope Guardrails)
 
-- **Not a clone of Ableton/Reaper/Logic:** Do not rebuild a massive 1990s timeline DAW full of 500 tiny channel knobs, MIDI hardware routing, or VST3 plugin hosting.
+- **Not a bloated 1990s tape-recorder DAW clone:** Never sacrifice clean provenance-first ergonomics or zero-GIL stability for 500 tiny channel knobs or unsandboxed in-process binary plugins. Optional live MIDI/audio capture (`WRK-029`, `WRK-054`) and optional out-of-process plugin workers (`WRK-048` / `SPEC-040`) must stay strictly isolated, non-intrusive, and provenance-first.
 - **Not a prompt-to-whole-song black box:** The human stays in control of melodies, chords, lyrics, structure, and mix balance.
-- **No backward-compatibility drag with `~/daw` v1 `project.json`:** `~/daw` remains intact as the working v1 archive. Optional one-way importers are fine; never bend `core/` schemas around v1's `Track -> Clip -> Take` compromises.
+- **No backward-compatibility drag with `~/daw` v1 `project.json`:** `~/daw` remains intact as the working v1 archive. Super Studio projects (`studio.json` `v1+`) carry explicit schema migrations and frozen golden fixtures (`SPEC-042`).
 - **No premature Level 3 swarm ceremony:** Stay sequential (`WIP = 1`) until real parallel agent waves justify a DAG board.
 
 ---
@@ -34,17 +34,17 @@ Two cleanly separated pillars live in one cohesive repo:
 
 | # | Founding Question | Answer for `super-studio` |
 |---|---|---|
-| **Q1** | **Most expensive silent failure?** | (1) **Silent musical/vocal degradation** (green tests while Finnish vocals stutter, drop syllables, drift off-key, or use wrong model/tag). (2) **Silent state/data loss or provenance drift** (UI losing unsaved notes on click, or lyrics hiding outside canonical nodes). (3) **`core/` coupling to `ui/` or GPU `engine/`** breaking `< 1 s` offline testing. |
-| **Q2** | **Fastest mechanical oracle?** | (1) `< 150 ms` stdlib `tools/gate.py` in `.githooks/pre-commit` enforcing map budget, links, schemas, `core/` import boundary, and `--self-test` mutation proof. (2) `< 2 s` offline `pytest` suite (`core/` DAG invariants + `engine/` guide synth, pitch/chroma/CER eval, Finnish syllabifier). (3) **Human ear-check** on real rendered audio. |
-| **Q3** | **Natural disjoint seams?** | `core/` (pure Python DAG & serialization), `engine/` (audio synthesis, eval, SVS/SVC/ACE-Step adapters, modular Modal trainers), `ui/` (3-lens studio frontend & API server). |
-| **Q4** | **What persists vs. rolls off?** | Flat Level 2 root (`AGENTS.md <= 75L`, `CHARTER.md`, `WORK.md`, `BUGS.md`, newest-first rolling `JOURNAL.md <= 10` with `DEC-NNN` + `Why:` + `Rejected:`) + `specs/` for shared seams. Old transcripts and graduated traps roll off. |
+| **Q1** | **Most expensive silent failure?** | (1) **Silent musical/audio degradation** (green tests while Finnish vocals smear syllables, C limiters clip on cliffs, live vs. offline FX/fades diverge, or WASM feedback hits denormal stalls). (2) **Silent state/data loss or schema drift** (UI losing edits, stale recomputes dropping parameters/tails, or older `studio.json` projects breaking). (3) **`core/` coupling to `ui/` or GPU `engine/`** breaking fast offline testing. |
+| **Q2** | **Fastest mechanical oracle?** | (1) `< 500 ms` fail-closed stdlib `tools/gate.py` in `.githooks/pre-commit` enforcing map budget, links, schemas (`WORK`/`BUGS`/`DECISIONS`/`JOURNAL`), `core/` AST boundary, advisory lamps (`L01`/`L02`), and 10-mutation `--self-test`. (2) Offline `pytest` suite (`240+` tests incl. frozen `v1` golden project fixtures & native C audio ramp checks). (3) **Headless Vulkan PNG inspection + real-song multi-speaker ear-checks**. |
+| **Q3** | **Natural disjoint seams?** | `core/` (pure stdlib DAG, procedural algebra, notation, rhythm grid, shells), `engine/` (neural SVS/Stem/Gesture, WASM synth/FX, C live audio, mixer DSP, recorder, bundler), `ui/` (Gesso desktop studio, CommandBus, server, drawing modules). |
+| **Q4** | **What persists vs. rolls off?** | Crisp `< 40 KB` root ledgers (`AGENTS.md <= 75L`, `CHARTER.md`, `WORK.md`, `BUGS.md`, `DECISIONS.md`, newest-first rolling `JOURNAL.md <= 10`) + `specs/` for shared seams; older `Done`/`Fixed`/`DEC` history archives cleanly under `docs/archive/`. |
 
 ---
 
 ## 4. Human-AI Authority Boundary
 
-- **AI executes autonomously:** Specs with worked examples, `core/`/`engine/`/`ui/` implementation within approved specs, running `tools/gate.py` and `pytest`, opening `BUG-NNN`, proposing `DEC-NNN`, and pulling Andon when blocked or contradictory.
-- **Human owns the irreplaceable 5%:** Creative/musical direction, approving irreversible architectural forks (`CHARTER.md`, `specs/`, `DEC-NNN`), launching paid GPU training on Modal.com, and final ear/UX judgment.
+- **AI executes autonomously:** Specs with worked examples, `core/`/`engine/`/`ui/` implementation within approved specs, running `tools/gate.py` and `pytest`, headless PNG/audio verification, opening `BUG-NNN`, proposing `DEC-NNN`, and pulling Andon when blocked or contradictory.
+- **Human owns the irreplaceable 5%:** Creative/musical direction, approving irreversible architectural forks (`CHARTER.md`, `specs/`, `DECISIONS.md`), launching paid GPU training on Modal.com, and final ear/UX judgment.
 
 ---
 
@@ -52,4 +52,4 @@ Two cleanly separated pillars live in one cohesive repo:
 
 - **Pitch fidelity (`oct_fold`) and Chroma cosine** cannot detect robotic timbre, harsh transients, unnatural breathing, or awkward phrasing.
 - **Finnish Whisper CER** measures intelligibility only — it cannot judge emotional delivery, musicality, or comedic timing.
-- **Headless unit tests & `tools/gate.py`** cannot detect browser click-feel, visual layout clipping, audio buffer glitches, or creative friction — real interactive sessions and ear-checks remain mandatory.
+- **Short synthetic unit tests & `tools/gate.py`** cannot expose scale/duration-dependent bugs (x86 subnormal stalls on 150 s sparse tracks, limiter cliffs on hot full-band mixes, 12-channel startup freezes, `1.75×` HiDPI video scaling, or laptop-speaker upper-bass masking) — real-song dogfooding, headless PNG inspection, and multi-speaker ear-checks remain mandatory.

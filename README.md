@@ -13,13 +13,17 @@
 # 1. Lataa Super-Instrument 2.0 -mallit paikalliseksi (~968 MB)
 hf download henrituhola/super-studio-models --local-dir ~/super-studio-models
 
-# 2. Käynnistä Super Studion 4-linssinen selainsovellus
-python3 -m ui --project /tmp/oma-biisi --port 8787
+# 2. Käynnistä Super Studion natiivi Vulkan GPU -työpöytästudio (Gesso + nolla-GIL C-audio)
+python3 -m ui --project ~/super-studio-projects/oma-biisi --gesso
+#    (Tai vanha 4-linssinen selainsovellus: python3 -m ui --project /tmp/oma-biisi --port 8787)
 
 # 3. Generoi 6-kanavaiset 100 Hz ilmaisukäyrät (esim. Gestatelle / CV / MPE)
 python3 -m engine.gesture_engine --midi melodia.mid --style bowed_strings --out-prefix /tmp/ctrl
 
-# 4. Rakenteelliset portit ja offline-yksikkötestit
+# 4. Tarkista projektien eheys tai paketoi itsenäinen portable-projekti (.zip / assets + wasm)
+python3 tools/bundle_project.py --check ~/super-studio-projects/oma-biisi
+
+# 5. Rakenteelliset portit ja offline-yksikkötestit
 python3 tools/gate.py && pytest -q tests
 ```
 
@@ -27,6 +31,7 @@ python3 tools/gate.py && pytest -q tests
 - **`finnish_svs_v2.pt` (78.9M) + `finnish_svs_flow_expr_v2.pt` (9.4M):** Suomenkielinen Flow-Matching-laulusyntetisaattori + zero-shot-äänikloonaus (4–8 s kuivasta ääninäytteestä) + luonnollinen vibrato ja kestodynamiikka.
 - **`stem_synth_v1.pt` (58.5M):** Polyfoninen 88 koskettimen MIDI-to-Stem-syntetisaattori 12 kuivalle studiosoittimelle (`piano`, `electric_piano`, `acoustic_guitar`, `electric_guitar`, `bass`, `violin`, `cello`, `strings`, `woodwind`, `brass`, `organ`, `synth_pad`).
 - **`gesture_controller_v1.pt` (5.75M):** Yleiskäyttöinen MIDI → 6-kanavainen 100 Hz suoritusohjain (`pitch_dev_cents`, `amplitude`, `brightness`, `noisiness`, `onset_impulse`, `voicing`) syntetisaattoreille (JSON, CSV, 6-ch CV WAV, NPZ, Gestate `List Envelope`).
+- **Kannettavat Gestate WASM -kasetit (`models/wasm/` & `models/wasm_fx/`):** 10 fysikaalisen mallinnuksen `.wasm`-syntetisaattoria (viulu, bottleneck, marimba, pronssikello, rummut, triangeli ym.) ja 4 stereo-WASM-efektikasettia (Shimmer Reverb, Spring Tank, Tape Chorus, Resonator Sat) ilman GPU-vaatimusta.
 
 ---
 
@@ -104,8 +109,10 @@ Juuri siksi Super Studio pitää kaikki nämä työtavat saman yhtenäisen DAG-g
 ## Projektin kartta
 
 - [CHARTER.md](CHARTER.md) — Tarkoitus, tavoitteet, rajaukset ja sokeat pisteet.
-- [WORK.md](WORK.md) — Työjono (`Now` WIP=1, tuleva tiekartta `WRK-007-full` / `WRK-012`..`WRK-016`, `Done`).
+- [WORK.md](WORK.md) — Työjono (`Now` WIP=1, tuleva tiekartta `WRK-029` / `WRK-050`..`WRK-055` / `WRK-007-full` / `WRK-012`..`WRK-013`, tuoreimmat `Done` + arkisto).
 - [BUGS.md](BUGS.md) — Numeroidut viat juurisyineen ja verifiointeineen.
-- [JOURNAL.md](JOURNAL.md) — Suunnittelupäätökset (`DEC-NNN`) ja sessiopäiväkirja.
-- [specs/](specs/) — Rajapintaspeksit toimivine POS/NEG-esimerkkeineen (ml. [WASM-kasettispeksi](specs/013-wasm-gesture-synth-cartridges.md)).
-- [tools/](tools/) — Rakenteellinen portti (`gate.py`), mallijulkaisu (`publish_models.py`, `publish_loras.py`) ja toistettavat esimerkkibiisigeneraattorit.
+- [DECISIONS.md](DECISIONS.md) — Lukitut arkkitehtuuripäätökset (`DEC-NNN`, `Why` + `Rejected`).
+- [JOURNAL.md](JOURNAL.md) — Rullaava sessiopäiväkirja (`<= 10` merkintää) ja 3-kysymyksen Kaizen.
+- [docs/gates.md](docs/gates.md) — Mekaaniset portit, neuvovat lamput ja sokeat pisteet.
+- [specs/](specs/) — Rajapintaspeksit toimivine POS/NEG-esimerkkeineen (ml. [WASM-kasettispeksi](specs/013-wasm-gesture-synth-cartridges.md) ja [projektiformaatti & paketointi](specs/042-project-format-compatibility-and-bundle.md)).
+- [tools/](tools/) — Rakenteellinen portti (`gate.py`), projektipaketointi (`bundle_project.py`), 1080p-tallennustyökalu (`record_youtube_demo.py`), mallijulkaisu (`publish_models.py`, `publish_loras.py`) ja toistettavat esimerkkibiisigeneraattorit.
