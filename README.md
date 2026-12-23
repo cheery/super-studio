@@ -31,7 +31,7 @@ python3 tools/gate.py && pytest -q tests
 - **`finnish_svs_v2.pt` (78.9M) + `finnish_svs_flow_expr_v2.pt` (9.4M):** Suomenkielinen Flow-Matching-laulusyntetisaattori + zero-shot-äänikloonaus (4–8 s kuivasta ääninäytteestä) + luonnollinen vibrato ja kestodynamiikka.
 - **`stem_synth_v1.pt` (58.5M):** Polyfoninen 88 koskettimen MIDI-to-Stem-syntetisaattori 12 kuivalle studiosoittimelle (`piano`, `electric_piano`, `acoustic_guitar`, `electric_guitar`, `bass`, `violin`, `cello`, `strings`, `woodwind`, `brass`, `organ`, `synth_pad`).
 - **`gesture_controller_v1.pt` (5.75M):** Yleiskäyttöinen MIDI → 6-kanavainen 100 Hz suoritusohjain (`pitch_dev_cents`, `amplitude`, `brightness`, `noisiness`, `onset_impulse`, `voicing`) syntetisaattoreille (JSON, CSV, 6-ch CV WAV, NPZ, Gestate `List Envelope`).
-- **Kannettavat Gestate WASM -kasetit (`models/wasm/` & `models/wasm_fx/`):** 10 fysikaalisen mallinnuksen `.wasm`-syntetisaattoria (viulu, bottleneck, marimba, pronssikello, rummut, triangeli ym.) ja 4 stereo-WASM-efektikasettia (Shimmer Reverb, Spring Tank, Tape Chorus, Resonator Sat) ilman GPU-vaatimusta.
+- **Kannettavat Gestate WASM -kasetit (`models/wasm/` & `models/wasm_fx/`):** 12 fysikaalisen mallinnuksen `.wasm`-syntetisaattoria (mm. Rhodes FM -sähköpiano, Stereo Pad, viulu, bottleneck, marimba, pronssikello, rummut, triangeli) ja 7 stereo-WASM-efektikasettia (Shimmer Reverb, Spring Tank, Tape Chorus, Resonator Sat, Tape Loop, Tape Memory 5s, Chalk Bow) ilman GPU-vaatimusta.
 
 ---
 
@@ -104,6 +104,19 @@ Juuri siksi Super Studio pitää kaikki nämä työtavat saman yhtenäisen DAG-g
    - Laita sanan **1. tavu** vahvalle iskulle (1 tai 3), koska suomen paino on aina alussa.
    - Unohda pakolliset loppusoinnut — **alkusointu** (*"kitara itkee kiveen"*, *"kylmä katu"*) kuulostaa suomeksi usein paljon aidommalta.
 4. **Säkeistö = lähikuva, Kertosäe = otsikko:** Säkeistössä 2–3 pientä havaintoa ympäriltä; kertosäkeessä biisin iso otsikkolause harvemmilla sanoilla ja pidemmillä nuoteilla. Tarkista 1:1-tavuosuma Super Studion **Syllables**-laskurista ja kuuntele lopuksi aina korvilla, älä silmillä.
+
+---
+
+## Mitä tällä ei vielä pysty tekemään (tietoiset rajat)
+
+> Tämä ei ole työlista eikä lupaus — vaan rehellinen kartta musiikintekotavoista, joita Super Studio ei vielä tue:
+
+- **Samplaus & transientti-slicing (MPC / Hip-Hop / Breakbeat / Found-Sound):** Omaa mikkiäänitystä tai tuotua WAV-klippiä ei voi vielä pilkkoa iskujen mukaan koskettimistolla soitettavaksi sampler-instrumentiksi (pitch-map, reverse, loop-pisteet, time-stretch).
+- **Ei-lineaarinen klippilaukaisin / Live-loopperi (Ableton Session View -tyyli):** Lineaarisen Track-aikajanan rinnalla ei ole klippiruudukkoa, josta voisi laukaista tahdin alussa looppeja päälle/pois lennosta ja nauhoittaa live-jamittelun suoraan sovitukseksi.
+- **Parameter Locks, todennäköisyydet & polymetriset stepit (Elektron / Tracker / IDM / Techno):** Step Sequencer ei vielä tue askelkohtaista WASM-nuppien lukitusta (p-locks), iskun todennäköisyyksiä (esim. 40 %) tai eri pituisten silmukoiden polymetristä kiertoa (esim. 5/16-basso 4/4-rumpujen päällä).
+- **MIDI CC-learn, Pitch Bend & Mod Wheel -automaation live-nauhoitus:** Nuotit ja sustain-pedaali (CC64) nauhoittuvat, mutta fyysisiä MIDI-nuppeja, Mod Wheeliä tai Pitch Bendiä ei voi vielä sitoa ja nauhoittaa suoraan WASM-nuppeihin tai mikserin automaatiokäyriksi.
+- **Reaaliaikainen sisääntulomonitorointi efektien läpi, Vocoder & kitaravahvistin:** Mikkinauhoitus tallentaa kuivan raa'an oton; laulun/kitaran reaaliaikainen kuuntelu FX-ketjun läpi äänitettäessä, Vocoder (MIDI-soinnut ohjaamassa omaa ääntä) ja sähkökitaran amp/cab-mallinnus puuttuvat vielä.
+- **Mikrotonaalisuus & vaihtoehtoiset viritykset:** Nuottiruudukko ja MIDI toimivat kiinteässä 12-sävelisessä tasavirityksessä (12-TET); Scala-viritystiedostot (`.scl`) ja puhdas *Just Intonation* -viritys eivät ole vielä tuettuja.
 
 ---
 
