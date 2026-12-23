@@ -277,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
 
     src = ges_file.read_text(encoding="utf-8")
     meta, _ = _parse_header_meta(src)
-    cid = _snake_id(args.cartridge_id or meta.get("id") or ges_file.parent.name if ges_file.stem == "source" else ges_file.stem)
+    cid = _snake_id(args.cartridge_id or meta.get("id") or (ges_file.parent.name if ges_file.stem == "source" else ges_file.stem))
     out_dir = args.out_root.expanduser().resolve() / cid
 
     return _compile_inside_gestate(

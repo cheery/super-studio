@@ -268,3 +268,37 @@ def test_bug054_wasm_fx_pool_chain_trim_and_anti_denormal_speed() -> None:
         extend_tail=False,
     )
     assert float(np.max(np.abs(out_fx - out_chain))) < 1e-5
+
+
+def test_gestate_tapeloop_v1_long_echo_chalk_and_silent_idle(tmp_path: Path) -> None:
+    """Verify `gestate_tapeloop_v1` echoes cleanly, stays silent at idle, and round-trips `.sswasmfx.zip`."""
+    carts = {c.id: c for c in discover_fx_cartridges()}
+    assert "gestate_tapeloop_v1" in carts
+    c = carts["gestate_tapeloop_v1"]
+    assert [k.id for k in c.knobs] == ["wet", "time", "decay", "chalk"]
+    assert len(c.presets) == 4
+    zpath = c.cartridge_dir.parent / "gestate_tapeloop_v1.sswasmfx.zip"
+    assert zpath.is_file()
+    imp = import_sswasmfx_archive(zpath, dest_root=tmp_path / "imp_tapeloop")
+    assert imp.wasm_sha256 == c.wasm_sha256
+
+    sr = 48000
+    # Zero input must remain completely silent even with max chalk & decay (signal-excited chalk!)
+    sil = np.zeros((sr // 2, 2), dtype=np.float32)
+    out_sil, _, m_sil = process_wasm_fx(
+        sil, sr, "gestate_tapeloop_v1", knobs={"wet": 0.9, "decay": 0.98, "chalk": 1.0}, extend_tail=False
+    )
+    assert m_sil["wasm_nonfinite_samples"] == 0
+    assert float(np.max(np.abs(out_sil))) < 1e-6
+
+    # Short melodic burst should produce a long-decaying, bounded stereo echo tail
+    t = np.arange(sr // 2, dtype=np.float32) / float(sr)
+    burst = (0.45 * np.sin(2.0 * np.pi * 330.0 * t) * np.exp(-6.0 * t)).astype(np.float32)
+    st = np.stack([burst, burst], axis=1)
+    out_wet, _, m_wet = process_wasm_fx(
+        st, sr, "gestate_tapeloop_v1", knobs={"wet": 0.65, "time": 0.58, "decay": 0.92, "chalk": 0.6}, extend_tail=True
+    )
+    assert m_wet["wasm_nonfinite_samples"] == 0
+    assert out_wet.shape[0] > st.shape[0] + 4 * sr
+    assert float(np.max(np.abs(out_wet))) <= 0.96
+    assert float(np.sqrt(np.mean(out_wet[-sr:] ** 2))) > 1e-3

@@ -1,0 +1,127 @@
+{
+  "format": "super-studio-wasm-fx/v1",
+  "id": "gestate_tapeloop_v1",
+  "name": "Tape Loop",
+  "category": "delay",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_tail_sec": 5.5,
+  "wasm": {
+    "file": "fx.wasm",
+    "sha256": "66bbec46bcdd8acf7eabc4ae7b29ff35f740f3d292f383d9f46c78dfd2c38ab6",
+    "abi": "gestate-fx-block-v1",
+    "sample_rate": 48000,
+    "in_channels": 2,
+    "out_channels": 2,
+    "in_l_slot": 1,
+    "in_r_slot": 4,
+    "state_bytes": 2132024,
+    "slot_count": 6,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "fmax",
+      "sin"
+    ]
+  },
+  "knobs": [
+    {
+      "slot": 0,
+      "id": "wet",
+      "label": "Wet",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "time",
+      "label": "Loop s",
+      "default": 0.58,
+      "min": 0.18,
+      "max": 1.15,
+      "step": 0.02,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 3,
+      "id": "decay",
+      "label": "Decay",
+      "default": 0.8,
+      "min": 0.1,
+      "max": 0.98,
+      "step": 0.02,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "chalk",
+      "label": "Chalk",
+      "default": 0.48,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.04,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "presets": [
+    {
+      "id": "chalkboard_loop",
+      "label": "Chalkboard Loop",
+      "description": "Long echoing stereo tape loop with delicate chalk-on-slate harmonics & gentle wow",
+      "knobs": {
+        "wet": 0.58,
+        "time": 0.58,
+        "decay": 0.82,
+        "chalk": 0.5
+      }
+    },
+    {
+      "id": "endless_ghost",
+      "label": "Endless Ghost",
+      "description": "Hypnotic disintegrating Basinski-style long stereo tape loop",
+      "knobs": {
+        "wet": 0.7,
+        "time": 0.88,
+        "decay": 0.96,
+        "chalk": 0.64
+      }
+    },
+    {
+      "id": "warm_space_echo",
+      "label": "Warm Space Echo",
+      "description": "Clean vintage dub tape echo with subtle capstan drift & minimal chalk",
+      "knobs": {
+        "wet": 0.46,
+        "time": 0.42,
+        "decay": 0.72,
+        "chalk": 0.14
+      }
+    },
+    {
+      "id": "slate_scrape",
+      "label": "Slate Scrape",
+      "description": "Expressive dusty cassette & resonant chalkboard scrape overtones",
+      "knobs": {
+        "wet": 0.66,
+        "time": 0.64,
+        "decay": 0.88,
+        "chalk": 0.9
+      }
+    }
+  ]
+}
