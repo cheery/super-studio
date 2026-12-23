@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — ready to promote `WRK-052`, `WRK-053`, `WRK-055`, `WRK-050`, or `WRK-029`.)*
+*(Queue open — ready to promote `WRK-053`, `WRK-055`, `WRK-050`, `WRK-029`, or `WRK-054`.)*
 
 ## Next (Ordered Roadmap)
 
@@ -28,10 +28,6 @@
 - **Because:** Real Finnish songwriting in Super Studio (`musiikki_elaa`, `kesy_kissa`) showed that touching legato notes across Finnish word boundaries before vowel-initial words can smear a preceding consonant/nasal into the new word (e.g. `"ja esteet"` drifting toward `"nesteet"`), and mismatches between note duration and Finnish phonemic quantity (short vs. long vowels and geminate consonants) can blur diction unless manually nudged by ear.
 - **Postcondition:** Finnish-aware planner & SVS alignment pass (`engine/finnish.py`, `engine/svs_planner.py`, and optional v3 training labels) inserting subtle word-boundary micro-breaths / explicit glottal-onset cues before vowel-initial words on legato joins, improving short/long vowel & geminate consonant duration allocation within each note, and surfacing optional gentle Phrase Editor quantity/boundary hints — verified by targeted Finnish minimal-pair & vowel-onset tests, ear-check on `"ja esteet"` / `"opetat ja koulutat"`, and `tools/gate.py` 7/7 green.
 
-### WRK-052: Mixer Master A/B Monitoring Modes (`Mono` & `Laptop Sim`)
-- **Because:** Mixing on headphones or full-range monitors can hide upper-bass masking (`150–400 Hz`) and `2–6 kHz` vocal/shimmer harshness that immediately jump out on small laptop speakers (as discovered in `kokeilu3_kaleidoskooppi`).
-- **Postcondition:** Non-destructive monitoring-only `Mono` and `Laptop` A/B toggle buttons on the Mixer Master strip (affecting live playback monitor output only — never baked into offline bounces!) implemented in zero-GIL C / `engine/live_audio.py` (`Mono` L+R sum + `Laptop` ~220 Hz HPF + 2.5 kHz presence shelf), verified by FFT/RMS tests + `tools/gate.py` 7/7 green.
-
 ### WRK-053: Focus / Zen Mode with Pinned Background Track/Loop Transport & `↻ Resync` Bar
 - **Because:** As views have grown rich with mouse-first tools, musicians sometimes want a calm, uncluttered Focus/Zen canvas while editing a Phrase, Lyrics, or Score — yet still want a chosen Track or Loop section playing continuously underneath and a 1-click `↻ Resync` button to pull their latest phrase/take edits into the backing arrangement on demand.
 - **Postcondition:** 1-click / `Tab`-toggleable Focus/Zen mode hiding non-essential chrome plus a sleek slim bottom pinned Track/Loop mini-transport (`Pin Track`, loop range readout, `▶/■`, playhead scrubber, and `↻ Resync` to rebuild/hot-swap the pinned Track with the latest takes/edits without leaving Phrase/Score/`ƒ Lab`), verified by headless Gesso + live audio tests + `tools/gate.py` 7/7 green.
@@ -51,7 +47,12 @@
 
 ## Done
 
-> Showing the 10 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 11 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-052: Mixer Master A/B Monitoring Modes (`Mono` & `Laptop Sim`) (`SPEC-045`)
+- **Because:** Mixing on headphones or full-range monitors hid upper-bass masking (`150–400 Hz`) and `2–6 kHz` vocal/shimmer harshness that jump out on small laptop speakers.
+- **Spec:** `specs/045-mixer-monitor-ab-modes.md`
+- **Postcondition:** Shipped zero-GIL C monitoring DSP in `engine/native/studio_audio_slots.c` (`mon_mono` L+R sum + `mon_laptop` 3-stage RBJ biquad cascade: 220 Hz 2nd-order Butterworth HPF + 2.5 kHz `+4.5 dB` presence shelf + 11 kHz LPF with 5 ms click-free crossfade smoother & `1e-25` anti-denormal flushing), `LiveAudioEngine.set_monitor_mode()` (`engine/live_audio.py`), `mixer.monitor` CommandBus verb (`ui/cmd/track_mixer.py`), and Mixer Master strip `Mono` / `Laptop` A/B toggle pills + active amber `MON:` reminder badge (`ui/gesso/{track_mixer,handlers_mix}.py`); verified by `tests/test_wrk052_monitor_ab_modes.py` (FFT/RMS 80 Hz/1 kHz/3.5 kHz/16 kHz response, out-of-phase cancellation `<-60 dB`, click-free mid-stream toggle, bit-exact offline export parity `max_abs_diff == 0.0`), visual PNG `/tmp/wrk052_mixer_monitor_ab.png`, `tests/test_live_audio.py` + `tests/test_mixer_complete.py` (`17 passed`), and `tools/gate.py` 7/7 + `--self-test` (0 lamps) green.
 
 ### WRK-051: UI Project Switcher, New Project Dialog & 1-Click `Export WAV / MP3 / Stems` (`SPEC-044`)
 - **Because:** Switching between songs in `~/super-studio-projects/`, creating a new project, or exporting a finished master WAV/MP3 or per-channel stems required restarting Super Studio from the terminal or running helper scripts.

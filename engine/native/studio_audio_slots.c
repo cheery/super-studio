@@ -54,6 +54,10 @@ typedef struct {
     float *rec_buf;
     void *rec_host;
     volatile int64_t rec_last_host_frame;
+
+    /* Non-destructive live monitoring A/B switches (`SPEC-045` / `WRK-052`, live output only). */
+    volatile int32_t mon_mono;
+    volatile int32_t mon_laptop;
 } studio_control_block;
 
 extern int64_t gestate_host_frames(void *h);
@@ -92,6 +96,12 @@ typedef struct {
     float env;
 } studio_voice;
 
+typedef struct {
+    double b0, b1, b2, a1, a2;
+    double z1_l, z2_l;
+    double z1_r, z2_r;
+} studio_biquad_stereo;
+
 /* IMPORTANT: `int64_t t` MUST remain the first field (offset 0) so `host.c`'s `seek_state`
  * updates it atomically on seek and loop wrap! */
 typedef struct {
@@ -107,6 +117,14 @@ typedef struct {
     studio_voice voices[STUDIO_MAX_VOICES];
     double smooth_coeff;
     double master_smooth;
+
+    /* Live A/B monitor DSP state (`SPEC-045`): 220 Hz HPF + 2.5 kHz presence shelf + 11 kHz LPF */
+    int mon_initialized;
+    double mon_mono_smooth;
+    double mon_laptop_smooth;
+    studio_biquad_stereo mon_hpf;
+    studio_biquad_stereo mon_shelf;
+    studio_biquad_stereo mon_lpf;
 } studio_slot_state;
 
 int32_t studio_control_block_size(void) {
@@ -139,15 +157,77 @@ void studio_control_push_audition(studio_control_block *ctrl, double freq_hz,
     ctrl->aud_write = next;
 }
 
+static void biquad_set_hpf(studio_biquad_stereo *bq, double sr, double fc, double q) {
+    double w0 = STUDIO_TWO_PI * fc / sr;
+    double cw = cos(w0), sw = sin(w0);
+    double alpha = sw / (2.0 * q);
+    double a0 = 1.0 + alpha;
+    bq->b0 = (0.5 * (1.0 + cw)) / a0;
+    bq->b1 = (-(1.0 + cw)) / a0;
+    bq->b2 = bq->b0;
+    bq->a1 = (-2.0 * cw) / a0;
+    bq->a2 = (1.0 - alpha) / a0;
+}
+
+static void biquad_set_lpf(studio_biquad_stereo *bq, double sr, double fc, double q) {
+    double w0 = STUDIO_TWO_PI * fc / sr;
+    double cw = cos(w0), sw = sin(w0);
+    double alpha = sw / (2.0 * q);
+    double a0 = 1.0 + alpha;
+    bq->b0 = (0.5 * (1.0 - cw)) / a0;
+    bq->b1 = (1.0 - cw) / a0;
+    bq->b2 = bq->b0;
+    bq->a1 = (-2.0 * cw) / a0;
+    bq->a2 = (1.0 - alpha) / a0;
+}
+
+static void biquad_set_highshelf(studio_biquad_stereo *bq, double sr, double fc, double gain_db) {
+    double A = pow(10.0, gain_db / 40.0);
+    double w0 = STUDIO_TWO_PI * fc / sr;
+    double cw = cos(w0), sw = sin(w0);
+    /* S = 1.0 Butterworth shelf slope */
+    double alpha = sw * 0.7071067811865475;
+    double tsa = 2.0 * sqrt(A) * alpha;
+    double a0 = (A + 1.0) - (A - 1.0) * cw + tsa;
+    bq->b0 = (A * ((A + 1.0) + (A - 1.0) * cw + tsa)) / a0;
+    bq->b1 = (-2.0 * A * ((A - 1.0) + (A + 1.0) * cw)) / a0;
+    bq->b2 = (A * ((A + 1.0) + (A - 1.0) * cw - tsa)) / a0;
+    bq->a1 = (2.0 * ((A - 1.0) - (A + 1.0) * cw)) / a0;
+    bq->a2 = ((A + 1.0) - (A - 1.0) * cw - tsa) / a0;
+}
+
+static inline void biquad_step_stereo(studio_biquad_stereo *bq, double *l, double *r) {
+    double xl = *l;
+    double yl = bq->b0 * xl + bq->z1_l;
+    bq->z1_l = bq->b1 * xl - bq->a1 * yl + bq->z2_l;
+    bq->z2_l = bq->b2 * xl - bq->a2 * yl;
+    if (fabs(bq->z1_l) < 1e-25) bq->z1_l = 0.0;
+    if (fabs(bq->z2_l) < 1e-25) bq->z2_l = 0.0;
+    *l = yl;
+
+    double xr = *r;
+    double yr = bq->b0 * xr + bq->z1_r;
+    bq->z1_r = bq->b1 * xr - bq->a1 * yr + bq->z2_r;
+    bq->z2_r = bq->b2 * xr - bq->a2 * yr;
+    if (fabs(bq->z1_r) < 1e-25) bq->z1_r = 0.0;
+    if (fabs(bq->z2_r) < 1e-25) bq->z2_r = 0.0;
+    *r = yr;
+}
+
 studio_slot_state *studio_slot_new(int32_t sample_rate) {
     studio_slot_state *st = (studio_slot_state *)calloc(1, sizeof(*st));
     if (!st) return NULL;
     int32_t sr = sample_rate > 8000 ? sample_rate : 48000;
     st->sample_rate = sr;
     st->last_sched_t = -1;
-    /* ~5 ms one-pole smoother for click-free live fader/pan drags */
+    /* ~5 ms one-pole smoother for click-free live fader/pan/monitor toggles */
     st->smooth_coeff = 1.0 - exp(-1.0 / (0.005 * (double)sr));
     st->master_smooth = 1.0;
+    double dsr = (double)sr;
+    double fc_lpf = dsr * 0.45 < 11000.0 ? dsr * 0.45 : 11000.0;
+    biquad_set_hpf(&st->mon_hpf, dsr, 220.0, 0.7071067811865475);
+    biquad_set_highshelf(&st->mon_shelf, dsr, 2500.0, 4.5);
+    biquad_set_lpf(&st->mon_lpf, dsr, fc_lpf, 0.7071067811865475);
     return st;
 }
 
@@ -288,6 +368,13 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
     double target_master = ctrl ? ctrl->master_gain : 1.0;
     if (target_master < 0.0) target_master = 0.0;
     if (target_master > 4.0) target_master = 4.0;
+    double target_mono = (ctrl && ctrl->mon_mono) ? 1.0 : 0.0;
+    double target_laptop = (ctrl && ctrl->mon_laptop) ? 1.0 : 0.0;
+    if (!st->mon_initialized) {
+        st->mon_mono_smooth = target_mono;
+        st->mon_laptop_smooth = target_laptop;
+        st->mon_initialized = 1;
+    }
 
     double k_sm = st->smooth_coeff;
     double inv_n = n > 1 ? 1.0 / (double)n : 1.0;
@@ -423,8 +510,30 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
             if (ramp < 0.0) ramp = 0.0;
             if (ramp > 1.0) ramp = 1.0;
         }
-        float raw_l = (float)(sum_l * st->master_smooth * ramp);
-        float raw_r = (float)(sum_r * st->master_smooth * ramp);
+        double ml = sum_l * st->master_smooth * ramp;
+        double mr = sum_r * st->master_smooth * ramp;
+
+        /* 6. Non-destructive live monitoring A/B (`Mono` + `Laptop Sim`, `SPEC-045`) */
+        st->mon_mono_smooth += k_sm * (target_mono - st->mon_mono_smooth);
+        if (st->mon_mono_smooth > 1e-6) {
+            double mid = 0.5 * (ml + mr);
+            double wm = st->mon_mono_smooth;
+            ml = ml * (1.0 - wm) + mid * wm;
+            mr = mr * (1.0 - wm) + mid * wm;
+        }
+        st->mon_laptop_smooth += k_sm * (target_laptop - st->mon_laptop_smooth);
+        if (st->mon_laptop_smooth > 1e-6 || target_laptop > 0.5) {
+            double fl = ml, fr = mr;
+            biquad_step_stereo(&st->mon_hpf, &fl, &fr);
+            biquad_step_stereo(&st->mon_shelf, &fl, &fr);
+            biquad_step_stereo(&st->mon_lpf, &fl, &fr);
+            double wl = st->mon_laptop_smooth;
+            ml = ml * (1.0 - wl) + fl * wl;
+            mr = mr * (1.0 - wl) + fr * wl;
+        }
+
+        float raw_l = (float)ml;
+        float raw_r = (float)mr;
 
         if (accumulate) {
             out[i * 2] = soft_limit(out[i * 2] + raw_l);

@@ -5,6 +5,23 @@ from .shared import *  # noqa: F401,F403
 
 
 class GessoMixHandlersMixin:
+    def _hook_mixer_monitor(self, *, mono: str | None = None, laptop: str | None = None) -> dict[str, bool]:
+        if mono == "toggle":
+            self._mon_mono = not self._mon_mono
+        elif mono == "on":
+            self._mon_mono = True
+        elif mono == "off":
+            self._mon_mono = False
+        if laptop == "toggle":
+            self._mon_laptop = not self._mon_laptop
+        elif laptop == "on":
+            self._mon_laptop = True
+        elif laptop == "off":
+            self._mon_laptop = False
+        if self.audio is not None:
+            self.audio.set_monitor_mode(mono=self._mon_mono, laptop=self._mon_laptop)
+        return {"mono": self._mon_mono, "laptop": self._mon_laptop}
+
     def _wire_mix_handlers(self, nb: Any) -> None:
         # --- Track Arrangement Timeline Handlers (`SPEC-017`) ---
 
@@ -496,6 +513,14 @@ class GessoMixHandlersMixin:
             )
             if res.ok:
                 self._last_export_summary = res.summary
+
+        @nb.on_click("btn_mon_mono")
+        def _on_mon_mono(ctx: Any) -> None:
+            self.run_command("mixer.monitor mono=toggle", ctx=ctx, toast=True)
+
+        @nb.on_click("btn_mon_laptop")
+        def _on_mon_laptop(ctx: Any) -> None:
+            self.run_command("mixer.monitor laptop=toggle", ctx=ctx, toast=True)
 
         for _mi in range(8):
             def _make_mute_h(slot_idx: int) -> Any:

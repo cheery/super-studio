@@ -100,6 +100,8 @@ class StudioControlBlock(ctypes.Structure):
         ("rec_buf", ctypes.c_void_p),
         ("rec_host", ctypes.c_void_p),
         ("rec_last_host_frame", ctypes.c_int64),
+        ("mon_mono", ctypes.c_int32),
+        ("mon_laptop", ctypes.c_int32),
     ]
 
 
@@ -632,6 +634,27 @@ class LiveAudioEngine:
 
     def set_master_gain_db(self, db: float) -> None:
         self.control.master_gain = db_to_linear(db)
+
+    @property
+    def monitor_mono(self) -> bool:
+        return bool(self.control.mon_mono)
+
+    @property
+    def monitor_laptop(self) -> bool:
+        return bool(self.control.mon_laptop)
+
+    def set_monitor_mode(
+        self,
+        *,
+        mono: bool | None = None,
+        laptop: bool | None = None,
+    ) -> tuple[bool, bool]:
+        """Toggle non-destructive live monitoring `Mono` and/or `Laptop Sim` (`SPEC-045`)."""
+        if mono is not None:
+            self.control.mon_mono = 1 if mono else 0
+        if laptop is not None:
+            self.control.mon_laptop = 1 if laptop else 0
+        return bool(self.control.mon_mono), bool(self.control.mon_laptop)
 
     def set_channel_gain_db(self, key_or_idx: str | int, db: float) -> None:
         idx = self._resolve_ch(key_or_idx)

@@ -270,6 +270,8 @@ class GessoStudioApp(
         self._fx_pending_edits: dict[tuple[str, int, str], float] = {}
         self._fx_dirty_at: float = 0.0
         self._last_export_summary: str = ""
+        self._mon_mono: bool = False
+        self._mon_laptop: bool = False
 
         # Serialized background render queue (enforces Trap T06: max 1 GPU render at a time)
         self._render_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
@@ -338,6 +340,7 @@ class GessoStudioApp(
                 "on_graph_changed": self._ensure_selections,
                 "on_rendered": self._hook_rendered,
                 "on_mixer_live_update": self._hook_mixer_live_update,
+                "mixer_monitor": self._hook_mixer_monitor,
                 "enqueue_render": self._hook_enqueue_render,
                 "enqueue_nodes": self._hook_enqueue_nodes,
                 "transport_play": lambda mode="melody": self._start_playback(mode=mode),

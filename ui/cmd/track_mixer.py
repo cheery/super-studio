@@ -1304,6 +1304,42 @@ class CmdTrackMixerMixin:
             res = c.update_node(fid, {"payload": fp})
             return f"Sidechain -> {lbl}", res, True, format_command("fx.set_sidechain", fid, idx=idx, source=src_raw)
 
+        if v == "mixer.monitor":
+            def _parse_mon_arg(raw: str) -> str:
+                s = str(raw).strip().lower()
+                if s in ("1", "true", "on", "yes"):
+                    return "on"
+                if s in ("0", "false", "off", "no"):
+                    return "off"
+                if s == "toggle":
+                    return "toggle"
+                raise ValueError(f"Invalid monitor value `{raw}` (expected true, false, or toggle)")
+
+            mono_act: str | None = None
+            laptop_act: str | None = None
+            if args:
+                if len(args) == 1 and str(args[0]).strip().lower() in ("off", "flat", "reset", "stereo"):
+                    mono_act = "off"
+                    laptop_act = "off"
+                else:
+                    raise ValueError("Usage: mixer.monitor [mono=true|false|toggle] [laptop=true|false|toggle] | off")
+            if "mono" in kw:
+                mono_act = _parse_mon_arg(kw["mono"])
+            if "laptop" in kw:
+                laptop_act = _parse_mon_arg(kw["laptop"])
+            if mono_act is None and laptop_act is None:
+                raise ValueError("Usage: mixer.monitor [mono=true|false|toggle] [laptop=true|false|toggle] | off")
+            res_mon = self._call_hook("mixer_monitor", mono=mono_act, laptop=laptop_act)
+            if isinstance(res_mon, dict):
+                m_on = bool(res_mon.get("mono", False))
+                l_on = bool(res_mon.get("laptop", False))
+            else:
+                m_on = mono_act == "on"
+                l_on = laptop_act == "on"
+            parts = ([p for p, on in (("Mono", m_on), ("Laptop", l_on)) if on]) or ["Stereo Flat"]
+            canon = format_command("mixer.monitor", mono=m_on, laptop=l_on)
+            return f"Monitor: {' + '.join(parts)} (live only)", {"mono": m_on, "laptop": l_on}, False, canon
+
         if v == "export.master":
             tid = self._resolve_node_ref(kw["track"]) if kw.get("track") else None
             mid = self._resolve_node_ref(kw["mixer"]) if kw.get("mixer") else None

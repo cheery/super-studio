@@ -1486,7 +1486,11 @@ class GessoTrackMixerMixin:
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
-        if self._last_export_summary and cw > 760.0:
+        if self._mon_mono or self._mon_laptop:
+            mon_tag = "MON: " + "+".join(p for p, on in (("MONO", self._mon_mono), ("LAPTOP", self._mon_laptop)) if on)
+            sc.rounded_rect(cx + 286.0, 91.0, 126.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x451A03), border_width=1.0, border_color=C.from_hex(0xF59E0B))
+            sc.text(cx + 292.0, 95.0, mon_tag, font_size=9.5, mono=True, bold=True, color=C.from_hex(0xFCD34D))
+        elif self._last_export_summary and cw > 760.0:
             sc.text(cx + 290.0, 95.0, self._last_export_summary[:38], font_size=9.5, mono=True, color=C.from_hex(0x4ADE80))
 
         # Layout split: Upper Console + Channel Inspector (~56%) + Lower Horizontal All-Param FX Rack (~42%)
@@ -1547,7 +1551,7 @@ class GessoTrackMixerMixin:
             sends_list = node.payload.get("sends") if (not is_master and isinstance(node.payload.get("sends"), list)) else []
             has_send = bool(sends_list)
             fader_y = sy + 40.0
-            fader_h = max(62.0, sh - ((148.0 if has_send else 124.0) if not is_master else 86.0))
+            fader_h = max(62.0, sh - ((148.0 if has_send else 124.0) if not is_master else 118.0))
             fader_x = sx + 22.0
             fader_w = 34.0
             sc.rounded_rect(fader_x + 13.0, fader_y, 8.0, fader_h, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x1E293B))
@@ -1578,6 +1582,12 @@ class GessoTrackMixerMixin:
             if gnid and gnid in g:
                 sc.hit_region(f"node:{gnid}", sx + 8.0, db_y, sw - 16.0, 20.0, capture_drag=False, cursor="pointer")
 
+            if is_master:
+                # Non-destructive live A/B monitor toggles (`SPEC-045` / `WRK-052`, live output only)
+                mon_y = db_y + 26.0
+                bw_m = (sw - 20.0) * 0.5
+                nb.button("btn_mon_mono", "Mono", accent=C.from_hex(0xF59E0B if self._mon_mono else 0x334155), rect=(sx + 8.0, mon_y, bw_m, 22.0))
+                nb.button("btn_mon_laptop", "Laptop", accent=C.from_hex(0xF59E0B if self._mon_laptop else 0x334155), rect=(sx + 12.0 + bw_m, mon_y, bw_m, 22.0))
             if not is_master:
                 # Draggable Pan slider
                 pan = self._channel_pan(node)
