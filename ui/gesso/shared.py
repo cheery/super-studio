@@ -75,7 +75,7 @@ from core.rhythm_grid import (
     snap_beat_to_grid,
 )
 from engine.audio_io import ensure_stereo_f32, read_audio_file, read_audio_peaks
-from engine.finnish import align_lyrics_to_notes, syllabify_text, text_to_ipa
+from engine.finnish import align_lyrics_to_notes, analyze_finnish_prosody, syllabify_text, text_to_ipa
 from engine.gesture_schema import GESTURE_STYLES
 from engine.guide_synth import render_notes_to_guide
 from engine.live_audio import LiveAudioEngine
@@ -349,6 +349,7 @@ __all__ = [
     "_import_gesso",
     "_note_dur",
     "align_lyrics_to_notes",
+    "analyze_finnish_prosody",
     "apply_gain_and_pan",
     "beat_subdivision",
     "beats_per_bar",

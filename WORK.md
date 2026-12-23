@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — ready to promote `WRK-050`, `WRK-029`, `WRK-054`, or a Modal training card.)*
+*(Queue open — ready to finish `avaruuden_tutkimus` or promote `WRK-029`, `WRK-054`, or a Modal training card.)*
 
 ## Next (Ordered Roadmap)
 
@@ -24,10 +24,6 @@
 - **Because:** `finnish_svs_v2` conditions frame-by-frame only on phonemes + F0 (guessing uniform loudness and vocal-fold effort across a phrase) and excluded GTSinger's `Pharyngeal`/`Breathy` expressive subsets; adding the exact 3 continuous physical control curves already produced by `WRK-011` (`amplitude`, `brightness`, `noisiness`, trained with 20% conditioning dropout so consonants stay crisp) unlocks continuous whisper → intimate → belting/gritty emotional transitions within a single phrase via a macro slider or Super Studio `curve` automation.
 - **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
-### WRK-050: Finnish SVS Prosody & Word-Boundary Clarity (Glottal Vowel Onsets, Quantity Weighting & Legato Breathing)
-- **Because:** Real Finnish songwriting in Super Studio (`musiikki_elaa`, `kesy_kissa`) showed that touching legato notes across Finnish word boundaries before vowel-initial words can smear a preceding consonant/nasal into the new word (e.g. `"ja esteet"` drifting toward `"nesteet"`), and mismatches between note duration and Finnish phonemic quantity (short vs. long vowels and geminate consonants) can blur diction unless manually nudged by ear.
-- **Postcondition:** Finnish-aware planner & SVS alignment pass (`engine/finnish.py`, `engine/svs_planner.py`, and optional v3 training labels) inserting subtle word-boundary micro-breaths / explicit glottal-onset cues before vowel-initial words on legato joins, improving short/long vowel & geminate consonant duration allocation within each note, and surfacing optional gentle Phrase Editor quantity/boundary hints — verified by targeted Finnish minimal-pair & vowel-onset tests, ear-check on `"ja esteet"` / `"opetat ja koulutat"`, and `tools/gate.py` 7/7 green.
-
 ### WRK-054: Live Audio / Microphone Recording into Canonical `realization` Nodes
 - **Because:** Singing a rough melody, recording real Finnish vocals, or tracking an acoustic guitar/percussion take directly into Super Studio — with backing Track/Loop playback in headphones and full access to Gestate WASM FX, Mixer sends, and future vocal/transcriber models — unlocks genuine human+AI hybrid production.
 - **Postcondition:** Lock-free native C ALSA/PipeWire audio-input capture thread (with input level meter, armed-track/count-in backing playback, configurable round-trip latency offset, and automatic content-addressed WAV commit into canonical `realization` nodes wired onto the active Track with Undo/Redo), verified by mock PCM capture stream tests + `tools/gate.py` 7/7 green.
@@ -39,7 +35,12 @@
 
 ## Done
 
-> Showing the 13 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 14 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-041`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-050: Finnish SVS Prosody & Word-Boundary Clarity (Glottal Vowel Onsets, Quantity Weighting & Legato Breathing) (`SPEC-048`)
+- **Because:** Real Finnish songwriting in Super Studio (`musiikki_elaa`, `kesy_kissa`) showed that touching legato notes across Finnish word boundaries before vowel-initial words can smear a preceding consonant/nasal into the new word (e.g. `"ja esteet"` drifting toward `"nesteet"`), and mismatches between note duration and Finnish phonemic quantity (short vs. long vowels and geminate consonants) can blur diction unless manually nudged by ear.
+- **Spec:** `specs/048-finnish-svs-prosody-and-word-boundaries.md`
+- **Postcondition:** Shipped word-boundary & punctuation metadata (`LyricWordToken`, `extract_lyric_word_tokens`, extended `SyllableNotePair`) and `< 1 ms` `analyze_finnish_prosody()` in `engine/finnish.py`; upgraded `engine/svs_planner.py` (`_SyllableGroup`, `word_boundary_clarity=True` active in both `flow` and `humanize` modes) with ear-calibrated `68–105 ms` `<sil>` glottal-onset resets (avoiding `25–45 ms` phantom stop closures), punctuation legato micro-breaths, seamless mid-word geminate closure (`2.1–2.5×` singleton), and 3-way short/long/geminate vowel contrast (`tuli` vs `tuuli` vs `tulli`); surfaced gentle non-blocking Phrase Editor prosody/glottal-onset hints in `ui/gesso/phrase_score.py`; verified by `tests/test_wrk050_finnish_prosody_and_word_boundaries.py` (`40 passed` across Finnish/SVS suites), real `finnish_svs_v2` A/B ear-check on `"ja esteet"` (`-23.0 -> -38.5 dB` boundary reset), `"kun aamu"`, `"opetat ja koulutat"`, and `"tuli, tuuli, tulli"`, visual PNG `/tmp/wrk050_phrase_prosody_hint.png`, and `tools/gate.py` 7/7 + `--self-test` (0 lamps) green.
 
 ### WRK-055: Unobtrusive Standard MIDI (`.mid`) Import/Export & Partituuri MusicXML / Vector PDF Export (`SPEC-047`)
 - **Because:** Collaborating with other musicians, printing clean sheet music from `score` Partituuri nodes, or pulling existing `.mid` sketches (e.g. from Reaper) into Super Studio required standard interchange formats without adding toolbar bloat.

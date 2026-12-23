@@ -14,7 +14,11 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from core.shells import effective_note_duration, evaluate_note_shells, find_note_shell
-from engine.finnish import align_lyrics_to_notes, extract_lyric_words
+from engine.finnish import (
+    _word_syllable_hiatus_flags,
+    align_lyrics_to_notes,
+    extract_lyric_word_tokens,
+)
 from engine.training.alignment import (
     FINNISH_IPA_VOCAB,
     SIL_TOKEN,
@@ -50,12 +54,12 @@ _TRILL_IPA = frozenset({"r", "rː"})
 def _base_consonant_dur(ipa: str) -> float:
     is_gem = ipa.endswith("ː")
     if ipa in _SIBILANT_IPA:
-        return 0.140 if is_gem else 0.082
+        return 0.165 if is_gem else 0.078
     if ipa in _STOP_IPA:
-        return 0.125 if is_gem else 0.065
+        return 0.155 if is_gem else 0.062
     if ipa in _TRILL_IPA:
-        return 0.115 if is_gem else 0.055
-    return 0.120 if is_gem else 0.062
+        return 0.145 if is_gem else 0.055
+    return 0.145 if is_gem else 0.060
 
 
 def is_vowel_ipa(ipa: str) -> bool:
@@ -266,22 +270,50 @@ def _normalize_score_notes(notes: Sequence[Any], *, bpm: float = 120.0) -> list[
     return out
 
 
-def _lyrics_to_syllable_ipa_groups(lyrics_text: str) -> list[tuple[str, list[str]]]:
-    """Return `[(syllable_text, [ipa_tokens...]), ...]` handling cross-syllable geminates cleanly."""
-    groups: list[tuple[str, list[str]]] = []
-    for raw_w in extract_lyric_words(lyrics_text):
-        spec = prepare_alignment_word(raw_w, word_idx=0)
+@dataclass(frozen=True)
+class _SyllableGroup:
+    text: str
+    ipa_tokens: tuple[str, ...]
+    word_index: int = 0
+    is_word_start: bool = False
+    is_word_end: bool = False
+    preceded_by_pause_punct: bool = False
+    pause_strength: str = "none"
+    has_apostrophe_hiatus: bool = False
+
+
+def _lyrics_to_syllable_ipa_groups(lyrics_text: str) -> list[_SyllableGroup]:
+    """Return ordered `_SyllableGroup` entries preserving word boundaries, punctuation & apostrophe hiatus (`SPEC-048`)."""
+    groups: list[_SyllableGroup] = []
+    for wtok in extract_lyric_word_tokens(lyrics_text):
+        spec = prepare_alignment_word(wtok.word, word_idx=wtok.word_index)
         if spec is None:
             continue
+        hiatus_flags = _word_syllable_hiatus_flags(wtok.word)
         syl_buckets: list[list[str]] = [[] for _ in range(max(1, len(spec.syllables)))]
         for sw in spec.subwords:
             for unit in sw.units:
                 idx = min(len(syl_buckets) - 1, max(0, unit.syllable_idx))
                 syl_buckets[idx].append(unit.ipa)
-        for s_idx, s_txt in enumerate(spec.syllables):
-            toks = syl_buckets[s_idx] if s_idx < len(syl_buckets) else []
-            if toks:
-                groups.append((s_txt, toks))
+        non_empty = [
+            (s_idx, s_txt, syl_buckets[s_idx])
+            for s_idx, s_txt in enumerate(spec.syllables)
+            if s_idx < len(syl_buckets) and syl_buckets[s_idx]
+        ]
+        n_ne = len(non_empty)
+        for pos_i, (s_idx, s_txt, toks) in enumerate(non_empty):
+            groups.append(
+                _SyllableGroup(
+                    text=s_txt,
+                    ipa_tokens=tuple(toks),
+                    word_index=wtok.word_index,
+                    is_word_start=(pos_i == 0),
+                    is_word_end=(pos_i == n_ne - 1),
+                    preceded_by_pause_punct=(wtok.preceded_by_pause_punct if pos_i == 0 else False),
+                    pause_strength=(wtok.pause_strength if pos_i == 0 else "none"),
+                    has_apostrophe_hiatus=(hiatus_flags[s_idx] if s_idx < len(hiatus_flags) else False),
+                )
+            )
     return groups
 
 
@@ -306,6 +338,7 @@ def plan_phrase_frames(
     max_onset_anticipation_sec: float = 0.075,
     humanize: float = 0.65,
     seed: int = 42,
+    word_boundary_clarity: bool = True,
 ) -> SVSFrameFeatures:
     """Deterministically plan 86.13 Hz SVS phoneme + F0 + energy frames from Super Studio notes & Finnish lyrics.
 
@@ -313,6 +346,9 @@ def plan_phrase_frames(
       - `0.0`: strict quantized MIDI pace & clean flat pitch + uniform vibrato
       - `0.65` (default): natural onset pitch scoops, 62/38 diphthongs, subtle syllable rubato,
         organic per-note vibrato rate/envelope, and gentle phrase-end pitch relax.
+    `word_boundary_clarity=True` (`SPEC-048`, active in both `flow` and `humanize` modes) inserts
+    subtle Finnish glottal micro-gaps (`<sil>`) before legato vowel-initial words (`"ja esteet"`),
+    punctuation legato micro-breaths, word-final consonant release, and Finnish phonemic quantity weighting.
     """
     if not math.isfinite(duration_sec) or duration_sec <= 0.0:
         raise ValueError(f"duration_sec must be finite and > 0, got {duration_sec}")
@@ -325,7 +361,7 @@ def plan_phrase_frames(
 
     if not syl_groups:
         # Pure vocalize fallback ("ɑː") if user left lyrics empty
-        syl_groups = [("aa", ["ɑː"])]
+        syl_groups = [_SyllableGroup(text="aa", ipa_tokens=("ɑː",), word_index=0, is_word_start=True, is_word_end=True)]
         warnings.append("Empty lyrics: defaulting to open vocalize 'ɑː'.")
     else:
         rep = align_lyrics_to_notes(lyrics_text, score_notes)
@@ -334,41 +370,51 @@ def plan_phrase_frames(
     # Pair syllables with note time intervals:
     # - Exact or melisma: 1 syllable per note; extra notes extend final vowel nucleus.
     # - Overflow (T04): subdivide the final note evenly across overflow syllables instead of dropping lyrics.
-    paired: list[tuple[_ScoreNote, list[str], bool]] = []  # (note, ipa_tokens, is_melisma_ext)
+    paired: list[tuple[_ScoreNote, _SyllableGroup, bool]] = []  # (note, syl_group, is_melisma_ext)
     n_syl = len(syl_groups)
     n_notes = len(score_notes)
     if n_syl <= n_notes:
         for i, nt in enumerate(score_notes):
             if i < n_syl:
-                paired.append((nt, syl_groups[i][1], False))
+                paired.append((nt, syl_groups[i], False))
             else:
-                _, prev_v, _ = _split_syllable_ipa(syl_groups[-1][1])
-                ext_toks = [prev_v[-1]] if prev_v else [syl_groups[-1][1][-1]]
-                paired.append((nt, ext_toks, True))
+                last_sg = syl_groups[-1]
+                _, prev_v, _ = _split_syllable_ipa(last_sg.ipa_tokens)
+                ext_toks = (prev_v[-1],) if prev_v else (last_sg.ipa_tokens[-1],)
+                ext_sg = _SyllableGroup(
+                    text=last_sg.text,
+                    ipa_tokens=ext_toks,
+                    word_index=last_sg.word_index,
+                    is_word_start=False,
+                    is_word_end=(i == n_notes - 1),
+                )
+                paired.append((nt, ext_sg, True))
     else:
         for i in range(n_notes - 1):
-            paired.append((score_notes[i], syl_groups[i][1], False))
+            paired.append((score_notes[i], syl_groups[i], False))
         rem_syls = syl_groups[n_notes - 1 :]
         last_nt = score_notes[-1]
         sub_dur = (last_nt.end_sec - last_nt.start_sec) / float(len(rem_syls))
-        for k, (_, toks) in enumerate(rem_syls):
+        for k, sg in enumerate(rem_syls):
             sub_nt = _ScoreNote(
                 start_sec=last_nt.start_sec + k * sub_dur,
                 end_sec=last_nt.start_sec + (k + 1) * sub_dur,
                 pitch=last_nt.pitch,
                 velocity=last_nt.velocity,
             )
-            paired.append((sub_nt, toks, False))
+            paired.append((sub_nt, sg, False))
 
-    # Build contiguous phoneme spans with pre-beat onset anticipation & Finnish vowel-length weighting
+    # Build contiguous phoneme spans with word-boundary glottal onsets, onset anticipation & Finnish quantity weighting
     # Track per-span note metadata `(ipa, s0, s1, midi_pitch, vel, note_idx, is_phrase_start, is_phrase_end)`
     raw_spans: list[tuple[str, float, float, int, float, int, bool, bool]] = []
     prev_end_sec = 0.0
 
-    for idx, (nt, toks, _is_ext) in enumerate(paired):
-        onset, vowels, coda = _split_syllable_ipa(toks)
+    for idx, (nt, sg, is_ext) in enumerate(paired):
+        onset, vowels, coda = _split_syllable_ipa(sg.ipa_tokens)
         note_dur = max(0.04, nt.end_sec - nt.start_sec)
-        prev_end_nt = paired[idx - 1][0].end_sec if idx > 0 else -1.0
+        prev_nt = paired[idx - 1][0] if idx > 0 else None
+        prev_end_nt = prev_nt.end_sec if prev_nt is not None else -1.0
+        prev_note_dur = max(0.04, prev_nt.end_sec - prev_nt.start_sec) if prev_nt is not None else 0.0
         next_start = paired[idx + 1][0].start_sec if idx + 1 < len(paired) else duration_sec
         has_preceding_rest = idx == 0 or (nt.start_sec - prev_end_nt) >= 0.06
         has_following_rest = (next_start - nt.end_sec) >= 0.06 or idx == len(paired) - 1
@@ -378,10 +424,50 @@ def plan_phrase_frames(
         nt_start = max(0.0, nt.start_sec + rubato)
         nt_end = max(nt_start + 0.04, nt.end_sec)
 
+        # 0. Finnish Word-Boundary Clarity (`SPEC-048` / `WRK-050`):
+        # Carve a natural `<sil>` glottal-onset / punctuation micro-breath on touching legato joins
+        # so vowel-initial words (`"ja esteet"`, `"kun aamu"`), apostrophe hiatus (`"vaa'an"`),
+        # and punctuation breaks stay articulate without breaking mid-word geminates.
+        # Ear-verified on `finnish_svs_v2`: `<sil>` gaps < 55 ms can mimic unvoiced stop closures
+        # (`t`/`s`), so only emit clean >= 65-95 ms breathy resets when the preceding note has room!
+        boundary_gap = 0.0
+        if word_boundary_clarity and idx > 0 and not is_ext and not has_preceding_rest and raw_spans:
+            prev_ipa = raw_spans[-1][0]
+            prev_was_coda = not is_vowel_ipa(prev_ipa)
+            prev_was_voiced_coda = prev_was_coda and (prev_ipa not in _UNVOICED_IPA)
+
+            if sg.is_word_start and sg.preceded_by_pause_punct:
+                boundary_gap = 0.105 if sg.pause_strength == "major" else 0.085
+            if (sg.is_word_start and not onset) or sg.has_apostrophe_hiatus:
+                if prev_was_voiced_coda:
+                    boundary_gap = max(boundary_gap, 0.075)
+                elif is_vowel_ipa(prev_ipa):
+                    boundary_gap = max(boundary_gap, 0.090)
+                else:
+                    boundary_gap = max(boundary_gap, 0.070)
+            elif sg.is_word_start and onset and prev_was_coda and prev_note_dur >= 0.36 and note_dur >= 0.36:
+                boundary_gap = max(boundary_gap, 0.068)
+
+            if boundary_gap > 0.0:
+                last_ipa, ls0, ls1, lp, lv, lni, lps, lpe = raw_spans[-1]
+                min_prev_floor = 0.080 if is_vowel_ipa(last_ipa) else 0.042
+                avail_prev = max(0.0, (ls1 - ls0) - min_prev_floor)
+                max_push = max(0.0, (nt_end - 0.105) - ls1)
+                # Only insert the `<sil>` reset if we can fit a clean >= 60 ms breath (never a 25-45 ms phantom stop!)
+                if avail_prev + max_push >= 0.060:
+                    eff_gap = min(boundary_gap, avail_prev + max_push)
+                    carve_prev = min(avail_prev, eff_gap)
+                    if carve_prev > 1e-4:
+                        new_ls1 = ls1 - carve_prev
+                        raw_spans[-1] = (last_ipa, ls0, new_ls1, lp, lv, lni, lps, lpe)
+                    gap_end = ls1 + (eff_gap - carve_prev)
+                    prev_end_sec = max(prev_end_sec, gap_end)
+                else:
+                    boundary_gap = 0.0
+
         # 1. Pre-beat onset consonant anticipation (singers land the vowel on the musical beat
-        # when preceded by a rest or open vowel; when preceded by a coda consonant, preserve
-        # full consonant duration by extending cleanly into the start of this note — never crush
-        # consonants down to 1-2 frames, BUG-014).
+        # when preceded by a rest or open vowel; protect long vowels from excessive anticipation
+        # while letting short open vowels yield cleanly, and never erase a word-boundary `<sil>` gap).
         onset_dur = 0.0
         if onset:
             base_onset = sum(_base_consonant_dur(c) for c in onset)
@@ -389,21 +475,32 @@ def plan_phrase_frames(
                 base_onset *= 1.0 + rng.uniform(-0.10, 0.12) * hum
             onset_dur = min(base_onset, note_dur * 0.36)
             prev_is_vowel = bool(raw_spans) and is_vowel_ipa(raw_spans[-1][0])
-            anticipation = min(onset_dur, max_onset_anticipation_sec)
-            desired_onset_start = max(0.0, nt_start - anticipation)
+            prev_is_long_vowel = prev_is_vowel and is_long_ipa(raw_spans[-1][0])
 
-            if desired_onset_start >= prev_end_sec:
-                onset_actual_start = desired_onset_start
-            elif prev_is_vowel and raw_spans:
-                last_ipa, ls0, ls1, lp, lv, lni, lps, lpe = raw_spans[-1]
-                min_prev_end = max(ls0 + 0.08, ls0 + 0.55 * (ls1 - ls0))
-                safe_start = max(min_prev_end, desired_onset_start)
-                if safe_start < ls1:
-                    raw_spans[-1] = (last_ipa, ls0, safe_start, lp, lv, lni, lps, lpe)
-                    prev_end_sec = safe_start
-                onset_actual_start = prev_end_sec
+            if boundary_gap > 0.0:
+                # Preserve the carved word-boundary `<sil>` micro-gap intact
+                onset_actual_start = max(prev_end_sec, nt_start)
             else:
-                onset_actual_start = prev_end_sec
+                eff_max_ant = (
+                    min(0.028, max_onset_anticipation_sec)
+                    if (word_boundary_clarity and prev_is_long_vowel and not sg.is_word_start)
+                    else max_onset_anticipation_sec
+                )
+                anticipation = min(onset_dur, eff_max_ant)
+                desired_onset_start = max(0.0, nt_start - anticipation)
+
+                if desired_onset_start >= prev_end_sec:
+                    onset_actual_start = desired_onset_start
+                elif prev_is_vowel and raw_spans:
+                    last_ipa, ls0, ls1, lp, lv, lni, lps, lpe = raw_spans[-1]
+                    min_prev_end = max(ls0 + 0.08, ls0 + 0.55 * (ls1 - ls0))
+                    safe_start = max(min_prev_end, desired_onset_start)
+                    if safe_start < ls1:
+                        raw_spans[-1] = (last_ipa, ls0, safe_start, lp, lv, lni, lps, lpe)
+                        prev_end_sec = safe_start
+                    onset_actual_start = prev_end_sec
+                else:
+                    onset_actual_start = prev_end_sec
 
             onset_actual_end = min(nt_end - 0.04, onset_actual_start + onset_dur)
             onset_actual_end = max(onset_actual_start + min(0.045, onset_dur), onset_actual_end)
@@ -411,27 +508,33 @@ def plan_phrase_frames(
             onset_actual_start = max(prev_end_sec, nt_start)
             onset_actual_end = onset_actual_start
 
-        # 2. Coda consonant duration (phoneme-class aware; geminates straddle syllable boundary)
+        # 2. Coda consonant duration (phoneme-class aware; geminates hold ~2.1-2.5x singleton and
+        # straddle smoothly ONLY into a same-word post-geminate syllable, never across word boundaries)
         coda_dur = 0.0
         coda_spill_into_next = 0.0
+        has_gem_coda = bool(coda) and any(is_long_ipa(c) for c in coda)
         if coda:
             base_coda = sum(_base_consonant_dur(c) for c in coda)
             if hum > 0.0:
                 base_coda *= 1.0 + rng.uniform(-0.08, 0.10) * hum
-            coda_dur = min(base_coda, note_dur * 0.35)
+            coda_cap_ratio = 0.48 if has_gem_coda else 0.34
+            coda_dur = min(base_coda, note_dur * coda_cap_ratio)
             if idx + 1 < len(paired) and is_long_ipa(coda[-1]) and not has_following_rest:
-                next_onset, _, _ = _split_syllable_ipa(paired[idx + 1][1])
-                if not next_onset:
+                next_nt, next_sg, _ = paired[idx + 1]
+                next_onset, _, _ = _split_syllable_ipa(next_sg.ipa_tokens)
+                if not next_sg.is_word_start and not next_onset:
                     coda_spill_into_next = min(
-                        0.060,
-                        coda_dur * 0.5,
-                        (paired[idx + 1][0].end_sec - paired[idx + 1][0].start_sec) * 0.22,
+                        0.075,
+                        coda_dur * 0.36,
+                        (next_nt.end_sec - next_nt.start_sec) * 0.26,
                     )
 
-        # 3. Finnish phonemic vowel length contrast on open/final notes
+        # 3. Finnish phonemic vowel length contrast on open & closed phrase-final notes
         has_long_v = any(is_long_ipa(v) for v in vowels) or len(vowels) >= 2
         if has_following_rest and not has_long_v and not coda:
-            eff_note_end = nt_start + max(0.06, note_dur * 0.74)
+            eff_note_end = nt_start + max(0.06, note_dur * 0.72)
+        elif has_following_rest and not has_long_v and coda and not has_gem_coda and word_boundary_clarity:
+            eff_note_end = nt_start + max(0.14, note_dur * 0.82)
         else:
             eff_note_end = nt_end + coda_spill_into_next
         eff_note_end = min(duration_sec, max(onset_actual_end + 0.02, eff_note_end))

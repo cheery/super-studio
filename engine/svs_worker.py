@@ -321,6 +321,7 @@ class _WarmSVSWorker:
                     portamento_sec=float(job.get("portamento_sec", 0.045)),
                     humanize=eff_hum,
                     seed=seed,
+                    word_boundary_clarity=bool(job.get("word_boundary_clarity", True)),
                 )
                 used_svc = False
 

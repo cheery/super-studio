@@ -163,6 +163,49 @@ def syllabify_word(word: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+@dataclass(frozen=True)
+class LyricWordToken:
+    """One extracted lyric word plus inter-word punctuation/line-break pause metadata (`SPEC-048`)."""
+
+    word: str
+    word_index: int
+    preceded_by_pause_punct: bool = False
+    pause_strength: str = "none"  # "none" | "minor" | "major"
+
+
+def extract_lyric_word_tokens(text: str) -> list[LyricWordToken]:
+    """Extract ordered lyric words while preserving punctuation and line-break pause boundaries."""
+    cleaned = _TAG_RE.sub("\n", text)
+    tokens: list[LyricWordToken] = []
+    prev_end = 0
+    for m in _WORD_RE.finditer(cleaned):
+        word = m.group(0)
+        if not tokens:
+            pause_strength = "none"
+            has_pause = False
+        else:
+            sep = cleaned[prev_end : m.start()]
+            if any(ch in sep for ch in ".!?"):
+                pause_strength = "major"
+                has_pause = True
+            elif any(ch in sep for ch in ",;:—–…\n"):
+                pause_strength = "minor"
+                has_pause = True
+            else:
+                pause_strength = "none"
+                has_pause = False
+        tokens.append(
+            LyricWordToken(
+                word=word,
+                word_index=len(tokens),
+                preceded_by_pause_punct=has_pause,
+                pause_strength=pause_strength,
+            )
+        )
+        prev_end = m.end()
+    return tokens
+
+
 def extract_lyric_words(text: str) -> list[str]:
     """Extract clean lyric words from text, stripping `[Chorus]`-style section tags and punctuation."""
     no_tags = _TAG_RE.sub(" ", text)
@@ -268,12 +311,57 @@ def text_to_ipa(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+_IPA_VOWELS = frozenset("ɑeiouyæø")
+
+
+def _syllable_has_long_vowel(ipa: str) -> bool:
+    for idx, ch in enumerate(ipa):
+        if ch in _IPA_VOWELS and idx + 1 < len(ipa) and ipa[idx + 1] == "ː":
+            return True
+    return False
+
+
+def _syllable_has_ipa_geminate(ipa: str) -> bool:
+    for idx, ch in enumerate(ipa):
+        if ch not in _IPA_VOWELS and ch != "ː" and idx + 1 < len(ipa) and ipa[idx + 1] == "ː":
+            return True
+    return False
+
+
+def _word_syllable_hiatus_flags(word: str) -> list[bool]:
+    """Return per-syllable boolean flags marking explicit apostrophe/hyphen vowel hiatus (e.g. `vaa'an`, `ilta-indie`)."""
+    cleaned = word.strip()
+    if not cleaned:
+        return []
+    parts = re.split(r"[-'’]+", cleaned)
+    flags: list[bool] = []
+    seen_part = False
+    for part in parts:
+        letters = re.sub(r"[^A-Za-zÅÄÖåäöŠšŽž]", "", part)
+        if not letters:
+            continue
+        sub_syls = _syllabify_simple_subword(letters)
+        for s_i, s_txt in enumerate(sub_syls):
+            is_hiatus = seen_part and s_i == 0 and bool(s_txt) and s_txt[0].lower() in FINNISH_VOWELS
+            flags.append(is_hiatus)
+        seen_part = True
+    return flags
+
+
 @dataclass(frozen=True)
 class SyllableNotePair:
     note_index: int
     syllable: str
     ipa: str
     is_melisma_extension: bool = False
+    word_index: int = 0
+    is_word_start: bool = False
+    is_word_end: bool = False
+    preceded_by_pause_punct: bool = False
+    has_long_vowel: bool = False
+    has_geminate: bool = False
+    starts_with_vowel: bool = False
+    has_apostrophe_hiatus: bool = False
 
 
 @dataclass(frozen=True)
@@ -287,13 +375,60 @@ class AlignmentReport:
     warnings: tuple[str, ...]
 
 
-def align_lyrics_to_notes(lyrics_text: str, notes: Sequence[Any]) -> AlignmentReport:
-    """Align syllabified Finnish lyrics to melody notes and warn if syllables outnumber notes."""
-    syl_ipa_pairs: list[tuple[str, str]] = []
-    for word in extract_lyric_words(lyrics_text):
-        syl_ipa_pairs.extend(syllabify_with_ipa(word))
+@dataclass(frozen=True)
+class ProsodyHint:
+    """One gentle, non-blocking Finnish diction / quantity hint for the Phrase Editor (`SPEC-048`)."""
 
-    n_syl = len(syl_ipa_pairs)
+    kind: str  # "fast_syllable" | "cramped_quantity" | "quantity_inversion" | "glottal_boundary"
+    severity: str  # "warn" | "info"
+    note_index: int
+    message: str
+
+
+@dataclass(frozen=True)
+class ProsodyReport:
+    """Finnish word-boundary and quantity prosody analysis for a vocal phrase (`SPEC-048`)."""
+
+    glottal_boundaries: tuple[tuple[int, str, str], ...] = ()  # (note_index, prev_syl, cur_syl)
+    pause_breaths: tuple[tuple[int, str], ...] = ()  # (note_index, word)
+    hints: tuple[ProsodyHint, ...] = ()
+
+
+def align_lyrics_to_notes(lyrics_text: str, notes: Sequence[Any]) -> AlignmentReport:
+    """Align syllabified Finnish lyrics to melody notes with word-boundary & quantity metadata."""
+    # Each tuple: (syl, ipa, word_idx, is_w_start, is_w_end, pause_punct, has_long_v, has_gem, starts_v, hiatus)
+    syl_entries: list[tuple[str, str, int, bool, bool, bool, bool, bool, bool, bool]] = []
+    for wtok in extract_lyric_word_tokens(lyrics_text):
+        pairs_w = syllabify_with_ipa(wtok.word)
+        hiatus_flags = _word_syllable_hiatus_flags(wtok.word)
+        n_w = len(pairs_w)
+        for s_i, (syl, ipa) in enumerate(pairs_w):
+            syl_l = syl.lower()
+            next_l = pairs_w[s_i + 1][0].lower() if s_i + 1 < n_w else ""
+            cross_gem = (
+                bool(syl_l)
+                and bool(next_l)
+                and (
+                    (syl_l[-1] == next_l[0] and syl_l[-1] not in FINNISH_VOWELS)
+                    or (syl_l.endswith("n") and next_l.startswith("g"))
+                )
+            )
+            syl_entries.append(
+                (
+                    syl,
+                    ipa,
+                    wtok.word_index,
+                    s_i == 0,
+                    s_i == n_w - 1,
+                    wtok.preceded_by_pause_punct if s_i == 0 else False,
+                    _syllable_has_long_vowel(ipa),
+                    _syllable_has_ipa_geminate(ipa) or cross_gem,
+                    bool(syl_l) and syl_l[0] in FINNISH_VOWELS,
+                    hiatus_flags[s_i] if s_i < len(hiatus_flags) else False,
+                )
+            )
+
+    n_syl = len(syl_entries)
     n_notes = len(notes)
 
     if n_syl == 0 or n_notes == 0:
@@ -308,7 +443,7 @@ def align_lyrics_to_notes(lyrics_text: str, notes: Sequence[Any]) -> AlignmentRe
             note_count=n_notes,
             ratio=0.0,
             pairs=(),
-            overflow_syllables=tuple(s for s, _ in syl_ipa_pairs),
+            overflow_syllables=tuple(e[0] for e in syl_entries),
             warnings=tuple(warnings),
         )
 
@@ -317,12 +452,42 @@ def align_lyrics_to_notes(lyrics_text: str, notes: Sequence[Any]) -> AlignmentRe
     if n_syl <= n_notes:
         for idx in range(n_notes):
             if idx < n_syl:
-                syl, ipa = syl_ipa_pairs[idx]
-                pairs.append(SyllableNotePair(note_index=idx, syllable=syl, ipa=ipa, is_melisma_extension=False))
+                syl, ipa, wi, ws, we, pp, hlv, hgm, sv, hi = syl_entries[idx]
+                pairs.append(
+                    SyllableNotePair(
+                        note_index=idx,
+                        syllable=syl,
+                        ipa=ipa,
+                        is_melisma_extension=False,
+                        word_index=wi,
+                        is_word_start=ws,
+                        is_word_end=we,
+                        preceded_by_pause_punct=pp,
+                        has_long_vowel=hlv,
+                        has_geminate=hgm,
+                        starts_with_vowel=sv,
+                        has_apostrophe_hiatus=hi,
+                    )
+                )
             else:
                 # Sustain final syllable across remaining melisma notes
-                syl, ipa = syl_ipa_pairs[-1]
-                pairs.append(SyllableNotePair(note_index=idx, syllable=syl, ipa=ipa, is_melisma_extension=True))
+                syl, ipa, wi, _ws, _we, _pp, hlv, _hgm, _sv, _hi = syl_entries[-1]
+                pairs.append(
+                    SyllableNotePair(
+                        note_index=idx,
+                        syllable=syl,
+                        ipa=ipa,
+                        is_melisma_extension=True,
+                        word_index=wi,
+                        is_word_start=False,
+                        is_word_end=(idx == n_notes - 1),
+                        preceded_by_pause_punct=False,
+                        has_long_vowel=hlv,
+                        has_geminate=False,
+                        starts_with_vowel=False,
+                        has_apostrophe_hiatus=False,
+                    )
+                )
         status = "exact" if n_syl == n_notes else "melisma_ok"
         return AlignmentReport(
             status=status,
@@ -336,9 +501,24 @@ def align_lyrics_to_notes(lyrics_text: str, notes: Sequence[Any]) -> AlignmentRe
 
     # Overflow: more syllables than guide notes -> warn before burning GPU time!
     for idx in range(n_notes):
-        syl, ipa = syl_ipa_pairs[idx]
-        pairs.append(SyllableNotePair(note_index=idx, syllable=syl, ipa=ipa, is_melisma_extension=False))
-    overflow = tuple(s for s, _ in syl_ipa_pairs[n_notes:])
+        syl, ipa, wi, ws, we, pp, hlv, hgm, sv, hi = syl_entries[idx]
+        pairs.append(
+            SyllableNotePair(
+                note_index=idx,
+                syllable=syl,
+                ipa=ipa,
+                is_melisma_extension=False,
+                word_index=wi,
+                is_word_start=ws,
+                is_word_end=we,
+                preceded_by_pause_punct=pp,
+                has_long_vowel=hlv,
+                has_geminate=hgm,
+                starts_with_vowel=sv,
+                has_apostrophe_hiatus=hi,
+            )
+        )
+    overflow = tuple(e[0] for e in syl_entries[n_notes:])
     msg = (
         f"Syllable overflow: {n_syl} syllables for {n_notes} guide notes (ratio {ratio:.2f}x; "
         f"{len(overflow)} extra syllables). Add guide notes or trim lyrics to avoid vocal stuttering."
@@ -351,6 +531,140 @@ def align_lyrics_to_notes(lyrics_text: str, notes: Sequence[Any]) -> AlignmentRe
         pairs=tuple(pairs),
         overflow_syllables=overflow,
         warnings=(msg,),
+    )
+
+
+def _extract_note_span_sec(item: Any, *, spb: float, fallback_start: float) -> tuple[float, float]:
+    """Extract `(start_sec, dur_sec)` from a Super Studio phrase note, SVS guide note, or bare pitch."""
+    if isinstance(item, Mapping):
+        if "start_sec" in item and "end_sec" in item:
+            s0 = float(item["start_sec"])
+            return s0, max(0.01, float(item["end_sec"]) - s0)
+        if "start_beat" in item:
+            s0 = float(item["start_beat"]) * spb
+            dur_b = float(item.get("dur_beats", item.get("duration", 1.0)))
+            return s0, max(0.01, dur_b * spb)
+        if "duration_sec" in item:
+            return fallback_start, max(0.01, float(item["duration_sec"]))
+        if "dur_beats" in item:
+            return fallback_start, max(0.01, float(item["dur_beats"]) * spb)
+    elif hasattr(item, "start_sec") and hasattr(item, "end_sec"):
+        s0 = float(getattr(item, "start_sec"))
+        return s0, max(0.01, float(getattr(item, "end_sec")) - s0)
+    elif hasattr(item, "start_beat") and hasattr(item, "dur_beats"):
+        s0 = float(getattr(item, "start_beat")) * spb
+        return s0, max(0.01, float(getattr(item, "dur_beats")) * spb)
+    return fallback_start, spb
+
+
+def analyze_finnish_prosody(
+    lyrics_text: str,
+    notes: Sequence[Any],
+    *,
+    bpm: float = 120.0,
+) -> ProsodyReport:
+    """Analyze Finnish word boundaries & quantity/duration fit for gentle Phrase Editor hints (`SPEC-048`)."""
+    rep = align_lyrics_to_notes(lyrics_text, notes)
+    if not rep.pairs or not notes:
+        return ProsodyReport()
+
+    spb = 60.0 / max(30.0, float(bpm))
+    spans: list[tuple[float, float]] = []
+    cur_t = 0.0
+    for nt in notes:
+        s0, dur = _extract_note_span_sec(nt, spb=spb, fallback_start=cur_t)
+        spans.append((s0, dur))
+        cur_t = s0 + dur
+
+    glottal_bounds: list[tuple[int, str, str]] = []
+    pause_breaths: list[tuple[int, str]] = []
+    fast_warn: ProsodyHint | None = None
+    cramped_warn: ProsodyHint | None = None
+    inversion_info: ProsodyHint | None = None
+
+    min_ms_seen = 1e9
+    min_ms_idx = 0
+    min_cramped_ms = 1e9
+
+    active_pairs = [p for p in rep.pairs if not p.is_melisma_extension and p.note_index < len(spans)]
+    for i, pr in enumerate(active_pairs):
+        s0, dur_sec = spans[pr.note_index]
+        dur_ms = dur_sec * 1000.0
+        if dur_ms < min_ms_seen:
+            min_ms_seen = dur_ms
+            min_ms_idx = pr.note_index
+
+        if (pr.has_long_vowel or pr.has_geminate) and dur_ms < 185.0 and dur_ms < min_cramped_ms:
+            min_cramped_ms = dur_ms
+            q_lbl = "Long vowel" if pr.has_long_vowel else "Geminate"
+            cramped_warn = ProsodyHint(
+                kind="cramped_quantity",
+                severity="warn",
+                note_index=pr.note_index,
+                message=f"⚠ {q_lbl} '{pr.syllable}' on {int(round(dur_ms))}ms note — lengthen for clear Finnish quantity",
+            )
+
+        if i > 0:
+            prev_pr = active_pairs[i - 1]
+            prev_s0, prev_dur = spans[prev_pr.note_index]
+            gap_sec = s0 - (prev_s0 + prev_dur)
+            is_legato = gap_sec < 0.060
+            if is_legato and ((pr.is_word_start and pr.starts_with_vowel) or pr.has_apostrophe_hiatus):
+                glottal_bounds.append((pr.note_index, prev_pr.syllable, pr.syllable))
+            if is_legato and pr.is_word_start and pr.preceded_by_pause_punct:
+                pause_breaths.append((pr.note_index, pr.syllable))
+
+            # Same-word quantity inversion: non-final short open syllable held >= 2.5x adjacent long vowel
+            if inversion_info is None and prev_pr.word_index == pr.word_index:
+                prev_open_short = (
+                    not prev_pr.has_long_vowel
+                    and not prev_pr.has_geminate
+                    and bool(prev_pr.syllable)
+                    and prev_pr.syllable[-1].lower() in FINNISH_VOWELS
+                )
+                if prev_open_short and pr.has_long_vowel and prev_dur >= 0.45 and prev_dur >= dur_sec * 2.5:
+                    ratio_q = prev_dur / max(0.01, dur_sec)
+                    inversion_info = ProsodyHint(
+                        kind="quantity_inversion",
+                        severity="info",
+                        note_index=prev_pr.note_index,
+                        message=(
+                            f"i Short '{prev_pr.syllable}' ({int(round(prev_dur * 1000))}ms) held "
+                            f"{ratio_q:.1f}x longer than '{pr.syllable}' — may sound long"
+                        ),
+                    )
+
+    if min_ms_seen < 145.0:
+        fast_warn = ProsodyHint(
+            kind="fast_syllable",
+            severity="warn",
+            note_index=min_ms_idx,
+            message=f"⚠ Fast syllable ({int(round(min_ms_seen))}ms < 145ms) — consonants may blur",
+        )
+
+    hints: list[ProsodyHint] = []
+    if fast_warn is not None:
+        hints.append(fast_warn)
+    if cramped_warn is not None:
+        hints.append(cramped_warn)
+    if inversion_info is not None:
+        hints.append(inversion_info)
+    if glottal_bounds:
+        _, p_syl, c_syl = glottal_bounds[0]
+        extra = f" (+{len(glottal_bounds) - 1})" if len(glottal_bounds) > 1 else ""
+        hints.append(
+            ProsodyHint(
+                kind="glottal_boundary",
+                severity="info",
+                note_index=glottal_bounds[0][0],
+                message=f"✦ Auto glottal onset: {p_syl}|{c_syl}{extra}",
+            )
+        )
+
+    return ProsodyReport(
+        glottal_boundaries=tuple(glottal_bounds),
+        pause_breaths=tuple(pause_breaths),
+        hints=tuple(hints),
     )
 
 

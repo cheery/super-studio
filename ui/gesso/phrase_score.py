@@ -1467,25 +1467,31 @@ class GessoPhraseScoreMixin:
             self._trunc(ipa_line, rw - 24.0, 10.0, mono=True),
             font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1 if ipa else 0x64748B),
         )
-        fast_syl_warn = ""
+        prosody_hint = None
         if not is_inst_voice and syls and notes:
-            spb = 60.0 / max(30.0, float(self._get_bpm()))
-            min_ms = min(float(_note_dur(nt)) * spb * 1000.0 for nt in notes[: max(1, len(syls))])
-            if min_ms < 145.0:
-                fast_syl_warn = f"⚠ Fast syllable ({int(round(min_ms))}ms < 145ms) — consonants may blur"
-        active_warn = (str(report.warnings[0]) if report.warnings else "") or fast_syl_warn
+            prosody_rep = analyze_finnish_prosody(lyrics_text, notes, bpm=self._get_bpm())
+            if prosody_rep.hints:
+                prosody_hint = prosody_rep.hints[0]
+        active_warn = (str(report.warnings[0]) if report.warnings else "") or (
+            prosody_hint.message if prosody_hint is not None else ""
+        )
         if active_warn and (not is_inst_voice or syls):
-            is_fast_only = (not report.warnings) and bool(fast_syl_warn)
+            if report.warnings:
+                b_fill, b_border, b_txt = C(127, 29, 29, 210), C.from_hex(0xF87171), C.from_hex(0xFECACA)
+            elif prosody_hint is not None and prosody_hint.severity == "warn":
+                b_fill, b_border, b_txt = C(120, 53, 15, 210), C.from_hex(0xF59E0B), C.from_hex(0xFEF3C7)
+            else:
+                b_fill, b_border, b_txt = C(15, 64, 72, 200), C.from_hex(0x2DD4BF), C.from_hex(0xCCFBF1)
             sc.rounded_rect(
                 rx + 10, info_y + 36, rw - 20, 22, corner_radius=5,
-                fill=C(120, 53, 15, 210) if is_fast_only else C(127, 29, 29, 210),
+                fill=b_fill,
                 border_width=1.0,
-                border_color=C.from_hex(0xF59E0B if is_fast_only else 0xF87171),
+                border_color=b_border,
             )
             sc.text(
                 rx + 15, info_y + 41,
                 self._trunc(active_warn, rw - 30.0, 9.5, mono=True),
-                font_size=9.5, mono=True, color=C.from_hex(0xFEF3C7 if is_fast_only else 0xFECACA),
+                font_size=9.5, mono=True, color=b_txt,
             )
 
         # --- Composable Note Shells ("Nuottikuoret") Panel (`SPEC-026` + `WRK-047`) ---

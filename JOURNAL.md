@@ -2,6 +2,16 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
+## 2026-12-23 — Session 035: Fix `BUG-057`/`058`/`059` + Ship `WRK-050` Finnish SVS Prosody & Word-Boundary Clarity (`SPEC-048`)
+
+- **Decisions:** `DEC-075` (see [DECISIONS.md](DECISIONS.md)).
+
+### Kaizen
+
+- **Learned:** (1) Literally ear-checking `finnish_svs_v2` A/B renders immediately caught a subtle acoustic trap that unit tests could never see: a `32 ms` `<sil>` gap between two vowels (`ja | es`) mimics an unvoiced stop closure (`t`) to the flow-matching model (`ja-t-esteet`), whereas `75–90 ms` (`6–8` frames) synthesizes a clean, natural glottal/breath reset (`-23.0 -> -38.5 dB`) with zero phantom consonants and eliminates `"kun aamu"` → `"ku-naa-mu"` smearing; (2) checking `engine/training/alignment.py` before coding revealed geminates (`tulli`, `kissa`) put `lː`/`sː` in syllable 0's coda leaving syllable 1 onsetless (`["i"]`), so gating glottal resets strictly on `is_word_start or has_apostrophe_hiatus` kept every mid-word geminate seamless; (3) checking `engine/svs_worker.py` showed `expression_mode="flow"` forces `humanize=0.0`, so `word_boundary_clarity` had to run independently of `humanize`.
+- **Mistakes & mechanism:** (1) Initial `BUG-058` helper imports were added to `ui/gesso/shared.py` without appending them to `__all__` (caught immediately by `tests/test_phrase_lab.py`) -> added to `__all__` cleanly; (2) initial `WRK-050` glottal gap was `32 ms`, which ear-check revealed sounded like a brief `t` -> ran a `0/55/75/95 ms` real SVS 2.0 sweep, calibrated `68–105 ms` thresholds with a hard `>= 60 ms` floor, and locked in `tests/test_wrk050_finnish_prosody_and_word_boundaries.py`.
+- **Next:** Ready to finish `/home/henri/super-studio-projects/avaruuden_tutkimus/` with Henri (while he writes lyrics!) and then pull `WRK-029` (Live MIDI input) or `WRK-054` (Live audio/mic recording).
+
 ## 2026-12-23 — Session 034: Ship `docs/learning/` + `WRK-051` Project Switcher/Export, `WRK-052` C Monitor A/B, `WRK-053` Zen Mode & `WRK-055` Zero-Dep MIDI/MusicXML/PDF
 
 - **Decisions:** `DEC-071`, `DEC-072`, `DEC-073`, `DEC-074` (see [DECISIONS.md](DECISIONS.md)).
@@ -91,13 +101,3 @@
 - **Learned:** Always profile BOTH sides of the IPC boundary (Python frame builder AND Rust `HeadlessSession.apply()`) on real multi-clip projects: Python `build_update_messages()` looked fast (`~4 ms`) once warm, while Rust `parse_json()` was quietly burning `350–390 ms/frame` in an `O(N²)` `from_utf8(&self.bytes[self.pos..])` loop! Also checking real project WAV headers revealed `PCM_24` (`sampwidth=3`, 10 MB files) as the common format, so subsampling raw 3-byte frames before bit-unpacking yielded a 15× cold-scroll speedup.
 - **Mistakes & mechanism:** Initially checked `ev.get("local")` in `_on_wheel` for lane-rail vertical scrolling, which is only sent on pointer events while `CanvasEvent::Wheel` sends logical `screen: [x, y]` -> caught immediately by the headless rail-wheel verification run (`tr_scroll_y = 0.0`), switched to `ev.get("screen")[0] < tx + TR_LANE_W`, and locked in `test_bug029_fast_track_scroll_peaks_and_vertical_lanes`.
 - **Next:** Ready for smooth 60+ FPS arranging & scrolling on `/home/henri/super-studio-projects/test`!
-
-## 2026-12-21 — Session 025: Ship `WRK-014` Portable Gestate WASM Synth Cartridges (`SPEC-013`) & `WRK-015` Interactive Step Sequencer (`SPEC-022`) + *Kidekierto*
-
-- **Decisions:** `DEC-033`–`DEC-034` (archived in [DECISIONS-2026-12-early.md](docs/archive/DECISIONS-2026-12-early.md)).
-
-### Kaizen
-
-- **Learned:** (1) Gestate's `audioextract` CSE merges multiple `mkKnob` calls that share the same initial literal (e.g., `mkKnob 0.0`); declaring explicit named `Chan Float` channels (`0.0 ::: mkSig (wait gAmpChan)`) guarantees unique control slots for every gesture & knob parameter. (2) Gestate's `slew` takes a `0..1` per-sample coefficient (not Hz/sec) — our `wasm_nonfinite_samples` safety counter caught the NaN blowup on the very first smoke test! (3) Python's stdlib `wave` module only reads PCM format tag `1` (not IEEE float tag `3`); emitting PCM16 WAV from `wasm_worker.mjs` ensures zero-dependency compatibility even without `soundfile`.
-- **Mistakes & mechanism:** (1) `ui/commands.py:_tokenize_raw_kv` initially disallowed `.` in kwarg keys, dropping `knob.body_warmth=0.88` -> caught immediately by `tests/test_wasm_cartridge.py` and fixed in 1 line (`[A-Za-z0-9_.]*`). (2) Visual inspection of `wasm_voice_editor.png` caught duplicate slider value readouts (`nb.slider` draws its own value) -> cleaned up immediately and re-verified on `wasm_voice_editor.png`, `step_sequencer_kit.png`, and `step_sequencer_scale.png`.
-- **Next:** Ready to compose beats & melodies with Gestate WASM cartridges + Step Sequencer right now (and pull `WRK-007-full` Neural Drums on Modal next month when budget refreshes!).
