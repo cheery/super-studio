@@ -1,0 +1,168 @@
+# @id: gestate_chalk_bow_v1
+# @name: Chalk Bow
+# @category: saturation
+# @tail_sec: 0.45
+# @knob.wet: label=Wet, default=0.72, min=0.0, max=1.0, step=0.05
+# @knob.ponticello: label=Bridge, default=0.65, min=0.0, max=1.0, step=0.05
+# @knob.pressure: label=Crunch, default=0.55, min=0.0, max=1.0, step=0.05
+# @knob.chalk: label=Chalk, default=0.68, min=0.0, max=1.0, step=0.05
+# Bowed-string Sul Ponticello, Overpressure stick-slip crunch & high-Q chalkboard rosin scrape.
+# Signal-excited (completely silent at idle) — turns violins, keys, or pads into eerie chalk-on-slate.
+
+# ── Stereo Audio Inputs ──────────────────────────────────────────────────
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+# ── Tweakable Knobs (distinct Chan Float prevents CSE merge) ─────────────
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.72 ::: mkSig (wait wetChan)
+
+ponticelloChan : Chan Float
+ponticelloChan = chan
+ponticello : Sig Float
+ponticello = 0.65 ::: mkSig (wait ponticelloChan)
+
+pressureChan : Chan Float
+pressureChan = chan
+pressure : Sig Float
+pressure = 0.55 ::: mkSig (wait pressureChan)
+
+chalkChan : Chan Float
+chalkChan = chan
+chalk : Sig Float
+chalk = 0.68 ::: mkSig (wait chalkChan)
+
+# ── Clamped Control Signals ──────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = !unit wet
+
+pontAmt : Sig Float
+pontAmt = !unit ponticello
+
+presAmt : Sig Float
+presAmt = !unit pressure
+
+chalkAmt : Sig Float
+chalkAmt = !unit chalk
+
+# ── Signal Envelope Follower (100% silent at idle!) ──────────────────────
+envL : Sig Float
+envL = lowpassOnePole 18.0 (map (x => abs x) inL)
+
+envR : Sig Float
+envR = lowpassOnePole 18.0 (map (x => abs x) inR)
+
+# Irregular stick-slip bow shudder (7-14 Hz micro-chatter when pressing bow hard)
+shudderL : Sig Float
+shudderL = 0.65 + 0.35 * sine 9.3 * sine 2.1
+
+shudderR : Sig Float
+shudderR = 0.65 + 0.35 * sine 10.7 * sine 2.4
+
+# ── 1. Overpressure Crunch (Asymmetric Stick-Slip Wavefold + Sub-Grit) ───
+crunchFn : Float -> Float -> Float
+crunchFn p x =
+    let drv = 1.0 + 5.5 * p
+        asym = x * drv + 0.28 * p * x * x
+        folded = softClip asym + 0.42 * p * wrapFold (x * (1.4 + 2.8 * p))
+    in 0.55 * folded
+
+crunchL : Sig Float
+crunchL = dcBlock (zip crunchFn (presAmt * shudderL) inL)
+
+crunchR : Sig Float
+crunchR = dcBlock (zip crunchFn (presAmt * shudderR) inR)
+
+# ── 2. Sul Ponticello Bridge Overtones (Thin Fundamental + Glassy Modes) ─
+hpHz : Sig Float
+hpHz = 180.0 + 780.0 * pontAmt
+
+thinL : Sig Float
+thinL = highpassSvf hpHz 0.18 ((1.0 - 0.55 * presAmt) * inL + (0.75 * presAmt) * crunchL)
+
+thinR : Sig Float
+thinR = highpassSvf hpHz 0.18 ((1.0 - 0.55 * presAmt) * inR + (0.75 * presAmt) * crunchR)
+
+# Slowly shifting metallic bridge formants (glassy sul ponticello bite!)
+m1Hz : Sig Float
+m1Hz = 1920.0 + 180.0 * sine 0.31
+
+m2Hz : Sig Float
+m2Hz = 3240.0 + 290.0 * sine 0.23
+
+m3Hz : Sig Float
+m3Hz = 4380.0 + 360.0 * sine 0.19
+
+pontL : Sig Float
+pontL = 0.32 * thinL
+      + (0.55 + 0.65 * pontAmt) * bandpassSvf m1Hz 0.11 thinL
+      + (0.45 + 0.85 * pontAmt) * bandpassSvf m2Hz 0.055 thinL
+      + (0.30 + 0.70 * pontAmt) * bandpassSvf m3Hz 0.042 thinL
+
+pontR : Sig Float
+pontR = 0.32 * thinR
+      + (0.55 + 0.65 * pontAmt) * bandpassSvf (m1Hz * 1.03) 0.11 thinR
+      + (0.45 + 0.85 * pontAmt) * bandpassSvf (m2Hz * 0.97) 0.055 thinR
+      + (0.30 + 0.70 * pontAmt) * bandpassSvf (m3Hz * 1.02) 0.042 thinR
+
+# ── 3. Chalk-on-Slate / Dry-Rosin High-Q Scrape Modes ────────────────────
+rosinL : Sig Float
+rosinL = white 13
+
+rosinR : Sig Float
+rosinR = white 29
+
+# High-Q squeaky chalk frequencies sliding slightly like chalk dragging across slate
+sk1Hz : Sig Float
+sk1Hz = 2640.0 + 480.0 * sine 0.41 + 130.0 * sine 2.7
+
+sk2Hz : Sig Float
+sk2Hz = 3980.0 + 540.0 * sine 0.33 + 170.0 * sine 3.4
+
+# Modulate rosin noise with BOTH envelope AND raw signal pressure so chalk bites on every bow stroke
+chalkL : Sig Float
+chalkL = ( 0.65 * bandpassSvf sk1Hz 0.022 rosinL
+         + 0.55 * bandpassSvf sk2Hz 0.018 rosinL
+         + 0.35 * bandpassSvf 5400.0 0.22 rosinL )
+       * (0.35 * chalkAmt) * envL * shudderL
+
+chalkR : Sig Float
+chalkR = ( 0.65 * bandpassSvf (sk1Hz * 1.04) 0.022 rosinR
+         + 0.55 * bandpassSvf (sk2Hz * 0.96) 0.018 rosinR
+         + 0.35 * bandpassSvf 5600.0 0.22 rosinR )
+       * (0.35 * chalkAmt) * envR * shudderR
+
+# Gentle short wooden bridge reflection so the scrape sits inside a physical space
+bodyL : Sig Float
+bodyL = allpass 0.0031 0.55 (dcBlock (pontL + chalkL))
+
+bodyR : Sig Float
+bodyR = allpass 0.0037 0.55 (dcBlock (pontR + chalkR))
+
+# Keep top end crisp but never aliasing-harsh
+wetL : Sig Float
+wetL = lowpassSvf 7800.0 0.14 bodyL
+
+wetR : Sig Float
+wetR = lowpassSvf 7800.0 0.14 bodyR
+
+outL : Sig Float
+outL = brickwall 0.92 ((1.0 - 0.65 * wMix) * inL + (0.85 * wMix) * wetL)
+
+outR : Sig Float
+outR = brickwall 0.92 ((1.0 - 0.65 * wMix) * inR + (0.85 * wMix) * wetR)
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

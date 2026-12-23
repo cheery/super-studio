@@ -1,0 +1,108 @@
+# @id: gestate_tape_memory_v1
+# @name: Tape Memory 5s
+# @category: delay
+# @tail_sec: 16.0
+# @knob.wet: label=Wet, default=0.78, min=0.0, max=1.0, step=0.05
+# @knob.loop_sec: label=Loop s, default=4.60, min=0.80, max=4.85, step=0.10
+# @knob.warp: label=Warp, default=0.65, min=0.0, max=1.0, step=0.05
+# @knob.hall: label=Hall, default=0.45, min=0.0, max=1.0, step=0.05
+# Process-music 5-second disintegrating tape memory adapted from `gestate/examples/super/tapeloop.ges`.
+# A whole phrase plays into a 5-second warped tape loop at 0.958 feedback that slowly loses treble
+# and drifts off-speed pass after pass (`0.958^18 ~ 0.46`), washed into a 3.5 s room reverb.
+
+# ── Stereo Audio Inputs ──────────────────────────────────────────────────
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+# ── Tweakable Knobs (distinct Chan Float prevents CSE merge) ─────────────
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.78 ::: mkSig (wait wetChan)
+
+loopSecChan : Chan Float
+loopSecChan = chan
+loopSec : Sig Float
+loopSec = 4.60 ::: mkSig (wait loopSecChan)
+
+warpChan : Chan Float
+warpChan = chan
+warp : Sig Float
+warp = 0.65 ::: mkSig (wait warpChan)
+
+hallChan : Chan Float
+hallChan = chan
+hall : Sig Float
+hall = 0.45 ::: mkSig (wait hallChan)
+
+# ── Clamped Control Signals ──────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = !unit wet
+
+baseSec : Sig Float
+baseSec = map (t => clamp 0.80 4.85 t) loopSec
+
+wAmt : Sig Float
+wAmt = !unit warp
+
+hAmt : Sig Float
+hAmt = !unit hall
+
+# ── Badly-Stored 5-Second Tape Transport Warp ────────────────────────────
+# Faithful to `examples/super/tapeloop.ges`: +/- 55 ms slow breathing stretch (0.07 Hz)
+# plus gentle secondary capstan wow, slightly offset L/R for cavernous stereo drift.
+posL : Sig Float
+posL = map (p => clamp 4096.0 239000.0 p)
+    (48000.0 * (baseSec + wAmt * (0.055 * sine 0.07 + 0.008 * sine 0.43)))
+
+posR : Sig Float
+posR = map (p => clamp 4096.0 239000.0 p)
+    (48000.0 * (baseSec * 0.965 + wAmt * (0.058 * sine 0.061 + 0.009 * sine 0.51)))
+
+# ── Pre-Damped Input Feed (Losers of Treble on Entry + Cross-Bleed) ──────
+preL : Sig Float
+preL = damped 0.001 0.0 0.35 (highpassSvf 75.0 0.12 (0.85 * inL + 0.15 * inR))
+
+preR : Sig Float
+preR = damped 0.001 0.0 0.35 (highpassSvf 75.0 0.12 (0.85 * inR + 0.15 * inL))
+
+# ── The 5-Second Disintegrating Memory (`slide (seconds 5.0)` @ 0.958) ───
+memL : Sig Float
+memL = dcBlock (slide (seconds 5.0) (y x => softClip (x + 0.958 * y)) posL preL - preL)
+
+memR : Sig Float
+memR = dcBlock (slide (seconds 5.0) (y x => softClip (x + 0.958 * y)) posR preR - preR)
+
+# Gentle vintage oxide roll-off on the memory output
+darkL : Sig Float
+darkL = lowpassSvf (5200.0 - 2200.0 * wAmt) 0.14 memL
+
+darkR : Sig Float
+darkR = lowpassSvf (5200.0 - 2200.0 * wAmt) 0.14 memR
+
+# ── Vast 3.5-Second Room Wash Around the Decaying Memory ─────────────────
+washL : Sig Float
+washL = reverb 3.5 0.50 (0.75 * darkL + 0.25 * darkR)
+
+washR : Sig Float
+washR = reverb 3.5 0.52 (0.75 * darkR + 0.25 * darkL)
+
+# ── Final Mix ────────────────────────────────────────────────────────────
+outL : Sig Float
+outL = brickwall 0.92 ((1.0 - 0.25 * wMix) * inL + wMix * (0.88 * darkL + (0.48 * hAmt) * washL))
+
+outR : Sig Float
+outR = brickwall 0.92 ((1.0 - 0.25 * wMix) * inR + wMix * (0.88 * darkR + (0.48 * hAmt) * washR))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

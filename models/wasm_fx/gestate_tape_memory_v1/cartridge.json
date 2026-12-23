@@ -1,0 +1,127 @@
+{
+  "format": "super-studio-wasm-fx/v1",
+  "id": "gestate_tape_memory_v1",
+  "name": "Tape Memory 5s",
+  "category": "delay",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_tail_sec": 16.0,
+  "wasm": {
+    "file": "fx.wasm",
+    "sha256": "3999df85ca957d28bf6ed629850048c0585c738ac40c6699758494ee8a050094",
+    "abi": "gestate-fx-block-v1",
+    "sample_rate": 48000,
+    "in_channels": 2,
+    "out_channels": 2,
+    "in_l_slot": 1,
+    "in_r_slot": 3,
+    "state_bytes": 4211400,
+    "slot_count": 6,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "fmax",
+      "sin"
+    ]
+  },
+  "knobs": [
+    {
+      "slot": 0,
+      "id": "wet",
+      "label": "Wet",
+      "default": 0.78,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "loop_sec",
+      "label": "Loop s",
+      "default": 4.6,
+      "min": 0.8,
+      "max": 4.85,
+      "step": 0.1,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "warp",
+      "label": "Warp",
+      "default": 0.65,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "hall",
+      "label": "Hall",
+      "default": 0.45,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "presets": [
+    {
+      "id": "room_forgets_5s",
+      "label": "Room Forgets (5s)",
+      "description": "Faithful 4.6 s warped tape memory at 0.958 feedback washed into a 3.5 s hall",
+      "knobs": {
+        "wet": 0.78,
+        "loop_sec": 4.6,
+        "warp": 0.65,
+        "hall": 0.45
+      }
+    },
+    {
+      "id": "disintegration_loop",
+      "label": "Disintegration Loop",
+      "description": "Heavy badly-stored 4.8 s tape warp dissolving slowly across cavernous space",
+      "knobs": {
+        "wet": 0.9,
+        "loop_sec": 4.8,
+        "warp": 0.95,
+        "hall": 0.7
+      }
+    },
+    {
+      "id": "mid_memory_2s",
+      "label": "2.4s Echo Memory",
+      "description": "Faster 2.4 s overlapping phrase memory for rhythmic piano & pads",
+      "knobs": {
+        "wet": 0.72,
+        "loop_sec": 2.4,
+        "warp": 0.55,
+        "hall": 0.35
+      }
+    },
+    {
+      "id": "clean_long_looper",
+      "label": "Clean Long Looper",
+      "description": "Almost-flat 4.5 s fading tape looper with subtle room glue",
+      "knobs": {
+        "wet": 0.75,
+        "loop_sec": 4.5,
+        "warp": 0.12,
+        "hall": 0.25
+      }
+    }
+  ]
+}

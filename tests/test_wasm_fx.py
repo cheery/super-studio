@@ -302,3 +302,48 @@ def test_gestate_tapeloop_v1_long_echo_chalk_and_silent_idle(tmp_path: Path) -> 
     assert out_wet.shape[0] > st.shape[0] + 4 * sr
     assert float(np.max(np.abs(out_wet))) <= 0.96
     assert float(np.sqrt(np.mean(out_wet[-sr:] ** 2))) > 1e-3
+
+
+def test_gestate_tape_memory_5s_and_chalk_bow_cartridges(tmp_path: Path) -> None:
+    """Verify `gestate_tape_memory_v1` (5s disintegrating memory) and `gestate_chalk_bow_v1` (sul ponticello chalk)."""
+    carts = {c.id: c for c in discover_fx_cartridges()}
+    for cid, expected_knobs in (
+        ("gestate_tape_memory_v1", ["wet", "loop_sec", "warp", "hall"]),
+        ("gestate_chalk_bow_v1", ["wet", "ponticello", "pressure", "chalk"]),
+    ):
+        assert cid in carts, f"Missing FX cartridge {cid}"
+        c = carts[cid]
+        assert [k.id for k in c.knobs] == expected_knobs
+        assert len(c.presets) == 4
+        zpath = c.cartridge_dir.parent / f"{cid}.sswasmfx.zip"
+        assert zpath.is_file()
+        imp = import_sswasmfx_archive(zpath, dest_root=tmp_path / f"imp_{cid}")
+        assert imp.wasm_sha256 == c.wasm_sha256
+
+    sr = 48000
+    # 1. Silent idle check on both (zero noise floor when no input!)
+    sil = np.zeros((sr // 2, 2), dtype=np.float32)
+    for cid in ("gestate_tape_memory_v1", "gestate_chalk_bow_v1"):
+        out_s, _, m_s = process_wasm_fx(sil, sr, cid, extend_tail=False)
+        assert m_s["wasm_nonfinite_samples"] == 0
+        assert float(np.max(np.abs(out_s))) < 1e-6
+
+    # 2. Tape Memory 5s: 1s burst still audibly echoing > 14 s later!
+    t = np.arange(sr, dtype=np.float32) / float(sr)
+    burst = (0.45 * np.sin(2.0 * np.pi * 261.63 * t) * np.exp(-3.0 * t)).astype(np.float32)
+    st = np.stack([burst, burst], axis=1)
+    tm_out, _, tm_m = process_wasm_fx(
+        st, sr, "gestate_tape_memory_v1", knobs={"wet": 0.85, "loop_sec": 4.6, "warp": 0.7, "hall": 0.5}, extend_tail=True
+    )
+    assert tm_m["wasm_nonfinite_samples"] == 0
+    assert tm_out.shape[0] > st.shape[0] + 14 * sr
+    assert float(np.max(np.abs(tm_out))) <= 0.96
+    assert float(np.sqrt(np.mean(tm_out[-sr * 2 :] ** 2))) > 1e-3
+
+    # 3. Chalk Bow: transforms clean tone into bright high-frequency chalk/bridge overtones
+    cb_out, _, cb_m = process_wasm_fx(
+        st, sr, "gestate_chalk_bow_v1", knobs={"wet": 0.8, "ponticello": 0.75, "pressure": 0.6, "chalk": 0.8}, extend_tail=True
+    )
+    assert cb_m["wasm_nonfinite_samples"] == 0
+    assert float(np.max(np.abs(cb_out))) <= 0.96
+    assert float(np.max(np.abs(cb_out[:sr] - st))) > 0.08

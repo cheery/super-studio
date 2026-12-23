@@ -1,0 +1,126 @@
+{
+  "format": "super-studio-wasm-fx/v1",
+  "id": "gestate_chalk_bow_v1",
+  "name": "Chalk Bow",
+  "category": "saturation",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_tail_sec": 0.45,
+  "wasm": {
+    "file": "fx.wasm",
+    "sha256": "25bbcf13a3626ec66a97ae596117eb925fd59efe490cea598fa8a6b5d4421ac9",
+    "abi": "gestate-fx-block-v1",
+    "sample_rate": 48000,
+    "in_channels": 2,
+    "out_channels": 2,
+    "in_l_slot": 1,
+    "in_r_slot": 5,
+    "state_bytes": 14160,
+    "slot_count": 6,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "sin"
+    ]
+  },
+  "knobs": [
+    {
+      "slot": 0,
+      "id": "wet",
+      "label": "Wet",
+      "default": 0.72,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "ponticello",
+      "label": "Bridge",
+      "default": 0.65,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 3,
+      "id": "pressure",
+      "label": "Crunch",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "chalk",
+      "label": "Chalk",
+      "default": 0.68,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "presets": [
+    {
+      "id": "chalk_on_slate",
+      "label": "Chalk on Slate",
+      "description": "High-Q chalk scrape + glassy sul ponticello bridge bite & stick-slip crunch",
+      "knobs": {
+        "wet": 0.78,
+        "ponticello": 0.72,
+        "pressure": 0.55,
+        "chalk": 0.78
+      }
+    },
+    {
+      "id": "sul_ponticello",
+      "label": "Sul Ponticello",
+      "description": "Icy bow-near-bridge harmonics with delicate dry rosin sheen",
+      "knobs": {
+        "wet": 0.68,
+        "ponticello": 0.85,
+        "pressure": 0.22,
+        "chalk": 0.42
+      }
+    },
+    {
+      "id": "overpressure_crunch",
+      "label": "Overpressure Crunch",
+      "description": "Heavy bow pressure breaking Helmholtz oscillation into gritty stick-slip",
+      "knobs": {
+        "wet": 0.82,
+        "ponticello": 0.5,
+        "pressure": 0.92,
+        "chalk": 0.6
+      }
+    },
+    {
+      "id": "rosin_whisper",
+      "label": "Rosin Whisper",
+      "description": "Subtle gritty rosin texture & bridge sheen blended gently over warm strings",
+      "knobs": {
+        "wet": 0.38,
+        "ponticello": 0.45,
+        "pressure": 0.2,
+        "chalk": 0.48
+      }
+    }
+  ]
+}
