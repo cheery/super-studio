@@ -115,8 +115,8 @@ def test_pos02_pos03_neg01_acid_303_cutoff_sweep_live_offline_and_midi_cc(tmp_pa
         hf_bar4 = _high_freq_ratio(off_pcm[6 * sr : 8 * sr], sr, cutoff_hz=1800.0)
         assert hf_bar4 > hf_bar1 * 6.0 and hf_bar4 > 0.05, f"Expected Acid 303 cutoff+FX sweep: bar1={hf_bar1:.4f}, bar4={hf_bar4:.4f}"
 
-        # Save audition WAV for ear-check!
-        aud_p = Path("/home/henri/.gemini/antigravity-cli/brain/12da3a7e-74cd-4a1a-b1cf-f2c240f7a655/scratch/wrk062_acid_cutoff_sweep.wav")
+        # Save audition WAV inside tmp_path (portable across sandboxes/machines)
+        aud_p = tmp_path / "wrk062_acid_cutoff_sweep.wav"
         aud_p.parent.mkdir(parents=True, exist_ok=True)
         i16 = np.clip(off_pcm * 32767.0, -32768, 32767).astype(np.int16)
         with wave.open(str(aud_p), "wb") as wf:

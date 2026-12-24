@@ -232,3 +232,87 @@ def test_neg01_extreme_bpm_clamping_and_constant_parity() -> None:
     for b in (0.0, 1.0, 4.5, 16.0, 64.0):
         assert abs(tm_const.beat_to_sec(b) - (b * 60.0 / 128.0)) < 1e-12
         assert abs(tm_const.sec_to_beat(b * 60.0 / 128.0) - b) < 1e-12
+
+
+def test_bug068_tempo_map_local_sig_dedup_and_disk_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """BUG-068: constant-BPM spans skip re-synthesis, identical flat-tempo placements share 1 render & disk cache hits."""
+    from engine import runner_mix
+    from ui.server import StudioApp
+
+    cache_dir = tmp_path / "wasm_auto_cache"
+    monkeypatch.setenv("SUPER_STUDIO_WASM_AUTO_CACHE_DIR", str(cache_dir))
+    runner_mix._AUTO_WASM_RAM_CACHE.clear()
+
+    # 1) Pure TempoMap.clip_local_signature checks
+    tm = TempoMap.from_automation_segments(
+        82.0,
+        [(0.0, 48.0, [
+            {"beat": 0.0, "value": 82.0, "interp": "linear"},
+            {"beat": 16.0, "value": 82.0, "interp": "linear"},
+            {"beat": 32.0, "value": 138.0, "interp": "linear"},
+            {"beat": 48.0, "value": 138.0, "interp": "linear"},
+        ])],
+    )
+    # Flat 82 BPM span matching ref_bpm=82.0 -> None (0 ms skip!)
+    assert tm.clip_local_signature(0.0, 16.0, ref_bpm=82.0) is None
+    # Two clips inside the flat 138 BPM region produce identical shift-invariant signatures!
+    sig_a = tm.clip_local_signature(32.0, 40.0, ref_bpm=82.0)
+    sig_b = tm.clip_local_signature(40.0, 48.0, ref_bpm=82.0)
+    assert sig_a is not None and sig_a == sig_b
+    # Ramp region differs from flat region
+    sig_ramp = tm.clip_local_signature(16.0, 32.0, ref_bpm=82.0)
+    assert sig_ramp is not None and sig_ramp != sig_a
+
+    # 2) End-to-end batch_render_automated_wasm_clips deduplicates & persists to disk cache
+    app = StudioApp(tmp_path / "proj_bug068")
+    g = app.graph
+    g.update_node(g.resolve_tag("project.bpm").id, {"value": "82", "unit": "bpm"})
+    ph = g.create_node(
+        "phrase",
+        {
+            "name": "Acid Riff",
+            "length_bars": 2,
+            "notes": [
+                {"start_beat": 0.0, "dur_beats": 1.0, "pitch": 48, "velocity": 100},
+                {"start_beat": 2.0, "dur_beats": 1.0, "pitch": 55, "velocity": 100},
+            ],
+        },
+    )
+    vc = g.create_node(
+        "voice",
+        {
+            "name": "Acid",
+            "role": "instrument",
+            "engine_id": "wasm_synth",
+            "model_ref": "gestate_acid_303_v1",
+            "default_params": {},
+        },
+    )
+    take = app.runner.render_realization(g, ph.id, vc.id, seed=7).node
+    render_calls = 0
+    orig_render = app.runner._engines["wasm_synth"].render
+
+    def _counting_render(req):
+        nonlocal render_calls
+        render_calls += 1
+        return orig_render(req)
+
+    monkeypatch.setattr(app.runner._engines["wasm_synth"], "render", _counting_render)
+
+    # 3 placements: beat 0 (flat 82 BPM -> skipped!), beat 32 & beat 40 (both flat 138 BPM -> 1 shared render!)
+    items = [(0, take, "acid", 0.0), (1, take, "acid", 32.0), (2, take, "acid", 40.0)]
+    res1 = app.runner.batch_render_automated_wasm_clips(
+        g, items, auto_by_target={}, bpm=82.0, sample_rate=48000, tempo_map=tm, skip_eval=True
+    )
+    assert 0 not in res1  # Beat 0 reused cached take WAV with 0 renders!
+    assert 1 in res1 and 2 in res1
+    assert render_calls == 1  # Beats 32 & 40 deduplicated into 1 WASM synthesis!
+
+    # Simulate process restart: clear RAM cache -> disk cache serves both with 0 WASM renders!
+    runner_mix._AUTO_WASM_RAM_CACHE.clear()
+    res2 = app.runner.batch_render_automated_wasm_clips(
+        g, items, auto_by_target={}, bpm=82.0, sample_rate=48000, tempo_map=tm, skip_eval=True
+    )
+    assert 1 in res2 and 2 in res2
+    assert render_calls == 1  # Zero extra renders on restart!
+    assert np.allclose(res1[1][0], res2[1][0])

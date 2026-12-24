@@ -277,7 +277,8 @@ function executeJob(job) {
   }
   const t0 = performance.now();
   const wasmPath = String(job.wasm_path);
-  const outputPath = String(job.output_path);
+  const outputPath = job.output_path ? String(job.output_path) : "";
+  const outputPcmPath = job.output_pcm_path ? String(job.output_pcm_path) : "";
   const sampleRate = Math.max(8000, Number(job.sample_rate || 48000) | 0);
   const channels = Number(job.channels || 1) === 2 ? 2 : 1;
   const stateBytes = Math.max(0, Number(job.state_bytes || 4096) | 0);
@@ -366,13 +367,19 @@ function executeJob(job) {
   let peakAbs = 0.0;
   let done = 0;
   let blockIdx = 0;
+  let mem = ex.memory.buffer;
+  let f64 = new Float64Array(mem);
+  let i64 = new BigInt64Array(mem);
+  const base = slotsPtr >> 3;
+  const outBase = outPtr >> 3;
 
   while (done < totalFrames) {
     const want = Math.min(blockFrames, totalFrames - done);
-    const mem = ex.memory.buffer;
-    const f64 = new Float64Array(mem);
-    const i64 = new BigInt64Array(mem);
-    const base = slotsPtr >> 3;
+    if (ex.memory.buffer !== mem) {
+      mem = ex.memory.buffer;
+      f64 = new Float64Array(mem);
+      i64 = new BigInt64Array(mem);
+    }
 
     if (mode === "monophonic" && slotFramesF64 && numSlotBlocks > 0) {
       const bi = Math.min(blockIdx, numSlotBlocks - 1);
@@ -391,10 +398,14 @@ function executeJob(job) {
 
     ex.render_block(statePtr, outPtr, BigInt(want), slotsPtr);
 
-    const got = new Float64Array(ex.memory.buffer, outPtr, want * channels);
+    if (ex.memory.buffer !== mem) {
+      mem = ex.memory.buffer;
+      f64 = new Float64Array(mem);
+      i64 = new BigInt64Array(mem);
+    }
     if (channels === 1) {
       for (let i = 0; i < want; i++) {
-        let v = got[i];
+        let v = f64[outBase + i];
         if (!Number.isFinite(v)) {
           v = 0.0;
           nonFiniteCount++;
@@ -413,8 +424,8 @@ function executeJob(job) {
       }
     } else {
       for (let i = 0; i < want; i++) {
-        let l = got[i * 2];
-        let r = got[i * 2 + 1];
+        let l = f64[outBase + i * 2];
+        let r = f64[outBase + i * 2 + 1];
         if (!Number.isFinite(l)) {
           l = 0.0;
           nonFiniteCount++;
@@ -458,11 +469,16 @@ function executeJob(job) {
     for (let i = 0; i < outStereo.length; i++) outStereo[i] *= sc;
   }
 
-  writeStereoWavPcm16(outputPath, outStereo, sampleRate);
+  if (outputPcmPath) {
+    fs.writeFileSync(outputPcmPath, Buffer.from(outStereo.buffer, outStereo.byteOffset, outStereo.byteLength));
+  } else {
+    writeStereoWavPcm16(outputPath, outStereo, sampleRate);
+  }
   const renderMs = performance.now() - t0;
   return {
     ok: true,
     output_path: outputPath,
+    output_pcm_path: outputPcmPath,
     sample_rate: sampleRate,
     total_frames: totalFrames,
     peak_abs: Number(peakAbs.toFixed(5)),

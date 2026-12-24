@@ -1,6 +1,10 @@
 """Live audio sync, playback transport, WASM preview, and async render queue mixin."""
 from __future__ import annotations
 
+import hashlib
+
+from engine.mixer_dsp import has_fx_knob_curves
+from engine.runner_mix import _auto_wasm_cache_get, _auto_wasm_cache_put
 from engine.wasm_audition import apply_preview_fx_pipeline
 
 from .shared import *  # noqa: F401,F403
@@ -1029,23 +1033,37 @@ class GessoAudioMixin:
         auto_sig = tuple((k, tuple((round(s, 3), round(d, 3), len(p), str(p[0].get("value")), str(p[-1].get("value"))) for s, d, p in v)) for k, v in sorted(auto_segs.items()))
         need_wasm_re = (not tempo_map.is_constant) or any(pr.startswith("knob.") for _c, pr in auto_segs)
 
+        # Batch-synthesize any tempo-mapped or knob-automated WASM clips in parallel with RAM+disk caching (`BUG-068`)
+        auto_wasm_batch: dict[int, tuple[np.ndarray, str]] = {}
+        if need_wasm_re:
+            batch_items: list[tuple[int, Node, str, float]] = []
+            for idx_cl, cl in enumerate(flat_clips):
+                src_id = str(cl.get("realization_id") or "")
+                if src_id in g and g.get(src_id).kind == "realization":
+                    batch_items.append(
+                        (idx_cl, g.get(src_id), str(cl.get("channel") or "main"), float(cl.get("start_beat", 0.0) or 0.0))
+                    )
+            if batch_items:
+                auto_wasm_batch = self.controller.runner.batch_render_automated_wasm_clips(
+                    g,
+                    batch_items,
+                    auto_by_target=auto_segs,
+                    bpm=bpm,
+                    sample_rate=sr,
+                    tempo_map=tempo_map,
+                    skip_eval=True,
+                )
+
         ch_bufs: dict[str, np.ndarray] = {}
         ch_clip_sigs: dict[str, list[tuple[Any, ...]]] = {}
         max_end_frame = total_frames
-        for cl in flat_clips:
+        for idx_cl, cl in enumerate(flat_clips):
             src_id = str(cl.get("realization_id") or "")
             if src_id not in g or g.get(src_id).kind != "realization":
                 continue
             src = g.get(src_id)
             sha = str(src.payload.get("audio_sha256", ""))
-            auto_hit = (
-                self.controller.runner.render_automated_wasm_clip_audio(
-                    g, src, channel_key=str(cl.get("channel") or "main"), clip_start_beat=float(cl.get("start_beat", 0.0) or 0.0),
-                    auto_by_target=auto_segs, bpm=bpm, sample_rate=sr, tempo_map=tempo_map, skip_eval=True,
-                )
-                if need_wasm_re
-                else None
-            )
+            auto_hit = auto_wasm_batch.get(idx_cl)
             if auto_hit is not None:
                 pcm, sha = auto_hit
             else:
@@ -1164,21 +1182,30 @@ class GessoAudioMixin:
                                 sc_bufs[sc_id] = ch_bufs[sc_ck]
                                 sc_sig_parts.append((sc_id, f"ch:{sc_ck}:{tuple(ch_clip_sigs.get(sc_ck, ()))}"))
                 fx_cid = str(cn.payload.get("fx_chain_node_id") or "") if cn is not None else ""
-                fx_kc = collect_fx_knob_curves(auto_segs, fx_chain_id=fx_cid, channel_key=ck, modules=mods, num_samples=len(raw_buf), sample_rate=sr, bpm=bpm, tempo_map=tempo_map)
-                fx_key = ("ch", ck, len(raw_buf), tuple(ch_clip_sigs.get(ck, ())), fx_json, tuple(sc_sig_parts), auto_sig if fx_kc else (), sr)
-                cached = self._live_fx_cache.get(fx_key)
+                has_fx_kc = has_fx_knob_curves(auto_segs, fx_chain_id=fx_cid, channel_key=ck, modules=mods)
+                has_wasm_mod = any(m.get("enabled", True) and str(m.get("type", "")).lower() == "wasm_fx" for m in mods)
+                fx_key = ("ch", ck, len(raw_buf), tuple(ch_clip_sigs.get(ck, ())), fx_json, tuple(sc_sig_parts), auto_sig if has_fx_kc else (), sr)
+                fx_disk_key = hashlib.sha256(repr(("live_fx_v1", fx_key)).encode("utf-8")).hexdigest() if has_wasm_mod else ""
+                cached = self._live_fx_cache.get(fx_key) or (_auto_wasm_cache_get(fx_disk_key) if fx_disk_key else None)
                 if cached is not None:
+                    if fx_key not in self._live_fx_cache:
+                        if len(self._live_fx_cache) >= 48:
+                            self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
+                        self._live_fx_cache[fx_key] = cached
                     proc_bufs[ck] = cached
                     max_end_frame = max(max_end_frame, len(cached))
                 else:
-                    fx_jobs.append((ck, raw_buf, mods, sc_bufs, fx_kc, fx_key))
+                    fx_kc = collect_fx_knob_curves(auto_segs, fx_chain_id=fx_cid, channel_key=ck, modules=mods, num_samples=len(raw_buf), sample_rate=sr, bpm=bpm, tempo_map=tempo_map) if has_fx_kc else {}
+                    fx_jobs.append((ck, raw_buf, mods, sc_bufs, fx_kc, fx_key, fx_disk_key))
             else:
                 proc_bufs[ck] = raw_buf
                 max_end_frame = max(max_end_frame, len(raw_buf))
 
         if len(fx_jobs) == 1:
-            ck, raw_buf, mods, sc_bufs, fx_kc, fx_key = fx_jobs[0]
+            ck, raw_buf, mods, sc_bufs, fx_kc, fx_key, fx_disk_key = fx_jobs[0]
             p_buf, _ = process_fx_chain(raw_buf, sr, mods, extend_tail=True, sidechain_buffers=sc_bufs, fx_knob_curves=fx_kc or None)
+            if fx_disk_key:
+                _auto_wasm_cache_put(fx_disk_key, p_buf)
             if len(self._live_fx_cache) >= 48:
                 self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
             self._live_fx_cache[fx_key] = p_buf
@@ -1186,8 +1213,10 @@ class GessoAudioMixin:
             max_end_frame = max(max_end_frame, len(p_buf))
         elif len(fx_jobs) > 1:
             def _run_ch_fx(job: tuple[Any, ...]) -> tuple[str, tuple[Any, ...], np.ndarray]:
-                j_ck, j_raw, j_mods, j_sc, j_kc, j_key = job
+                j_ck, j_raw, j_mods, j_sc, j_kc, j_key, j_dkey = job
                 j_out, _ = process_fx_chain(j_raw, sr, j_mods, extend_tail=True, sidechain_buffers=j_sc, fx_knob_curves=j_kc or None)
+                if j_dkey:
+                    _auto_wasm_cache_put(j_dkey, j_out)
                 return j_ck, j_key, j_out
 
             with ThreadPoolExecutor(max_workers=min(8, len(fx_jobs))) as pool:
@@ -1239,21 +1268,28 @@ class GessoAudioMixin:
                 continue
             tgt_mods = self._channel_fx_modules(tgt_cn)
             s_len = max(total_frames, max(len(proc_bufs[ck]) for ck, _, _, _, _, _ in plan_items))
-            s_kc = collect_fx_knob_curves(auto_segs, fx_chain_id=str(tgt_cn.payload.get("fx_chain_node_id") or ""), channel_key=tgt_ck, modules=tgt_mods, num_samples=s_len, sample_rate=sr, bpm=bpm, tempo_map=tempo_map)
-            send_key = ("send", tgt_id, s_len, tuple(sig for _, _, _, _, _, sig in plan_items), json.dumps(tgt_mods, sort_keys=True), auto_sig if s_kc else (), sr)
-            cached_send = self._live_fx_cache.get(send_key)
+            s_cid = str(tgt_cn.payload.get("fx_chain_node_id") or "")
+            has_s_kc = has_fx_knob_curves(auto_segs, fx_chain_id=s_cid, channel_key=tgt_ck, modules=tgt_mods)
+            has_s_wasm = any(m.get("enabled", True) and str(m.get("type", "")).lower() == "wasm_fx" for m in tgt_mods)
+            send_key = ("send", tgt_id, s_len, tuple(sig for _, _, _, _, _, sig in plan_items), json.dumps(tgt_mods, sort_keys=True), auto_sig if has_s_kc else (), sr)
+            send_dkey = hashlib.sha256(repr(("live_fx_v1", send_key)).encode("utf-8")).hexdigest() if has_s_wasm else ""
+            cached_send = self._live_fx_cache.get(send_key) or (_auto_wasm_cache_get(send_dkey) if send_dkey else None)
             if cached_send is not None:
+                if send_key not in self._live_fx_cache:
+                    if len(self._live_fx_cache) >= 48:
+                        self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
+                    self._live_fx_cache[send_key] = cached_send
                 s_proc = cached_send
             else:
+                s_kc = collect_fx_knob_curves(auto_segs, fx_chain_id=s_cid, channel_key=tgt_ck, modules=tgt_mods, num_samples=s_len, sample_rate=sr, bpm=bpm, tempo_map=tempo_map) if has_s_kc else {}
                 raw_send = np.zeros((s_len, 2), dtype=np.float32)
                 for ck, pre, base_db, base_pan, lvl, _ in plan_items:
                     p_buf = proc_bufs[ck]
                     src_sig = p_buf if pre else apply_gain_and_pan(p_buf, base_db, base_pan)
                     raw_send[: len(src_sig)] += src_sig * np.float32(lvl)
-                if tgt_mods:
-                    s_proc, _ = process_fx_chain(raw_send, sr, tgt_mods, extend_tail=True, fx_knob_curves=s_kc or None)
-                else:
-                    s_proc = raw_send
+                s_proc = process_fx_chain(raw_send, sr, tgt_mods, extend_tail=True, fx_knob_curves=s_kc or None)[0] if tgt_mods else raw_send
+                if send_dkey:
+                    _auto_wasm_cache_put(send_dkey, s_proc)
                 if len(self._live_fx_cache) >= 48:
                     self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
                 self._live_fx_cache[send_key] = s_proc

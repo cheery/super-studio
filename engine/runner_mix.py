@@ -1,11 +1,86 @@
 """Track flattening, arrangement synthesis, mix board bouncing, FX chains, and score-to-track rendering."""
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import math
+import os
+import threading
 
 from core.tempo_map import TempoMap
 from .audio_io import ensure_stereo_f32
 from .runner_shared import *  # noqa: F401,F403
+
+_AUTO_WASM_RAM_CACHE: OrderedDict[str, np.ndarray] = OrderedDict()
+_AUTO_WASM_RAM_LOCK = threading.Lock()
+_AUTO_WASM_RAM_MAX = 96
+_AUTO_WASM_DISK_MAX_BYTES = 512 * 1024 * 1024
+
+
+def _auto_wasm_cache_dir() -> Path:
+    env = os.environ.get("SUPER_STUDIO_WASM_AUTO_CACHE_DIR", "").strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".cache" / "super-studio" / "wasm_auto"
+
+
+def _auto_wasm_cache_get(cache_key: str) -> np.ndarray | None:
+    with _AUTO_WASM_RAM_LOCK:
+        hit = _AUTO_WASM_RAM_CACHE.get(cache_key)
+        if hit is not None:
+            _AUTO_WASM_RAM_CACHE.move_to_end(cache_key)
+            return hit
+    try:
+        fp = _auto_wasm_cache_dir() / f"{cache_key}.f32"
+        if fp.is_file():
+            raw = np.fromfile(fp, dtype=np.float32)
+            n_fr = len(raw) // 2
+            if n_fr > 0:
+                arr = raw[: n_fr * 2].reshape(n_fr, 2).copy()
+                with _AUTO_WASM_RAM_LOCK:
+                    _AUTO_WASM_RAM_CACHE[cache_key] = arr
+                    _AUTO_WASM_RAM_CACHE.move_to_end(cache_key)
+                    while len(_AUTO_WASM_RAM_CACHE) > _AUTO_WASM_RAM_MAX:
+                        _AUTO_WASM_RAM_CACHE.popitem(last=False)
+                return arr
+    except Exception:
+        pass
+    return None
+
+
+def _auto_wasm_cache_put(cache_key: str, audio: np.ndarray) -> None:
+    arr = np.ascontiguousarray(ensure_stereo_f32(audio), dtype=np.float32)
+    with _AUTO_WASM_RAM_LOCK:
+        _AUTO_WASM_RAM_CACHE[cache_key] = arr
+        _AUTO_WASM_RAM_CACHE.move_to_end(cache_key)
+        while len(_AUTO_WASM_RAM_CACHE) > _AUTO_WASM_RAM_MAX:
+            _AUTO_WASM_RAM_CACHE.popitem(last=False)
+    try:
+        cdir = _auto_wasm_cache_dir()
+        cdir.mkdir(parents=True, exist_ok=True)
+        dst = cdir / f"{cache_key}.f32"
+        if not dst.is_file():
+            tmp = cdir / f"{cache_key}.{os.getpid()}.{threading.get_ident()}.tmp"
+            arr.tofile(tmp)
+            os.replace(tmp, dst)
+            # Lazy disk size pruning (~512 MB cap)
+            entries = list(cdir.glob("*.f32"))
+            if len(entries) > 64:
+                sized = [(p.stat().st_mtime, p.stat().st_size, p) for p in entries if p.is_file()]
+                tot_b = sum(s for _m, s, _p in sized)
+                if tot_b > _AUTO_WASM_DISK_MAX_BYTES:
+                    sized.sort(key=lambda x: x[0])
+                    for _m, sz, p in sized:
+                        if tot_b <= _AUTO_WASM_DISK_MAX_BYTES * 0.75:
+                            break
+                        try:
+                            p.unlink(missing_ok=True)
+                            tot_b -= sz
+                        except Exception:
+                            pass
+    except Exception:
+        pass
 
 
 class RunnerMixMixin:
@@ -123,7 +198,7 @@ class RunnerMixMixin:
             )
         return clips_out, inner_autos + own_autos
 
-    def render_automated_wasm_clip_audio(
+    def _plan_automated_wasm_clip(
         self,
         graph: ProvenanceGraph,
         realization_node: Node,
@@ -135,10 +210,11 @@ class RunnerMixMixin:
         sample_rate: int,
         tempo_map: Any | None = None,
         skip_eval: bool = True,
-    ) -> tuple[np.ndarray, str] | None:
-        """If `auto_by_target` contains `knob.<id>` curves for a `wasm_synth` take (or a `tempo_map` alters tempo),
-        re-synthesize the take cleanly with per-block `knob_curves` (`SPEC-055`) / `tempo_map` (`SPEC-056`).
-        Returns `(stereo_f32, cache_sig)` or `None` when static cached audio is already exact.
+    ) -> tuple[str, str, RenderRequest, Any] | None:
+        """Compute deterministic cache key + `RenderRequest` when a WASM clip needs re-synthesis (`BUG-068`).
+
+        Returns `None` when the static cached take WAV on disk is already exact (constant local tempo
+        matching take BPM and no overlapping Track `knob.*` curves).
         """
         if not realization_node.is_derived or not hasattr(realization_node.origin, "inputs"):
             return None
@@ -189,12 +265,37 @@ class RunnerMixMixin:
                         continue
                     local_sb = float(sb) - clip_s + lead_b
                     hit_segs.append((local_sb, float(dur), [dict(pt) for pt in pts]))
-                    sig_parts.append((kid, round(local_sb, 4), round(float(dur), 4), len(pts), str(pts[0].get("value")), str(pts[-1].get("value"))))
+                    sig_parts.append(
+                        (
+                            kid,
+                            round(local_sb, 4),
+                            round(float(dur), 4),
+                            tuple((round(float(pt.get("beat", 0.0)), 4), str(pt.get("value")), str(pt.get("interp", "linear"))) for pt in pts),
+                        )
+                    )
                 if hit_segs:
                     shifted_curves.setdefault(kid, []).extend(hit_segs)
                     track_has_curves = True
 
-        need_tempo = tempo_map is not None and not getattr(tempo_map, "is_constant", True)
+        # Resolve the BPM the static take was rendered at so constant-tempo regions skip re-synthesis (`BUG-068`)
+        take_bpm = float(bpm)
+        bids = ins.get("bpm") or ()
+        if bids and str(bids[0]) in graph:
+            try:
+                take_bpm = float(Decimal(str(graph.get(str(bids[0])).payload.get("value", bpm))))
+            except Exception:
+                take_bpm = float(bpm)
+
+        local_tempo_sig: Any = None
+        need_tempo = False
+        if tempo_map is not None and not getattr(tempo_map, "is_constant", True):
+            if hasattr(tempo_map, "clip_local_signature"):
+                local_tempo_sig = tempo_map.clip_local_signature(clip_s - lead_b, clip_e, ref_bpm=take_bpm)
+                need_tempo = local_tempo_sig is not None
+            else:
+                local_tempo_sig = getattr(tempo_map, "sig", "")
+                need_tempo = True
+
         if not track_has_curves and not need_tempo:
             return None
 
@@ -206,6 +307,7 @@ class RunnerMixMixin:
         if need_tempo:
             params["tempo_map"] = tempo_map
             params["tempo_map_offset_beat"] = clip_s - lead_b
+        seed_val = int(realization_node.payload.get("seed", 0) or 0)
         req = RenderRequest(
             phrase_notes=prep_notes,
             length_bars=eff_bars,
@@ -216,13 +318,127 @@ class RunnerMixMixin:
             voice_role=str(voice.payload.get("role") or "instrument"),
             caption=str(voice.payload.get("caption") or ""),
             model_ref=str(voice.payload.get("model_ref") or ""),
-            seed=int(realization_node.payload.get("seed", 0) or 0),
+            seed=seed_val,
             sample_rate=int(sample_rate),
             params=params,
         )
+        metrics = realization_node.payload.get("metrics") or {}
+        wasm_sha = str(metrics.get("wasm_sha256") or params.get("wasm_sha256") or req.model_ref)
+        key_payload = repr((
+            "wauto_v2",
+            wasm_sha,
+            voice.content_hash,
+            phrase.content_hash,
+            int(sample_rate),
+            seed_val,
+            bool(skip_eval),
+            tuple(sig_parts),
+            local_tempo_sig,
+        ))
+        cache_key = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()
+        sig = f"wauto:{cache_key[:24]}"
+        return cache_key, sig, req, eng
+
+    def render_automated_wasm_clip_audio(
+        self,
+        graph: ProvenanceGraph,
+        realization_node: Node,
+        *,
+        channel_key: str,
+        clip_start_beat: float,
+        auto_by_target: Mapping[tuple[str, str], Sequence[tuple[float, float, Sequence[Mapping[str, Any]]]]],
+        bpm: float,
+        sample_rate: int,
+        tempo_map: Any | None = None,
+        skip_eval: bool = True,
+    ) -> tuple[np.ndarray, str] | None:
+        """If `auto_by_target` contains `knob.<id>` curves for a `wasm_synth` take (or a `tempo_map` alters tempo),
+        re-synthesize (with RAM + persistent disk caching, `BUG-068`) using per-block `knob_curves` / `tempo_map`.
+        Returns `(stereo_f32, cache_sig)` or `None` when static cached audio is already exact.
+        """
+        plan = self._plan_automated_wasm_clip(
+            graph,
+            realization_node,
+            channel_key=channel_key,
+            clip_start_beat=clip_start_beat,
+            auto_by_target=auto_by_target,
+            bpm=bpm,
+            sample_rate=sample_rate,
+            tempo_map=tempo_map,
+            skip_eval=skip_eval,
+        )
+        if plan is None:
+            return None
+        cache_key, sig, req, eng = plan
+        cached = _auto_wasm_cache_get(cache_key)
+        if cached is not None:
+            return cached, sig
         res = eng.render(req)
-        sig = f"wauto:{realization_node.id}:{voice.content_hash}:{phrase.content_hash}:{tuple(sig_parts)}:{getattr(tempo_map, 'sig', '')}"
-        return ensure_stereo_f32(res.audio), sig
+        audio = ensure_stereo_f32(res.audio)
+        _auto_wasm_cache_put(cache_key, audio)
+        return audio, sig
+
+    def batch_render_automated_wasm_clips(
+        self,
+        graph: ProvenanceGraph,
+        clip_items: Sequence[tuple[int, Node, str, float]],
+        *,
+        auto_by_target: Mapping[tuple[str, str], Sequence[tuple[float, float, Sequence[Mapping[str, Any]]]]],
+        bpm: float,
+        sample_rate: int,
+        tempo_map: Any | None = None,
+        skip_eval: bool = True,
+    ) -> dict[int, tuple[np.ndarray, str]]:
+        """Deduplicate, cache-check, and parallel-synthesize automated/tempo-mapped WASM clips (`BUG-068`)."""
+        results: dict[int, tuple[np.ndarray, str]] = {}
+        key_to_indices: dict[str, list[int]] = {}
+        key_to_meta: dict[str, tuple[str, RenderRequest, Any]] = {}
+
+        for idx, r_node, ch_key, sb in clip_items:
+            plan = self._plan_automated_wasm_clip(
+                graph,
+                r_node,
+                channel_key=ch_key,
+                clip_start_beat=sb,
+                auto_by_target=auto_by_target,
+                bpm=bpm,
+                sample_rate=sample_rate,
+                tempo_map=tempo_map,
+                skip_eval=skip_eval,
+            )
+            if plan is None:
+                continue
+            cache_key, sig, req, eng = plan
+            cached = _auto_wasm_cache_get(cache_key)
+            if cached is not None:
+                results[idx] = (cached, sig)
+                continue
+            key_to_indices.setdefault(cache_key, []).append(idx)
+            if cache_key not in key_to_meta:
+                key_to_meta[cache_key] = (sig, req, eng)
+
+        if not key_to_meta:
+            return results
+
+        def _render_one(item: tuple[str, tuple[str, RenderRequest, Any]]) -> tuple[str, str, np.ndarray]:
+            ck, (sg, rq, en) = item
+            rr = en.render(rq)
+            aud = ensure_stereo_f32(rr.audio)
+            _auto_wasm_cache_put(ck, aud)
+            return ck, sg, aud
+
+        items = list(key_to_meta.items())
+        if len(items) == 1:
+            ck, sg, aud = _render_one(items[0])
+            for idx in key_to_indices[ck]:
+                results[idx] = (aud, sg)
+        else:
+            max_w = max(2, min(8, os.cpu_count() or 4, len(items)))
+            with ThreadPoolExecutor(max_workers=max_w) as pool:
+                for ck, sg, aud in pool.map(_render_one, items):
+                    for idx in key_to_indices[ck]:
+                        results[idx] = (aud, sg)
+        return results
 
     def _sum_clip_events(
         self,
@@ -238,24 +454,25 @@ class RunnerMixMixin:
         """Sum a list of flat clip events into a single aligned `(stereo_f32, lead_in_sec, tail_sec)` buffer."""
         sec_per_beat = 60.0 / max(1.0, float(bpm))
         prepared: list[tuple[float, float, float, np.ndarray]] = []
-        for ev in events:
+        auto_batch: dict[int, tuple[np.ndarray, str]] = {}
+        if auto_by_target or (tempo_map is not None and not getattr(tempo_map, "is_constant", True)):
+            batch_items = [
+                (idx_ev, graph.get(str(ev["realization_id"])), str(ev.get("channel") or "main"), float(ev["start_beat"]))
+                for idx_ev, ev in enumerate(events)
+            ]
+            auto_batch = self.batch_render_automated_wasm_clips(
+                graph,
+                batch_items,
+                auto_by_target=auto_by_target or {},
+                bpm=bpm,
+                sample_rate=sample_rate,
+                tempo_map=tempo_map,
+                skip_eval=True,
+            )
+        for idx_ev, ev in enumerate(events):
             r_node = graph.get(str(ev["realization_id"]))
             sha = str(r_node.payload.get("audio_sha256", ""))
-            auto_hit = (
-                self.render_automated_wasm_clip_audio(
-                    graph,
-                    r_node,
-                    channel_key=str(ev.get("channel") or "main"),
-                    clip_start_beat=float(ev["start_beat"]),
-                    auto_by_target=auto_by_target or {},
-                    bpm=bpm,
-                    sample_rate=sample_rate,
-                    tempo_map=tempo_map,
-                    skip_eval=True,
-                )
-                if (auto_by_target or tempo_map is not None)
-                else None
-            )
+            auto_hit = auto_batch.get(idx_ev)
             if auto_hit is not None:
                 audio = auto_hit[0]
             else:

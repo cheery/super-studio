@@ -480,6 +480,28 @@ def estimate_fx_added_tail_sec(modules: Sequence[Mapping[str, Any]]) -> float:
     return round(extra, 4)
 
 
+def has_fx_knob_curves(
+    auto_by_target: Mapping[tuple[str, str], Sequence[tuple[float, float, Sequence[Mapping[str, Any]]]]],
+    *,
+    fx_chain_id: str,
+    channel_key: str,
+    modules: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Cheap O(1) check for whether any enabled `wasm_fx` module in `modules` has automated knob curves."""
+    if not auto_by_target or not modules:
+        return False
+    ch_low = str(channel_key or "").strip().lower()
+    fx_ch = f"fx:{str(fx_chain_id or '').strip().lower()}" if fx_chain_id else ""
+    for mi, mod in enumerate(modules):
+        if not mod.get("enabled", True) or str(mod.get("type", "")).lower() != "wasm_fx":
+            continue
+        prefixes = (f"{mi}:knob.", f"fx.{mi}.knob.")
+        for (a_ch, a_pr), segs in auto_by_target.items():
+            if segs and a_ch in (ch_low, fx_ch) and any(a_pr.startswith(pfx) for pfx in prefixes):
+                return True
+    return False
+
+
 def collect_fx_knob_curves(
     auto_by_target: Mapping[tuple[str, str], Sequence[tuple[float, float, Sequence[Mapping[str, Any]]]]],
     *,
@@ -678,20 +700,26 @@ def evaluate_automation_samples(
     times = np.arange(num_samples, dtype=np.float64) / float(sample_rate) - float(lead_in_sec)
     if tempo_map is not None and not getattr(tempo_map, "is_constant", True):
         beats = np.empty_like(times)
-        neg = times < 0.0
-        if np.any(neg):
-            beats[neg] = times[neg] * (float(tempo_map.segments[0].start_bpm) / 60.0)
+        sr_f = float(sample_rate)
+        lead_f = float(lead_in_sec)
+        i_zero = max(0, min(num_samples, int(math.ceil(lead_f * sr_f))))
+        if i_zero > 0:
+            beats[:i_zero] = times[:i_zero] * (float(tempo_map.segments[0].start_bpm) / 60.0)
         for seg in tempo_map.segments:
-            m = (times >= seg.start_sec) & (times < seg.end_sec)
-            if not np.any(m):
+            i0 = max(i_zero, int(math.ceil((seg.start_sec + lead_f) * sr_f - 1e-9)))
+            if math.isfinite(seg.end_sec):
+                i1 = min(num_samples, int(math.ceil((seg.end_sec + lead_f) * sr_f - 1e-9)))
+            else:
+                i1 = num_samples
+            if i1 <= i0:
                 continue
-            dt = times[m] - seg.start_sec
+            dt = times[i0:i1] - seg.start_sec
             span_b = seg.end_beat - seg.start_beat
             if not math.isfinite(span_b) or span_b <= 1e-9 or abs(seg.end_bpm - seg.start_bpm) <= 1e-6:
-                beats[m] = seg.start_beat + dt * (seg.start_bpm / 60.0)
+                beats[i0:i1] = seg.start_beat + dt * (seg.start_bpm / 60.0)
             else:
                 slope = (seg.end_bpm - seg.start_bpm) / span_b
-                beats[m] = seg.start_beat + (seg.start_bpm * np.exp(dt * slope / 60.0) - seg.start_bpm) / slope
+                beats[i0:i1] = seg.start_beat + (seg.start_bpm * np.exp(dt * slope / 60.0) - seg.start_bpm) / slope
     else:
         beats = times * (float(bpm) / 60.0)
 

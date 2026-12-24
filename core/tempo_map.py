@@ -188,3 +188,53 @@ class TempoMap:
             return t * (self.segments[0].start_bpm / 60.0)
         idx = max(0, bisect_right(self._seg_secs, t) - 1)
         return self.segments[idx].sec_to_beat_local(t)
+
+    def clip_local_signature(
+        self,
+        start_beat: float,
+        end_beat: float,
+        *,
+        ref_bpm: float | None = None,
+    ) -> tuple[tuple[float, float, float, float], ...] | None:
+        """Return a shift-invariant local tempo signature over `[start_beat, end_beat)`.
+
+        Returns `None` when the tempo over `[start_beat, end_beat)` is flat and matches `ref_bpm`
+        (allowing 0 ms reuse of an already-rendered constant-BPM take). Otherwise returns a
+        canonical tuple of relative `(rel_start_b, rel_end_b, start_bpm, end_bpm)` segments so
+        identical clips placed at different beats inside the same flat tempo region share one cache key.
+        """
+        s_b = float(start_beat)
+        e_b = max(s_b + 1e-4, float(end_beat))
+        if self.is_constant:
+            if ref_bpm is not None and abs(self.base_bpm - float(ref_bpm)) <= 1e-3:
+                return None
+            return ((0.0, round(e_b - s_b, 4), round(self.base_bpm, 4), round(self.base_bpm, 4)),)
+
+        rel: list[tuple[float, float, float, float]] = []
+        if s_b < 0.0:
+            b0 = self.segments[0].start_bpm
+            a_end = min(0.0, e_b)
+            rel.append((0.0, round(a_end - s_b, 4), round(b0, 4), round(b0, 4)))
+        for seg in self.segments:
+            if seg.end_beat <= s_b + 1e-6 or seg.start_beat >= e_b - 1e-6:
+                continue
+            a = max(s_b, seg.start_beat)
+            b = min(e_b, seg.end_beat)
+            if b <= a + 1e-6:
+                continue
+            ba = seg.bpm_at(a)
+            bb = seg.bpm_at(b)
+            rel.append((round(a - s_b, 4), round(b - s_b, 4), round(ba, 4), round(bb, 4)))
+
+        if not rel:
+            b_fallback = self.bpm_at_beat(s_b)
+            rel = [(0.0, round(e_b - s_b, 4), round(b_fallback, 4), round(b_fallback, 4))]
+
+        if (
+            ref_bpm is not None
+            and len(rel) == 1
+            and abs(rel[0][2] - float(ref_bpm)) <= 1e-3
+            and abs(rel[0][3] - float(ref_bpm)) <= 1e-3
+        ):
+            return None
+        return tuple(rel)

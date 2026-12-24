@@ -6,9 +6,12 @@ a persistent warm Node.js V8 WebAssembly worker (`engine/wasm_worker.mjs`).
 """
 from __future__ import annotations
 
+import atexit
 import json
 import math
+import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import tempfile
@@ -129,6 +132,93 @@ def apply_shells_to_gesture_stream(
     )
 
 
+class _WasmSynthWorkerClient:
+    """One persistent Node.js V8 worker process for `WasmSynthEngine` (`BUG-068`)."""
+
+    def __init__(self, node_executable: str, worker_script: Path) -> None:
+        self._node = node_executable
+        self._script = worker_script
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+
+    def run_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._proc = subprocess.Popen(
+                    [self._node, str(self._script), "--serve"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+            assert self._proc.stdin is not None and self._proc.stdout is not None
+            self._proc.stdin.write(json.dumps(job) + "\n")
+            self._proc.stdin.flush()
+            line = self._proc.stdout.readline()
+            if not line:
+                err = self._proc.stderr.read() if self._proc.stderr is not None else ""
+                self.close()
+                raise RuntimeError(f"WASM worker exited unexpectedly: {err.strip()}")
+            res = json.loads(line)
+            if not res.get("ok"):
+                raise RuntimeError(f"WASM synthesis failed: {res.get('error', 'unknown error')}")
+            return res
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                proc.stdin.flush()
+                proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+class _WasmSynthWorkerPool:
+    """Multi-process pool of persistent warm Node.js V8 synth workers (`BUG-068`)."""
+
+    def __init__(self, node_executable: str, worker_script: Path, max_workers: int | None = None) -> None:
+        self._node = node_executable
+        self._script = worker_script
+        n_cpu = os.cpu_count() or 4
+        self._max_workers = max(2, min(8, int(max_workers or n_cpu)))
+        self._idle: queue.LifoQueue[_WasmSynthWorkerClient] = queue.LifoQueue()
+        self._all: list[_WasmSynthWorkerClient] = []
+        self._create_lock = threading.Lock()
+        self._sem = threading.Semaphore(self._max_workers)
+
+    def run_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        self._sem.acquire()
+        worker: _WasmSynthWorkerClient | None = None
+        try:
+            try:
+                worker = self._idle.get_nowait()
+            except queue.Empty:
+                with self._create_lock:
+                    worker = _WasmSynthWorkerClient(self._node, self._script)
+                    self._all.append(worker)
+            return worker.run_job(job)
+        finally:
+            if worker is not None:
+                self._idle.put(worker)
+            self._sem.release()
+
+    def close(self) -> None:
+        with self._create_lock:
+            workers = list(self._all)
+            self._all.clear()
+        for w in workers:
+            w.close()
+
+
 class WasmSynthEngine:
     """Pluggable `AudioEngine` executing sandboxed `.wasm` synth cartridges (`engine_id = 'wasm_synth'`)."""
 
@@ -143,6 +233,7 @@ class WasmSynthEngine:
         gesture_controller: GestureController | None = None,
         executor: WasmExecutorFn | None = None,
         persistent: bool = True,
+        max_workers: int | None = None,
     ) -> None:
         self.node_executable = str(node_executable) if node_executable else (shutil.which("node") or "node")
         self.worker_script = (
@@ -154,9 +245,17 @@ class WasmSynthEngine:
         self._gesture_ctrl = gesture_controller
         self._executor = executor
         self._persistent = persistent
+        self._pool: _WasmSynthWorkerPool | None = (
+            _WasmSynthWorkerPool(self.node_executable, self.worker_script, max_workers=max_workers)
+            if persistent
+            else None
+        )
         self._proc: subprocess.Popen[str] | None = None
 
     def close(self) -> None:
+        pool = self._pool
+        if pool is not None:
+            pool.close()
         proc = self._proc
         self._proc = None
         if proc is None:
@@ -179,27 +278,9 @@ class WasmSynthEngine:
             pass
 
     def _run_persistent_job(self, job: dict[str, Any]) -> dict[str, Any]:
-        if self._proc is None or self._proc.poll() is not None:
-            self._proc = subprocess.Popen(
-                [self.node_executable, str(self.worker_script), "--serve"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
-        assert self._proc.stdin is not None and self._proc.stdout is not None
-        self._proc.stdin.write(json.dumps(job) + "\n")
-        self._proc.stdin.flush()
-        line = self._proc.stdout.readline()
-        if not line:
-            err = self._proc.stderr.read() if self._proc.stderr is not None else ""
-            self.close()
-            raise RuntimeError(f"WASM worker exited unexpectedly: {err.strip()}")
-        res = json.loads(line)
-        if not res.get("ok"):
-            raise RuntimeError(f"WASM synthesis failed: {res.get('error', 'unknown error')}")
-        return res
+        if self._pool is None:
+            self._pool = _WasmSynthWorkerPool(self.node_executable, self.worker_script)
+        return self._pool.run_job(job)
 
     def _run_single_shot_job(self, job: dict[str, Any], tmp_dir: Path) -> dict[str, Any]:
         job_path = tmp_dir / "wasm_job.json"
@@ -383,9 +464,12 @@ class WasmSynthEngine:
         gesture_model = "none"
         gesture_style = str(p.get("gesture_style") or cart.default_gesture_style)
 
-        with tempfile.TemporaryDirectory(prefix="ss_wasm_") as tmp:
+        ipc_root = "/dev/shm" if (self._executor is None and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)) else None
+        use_raw_pcm = self._executor is None
+        with tempfile.TemporaryDirectory(prefix="ss_wasm_", dir=ipc_root) as tmp:
             tmp_dir = Path(tmp)
             out_wav = tmp_dir / "render.wav"
+            out_pcm = tmp_dir / "render.f32"
 
             job: dict[str, Any] = {
                 "wasm_path": str(cart.wasm_path),
@@ -399,6 +483,8 @@ class WasmSynthEngine:
                 "total_frames": total_frames,
                 "mode": cart.polyphony_mode,
             }
+            if use_raw_pcm:
+                job["output_pcm_path"] = str(out_pcm)
 
             if cart.polyphony_mode == "voice_bank":
                 init_slots, slot_changes = schedule_voice_bank_events(
@@ -442,16 +528,22 @@ class WasmSynthEngine:
                 np.ascontiguousarray(slot_frames, dtype="<f8").tofile(slots_bin)
                 job["slot_frames_path"] = str(slots_bin)
 
-            with _WASM_RENDER_LOCK:
-                if self._executor is not None:
+            if self._executor is not None:
+                with _WASM_RENDER_LOCK:
                     worker_res = self._executor(job)
-                elif self._persistent:
-                    worker_res = self._run_persistent_job(job)
-                else:
-                    worker_res = self._run_single_shot_job(job, tmp_dir)
+            elif self._persistent:
+                worker_res = self._run_persistent_job(job)
+            else:
+                worker_res = self._run_single_shot_job(job, tmp_dir)
 
-            audio, native_sr = read_audio_file(out_wav)
-            audio = ensure_stereo_f32(audio)
+            if use_raw_pcm and out_pcm.is_file():
+                raw_f32 = np.fromfile(out_pcm, dtype=np.float32)
+                n_fr = len(raw_f32) // 2
+                audio = raw_f32[: n_fr * 2].reshape(n_fr, 2).copy()
+                native_sr = int(cart.sample_rate)
+            else:
+                audio, native_sr = read_audio_file(out_wav)
+                audio = ensure_stereo_f32(audio)
             if native_sr != int(request.sample_rate):
                 audio = resample_linear(audio, native_sr, int(request.sample_rate))
 
