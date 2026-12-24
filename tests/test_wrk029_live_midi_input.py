@@ -261,15 +261,20 @@ def test_bug061_desktop_mode_midi_and_mic_use_audio_position_sec(tmp_path: Path)
         r_p = studio.run_command('phrase.create name="Live Desktop MIDI" bars=4')
         assert r_p.ok
         pid = str(r_p.data["node"]["id"])
+        studio._focus_node(pid, open_editor=True)
         assert studio.run_command(f"midi.rec_start {pid} quantize=0.25 mode=overdub").ok
 
-        # Advance audio engine 0.5 s (= 1.0 beat at 120 BPM) -> press C4 -> advance 0.5 s (= 2.0 beat) -> release C4
+        # Advance audio engine 0.5 s (= 1.0 beat at 120 BPM) -> press C4 -> render Piano Roll frame (`BUG-063`) -> advance 0.5 s -> release C4 -> render frame
         studio.audio.fill(24000)
         assert abs(studio._current_midi_beat() - 1.0) < 0.05
         assert studio.run_command("midi.note_on 60 vel=100").ok
+        msgs_held = studio.notebook.build_update_messages()
+        assert len(msgs_held) > 0
         studio.audio.fill(24000)
         assert abs(studio._current_midi_beat() - 2.0) < 0.05
         assert studio.run_command("midi.note_off 60").ok
+        msgs_done = studio.notebook.build_update_messages()
+        assert len(msgs_done) > 0
 
         r_stop = studio.run_command("midi.rec_stop")
         assert r_stop.ok and r_stop.data["recorded_count"] == 1

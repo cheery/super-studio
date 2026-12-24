@@ -1,0 +1,221 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_marimba_v1",
+  "name": "Gestate Modal Bar (Marimba / Xylophone / Glockenspiel)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 2.2,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "c22e8e79d39d8c716f139b284350c062f8729eb04028f908e4933b5f6a149f5e",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 189896,
+    "slot_count": 36,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 5,
+      "id": "material",
+      "label": "Material",
+      "default": 0.12,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "mallet_hard",
+      "label": "Mallet Hard",
+      "default": 0.45,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "decay_knob",
+      "label": "Decay Knob",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "room_mix",
+      "label": "Room Mix",
+      "default": 0.24,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "poly": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          8,
+          9,
+          10,
+          11
+        ],
+        [
+          12,
+          13,
+          14,
+          15
+        ],
+        [
+          16,
+          17,
+          18,
+          19
+        ],
+        [
+          20,
+          21,
+          22,
+          23
+        ],
+        [
+          24,
+          25,
+          26,
+          27
+        ],
+        [
+          28,
+          29,
+          30,
+          31
+        ],
+        [
+          32,
+          33,
+          34,
+          35
+        ]
+      ]
+    }
+  },
+  "presets": [
+    {
+      "id": "warm_marimba",
+      "label": "Warm Wood Marimba",
+      "knobs": {
+        "material": 0.1,
+        "mallet_hard": 0.38,
+        "decay_knob": 0.52,
+        "room_mix": 0.24
+      },
+      "description": "Rosewood bars with soft yarn mallet"
+    },
+    {
+      "id": "bright_xylo",
+      "label": "Bright Xylophone",
+      "knobs": {
+        "material": 0.38,
+        "mallet_hard": 0.82,
+        "decay_knob": 0.3,
+        "room_mix": 0.2
+      },
+      "description": "Crisp hard-mallet xylophone"
+    },
+    {
+      "id": "crystal_glock",
+      "label": "Crystal Glockenspiel",
+      "knobs": {
+        "material": 0.92,
+        "mallet_hard": 0.88,
+        "decay_knob": 0.78,
+        "room_mix": 0.35
+      },
+      "description": "Sparkling steel glockenspiel"
+    },
+    {
+      "id": "muted_balafon",
+      "label": "Muted Balafon",
+      "knobs": {
+        "material": 0.22,
+        "mallet_hard": 0.6,
+        "decay_knob": 0.22,
+        "room_mix": 0.12
+      },
+      "description": "Dry percussive wooden pulse"
+    }
+  ],
+  "family": "bells",
+  "tags": [
+    "marimba",
+    "wood",
+    "mallet",
+    "warm",
+    "percussion",
+    "rosewood",
+    "melodic"
+  ],
+  "description": "Warm physical rosewood marimba bars with resonant tubular decay"
+}

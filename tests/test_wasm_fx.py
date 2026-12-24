@@ -347,3 +347,100 @@ def test_gestate_tape_memory_5s_and_chalk_bow_cartridges(tmp_path: Path) -> None
     assert cb_m["wasm_nonfinite_samples"] == 0
     assert float(np.max(np.abs(cb_out))) <= 0.96
     assert float(np.max(np.abs(cb_out[:sr] - st))) > 0.08
+
+
+def test_bug062_tape_loop_never_cuts_off_when_extending_track_bars(tmp_path: Path) -> None:
+    """BUG-062 regression: Tape Loop / Tape Memory 5s keeps looping across full extended Track bars
+    in BOTH live playback (`_sync_audio_for_track` + `_live_fx_cache`) and offline mix bounce."""
+    from engine.wasm_fx import process_wasm_fx_chain
+
+    sr = 48000
+    # 1. Direct WASM FX check: 1 s burst inside a 60 s buffer must NEVER be chopped at 49 s!
+    long_buf = np.zeros((60 * sr, 2), dtype=np.float32)
+    t = np.arange(sr, dtype=np.float32) / float(sr)
+    burst = (0.45 * np.sin(2.0 * np.pi * 220.0 * t) * np.exp(-3.0 * t)).astype(np.float32)
+    long_buf[:sr, 0] = burst
+    long_buf[:sr, 1] = burst
+    out_60, _, _ = process_wasm_fx_chain(long_buf, sr, [("gestate_tape_memory_v1", {})], extend_tail=False)
+    assert float(np.max(np.abs(out_60[54 * sr : 58 * sr]))) > 0.02
+
+    # 2. Live Track playback + Track `+b` bar expansion + Offline bounce parity!
+    from engine.audio_io import read_audio_file
+    from ui.gesso_app import GessoStudioApp
+
+    app = GessoStudioApp(tmp_path / "proj_bug062", enable_audio=True, start_audio_device=False)
+    try:
+        p_id = str(app.run_command('phrase.create name="Ping" bars=2', toast=False).data["node"]["id"])
+        assert app.run_command(f"note.add {p_id} pitch=60 beat=0 dur=1.5 vel=110", toast=False).ok
+        v_id = str(app.run_command('voice.create name="Bell" role=instrument engine=guide_synth', toast=False).data["node"]["id"])
+        tk_id = str(app.run_command(f"render.run {p_id} {v_id} seed=1", toast=False).data["node"]["id"])
+
+        # Attach Tape Memory 5s to the `piano` Mixer channel's FX chain
+        fx_id = str(app.controller.graph.get("ch_piano").payload.get("fx_chain_node_id") or "")
+        if not fx_id:
+            fx_id = str(app.run_command('fx.create name="Piano Tape"', toast=False).data["node"]["id"])
+            ch_p = app.controller.graph.get("ch_piano").payload_copy()
+            ch_p["fx_chain_node_id"] = fx_id
+            app.controller.update_node("ch_piano", {"payload": ch_p})
+        assert app.run_command(f"fx.add_module {fx_id} type=wasm_fx cartridge=gestate_tape_memory_v1", toast=False).ok
+
+        # Create a short 4-bar Track (`8 s` at 120 BPM) with the 2-bar clip at beat 0 on `piano`
+        tr_id = str(app.run_command("track.create name=LoopTest bars=4", toast=False).data["node"]["id"])
+        ln_id = app.controller.graph.get(tr_id).payload["lanes"][0]["lane_id"]
+        assert app.run_command(f"track.add_clip {tr_id} {tk_id} lane={ln_id} beat=0 channel=piano", toast=False).ok
+        assert app.run_command(f"view.focus {tr_id} open_editor=true", toast=False).ok
+
+        # Warm live audio & `_live_fx_cache` at 4 bars (`8 s`)
+        assert app._sync_audio_for_track()
+        short_len = max(len(v) for v in app._live_fx_cache.values())
+
+        # Extend Track to 24 bars (`48 s`) so Tape Memory 5s can loop much longer!
+        assert app.run_command(f"track.set_bars {tr_id} 24", toast=False).ok
+        assert app._sync_audio_for_track()
+        long_len = max(len(v) for v in app._live_fx_cache.values())
+        assert long_len >= 48 * sr > short_len
+        # Pull real live audio at t = 35..44 s directly from LiveAudioEngine (far past old 13 s cutoff!)
+        app.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
+        app.audio.playing = True
+        app.audio.advancing = True
+        app.audio.seek(35 * sr)
+        live_chunks = [app.audio.fill(4096) for _ in range(int((9 * sr) // 4096))]
+        live_late = np.concatenate(live_chunks, axis=0)
+        assert float(np.max(np.abs(live_late))) > 0.02
+
+        # Offline bounce (`track.render` with Master Mixer) must match live playback!
+        b_res = app.run_command(f"track.render {tr_id} mixer=mix_master seed=1", toast=False)
+        assert b_res.ok, b_res.error
+        mix_node = app.controller.graph.get(str(b_res.data["node"]["id"]))
+        off_pcm, off_sr = read_audio_file(app.controller.blob_store.path_for(str(mix_node.payload["audio_sha256"])))
+        assert len(off_pcm) >= 48 * off_sr
+        assert float(np.max(np.abs(off_pcm[35 * off_sr : 44 * off_sr]))) > 0.02
+    finally:
+        app.close()
+
+
+def test_bug065_wasm_fx_supports_full_length_songs_over_three_minutes() -> None:
+    """BUG-065 regression: full-length (> 3 min / > 8,640,000 frames) mixer/send buses through WASM FX must not trip the old 3-minute per-clip cap."""
+    from engine.wasm_fx import process_wasm_fx_chain
+
+    sr = 48000
+    # 184 s stereo buffer (> 180 s = 8,640,000 old cap!) with active bursts at start and end so active-span is > 183 s
+    n_frames = 184 * sr
+    buf = np.zeros((n_frames, 2), dtype=np.float32)
+    t = np.arange(sr // 4, dtype=np.float32) / float(sr)
+    ping = (0.35 * np.sin(2.0 * np.pi * 440.0 * t) * np.exp(-8.0 * t)).astype(np.float32)
+    buf[: len(ping), 0] = ping
+    buf[: len(ping), 1] = ping
+    buf[-len(ping) :, 0] = ping
+    buf[-len(ping) :, 1] = ping
+
+    out, tail_s, m = process_wasm_fx_chain(
+        buf,
+        sr,
+        [("gestate_shimmer_reverb_v1", {"wet": 0.6, "decay": 0.5, "shimmer": 0.2, "tone": 0.5})],
+        extend_tail=True,
+    )
+    assert tail_s > 0.0
+    assert len(out) > 186 * sr
+    assert m["wasm_nonfinite_samples"] == 0
+    assert float(np.max(np.abs(out[-sr * 4 : -sr]))) > 1e-4

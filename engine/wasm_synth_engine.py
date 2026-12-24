@@ -7,6 +7,7 @@ a persistent warm Node.js V8 WebAssembly worker (`engine/wasm_worker.mjs`).
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -284,29 +285,52 @@ class WasmSynthEngine:
             )
 
     def render(self, request: RenderRequest) -> RenderResult:
-        cart: WasmCartridge = resolve_cartridge(request.model_ref, search_roots=self.search_roots)
+        p = dict(request.params or {})
+        want_sha = str(p.get("wasm_sha256") or "").strip() or None
+        cart: WasmCartridge = resolve_cartridge(
+            request.model_ref,
+            search_roots=self.search_roots,
+            expected_sha256=want_sha,
+        )
         guide_notes, core_dur = phrase_notes_to_guide_notes(
             request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
         )
-        p = dict(request.params or {})
+        sec_per_beat_req = 60.0 / max(1.0, float(request.bpm))
+        tm = p.get("tempo_map")
+        use_tm = tm is not None and not getattr(tm, "is_constant", True)
+        tm_off_b = float(p.get("tempo_map_offset_beat", 0.0)) if use_tm else 0.0
+        tm_t0 = float(tm.beat_to_sec(tm_off_b)) if use_tm else 0.0
+        if use_tm:
+            phrase_beats = max(0.25, float(request.length_bars) * float(request.beats_per_bar))
+            core_dur = max(0.25, float(tm.beat_to_sec(tm_off_b + phrase_beats)) - tm_t0)
         tail_sec = max(0.0, float(p.get("tail_sec", cart.default_tail_sec)))
         total_dur = max(0.25, float(core_dur) + tail_sec)
         block_frames = int(p.get("block_frames", 64))
         total_frames = max(1, int(round(total_dur * cart.sample_rate)))
 
-        sec_per_beat_req = 60.0 / max(1.0, float(request.bpm))
         score_notes: list[ScoreNote] = []
+        shell_notes: list[Any] = []
         for n in guide_notes:
             shells = tuple(n.shells or ())
-            raw_dur = max(0.02, float(n.end_sec) - float(n.start_sec))
+            if use_tm:
+                b_s = float(n.start_sec) / sec_per_beat_req
+                b_e = float(n.end_sec) / sec_per_beat_req
+                n_start_s = max(0.0, float(tm.beat_to_sec(tm_off_b + b_s)) - tm_t0)
+                n_end_s = max(n_start_s + 0.02, float(tm.beat_to_sec(tm_off_b + b_e)) - tm_t0)
+            else:
+                n_start_s = float(n.start_sec)
+                n_end_s = float(n.end_sec)
+            raw_dur = max(0.02, n_end_s - n_start_s)
             eff_dur = effective_note_duration(shells, raw_dur, sec_per_beat=sec_per_beat_req) if (shells and cart.polyphony_mode == "voice_bank") else raw_dur
             vel = float(n.velocity)
             if shells and cart.polyphony_mode == "voice_bank":
                 _p, a_m, _b, _o = evaluate_note_shells(shells, 0.01, raw_dur, sec_per_beat=sec_per_beat_req)
                 vel = max(0.05, min(1.0, vel * a_m))
             score_notes.append(
-                ScoreNote(start_sec=n.start_sec, end_sec=n.start_sec + eff_dur, pitch=int(n.pitch), velocity=vel)
+                ScoreNote(start_sec=n_start_s, end_sec=n_start_s + eff_dur, pitch=int(n.pitch), velocity=vel)
             )
+            if shells:
+                shell_notes.append(type("_ShNote", (), {"start_sec": n_start_s, "end_sec": n_end_s, "pitch": int(n.pitch), "shells": shells})())
 
         raw_knobs = p.get("knobs") if isinstance(p.get("knobs"), Mapping) else {}
         knob_overrides: dict[str, float] = {}
@@ -317,6 +341,42 @@ class WasmSynthEngine:
                 knob_overrides[kdef.id] = kdef.clamp_value(p[kdef.id])
             else:
                 knob_overrides[kdef.id] = float(kdef.default)
+
+        # Evaluate optional continuous per-block knob automation curves (`SPEC-055` / `WRK-062`)
+        n_blocks_tot = max(1, int(math.ceil(total_frames / float(block_frames))))
+        knob_block_curves: dict[str, np.ndarray] = {}
+        raw_kc = p.get("knob_curves")
+        if isinstance(raw_kc, Mapping) and raw_kc:
+            from .mixer_dsp import evaluate_automation_samples
+
+            k_by_id = {kd.id: kd for kd in cart.knobs}
+            block_sr_eff = float(cart.sample_rate) / float(block_frames)
+            for kid, segs_or_pts in raw_kc.items():
+                kdef = k_by_id.get(str(kid))
+                if kdef is None or not segs_or_pts:
+                    continue
+                if isinstance(segs_or_pts, list) and segs_or_pts and isinstance(segs_or_pts[0], Mapping):
+                    # Direct `curve.points` list spanning the phrase
+                    max_b = max(
+                        float(request.length_bars) * float(request.beats_per_bar),
+                        max(float(pt.get("beat", 0.0)) for pt in segs_or_pts),
+                    )
+                    segs = [(0.0, max(0.25, max_b), segs_or_pts)]
+                else:
+                    segs = list(segs_or_pts)
+                if use_tm and abs(tm_off_b) > 1e-9:
+                    segs = [(float(s0) + tm_off_b, float(sd), spts) for s0, sd, spts in segs]
+                # Evaluate at block rate (fast: ~750 samples/sec instead of 48,000!)
+                arr_b = evaluate_automation_samples(
+                    segs,
+                    num_samples=n_blocks_tot,
+                    sample_rate=max(1, int(round(block_sr_eff))),
+                    bpm=float(request.bpm),
+                    lead_in_sec=-tm_t0 if use_tm else 0.0,
+                    default_value=float(knob_overrides.get(kdef.id, kdef.default)),
+                    tempo_map=tm if use_tm else None,
+                )
+                knob_block_curves[kdef.id] = np.clip(arr_b, float(kdef.min_val), float(kdef.max_val))
 
         warnings: list[str] = []
         missing_optional: list[str] = []
@@ -342,7 +402,11 @@ class WasmSynthEngine:
 
             if cart.polyphony_mode == "voice_bank":
                 init_slots, slot_changes = schedule_voice_bank_events(
-                    cart, score_notes, knobs=knob_overrides, block_frames=block_frames
+                    cart,
+                    score_notes,
+                    knobs=knob_overrides,
+                    knob_curves=knob_block_curves or None,
+                    block_frames=block_frames,
                 )
                 job["init_slots"] = init_slots
                 job["slot_changes"] = slot_changes
@@ -361,13 +425,14 @@ class WasmSynthEngine:
                     use_physics_fallback=use_phys,
                     device=device,
                 )
-                stream = apply_shells_to_gesture_stream(stream, guide_notes, bpm=float(request.bpm))
+                stream = apply_shells_to_gesture_stream(stream, shell_notes if use_tm else guide_notes, bpm=float(request.bpm))
                 gesture_model = stream.source_model
                 extra_ch = p.get("extra_gesture_channels") if isinstance(p.get("extra_gesture_channels"), Mapping) else None
                 slot_frames, missing_optional = bind_gesture_slots(
                     cart,
                     stream,
                     knobs=knob_overrides,
+                    knob_curves=knob_block_curves or None,
                     bpm=float(request.bpm),
                     duration_sec=total_dur,
                     block_frames=block_frames,

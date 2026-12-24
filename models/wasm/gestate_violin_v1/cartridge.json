@@ -1,0 +1,154 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_violin_v1",
+  "name": "Gestate Concert Violin (Gesture)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "bowed_strings",
+  "default_tail_sec": 1.5,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "3e106dec15b562789aa9d2c0dc6be3507b843e61376a30ccc5b59555c39e0148",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 185144,
+    "slot_count": 9,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [
+    {
+      "source": "derived.f0_hz",
+      "default": 440.0,
+      "min": 20.0,
+      "max": 8000.0,
+      "slot": 2
+    },
+    {
+      "source": "gesture.amplitude",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 5
+    },
+    {
+      "source": "gesture.brightness",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 1
+    },
+    {
+      "source": "gesture.noisiness",
+      "default": 0.12,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 7
+    },
+    {
+      "source": "gesture.onset_impulse",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 8
+    },
+    {
+      "source": "gesture.voicing",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 6
+    },
+    {
+      "source": "gesture.bow_position",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "optional": true,
+      "slot": 4
+    }
+  ],
+  "knobs": [
+    {
+      "slot": 3,
+      "id": "body_warmth",
+      "label": "Body Warmth",
+      "default": 0.65,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "reverb_mix",
+      "label": "Reverb Mix",
+      "default": 0.24,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "monophonic",
+    "banks": {}
+  },
+  "presets": [
+    {
+      "id": "chamber_solo",
+      "label": "Chamber Solo",
+      "knobs": {
+        "body_warmth": 0.65,
+        "reverb_mix": 0.24
+      },
+      "description": "Balanced expressive solo violin"
+    },
+    {
+      "id": "dark_gothic",
+      "label": "Dark Gothic",
+      "knobs": {
+        "body_warmth": 0.9,
+        "reverb_mix": 0.48
+      },
+      "description": "Rich woody tone in stone hall"
+    },
+    {
+      "id": "bright_fiddle",
+      "label": "Bright Fiddle",
+      "knobs": {
+        "body_warmth": 0.28,
+        "reverb_mix": 0.1
+      },
+      "description": "Close dry folk fiddle bite"
+    }
+  ],
+  "family": "strings",
+  "tags": [
+    "violin",
+    "bow",
+    "strings",
+    "solo",
+    "orchestral",
+    "acoustic",
+    "melody"
+  ],
+  "description": "Physical bowed violin body formants with rosin texture & vibrato"
+}

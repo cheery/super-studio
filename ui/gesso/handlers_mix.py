@@ -416,6 +416,44 @@ class GessoMixHandlersMixin:
         for _st in VALID_NOTE_SHELL_TYPES:
             nb.on_click(f"btn_shell_{_st}")(_make_shell_toggle(_st))
 
+        def _make_phr_auto_open(slot_i: int) -> Any:
+            def _h(ctx: Any) -> None:
+                phr = self._active_phrase()
+                if phr is None:
+                    return
+                autos = list(phr.payload.get("automations") or ())
+                if 0 <= slot_i < len(autos):
+                    cid = str(autos[slot_i].get("curve_node_id") or "")
+                    if cid and cid in self.controller.graph:
+                        self.run_command(format_command("view.focus", cid, open_editor=True), ctx=ctx)
+            return _h
+
+        for _ai in range(3):
+            nb.on_click(f"btn_phr_auto_{_ai}")(_make_phr_auto_open(_ai))
+
+        @nb.on_click("btn_phr_auto_add")
+        def _on_phr_auto_add(ctx: Any) -> None:
+            phr = self._active_phrase()
+            wv_pair = self._active_wasm_voice()
+            if phr is None or not phr.is_editable or wv_pair is None:
+                return
+            _wv, cart = wv_pair
+            if not cart.knobs:
+                return
+            pref = ("cutoff", "shimmer", "tear", "brightness", "drive_knob", "morph", "vibrato", "resonance")
+            existing_params = {str(a.get("param") or "").lower() for a in (phr.payload.get("automations") or ())}
+            chosen = next((kd for p in pref for kd in cart.knobs if kd.id == p and f"knob.{kd.id}" not in existing_params), None)
+            if chosen is None:
+                chosen = next((kd for kd in cart.knobs if f"knob.{kd.id}" not in existing_params), cart.knobs[0])
+            res = self.run_command(
+                format_command("phrase.add_auto", phr.id, param=f"knob.{chosen.id}", **{"from": round(chosen.min_val + 0.15 * (chosen.max_val - chosen.min_val), 3), "to": round(chosen.min_val + 0.85 * (chosen.max_val - chosen.min_val), 3)}),
+                ctx=ctx,
+            )
+            if res.ok and isinstance(res.data.get("curve"), dict):
+                cid = str(res.data["curve"].get("id") or "")
+                if cid:
+                    self.run_command(format_command("view.focus", cid, open_editor=True), ctx=ctx, toast=False)
+
         @nb.on_click("btn_shell_clear")
         def _on_shell_clear(ctx: Any) -> None:
             phrase = self._active_phrase()
@@ -902,6 +940,7 @@ class GessoMixHandlersMixin:
 
         @nb.on_change("chk_show_hidden")
         def _on_toggle_hidden(ctx: Any) -> None:
+            self._lineage_relayout_pending = True
             self.run_command(format_command("view.toggle_hidden", bool(ctx.value("chk_show_hidden"))), ctx=ctx, toast=False)
 
         @nb.on_click("btn_refresh_stale")

@@ -216,5 +216,17 @@
         "reverb_mix": 0.0
       }
     }
-  ]
+  ],
+  "family": "keys",
+  "tags": [
+    "rhodes",
+    "epiano",
+    "electric",
+    "keys",
+    "warm",
+    "vintage",
+    "tine",
+    "ballad"
+  ],
+  "description": "Warm vintage Rhodes & suitcase tine electric piano with tremolo"
 }

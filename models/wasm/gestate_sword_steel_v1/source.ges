@@ -1,0 +1,218 @@
+# @id: gestate_sword_steel_v1
+# @name: Gestate Sword Clash & Singing Steel (6-Voice Stereo)
+# @style: keyboard_synth
+# @tail_sec: 2.2
+# Physical-modeling forged high-carbon steel sword clashes, blade scrapes ("shing!") & singing steel:
+#   - High-velocity steel-on-steel collision spark + crossguard impact thud + 3-tap asymmetric edge-skid chatter
+#   - Sweeping high-Q metallic friction exciter ("shing!" scabbard draw & blade-on-blade slide)
+#   - Dense 8+8 opposing Euler-Bernoulli / torsional steel blade modal banks (Blade A L + Blade B R)
+#     producing authentic razor-sharp forged steel shimmer (never glockenspiel bells!)
+#   - Low `clash` + high `ring` reveals a melodic Singing Steel harmonic core for musical phrases
+
+Key := Key Int Int
+
+voices hit 6 swordVoice : Sig Stereo
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+clashChan : Chan Float
+clashChan = chan
+clash : Sig Float
+clash = 0.78 ::: mkSig (wait clashChan)
+
+scrapeChan : Chan Float
+scrapeChan = chan
+scrape : Sig Float
+scrape = 0.54 ::: mkSig (wait scrapeChan)
+
+alloyChan : Chan Float
+alloyChan = chan
+alloy : Sig Float
+alloy = 0.58 ::: mkSig (wait alloyChan)
+
+ringChan : Chan Float
+ringChan = chan
+ring : Sig Float
+ring = 0.52 ::: mkSig (wait ringChan)
+
+hallChan : Chan Float
+hallChan = chan
+hall : Sig Float
+hall = 0.24 ::: mkSig (wait hallChan)
+
+# ── Helpers ──────────────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+keyOf : Key -> Int
+keyOf q = case q of
+    Key k v -> k
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.08 1.0 (toFloat v / 127.0)
+
+# Musical pitch reference (for melodic singing steel & broadsword-vs-rapier pitch tilt)
+noteHz : Int -> Float
+noteHz k = clamp 90.0 2400.0 (440.0 * pow 2.0 ((toFloat k - 69.0) / 12.0))
+
+# Steel clash modal base frequency: stays squarely in real steel blade band (~900..3200 Hz)
+bladeHz : Int -> Float
+bladeHz k = clamp 650.0 3400.0 (1380.0 * pow 2.0 ((toFloat k - 60.0) / 22.0))
+
+cl : Sig Float
+cl = map unit clash
+
+sc : Sig Float
+sc = map unit scrape
+
+al : Sig Float
+al = map unit alloy
+
+rg : Sig Float
+rg = map unit ring
+
+hl : Sig Float
+hl = map unit hall
+
+# Alloy shifts blade thickness: 0.68x heavy broadsword/claymore -> 1.38x razor katana/rapier
+alloyMul : Sig Float
+alloyMul = 0.68 + 0.70 * al
+
+nL : Sig Float
+nL = white 101
+
+nR : Sig Float
+nR = white 202
+
+# ── 1. Steel-on-Steel Edge Collision + Crossguard Thud + Edge-Skid Chatter ──
+# Instant hardened-steel crack (1-4 ms) + steel crossguard mass thud (520-950 Hz)
+hiltThud : Sig Gate -> Sig Float
+hiltThud g = cl * (0.42 * bandpassSvf (540.0 + 360.0 * al) 0.24 nL * perc 125.0 g
+                 + 0.28 * sine (420.0 + 320.0 * al * perc 160.0 g) * perc 110.0 g)
+
+sparkCoreL : Sig Gate -> Sig Float
+sparkCoreL g = (0.35 + 0.85 * cl) * (0.85 * highpassSvf 3200.0 0.20 nL * perc 290.0 g
+               + 0.62 * bandpassSvf (4600.0 + 3400.0 * al) 0.14 nL * perc 130.0 g
+               + 0.40 * bandpassSvf (8200.0 + 3200.0 * al) 0.16 nL * perc 180.0 g)
+
+sparkCoreR : Sig Gate -> Sig Float
+sparkCoreR g = (0.35 + 0.85 * cl) * (0.85 * highpassSvf 3450.0 0.20 nR * perc 280.0 g
+               + 0.62 * bandpassSvf (4950.0 + 3500.0 * al) 0.14 nR * perc 125.0 g
+               + 0.40 * bandpassSvf (8750.0 + 3100.0 * al) 0.16 nR * perc 175.0 g)
+
+# Asymmetric 3-tap blade-edge rebound skid (6.7 ms & 15.9 ms L vs 9.8 ms & 21.7 ms R)
+sparkL : Sig Gate -> Sig Float
+sparkL g = 0.68 * sparkCoreL g
+         + (0.24 + 0.30 * cl) * echo 0.0067 0.22 (sparkCoreL g)
+         + (0.14 + 0.20 * cl) * echo 0.0159 0.18 (sparkCoreL g)
+
+sparkR : Sig Gate -> Sig Float
+sparkR g = 0.68 * sparkCoreR g
+         + (0.24 + 0.30 * cl) * echo 0.0098 0.22 (sparkCoreR g)
+         + (0.14 + 0.20 * cl) * echo 0.0217 0.18 (sparkCoreR g)
+
+# ── 2. "SHING!" Blade Scrape / Scabbard Draw Sweeping Resonant Friction ───
+# Fast attack into lingering steel-on-steel slide sweep (peaks ~38 ms, sings ~280 ms)
+scrapeEnv : Sig Gate -> Sig Float
+scrapeEnv g = map (x => clamp 0.0 1.25 x) ((1.0 - perc 36.0 g) * perc 4.6 g * 2.35)
+
+scrapeFreqL : Sig Gate -> Sig Float
+scrapeFreqL g = map (x => clamp 1800.0 14500.0 x) ((2600.0 + 2100.0 * al) + (4600.0 + 2800.0 * al) * (1.0 - perc 5.6 g))
+
+scrapeFreqR : Sig Gate -> Sig Float
+scrapeFreqR g = map (x => clamp 1900.0 15000.0 x) ((2880.0 + 2250.0 * al) + (4900.0 + 2950.0 * al) * (1.0 - perc 5.2 g))
+
+scrapeL : Sig Gate -> Sig Float
+scrapeL g = sc * scrapeEnv g * (0.72 * bandpassSvf (scrapeFreqL g) 0.065 nL
+            + 0.56 * bandpassSvf (map (x => clamp 2000.0 16500.0 (x * 1.37)) (scrapeFreqL g)) 0.075 nL
+            + 0.42 * bandpassSvf (map (x => clamp 2200.0 17500.0 (x * 1.84)) (scrapeFreqL g)) 0.085 nL
+            + 0.30 * highpassSvf 5800.0 0.18 nL)
+
+scrapeR : Sig Gate -> Sig Float
+scrapeR g = sc * scrapeEnv g * (0.72 * bandpassSvf (scrapeFreqR g) 0.065 nR
+            + 0.56 * bandpassSvf (map (x => clamp 2000.0 16500.0 (x * 1.33)) (scrapeFreqR g)) 0.075 nR
+            + 0.42 * bandpassSvf (map (x => clamp 2200.0 17500.0 (x * 1.79)) (scrapeFreqR g)) 0.085 nR
+            + 0.30 * highpassSvf 6100.0 0.18 nR)
+
+# ── 3. Opposing High-Carbon Steel Blade Modal Banks (8 + 8 Modes) ────────
+# Tight realistic steel clash decay: 0.11 s crisp parry -> 1.35 s haunting singing steel!
+ringSec : Sig Float
+ringSec = 0.11 + 1.24 * rg * rg
+
+barExcL : Sig Gate -> Sig Float
+barExcL g = 0.72 * sparkL g + 0.68 * scrapeL g + 0.22 * highpassSvf 2200.0 0.24 nL * perc 140.0 g
+
+barExcR : Sig Gate -> Sig Float
+barExcR g = 0.72 * sparkR g + 0.68 * scrapeR g + 0.22 * highpassSvf 2350.0 0.24 nR * perc 140.0 g
+
+# Dense inharmonic steel-blade partial ratios (tight beating clusters = unmistakable steel ring, not bells!)
+bladeA : Sig Float -> Sig Float -> Sig Float
+bladeA f0 exc = 0.022 * resonate (map (x => clamp 500.0 16000.0 x) (f0 * 1.000)) (ringSec * 1.08) exc
+              + 0.026 * resonate (map (x => clamp 500.0 16500.0 x) (f0 * 1.183)) (ringSec * 1.00) exc
+              + 0.032 * resonate (map (x => clamp 500.0 17000.0 x) (f0 * 1.468)) (ringSec * 0.88) exc
+              + 0.034 * resonate (map (x => clamp 500.0 17500.0 x) (f0 * 1.894)) (ringSec * 0.74) exc
+              + 0.034 * resonate (map (x => clamp 500.0 18000.0 x) (f0 * 2.341)) (ringSec * 0.60) exc
+              + 0.030 * resonate (map (x => clamp 500.0 18400.0 x) (f0 * 2.915)) (ringSec * 0.46) exc
+              + (0.024 + 0.018 * al) * resonate (map (x => clamp 500.0 18800.0 x) (f0 * 3.682)) (ringSec * 0.34) exc
+              + (0.018 + 0.018 * al) * resonate (map (x => clamp 500.0 19000.0 x) (f0 * 4.718)) (ringSec * 0.22) exc
+
+bladeB : Sig Float -> Sig Float -> Sig Float
+bladeB f0 exc = 0.022 * resonate (map (x => clamp 500.0 16000.0 x) (f0 * 1.064)) (ringSec * 1.05) exc
+              + 0.026 * resonate (map (x => clamp 500.0 16500.0 x) (f0 * 1.271)) (ringSec * 0.96) exc
+              + 0.032 * resonate (map (x => clamp 500.0 17000.0 x) (f0 * 1.612)) (ringSec * 0.84) exc
+              + 0.034 * resonate (map (x => clamp 500.0 17500.0 x) (f0 * 2.084)) (ringSec * 0.70) exc
+              + 0.034 * resonate (map (x => clamp 500.0 18000.0 x) (f0 * 2.578)) (ringSec * 0.56) exc
+              + 0.030 * resonate (map (x => clamp 500.0 18400.0 x) (f0 * 3.245)) (ringSec * 0.42) exc
+              + (0.024 + 0.018 * al) * resonate (map (x => clamp 500.0 18800.0 x) (f0 * 4.104)) (ringSec * 0.30) exc
+              + (0.018 + 0.018 * al) * resonate (map (x => clamp 500.0 19000.0 x) (f0 * 5.182)) (ringSec * 0.20) exc
+
+# Melodic Singing Steel harmonic core — ONLY emerges when `clash` is lowered (for musical steel melodies!)
+singAmt : Sig Float
+singAmt = (1.0 - 0.88 * cl) * (0.20 + 0.38 * rg)
+
+singEnv : Sig Gate -> Sig Float
+singEnv g = (1.0 - rg) * perc 5.0 g + rg * perc 1.15 g
+
+singToneL : Sig Gate -> Sig Float -> Sig Float
+singToneL g nf = singAmt * singEnv g * (0.68 * sine (nf * 2.0) + 0.32 * sine (map (x => clamp 200.0 16000.0 (x * 5.512)) nf) * perc 3.8 g)
+
+singToneR : Sig Gate -> Sig Float -> Sig Float
+singToneR g nf = singAmt * singEnv g * (0.68 * sine (nf * 2.006) + 0.32 * sine (map (x => clamp 200.0 16000.0 (x * 6.136)) nf) * perc 3.6 g)
+
+# ── Per-Voice Stereo Sum (Wide Duel Stage: Blade A Left, Blade B Right) ──
+swordVoice : Sig Gate -> Sig Key -> Sig Stereo
+swordVoice g s = zip Stereo
+    (!velOf s * (0.45 * hiltThud g
+                 + 0.62 * sparkL g + 0.16 * sparkR g
+                 + 0.72 * scrapeL g + 0.22 * scrapeR g
+                 + 1.15 * bladeA (!bladeHz (!keyOf s) * alloyMul) (barExcL g)
+                 + 0.38 * bladeB (!bladeHz (!keyOf s) * alloyMul) (barExcR g)
+                 + singToneL g (!noteHz (!keyOf s))))
+    (!velOf s * (0.45 * hiltThud g
+                 + 0.16 * sparkL g + 0.62 * sparkR g
+                 + 0.22 * scrapeL g + 0.72 * scrapeR g
+                 + 0.38 * bladeA (!bladeHz (!keyOf s) * alloyMul) (barExcL g)
+                 + 1.15 * bladeB (!bladeHz (!keyOf s) * alloyMul) (barExcR g)
+                 + singToneR g (!noteHz (!keyOf s))))
+
+rawL : Sig Float
+rawL = dcBlock (map (st0 => case st0 of Stereo l r -> l) hit)
+
+rawR : Sig Float
+rawR = dcBlock (map (st0 => case st0 of Stereo l r -> r) hit)
+
+# Cold stone-hall stereo steel shimmer (controlled by `hall` knob)
+wetL : Sig Float
+wetL = reverb 2.15 0.24 (highpassSvf 480.0 0.16 (0.82 * rawL + 0.18 * rawR))
+
+wetR : Sig Float
+wetR = reverb 2.38 0.25 (highpassSvf 480.0 0.16 (0.82 * rawR + 0.18 * rawL))
+
+outL : Sig Float
+outL = brickwall 0.90 (0.88 * compress (Comp 0.45 2.4 0.002 0.14) (rawL + (0.68 * hl) * wetL))
+
+outR : Sig Float
+outR = brickwall 0.90 (0.88 * compress (Comp 0.45 2.4 0.002 0.14) (rawR + (0.68 * hl) * wetR))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

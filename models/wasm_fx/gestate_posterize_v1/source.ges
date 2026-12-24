@@ -1,0 +1,144 @@
+# @id: gestate_posterize_v1
+# @name: Posterisaatio (Audio Posterizer)
+# @category: saturation
+# @tail_sec: 0.15
+# @knob.wet: label=Wet, default=0.85, min=0.0, max=1.0, step=0.05
+# @knob.depth: label=Posterize, default=0.62, min=0.0, max=1.0, step=0.05
+# @knob.edge: label=Edge, default=0.78, min=0.0, max=1.0, step=0.05
+# @knob.drive: label=Drive, default=0.35, min=0.0, max=1.0, step=0.05
+# Visual-style graphic audio posterization: collapses smooth waveforms into bold
+# terraced amplitude bands (2..28 levels) with selectable smooth-to-razor-sharp
+# stair edges and subtle stereo band-phase width. Exact 0.0 at idle.
+
+# ── Stereo Audio Inputs ──────────────────────────────────────────────────
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+# ── Tweakable Knobs (distinct Chan Float prevents CSE merge) ─────────────
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.85 ::: mkSig (wait wetChan)
+
+depthChan : Chan Float
+depthChan = chan
+depth : Sig Float
+depth = 0.62 ::: mkSig (wait depthChan)
+
+edgeChan : Chan Float
+edgeChan = chan
+edge : Sig Float
+edge = 0.78 ::: mkSig (wait edgeChan)
+
+driveChan : Chan Float
+driveChan = chan
+drive : Sig Float
+drive = 0.35 ::: mkSig (wait driveChan)
+
+# ── Clamped Control Signals ──────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = !unit wet
+
+depAmt : Sig Float
+depAmt = !unit depth
+
+edgeAmt : Sig Float
+edgeAmt = !unit edge
+
+drvAmt : Sig Float
+drvAmt = !unit drive
+
+# ── Graphic Amplitude Posterizer Core ────────────────────────────────────
+# Maps depth [0..1] exponentially to discrete levels per half-wave:
+# depth=0.0 -> 26 bands (subtle sheen), depth=0.5 -> 7 bands (classic silkscreen),
+# depth=1.0 -> 2 bands (bold 3-tone silhouette -1 / 0 / +1)!
+levelsOf : Float -> Float
+levelsOf d = 1.5 + 24.5 * (1.0 - d) * (1.0 - d)
+
+preScale : Float -> Float
+preScale drv = 1.0 + 3.8 * drv
+
+signedStep : Float -> Float -> Float
+signedStep s stepVal = case s < 0.0 of
+    True -> negate stepVal
+    False -> stepVal
+
+quantHard : Float -> Float -> Float
+quantHard lv x = signedStep (clamp (negate 1.0) 1.0 x) (toFloat (floor (abs (clamp (negate 1.0) 1.0 x) * lv + 0.5)) / lv)
+
+quantSoft : Float -> Float -> Float
+quantSoft lv x = (clamp (negate 1.0) 1.0 x * lv - 0.145 * sin (6.2831853 * clamp (negate 1.0) 1.0 x * lv)) / lv
+
+postAt : Float -> Float -> Float -> Float -> Float -> Float -> Float
+postAt lv ed drv bias gate shifted =
+    gate * (1.0 / (1.0 + 0.42 * drv)) * ((1.0 - ed) * (quantSoft lv shifted - gate * bias / lv) + ed * (quantHard lv shifted - gate * bias / lv))
+
+postSample : Float -> Float -> Float -> Float -> Float -> Float
+postSample lv ed drv bias x =
+    postAt lv ed drv bias (clamp 0.0 1.0 (abs x * 400.0)) (softClip (x * preScale drv) + clamp 0.0 1.0 (abs x * 400.0) * bias / lv)
+
+lvSig : Sig Float
+lvSig = !levelsOf depAmt
+
+# Pack per-sample args cleanly via intermediate functions
+PState := PState Float Float
+
+packEdgeDrv : Float -> Float -> PState
+packEdgeDrv e d = PState e d
+
+edSig : Sig PState
+edSig = zip packEdgeDrv edgeAmt drvAmt
+
+applyL : PState -> Float -> Float -> Float
+applyL st lv x = case st of
+    PState ed drv -> postSample lv ed drv 0.07 x
+
+applyR : PState -> Float -> Float -> Float
+applyR st lv x = case st of
+    PState ed drv -> postSample lv ed drv (negate 0.07) x
+
+# Combine 3 signals using two zips via small record
+LvX := LvX Float Float
+
+packLvX : Float -> Float -> LvX
+packLvX lv x = LvX lv x
+
+runL : PState -> LvX -> Float
+runL st lvx = case lvx of
+    LvX lv x -> applyL st lv x
+
+runR : PState -> LvX -> Float
+runR st lvx = case lvx of
+    LvX lv x -> applyR st lv x
+
+postL : Sig Float
+postL = dcBlock (zip runL edSig (zip packLvX lvSig inL))
+
+postR : Sig Float
+postR = dcBlock (zip runR edSig (zip packLvX lvSig inR))
+
+# Gentle top-end anti-harshness polish (keeps crisp graphic buzz without painful ultrasonic screech)
+wetL : Sig Float
+wetL = lowpassSvf 11500.0 0.16 postL
+
+wetR : Sig Float
+wetR = lowpassSvf 11500.0 0.16 postR
+
+outL : Sig Float
+outL = brickwall 0.92 ((1.0 - wMix) * inL + wMix * wetL)
+
+outR : Sig Float
+outR = brickwall 0.92 ((1.0 - wMix) * inR + wMix * wetR)
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

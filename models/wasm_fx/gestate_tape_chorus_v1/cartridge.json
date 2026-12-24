@@ -111,5 +111,17 @@
       },
       "description": "Expressive lo-fi tape modulation"
     }
-  ]
+  ],
+  "family": "modulation",
+  "tags": [
+    "chorus",
+    "tape",
+    "warm",
+    "analog",
+    "vintage",
+    "detune",
+    "wide",
+    "stereo"
+  ],
+  "description": "Warm bucket-brigade / analog tape stereo chorus"
 }

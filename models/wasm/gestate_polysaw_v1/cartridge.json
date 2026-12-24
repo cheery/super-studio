@@ -1,0 +1,220 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_polysaw_v1",
+  "name": "Gestate Analog Polysaw (8-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 1.4,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "f958f0a77cc066c9101a48143cc853207d1295d333f616af97381fec595cf172",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 187112,
+    "slot_count": 36,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "exp"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 5,
+      "id": "cutoff",
+      "label": "Cutoff",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "resonance",
+      "label": "Resonance",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "detune",
+      "label": "Detune",
+      "default": 0.35,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "drive_amt",
+      "label": "Drive Amt",
+      "default": 0.15,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "poly": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          8,
+          9,
+          10,
+          11
+        ],
+        [
+          12,
+          13,
+          14,
+          15
+        ],
+        [
+          16,
+          17,
+          18,
+          19
+        ],
+        [
+          20,
+          21,
+          22,
+          23
+        ],
+        [
+          24,
+          25,
+          26,
+          27
+        ],
+        [
+          28,
+          29,
+          30,
+          31
+        ],
+        [
+          32,
+          33,
+          34,
+          35
+        ]
+      ]
+    }
+  },
+  "presets": [
+    {
+      "id": "techno_arp",
+      "label": "Techno Arp",
+      "knobs": {
+        "cutoff": 0.68,
+        "resonance": 0.68,
+        "detune": 0.45,
+        "drive_amt": 0.22
+      },
+      "description": "Snappy resonant neon polysaw"
+    },
+    {
+      "id": "warm_pad",
+      "label": "Warm Analog Pad",
+      "knobs": {
+        "cutoff": 0.36,
+        "resonance": 0.28,
+        "detune": 0.62,
+        "drive_amt": 0.1
+      },
+      "description": "Lush detuned soft brass pad"
+    },
+    {
+      "id": "acid_lead",
+      "label": "Acid Lead",
+      "knobs": {
+        "cutoff": 0.78,
+        "resonance": 0.88,
+        "detune": 0.2,
+        "drive_amt": 0.55
+      },
+      "description": "Squelchy high-resonance saw lead"
+    },
+    {
+      "id": "supersaw_anthem",
+      "label": "Supersaw Anthem",
+      "knobs": {
+        "cutoff": 0.85,
+        "resonance": 0.4,
+        "detune": 0.85,
+        "drive_amt": 0.3
+      },
+      "description": "Wide stadium trance chords"
+    }
+  ],
+  "family": "keys",
+  "tags": [
+    "synth",
+    "saw",
+    "analog",
+    "poly",
+    "bright",
+    "lead",
+    "chords",
+    "retro"
+  ],
+  "description": "Lush detuned polyphonic analog sawtooth synthesizer"
+}

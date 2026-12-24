@@ -1,0 +1,126 @@
+# @id: gestate_sproing_v1
+# @name: Gestate Cartoon Sproing & Jaw Harp (6-Voice)
+# @style: keyboard_synth
+# @tail_sec: 1.9
+# Physical cartoon spring / jaw harp (munniharppu) / flexatone wobble synth.
+# Combines an iconic upward spring snap-and-overshoot ("b-W-O-I-I-NG!"), damped
+# accelerating spring wobble, metallic jaw-harp self-PM reed + inharmonic coil
+# ring modes, and a wobbling resonant mouth/spring cavity formant.
+
+Key := Key Int Int
+
+voices poly 6 springVoice : Sig Float
+
+# ── User Knobs (distinct Chan Float prevents CSE merge) ──────────────────
+bounceDepthChan : Chan Float
+bounceDepthChan = chan
+bounceDepth : Sig Float
+bounceDepth = 0.78 ::: mkSig (wait bounceDepthChan)
+
+wobbleRateChan : Chan Float
+wobbleRateChan = chan
+wobbleRate : Sig Float
+wobbleRate = 0.52 ::: mkSig (wait wobbleRateChan)
+
+springDecayChan : Chan Float
+springDecayChan = chan
+springDecay : Sig Float
+springDecay = 0.64 ::: mkSig (wait springDecayChan)
+
+twangChan : Chan Float
+twangChan = chan
+twang : Sig Float
+twang = 0.68 ::: mkSig (wait twangChan)
+
+roomMixChan : Chan Float
+roomMixChan = chan
+roomMix : Sig Float
+roomMix = 0.18 ::: mkSig (wait roomMixChan)
+
+# ── Physical Spring / Jaw-Harp / Flexatone Model ─────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 36.0 1600.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.10 1.0 (toFloat v / 127.0)
+
+bd : Sig Float
+bd = !unit bounceDepth
+
+wr : Sig Float
+wr = !unit wobbleRate
+
+sd : Sig Float
+sd = !unit springDecay
+
+tw : Sig Float
+tw = !unit twang
+
+nPluck : Sig Float
+nPluck = white 53
+
+# Iconic cartoon upward snap-and-overshoot: starts ~8 semitones low, rockets past f0 (~+2.5 st), settles cleanly
+scoop : Sig Gate -> Sig Float
+scoop g = 1.0 - bd * (0.86 * perc 15.0 g - 0.42 * perc 4.8 g)
+
+# Damped spring wobble: smooth entry, rings musically, speeds up slightly as amplitude tightens
+wobEnv : Sig Gate -> Sig Float
+wobEnv g = (1.0 - perc 24.0 g) * ((1.0 - sd) * perc 3.2 g + sd * perc 0.95 g)
+
+wobHz : Sig Gate -> Sig Float
+wobHz g = (5.5 + 10.5 * wr) * (1.0 + 0.22 * (1.0 - perc 1.8 g))
+
+wobLfo : Sig Gate -> Sig Float
+wobLfo g = sine (wobHz g)
+
+springHz : Sig Gate -> Sig Key -> Sig Float
+springHz g s = map (x => clamp 28.0 3400.0 x)
+    (!hzOf s * scoop g * (1.0 + (0.04 + 0.25 * bd) * wobEnv g * wobLfo g))
+
+ampEnv : Sig Gate -> Sig Float
+ampEnv g = (1.0 - perc 160.0 g) * ((1.0 - sd) * perc 2.8 g + sd * perc 0.85 g)
+
+# Metallic jaw-harp / coil reed excitation (clean warm rubber -> crisp jaw-harp buzz, zero harsh screech)
+buzzAt : Sig Float -> Sig Float -> Sig Float
+buzzAt f e = (1.0 - 0.65 * tw) * pmSelf f 0.20
+           + (0.25 + 0.68 * tw) * (0.35 + 0.65 * e) * pmSelf f 0.66
+           + 0.26 * tw * pmSelf (map (x => clamp 55.0 6200.0 x) (f * 2.0)) 0.34
+
+# Inharmonic steel-coil overtone ring modes (subtle torsional spring ping)
+coilAt : Sig Gate -> Sig Float -> Sig Float
+coilAt g f = 0.16 * tw * sine (map (x => clamp 60.0 7800.0 x) (f * 2.74)) * perc 3.8 g
+           + 0.09 * tw * sine (map (x => clamp 60.0 9600.0 x) (f * 4.19)) * perc 6.5 g
+
+# Synchronous wobbling mouth/spring cavity formant ("b-w-O-I-I-I-NG!")
+formantAt : Sig Gate -> Sig Float -> Sig Float
+formantAt g f = map (x => clamp 240.0 4200.0 x)
+    (f * (2.4 + 4.4 * tw) * (0.52 + 0.72 * (1.0 - perc 11.0 g) + 0.44 * wobEnv g * wobLfo g))
+
+# Brief taut metallic release click right at t=0
+pluckSnap : Sig Gate -> Sig Float
+pluckSnap g = (0.08 + 0.14 * tw) * bandpassSvf (1200.0 + 2600.0 * tw) 0.32 nPluck * perc 160.0 g
+
+voiceCore : Sig Gate -> Sig Float -> Sig Float -> Sig Float -> Sig Float
+voiceCore g f env bc = (0.58 * lowpassSvf (map (x => clamp 120.0 2200.0 x) (f * 2.5 + 160.0)) 0.44 bc
+                      + (0.52 + 0.44 * tw) * bandpassSvf (formantAt g f) (0.20 + 0.18 * (1.0 - tw)) bc
+                      + coilAt g f) * env + pluckSnap g
+
+voiceWithHz : Sig Gate -> Sig Key -> Sig Float -> Sig Float -> Sig Float
+voiceWithHz g s f env = !velOf s * voiceCore g f env (buzzAt f env)
+
+springVoice : Sig Gate -> Sig Key -> Sig Float
+springVoice g s = voiceWithHz g s (springHz g s) (ampEnv g)
+
+dry : Sig Float
+dry = dcBlock (compress (Comp 0.32 3.5 0.002 0.15) (0.86 * poly))
+
+wet : Sig Float
+wet = !unit roomMix
+
+sound : Sig Float
+sound = brickwall 0.90 ((1.0 - 0.22 * wet) * dry + wet * reverb 1.5 0.40 dry)

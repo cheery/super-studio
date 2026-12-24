@@ -1638,4 +1638,7 @@ from .arrange import (  # noqa: E402,F401
     phrase_mask_max_dur,
     punch_overlay_phrase,
     shift_track_payload_bars,
+    compute_clip_repeat_counts,
+    split_track_clip_payload,
+    thin_phrase_notes,
 )

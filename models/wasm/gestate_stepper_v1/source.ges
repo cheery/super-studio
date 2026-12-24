@@ -1,0 +1,156 @@
+# @id: gestate_stepper_v1
+# @name: Gestate CNC Stepper Motor (NEMA-17 / Floppy Drive)
+# @style: keyboard_synth
+# @tail_sec: 0.9
+# Physical acoustic model of a NEMA-17 3D-printer / floppy-drive stepper motor!
+# Models:
+#   1) Bipolar microstep magnetic coil pulse train (`saw` + phase-shifted harmonic step edge),
+#   2) Mechanical gear/microstep whine (2x & 4x coil harmonics + high-frequency PWM chopper hiss),
+#   3) Rigid aluminum chassis & steel gantry rail resonances (metallic woody/tinny body modes),
+#   4) Mechanical gantry acceleration step-clunk on note onsets + crisp pitch slew!
+
+# ── Named Gesture Control Slots ──────────────────────────────────────────
+gHzChan : Chan Float
+gHzChan = chan
+gHz : Sig Float
+gHz = 220.0 ::: mkSig (wait gHzChan)
+
+gAmpChan : Chan Float
+gAmpChan = chan
+gAmp : Sig Float
+gAmp = 0.0 ::: mkSig (wait gAmpChan)
+
+gBrightChan : Chan Float
+gBrightChan = chan
+gBright : Sig Float
+gBright = 0.60 ::: mkSig (wait gBrightChan)
+
+gNoiseChan : Chan Float
+gNoiseChan = chan
+gNoise : Sig Float
+gNoise = 0.18 ::: mkSig (wait gNoiseChan)
+
+gOnsetChan : Chan Float
+gOnsetChan = chan
+gOnset : Sig Float
+gOnset = 0.0 ::: mkSig (wait gOnsetChan)
+
+gVoicingChan : Chan Float
+gVoicingChan = chan
+gVoicing : Sig Float
+gVoicing = 0.0 ::: mkSig (wait gVoicingChan)
+
+# ── User Knobs ───────────────────────────────────────────────────────────
+microstepChan : Chan Float
+microstepChan = chan
+microstep : Sig Float
+microstep = 0.58 ::: mkSig (wait microstepChan)
+
+chassisChan : Chan Float
+chassisChan = chan
+chassis : Sig Float
+chassis = 0.64 ::: mkSig (wait chassisChan)
+
+torqueChan : Chan Float
+torqueChan = chan
+torque : Sig Float
+torque = 0.68 ::: mkSig (wait torqueChan)
+
+roomMixChan : Chan Float
+roomMixChan = chan
+roomMix : Sig Float
+roomMix = 0.18 ::: mkSig (wait roomMixChan)
+
+# ── Control Shaping & CNC Gantry Pitch Acceleration ──────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+safeHz : Float -> Float
+safeHz h = clamp 32.0 3600.0 h
+
+msAmt : Sig Float
+msAmt = !unit microstep
+
+chAmt : Sig Float
+chAmt = !unit chassis
+
+tqAmt : Sig Float
+tqAmt = !unit torque
+
+rmAmt : Sig Float
+rmAmt = !unit roomMix
+
+# Crisp CNC servo acceleration ramp (~18 ms mechanical inertia!)
+fHz : Sig Float
+fHz = lowpassOnePole 28.0 (!safeHz gHz)
+
+# Hard digital stepper-driver enable gate (snaps on/off like a real A4988 driver!)
+gate : Sig Float
+gate = lowpassOnePole 85.0 (!unit gAmp * (0.20 + 0.80 * !unit gVoicing))
+
+# Sharp mechanical step-start clunk when the rotor locks to a new frequency
+clunk : Sig Float
+clunk = lowpassOnePole 140.0 (!unit gOnset)
+
+# ── 1. Bipolar Stepper Coil Pulse Train & Microstep Harmonics ────────────
+# Asymmetric magnetic coil snap: saw - shifted saw creates hollow buzzing step-tooth impulse!
+f2 : Sig Float
+f2 = map (h => clamp 64.0 7200.0 h) (2.0 * fHz)
+
+f3 : Sig Float
+f3 = map (h => clamp 96.0 9600.0 h) (3.0 * fHz)
+
+f4 : Sig Float
+f4 = map (h => clamp 128.0 11000.0 h) (4.0 * fHz)
+
+# Core magnetic pole buzz (hard-clipped square/pulse + raw sawtooth coil snap)
+coilCore : Sig Float
+coilCore = 0.58 * !softClip ((2.4 + 4.2 * tqAmt) * saw fHz)
+         + 0.34 * !softClip ((2.0 + 3.0 * tqAmt) * (sine fHz - 0.55 * sine f2))
+
+# Distinct 2x & 4x stepper microstep harmonic whine (signature 3D-printer/floppy squeal!)
+stepWhine : Sig Float
+stepWhine = (0.18 + 0.36 * msAmt) * saw f2
+          + (0.10 + 0.28 * msAmt) * sine f3
+          + (0.08 + 0.24 * msAmt * msAmt) * saw f4
+
+# High-frequency A4988 PWM driver chopper air + mechanical ball-bearing grit
+bearingGrit : Sig Float
+bearingGrit = (0.08 + 0.22 * !unit gNoise + 0.45 * clunk)
+            * bandpassSvf (2400.0 + 1800.0 * msAmt) 0.52 (white 37)
+
+rawMotor : Sig Float
+rawMotor = (coilCore + stepWhine + bearingGrit) * gate
+
+# ── 2. Rigid Aluminum Motor Frame & Steel Gantry Rail Resonances ─────────
+# Real stepper motors sound tiny/mechanical because the frame rings at 4 sharp metallic modes!
+mFrame1 : Sig Float
+mFrame1 = bandpassSvf (460.0 + 220.0 * (1.0 - chAmt)) 0.68 rawMotor
+
+mFrame2 : Sig Float
+mFrame2 = bandpassSvf (1180.0 + 480.0 * chAmt) 0.72 rawMotor
+
+mFrame3 : Sig Float
+mFrame3 = bandpassSvf (2480.0 + 820.0 * chAmt) 0.66 rawMotor
+
+mFrame4 : Sig Float
+mFrame4 = bandpassSvf (4600.0 + 1200.0 * msAmt) 0.58 rawMotor
+
+# Tiny aluminum box internal reflections (0.9 ms, 1.8 ms — immediate "small metal machine" cue!)
+metalBox : Sig Float
+metalBox = allpass 0.0018 0.52 (allpass 0.0009 0.48 rawMotor)
+
+motorBody : Sig Float
+motorBody = (0.34 - 0.14 * chAmt) * metalBox
+          + (0.48 + 0.22 * chAmt) * mFrame1
+          + (0.52 + 0.34 * chAmt) * mFrame2
+          + (0.44 + 0.32 * chAmt) * mFrame3
+          + (0.24 + 0.24 * msAmt) * mFrame4
+
+# Tight CNC bench compression + clean highpass
+dry : Sig Float
+dry = compress (Comp 0.50 2.4 0.004 0.08) (dcBlock (highpassSvf 52.0 0.18 (1.75 * motorBody)))
+
+# ── 3. Workshop / Cyber-Lab Room ─────────────────────────────────────────
+sound : Sig Float
+sound = brickwall 0.88 ((1.0 - 0.25 * rmAmt) * dry + (0.85 * rmAmt) * reverb 0.95 0.36 dry)

@@ -1098,8 +1098,9 @@ class CmdTrackMixerMixin:
             fp = fn.payload_copy()
             mods = [dict(m) for m in (fp.get("modules") or [])]
             if mtype == "wasm_fx":
+                want_sha = str(kw.get("wasm_sha256") or "").strip() or None
                 if cart_override:
-                    cart = resolve_fx_cartridge(cart_override)
+                    cart = resolve_fx_cartridge(cart_override, expected_sha256=want_sha)
                 else:
                     avail = discover_fx_cartridges()
                     if not avail:
@@ -1110,6 +1111,7 @@ class CmdTrackMixerMixin:
                         "type": "wasm_fx",
                         "enabled": True,
                         "cartridge_id": cart.id,
+                        "wasm_sha256": cart.wasm_sha256,
                         "knobs": cart.default_knob_values(),
                     }
                 )

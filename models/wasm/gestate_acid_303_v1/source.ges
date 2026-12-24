@@ -1,0 +1,130 @@
+# @id: gestate_acid_303_v1
+# @name: Gestate Acid 303 Bassline (4-Voice)
+# @style: keyboard_synth
+# @tail_sec: 1.8
+# Authentic squelching TB-303 acid synthesizer harvested from `~/gestate/examples/super/acidline.ges`:
+#   1. Sawtooth <-> hollow 303 Square waveform morph (`wave`)
+#   2. Velocity-accented 24 dB resonant ladder filter (`lowpassLadder`): high-velocity accented
+#      notes multiply BOTH the filter sweep AND resonance bite (the real 303 accent secret!)
+#   3. Analog acid overdrive + subtle synced dub/acid echo (`drive`), strict 0.0 idle silence.
+
+Key := Key Int Int
+
+voices acid 4 acidVoice : Sig Float
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+waveChan : Chan Float
+waveChan = chan
+wave : Sig Float
+wave = 0.05 ::: mkSig (wait waveChan)
+
+cutoffChan : Chan Float
+cutoffChan = chan
+cutoff : Sig Float
+cutoff = 0.34 ::: mkSig (wait cutoffChan)
+
+resonanceChan : Chan Float
+resonanceChan = chan
+resonance : Sig Float
+resonance = 0.78 ::: mkSig (wait resonanceChan)
+
+envModChan : Chan Float
+envModChan = chan
+envMod : Sig Float
+envMod = 0.76 ::: mkSig (wait envModChan)
+
+decayChan : Chan Float
+decayChan = chan
+decayKnob : Sig Float
+decayKnob = 0.42 ::: mkSig (wait decayChan)
+
+driveChan : Chan Float
+driveChan = chan
+driveKnob : Sig Float
+driveKnob = 0.48 ::: mkSig (wait driveChan)
+
+# ── Helpers ──────────────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 28.0 2400.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.12 1.0 (toFloat v / 127.0)
+
+# Real 303 accent curve: soft notes stay restrained, hot velocity (>= 96) kicks the sweep!
+accentOf : Key -> Float
+accentOf q = case q of
+    Key k v -> 0.55 + 0.95 * clamp 0.0 1.0 ((toFloat v - 48.0) / 79.0) * clamp 0.0 1.0 ((toFloat v - 48.0) / 79.0)
+
+wv : Sig Float
+wv = !unit wave
+
+cut : Sig Float
+cut = !unit cutoff
+
+res : Sig Float
+res = !unit resonance
+
+emod : Sig Float
+emod = !unit envMod
+
+dec : Sig Float
+dec = !unit decayKnob
+
+drv : Sig Float
+drv = !unit driveKnob
+
+# ── Per-Voice 303 Squelch Engine ─────────────────────────────────────────
+# Classic 303 exponential filter envelope (fast blip <-> oozing acid decay)
+filtEnv : Sig Gate -> Sig Float
+filtEnv g = (1.0 - dec) * perc 16.0 g + dec * perc 3.6 g
+
+# Crisp amp envelope following gate with smooth 303 pluck release
+ampEnvSpec : Adsr
+ampEnvSpec = Adsr 0.003 0.24 0.52 0.14
+
+ampSig : Sig Gate -> Sig Float
+ampSig g = 0.55 * adsr ampEnvSpec g + 0.45 * ((1.0 - dec) * perc 12.0 g + dec * perc 3.2 g)
+
+# Sawtooth <-> hollow acid square morph (with tiny 303 pitch punch on accented onset!)
+oscHz : Sig Gate -> Sig Key -> Sig Float
+oscHz g s = map (x => clamp 28.0 4200.0 x) (!hzOf s * (1.0 + 0.012 * !accentOf s * perc 65.0 g))
+
+oscRaw : Sig Gate -> Sig Key -> Sig Float
+oscRaw g s = (1.0 - wv) * saw (oscHz g s) + wv * square (oscHz g s)
+
+# Base cutoff + velocity-accented envelope sweep (the signature `acidline.ges` trick!)
+cutHz : Sig Gate -> Sig Key -> Sig Float
+cutHz g s = map (x => clamp 65.0 11500.0 x)
+    (65.0 + 2100.0 * cut * cut + (450.0 + 4600.0 * emod * emod) * filtEnv g * !accentOf s)
+
+# Resonance climbs smoothly toward singing self-oscillation on accented notes (safe ceiling 0.89)
+qSig : Sig Key -> Sig Float
+qSig s = map (x => clamp 0.08 0.89 x) (0.14 + 0.70 * res + 0.05 * !accentOf s * res)
+
+# Strictly envelope-gated 303 voice (exact 0.0 idle silence before first note!)
+acidVoice : Sig Gate -> Sig Key -> Sig Float
+acidVoice g s = lowpassLadder (cutHz g s) (qSig s) (oscRaw g s * ampSig g)
+              * (0.36 + 0.34 * !velOf s)
+
+# ── Warm Analog Overdrive + Subtle `acidline.ges` Acid Echo ──────────────
+dry : Sig Float
+dry = dcBlock (0.85 * acid)
+
+# Smooth C-inf overdrive (zero hard-clipping crackle!)
+overdriven : Sig Float
+overdriven = 0.72 * zip (d x => softClip (x * (1.15 + 3.4 * d))) drv dry
+
+# Subtle hypnotic 303 delay tail scaled by `drive` (kept clean & highpassed above 240 Hz!)
+acidEcho : Sig Float
+acidEcho = echo 0.375 0.42 (highpassSvf 240.0 0.16 overdriven)
+
+mixOut : Sig Float
+mixOut = overdriven + (0.08 + 0.20 * drv) * acidEcho
+
+sound : Sig Float
+sound = brickwall 0.92 (dcBlock (0.90 * !softClip (1.18 * mixOut)))

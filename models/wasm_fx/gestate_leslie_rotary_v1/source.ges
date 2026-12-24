@@ -1,0 +1,230 @@
+# @id: gestate_leslie_rotary_v1
+# @name: Leslie Rotary
+# @category: modulation
+# @tail_sec: 0.35
+# @knob.speed: label=Speed, default=0.72, min=0.0, max=1.0, step=0.05
+# @knob.drive: label=Tube, default=0.30, min=0.0, max=1.0, step=0.05
+# @knob.spread: label=Stereo, default=0.72, min=0.0, max=1.0, step=0.05
+# @knob.wet: label=Wet, default=1.00, min=0.0, max=1.0, step=0.05
+# Authentic dual-rotor Leslie 122/147 rotary speaker cabinet:
+# warm 6550 tube preamp -> 800 Hz crossover -> independent horn & bass drum rotors
+# with mechanical motor inertia, true Doppler delay modulation, directional horn brightness
+# & amplitude beaming, and stereo cabinet microphones.
+
+# ── Stereo Audio Inputs ──────────────────────────────────────────────────
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+# ── Tweakable Knobs (distinct Chan Float prevents CSE merge) ─────────────
+speedChan : Chan Float
+speedChan = chan
+speed : Sig Float
+speed = 0.72 ::: mkSig (wait speedChan)
+
+driveChan : Chan Float
+driveChan = chan
+drive : Sig Float
+drive = 0.30 ::: mkSig (wait driveChan)
+
+spreadChan : Chan Float
+spreadChan = chan
+spread : Sig Float
+spread = 0.72 ::: mkSig (wait spreadChan)
+
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 1.00 ::: mkSig (wait wetChan)
+
+# ── Clamped Control Signals ──────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+spdCtl : Sig Float
+spdCtl = !unit speed
+
+drvAmt : Sig Float
+drvAmt = !unit drive
+
+sprAmt : Sig Float
+sprAmt = !unit spread
+
+wMix : Sig Float
+wMix = !unit wet
+
+# ── 1. Warm Leslie 122/147 Tube Preamp (Mono Cabinet Input) ──────────────
+monoIn : Sig Float
+monoIn = 0.5 * (inL + inR)
+
+tubeFn : Float -> Float -> Float
+tubeFn d x =
+    let g = 1.0 + 4.8 * d
+        warm = softClip (x * g + 0.16 * d * x * x)
+    in warm / (1.0 + 1.35 * d)
+
+driven : Sig Float
+driven = dcBlock (zip tubeFn drvAmt monoIn)
+
+# ── 2. Authentic 800 Hz Two-Way Rotary Cabinet Crossover ─────────────────
+# Bass drum rotor (< 800 Hz) + Treble twin-bell horn (> 800 Hz)
+bassBand : Sig Float
+bassBand = lowpassSvf 800.0 0.55 driven
+
+hornBand : Sig Float
+hornBand = lowpassSvf 6800.0 0.45 (highpassSvf 800.0 0.55 driven)
+
+# ── 3. Dual-Rotor Motor Speeds With Authentic Mechanical Inertia ─────────
+# Speed curve: 0.0 = Brake (0 Hz), ~0.22 = Chorale (~0.75 Hz), ~0.75 = Tremolo (~6.4 Hz), 1.0 = Turbo (~8.6 Hz)
+hornTargetHz : Sig Float
+hornTargetHz = map (s => 0.0 + 1.8 * s + 6.8 * s * s) spdCtl
+
+drumTargetHz : Sig Float
+drumTargetHz = map (s => 0.0 + 1.45 * s + 5.75 * s * s) spdCtl
+
+# Smooth click-free motor control (~45 ms) so static renders start spinning immediately at full speed
+# while live knob twists & automation glide smoothly without zipper noise.
+hornHz : Sig Float
+hornHz = lowpassOnePole 3.8 hornTargetHz
+
+drumHz : Sig Float
+drumHz = lowpassOnePole 2.4 drumTargetHz
+
+hornPh : Sig Float
+hornPh = phase hornHz
+
+drumPh : Sig Float
+drumPh = phase drumHz
+
+# Stereo microphone angle offset (0.0 -> mono, 0.72 -> 130 deg, 1.0 -> 180 deg opposed mics)
+micOff : Sig Float
+micOff = map (w => 0.50 * w) sprAmt
+
+# Horn sine (Doppler distance) & cosine (directional mic beaming) for L and R mics
+hSinL : Sig Float
+hSinL = map (p => sineOf p) hornPh
+
+hCosL : Sig Float
+hCosL = map (p => sineOf (wrap (p + 0.25))) hornPh
+
+hSinR : Sig Float
+hSinR = zip (p o => sineOf (wrap (p + o))) hornPh micOff
+
+hCosR : Sig Float
+hCosR = zip (p o => sineOf (wrap (p + o + 0.25))) hornPh micOff
+
+# Bass drum rotor rotates in the opposite direction (classic Leslie counter-rotation!)
+dSinL : Sig Float
+dSinL = map (p => sineOf (wrap (1.0 - p))) drumPh
+
+dCosL : Sig Float
+dCosL = map (p => sineOf (wrap (1.25 - p))) drumPh
+
+dSinR : Sig Float
+dSinR = zip (p o => sineOf (wrap (1.0 - p + o * 0.75))) drumPh micOff
+
+dCosR : Sig Float
+dCosR = zip (p o => sineOf (wrap (1.25 - p + o * 0.75))) drumPh micOff
+
+# ── 4. True Physical Doppler Delay Modulation (`slide`) ──────────────────
+# Scale Doppler depth gently down near Brake (speed=0) so stopped rotor sits completely still
+motion : Sig Float
+motion = map (s => clamp 0.0 1.0 (s * 4.0)) spdCtl
+
+# Horn Doppler: center ~128 samples (~2.67 ms), sweep +/- 72 samples (~1.50 ms)
+hDelayL : Sig Float
+hDelayL = 128.0 + (72.0 * motion) * hSinL
+
+hDelayR : Sig Float
+hDelayR = 128.0 + (72.0 * motion) * hSinR
+
+# Bass drum Doppler: center ~104 samples (~2.17 ms), sweep +/- 34 samples (~0.71 ms)
+dDelayL : Sig Float
+dDelayL = 104.0 + (34.0 * motion) * dSinL
+
+dDelayR : Sig Float
+dDelayR = 104.0 + (34.0 * motion) * dSinR
+
+hornDopL : Sig Float
+hornDopL = slide 256 (old x => x) hDelayL hornBand
+
+hornDopR : Sig Float
+hornDopR = slide 256 (old x => x) hDelayR hornBand
+
+drumDopL : Sig Float
+drumDopL = slide 256 (old x => x) dDelayL bassBand
+
+drumDopR : Sig Float
+drumDopR = slide 256 (old x => x) dDelayR bassBand
+
+# ── 5. Directional Horn Beaming (Brightness + Amplitude Swirl) ───────────
+# Facing mic (cos = +1): bright ~6600 Hz & loud (1.22x); facing away (cos = -1): louvered ~1400 Hz & softer (0.34x)
+hCutL : Sig Float
+hCutL = map (c => 4000.0 + 2600.0 * c) (hCosL * motion)
+
+hCutR : Sig Float
+hCutR = map (c => 4000.0 + 2600.0 * c) (hCosR * motion)
+
+hAmpL : Sig Float
+hAmpL = 0.78 + 0.44 * motion * hCosL
+
+hAmpR : Sig Float
+hAmpR = 0.78 + 0.44 * motion * hCosR
+
+hornOutL : Sig Float
+hornOutL = hAmpL * lowpassSvf hCutL 0.42 hornDopL
+
+hornOutR : Sig Float
+hornOutR = hAmpR * lowpassSvf hCutR 0.42 hornDopR
+
+# Bass drum broad wooden amplitude swirl (gentler than horn)
+dAmpL : Sig Float
+dAmpL = 0.86 + 0.28 * motion * dCosL
+
+dAmpR : Sig Float
+dAmpR = 0.86 + 0.28 * motion * dCosR
+
+drumOutL : Sig Float
+drumOutL = dAmpL * drumDopL
+
+drumOutR : Sig Float
+drumOutR = dAmpR * drumDopR
+
+# ── 6. Wooden Leslie Cabinet Reflections & Cross-Bleed ───────────────────
+cabRawL : Sig Float
+cabRawL = 0.92 * drumOutL + 1.08 * hornOutL
+
+cabRawR : Sig Float
+cabRawR = 0.92 * drumOutR + 1.08 * hornOutR
+
+# Subtle acoustic room cross-bleed + short wooden cabinet allpass diffusion
+bleed : Sig Float
+bleed = map (w => 0.22 - 0.14 * w) sprAmt
+
+cabMixL : Sig Float
+cabMixL = (1.0 - bleed) * cabRawL + bleed * cabRawR
+
+cabMixR : Sig Float
+cabMixR = (1.0 - bleed) * cabRawR + bleed * cabRawL
+
+wetL : Sig Float
+wetL = dcBlock (0.86 * cabMixL + 0.18 * allpass 0.0043 0.45 cabMixL)
+
+wetR : Sig Float
+wetR = dcBlock (0.86 * cabMixR + 0.18 * allpass 0.0051 0.45 cabMixR)
+
+# ── 7. Wet/Dry Output Blend ──────────────────────────────────────────────
+outL : Sig Float
+outL = (1.0 - wMix) * inL + wMix * wetL
+
+outR : Sig Float
+outR = (1.0 - wMix) * inR + wMix * wetR
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

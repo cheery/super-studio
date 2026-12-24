@@ -2,6 +2,56 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
+## 2026-12-24 — Session 041: Fix `BUG-064`/`065`, Ship `WRK-057` MIDI CC-Learn, `WRK-062` WASM Knob Automation, `WRK-063` Track Tempo Map, `WRK-064` Phrase-Local Automations, `WRK-065` Quick Sketch & Rename, `playing_tips`, `gestate_sword_steel_v1` & Album 5 (*Titaanien Muisti*)
+
+- **Decisions:** `DEC-082`, `DEC-083`, `DEC-084`, `DEC-085` (see [DECISIONS.md](DECISIONS.md)).
+
+### Kaizen
+
+- **Learned:** (1) Rust Gesso's `active_modal_layer()` computes `max(widgets.layer, hit_regions.layer)` (`BUG-064`) — keeping every modal widget AND hit region uniformly at `layer=10` guarantees clicks/inputs/wheel always work; (2) separating `MAX_SYNTH_FRAMES` (10 min) and `MAX_AUDIO_FX_FRAMES` (20 min) fixed > 3 min live Send Play (`BUG-065`); (3) closed-form analytical `TempoMap` integration gave `< 1e-10` round-trip invertibility and 1-sample live/offline parity, and adding `inputs["auto_curves"]` + `extract_structural_refs("phrase")` gave automatic `curve -> phrase -> take` lineage & `STALE` invalidation; (4) ear-checking `gestate_sword_steel_v1` v1 caught overly bell-like fundamental pitch -> removing sine fundamental on high `clash` + using 8+8 dense high-steel blade modes turned v2 into unmistakable Hollywood sword clashes & scabbard draws, and Henri's ear on *Teräksen Laulu* confirmed Erhu needs long `0.5–1.2 b` *huayin* slides (now immortalized as `◆ Playing Tip` in `cartridge.json` & Voice Editor!).
+- **Mistakes & mechanism:** (1) `flatten_track()` normalized `:` to `_` dropping `voice:`/`fx:` keys -> fixed to preserve prefixes; (2) `render_automated_wasm_clip_audio()` had `and` instead of `or` in clip-overlap check -> fixed so Track overrides stay range-scoped; (3) `wasm_synth_engine.py` passed unmapped `guide_notes` to `apply_shells_to_gesture_stream()` under a Tempo Map -> fixed to pass tempo-mapped `shell_notes` so Erhu `slide` shells track accelerandos/ritardandos cleanly; (4) PNG visual check on Voice Editor caught Chinese tofu characters in `gestate_erhu_v1` preset names -> replaced with `(Jiangnan)` / `(Erquan)`.
+- **Next:** Queue open (`WORK.md` `## Now` empty, 0 open bugs, 0 `L01`/`L02` lamps). Album 5 (*Kaikukone — Titaanien Muisti*, 5 chapters `14:18`, 1080p MP4 + art + FLAC/MP3/M4A) is packaged and ready whenever Henri chooses to release it; next local candidate is `WRK-058` (Sampler & Transient Slicer).
+
+## 2026-12-24 — Session 040: Ship `gestate_monolith_bell_v1` + Stereo `gestate_hull_tear_v1`, Compose *"Rautajättiläinen"* & Ship `WRK-061` Scalable Cartridge Browser & 2D Timbre Map (`SPEC-053`)
+
+- **Decisions:** `DEC-081` (see [DECISIONS.md](DECISIONS.md)).
+
+### Kaizen
+
+- **Learned:** (1) Gestate's `wrapFold(x)` folds only once around `±1.0` (`sign(x)*2 - x`) and grows unboundedly for `|x| > 2`, causing sharp crackling on loud polyphonic chords (`gestate_monolith_bell_v1`) — replacing it with bounded `C∞` `sin(2.2 * softClip(x * d))` + fast `2 ms` polyphonic compression eliminated all `2,226` clipped samples while keeping the glacial iron shimmer; (2) Gesso modals MUST draw onto a separate `ScreenCanvas` patched via `ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)` with `layer=10` on modal widgets, otherwise underlying editor sliders/dropdowns bleed over the modal; (3) visually inspecting rendered PNGs immediately caught `⌕` (`U+2315`) tofu boxes (replaced with verified crisp `◈`).
+- **Mistakes & mechanism:** (1) Initial `gestate_monolith_bell_v1` & `gestate_hull_tear_v1` drove high-Q `resonate` outputs too hot into `brickwall 0.92`, and `cartridge_browser.py` initially called `sc.circle`/`sc.line` + float `C(0.02,...)` + `controller.get_bpm()` instead of Gesso's `rounded_rect`/`rect`, integer `0..255` `C(...)`, and `self._get_bpm()` -> every defect caught immediately by ear-checking WAV renders, headless tests, and PNG inspection; (2) all 32 built-in cartridges now carry rich `family`/`tags`/`description` metadata, and `WRK-061` verified cleanly (`5/5` new tests, `5/5` golden compat tests, `294` full-suite passes, `tools/gate.py` 7/7 + 0 lamps).
+- **Next:** Queue open (`WORK.md` `## Now` empty; next candidates `WRK-013`, `WRK-012`, `WRK-057`, `WRK-058`). Ready to commit recent sessions or explore *Rautajättiläinen* & the new `◈ Browse…` / `2D Timbre Map` in Super Studio!
+
+## 2026-12-23 — Session 039: Ship 8 New Gestate WASM Cartridges (`Erhu v6`, `Theremin`, `Stepper Motor`, `Robot Voice FX`, `Waterdrop`, `Posterize`, `8-Bit Crush`), `1/32` ARP Rate, `WRK-061` Roadmap Card & Two Full YouTube Albums (*Pyörivä nauha* + *Aikaportti*)
+
+- **Decisions:** Added `WRK-061` (Scalable Cartridge Browser, Taxonomy & 0.2 s Audio-Fingerprint Discovery) to `WORK.md` `## Next`.
+
+### Kaizen
+
+- **Learned:** (1) Physical-modeling waveguide cues beat raw subtractive approximations by miles — upgrading `gestate_erhu_v1` to v6 with a bow-position Helmholtz comb (`tap 256`) + rosin-excited fractional-delay string waveguide (`slide 1024`) + rosewood `allpass` box eliminated brass-horn timbre completely (`440.00 Hz +0.0 cents`), and modeling NEMA-17 motor frame resonances in `gestate_stepper_v1` immediately sounded like a real singing 3D printer; (2) ear-checking `SVS 2.0 → Chalk Bow → 8-Bit Bitcrush` (`alien_tekno`) and `SVS 2.0 → Vintage Robot Voice FX` (`cyber_city_2099`, `0.000000000` idle silence) unlocked wild sci-fi vocal synthesis directly from existing modular FX; (3) visually verifying rendered MP4 frames (`aikaportti_frame_01.png`, `aikaportti_frame_06.png`) guaranteed zero glyph tofu and exact left-card alignment against custom 16:9 art.
+- **Mistakes & mechanism:** (1) `gestate_stepper_v1` initially declared `@style: plucked_keys` (unknown to `GESTURE_STYLES`) -> caught on first audition and fixed to `keyboard_synth`; (2) high-register waterdrops (`MIDI 78–90` + bitcrush) sounded shrill in `alien_tekno` -> ear-checked & dropped an octave with larger `drop_size=0.72` and warm EQ; (3) `gestate_bitcrush_8bit_v1` real knob IDs are `bits/crush/tone/wet` -> always inspect `cartridge.json` knob IDs directly rather than recalling from memory.
+- **Next:** Queue open (`WORK.md` `## Now` empty, `WRK-061` top of `## Next`), Albums 3 (*Pyörivä nauha*, 26.12.) and 4 (*Aikaportti*, 31.12.) fully packaged for YouTube, `tools/gate.py` 7/7 green. Ready for a clean commit + `WRK-061` next session!
+
+## 2026-12-23 — Session 038: Ship `WRK-060` Phrase Front & Back Tails ("Etuhäntä & Takahäntä", `SPEC-052`)
+
+- **Decisions:** `DEC-080` (see [DECISIONS.md](DECISIONS.md)).
+
+### Kaizen
+
+- **Learned:** (1) Super Studio's `realization` nodes, Track Timeline (`track_mixer.py`), live audio (`audio.py`), and offline bounce (`runner_mix.py`) already honored `lead_in_sec`, `core_duration_sec`, and `tail_sec`, so shifting `RenderRequest` notes by `+lead_in_beats` inside `engine/runner.py` gave full Track pickup-fill and overhang alignment with zero mixer/track rewrites; (2) visually inspecting `/tmp/wrk060_pr_tails.png` immediately caught `"+Tail"` touching `"+1"` at `26 px/beat` — switching to `"+T"` below `42 px/beat` made both Piano Roll and Track screenshots crisp with zero overlap.
+- **Mistakes & mechanism:** (1) An `edit_file` target in `core/kinds.py` matched both `_normalize_phrase` and `_normalize_score`, inserting `lead_in_beats` into `_normalize_score` -> caught immediately by the full `pytest -q tests` run (`NameError`) and removed cleanly; (2) `ui/gesso/audio.py::_snap()` had `max(0.0, ...)` which would have clamped negative pickup clicks back to beat `0` -> caught while auditing negative-beat input paths and updated to `max(min_b, ...)`; (3) `phrase.set_tails` computed `trimmed_cnt` after reassigning `notes` -> caught by `test_wrk060_command_trim_undo_and_negative_errors` and fixed to `len(oob)`.
+- **Next:** Queue open (`WORK.md` `## Now` empty, 0 open bugs, 0 `L01`/`L02` lamps, `288 passed, 9 skipped`). Ready for Henri's next songwriting session (try drum pickup fills with `←L 2` / `T 2→`!) or next roadmap card.
+
+## 2026-12-23 — Session 037: Ship Name-Sorted DAG Canvas, `Leslie Rotary` FX + `Concert Tuba` WASM Cartridges & `WRK-059` Anti-Loop Creative Variation Flow (`SPEC-051`)
+
+- **Decisions:** `DEC-079` (see [DECISIONS.md](DECISIONS.md)).
+
+### Kaizen
+
+- **Learned:** (1) Visually inspecting `dag_after_kind_az.png` caught that Gesso's `preserve_geometry=True` kept existing DAG cards frozen at old `(x, y)` positions when toggling sort mode — flipping `nb.preserve_geometry = False` for one relayout frame fixed it cleanly while preserving manual drags afterward; (2) ear-checking `gestate_leslie_rotary_v1` immediately caught `lowpassOnePole 0.22` starting static renders from `0 Hz` spin-up -> speeding control smoothing to `3.8 Hz` gave instant authentic Leslie swirl from beat 0; (3) ear-checking `huilun_lumo` and `tuolilla_pyorin` reaffirmed that real human Finnish voice references (`fi_baritone_pop.wav`, `fi_tenor_rock.wav`) avoid `mode="synth"` register flip-flops.
+- **Mistakes & mechanism:** Adding `"→ Continue New Phrase"` to Phrase's right-click context menu bumped it from 10 to 11 items, crossing `open_context_menu`'s `len > 10` compact-row threshold (`32 -> 28 px`) and breaking `test_bug021`'s `del_idx * 32.0` click -> caught immediately by the full `pytest -q tests` run and fixed cleanly by raising the compact threshold to `> 11`.
+- **Next:** Queue open (`WORK.md` `## Now` empty, 0 open bugs, 0 `L01`/`L02` lamps). Ready for Henri's next songwriting session or Modal GPU / local feature card (`WRK-013`, `WRK-057`, `WRK-058`).
+
 ## 2026-12-23 — Session 036: Fix `BUG-060`/`061`, Ship Live Revolver WASM MIDI + `Key: preview` FX Pipeline + `∞ Ring`, 5 New Gestate WASM Cartridges & *Musiikki elää taas* YouTube Album
 
 - **Decisions:** `DEC-078` (see [DECISIONS.md](DECISIONS.md)).
@@ -51,53 +101,3 @@
 - **Learned:** (1) Benchmarking real full-length 10-channel WASM FX projects (`kokeilu3_kaleidoskooppi`, 150 s) caught an x86 IEEE-754 subnormal trap (`27.6 s -> 0.19 s`, `146×` speedup) and a 4,021-hit C `soft_limit` cliff (`0.98 -> 0.753`) that short 2 s test clips never reached; (2) live playback and offline bounce must share identical clip-edge micro-fades (`8 ms` / `25–250 ms`), otherwise offline WAVs sound clean while live editor playback pops on non-zero takes; (3) ear-checking on both full-range monitors and laptop speakers reveals upper-bass masking (`200–400 Hz`) and `2–6 kHz` vocal/shimmer harshness immediately.
 - **Mistakes & mechanism:** (1) `soft_limit(x)` used `if (|x| > 0.98) return tanhf(x)` without checking continuity at the threshold (`tanhf(0.98) = 0.753 != 0.98`) -> now pinned by monotonic/max-step ramp test `test_bug055_smooth_soft_limit_zero_cliff_and_live_clip_edge_declick`; (2) `lab_board` omitted `capture_wheel=True` when first drawn -> now asserted across all 4 board hit regions in `test_bug052_lab_board_wheel_and_scrollbar_vertical_horizontal_scroll`.
 - **Next:** Working tree clean on `main`; next roadmap candidates in `WORK.md` are `WRK-034` (project format compatibility & self-contained project bundle), `WRK-029` (live MIDI controller input), and `WRK-050` (Finnish SVS word-boundary & quantity clarity).
-
-## 2026-12-21 — Session 031: Fix `BUG-032`/`033`/`034`, Ship 6:00 *"Neito Pulassa"* (`tools/generate_neito_pulassa.py`) & Deluxe Remaster of *Ihminen, Kone ja Talvi*
-
-- **Decisions:** `DEC-043`–`DEC-049` (archived in [DECISIONS-2026-12-early.md](docs/archive/DECISIONS-2026-12-early.md)).
-
-### Kaizen
-
-- **Learned:** Real human-reference `mode="morph"`/`mode="sculpt"` preserves `ZeroShotTimbreEncoder`'s consonant articulation manifold far better than pure vowel-sweep `mode="synth"`, and DAW-style terminal automation latching (`beats >= last_end_beat`) is essential whenever clip/reverb tails extend past the last arranged bar.
-- **Mistakes & mechanism:** (1) Initial `test2` extension copied the original `mode="synth"` reference and `B4–G5` range without dry-stem ear-checking -> isolated via 8-way XPU A/B and fixed along with `BUG-032`; (2) five earlier winter-album scripts used `x`/`y` instead of `beat`/`value` on `curve_outro`, and `evaluate_automation_samples()` snapped back to `0 dB` after `end_beat` -> both caught by Henri's ear-check & RMS tail inspection and permanently fixed via `BUG-034` + regression test.
-- **Next:** Commit starter engine defaults + `BUG-040`/`041`/`042` + `WRK-037` (Gestate WASM FX Cartridges) whenever Henri wants; future sessions can pull `WRK-037` (Gestate WASM FX Cartridges) or `WRK-034` (Project Format Compatibility & Self-Contained Bundle).
-
-## 2026-12-21 — Session 030: Ship `WRK-031` Label Propagation & Clip Tails (`SPEC-027`), `WRK-028` Automation Presets & GPU Curve Editor (`SPEC-028`), and `WRK-033` Track Multi-Select, Copy/Paste & Cross-Lane Auto Drag (`SPEC-029`)
-
-- **Decisions:** `DEC-041`–`DEC-042` (archived in [DECISIONS-2026-12-early.md](docs/archive/DECISIONS-2026-12-early.md)).
-
-### Kaizen
-
-- **Learned:** (1) Checking `audio.render.*` vs `render.*` command prefixes in `core/graph.py` immediately caught that `StudioRunner` names audio renders `audio.render.<engine_id>`. (2) Auto-advancing `offset_beat` past conflicting same-`(channel, param)` automations on `Ctrl+D`/`Ctrl+V` prevents frustrating `OverlappingAutomationError` failures during rapid multi-item arranging while preserving strict overlap validation on explicit `track.move_auto`.
-- **Mistakes & mechanism:** Visual PNG inspection of `/tmp/curve_editor_spec028.png` caught slightly clipped preset button labels at `56 px` (`Fade Ou`, `Duck / D`) -> widened preset buttons to `68 px` with crisp short labels and re-verified zero clipping across both `/tmp/curve_editor_spec028.png` and `/tmp/track_spec029_multiselect.png`; full `pytest -q tests` (`172 passed, 9 skipped`) + `tools/gate.py` 7/7 green.
-- **Next:** Ready to commit `WRK-031` + `WRK-028` + `WRK-033`, or pull `WRK-029` (Live MIDI Controller Input) / `WRK-030` (Expanded Gestate WASM Cartridge Library) next!
-
-## 2026-12-21 — Session 029: Ship `WRK-032` Composable Stackable Note Shells ("Nuottikuoret") & Lead-In/Tail-Out Note Slides (`SPEC-026`)
-
-- **Decisions:** `DEC-040` (archived in [DECISIONS-2026-12-early.md](docs/archive/DECISIONS-2026-12-early.md)).
-
-### Kaizen
-
-- **Learned:** Applying `slide` directly to `GestureStream.nominal_midi` (outside the `±200c` `pitch_dev_cents` clamp) unlocks full multi-semitone / octave glides in Gestate WASM cartridges (`gestate_violin_v1` glided `364.7 Hz → 435.0 Hz → 342.9 Hz` in `67.8 ms`!) while keeping `vibrato` cleanly in `pitch_dev_cents`.
-- **Mistakes & mechanism:** Caught a missing `Sequence` typing import in `engine/wasm_synth_engine.py` and verified `ScreenCanvas.polyline` + `polygon` signatures via `inspect.signature` before emitting curves/diamonds -> zero runtime errors on first render, visually verified `/tmp/note_shells_piano_roll.png` clean with zero overlap, full suite `167 passed, 9 skipped`, and `tools/gate.py` 7/7 green.
-- **Next:** Ready to commit `WRK-032` and try gothic violin slides in `test2` (or pull `WRK-031` Derived Label Propagation & Track Clip Lead-In/Tail Markers next!).
-
-## 2026-12-21 — Session 028: Ship `WRK-026` Track Lane & Mixer Channel Reordering (`SPEC-024`) and `WRK-027` Phrase Time Signatures & Mid-Track Meter Changes (`SPEC-025`)
-
-- **Decisions:** `DEC-037`–`DEC-039` (archived in [DECISIONS-2026-12-early.md](docs/archive/DECISIONS-2026-12-early.md)).
-
-### Kaizen
-
-- **Learned:** (1) Omitting default canonical fields (`pending=False`, `time_sig="4/4"`, empty `meter_changes`) inside `core/kinds.py` normalizers lets new studio capabilities ship with zero content-hash churn across existing projects and tests. (2) Measuring per-FX-module RMS & band tilt directly on real user projects (`test2`) pinpointed both the `+4.7 dB` uncompensated `drive` jump and `-6.7 dB` uncompensated peak-detector compressor loss in minutes.
-- **Mistakes & mechanism:** Visual PNG inspection of `track_mid_meter_changes.png` caught inner beat lines drawing over meter header pills (`WRK-027`); in `BUG-030` initial verification, calling `audio.seek(b32)` before the first `fill()` after `publish_scene(..., start_frame=0)` got reset by the pending slot install, caught immediately by checking beats 0..32 vs 32..64 RMS. Verified `pytest -q tests` (`164 passed, 9 skipped`) + `tools/gate.py` 7/7 green.
-- **Next:** Ready to commit `WRK-026` + `WRK-027` + `BUG-030` (or pull `WRK-028` Interactive `curve` Editor + HTML-style 1-Click Automation Presets next!).
-
-## 2026-12-21 — Session 027: Ship `WRK-025` Non-Blocking Render & Recompute Queue, Queued/Rendering Node States & Empty Take Placeholders (`SPEC-023`)
-
-- **Decisions:** `DEC-036` (archived in [DECISIONS-2026-12-early.md](docs/archive/DECISIONS-2026-12-early.md)).
-
-### Kaizen
-
-- **Learned:** (1) Auditing `StudioApp._lock` caught the hidden freeze that a simple background thread wouldn't solve: snapshotting immutable `RenderRequest`s (and an isolated `ProvenanceGraph.from_dict(graph.to_dict())` copy for DSP arrangement/mix bounces) makes heavy work 100% lock-free in `< 2 ms` with zero race conditions. (2) Keeping `_sync_render_anchor()` aware of matching `pending=True` placeholders prevents the Phrase Editor's bottom Take Bar from clearing while a freshly queued placeholder is rendering.
-- **Mistakes & mechanism:** First visual check of `queued_and_rendering_track.png` caught that `live_render` Topbar overlay wasn't re-emitted inside `_render_studio()` when `render_busy` was True -> added a 2-line patch inside `_render_studio()` + queue status in Canvas Node Inspector and re-verified both PNGs (`RENDERING 0.3s · Acoustic Piano +1q` clean and zero overlap).
-- **Next:** Ready to commit `WRK-025` and enjoy lag-free scrolling + non-blocking queued rendering while composing!

@@ -79,40 +79,147 @@ class CmdLiveIOMixin:
             if res is None:
                 raise RuntimeError("Live MIDI recording hook is not active in this headless bus")
             rec_n = int(res.get("recorded_count", 0))
+            curves_n = int(res.get("curves_created", 0))
             pid = str(res.get("phrase_id") or "")
-            if rec_n <= 0:
-                return "MIDI recording stopped (0 notes captured — no changes)", res, False, "midi.rec_stop"
+            if rec_n <= 0 and curves_n <= 0:
+                return "MIDI recording stopped (0 notes / 0 curves captured — no changes)", res, False, "midi.rec_stop"
+            parts: list[str] = []
+            if rec_n > 0:
+                parts.append(f"{rec_n} MIDI note(s)")
+            if curves_n > 0:
+                parts.append(f"{curves_n} CC curve(s)")
             return (
-                f"Recorded {rec_n} MIDI note(s) into {pid} ({res.get('mode', 'overdub')})",
+                f"Recorded {' + '.join(parts)} into {pid} ({res.get('mode', 'overdub')})",
                 res,
                 True,
                 "midi.rec_stop",
             )
 
-        if v in ("midi.note_on", "midi.note_off", "midi.cc"):
+        if v in ("midi.note_on", "midi.note_off", "midi.cc", "midi.pitch_bend", "midi.aftertouch"):
             beat_override = float(kw["beat"]) if "beat" in kw else None
+            ch = max(0, min(15, int(kw.get("channel", "0"))))
             if v == "midi.note_on":
                 if len(args) < 1:
                     raise ValueError("Usage: midi.note_on <pitch> [vel=100] [beat=<float>]")
                 pitch = max(0, min(127, int(args[0])))
                 vel = max(0, min(127, int(kw.get("vel", args[1] if len(args) >= 2 else "100"))))
-                res = self._call_hook("midi_inject", "note_on", pitch, vel, 0, 0, beat_override)
+                res = self._call_hook("midi_inject", "note_on", pitch, vel, 0, 0, beat_override, ch)
                 canon = format_command("midi.note_on", pitch, vel=vel)
                 return f"MIDI Note-On {pitch} (vel={vel})", dict(res or {}), False, canon
             if v == "midi.note_off":
                 if len(args) < 1:
                     raise ValueError("Usage: midi.note_off <pitch> [beat=<float>]")
                 pitch = max(0, min(127, int(args[0])))
-                res = self._call_hook("midi_inject", "note_off", pitch, 0, 0, 0, beat_override)
+                res = self._call_hook("midi_inject", "note_off", pitch, 0, 0, 0, beat_override, ch)
                 canon = format_command("midi.note_off", pitch)
                 return f"MIDI Note-Off {pitch}", dict(res or {}), False, canon
+            if v == "midi.pitch_bend":
+                if len(args) < 1:
+                    raise ValueError("Usage: midi.pitch_bend <value:-8192..8191> [channel=0] [beat=<float>]")
+                val = max(-8192, min(8191, int(args[0])))
+                res = self._call_hook("midi_inject", "pitch_bend", 0, 0, -1, val, beat_override, ch)
+                canon = format_command("midi.pitch_bend", val)
+                return f"MIDI Pitch Bend {val:+d}", dict(res or {}), False, canon
+            if v == "midi.aftertouch":
+                if len(args) < 1:
+                    raise ValueError("Usage: midi.aftertouch <value:0..127> [channel=0] [beat=<float>]")
+                val = max(0, min(127, int(args[0])))
+                res = self._call_hook("midi_inject", "aftertouch", 0, 0, -2, val, beat_override, ch)
+                canon = format_command("midi.aftertouch", val)
+                return f"MIDI Aftertouch {val}", dict(res or {}), False, canon
             if len(args) < 2:
-                raise ValueError("Usage: midi.cc <cc> <value> [beat=<float>]")
+                raise ValueError("Usage: midi.cc <cc> <value> [channel=0] [beat=<float>]")
             cc = max(0, min(127, int(args[0])))
             val = max(0, min(127, int(args[1])))
-            res = self._call_hook("midi_inject", "cc", 0, 0, cc, val, beat_override)
+            res = self._call_hook("midi_inject", "cc", 0, 0, cc, val, beat_override, ch)
             canon = format_command("midi.cc", cc, val)
             return f"MIDI CC {cc}={val}", dict(res or {}), False, canon
+
+        if v == "midi.learn":
+            if len(args) < 3:
+                raise ValueError(
+                    "Usage: midi.learn <voice_knob|fx_param|mixer_gain|mixer_pan|mixer_master_gain> <node_id> <param> "
+                    "[cc=<0..127|pb|at>] [channel=omni|0..15] [min=<f>] [max=<f>] [step=<f>] [invert=true|false]"
+                )
+            from core.midi_cc import VALID_MIDI_TARGET_KINDS, parse_midi_source_token
+
+            tk = args[0].strip().lower()
+            if tk not in VALID_MIDI_TARGET_KINDS:
+                raise ValueError(f"Unsupported MIDI learn target_kind `{tk}`")
+            nid = self._resolve_node_ref(args[1])
+            if nid not in g:
+                raise ValueError(f"Target node `{args[1]}` not found")
+            prm = args[2].strip()
+            min_v = float(kw["min"]) if "min" in kw else None
+            max_v = float(kw["max"]) if "max" in kw else None
+            step_v = float(kw["step"]) if "step" in kw else None
+            inv = _as_bool(kw.get("invert"), False)
+            lbl = kw.get("label", "").strip()
+            ch_raw = kw.get("channel", "omni").strip().lower()
+            ch_val = -1 if ch_raw in ("", "omni", "any", "-1") else max(0, min(15, int(ch_raw)))
+            src_kind: str | None = None
+            src_cc: int | None = None
+            if "cc" in kw and kw["cc"].strip():
+                src_kind, src_cc = parse_midi_source_token(kw["cc"])
+            res = self._call_hook(
+                "midi_learn", tk, nid, prm, src_kind, src_cc, ch_val, min_v, max_v, step_v, inv, lbl
+            )
+            if res is None:
+                raise RuntimeError("Live MIDI learn hook is not active in this headless bus")
+            canon = format_command("midi.learn", tk, nid, prm, cc=kw.get("cc") or None)
+            if res.get("armed"):
+                return f"MIDI Learn armed for {res.get('label', prm)} — twist any hardware CC or Pitch Bend", res, False, canon
+            return f"Bound {res.get('source_label', 'MIDI')} -> {res.get('label', prm)}", res, False, canon
+
+        if v == "midi.learn_cancel":
+            res = self._call_hook("midi_learn_cancel")
+            return "MIDI Learn cancelled", dict(res or {}), False, "midi.learn_cancel"
+
+        if v == "midi.unlearn":
+            if len(args) < 1:
+                raise ValueError("Usage: midi.unlearn <binding_id|all>")
+            target = args[0].strip()
+            res = self._call_hook("midi_unlearn", target)
+            if res is None:
+                raise RuntimeError("Live MIDI unlearn hook is not active in this headless bus")
+            n_rem = int(res.get("removed", 0))
+            return f"Removed {n_rem} MIDI CC binding(s)", res, False, format_command("midi.unlearn", target)
+
+        if v == "midi.bindings":
+            res = self._call_hook("midi_bindings")
+            if res is None:
+                res = {"bindings": [], "armed": None}
+            n = len(res.get("bindings") or [])
+            return f"{n} active MIDI CC binding(s)", res, False, "midi.bindings"
+
+        if v == "midi.cc_rec_start":
+            raw_tid = args[0] if args else kw.get("track", "")
+            tid = self._resolve_node_ref(raw_tid) if raw_tid else str(self._call_hook("midi_default_track_id") or "")
+            if not tid or tid not in g:
+                raise ValueError("Usage: midi.cc_rec_start [track=<id>] (no active track found)")
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"`midi.cc_rec_start` requires a `track` node, got `{tr.kind}`")
+            if not tr.is_editable:
+                raise ValueError(f"Track `{tid}` is derived (immutable) — Thaw a copy to record CC automation")
+            res = self._call_hook("midi_cc_rec_start", tid)
+            if res is None:
+                raise RuntimeError("Live MIDI CC recording hook is not active in this headless bus")
+            return f"MIDI CC automation recording armed on {tr.name or tid}", res, False, format_command("midi.cc_rec_start", tid)
+
+        if v == "midi.cc_rec_stop":
+            res = self._call_hook("midi_cc_rec_stop")
+            if res is None:
+                raise RuntimeError("Live MIDI CC recording hook is not active in this headless bus")
+            n_curves = int(res.get("curves_created", 0))
+            if n_curves <= 0:
+                return "MIDI CC automation stopped (0 CC samples captured)", res, False, "midi.cc_rec_stop"
+            return (
+                f"Recorded {n_curves} simplified CC automation curve(s) onto {res.get('track_id', 'track')}",
+                res,
+                True,
+                "midi.cc_rec_stop",
+            )
 
         # --- Live Audio / Microphone Recording (`SPEC-050` / `WRK-054`) ---
 

@@ -1058,6 +1058,7 @@ class GessoTrackMixerMixin:
         palette = [0x0284C7, 0x059669, 0x7C3AED, 0xD97706, 0x0EA5E9]
         wf_col = C(240, 249, 255, 115)
         wf_tail_col = C(226, 232, 240, 62)
+        repeat_counts = compute_clip_repeat_counts(clips)
         for idx, cl in enumerate(clips):
             lid = str(cl.get("lane_id", ""))
             if lid not in lane_y_map:
@@ -1174,6 +1175,7 @@ class GessoTrackMixerMixin:
             if len(cl_lbl) > max(6, int(cw_core // 7)):
                 cl_lbl = cl_lbl[: max(5, int(cw_core // 7) - 1)] + "…"
             sc.text(cx_core + 7.0, ly + 12.0, cl_lbl, font_size=10.5, bold=True, color=C.from_hex(0x94A3B8 if is_clip_silenced else 0xF8FAFC))
+            self._draw_clip_repeat_badge(sc, C, cx_core, ly, cw_core, repeat_counts.get(str(cl.get("clip_id")), 1))
             if cw_core >= 58.0:
                 if is_missing:
                     sub_t = "⚠ Missing Take (Sync!)"
@@ -1391,6 +1393,7 @@ class GessoTrackMixerMixin:
                 if enabled_c and lx_b + bw_c < tx + tw - 190.0:
                     nb.button(wid, lbl, accent=C.from_hex(acc), rect=(lx_b, bar_y + 3.0, bw_c, 26.0))
                     lx_b += bw_c + 4.0
+            lx_b = self._render_track_variation_buttons(nb, C, track, bar_y, lx_b, tx + tw - 110.0)
         if self._tr_selected_auto_id and lx_b + 86.0 < tx + tw - 110.0:
             nb.button("btn_tr_edit_curve", "✎ Curve", accent=C.from_hex(0x7C3AED), rect=(lx_b, bar_y + 3.0, 74.0, 26.0))
             lx_b += 78.0
@@ -1791,10 +1794,9 @@ class GessoTrackMixerMixin:
                 add_opts.append((f"wasm_fx:{wc.id}", f"⚡ {wc.name[:13]}"))
             if not any(k == self._fx_add_type for k, _ in add_opts):
                 self._fx_add_type = add_opts[0][0]
-            add_dd_r = (cx + cw - 426.0, fx_y + 6.0, 140.0, 26.0)
-            add_btn_r = (cx + cw - 280.0, fx_y + 6.0, 56.0, 26.0)
-            nb.dropdown("fx_add_sel", "", add_opts, value=self._fx_add_type, rect=add_dd_r)
-            nb.button("btn_fx_add", "+ FX", accent=C.from_hex(0x0284C7), rect=add_btn_r)
+            nb.button("btn_fx_browse_wasm", "◈ FX", accent=C.from_hex(0x7C3AED), rect=(cx + cw - 486.0, fx_y + 6.0, 54.0, 26.0))
+            nb.dropdown("fx_add_sel", "", add_opts, value=self._fx_add_type, rect=(cx + cw - 426.0, fx_y + 6.0, 140.0, 26.0))
+            nb.button("btn_fx_add", "+ FX", accent=C.from_hex(0x0284C7), rect=(cx + cw - 280.0, fx_y + 6.0, 56.0, 26.0))
 
             preset_opts = [(k, k.replace("_", " ").title()) for k in sorted(FX_ROLE_PRESETS.keys())]
             cur_preset = str(fx_node.payload.get("preset", ""))

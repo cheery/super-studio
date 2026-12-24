@@ -1,0 +1,115 @@
+# @id: gestate_bottleneck_v1
+# @name: Gestate Physical Bottleneck String (Waveguide)
+# @style: plucked_guitar
+# @tail_sec: 2.2
+# Physical Karplus-Strong sliding waveguide string (`slide`) + acoustic wood body resonance,
+# harvested from `gestate/examples/audio/bottleneck.ges` and driven live by Super Studio's Gesture Controller.
+
+# ── Named Gesture Control Slots ──────────────────────────────────────────
+gHzChan : Chan Float
+gHzChan = chan
+gHz : Sig Float
+gHz = 220.0 ::: mkSig (wait gHzChan)
+
+gAmpChan : Chan Float
+gAmpChan = chan
+gAmp : Sig Float
+gAmp = 0.0 ::: mkSig (wait gAmpChan)
+
+gBrightChan : Chan Float
+gBrightChan = chan
+gBright : Sig Float
+gBright = 0.55 ::: mkSig (wait gBrightChan)
+
+gNoiseChan : Chan Float
+gNoiseChan = chan
+gNoise : Sig Float
+gNoise = 0.15 ::: mkSig (wait gNoiseChan)
+
+gOnsetChan : Chan Float
+gOnsetChan = chan
+gOnset : Sig Float
+gOnset = 0.0 ::: mkSig (wait gOnsetChan)
+
+gVoicingChan : Chan Float
+gVoicingChan = chan
+gVoicing : Sig Float
+gVoicing = 0.0 ::: mkSig (wait gVoicingChan)
+
+# ── User Knobs ───────────────────────────────────────────────────────────
+bodyWoodChan : Chan Float
+bodyWoodChan = chan
+bodyWood : Sig Float
+bodyWood = 0.60 ::: mkSig (wait bodyWoodChan)
+
+dampingChan : Chan Float
+dampingChan = chan
+damping : Sig Float
+damping = 0.55 ::: mkSig (wait dampingChan)
+
+reverbMixChan : Chan Float
+reverbMixChan = chan
+reverbMix : Sig Float
+reverbMix = 0.24 ::: mkSig (wait reverbMixChan)
+
+# ── Variable-Length Sliding Karplus-Strong Waveguide ─────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+safeHz : Float -> Float
+safeHz h = clamp 55.0 2400.0 h
+
+fHz : Sig Float
+fHz = slew 0.035 (!safeHz gHz)
+
+loopLen : Sig Float
+loopLen = map (h => clamp 18.0 1000.0 (sampleRate / h)) fHz
+
+amp : Sig Float
+amp = slew 0.004 (!unit gAmp)
+
+bright : Sig Float
+bright = slew 0.004 (!unit gBright)
+
+wood : Sig Float
+wood = !unit bodyWood
+
+dampK : Sig Float
+dampK = !unit damping
+
+# Crisp pluck excitation burst on onset + subtle finger/slide scrape when sustaining
+onsetGate : Sig Gate
+onsetGate = gateOn (map (x => x > 0.22) (!unit gOnset))
+
+pluckBurst : Sig Float
+pluckBurst = lowpassSvf (1200.0 + 4800.0 * bright) 0.22 (white 733)
+           * (0.36 * perc 140.0 onsetGate * (0.35 + 0.65 * amp))
+
+slideScrape : Sig Float
+slideScrape = 0.012 * !unit gNoise * amp * !unit gVoicing
+            * bandpassSvf (1400.0 + 2200.0 * bright) 0.35 (white 911)
+
+pick : Sig Float
+pick = pluckBurst + slideScrape
+
+# Waveguide string: interpolated `slide` loop with soft-clipped feedback (zero runaway, natural steel warmth!)
+wireRaw : Sig Float
+wireRaw = slide 1024 (y x => softClip (x + 0.991 * y)) loopLen pick
+
+# Body tone & acoustic cigar-box / guitar cavity resonances
+wireTone : Sig Float
+wireTone = lowpassSvf (1400.0 + (1.0 - 0.55 * dampK) * (2400.0 + 3200.0 * bright)) 0.18 (dcBlock wireRaw)
+
+bodyRes : Sig Float
+bodyRes = (0.018 + 0.028 * wood) * resonate (!215.0) 0.14 wireTone
+        + (0.016 + 0.026 * wood) * resonate (!420.0) 0.12 wireTone
+        + (0.010 + 0.016 * wood) * resonate (!860.0) 0.08 wireTone
+
+voiced : Sig Float
+voiced = 2.6 * wireTone + 2.8 * bodyRes
+
+wet : Sig Float
+wet = !unit reverbMix
+
+sound : Sig Float
+sound = brickwall 0.92 ((1.0 - 0.25 * wet) * voiced + wet * reverb 2.1 0.38 voiced)

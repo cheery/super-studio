@@ -1,0 +1,160 @@
+# @id: gestate_moog_sub_v1
+# @name: Gestate Classic Subtractive & Moog Synth (6-Voice)
+# @style: keyboard_synth
+# @tail_sec: 1.8
+# "Back to the Roots" classic subtractive & Minimoog-inspired synthesizer:
+#   1. Continuous 4-wave morph (`wave`): Pure Sine (0.0) -> Triangle (0.33) -> Saw (0.67) -> Square (1.0)
+#   2. Single pure oscillator (`fat = 0.0`) <-> fat 3-oscillator detuned Minimoog + sub-octave stack (`fat = 1.0`)
+#   3. Warm 24 dB Moog Ladder filter (`lowpassLadder`) with key-tracking, resonance & envelope sweep
+#   4. Morphable envelope (`shape`): snappy analog pluck/bass (0.0) -> sustained lead (0.5) -> warm swell (1.0)
+
+Key := Key Int Int
+
+voices poly 6 subVoice : Sig Float
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+waveChan : Chan Float
+waveChan = chan
+wave : Sig Float
+wave = 0.66 ::: mkSig (wait waveChan)
+
+fatChan : Chan Float
+fatChan = chan
+fat : Sig Float
+fat = 0.55 ::: mkSig (wait fatChan)
+
+cutoffChan : Chan Float
+cutoffChan = chan
+cutoff : Sig Float
+cutoff = 0.58 ::: mkSig (wait cutoffChan)
+
+resonanceChan : Chan Float
+resonanceChan = chan
+resonance : Sig Float
+resonance = 0.36 ::: mkSig (wait resonanceChan)
+
+envModChan : Chan Float
+envModChan = chan
+envMod : Sig Float
+envMod = 0.52 ::: mkSig (wait envModChan)
+
+shapeChan : Chan Float
+shapeChan = chan
+shape : Sig Float
+shape = 0.42 ::: mkSig (wait shapeChan)
+
+# ── Helpers ──────────────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 24.0 3600.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.08 1.0 (toFloat v / 127.0)
+
+wv : Sig Float
+wv = !unit wave
+
+ft : Sig Float
+ft = !unit fat
+
+cut : Sig Float
+cut = !unit cutoff
+
+res : Sig Float
+res = !unit resonance
+
+emod : Sig Float
+emod = !unit envMod
+
+shp : Sig Float
+shp = !unit shape
+
+# ── 4-Stage Smooth Waveform Morph: Sine (0) -> Tri (0.33) -> Saw (0.67) -> Square (1.0)
+wSin : Sig Float
+wSin = map (x => clamp 0.0 1.0 (1.0 - 3.0 * x)) wv
+
+wTri : Sig Float
+wTri = map (x => clamp 0.0 1.0 (1.0 - abs (3.0 * x - 1.0))) wv
+
+wSaw : Sig Float
+wSaw = map (x => clamp 0.0 1.0 (1.0 - abs (3.0 * x - 2.0))) wv
+
+wSqr : Sig Float
+wSqr = map (x => clamp 0.0 1.0 (3.0 * x - 2.0)) wv
+
+osc1 : Sig Float -> Sig Float
+osc1 hz = wSin * sine hz + wTri * triangle hz + wSaw * saw hz + wSqr * square hz
+
+# Fat Minimoog 3-oscillator + sub-octave (-1 oct) stack (`fat = 0` -> pure single roots oscillator!)
+detUp : Sig Float -> Sig Float
+detUp hz = zip (h f => centsHz (2.0 + 13.0 * f) h) hz ft
+
+detDn : Sig Float -> Sig Float
+detDn hz = zip (h f => centsHz (negate (2.0 + 13.0 * f)) h) hz ft
+
+subHz : Sig Float -> Sig Float
+subHz hz = map (h => clamp 22.0 1800.0 (h * 0.5)) hz
+
+oscStack : Sig Float -> Sig Float
+oscStack hz = (1.0 - 0.55 * ft) * osc1 hz
+            + (0.36 * ft) * osc1 (detUp hz)
+            + (0.36 * ft) * osc1 (detDn hz)
+            + (0.42 * ft) * (0.65 * sine (subHz hz) + 0.35 * triangle (subHz hz))
+
+# ── Morphable Amp & Filter Envelopes (`shape`: Pluck -> Lead -> Swell) ───
+pluckAmpSpec : Adsr
+pluckAmpSpec = Adsr 0.004 0.28 0.14 0.22
+
+leadAmpSpec : Adsr
+leadAmpSpec = Adsr 0.012 0.24 0.76 0.34
+
+swellAmpSpec : Adsr
+swellAmpSpec = Adsr 0.42 0.45 0.84 0.95
+
+ePluckW : Sig Float
+ePluckW = map (x => clamp 0.0 1.0 (1.0 - 2.0 * x)) shp
+
+eLeadW : Sig Float
+eLeadW = map (x => clamp 0.0 1.0 (1.0 - abs (2.0 * x - 1.0))) shp
+
+eSwellW : Sig Float
+eSwellW = map (x => clamp 0.0 1.0 (2.0 * x - 1.0)) shp
+
+ampEnv : Sig Gate -> Sig Float
+ampEnv g = ePluckW * adsr pluckAmpSpec g + eLeadW * adsr leadAmpSpec g + eSwellW * adsr swellAmpSpec g
+
+filtEnvSpec : Adsr
+filtEnvSpec = Adsr 0.006 0.42 0.22 0.35
+
+filtEnv : Sig Gate -> Sig Float
+filtEnv g = (1.0 - 0.55 * eSwellW) * adsr filtEnvSpec g + (0.55 * eSwellW) * adsr swellAmpSpec g
+
+# Key-tracked 24 dB Moog ladder cutoff + warm pre-ladder analog saturation
+cutHz : Sig Gate -> Sig Key -> Sig Float
+cutHz g s = map (x => clamp 55.0 13500.0 x)
+    (55.0 + 0.45 * !hzOf s + (120.0 + 7200.0 * cut * cut) * (0.20 + 0.80 * (1.0 - emod) + 0.80 * emod * filtEnv g))
+
+qSig : Sig Float
+qSig = map (r => clamp 0.02 0.86 (0.04 + 0.80 * r)) res
+
+subVoice : Sig Gate -> Sig Key -> Sig Float
+subVoice g s = lowpassLadder (cutHz g s) qSig (!softClip ((1.0 + 0.75 * ft) * oscStack (!hzOf s)) * ampEnv g)
+             * (0.42 * !velOf s)
+
+# ── Clean Analog Output Stage (with classic Moog resonance passband compensation!)
+dry : Sig Float
+dry = dcBlock ((1.35 + 1.25 * res) * poly)
+
+warmOut : Sig Float
+warmOut = 0.88 * !softClip (1.35 * compress (Comp 0.44 2.6 0.004 0.18) dry)
+
+# Subtle analog room sheen (only gently present on sustained/swell settings)
+roomAmt : Sig Float
+roomAmt = 0.06 + 0.22 * shp
+
+sound : Sig Float
+sound = brickwall 0.92 (dcBlock ((1.0 - 0.12 * roomAmt) * warmOut + roomAmt * reverb 1.4 0.12 warmOut))

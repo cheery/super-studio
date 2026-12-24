@@ -172,5 +172,16 @@
       },
       "description": "Gentle muted rhythmic tap"
     }
-  ]
+  ],
+  "family": "bells",
+  "tags": [
+    "triangle",
+    "metal",
+    "steel",
+    "bright",
+    "percussion",
+    "orchestral",
+    "sparkle"
+  ],
+  "description": "Crisp shimmering orchestral steel triangle with modal partials"
 }

@@ -67,6 +67,14 @@ class GessoEditorHandlersMixin:
         @nb.on_change("chk_lineage_all")
         def _on_toggle_lineage_all(ctx: Any) -> None:
             self.lineage_show_all = bool(ctx.value("chk_lineage_all"))
+            self._lineage_relayout_pending = True
+
+        @nb.on_click("btn_lineage_sort")
+        def _on_lineage_sort(_ctx: Any) -> None:
+            order = ("name", "kind_name", "raw")
+            cur = self.lineage_sort_mode if self.lineage_sort_mode in order else "name"
+            self.lineage_sort_mode = order[(order.index(cur) + 1) % len(order)]
+            self._lineage_relayout_pending = True
 
         @nb.on_click("btn_back_canvas")
         def _on_back_canvas(ctx: Any) -> None:
@@ -499,13 +507,15 @@ class GessoEditorHandlersMixin:
             if sc_node is not None and sc_node.is_editable and sid and cl in VALID_CLEFS:
                 self.run_command(format_command("score.update_staff", sc_node.id, sid, clef=cl), ctx=ctx, toast=False)
 
-        @nb.on_change("sc_staff_channel_sel")
-        def _on_sc_staff_channel(ctx: Any) -> None:
+        @nb.on_change("sc_staff_channel_in")
+        def _on_sc_staff_channel(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
             sc_node = self._active_score()
             sid = self._sc_selected_staff_id
-            ch_val = str(ctx.value("sc_staff_channel_sel")).strip()
+            ch_val = str(ev.get("value", "")).strip()
             if sc_node is not None and sc_node.is_editable and sid:
-                self.run_command(format_command("score.update_staff", sc_node.id, sid, channel=ch_val), ctx=ctx, toast=False)
+                self.run_command(format_command("score.update_staff", sc_node.id, sid, channel=ch_val), ctx=ctx)
 
         @nb.on_click("btn_sc_thaw_staff")
         def _on_sc_thaw_staff(ctx: Any) -> None:
@@ -1097,6 +1107,30 @@ class GessoEditorHandlersMixin:
                     self._stage_wasm_slider_change(v.id, f"knob.{kdef.id}", val, ctx=ctx)
                 return _h
             nb.on_change(f"voice_wasm_knob_{_ki}")(_make_wasm_knob_handler(_ki))
+
+            def _make_wasm_learn_handler(idx: int) -> Any:
+                def _hl(ctx: Any) -> None:
+                    v = self._active_voice()
+                    if v is None or not v.is_editable:
+                        return
+                    cart = self._active_wasm_cartridge(v)
+                    if cart is None or idx >= len(cart.knobs):
+                        return
+                    kdef = cart.knobs[idx]
+                    kp = f"knob.{kdef.id}"
+                    if self._is_midi_learn_armed_for("voice_knob", v.id, kp):
+                        self.run_command("midi.learn_cancel", ctx=ctx, toast=False)
+                    else:
+                        self.run_command(
+                            format_command(
+                                "midi.learn", "voice_knob", v.id, kp,
+                                min=float(kdef.min_val), max=float(kdef.max_val), step=float(kdef.step or 0.01),
+                            ),
+                            ctx=ctx,
+                        )
+                    self._render_studio(ctx)
+                return _hl
+            nb.on_click(f"btn_wasm_learn_{_ki}")(_make_wasm_learn_handler(_ki))
 
         @nb.on_change("voice_caption_area")
         def _on_voice_caption(ctx: Any, ev: dict[str, Any]) -> None:

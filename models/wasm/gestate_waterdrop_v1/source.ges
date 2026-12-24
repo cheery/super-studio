@@ -1,0 +1,133 @@
+# @id: gestate_waterdrop_v1
+# @name: Gestate Vesipisara / Waterdrop (8-Voice)
+# @style: mallet_perc
+# @tail_sec: 2.2
+# Physical Minnaert water-droplet & cavern-ripple polyphonic synth.
+# Models an entrained air bubble sweeping rapidly upward into musical pitch
+# ("plip / bloop!"), crisp surface-impact capillary splash, bouncing secondary
+# water-pool ripples, and a cool subterranean stone-cavern tail.
+
+Key := Key Int Int
+
+voices poly 8 dropVoice : Sig Float
+
+# ── User Knobs (distinct Chan Float prevents CSE merge) ──────────────────
+bloopChan : Chan Float
+bloopChan = chan
+bloop : Sig Float
+bloop = 0.72 ::: mkSig (wait bloopChan)
+
+sizeChan : Chan Float
+sizeChan = chan
+size : Sig Float
+size = 0.48 ::: mkSig (wait sizeChan)
+
+splashChan : Chan Float
+splashChan = chan
+splash : Sig Float
+splash = 0.34 ::: mkSig (wait splashChan)
+
+ripplesChan : Chan Float
+ripplesChan = chan
+ripples : Sig Float
+ripples = 0.42 ::: mkSig (wait ripplesChan)
+
+caveChan : Chan Float
+caveChan = chan
+cave : Sig Float
+cave = 0.38 ::: mkSig (wait caveChan)
+
+# ── Clamped Control Signals ──────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 110.0 4200.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.12 1.0 (toFloat v / 127.0)
+
+bp : Sig Float
+bp = !unit bloop
+
+sz : Sig Float
+sz = !unit size
+
+sp : Sig Float
+sp = !unit splash
+
+rp : Sig Float
+rp = !unit ripples
+
+cv : Sig Float
+cv = !unit cave
+
+nSplash : Sig Float
+nSplash = white 71
+
+# ── Minnaert Bubble Resonance (Upward Pitch Chirp into Musical Pitch) ────
+# Small drop (sz -> 0): ultra-fast crisp chirp (42/s). Big cavern drop (sz -> 1): rounder slower bloop (16/s).
+chirpCurve : Sig Gate -> Sig Float
+chirpCurve g = (1.0 - sz) * perc 42.0 g + sz * perc 16.0 g
+
+# Starts below target pitch and rockets UPWARD smoothly into exact musical pitch + slight surface-release lift!
+# At t=0: ~0.58*f0 (big bloop) -> settles cleanly onto 1.0*f0 -> tiny +5% rise as bubble pops!
+pitchRatio : Sig Gate -> Sig Float
+pitchRatio g = 1.0 - bp * (0.44 * chirpCurve g - 0.055 * (1.0 - perc 14.0 g))
+
+dropHz : Sig Gate -> Sig Key -> Sig Float
+dropHz g s = map (x => clamp 80.0 7800.0 x) (!hzOf s * pitchRatio g)
+
+# Clean liquid bubble envelope: smooth 3 ms rounded attack, crystal exponential decay
+bubbleEnv : Sig Gate -> Sig Float
+bubbleEnv g = (1.0 - perc 280.0 g) * ((1.0 - sz) * perc 15.0 g + sz * perc 5.5 g)
+
+# Pure Minnaert sine core + delicate capillary 2nd-mode ripple + faint glass harmonic
+bubbleCore : Sig Gate -> Sig Float -> Sig Float
+bubbleCore g f = 0.88 * sine f
+               + (0.11 + 0.14 * sp) * sine (map (x => clamp 120.0 9800.0 x) (f * 2.03)) * perc 28.0 g
+               + (0.04 + 0.08 * sp) * sine (map (x => clamp 160.0 11000.0 x) (f * 3.12)) * perc 46.0 g
+
+# Micro water-surface impact click + brief high-frequency capillary spray
+splashHit : Sig Gate -> Sig Float -> Sig Float
+splashHit g f = (0.14 + 0.42 * sp)
+              * bandpassSvf (map (x => clamp 1400.0 8200.0 x) (f * 3.4 + 1600.0)) 0.24 nSplash
+              * perc 220.0 g
+
+voiceAt : Sig Gate -> Sig Key -> Sig Float -> Sig Float
+voiceAt g s f = !velOf s * (bubbleCore g f * bubbleEnv g + splashHit g f)
+
+dropVoice : Sig Gate -> Sig Key -> Sig Float
+dropVoice g s = voiceAt g s (dropHz g s)
+
+# ── Bouncing Water-Pool Ripples (Delayed Crystalline Secondary Drops) ────
+rawDry : Sig Float
+rawDry = dcBlock (compress (Comp 0.45 2.6 0.002 0.12) (2.65 * poly))
+
+# Dual prime water-ripple echoes (185 ms & 312 ms) filtered through liquid resonant sheen
+ripPos1 : Sig Float
+ripPos1 = map (x => clamp 4000.0 24000.0 x) ((8800.0 + 7200.0 * sz) * (1.0 + 0.004 * sine 0.83))
+
+ripPos2 : Sig Float
+ripPos2 = map (x => clamp 4000.0 28000.0 x) ((14900.0 + 9600.0 * sz) * (1.0 + 0.004 * sine 0.67))
+
+rip1 : Sig Float
+rip1 = slide 32768 (old x => softClip (x + 0.46 * old)) ripPos1 (highpassSvf 420.0 0.14 rawDry) - highpassSvf 420.0 0.14 rawDry
+
+rip2 : Sig Float
+rip2 = slide 32768 (old x => softClip (x + 0.40 * old)) ripPos2 (bandpassSvf 1850.0 0.28 rawDry) - bandpassSvf 1850.0 0.28 rawDry
+
+ripplesSig : Sig Float
+ripplesSig = 0.58 * rp * (0.62 * rip1 + 0.45 * rip2)
+
+dryPlusRip : Sig Float
+dryPlusRip = rawDry + ripplesSig
+
+# ── Subterranean Stone-Cavern Reverb Tail ────────────────────────────────
+caveWet : Sig Float
+caveWet = reverb 2.35 0.32 (highpassSvf 220.0 0.12 dryPlusRip)
+
+sound : Sig Float
+sound = brickwall 0.88 (1.35 * ((1.0 - 0.24 * cv) * dryPlusRip + (0.95 * cv) * caveWet))

@@ -9,6 +9,7 @@ Provides:
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import math
 import os
@@ -86,6 +87,68 @@ def record_recent_project(
     except OSError:
         pass
     return items
+
+
+def replace_recent_project(
+    old_dir: Path | str,
+    new_dir: Path | str,
+    *,
+    recent_file: Path | str | None = None,
+) -> list[str]:
+    """Replace `old_dir` with `new_dir` in `recent_projects.json` (promoted to top, deduplicated)."""
+    rf = Path(recent_file).expanduser() if recent_file is not None else recent_projects_file()
+    old_s = str(Path(old_dir).expanduser().resolve())
+    new_s = str(Path(new_dir).expanduser().resolve())
+    items = [p for p in load_recent_projects(rf) if p not in (old_s, new_s)]
+    items.insert(0, new_s)
+    items = items[:_MAX_RECENT]
+    try:
+        rf.parent.mkdir(parents=True, exist_ok=True)
+        rf.write_text(json.dumps(items, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return items
+
+
+def next_sketch_project_name(
+    projects_root: Path | str | None = None,
+    *,
+    prefix: str = "luonnos",
+    today: _dt.date | None = None,
+) -> tuple[str, str]:
+    """Return `(dir_slug, display_title)` for the next free dated Quick Sketch project (`SPEC-058`)."""
+    root = Path(projects_root).expanduser().resolve() if projects_root is not None else default_projects_root()
+    pfx = slugify_project_name(prefix) or "luonnos"
+    d = today or _dt.date.today()
+    date_s = d.strftime("%Y-%m-%d")
+    label_pfx = pfx.replace("_", " ").title()
+    for idx in range(1, 1000):
+        slug = f"{pfx}_{date_s}_{idx:02d}"
+        if not (root / slug).exists():
+            return slug, f"{label_pfx} {date_s} #{idx}"
+    raise RuntimeError(f"Could not allocate a free sketch folder under {root}")
+
+
+def resolve_rename_project_dir(
+    current_dir: Path | str,
+    new_name: str,
+) -> tuple[Path, str]:
+    """Validate and resolve target sibling directory for `project.rename` (fail-closed, `SPEC-058`)."""
+    raw = str(new_name or "").strip()
+    if not raw:
+        raise ValueError("New project name cannot be empty")
+    if "/" in raw or "\\" in raw or raw in (".", "..") or ".." in raw:
+        raise ValueError(f"Invalid project name `{raw}` (use a plain song/folder name without path separators)")
+    slug = slugify_project_name(raw)
+    if not slug:
+        raise ValueError(f"Project name `{raw}` contains no valid filename characters")
+    cur = Path(current_dir).expanduser().resolve()
+    target = (cur.parent / slug).resolve()
+    if target.parent != cur.parent:
+        raise ValueError(f"Invalid target folder `{target}`")
+    if target != cur and target.exists():
+        raise FileExistsError(f"A folder named `{slug}` already exists in `{cur.parent}`")
+    return target, raw
 
 
 def _inspect_project_dir(pdir: Path, *, current_resolved: Path | None, recent_rank: int | None) -> dict[str, Any] | None:

@@ -1,0 +1,180 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_theremin_v1",
+  "name": "Gestate Heterodyne Theremin",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "bowed_strings",
+  "default_tail_sec": 2.2,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "deb6bf24ee490ef9ca12a1c3927f1676a4103333b5c41662b5e0339dd95f1661",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 185336,
+    "slot_count": 9,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [
+    {
+      "source": "derived.f0_hz",
+      "default": 440.0,
+      "min": 20.0,
+      "max": 8000.0,
+      "slot": 4
+    },
+    {
+      "source": "gesture.amplitude",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 6
+    },
+    {
+      "source": "gesture.brightness",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 2
+    },
+    {
+      "source": "gesture.noisiness",
+      "default": 0.05,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 8
+    },
+    {
+      "source": "gesture.voicing",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 7
+    }
+  ],
+  "knobs": [
+    {
+      "slot": 3,
+      "id": "glide",
+      "label": "Glide",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "vibrato",
+      "label": "Vibrato",
+      "default": 0.62,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 1,
+      "id": "tube_tone",
+      "label": "Tube Tone",
+      "default": 0.52,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "space_mix",
+      "label": "Space Mix",
+      "default": 0.42,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "monophonic",
+    "banks": {}
+  },
+  "presets": [
+    {
+      "id": "classic_tube",
+      "label": "Classic RCA Tube",
+      "description": "Warm 1930s heterodyne vacuum-tube Theremin with silky aerial glide & singing vibrato",
+      "knobs": {
+        "glide": 0.58,
+        "vibrato": 0.62,
+        "tube_tone": 0.52,
+        "space_mix": 0.42
+      }
+    },
+    {
+      "id": "scifi_saucer",
+      "label": "1955 Sci-Fi Saucer",
+      "description": "Wide hypnotic UFO portamento sweeps, deep wrist vibrato & cosmic spring space",
+      "knobs": {
+        "glide": 0.84,
+        "vibrato": 0.86,
+        "tube_tone": 0.6,
+        "space_mix": 0.66
+      }
+    },
+    {
+      "id": "time_portal",
+      "label": "Time-Machine Vortex",
+      "description": "Driven triode bite & dramatic sweeping portal arcs for time-travel techno",
+      "knobs": {
+        "glide": 0.72,
+        "vibrato": 0.78,
+        "tube_tone": 0.86,
+        "space_mix": 0.5
+      }
+    },
+    {
+      "id": "ghost_antenna",
+      "label": "Ghostly Crystal Antenna",
+      "description": "Fragile pure-sine eerie apparition floating in vast reverberant air",
+      "knobs": {
+        "glide": 0.66,
+        "vibrato": 0.48,
+        "tube_tone": 0.14,
+        "space_mix": 0.72
+      }
+    }
+  ],
+  "family": "experimental",
+  "tags": [
+    "theremin",
+    "scifi",
+    "eerie",
+    "retro",
+    "glide",
+    "solo",
+    "spooky",
+    "ghost"
+  ],
+  "description": "Continuous pitch-gliding retro sci-fi heterodyne theremin"
+}

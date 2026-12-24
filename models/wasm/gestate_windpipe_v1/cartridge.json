@@ -1,0 +1,161 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_windpipe_v1",
+  "name": "Gestate Physical Blown Pipe & Reed (Gesture)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "woodwind",
+  "default_tail_sec": 1.4,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "adf1297fc14384b8bdadc44f70da10781426e8a796eb3c04d34b36642eff99f2",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 185080,
+    "slot_count": 9,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [
+    {
+      "source": "derived.f0_hz",
+      "default": 146.83,
+      "min": 20.0,
+      "max": 8000.0,
+      "slot": 4
+    },
+    {
+      "source": "gesture.amplitude",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 2
+    },
+    {
+      "source": "gesture.brightness",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 5
+    },
+    {
+      "source": "gesture.noisiness",
+      "default": 0.18,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 7
+    },
+    {
+      "source": "gesture.onset_impulse",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 8
+    },
+    {
+      "source": "gesture.voicing",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 3
+    }
+  ],
+  "knobs": [
+    {
+      "slot": 1,
+      "id": "reed_buzz",
+      "label": "Reed Buzz",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "bore_res",
+      "label": "Bore Res",
+      "default": 0.65,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "room_mix",
+      "label": "Room Mix",
+      "default": 0.25,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "monophonic",
+    "banks": {}
+  },
+  "presets": [
+    {
+      "id": "folk_reed",
+      "label": "Folk Reed",
+      "knobs": {
+        "reed_buzz": 0.55,
+        "bore_res": 0.65,
+        "room_mix": 0.25
+      },
+      "description": "Expressive wooden reed pipe"
+    },
+    {
+      "id": "breathy_flute",
+      "label": "Soft Wood Flute",
+      "knobs": {
+        "reed_buzz": 0.18,
+        "bore_res": 0.78,
+        "room_mix": 0.38
+      },
+      "description": "Gentle hollow resonant pipe"
+    },
+    {
+      "id": "didgeridoo",
+      "label": "Buzzing Drone",
+      "knobs": {
+        "reed_buzz": 0.9,
+        "bore_res": 0.85,
+        "room_mix": 0.2
+      },
+      "description": "Gritty overtone-rich reed drone"
+    }
+  ],
+  "family": "winds",
+  "tags": [
+    "flute",
+    "wind",
+    "pipe",
+    "breath",
+    "nordic",
+    "folk",
+    "woodwind",
+    "airy"
+  ],
+  "description": "Breathy physical jet-driven windpipe & Nordic folk flute"
+}

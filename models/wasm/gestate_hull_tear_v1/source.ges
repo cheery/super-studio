@@ -1,0 +1,248 @@
+# @id: gestate_hull_tear_v1
+# @name: Gestate Titanic Hull Tear & Bowed Steel (6-Voice Stereo)
+# @style: keyboard_synth
+# @tail_sec: 5.5
+# Physical continuous bowed-metal / tearing ship-hull synthesizer:
+#   1. Organic non-repeating stick-slip stress surges (irrational slow wave intersections)
+#      creating erratic metallic groans, sudden plate-tearing swells & cold rivet creaks (`tear`)
+#   2. High-headroom 8-mode stiff cold-steel bulkhead resonator bank (`0.50x .. 10.6x`) with
+#      slow asymmetrical pressure-buckling pitch bend (`stress`) — zero brickwall fuzz!
+#   3. Glacial high-register bowed waterphone / tearing-steel shriek (`shriek`) blooming on surges
+#   4. True stereo bare-steel bulkhead chamber (asymmetric L/R `allpass` + low-damping `damped`
+#      steel plates) + scooped 300 Hz cold metal EQ + freezing oceanic stereo void (`abyss`)
+
+Key := Key Int Int
+
+voices hull 6 hullVoice : Sig Stereo
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+tearChan : Chan Float
+tearChan = chan
+tear : Sig Float
+tear = 0.62 ::: mkSig (wait tearChan)
+
+stressChan : Chan Float
+stressChan = chan
+stress : Sig Float
+stress = 0.68 ::: mkSig (wait stressChan)
+
+shriekChan : Chan Float
+shriekChan = chan
+shriek : Sig Float
+shriek = 0.54 ::: mkSig (wait shriekChan)
+
+swellChan : Chan Float
+swellChan = chan
+swell : Sig Float
+swell = 0.56 ::: mkSig (wait swellChan)
+
+abyssChan : Chan Float
+abyssChan = chan
+abyss : Sig Float
+abyss = 0.60 ::: mkSig (wait abyssChan)
+
+# ── Control Helpers & Dual-Speed Swell Envelopes ─────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+posGate : Float -> Float
+posGate x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 28.0 1400.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.10 1.0 (toFloat v / 127.0)
+
+panOfKey : Key -> Float
+panOfKey q = case q of
+    Key k v -> clamp (negate 0.68) 0.68 (toFloat (k - 42) / 28.0)
+
+tr : Sig Float
+tr = !unit tear
+
+st : Sig Float
+st = !unit stress
+
+sh : Sig Float
+sh = !unit shriek
+
+sw : Sig Float
+sw = !unit swell
+
+ab : Sig Float
+ab = !unit abyss
+
+fastEnvSpec : Adsr
+fastEnvSpec = Adsr 0.10 0.45 0.85 2.2
+
+slowEnvSpec : Adsr
+slowEnvSpec = Adsr 1.55 1.15 0.90 3.8
+
+envOf : Sig Gate -> Sig Float
+envOf g = (1.0 - sw) * adsr fastEnvSpec g + sw * adsr slowEnvSpec g
+
+# Slow buckling creep ramp that builds structural load while a note is held
+creepSpec : Adsr
+creepSpec = Adsr 2.60 0.80 1.00 4.0
+
+creepOf : Sig Gate -> Sig Float
+creepOf g = adsr creepSpec g
+
+nA : Sig Float
+nA = white 53
+
+nB : Sig Float
+nB = white 89
+
+# ── 1. Organic Non-Repeating Stick-Slip Friction & Tearing Surges ────────
+# Slow irregular structural groan swell (~0.4..1.8 Hz chaotic pressure wave)
+groanWave : Sig Float
+groanWave = 0.52 + 0.48 * sine (0.37 + 0.45 * st) * sine (0.91 + 0.62 * tr)
+
+# Intermittent violent plate-tearing bursts (fires irregularly when 3 irrational waves align!)
+tearSurge : Sig Float
+tearSurge = !posGate (2.8 * (sine (0.73 + 0.95 * tr) * sine (1.67 + 1.40 * st) + 0.45 * sine (2.83 + 2.1 * tr) - 0.36))
+
+# Fine stick-slip steel creaking chatter (metallic grit biting & slipping during surges)
+creakGrind : Sig Float
+creakGrind = !posGate (3.2 * (sine (6.1 + 11.0 * tr) * sine (9.7 + 15.0 * st) - 0.42))
+
+# Cold broadband metal-on-metal friction noise (kept clean & airy, high-headroom!)
+scrapeBed : Sig Float
+scrapeBed = 0.44 * bandpassSvf (820.0 + 2800.0 * sh) 0.38 nA
+          + 0.42 * highpassSvf (2100.0 + 2600.0 * sh) 0.24 nB
+          + 0.26 * bandpassSvf 220.0 0.32 nA
+
+# Strictly env-gated low-gain exciter (feeds high-Q resonators cleanly without clipping!)
+frictionExc : Sig Gate -> Sig Key -> Sig Float -> Sig Float
+frictionExc g s env = 0.055 * env * ((0.55 + 0.45 * groanWave) * scrapeBed
+    + (0.35 + 1.35 * tr) * tearSurge * scrapeBed
+    + (0.20 + 1.15 * tr) * (0.35 + 0.65 * tearSurge) * creakGrind * highpassSvf 1400.0 0.22 nB)
+
+# Subtle bowed-steel Helmholtz core (thin glassy metallic bow energy anchoring the pitch)
+bowCore : Sig Key -> Sig Float -> Sig Float -> Sig Float
+bowCore s f env = 0.032 * env * (0.45 + 0.55 * groanWave + 0.45 * tr * tearSurge)
+                * highpassSvf 80.0 0.16 (saw f - 0.52 * sine (map (x => clamp 30.0 14000.0 x) (f * 2.015)))
+
+# ── 2. Pressure-Buckling Cold Steel Bulkhead Modal Bank ──────────────────
+# Structural stress pitch curve: slow ominous downward bend + eerie irregular shudder!
+bucklingDrift : Sig Gate -> Sig Float
+bucklingDrift g = 1.0
+                - (0.040 + 0.090 * st) * creepOf g
+                - (0.014 * st * tr) * tearSurge * creepOf g
+                + (0.006 + 0.018 * st) * sine (0.31 + 0.40 * st) * creepOf g
+
+# Tearing outer steel plates warp even further under load than the heavy keel!
+plateDrift : Sig Gate -> Sig Float
+plateDrift g = 1.0
+             - (0.060 + 0.140 * st) * creepOf g
+             - (0.024 * st * tr) * tearSurge * creepOf g
+             + (0.010 + 0.028 * st) * sine (0.53 + 0.65 * tr) * creepOf g
+
+detuneRatio : Sig Float
+detuneRatio = 1.0026 + 0.0095 * st
+
+steelPair : Sig Float -> Sig Float -> Sig Float -> Sig Float
+steelPair hz d exc = 0.56 * resonate (map (x => clamp 24.0 16500.0 x) hz) d exc
+                   + 0.44 * resonate (map (x => clamp 24.0 16500.0 x) (hz * detuneRatio)) (d * 0.87) exc
+
+# Cold riveted ship-hull / bowed steel-plate inharmonic ratios + glacial upper overtones
+voiceModes : Sig Float -> Sig Float -> Sig Float -> Sig Float
+voiceModes fBase fPlate exc = 0.52 * resonate (map (x => clamp 24.0 750.0 x) (fBase * 0.50)) 2.20 exc
+    + 0.48 * steelPair fBase 1.95 exc
+    + 0.42 * steelPair (fPlate * 1.414) 1.75 exc
+    + 0.38 * steelPair (fPlate * 1.932) 1.55 exc
+    + (0.30 + 0.26 * sh) * steelPair (fPlate * 2.768) 1.35 exc
+    + (0.24 + 0.38 * sh) * steelPair (fPlate * 3.891) 1.15 exc
+    + (0.16 + 0.48 * sh) * steelPair (fPlate * 5.473) 0.95 exc
+    + (0.10 + 0.52 * sh) * steelPair (fPlate * 7.631) 0.80 exc
+    + (0.06 + 0.44 * sh) * resonate (map (x => clamp 180.0 16500.0 x) (fPlate * 10.62)) 0.62 exc
+
+# Glacial bowed-waterphone / tearing-steel eerie harmonic shriek (rises cleanly during surges!)
+shriekSing : Sig Float -> Sig Float -> Sig Float
+shriekSing fPlate env = 0.055 * env * sh * (0.32 + 0.68 * (0.5 * groanWave + 0.5 * tearSurge))
+    * (0.52 * sine (map (x => clamp 220.0 14000.0 x) (fPlate * 5.473 + (14.0 + 38.0 * tr) * creakGrind * sine (map (x => clamp 120.0 12000.0 x) (fPlate * 2.768))))
+    + 0.48 * sine (map (x => clamp 300.0 15500.0 x) (fPlate * 7.631 + (18.0 + 52.0 * tr) * tearSurge * sine (map (x => clamp 180.0 13000.0 x) (fPlate * 3.891)))))
+
+placeVoice : Float -> Float -> Stereo
+placeVoice v p = panOf (clamp (negate 0.85) 0.85 p) v
+
+voiceMono : Sig Gate -> Sig Key -> Sig Float -> Sig Float -> Sig Float -> Sig Float
+voiceMono g s env fB fP = !velOf s * (0.85 * voiceModes fB fP (frictionExc g s env + bowCore s fB env)
+    + 0.85 * shriekSing fP env
+    + (0.45 + 0.95 * tr) * highpassSvf 1600.0 0.24 (frictionExc g s env))
+
+hullVoice : Sig Gate -> Sig Key -> Sig Stereo
+hullVoice g s = zip placeVoice
+    (voiceMono g s (envOf g) (!hzOf s * bucklingDrift g) (!hzOf s * plateDrift g))
+    (!panOfKey s)
+
+# ── 3. True Stereo Glacial Steel Bulkhead Chamber & Oceanic Void ─────────
+rawL : Sig Float
+rawL = dcBlock (0.60 * map (st0 => case st0 of Stereo l r -> l) hull)
+
+rawR : Sig Float
+rawR = dcBlock (0.60 * map (st0 => case st0 of Stereo l r -> r) hull)
+
+# Scoop warm low-mids (~300 Hz) so the groaning steel stays ice-cold & hollow
+coldL : Sig Float
+coldL = rawL - 0.34 * bandpassSvf 300.0 0.52 rawL
+
+coldR : Sig Float
+coldR = rawR - 0.34 * bandpassSvf 300.0 0.52 rawR
+
+# Subtle icy upper-band metallic shimmer (> 1.1 kHz only -> zero bass distortion!)
+edgeDrive : Sig Float
+edgeDrive = 1.2 + 2.4 * tr
+
+tearEdgeL : Sig Float
+tearEdgeL = highpassSvf 1200.0 0.18 (zip (d x => softClip (x * d)) edgeDrive (highpassSvf 1100.0 0.16 coldL))
+
+tearEdgeR : Sig Float
+tearEdgeR = highpassSvf 1200.0 0.18 (zip (d x => softClip (x * d)) edgeDrive (highpassSvf 1100.0 0.16 coldR))
+
+# Asymmetric L/R bare freezing steel ship-hull chamber (low damping 0.17..0.22!)
+feedL : Sig Float
+feedL = highpassSvf 130.0 0.14 (0.80 * coldL + (0.12 + 0.28 * tr) * tearEdgeL)
+
+feedR : Sig Float
+feedR = highpassSvf 130.0 0.14 (0.80 * coldR + (0.12 + 0.28 * tr) * tearEdgeR)
+
+diffL : Sig Float
+diffL = allpass 0.00787 0.74 (allpass 0.00353 0.75 feedL)
+
+diffR : Sig Float
+diffR = allpass 0.00863 0.74 (allpass 0.00419 0.75 feedR)
+
+hullL : Sig Float
+hullL = 0.52 * damped 0.03137 0.942 0.17 diffL
+      + 0.48 * damped 0.05381 0.948 0.21 diffL
+
+hullR : Sig Float
+hullR = 0.52 * damped 0.03793 0.942 0.18 diffR
+      + 0.48 * damped 0.06421 0.948 0.22 diffR
+
+dryL : Sig Float
+dryL = dcBlock (0.84 * coldL + (0.08 + 0.20 * tr) * tearEdgeL + (0.20 + 0.28 * ab) * dcBlock hullL)
+
+dryR : Sig Float
+dryR = dcBlock (0.84 * coldR + (0.08 + 0.20 * tr) * tearEdgeR + (0.20 + 0.28 * ab) * dcBlock hullR)
+
+# Freezing oceanic stereo void reverb (icy high sheen up to 7.6 kHz, subtle L/R cross-feed)
+voidL : Sig Float
+voidL = reverb 5.4 0.16 (highpassSvf 75.0 0.14 (lowpassSvf (3800.0 + 3800.0 * sh) 0.16 (0.84 * dryL + 0.16 * dryR)))
+
+voidR : Sig Float
+voidR = reverb 5.7 0.17 (highpassSvf 75.0 0.14 (lowpassSvf (3800.0 + 3800.0 * sh) 0.16 (0.84 * dryR + 0.16 * dryL)))
+
+outL : Sig Float
+outL = brickwall 0.92 (dcBlock (1.06 * compress (Comp 0.56 2.0 0.010 0.28) ((1.0 - 0.18 * ab) * dryL + (0.84 * ab) * voidL)))
+
+outR : Sig Float
+outR = brickwall 0.92 (dcBlock (1.06 * compress (Comp 0.56 2.0 0.010 0.28) ((1.0 - 0.18 * ab) * dryR + (0.84 * ab) * voidR)))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

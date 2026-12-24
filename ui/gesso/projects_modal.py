@@ -19,6 +19,7 @@ class GessoProjectsModalMixin:
         self._proj_new_name: str = ""
         self._proj_new_bpm: str = "120"
         self._proj_new_key: str = "C major"
+        self._proj_rename_buf: str = ""
         self._proj_modal_err: str = ""
         self._export_modal_status: str = ""
         self._export_modal_err: str = ""
@@ -96,6 +97,8 @@ class GessoProjectsModalMixin:
         self._context_menu = None
         self.show_projects_modal = False
         self.show_export_modal = False
+        self.show_cartridge_browser = False
+        self._cb_entries_cache.clear()
         self.show_song_info = False
         self.show_compose = False
         self.show_voice_designer = False
@@ -127,10 +130,10 @@ class GessoProjectsModalMixin:
         ov = self.gesso.ScreenCanvas()
         C = self.gesso.Color
 
-        mw = min(640.0, vw - 48.0)
-        mh = min(504.0, vh - 84.0)
+        mw = min(656.0, vw - 48.0)
+        mh = min(532.0, vh - 80.0)
         mx = max(24.0, (vw - mw) * 0.5)
-        my = max(50.0, (vh - mh) * 0.44)
+        my = max(46.0, (vh - mh) * 0.44)
 
         sc.hit_region("projects_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
         ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(4, 8, 18, 165))
@@ -140,7 +143,7 @@ class GessoProjectsModalMixin:
         )
         ov.text(
             mx + 14.0, my + 10.0,
-            "◫  Projects — Switch or Create New",
+            "◫  Projects — Quick Sketch, Rename or Switch",
             font_size=13.0, bold=True, color=C.from_hex(0x38BDF8),
         )
         nb.button(
@@ -152,31 +155,56 @@ class GessoProjectsModalMixin:
         )
         ov.rounded_rect(mx + 10.0, my + 36.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
 
-        # Active folder readout + search filter
-        cur_lbl = self._trunc(f"Current: {self.controller.project_dir}", mw - 32.0, 9.5, mono=True)
-        ov.text(mx + 14.0, my + 43.0, cur_lbl, font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+        # Active folder readout + inline 1-click Rename (`SPEC-058` / `WRK-065`)
+        cur_lbl = self._trunc(f"Current: {self.controller.project_dir.name}", 210.0, 10.0, mono=True)
+        ov.text(mx + 14.0, my + 48.0, cur_lbl, font_size=10.0, mono=True, bold=True, color=C.from_hex(0x7DD3FC))
+        ren_in_x = mx + 228.0
+        ren_in_w = max(140.0, mw - 322.0)
+        nb.text_input(
+            "proj_rename_in",
+            "",
+            value=self._proj_rename_buf,
+            placeholder="New name for current project...",
+            rect=(ren_in_x, my + 42.0, ren_in_w, 26.0),
+            layer=10,
+        )
+        nb.button(
+            "btn_proj_rename",
+            "✎ Rename",
+            accent=C.from_hex(0x0284C7),
+            rect=(ren_in_x + ren_in_w + 6.0, my + 42.0, 74.0, 26.0),
+            layer=10,
+        )
 
+        # Search filter + Refresh + 1-Click Quick Sketch (`SPEC-058` / `WRK-065`)
         nb.text_input(
             "proj_search_in",
             "",
             value=self._proj_search,
             placeholder="Filter projects by title, folder, or key...",
-            rect=(mx + 14.0, my + 60.0, mw - 102.0, 26.0),
+            rect=(mx + 14.0, my + 74.0, mw - 202.0, 26.0),
             layer=10,
         )
         nb.button(
             "btn_proj_refresh",
             "↻ Refresh",
             accent=C.from_hex(0x334155),
-            rect=(mx + mw - 82.0, my + 60.0, 68.0, 26.0),
+            rect=(mx + mw - 182.0, my + 74.0, 72.0, 26.0),
+            layer=10,
+        )
+        nb.button(
+            "btn_proj_sketch",
+            "✦ Sketch",
+            accent=C.from_hex(0x0D9488),
+            rect=(mx + mw - 104.0, my + 74.0, 90.0, 26.0),
             layer=10,
         )
 
         # Scrollable project list
         items = self._filtered_projects()
-        list_y = my + 94.0
+        list_y = my + 108.0
         row_h = 34.0
-        vis_rows = min(_PROJ_VISIBLE_ROWS, max(3, int((mh - 234.0) // row_h)))
+        vis_rows = min(_PROJ_VISIBLE_ROWS, max(3, int((mh - 248.0) // row_h)))
         list_h = vis_rows * row_h + 4.0
         max_scroll = max(0, len(items) - vis_rows)
         self._proj_scroll = max(0, min(self._proj_scroll, max_scroll))
@@ -385,6 +413,12 @@ class GessoProjectsModalMixin:
             self.show_projects_modal = not self.show_projects_modal
             if self.show_projects_modal:
                 self._proj_modal_err = ""
+                t_n = self.controller.graph.get_tag_node("project.title")
+                self._proj_rename_buf = (
+                    t_n.as_text().strip()
+                    if (t_n is not None and t_n.kind == "text" and t_n.as_text().strip())
+                    else self.controller.project_dir.name
+                )
                 self._refresh_projects_catalog()
 
         @nb.on_click("btn_close_projects")
@@ -437,6 +471,43 @@ class GessoProjectsModalMixin:
         @nb.on_click("btn_proj_create")
         def _on_proj_create(ctx: Any) -> None:
             _do_create_project(ctx)
+
+        @nb.on_click("btn_proj_sketch")
+        def _on_proj_sketch(ctx: Any) -> None:
+            self._proj_modal_err = ""
+            bpm_s = self._proj_new_bpm.strip() or "120"
+            key_s = self._proj_new_key.strip() or "C major"
+            res = self.run_command(
+                format_command("project.sketch", bpm=bpm_s, key=key_s),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_projects_modal = False
+            else:
+                self._proj_modal_err = res.error or res.summary
+
+        def _do_rename_project(ctx: Any) -> None:
+            new_name = self._proj_rename_buf.strip()
+            if not new_name:
+                self._proj_modal_err = "Enter a new name to rename the current project."
+                return
+            self._proj_modal_err = ""
+            res = self.run_command(format_command("project.rename", new_name), ctx=ctx)
+            if res.ok:
+                self._proj_modal_err = ""
+                self.show_projects_modal = False
+            else:
+                self._proj_modal_err = res.error or res.summary
+
+        @nb.on_change("proj_rename_in")
+        def _on_proj_rename_in(ctx: Any, ev: dict[str, Any]) -> None:
+            self._proj_rename_buf = str(ev.get("value", ""))
+            if ev.get("submitted") and self._proj_rename_buf.strip():
+                _do_rename_project(ctx)
+
+        @nb.on_click("btn_proj_rename")
+        def _on_proj_rename(ctx: Any) -> None:
+            _do_rename_project(ctx)
 
         # Per-row Open buttons using 1-arg closure factory (Trap T01!)
         def _make_open_proj_handler(slot_idx: int) -> Any:

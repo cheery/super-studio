@@ -1,0 +1,162 @@
+# @id: gestate_theremin_v1
+# @name: Gestate Heterodyne Theremin
+# @style: bowed_strings
+# @tail_sec: 2.2
+# Classic heterodyne vacuum-tube Theremin (1920s RCA / 1950s Sci-Fi).
+# Models:
+#   1) Continuous electromagnetic pitch-antenna glide (variable `glide` knob via `lowpassOnePole`),
+#   2) Expressive mid-air right-hand vibrato with natural bloom + slight organic drift,
+#   3) Smooth left-hand volume-loop swells (click-free ghostly dynamics),
+#   4) Asymmetric triode tube detector harmonics + vintage wooden cabinet warmth (`tube_tone`),
+#   5) Built-in eerie Sci-Fi space hall (`space_mix`).
+
+# ── Named Gesture Control Slots (distinct Chan Float prevents CSE merge) ─
+gHzChan : Chan Float
+gHzChan = chan
+gHz : Sig Float
+gHz = 440.0 ::: mkSig (wait gHzChan)
+
+gAmpChan : Chan Float
+gAmpChan = chan
+gAmp : Sig Float
+gAmp = 0.0 ::: mkSig (wait gAmpChan)
+
+gBrightChan : Chan Float
+gBrightChan = chan
+gBright : Sig Float
+gBright = 0.50 ::: mkSig (wait gBrightChan)
+
+gNoiseChan : Chan Float
+gNoiseChan = chan
+gNoise : Sig Float
+gNoise = 0.05 ::: mkSig (wait gNoiseChan)
+
+gOnsetChan : Chan Float
+gOnsetChan = chan
+gOnset : Sig Float
+gOnset = 0.0 ::: mkSig (wait gOnsetChan)
+
+gVoicingChan : Chan Float
+gVoicingChan = chan
+gVoicing : Sig Float
+gVoicing = 0.0 ::: mkSig (wait gVoicingChan)
+
+# ── User Knobs ───────────────────────────────────────────────────────────
+glideChan : Chan Float
+glideChan = chan
+glide : Sig Float
+glide = 0.58 ::: mkSig (wait glideChan)
+
+vibratoChan : Chan Float
+vibratoChan = chan
+vibrato : Sig Float
+vibrato = 0.62 ::: mkSig (wait vibratoChan)
+
+tubeToneChan : Chan Float
+tubeToneChan = chan
+tubeTone : Sig Float
+tubeTone = 0.52 ::: mkSig (wait tubeToneChan)
+
+spaceMixChan : Chan Float
+spaceMixChan = chan
+spaceMix : Sig Float
+spaceMix = 0.42 ::: mkSig (wait spaceMixChan)
+
+# ── Control Shaping & Continuous Pitch Antenna ───────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+safeHz : Float -> Float
+safeHz h = clamp 80.0 4200.0 h
+
+gAmt : Sig Float
+gAmt = !unit glide
+
+vAmt : Sig Float
+vAmt = !unit vibrato
+
+tAmt : Sig Float
+tAmt = !unit tubeTone
+
+sAmt : Sig Float
+sAmt = !unit spaceMix
+
+bright : Sig Float
+bright = slew 0.004 (!unit gBright)
+
+# Smooth variable pitch-antenna portamento:
+# glide=0.0 -> crisp ~28 Hz tracking (~15 ms), glide=0.58 -> classic ~5.5 Hz (~110 ms),
+# glide=1.0 -> dreamy sci-fi ~1.6 Hz (~380 ms) continuous aerial sweep!
+glideCut : Sig Float
+glideCut = 1.6 + 26.0 * (1.0 - gAmt) * (1.0 - gAmt)
+
+baseHz : Sig Float
+baseHz = lowpassOnePole glideCut (!safeHz gHz)
+
+# Left-hand volume loop: velvety continuous magnetic swell (zero key clicks)
+rawEnv : Sig Float
+rawEnv = !unit gAmp * (0.14 + 0.86 * !unit gVoicing)
+
+volLoop : Sig Float
+volLoop = lowpassOnePole 15.0 rawEnv
+
+# Delayed mid-air hand vibrato bloom (~220 ms) + natural human wrist rate drift (~5.9..6.4 Hz)
+vibBloom : Sig Float
+vibBloom = lowpassOnePole 2.8 volLoop
+
+vibRate : Sig Float
+vibRate = 5.85 + 0.52 * sine 0.31 + 0.25 * vAmt
+
+vibDepth : Sig Float
+vibDepth = (0.004 + 0.036 * vAmt) * vibBloom
+
+# Subtle micro-tremolo coupled to antenna distance (real theremins couple pitch & amp slightly!)
+antTrem : Sig Float
+antTrem = 1.0 + (0.03 + 0.07 * vAmt) * vibBloom * sine vibRate
+
+fHz : Sig Float
+fHz = map (h => clamp 65.0 4800.0 h) (baseHz * (1.0 + vibDepth * sine vibRate))
+
+# ── Heterodyne Beat Oscillator & Triode Vacuum-Tube Detector ─────────────
+# Fundamental sine + subtle phase-locked 2nd & 3rd RF-detector harmonics
+fund : Sig Float
+fund = sine fHz
+
+h2 : Sig Float
+h2 = sine (map (h => clamp 130.0 9600.0 h) (2.0 * fHz))
+
+h3 : Sig Float
+h3 = sine (map (h => clamp 195.0 14400.0 h) (3.0 * fHz))
+
+# Subtle warm 1950s RF heterodyne harmonic blend + gentle asymmetric triode bias
+rawOsc : Sig Float
+rawOsc = 0.82 * fund
+       + (0.10 + 0.32 * tAmt + 0.12 * bright) * h2
+       + (0.03 + 0.14 * tAmt * tAmt) * h3
+
+# Soft vacuum-tube saturation (creates classic eerie vocal cello/soprano sheen!)
+tubeDrive : Sig Float
+tubeDrive = 0.85 + 1.55 * tAmt
+
+tubed : Sig Float
+tubed = dcBlock (!softClip (tubeDrive * (rawOsc + 0.08 * tAmt)) - !softClip (0.08 * tAmt * tubeDrive))
+
+# Vintage RCA wooden cabinet vocal-formant coloring (gentle, never nasal)
+cabCut : Sig Float
+cabCut = map (h => clamp 1400.0 9200.0 h) (1800.0 + 3600.0 * tAmt + 2600.0 * bright)
+
+cabBody : Sig Float
+cabBody = 0.72 * lowpassSvf cabCut 0.26 tubed
+        + 0.28 * bandpassSvf (920.0 + 480.0 * tAmt) 0.42 tubed
+
+# Whisper of vintage tube/air shimmer when notes bloom
+tubeAir : Sig Float
+tubeAir = (0.006 + 0.018 * !unit gNoise) * bandpassSvf 3200.0 0.55 (white 19)
+
+# Apply continuous volume-loop envelope + antenna coupling tremolo
+dry : Sig Float
+dry = 0.78 * (cabBody + tubeAir) * volLoop * antTrem
+
+# ── Eerie 1950s Sci-Fi Space Hall ────────────────────────────────────────
+sound : Sig Float
+sound = brickwall 0.88 ((1.0 - 0.28 * sAmt) * dry + (0.95 * sAmt) * reverb 2.35 0.26 dry)

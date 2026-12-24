@@ -1,0 +1,340 @@
+# @id: gestate_shaker_bells_v1
+# @name: Gestate Sleigh Bells, Maracas & Tambourine (6-Voice Stereo)
+# @style: keyboard_synth
+# @tail_sec: 1.8
+# @drum_map: {"54":"Tambourine Hit","55":"Tambourine Shake","56":"Tambourine Rim","69":"Cabasa Shaker","70":"Maracas Forward","71":"Maracas Back","82":"Sleigh Bells Soft","83":"Sleigh Bells Shake","84":"Sleigh Bells Accent"}
+# Physical-modeling handheld acoustic percussion (6-Voice Native Stereo):
+#   1. Joulukulkuset / Sleigh Bells (MIDI 82/83/84): staggered micro-pellet rebound cascade
+#      exciting an 8-mode spherical brass sleigh-bell modal cluster (2.7 kHz..11.5 kHz) in stereo
+#   2. Marakassi / Maracas & Cabasa (MIDI 69/70/71): PhISEM stochastic bead collisions inside
+#      a resonant wooden gourd cavity with smooth double-exponential forward/back wrist envelopes
+#   3. Tamburiini / Tambourine (MIDI 54/55/56): coupled wooden hoop + stretched calfskin thump
+#      or rim click paired with fluttering stamped brass zills rattling on metal pins
+
+Key := Key Int Int
+
+voices hit 6 percVoice : Sig Stereo
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+shimmerChan : Chan Float
+shimmerChan = chan
+shimmer : Sig Float
+shimmer = 0.68 ::: mkSig (wait shimmerChan)
+
+shakeChan : Chan Float
+shakeChan = chan
+shake : Sig Float
+shake = 0.56 ::: mkSig (wait shakeChan)
+
+bodyChan : Chan Float
+bodyChan = chan
+body : Sig Float
+body = 0.52 ::: mkSig (wait bodyChan)
+
+roomChan : Chan Float
+roomChan = chan
+room : Sig Float
+room = 0.22 ::: mkSig (wait roomChan)
+
+# ── Control Helpers & Instrument Selectors ───────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+posOnly : Float -> Float
+posOnly x = clamp 0.0 10.0 x
+
+keyOf : Key -> Int
+keyOf q = case q of
+    Key k v -> k
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.08 1.0 (toFloat v / 127.0)
+
+# Instrument family masks by GM MIDI key:
+#   54=Tamb Hit, 55=Tamb Shake, 56=Tamb Rim
+#   69=Cabasa, 70=Maracas Fwd, 71=Maracas Back
+#   82=Sleigh Soft, 83=Sleigh Shake, 84=Sleigh Accent (default for high keys)
+isTambHit : Int -> Float
+isTambHit k = case k of
+    54 -> 1.0
+    _ -> 0.0
+
+isTambShake : Int -> Float
+isTambShake k = case k of
+    55 -> 1.0
+    _ -> 0.0
+
+isTambRim : Int -> Float
+isTambRim k = case k of
+    56 -> 1.0
+    _ -> 0.0
+
+isCabasa : Int -> Float
+isCabasa k = case k of
+    69 -> 1.0
+    _ -> 0.0
+
+isMarFwd : Int -> Float
+isMarFwd k = case k of
+    70 -> 1.0
+    _ -> 0.0
+
+isMarBack : Int -> Float
+isMarBack k = case k of
+    71 -> 1.0
+    _ -> 0.0
+
+isSleighSoft : Int -> Float
+isSleighSoft k = case k of
+    82 -> 1.0
+    _ -> 0.0
+
+isSleighShake : Int -> Float
+isSleighShake k = case k of
+    83 -> 1.0
+    _ -> 0.0
+
+isSleighAccent : Int -> Float
+isSleighAccent k = case k of
+    84 -> 1.0
+    _ -> 0.0
+
+# Fallback: any unmapped key <= 60 plays Tambourine Hit, 61..76 Maracas Fwd, >= 77 Sleigh Bells Shake
+isDefaultTamb : Int -> Float
+isDefaultTamb k = case k of
+    54 -> 0.0
+    55 -> 0.0
+    56 -> 0.0
+    _ -> case k <= 60 of
+        True -> 1.0
+        False -> 0.0
+
+isDefaultMar : Int -> Float
+isDefaultMar k = case k of
+    69 -> 0.0
+    70 -> 0.0
+    71 -> 0.0
+    _ -> case k > 60 of
+        True -> case k <= 76 of
+            True -> 1.0
+            False -> 0.0
+        False -> 0.0
+
+isDefaultSleigh : Int -> Float
+isDefaultSleigh k = case k of
+    82 -> 0.0
+    83 -> 0.0
+    84 -> 0.0
+    _ -> case k > 76 of
+        True -> 1.0
+        False -> 0.0
+
+# Subtle organic pitch variation per MIDI key so different strokes feel alive
+pitchTilt : Int -> Float
+pitchTilt k = case k of
+    54 -> 1.00
+    55 -> 1.04
+    56 -> 1.09
+    69 -> 1.14
+    70 -> 0.96
+    71 -> 1.07
+    82 -> 1.06
+    83 -> 1.00
+    84 -> 0.95
+    _ -> clamp 0.84 1.18 (keyHz k / 523.25)
+
+sh : Sig Float
+sh = !unit shimmer
+
+sk : Sig Float
+sk = !unit shake
+
+bd : Sig Float
+bd = !unit body
+
+rm : Sig Float
+rm = !unit room
+
+nA : Sig Float
+nA = white 17
+
+nB : Sig Float
+nB = white 53
+
+nC : Sig Float
+nC = white 97
+
+# Sparse impulsive granular bead collisions (squared/cubed white noise mimics individual hard seeds/pellets!)
+grainsL : Sig Float
+grainsL = 0.45 * nA + 1.15 * (nA * nB * nA)
+
+grainsR : Sig Float
+grainsR = 0.45 * nC + 1.15 * (nC * nB * nC)
+
+# Smooth PhISEM wrist-shake double-exponential envelopes (zero click at t=0, natural swish peak!)
+envMarFwd : Sig Gate -> Sig Float
+envMarFwd g = (1.0 - sk) * !posOnly (perc 17.0 g - perc 62.0 g) + sk * !posOnly (perc 9.2 g - perc 50.0 g)
+
+envMarBack : Sig Gate -> Sig Float
+envMarBack g = (1.0 - sk) * !posOnly (perc 30.0 g - perc 125.0 g) + sk * !posOnly (perc 17.5 g - perc 105.0 g)
+
+envCabasa : Sig Gate -> Sig Float
+envCabasa g = (1.0 - sk) * !posOnly (perc 44.0 g - perc 195.0 g) + sk * !posOnly (perc 25.0 g - perc 160.0 g)
+
+envTambShake : Sig Gate -> Sig Float
+envTambShake g = (1.0 - sk) * !posOnly (perc 19.5 g - perc 78.0 g) + sk * !posOnly (perc 11.0 g - perc 64.0 g)
+
+envSleigh : Sig Gate -> Sig Float
+envSleigh g = (1.0 - sk) * !posOnly (perc 15.0 g - perc 70.0 g) + sk * !posOnly (perc 8.2 g - perc 58.0 g)
+
+# ── 1. MARACAS & CABASA (PhISEM Hollow Wooden Gourd — Zero Metallic Ring!) ─
+marExcL : Sig Gate -> Sig Int -> Sig Float
+marExcL g k = (1.65 * (!isMarFwd k + !isDefaultMar k) * envMarFwd g
+             + 1.85 * !isMarBack k * envMarBack g
+             + 2.05 * !isCabasa k * envCabasa g) * grainsL
+
+marExcR : Sig Gate -> Sig Int -> Sig Float
+marExcR g k = (1.65 * (!isMarFwd k + !isDefaultMar k) * envMarFwd g
+             + 1.85 * !isMarBack k * envMarBack g
+             + 2.05 * !isCabasa k * envCabasa g) * grainsR
+
+# Hollow gourd shell resonances (warm woody cavity 1.9..2.7 kHz + crisp seed rattle 4.6..8.2 kHz)
+gourdShape : Sig Float -> Sig Float -> Sig Float
+gourdShape pt exc = (0.34 + 0.44 * bd) * bandpassSvf (pt * 2150.0) 0.42 exc
+                  + 0.72 * bandpassSvf (pt * (4450.0 + 900.0 * sh)) 0.30 exc
+                  + (0.48 + 0.36 * sh) * highpassSvf (pt * (6800.0 + 1400.0 * sh)) 0.22 exc
+
+# ── 2. TAMBOURINE (Wooden Hoop + Stretched Skin + Paired Brass Zills) ────
+# Calfskin & wooden hoop slap (on Hit 54) + sharp wood rim click (on Rim 56)
+tambSkin : Sig Gate -> Sig Int -> Sig Float
+tambSkin g k = (!isTambHit k + !isDefaultTamb k) * (0.38 + 0.56 * bd) * (
+                 0.62 * sine (182.0 + 38.0 * perc 90.0 g) * perc 22.0 g
+               + 0.32 * sine 352.0 * perc 42.0 g
+               + 0.44 * bandpassSvf 1080.0 0.32 nA * perc 88.0 g)
+             + !isTambRim k * (0.44 + 0.48 * bd) * (
+                 0.58 * bandpassSvf 690.0 0.16 nA * perc 115.0 g
+               + 0.52 * bandpassSvf 1680.0 0.18 nB * perc 150.0 g)
+
+# Brass zill impact + rapid pin-rattle cascade (0 ms + 14 ms + 27 ms bounces!)
+zillHitEnv : Sig Gate -> Sig Float
+zillHitEnv g = (1.0 - sk) * perc 25.0 g + sk * perc 14.0 g
+
+zillRawL : Sig Gate -> Sig Int -> Sig Float
+zillRawL g k = ((0.52 * (!isTambHit k + !isDefaultTamb k) * zillHitEnv g
+               + 0.38 * !isTambRim k * perc 26.0 g
+               + 1.35 * !isTambShake k * envTambShake g) * highpassSvf 2600.0 0.18 grainsL)
+
+zillRawR : Sig Gate -> Sig Int -> Sig Float
+zillRawR g k = ((0.52 * (!isTambHit k + !isDefaultTamb k) * zillHitEnv g
+               + 0.38 * !isTambRim k * perc 26.0 g
+               + 1.35 * !isTambShake k * envTambShake g) * highpassSvf 2600.0 0.18 grainsR)
+
+zillExcL : Sig Gate -> Sig Int -> Sig Float
+zillExcL g k = 0.65 * zillRawL g k + (0.28 + 0.28 * sk) * echo 0.0137 0.44 (zillRawL g k)
+
+zillExcR : Sig Gate -> Sig Int -> Sig Float
+zillExcR g k = 0.65 * zillRawR g k + (0.28 + 0.28 * sk) * echo 0.0173 0.44 (zillRawR g k)
+
+# Stamped brass zill disc modes (bright sizzling pairs 4.7 kHz .. 13.4 kHz, airy & crisp!)
+zillDec : Sig Float
+zillDec = 0.065 + 0.095 * sk
+
+zillBank : Sig Float -> Sig Float -> Sig Float
+zillBank pt exc = 0.24 * highpassSvf 3800.0 0.18 exc
+                + 0.042 * resonate (map (x => clamp 1200.0 16500.0 x) (pt * 4760.0)) (zillDec * 1.15) exc
+                + 0.048 * resonate (map (x => clamp 1200.0 16500.0 x) (pt * 6290.0)) (zillDec * 1.00) exc
+                + 0.052 * resonate (map (x => clamp 1200.0 16500.0 x) (pt * 8140.0)) (zillDec * 0.88) exc
+                + (0.042 + 0.028 * sh) * resonate (map (x => clamp 1200.0 17500.0 x) (pt * 10420.0)) (zillDec * 0.72) exc
+                + (0.032 + 0.030 * sh) * resonate (map (x => clamp 1200.0 18500.0 x) (pt * 13180.0)) (zillDec * 0.56) exc
+
+# ── 3. JOULUKULKUSET / SLEIGH BELLS (Clustered Brass Spherical Bells!) ───
+# Leather strap snap + smooth wrist-shake + micro-staggered pellet collisions across 16 bells
+sleighStrap : Sig Gate -> Sig Int -> Sig Float
+sleighStrap g k = (!isSleighShake k + !isDefaultSleigh k + 1.45 * !isSleighAccent k)
+                * (0.12 + 0.20 * bd) * bandpassSvf 1450.0 0.34 nB * perc 86.0 g
+
+sleighBurstL : Sig Gate -> Sig Int -> Sig Float
+sleighBurstL g k = (0.76 * !isSleighSoft k * envSleigh g
+                  + 1.15 * (!isSleighShake k + !isDefaultSleigh k) * (0.78 * envSleigh g + 0.28 * perc 32.0 g)
+                  + 1.42 * !isSleighAccent k * (0.72 * envSleigh g + 0.48 * perc 26.0 g)) * highpassSvf 2400.0 0.16 grainsL
+
+sleighBurstR : Sig Gate -> Sig Int -> Sig Float
+sleighBurstR g k = (0.76 * !isSleighSoft k * envSleigh g
+                  + 1.15 * (!isSleighShake k + !isDefaultSleigh k) * (0.78 * envSleigh g + 0.28 * perc 32.0 g)
+                  + 1.42 * !isSleighAccent k * (0.72 * envSleigh g + 0.48 * perc 26.0 g)) * highpassSvf 2400.0 0.16 grainsR
+
+# Asymmetric L/R multi-pellet rebound flurries (11 ms / 23 ms L vs 16 ms / 31 ms R = wide festive bell cluster!)
+sleighExcL : Sig Gate -> Sig Int -> Sig Float
+sleighExcL g k = 0.54 * sleighBurstL g k
+               + (0.34 + 0.28 * sk) * echo 0.0119 0.48 (sleighBurstL g k)
+               + (0.26 + 0.24 * sk) * echo 0.0233 0.42 (sleighBurstL g k)
+
+sleighExcR : Sig Gate -> Sig Int -> Sig Float
+sleighExcR g k = 0.54 * sleighBurstR g k
+               + (0.34 + 0.28 * sk) * echo 0.0161 0.48 (sleighBurstR g k)
+               + (0.26 + 0.24 * sk) * echo 0.0307 0.42 (sleighBurstR g k)
+
+# 8-bell clustered spherical brass sleigh-bell modal spray (short sparkling jingle, never clangy!)
+bellDec : Sig Float
+bellDec = 0.058 + 0.088 * sk
+
+sleighBankL : Sig Float -> Sig Float -> Sig Float
+sleighBankL pt exc = 0.30 * highpassSvf 4400.0 0.16 exc
+    + 0.22 * bandpassSvf (pt * 6800.0) 0.24 exc
+    + 0.026 * resonate (map (x => clamp 1800.0 16500.0 x) (pt * 2980.0)) (bellDec * 1.15) exc
+    + 0.032 * resonate (map (x => clamp 1800.0 16500.0 x) (pt * 3710.0)) (bellDec * 1.08) exc
+    + 0.038 * resonate (map (x => clamp 1800.0 16500.0 x) (pt * 4590.0)) (bellDec * 1.00) exc
+    + 0.042 * resonate (map (x => clamp 1800.0 16500.0 x) (pt * 5620.0)) (bellDec * 0.92) exc
+    + (0.038 + 0.022 * sh) * resonate (map (x => clamp 1800.0 17500.0 x) (pt * 6890.0)) (bellDec * 0.82) exc
+    + (0.034 + 0.026 * sh) * resonate (map (x => clamp 1800.0 17500.0 x) (pt * 8410.0)) (bellDec * 0.72) exc
+    + (0.028 + 0.028 * sh) * resonate (map (x => clamp 1800.0 18500.0 x) (pt * 10180.0)) (bellDec * 0.60) exc
+    + (0.022 + 0.026 * sh) * resonate (map (x => clamp 1800.0 18800.0 x) (pt * 12290.0)) (bellDec * 0.48) exc
+
+sleighBankR : Sig Float -> Sig Float -> Sig Float
+sleighBankR pt exc = 0.30 * highpassSvf 4400.0 0.16 exc
+    + 0.22 * bandpassSvf (pt * 7150.0) 0.24 exc
+    + 0.026 * resonate (map (x => clamp 1800.0 16500.0 x) (pt * 3140.0)) (bellDec * 1.12) exc
+    + 0.032 * resonate (map (x => clamp 1800.0 16500.0 x) (pt * 3915.0)) (bellDec * 1.05) exc
+    + 0.038 * resonate (map (x => clamp 1800.0 16500.0 x) (pt * 4835.0)) (bellDec * 0.98) exc
+    + 0.042 * resonate (map (x => clamp 1800.0 16500.0 x) (pt * 5910.0)) (bellDec * 0.90) exc
+    + (0.038 + 0.022 * sh) * resonate (map (x => clamp 1800.0 17500.0 x) (pt * 7240.0)) (bellDec * 0.80) exc
+    + (0.034 + 0.026 * sh) * resonate (map (x => clamp 1800.0 17500.0 x) (pt * 8820.0)) (bellDec * 0.70) exc
+    + (0.028 + 0.028 * sh) * resonate (map (x => clamp 1800.0 18500.0 x) (pt * 10680.0)) (bellDec * 0.58) exc
+    + (0.022 + 0.026 * sh) * resonate (map (x => clamp 1800.0 18800.0 x) (pt * 12840.0)) (bellDec * 0.46) exc
+
+# ── Per-Voice Stereo Sum ─────────────────────────────────────────────────
+percVoice : Sig Gate -> Sig Key -> Sig Stereo
+percVoice g s = zip Stereo
+    (!velOf s * (
+        1.48 * gourdShape (!pitchTilt (!keyOf s)) (marExcL g (!keyOf s))
+        + 0.90 * tambSkin g (!keyOf s) + 0.95 * zillBank (!pitchTilt (!keyOf s)) (zillExcL g (!keyOf s))
+        + sleighStrap g (!keyOf s) + 0.92 * sleighBankL (!pitchTilt (!keyOf s)) (sleighExcL g (!keyOf s))
+    ))
+    (!velOf s * (
+        1.48 * gourdShape (!pitchTilt (!keyOf s)) (marExcR g (!keyOf s))
+        + 0.90 * tambSkin g (!keyOf s) + 0.95 * zillBank (!pitchTilt (!keyOf s)) (zillExcR g (!keyOf s))
+        + sleighStrap g (!keyOf s) + 0.92 * sleighBankR (!pitchTilt (!keyOf s)) (sleighExcR g (!keyOf s))
+    ))
+
+rawL : Sig Float
+rawL = dcBlock (map (st0 => case st0 of Stereo l r -> l) hit)
+
+rawR : Sig Float
+rawR = dcBlock (map (st0 => case st0 of Stereo l r -> r) hit)
+
+# Crisp wintry stereo room shimmer (adjustable via `room` knob)
+wetL : Sig Float
+wetL = reverb 1.45 0.24 (highpassSvf 520.0 0.16 (0.85 * rawL + 0.15 * rawR))
+
+wetR : Sig Float
+wetR = reverb 1.62 0.25 (highpassSvf 520.0 0.16 (0.85 * rawR + 0.15 * rawL))
+
+outL : Sig Float
+outL = brickwall 0.90 (1.15 * compress (Comp 0.50 2.4 0.002 0.14) (rawL + (0.65 * rm) * wetL))
+
+outR : Sig Float
+outR = brickwall 0.90 (1.15 * compress (Comp 0.50 2.4 0.002 0.14) (rawR + (0.65 * rm) * wetR))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

@@ -1,0 +1,228 @@
+# @id: gestate_monolith_bell_v1
+# @name: Gestate Iron Anvil & Sci-Fi Monolith Bell (6-Voice)
+# @style: keyboard_synth
+# @tail_sec: 7.5
+# Physical glacial iron-anvil / Titanic steel ship-hull / sci-fi monolith bell synthesizer:
+#   1. Seismic sub-octave hum (`0.50x`, down to 26 Hz) + 10 morphable ice-cold cast-iron &
+#      riveted steel-plate modal resonators (`alloy`: dark minor-third Sci-Fi Monolith Bell
+#      <-> freezing stretched Titanic Ship Hull & Forged Iron Anvil) with slow beating pairs
+#   2. High-headroom 3-layer cold steel hammer strike: icy inharmonic 2-op FM steel clang +
+#      kinetic hull shockwave thump + sharp frozen-steel spark impulse
+#   3. Subtle structural steel-plate stress sag (`alloy * grit`) + warm low-mid scoop (310 Hz)
+#      for bare freezing-metal coldness
+#   4. Low-damping bare steel ship-hull chamber (`allpass` + `damped` steel bulkheads) +
+#      icy high-sheen subterranean void reverb (`abyss`)
+
+Key := Key Int Int
+
+voices poly 6 monolithVoice : Sig Float
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+alloyChan : Chan Float
+alloyChan = chan
+alloy : Sig Float
+alloy = 0.50 ::: mkSig (wait alloyChan)
+
+clangChan : Chan Float
+clangChan = chan
+clang : Sig Float
+clang = 0.76 ::: mkSig (wait clangChan)
+
+gritChan : Chan Float
+gritChan = chan
+grit : Sig Float
+grit = 0.48 ::: mkSig (wait gritChan)
+
+decayChan : Chan Float
+decayChan = chan
+decayKnob : Sig Float
+decayKnob = 0.84 ::: mkSig (wait decayChan)
+
+abyssChan : Chan Float
+abyssChan = chan
+abyss : Sig Float
+abyss = 0.56 ::: mkSig (wait abyssChan)
+
+# ── Control Helpers ──────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 26.0 1400.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.08 1.0 (toFloat v / 127.0)
+
+al : Sig Float
+al = !unit alloy
+
+clg : Sig Float
+clg = !unit clang
+
+grt : Sig Float
+grt = !unit grit
+
+dec : Sig Float
+dec = 0.36 + 1.72 * !unit decayKnob
+
+ab : Sig Float
+ab = !unit abyss
+
+nHit : Sig Float
+nHit = white 41
+
+# ── 3-Layer Ice-Cold Steel Hammer Strike ─────────────────────────────────
+# 1) Razor-cold steel-on-steel impulse (crisp high metallic crack + hollow impact burst)
+hammerBurst : Sig Gate -> Sig Float
+hammerBurst g = (0.55 + 0.70 * clg) * highpassSvf 2200.0 0.20 nHit * perc 460.0 g
+              + (0.52 + 0.38 * clg) * bandpassSvf (950.0 + 3600.0 * clg) 0.34 nHit * perc 175.0 g
+
+# 2) Clean kinetic hull shockwave thump (fast pitch drop from 2.2*f0 -> 0.50*f0)
+thumpHz : Sig Gate -> Sig Key -> Sig Float
+thumpHz g s = map (x => clamp 24.0 2200.0 x) (!hzOf s * (0.50 + (1.45 + 1.05 * clg) * perc 52.0 g))
+
+subThump : Sig Gate -> Sig Key -> Sig Float
+subThump g s = (0.12 + 0.14 * clg) * sine (thumpHz g s) * (1.0 - perc 560.0 g) * perc 13.0 g
+
+# 3) Glass-cold iron-on-iron 2-op inharmonic FM steel clang (icy high-ratio shimmer!)
+fmModHz : Sig Key -> Sig Float
+fmModHz s = map (x => clamp 160.0 15000.0 x) (!hzOf s * (6.37 + 2.41 * al))
+
+fmCarHz : Sig Gate -> Sig Key -> Sig Float
+fmCarHz g s = map (x => clamp 110.0 15500.0 x)
+    (!hzOf s * (3.19 + 1.34 * al) + (!hzOf s * (2.8 + 5.2 * clg) * perc 24.0 g) * sine (fmModHz s))
+
+fmClang : Sig Gate -> Sig Key -> Sig Float
+fmClang g s = (0.08 + 0.26 * clg)
+            * sine (fmCarHz g s)
+            * (1.0 - perc 720.0 g)
+            * ((1.0 - clg) * perc 22.0 g + clg * perc 9.5 g)
+
+# Clean modal exciter driving the 10 ice-cold cast-iron & riveted steel modes
+modalExc : Sig Gate -> Sig Key -> Sig Float
+modalExc g s = hammerBurst g + 0.52 * fmClang g s
+
+# ── 10-Mode Glacial Monolith Bell <-> Titanic Ship Hull / Iron Anvil ─────
+# Impact tension spike + eerie slow structural steel-hull stress sag (groan under load!)
+strikePitch : Sig Gate -> Sig Key -> Sig Float
+strikePitch g s = !hzOf s * (1.0 + (0.010 + 0.024 * clg) * perc 42.0 g)
+
+hullPitch : Sig Gate -> Sig Key -> Sig Float
+hullPitch g s = strikePitch g s * (1.0 - (0.026 * al * grt) * (1.0 - perc 0.95 g))
+
+# Slow asymmetric cold-steel beating pair (glacially slow 3..14 cent beats!)
+detuneRatio : Sig Float
+detuneRatio = 1.0018 + 0.0068 * grt
+
+ironPair : Sig Float -> Sig Float -> Sig Float -> Sig Float
+ironPair hz d exc = 0.56 * resonate (map (x => clamp 24.0 12000.0 x) hz) d exc
+                  + 0.44 * resonate (map (x => clamp 24.0 12000.0 x) (hz * detuneRatio)) (d * 0.89) exc
+
+# Morphing inharmonic cold-steel partial ratios (thick stiff plate dispersion!):
+#   alloy = 0 -> Sci-Fi Monolith / Doom Bell (0.50, 1.00, 1.189 [m3], 1.500, 2.012, 2.765, 4.08, 5.62, 7.68, 10.42)
+#   alloy = 1 -> Titanic Hull / Iron Anvil   (0.50, 1.00, 1.414 [TT], 1.918, 2.712, 3.694, 5.29, 7.41, 10.18, 13.75)
+r2 : Sig Float
+r2 = 1.189 + (1.414 - 1.189) * al
+
+r3 : Sig Float
+r3 = 1.500 + (1.918 - 1.500) * al
+
+r4 : Sig Float
+r4 = 2.012 + (2.712 - 2.012) * al
+
+r5 : Sig Float
+r5 = 2.765 + (3.694 - 2.765) * al
+
+r6 : Sig Float
+r6 = 4.080 + (5.290 - 4.080) * al
+
+r7 : Sig Float
+r7 = 5.620 + (7.410 - 5.620) * al
+
+r8 : Sig Float
+r8 = 7.680 + (10.180 - 7.680) * al
+
+r9 : Sig Float
+r9 = 10.420 + (13.750 - 10.420) * al
+
+voiceBody : Sig Gate -> Sig Key -> Sig Float -> Sig Float -> Sig Float -> Sig Float
+voiceBody g s f fh exc = (0.56 - 0.10 * al) * resonate (map (x => clamp 24.0 800.0 x) (f * 0.50)) (6.4 * dec) exc
+    + 0.50 * ironPair f (5.2 * dec) exc
+    + (0.36 + 0.14 * al) * ironPair (fh * r2) (4.2 * dec) exc
+    + (0.30 + 0.12 * clg) * ironPair (fh * r3) (3.4 * dec) exc
+    + (0.28 + 0.16 * clg) * ironPair (fh * r4) (2.8 * dec) exc
+    + (0.26 + 0.20 * clg) * ironPair (fh * r5) (2.2 * dec) exc
+    + (0.22 + 0.28 * clg) * ironPair (fh * r6) (1.75 * dec) exc
+    + (0.18 + 0.32 * clg) * ironPair (fh * r7) (1.35 * dec) exc
+    + (0.14 + 0.32 * clg) * ironPair (f * r8) (0.95 * dec) exc
+    + (0.10 + 0.28 * clg) * resonate (map (x => clamp 180.0 12000.0 x) (f * r9)) (0.68 * dec) exc
+
+monolithVoice : Sig Gate -> Sig Key -> Sig Float
+monolithVoice g s = !velOf s * (0.42 * voiceBody g s (strikePitch g s) (hullPitch g s) (modalExc g s)
+    + 0.46 * subThump g s
+    + 0.60 * fmClang g s
+    + (0.09 + 0.16 * clg) * hammerBurst g)
+
+# ── Glacial Steel-Hull Chamber & Smooth Bounded Metallic Shimmer Bloom ───
+rawPoly : Sig Float
+rawPoly = lowpassSvf 12000.0 0.14 (dcBlock (0.48 * poly))
+
+# Scoop warm bronze low-mids (~310 Hz) so the bare steel sounds ice-cold & hollow!
+coldPoly : Sig Float
+coldPoly = rawPoly - 0.34 * bandpassSvf 310.0 0.52 rawPoly
+
+# Smooth bounded metallic shimmer (C-inf smooth sin-folding on softClipped >900 Hz -> zero crackle!)
+hiMetal : Sig Float
+hiMetal = highpassSvf 900.0 0.16 coldPoly
+
+shimmerDrive : Sig Float
+shimmerDrive = 1.2 + 2.4 * grt
+
+smoothFold : Float -> Float -> Float
+smoothFold d x = 0.55 * sin (2.2 * softClip (x * d)) + 0.45 * softClip (x * (d * 1.35))
+
+metalBloom : Sig Float
+metalBloom = highpassSvf 1200.0 0.18 (zip smoothFold shimmerDrive hiMetal)
+
+# Bare freezing steel ship-hull chamber (LOW damping 0.18..0.24 keeps icy steel sheen alive!)
+hullFeed : Sig Float
+hullFeed = highpassSvf 140.0 0.14 (0.76 * coldPoly + (0.24 + 0.48 * grt) * metalBloom)
+
+disp1 : Sig Float
+disp1 = allpass 0.00293 0.75 hullFeed
+
+disp2 : Sig Float
+disp2 = allpass 0.00547 0.77 disp1
+
+disp3 : Sig Float
+disp3 = allpass 0.00919 0.75 disp2
+
+hullChamber : Sig Float
+hullChamber = 0.36 * damped 0.03137 0.942 0.18 disp3
+            + 0.34 * damped 0.04721 0.948 0.21 disp3
+            + 0.30 * damped 0.06703 0.953 0.24 disp3
+
+# Clean glacial blend: seismic sub + scooped cold steel + icy shimmer + bare riveted hull
+dry : Sig Float
+dry = dcBlock (0.84 * coldPoly
+    + (0.09 + 0.28 * grt) * metalBloom
+    + (0.16 + 0.32 * al + 0.14 * ab) * dcBlock hullChamber)
+
+# Freezing oceanic / subterranean steel void reverb (highpassed 75 Hz, icy top up to 7.2 kHz!)
+voidSend : Sig Float
+voidSend = highpassSvf 75.0 0.14 (lowpassSvf (3400.0 + 3800.0 * clg) 0.16 dry)
+
+voidTail : Sig Float
+voidTail = reverb 5.2 0.16 voidSend
+
+mixOut : Sig Float
+mixOut = (1.0 - 0.18 * ab) * dry + (0.84 * ab) * voidTail
+
+# Smooth C-inf polyphonic peak control (zero hard clipping even on rapid 6-voice chords!)
+shapedOut : Sig Float
+shapedOut = 0.88 * !softClip (1.35 * compress (Comp 0.36 3.4 0.002 0.22) mixOut)
+
+sound : Sig Float
+sound = brickwall 0.92 (dcBlock shapedOut)

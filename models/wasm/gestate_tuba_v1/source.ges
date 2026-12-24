@@ -1,0 +1,121 @@
+# @id: gestate_tuba_v1
+# @name: Gestate Concert Tuba & Sousaphone (Gesture)
+# @style: brass
+# @tail_sec: 1.5
+# Physical lip-reed conical-bore brass tuba & sousaphone driven by Super Studio's 6-channel Gesture Controller.
+# Deep warm oompah bloom, dynamic brass flare on attack, and conical bell formants.
+
+# ── Named Gesture Control Slots ──────────────────────────────────────────
+gHzChan : Chan Float
+gHzChan = chan
+gHz : Sig Float
+gHz = 65.41 ::: mkSig (wait gHzChan)
+
+gAmpChan : Chan Float
+gAmpChan = chan
+gAmp : Sig Float
+gAmp = 0.0 ::: mkSig (wait gAmpChan)
+
+gBrightChan : Chan Float
+gBrightChan = chan
+gBright : Sig Float
+gBright = 0.45 ::: mkSig (wait gBrightChan)
+
+gNoiseChan : Chan Float
+gNoiseChan = chan
+gNoise : Sig Float
+gNoise = 0.14 ::: mkSig (wait gNoiseChan)
+
+gOnsetChan : Chan Float
+gOnsetChan = chan
+gOnset : Sig Float
+gOnset = 0.0 ::: mkSig (wait gOnsetChan)
+
+gVoicingChan : Chan Float
+gVoicingChan = chan
+gVoicing : Sig Float
+gVoicing = 0.0 ::: mkSig (wait gVoicingChan)
+
+# ── User Knobs ───────────────────────────────────────────────────────────
+brassinessChan : Chan Float
+brassinessChan = chan
+brassiness : Sig Float
+brassiness = 0.52 ::: mkSig (wait brassinessChan)
+
+bellWarmthChan : Chan Float
+bellWarmthChan = chan
+bellWarmth : Sig Float
+bellWarmth = 0.64 ::: mkSig (wait bellWarmthChan)
+
+roomMixChan : Chan Float
+roomMixChan = chan
+roomMix : Sig Float
+roomMix = 0.22 ::: mkSig (wait roomMixChan)
+
+# ── Physical Lip-Reed & Conical Bell Brass Model ─────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+safeHz : Float -> Float
+safeHz h = clamp 28.0 620.0 h
+
+# Slight brass pitch settle on attack for organic lip-buzz feel
+fHz : Sig Float
+fHz = slew 0.018 (!safeHz gHz)
+
+breath : Sig Float
+breath = slew 0.008 (!unit gAmp * (0.18 + 0.82 * !unit gVoicing))
+
+# Dynamic attack flare: brass harmonics open sharply on tongue onset then settle warmly
+onsetFlare : Sig Float
+onsetFlare = slew 0.025 (!unit gOnset)
+
+bright : Sig Float
+bright = slew 0.006 (!unit gBright)
+
+brAmt : Sig Float
+brAmt = !unit brassiness
+
+bellAmt : Sig Float
+bellAmt = !unit bellWarmth
+
+# Lip-reed nonlinear brass oscillator: warm fundamental + harmonic-rich self-PM buzz
+lipCore : Sig Float
+lipCore = (0.62 * pmSelf fHz 0.18
+         + (0.38 + 0.42 * brAmt) * pmSelf fHz 0.62
+         + 0.18 * (0.4 + 0.6 * brAmt) * pmSelf (fHz * 2.0) 0.26) * breath
+
+# Conical brass bell lowpass flare: rises dynamically with breath + brassiness + tongue onset!
+bellCut : Sig Float
+bellCut = map (x => clamp 160.0 3400.0 x) (fHz * (2.6 + 5.4 * brAmt * breath + 3.2 * bright + 3.8 * onsetFlare) + 120.0)
+
+bellMain : Sig Float
+bellMain = lowpassSvf bellCut (0.32 + 0.18 * (1.0 - bellAmt)) lipCore
+
+# Characteristic big conical tuba bell body formants (~220 Hz chest warmth + ~560 Hz brass honk)
+formantLow : Sig Float
+formantLow = bandpassSvf (map (x => clamp 110.0 520.0 x) (fHz * 2.2 + 95.0)) 0.36 lipCore
+
+formantMid : Sig Float
+formantMid = bandpassSvf (map (x => clamp 320.0 1400.0 x) (fHz * 4.5 + 240.0)) 0.42 lipCore
+
+# Tonguing puff & warm air hiss inside the wide bore
+tongueAir : Sig Float
+tongueAir = (0.025 + 0.09 * !unit gNoise + 0.22 * onsetFlare) * breath
+          * bandpassSvf (map (x => clamp 180.0 1800.0 x) (fHz * 3.0 + 260.0)) 0.38 (pink (white 17))
+
+# Soft brass tube warmth saturation (adds authentic tuba blat at high dynamics)
+dryRaw : Sig Float
+dryRaw = (0.76 * bellMain
+        + (0.28 + 0.30 * bellAmt) * formantLow
+        + (0.12 + 0.22 * brAmt) * formantMid
+        + tongueAir)
+
+dry : Sig Float
+dry = dcBlock (0.82 * map softClip (dryRaw * (1.05 + 0.45 * brAmt)))
+
+wet : Sig Float
+wet = !unit roomMix
+
+sound : Sig Float
+sound = brickwall 0.90 ((1.0 - 0.22 * wet) * dry + wet * reverb 1.9 0.44 dry)

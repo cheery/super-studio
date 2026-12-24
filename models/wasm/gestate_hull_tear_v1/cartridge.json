@@ -1,0 +1,233 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_hull_tear_v1",
+  "name": "Gestate Titanic Hull Tear & Bowed Steel (6-Voice Stereo)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 5.5,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "2ebff36fb6780f16e58ec7a59a07b2546d23d3865a3936f6a54f94b2ec74587d",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 2,
+    "state_bytes": 632824,
+    "slot_count": 29,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 7,
+      "id": "tear",
+      "label": "Tear",
+      "default": 0.62,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "stress",
+      "label": "Stress",
+      "default": 0.68,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 8,
+      "id": "shriek",
+      "label": "Shriek",
+      "default": 0.54,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "swell",
+      "label": "Swell",
+      "default": 0.56,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "abyss",
+      "label": "Abyss",
+      "default": 0.6,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "hull": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          9,
+          10,
+          11,
+          12
+        ],
+        [
+          13,
+          14,
+          15,
+          16
+        ],
+        [
+          17,
+          18,
+          19,
+          20
+        ],
+        [
+          21,
+          22,
+          23,
+          24
+        ],
+        [
+          25,
+          26,
+          27,
+          28
+        ]
+      ]
+    }
+  },
+  "presets": [
+    {
+      "id": "titanic_tear",
+      "label": "Titanic Hull Tear",
+      "knobs": {
+        "tear": 0.78,
+        "stress": 0.82,
+        "shriek": 0.66,
+        "swell": 0.55,
+        "abyss": 0.68
+      },
+      "description": "Freezing ship hull groaning, creaking, buckling, and shrieking under ocean pressure"
+    },
+    {
+      "id": "submerged_groan",
+      "label": "Submerged Bulkhead Groan",
+      "knobs": {
+        "tear": 0.48,
+        "stress": 0.78,
+        "shriek": 0.2,
+        "swell": 0.85,
+        "abyss": 0.74
+      },
+      "description": "Deep slow submarine pressure-hull groan at crush depth"
+    },
+    {
+      "id": "bowed_iron",
+      "label": "Bowed Sheet Metal",
+      "knobs": {
+        "tear": 0.24,
+        "stress": 0.36,
+        "shriek": 0.74,
+        "swell": 0.62,
+        "abyss": 0.58
+      },
+      "description": "Eerie contrabass bow dragged across cold hanging steel sheet"
+    },
+    {
+      "id": "ice_shriek",
+      "label": "Glacial Steel Shriek",
+      "knobs": {
+        "tear": 0.64,
+        "stress": 0.68,
+        "shriek": 0.96,
+        "swell": 0.38,
+        "abyss": 0.64
+      },
+      "description": "Piercing thin frozen waterphone and tearing-steel howl"
+    },
+    {
+      "id": "rivet_collapse",
+      "label": "Rivet Shear & Buckling",
+      "knobs": {
+        "tear": 0.96,
+        "stress": 0.94,
+        "shriek": 0.56,
+        "swell": 0.16,
+        "abyss": 0.46
+      },
+      "description": "Violent rapid stick-slip steel creaking and structural hull collapse"
+    }
+  ],
+  "family": "pads",
+  "tags": [
+    "titanic",
+    "hull",
+    "tear",
+    "metal",
+    "steel",
+    "bow",
+    "groan",
+    "dark",
+    "scifi",
+    "cinematic",
+    "cold"
+  ],
+  "description": "Continuous bowed sheet metal & freezing Titanic ship-hull tearing groan"
+}

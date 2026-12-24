@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 import queue
 import random
+import re
 import sys
 import threading
 import time
@@ -46,6 +47,7 @@ from core import (
     VALID_NOTE_SHELL_TYPES,
     beat_subdivision,
     beats_per_bar,
+    compute_clip_repeat_counts,
     compute_phrase_mask_spans,
     compute_track_bar_grid,
     engrave_phrase_to_measures,
@@ -80,7 +82,8 @@ from engine.gesture_schema import GESTURE_STYLES
 from engine.guide_synth import render_notes_to_guide
 from engine.live_audio import LiveAudioEngine
 from engine.recorder import StudioSessionRecorder
-from engine.mixer_dsp import FX_ROLE_PRESETS, apply_gain_and_pan, evaluate_automation_samples, process_fx_chain
+from core.tempo_map import TempoMap
+from engine.mixer_dsp import FX_ROLE_PRESETS, apply_gain_and_pan, collect_fx_knob_curves, evaluate_automation_samples, process_fx_chain
 from engine.protocol import AudioEngine, RenderRequest, phrase_notes_to_guide_notes
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
@@ -271,6 +274,43 @@ def _display_name(node: Node) -> str:
     return node.id
 
 
+DAG_KIND_SORT_ORDER: dict[str, int] = {
+    "phrase": 0,
+    "score": 1,
+    "voice": 2,
+    "realization": 3,
+    "track": 4,
+    "mix_board": 5,
+    "mix_channel": 6,
+    "fx_chain": 7,
+    "curve": 8,
+    "text": 9,
+    "decimal": 10,
+}
+_NAT_SPLIT_RE = re.compile(r"(\d+)")
+
+
+def _natural_sort_key(text: str) -> tuple[tuple[int, Any], ...]:
+    parts = _NAT_SPLIT_RE.split(text.casefold())
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
+
+
+def sort_dag_nodes(nodes: Sequence[Node], mode: str = "name") -> list[Node]:
+    """Order DAG nodes deterministically for canvas/outliner presentation."""
+    if mode == "name":
+        return sorted(nodes, key=lambda n: (_natural_sort_key(_display_name(n)), n.id))
+    if mode == "kind_name":
+        return sorted(
+            nodes,
+            key=lambda n: (
+                DAG_KIND_SORT_ORDER.get(n.kind, 99),
+                _natural_sort_key(_display_name(n)),
+                n.id,
+            ),
+        )
+    return list(nodes)
+
+
 def _note_dur(nt: Mapping[str, Any]) -> float:
     return float(nt.get("dur_beats", nt.get("duration_beats", 0.5)))
 
@@ -282,6 +322,7 @@ __all__ = [
     "BLACK_PCS",
     "CommandBus",
     "CommandResult",
+    "DAG_KIND_SORT_ORDER",
     "DEFAULT_STEM_MODEL_REF",
     "DEFAULT_VIEW_TOP_PITCH",
     "Decimal",
@@ -331,6 +372,7 @@ __all__ = [
     "StudioApp",
     "StudioSessionRecorder",
     "TIME_SIG_PRESETS",
+    "TempoMap",
     "TR_HEADER_H",
     "TR_HSCROLL_H",
     "TR_LANE_W",
@@ -338,6 +380,7 @@ __all__ = [
     "TR_VSCROLL_W",
     "TR_ZOOM_MAX",
     "TR_ZOOM_MIN",
+    "collect_fx_knob_curves",
     "ThreadPoolExecutor",
     "VALID_CLEFS",
     "VALID_NOTE_SHELL_TYPES",
@@ -347,6 +390,7 @@ __all__ = [
     "WasmFxCartridge",
     "_display_name",
     "_import_gesso",
+    "_natural_sort_key",
     "_note_dur",
     "align_lyrics_to_notes",
     "analyze_finnish_prosody",
@@ -355,6 +399,7 @@ __all__ = [
     "beats_per_bar",
     "cell_at_beat",
     "chord_presets_for_key",
+    "compute_clip_repeat_counts",
     "compute_phrase_mask_spans",
     "compute_staff_header_width",
     "compute_track_bar_grid",
@@ -398,6 +443,7 @@ __all__ = [
     "resolve_stem_instrument",
     "slide_pitch_offset_st",
     "snap_beat_to_grid",
+    "sort_dag_nodes",
     "steps_per_bar",
     "syllabify_text",
     "sys",

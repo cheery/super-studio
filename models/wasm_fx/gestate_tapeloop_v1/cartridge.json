@@ -123,5 +123,16 @@
         "chalk": 0.9
       }
     }
-  ]
+  ],
+  "family": "delay",
+  "tags": [
+    "tape",
+    "delay",
+    "echo",
+    "dub",
+    "lofi",
+    "wobble",
+    "vintage"
+  ],
+  "description": "Warm fluttering vintage cassette tape echo & saturation delay"
 }

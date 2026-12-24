@@ -192,6 +192,8 @@ class GessoAudioMixin:
         bpm: float,
         bpb: float,
         sample_rate: int,
+        knob_curves: Mapping[str, Any] | None = None,
+        knob_curves_sig: tuple[Any, ...] = (),
     ) -> np.ndarray | None:
         """Fast low-latency WASM cartridge preview (`skip_eval=True`) with bounded LRU caching (`SPEC-031`)."""
         eng = self.controller.runner._engines.get("wasm_synth")
@@ -207,12 +209,15 @@ class GessoAudioMixin:
             round(float(bpm), 4),
             round(float(bpb), 4),
             int(sample_rate),
+            knob_curves_sig,
         )
         cached = self._wasm_preview_cache.get(cache_key)
         if cached is not None:
             return cached
         dp = dict(voice.payload.get("default_params") or {})
         dp["skip_eval"] = True
+        if knob_curves:
+            dp["knob_curves"] = knob_curves
         req = RenderRequest(
             phrase_notes=notes_list,
             length_bars=float(length_bars),
@@ -441,7 +446,8 @@ class GessoAudioMixin:
         wv_pair = self._active_wasm_voice()
         if wv_pair is not None:
             wv, cart = wv_pair
-            return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), wv.id, wv.content_hash, cart.wasm_sha256, pv_sig)
+            _pkc, _pcids, p_ksig = self.controller.runner.collect_phrase_knob_curves(self.controller.graph, phrase, lead_in_beats=self._phrase_lead_beats(phrase))
+            return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), wv.id, wv.content_hash, cart.wasm_sha256, pv_sig, p_ksig)
         return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), pv_sig)
 
     def _active_track_live_sig(self) -> tuple[Any, ...] | None:
@@ -628,7 +634,18 @@ class GessoAudioMixin:
         bpm = float(self._get_bpm())
         length_bars = float(phrase.payload.get("length_bars", 4.0))
         bpb = self._phrase_bpb(phrase)
-        loop_sec = length_bars * bpb * 60.0 / max(30.0, bpm)
+        lead_b = self._phrase_lead_beats(phrase)
+        tail_b = self._phrase_tail_beats(phrase)
+        span_beats = lead_b + length_bars * bpb + tail_b
+        span_bars = span_beats / max(0.25, bpb)
+        if lead_b > 1e-6:
+            shifted_notes = [
+                {**nt, "start_beat": round(max(0.0, float(nt.get("start_beat", 0.0)) + lead_b), 4)}
+                for nt in raw_notes
+            ]
+        else:
+            shifted_notes = raw_notes
+        loop_sec = span_beats * 60.0 / max(30.0, bpm)
         loop_frames = max(1, int(round(loop_sec * self.audio.sample_rate)))
 
         target_frame = 0
@@ -652,16 +669,19 @@ class GessoAudioMixin:
         # If the chambered Voice is a Gestate WASM cartridge (`SPEC-031`), render live straight through
         # that cartridge (~40-200 ms, cached) so Piano Roll & Step Sequencer play the real instrument!
         wv_pair = self._active_wasm_voice()
-        if wv_pair is not None and raw_notes:
+        if wv_pair is not None and shifted_notes:
             wv, cart = wv_pair
+            p_kc, _pcids, p_ksig = self.controller.runner.collect_phrase_knob_curves(self.controller.graph, phrase, lead_in_beats=lead_b)
             pcm = self._render_wasm_preview_pcm(
                 wv,
                 cart,
-                raw_notes,
-                length_bars=length_bars,
+                shifted_notes,
+                length_bars=span_bars,
                 bpm=bpm,
                 bpb=bpb,
                 sample_rate=self.audio.sample_rate,
+                knob_curves=p_kc or None,
+                knob_curves_sig=p_ksig,
             )
             if pcm is not None and len(pcm) > 0:
                 self._publish_preview_audio(
@@ -683,15 +703,16 @@ class GessoAudioMixin:
                     wv.content_hash,
                     cart.wasm_sha256,
                     pv_sig,
+                    p_ksig,
                 )
                 return
 
         # If any note wears composable Note Shells OR a `preview` Mixer channel exists,
         # render via instant (<15 ms) shell-aware guide synth so Piano Roll Space playback routes
         # through exact Note Shells AND the `preview` Mixer channel's FX pipeline!
-        if raw_notes and (any(nt.get("shells") for nt in raw_notes) or pv_spec is not None):
+        if shifted_notes and (any(nt.get("shells") for nt in shifted_notes) or pv_spec is not None):
             g_notes, core_dur = phrase_notes_to_guide_notes(
-                raw_notes, bpm=bpm, length_bars=length_bars, beats_per_bar=bpb
+                shifted_notes, bpm=bpm, length_bars=span_bars, beats_per_bar=bpb
             )
             dur = max(loop_sec, core_dur)
             pcm = render_notes_to_guide(
@@ -716,7 +737,7 @@ class GessoAudioMixin:
                 "pitch": float(nt.get("pitch", 60)),
                 "velocity": float(nt.get("velocity", 96)) / 127.0,
             }
-            for nt in raw_notes
+            for nt in shifted_notes
         ]
         self.audio.publish_scene(
             notes=norm_notes,
@@ -900,28 +921,50 @@ class GessoAudioMixin:
                         self._live_pcm_cache.pop(next(iter(self._live_pcm_cache)))
                     self._live_pcm_cache[(sha, sr)] = pcm_arr
 
-        # Accumulate flattened realization clips per channel key (honoring trim, clip gain & lead-in alignment)
+        # Collect flattened automation curves + Tempo Map BEFORE clip/FX prep (`SPEC-055` / `SPEC-056`)
+        auto_segs: dict[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] = {}
+        for au in flat_autos:
+            pts = list(au.get("points") or ())
+            if pts:
+                key = (str(au.get("channel") or "master").strip().lower(), str(au.get("param") or "gain_db").strip().lower())
+                auto_segs.setdefault(key, []).append((float(au.get("start_beat", 0.0)), float(au.get("duration_beats", 4.0)), pts))
+        tempo_map = TempoMap.from_automation_segments(bpm, auto_segs.get(("master", "bpm"), ()))
+        self._live_track_tempo_map = tempo_map
+        if not tempo_map.is_constant:
+            total_frames = max(sr, int(round(tempo_map.beat_to_sec(self._tr_total_beats(track)) * sr)))
+        auto_sig = tuple((k, tuple((round(s, 3), round(d, 3), len(p), str(p[0].get("value")), str(p[-1].get("value"))) for s, d, p in v)) for k, v in sorted(auto_segs.items()))
+        need_wasm_re = (not tempo_map.is_constant) or any(pr.startswith("knob.") for _c, pr in auto_segs)
+
         ch_bufs: dict[str, np.ndarray] = {}
         ch_clip_sigs: dict[str, list[tuple[Any, ...]]] = {}
         max_end_frame = total_frames
         for cl in flat_clips:
             src_id = str(cl.get("realization_id") or "")
-            if src_id not in g:
+            if src_id not in g or g.get(src_id).kind != "realization":
                 continue
             src = g.get(src_id)
-            if src.kind != "realization":
-                continue
             sha = str(src.payload.get("audio_sha256", ""))
-            if not sha or not self.controller.blob_store.has(sha):
-                continue
-            pcm_key = (sha, sr)
-            pcm = self._live_pcm_cache.get(pcm_key)
-            if pcm is None:
-                raw_pcm, _ = read_audio_file(self.controller.blob_store.path_for(sha), target_sr=sr)
-                pcm = ensure_stereo_f32(raw_pcm)
-                if len(self._live_pcm_cache) >= 64:
-                    self._live_pcm_cache.pop(next(iter(self._live_pcm_cache)))
-                self._live_pcm_cache[pcm_key] = pcm
+            auto_hit = (
+                self.controller.runner.render_automated_wasm_clip_audio(
+                    g, src, channel_key=str(cl.get("channel") or "main"), clip_start_beat=float(cl.get("start_beat", 0.0) or 0.0),
+                    auto_by_target=auto_segs, bpm=bpm, sample_rate=sr, tempo_map=tempo_map, skip_eval=True,
+                )
+                if need_wasm_re
+                else None
+            )
+            if auto_hit is not None:
+                pcm, sha = auto_hit
+            else:
+                if not sha or not self.controller.blob_store.has(sha):
+                    continue
+                pcm_key = (sha, sr)
+                pcm = self._live_pcm_cache.get(pcm_key)
+                if pcm is None:
+                    raw_pcm, _ = read_audio_file(self.controller.blob_store.path_for(sha), target_sr=sr)
+                    pcm = ensure_stereo_f32(raw_pcm)
+                    if len(self._live_pcm_cache) >= 64:
+                        self._live_pcm_cache.pop(next(iter(self._live_pcm_cache)))
+                    self._live_pcm_cache[pcm_key] = pcm
             trim_start_s = float(cl.get("trim_start_sec", 0.0) or 0.0)
             trim_start = max(0, int(round(trim_start_s * sr)))
             raw_te = cl.get("trim_end_sec")
@@ -954,7 +997,8 @@ class GessoAudioMixin:
                 seg[-fade_out_n:] *= (0.5 * (1.0 + np.cos(t_out)))[:, None]
             lead_in_s = float(Decimal(str(src.payload.get("lead_in_sec", "0"))))
             eff_lead = max(0.0, lead_in_s - trim_start_s)
-            start_s = float(cl.get("start_beat", 0.0) or 0.0) * sec_per_beat - eff_lead
+            cl_sb = float(cl.get("start_beat", 0.0) or 0.0)
+            start_s = (tempo_map.beat_to_sec(cl_sb) if not tempo_map.is_constant else cl_sb * sec_per_beat) - eff_lead
             start_f = int(round(start_s * sr))
             if start_f < 0:
                 seg = seg[-start_f:]
@@ -985,14 +1029,24 @@ class GessoAudioMixin:
                 return True
             return False
 
-        # Run each channel's FX chain in parallel across threads (native C + NumPy release the GIL, `BUG-038`)
-        # so live playback matches offline WAV export (WYSIWYG), while live gain/pan/mute/solo stay <10 ms in C!
+        # Pad FX/send/master-FX channels to the Track's full `total_frames` (`BUG-062`) so adding bars (`+b`)
+        # lets Tape Loop / Tape Memory 5s / Delay / Reverb ring out across the full extended arrangement!
+        has_master_live_fx = board is not None and any(
+            bool(mm.get("enabled", True)) and str(mm.get("type", "")).lower() in ("eq3", "room", "delay", "drive", "stereo_width", "wasm_fx")
+            for mm in self._channel_fx_modules(board)
+        )
         proc_bufs: dict[str, np.ndarray] = {}
         fx_jobs: list[tuple[str, np.ndarray, list[dict[str, Any]], dict[str, np.ndarray], tuple[Any, ...]]] = []
         ch_fx_json: dict[str, str] = {}
         for ck, raw_buf in ch_bufs.items():
             cn = ch_nodes_by_key.get(ck)
             mods = self._channel_fx_modules(cn)
+            has_sends = cn is not None and bool(cn.payload.get("sends"))
+            if (mods or has_sends or has_master_live_fx) and len(raw_buf) < total_frames:
+                padded_tr = np.zeros((total_frames, 2), dtype=np.float32)
+                padded_tr[: len(raw_buf)] = raw_buf
+                raw_buf = padded_tr
+                ch_bufs[ck] = raw_buf
             fx_json = json.dumps(mods, sort_keys=True) if mods else ""
             ch_fx_json[ck] = fx_json
             if mods:
@@ -1015,36 +1069,31 @@ class GessoAudioMixin:
                             if sc_ck in ch_bufs:
                                 sc_bufs[sc_id] = ch_bufs[sc_ck]
                                 sc_sig_parts.append((sc_id, f"ch:{sc_ck}:{tuple(ch_clip_sigs.get(sc_ck, ()))}"))
-                fx_key = (
-                    "ch",
-                    ck,
-                    tuple(ch_clip_sigs.get(ck, ())),
-                    fx_json,
-                    tuple(sc_sig_parts),
-                    sr,
-                )
+                fx_cid = str(cn.payload.get("fx_chain_node_id") or "") if cn is not None else ""
+                fx_kc = collect_fx_knob_curves(auto_segs, fx_chain_id=fx_cid, channel_key=ck, modules=mods, num_samples=len(raw_buf), sample_rate=sr, bpm=bpm, tempo_map=tempo_map)
+                fx_key = ("ch", ck, len(raw_buf), tuple(ch_clip_sigs.get(ck, ())), fx_json, tuple(sc_sig_parts), auto_sig if fx_kc else (), sr)
                 cached = self._live_fx_cache.get(fx_key)
                 if cached is not None:
                     proc_bufs[ck] = cached
                     max_end_frame = max(max_end_frame, len(cached))
                 else:
-                    fx_jobs.append((ck, raw_buf, mods, sc_bufs, fx_key))
+                    fx_jobs.append((ck, raw_buf, mods, sc_bufs, fx_kc, fx_key))
             else:
                 proc_bufs[ck] = raw_buf
                 max_end_frame = max(max_end_frame, len(raw_buf))
 
         if len(fx_jobs) == 1:
-            ck, raw_buf, mods, sc_bufs, fx_key = fx_jobs[0]
-            p_buf, _ = process_fx_chain(raw_buf, sr, mods, extend_tail=True, sidechain_buffers=sc_bufs)
+            ck, raw_buf, mods, sc_bufs, fx_kc, fx_key = fx_jobs[0]
+            p_buf, _ = process_fx_chain(raw_buf, sr, mods, extend_tail=True, sidechain_buffers=sc_bufs, fx_knob_curves=fx_kc or None)
             if len(self._live_fx_cache) >= 48:
                 self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
             self._live_fx_cache[fx_key] = p_buf
             proc_bufs[ck] = p_buf
             max_end_frame = max(max_end_frame, len(p_buf))
         elif len(fx_jobs) > 1:
-            def _run_ch_fx(job: tuple[str, np.ndarray, list[dict[str, Any]], dict[str, np.ndarray], tuple[Any, ...]]) -> tuple[str, tuple[Any, ...], np.ndarray]:
-                j_ck, j_raw, j_mods, j_sc, j_key = job
-                j_out, _ = process_fx_chain(j_raw, sr, j_mods, extend_tail=True, sidechain_buffers=j_sc)
+            def _run_ch_fx(job: tuple[Any, ...]) -> tuple[str, tuple[Any, ...], np.ndarray]:
+                j_ck, j_raw, j_mods, j_sc, j_kc, j_key = job
+                j_out, _ = process_fx_chain(j_raw, sr, j_mods, extend_tail=True, sidechain_buffers=j_sc, fx_knob_curves=j_kc or None)
                 return j_ck, j_key, j_out
 
             with ThreadPoolExecutor(max_workers=min(8, len(fx_jobs))) as pool:
@@ -1095,25 +1144,20 @@ class GessoAudioMixin:
             if tgt_ck in proc_bufs:
                 continue
             tgt_mods = self._channel_fx_modules(tgt_cn)
-            send_key = (
-                "send",
-                tgt_id,
-                tuple(sig for _, _, _, _, _, sig in plan_items),
-                json.dumps(tgt_mods, sort_keys=True),
-                sr,
-            )
+            s_len = max(total_frames, max(len(proc_bufs[ck]) for ck, _, _, _, _, _ in plan_items))
+            s_kc = collect_fx_knob_curves(auto_segs, fx_chain_id=str(tgt_cn.payload.get("fx_chain_node_id") or ""), channel_key=tgt_ck, modules=tgt_mods, num_samples=s_len, sample_rate=sr, bpm=bpm, tempo_map=tempo_map)
+            send_key = ("send", tgt_id, s_len, tuple(sig for _, _, _, _, _, sig in plan_items), json.dumps(tgt_mods, sort_keys=True), auto_sig if s_kc else (), sr)
             cached_send = self._live_fx_cache.get(send_key)
             if cached_send is not None:
                 s_proc = cached_send
             else:
-                s_len = max(len(proc_bufs[ck]) for ck, _, _, _, _, _ in plan_items)
                 raw_send = np.zeros((s_len, 2), dtype=np.float32)
                 for ck, pre, base_db, base_pan, lvl, _ in plan_items:
                     p_buf = proc_bufs[ck]
                     src_sig = p_buf if pre else apply_gain_and_pan(p_buf, base_db, base_pan)
                     raw_send[: len(src_sig)] += src_sig * np.float32(lvl)
                 if tgt_mods:
-                    s_proc, _ = process_fx_chain(raw_send, sr, tgt_mods, extend_tail=True)
+                    s_proc, _ = process_fx_chain(raw_send, sr, tgt_mods, extend_tail=True, fx_knob_curves=s_kc or None)
                 else:
                     s_proc = raw_send
                 if len(self._live_fx_cache) >= 48:
@@ -1132,7 +1176,7 @@ class GessoAudioMixin:
         if master_live_mods:
             m_fx_json = json.dumps(master_live_mods, sort_keys=True)
             for ck in list(proc_bufs.keys()):
-                m_key = ("master_fx", ck, tuple(ch_clip_sigs.get(ck, ())), ch_fx_json.get(ck, ""), m_fx_json, sr)
+                m_key = ("master_fx", ck, len(proc_bufs[ck]), tuple(ch_clip_sigs.get(ck, ())), ch_fx_json.get(ck, ""), m_fx_json, sr)
                 cached_m = self._live_fx_cache.get(m_key)
                 if cached_m is not None:
                     proc_bufs[ck] = cached_m
@@ -1144,29 +1188,11 @@ class GessoAudioMixin:
                     proc_bufs[ck] = m_out
                 max_end_frame = max(max_end_frame, len(proc_bufs[ck]))
 
-        # Collect flattened per-channel & master automation curves (`SPEC-018` + nested tracks!) for live Gestate playback
-        auto_segs: dict[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] = {}
-        for au in flat_autos:
-            pts = list(au.get("points") or ())
-            if not pts:
-                continue
-            key = (str(au.get("channel") or "master").strip().lower(), str(au.get("param") or "gain_db").strip().lower())
-            auto_segs.setdefault(key, []).append(
-                (float(au.get("start_beat", 0.0)), float(au.get("duration_beats", 4.0)), pts)
-            )
-
         master_gain_segs = auto_segs.get(("master", "gain_db"), [])
         master_auto_mult: np.ndarray | None = None
         if master_gain_segs:
             m_base_db = self._channel_gain_db(board) if board is not None else 0.0
-            m_db = evaluate_automation_samples(
-                master_gain_segs,
-                num_samples=max_end_frame,
-                sample_rate=sr,
-                bpm=bpm,
-                lead_in_sec=0.0,
-                default_value=m_base_db,
-            )
+            m_db = evaluate_automation_samples(master_gain_segs, num_samples=max_end_frame, sample_rate=sr, bpm=bpm, lead_in_sec=0.0, default_value=m_base_db, tempo_map=tempo_map)
             master_auto_mult = np.power(10.0, (m_db - m_base_db) / 20.0).astype(np.float32)
 
         channels_spec: list[dict[str, Any]] = []
@@ -1179,14 +1205,7 @@ class GessoAudioMixin:
             ag_arr: np.ndarray | None = None
             ch_g_segs = auto_segs.get((ck_low, "gain_db"), [])
             if ch_g_segs:
-                c_db = evaluate_automation_samples(
-                    ch_g_segs,
-                    num_samples=len(buf),
-                    sample_rate=sr,
-                    bpm=bpm,
-                    lead_in_sec=0.0,
-                    default_value=base_db,
-                )
+                c_db = evaluate_automation_samples(ch_g_segs, num_samples=len(buf), sample_rate=sr, bpm=bpm, lead_in_sec=0.0, default_value=base_db, tempo_map=tempo_map)
                 ag_arr = np.power(10.0, (c_db - base_db) / 20.0).astype(np.float32)
             if master_auto_mult is not None:
                 m_slice = master_auto_mult[: len(buf)]
@@ -1195,14 +1214,7 @@ class GessoAudioMixin:
             ap_arr: np.ndarray | None = None
             ch_p_segs = auto_segs.get((ck_low, "pan"), [])
             if ch_p_segs:
-                c_pan = evaluate_automation_samples(
-                    ch_p_segs,
-                    num_samples=len(buf),
-                    sample_rate=sr,
-                    bpm=bpm,
-                    lead_in_sec=0.0,
-                    default_value=base_pan,
-                )
+                c_pan = evaluate_automation_samples(ch_p_segs, num_samples=len(buf), sample_rate=sr, bpm=bpm, lead_in_sec=0.0, default_value=base_pan, tempo_map=tempo_map)
                 ap_arr = (c_pan - base_pan).astype(np.float32)
 
             ch_entry: dict[str, Any] = {
@@ -1281,6 +1293,7 @@ class GessoAudioMixin:
                 self.notebook.push_overlay("live_transport", self._build_transport_overlay().commands)
                 self.notebook.push_update()
         except Exception as exc:
+            print(f"[super-studio] Track playback failed: {exc}", file=sys.stderr, flush=True)
             with self.controller._lock:
                 if req_seq == self._play_req_seq:
                     self._play_loading = False
@@ -1469,7 +1482,8 @@ class GessoAudioMixin:
             return ov
         pos_sec = float(m.get("position_sec", 0.0))
         bpm = self._get_bpm()
-        beat = pos_sec * bpm / 60.0
+        tm_live = getattr(self, "_live_track_tempo_map", None) if self.play_mode == "track" else None
+        beat = tm_live.sec_to_beat(pos_sec) if (tm_live is not None and not tm_live.is_constant) else (pos_sec * bpm / 60.0)
 
         # BUG-026 + BUG-057 fix: scope vertical cyan playhead strictly to the active editor AND matching `play_mode`!
         focal = self._focal_node()
@@ -1522,7 +1536,8 @@ class GessoAudioMixin:
                     px, py, pw, ph = self._pr_rect
                     grid_x = px + KEY_RAIL_W
                     grid_w = max(40.0, pw - KEY_RAIL_W)
-                    hx = grid_x + (beat - self.pr_left_beat) * self.pr_px_per_beat
+                    pr_beat = beat - (self._phrase_lead_beats(focal) if self.play_mode == "melody" else 0.0)
+                    hx = grid_x + (pr_beat - self.pr_left_beat) * self.pr_px_per_beat
                     if grid_x <= hx <= grid_x + grid_w:
                         ov.rounded_rect(
                             hx - 1.5,
@@ -1802,9 +1817,8 @@ class GessoAudioMixin:
 
     def _pr_total_beats(self) -> float:
         phrase = self._active_phrase()
-        length_bars = float(phrase.payload.get("length_bars", 4.0)) if phrase else 4.0
         bpb = self._phrase_bpb(phrase)
-        total = max(bpb, length_bars * bpb)
+        total = self._pr_core_beats() + self._phrase_tail_beats(phrase)
         if phrase is not None:
             for nt in phrase.payload.get("notes") or []:
                 end_b = float(nt.get("start_beat", 0.0)) + _note_dur(nt)
@@ -1818,30 +1832,32 @@ class GessoAudioMixin:
         return grid_w / max(12.0, self.pr_px_per_beat)
 
     def _pr_max_left_beat(self) -> float:
-        return max(0.0, self._pr_total_beats() - self._pr_visible_beats())
+        return max(self._pr_min_beat(), self._pr_total_beats() - self._pr_visible_beats())
 
     def _set_pr_left_beat(self, val: float) -> None:
-        self.pr_left_beat = max(0.0, min(self._pr_max_left_beat(), float(val)))
+        self.pr_left_beat = max(self._pr_min_beat(), min(self._pr_max_left_beat(), float(val)))
 
     def _hscroll_from_local_x(self, lx: float) -> None:
         _px, _py, pw, _ph = self._pr_rect
         grid_w = max(40.0, pw - KEY_RAIL_W)
+        min_b = self._pr_min_beat()
         total_beats = self._pr_total_beats()
+        span_beats = max(0.01, total_beats - min_b)
         vis_beats = self._pr_visible_beats()
-        max_left = max(0.0, total_beats - vis_beats)
-        if max_left <= 1e-6:
-            self.pr_left_beat = 0.0
+        max_travel_b = max(0.0, span_beats - vis_beats)
+        if max_travel_b <= 1e-6:
+            self.pr_left_beat = min_b
             return
-        frac_w = min(1.0, vis_beats / max(0.01, total_beats))
+        frac_w = min(1.0, vis_beats / span_beats)
         thumb_w = max(28.0, (grid_w - 4.0) * frac_w)
         max_travel = max(1.0, (grid_w - 4.0) - thumb_w)
         ratio = max(0.0, min(1.0, (lx - 2.0 - thumb_w * 0.5) / max_travel))
-        self.pr_left_beat = ratio * max_left
+        self.pr_left_beat = min_b + ratio * max_travel_b
 
     def _local_to_beat_pitch(self, lx: float, ly: float) -> tuple[float, int]:
         """Map `piano_roll` hit-region local coords (`ly=0` at top of pitch row 0) to `(beat, pitch)`."""
         row_h = max(12.0, self._pr_grid_h() / VISIBLE_PITCH_ROWS)
-        beat = max(0.0, self.pr_left_beat + (lx - KEY_RAIL_W) / max(12.0, self.pr_px_per_beat))
+        beat = max(self._pr_min_beat(), self.pr_left_beat + (lx - KEY_RAIL_W) / max(12.0, self.pr_px_per_beat))
         row_idx = int(math.floor(ly / row_h))
         pitch = max(MIN_PITCH, min(MAX_PITCH, self.pr_top_pitch - row_idx))
         return beat, pitch
@@ -1888,18 +1904,19 @@ class GessoAudioMixin:
     def _snap(self, beat: float, phrase: Node | None = None) -> float:
         p = phrase if phrase is not None else self._active_phrase()
         rg = self._active_rhythm_grid(p)
-        if rg is not None and p is not None:
+        if rg is not None and p is not None and beat >= 0.0:
             ts = self._phrase_time_sig(p)
             bpb = beats_per_bar(ts)
             tb = max(bpb, float(p.payload.get("length_bars", 4.0)) * bpb)
             return snap_beat_to_grid(rg, beat, total_beats=tb, beats_per_bar=bpb, mode="nearest")
         s = max(0.0625, self.snap_beats)
-        return max(0.0, round(beat / s) * s)
+        min_b = -self._phrase_lead_beats(p) if p is not None else self._pr_min_beat()
+        return max(min_b, round(beat / s) * s)
 
     def _cell_dur(self, beat: float, phrase: Node | None = None) -> float:
         p = phrase if phrase is not None else self._active_phrase()
         rg = self._active_rhythm_grid(p)
-        if rg is not None and p is not None:
+        if rg is not None and p is not None and beat >= 0.0:
             ts = self._phrase_time_sig(p)
             bpb = beats_per_bar(ts)
             tb = max(bpb, float(p.payload.get("length_bars", 4.0)) * bpb)

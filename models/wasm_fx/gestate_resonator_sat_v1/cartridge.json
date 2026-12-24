@@ -108,5 +108,17 @@
       },
       "description": "Wide resonant stereo shimmer"
     }
-  ]
+  ],
+  "family": "saturation",
+  "tags": [
+    "comb",
+    "resonator",
+    "metal",
+    "saturation",
+    "grit",
+    "techno",
+    "tube",
+    "stereo"
+  ],
+  "description": "Stereo comb resonator & analog tube saturation colorizer"
 }

@@ -1,0 +1,246 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_monolith_bell_v1",
+  "name": "Gestate Iron Anvil & Sci-Fi Monolith Bell (6-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 7.5,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "3d5fdbb5a361aba2aa6ec633bbcc363c3bb43aa1e8b16777b4f38d3696a179cd",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 391632,
+    "slot_count": 29,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 6,
+      "id": "alloy",
+      "label": "Alloy",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "clang",
+      "label": "Clang",
+      "default": 0.76,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "grit",
+      "label": "Grit",
+      "default": 0.48,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 8,
+      "id": "decay_knob",
+      "label": "Decay Knob",
+      "default": 0.84,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "abyss",
+      "label": "Abyss",
+      "default": 0.56,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "poly": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          9,
+          10,
+          11,
+          12
+        ],
+        [
+          13,
+          14,
+          15,
+          16
+        ],
+        [
+          17,
+          18,
+          19,
+          20
+        ],
+        [
+          21,
+          22,
+          23,
+          24
+        ],
+        [
+          25,
+          26,
+          27,
+          28
+        ]
+      ]
+    }
+  },
+  "presets": [
+    {
+      "id": "titanic_hull",
+      "label": "Titanic Ice Hull",
+      "knobs": {
+        "alloy": 0.86,
+        "clang": 0.84,
+        "grit": 0.72,
+        "decay_knob": 0.92,
+        "abyss": 0.68
+      },
+      "description": "Freezing North Atlantic steel bulkhead clang with structural stress groan"
+    },
+    {
+      "id": "scifi_monolith",
+      "label": "Sci-Fi Monolith",
+      "knobs": {
+        "alloy": 0.2,
+        "clang": 0.74,
+        "grit": 0.46,
+        "decay_knob": 0.92,
+        "abyss": 0.68
+      },
+      "description": "Colossal icy monolith bell with seismic sub-hum and endless void sheen"
+    },
+    {
+      "id": "ship_hull",
+      "label": "Ship Hull Impact",
+      "knobs": {
+        "alloy": 0.74,
+        "clang": 0.8,
+        "grit": 0.54,
+        "decay_knob": 0.84,
+        "abyss": 0.58
+      },
+      "description": "Heavy steel bulkhead impact echoing inside a hollow vessel"
+    },
+    {
+      "id": "iron_anvil",
+      "label": "Forged Iron Anvil",
+      "knobs": {
+        "alloy": 0.94,
+        "clang": 0.96,
+        "grit": 0.56,
+        "decay_knob": 0.58,
+        "abyss": 0.24
+      },
+      "description": "Brutal hammer-on-anvil forged steel clang with glacial cold ring"
+    },
+    {
+      "id": "abyssal_gong",
+      "label": "Abyssal Sub Gong",
+      "knobs": {
+        "alloy": 0.52,
+        "clang": 0.52,
+        "grit": 0.76,
+        "decay_knob": 0.96,
+        "abyss": 0.76
+      },
+      "description": "Slow-blooming cold iron gong with deep beating sub-resonance"
+    },
+    {
+      "id": "cathedral_doom",
+      "label": "Cathedral Doom Bell",
+      "knobs": {
+        "alloy": 0.04,
+        "clang": 0.62,
+        "grit": 0.34,
+        "decay_knob": 0.94,
+        "abyss": 0.62
+      },
+      "description": "Ten-ton iron tower bell with haunting minor-third overtone"
+    }
+  ],
+  "family": "bells",
+  "tags": [
+    "monolith",
+    "bell",
+    "anvil",
+    "iron",
+    "metal",
+    "deep",
+    "dark",
+    "titanic",
+    "hull",
+    "scifi",
+    "cold",
+    "clang"
+  ],
+  "description": "Glacial deep iron anvil, ship-hull impact & sci-fi monolith sub-bell"
+}

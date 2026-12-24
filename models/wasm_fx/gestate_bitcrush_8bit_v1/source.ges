@@ -1,0 +1,162 @@
+# @id: gestate_bitcrush_8bit_v1
+# @name: 8-Bit Crush (Retro Decimator)
+# @category: saturation
+# @tail_sec: 0.15
+# @knob.wet: label=Wet, default=0.88, min=0.0, max=1.0, step=0.05
+# @knob.crush: label=Rate Crush, default=0.58, min=0.0, max=1.0, step=0.05
+# @knob.bits: label=Bit Depth, default=0.58, min=0.0, max=1.0, step=0.05
+# @knob.tone: label=CRT Filter, default=0.64, min=0.0, max=1.0, step=0.05
+# True retro 8-bit ADC & Sample-and-Hold decimator (NES / Amiga / GameBoy / SP-1200).
+# Combines live zero-order-hold sample-rate decimation with authentic bit-depth
+# quantization, stereo dual-clock aliasing shimmer, and a warm CRT DAC lowpass.
+# Exact 0.0 at idle.
+
+# ── Stereo Audio Inputs ──────────────────────────────────────────────────
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+# ── Tweakable Knobs (distinct Chan Float prevents CSE merge) ─────────────
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.88 ::: mkSig (wait wetChan)
+
+crushChan : Chan Float
+crushChan = chan
+crush : Sig Float
+crush = 0.58 ::: mkSig (wait crushChan)
+
+bitsChan : Chan Float
+bitsChan = chan
+bits : Sig Float
+bits = 0.58 ::: mkSig (wait bitsChan)
+
+toneChan : Chan Float
+toneChan = chan
+tone : Sig Float
+tone = 0.64 ::: mkSig (wait toneChan)
+
+# ── Clamped Control Signals ──────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = !unit wet
+
+crAmt : Sig Float
+crAmt = !unit crush
+
+bitAmt : Sig Float
+bitAmt = !unit bits
+
+toneAmt : Sig Float
+toneAmt = !unit tone
+
+# ── Sample-Rate Decimation (Zero-Order Hold via `scan`) ──────────────────
+# crush=0.0 -> 26000 Hz (crisp vintage DAC)
+# crush=0.5 ->  6200 Hz (classic crunchy Amiga / NES / SP-1200 aliasing!)
+# crush=1.0 ->   780 Hz (extreme robotic 8-bit chiptune ring-mod!)
+rateOf : Float -> Float
+rateOf c = 780.0 + 25220.0 * (1.0 - c) * (1.0 - c) * (1.0 - c)
+
+rateL : Sig Float
+rateL = !rateOf crAmt
+
+# Subtle 1.8% clock offset on Right channel for juicy vintage stereo aliasing width!
+rateR : Sig Float
+rateR = map (r => r * 1.018) rateL
+
+SHStateL := SHStateL Float Float
+SHStateR := SHStateR Float Float
+SHInL := SHInL Float Float
+SHInR := SHInR Float Float
+
+packL : Float -> Float -> SHInL
+packL r x = SHInL r x
+
+packR : Float -> Float -> SHInR
+packR r x = SHInR r x
+
+heldL : Float -> Float -> Float -> Float -> SHStateL
+heldL p2 p h x = case p2 < p of
+    True -> SHStateL p2 x
+    False -> SHStateL p2 h
+
+stepL : SHStateL -> SHInL -> SHStateL
+stepL st inp = case st of
+    SHStateL p h -> case inp of
+        SHInL r x -> heldL (wrap (p + r / sampleRate)) p h x
+
+outSHL : SHStateL -> Float
+outSHL st = case st of
+    SHStateL p h -> h
+
+heldR : Float -> Float -> Float -> Float -> SHStateR
+heldR p2 p h x = case p2 < p of
+    True -> SHStateR p2 x
+    False -> SHStateR p2 h
+
+stepR : SHStateR -> SHInR -> SHStateR
+stepR st inp = case st of
+    SHStateR p h -> case inp of
+        SHInR r x -> heldR (wrap (p + r / sampleRate)) p h x
+
+outSHR : SHStateR -> Float
+outSHR st = case st of
+    SHStateR p h -> h
+
+decL : Sig Float
+decL = map outSHL (scan stepL (SHStateL 0.0 0.0) (zip packL rateL inL))
+
+decR : Sig Float
+decR = map outSHR (scan stepR (SHStateR 0.0 0.0) (zip packR rateR inR))
+
+# ── Authentic Retro Bit-Depth Quantizer (12-bit -> 8-bit -> 3-bit) ───────
+# bits=0.0 -> 180 levels (~8.5-bit smooth)
+# bits=0.5 ->  24 levels (~5.5-bit classic crunchy retro sampler!)
+# bits=1.0 ->   3 levels (~2.5-bit gritty Atari/GameBoy crunch!)
+bitLevels : Float -> Float
+bitLevels b = 2.5 + 177.5 * (1.0 - b) * (1.0 - b) * (1.0 - b)
+
+signedQ : Float -> Float -> Float
+signedQ s q = case s < 0.0 of
+    True -> negate q
+    False -> q
+
+quantWithLv : Float -> Float -> Float
+quantWithLv lv s = signedQ s (toFloat (floor (abs s * lv + 0.5)) / lv)
+
+quantBit : Float -> Float -> Float
+quantBit b x = quantWithLv (bitLevels b) (clamp (negate 1.0) 1.0 x)
+
+crushedL : Sig Float
+crushedL = dcBlock (zip quantBit bitAmt decL)
+
+crushedR : Sig Float
+crushedR = dcBlock (zip quantBit bitAmt decR)
+
+# ── Warm Retro CRT / Vintage DAC Reconstruction Lowpass ──────────────────
+cutHz : Sig Float
+cutHz = 1600.0 + 10400.0 * toneAmt * toneAmt
+
+wetL : Sig Float
+wetL = lowpassSvf cutHz 0.22 crushedL
+
+wetR : Sig Float
+wetR = lowpassSvf cutHz 0.22 crushedR
+
+outL : Sig Float
+outL = brickwall 0.92 ((1.0 - wMix) * inL + wMix * wetL)
+
+outR : Sig Float
+outR = brickwall 0.92 ((1.0 - wMix) * inR + wMix * wetR)
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

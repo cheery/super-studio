@@ -224,6 +224,13 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
     length_bars = canonical_decimal_str(d.get("length_bars", 4))
     if Decimal(length_bars) <= 0:
         raise PayloadValidationError(f"`phrase.length_bars` must be > 0, got {length_bars}")
+    lead_in_beats = canonical_decimal_str(d.get("lead_in_beats", 0))
+    if Decimal(lead_in_beats) < 0 or Decimal(lead_in_beats) > Decimal("16"):
+        raise PayloadValidationError(f"`phrase.lead_in_beats` must be in [0, 16], got {lead_in_beats}")
+    tail_out_beats = canonical_decimal_str(d.get("tail_out_beats", 0))
+    if Decimal(tail_out_beats) < 0 or Decimal(tail_out_beats) > Decimal("16"):
+        raise PayloadValidationError(f"`phrase.tail_out_beats` must be in [0, 16], got {tail_out_beats}")
+    min_start = -Decimal(lead_in_beats)
     raw_notes = d.get("notes", [])
     if not isinstance(raw_notes, list):
         raise PayloadValidationError("`phrase.notes` must be a list")
@@ -233,8 +240,10 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
             raise PayloadValidationError(f"`phrase.notes[{idx}]` must be a dict")
         start_beat = canonical_decimal_str(note.get("start_beat", 0))
         dur_beats = canonical_decimal_str(note.get("dur_beats", 1))
-        if Decimal(start_beat) < 0:
-            raise PayloadValidationError(f"`phrase.notes[{idx}].start_beat` must be >= 0")
+        if Decimal(start_beat) < min_start:
+            raise PayloadValidationError(
+                f"`phrase.notes[{idx}].start_beat` ({start_beat}) must be >= {min_start}"
+            )
         if Decimal(dur_beats) <= 0:
             raise PayloadValidationError(f"`phrase.notes[{idx}].dur_beats` must be > 0")
         pitch = note.get("pitch")
@@ -271,6 +280,55 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
         ts = canonical_time_sig(d["time_sig"])
         if ts != "4/4":
             out["time_sig"] = ts
+    if Decimal(lead_in_beats) > 0:
+        out["lead_in_beats"] = lead_in_beats
+    if Decimal(tail_out_beats) > 0:
+        out["tail_out_beats"] = tail_out_beats
+    raw_autos = d.get("automations")
+    if raw_autos is not None:
+        if not isinstance(raw_autos, list):
+            raise PayloadValidationError("`phrase.automations` must be a list")
+        autos: list[dict[str, Any]] = []
+        seen_aids: set[str] = set()
+        spans_by_param: dict[str, list[tuple[Decimal, Decimal, str]]] = {}
+        for idx, au in enumerate(raw_autos):
+            if not isinstance(au, dict):
+                raise PayloadValidationError(f"`phrase.automations[{idx}]` must be a dict")
+            aid = _require_str("phrase", f"automations[{idx}].auto_id", au.get("auto_id", f"pauto_{idx + 1}"), allow_empty=False)
+            if aid in seen_aids:
+                raise PayloadValidationError(f"Duplicate phrase automation id `{aid}`")
+            seen_aids.add(aid)
+            cid = _require_str("phrase", f"automations[{idx}].curve_node_id", au.get("curve_node_id", ""), allow_empty=False)
+            param = _require_str("phrase", f"automations[{idx}].param", au.get("param", ""), allow_empty=False).lower()
+            s_beat = canonical_decimal_str(au.get("start_beat", 0))
+            d_beats = canonical_decimal_str(au.get("duration_beats", 4))
+            sb_dec, db_dec = Decimal(s_beat), Decimal(d_beats)
+            if sb_dec < min_start:
+                raise PayloadValidationError(
+                    f"`phrase.automations[{idx}].start_beat` ({s_beat}) must be >= {min_start}"
+                )
+            if db_dec <= 0:
+                raise PayloadValidationError(f"`phrase.automations[{idx}].duration_beats` must be > 0")
+            eb_dec = sb_dec + db_dec
+            for osb, oeb, oaid in spans_by_param.get(param, ()):
+                if sb_dec < oeb and osb < eb_dec:
+                    raise PayloadValidationError(
+                        f"Overlapping phrase automation on `{param}` (`{oaid}` [{osb}, {oeb}) vs `{aid}` [{sb_dec}, {eb_dec}))"
+                    )
+            spans_by_param.setdefault(param, []).append((sb_dec, eb_dec, aid))
+            entry: dict[str, Any] = {
+                "auto_id": aid,
+                "curve_node_id": cid,
+                "param": param,
+                "start_beat": s_beat,
+                "duration_beats": d_beats,
+            }
+            if au.get("label") is not None and str(au["label"]).strip():
+                entry["label"] = _require_str("phrase", f"automations[{idx}].label", au["label"], allow_empty=False)
+            autos.append(entry)
+        if autos:
+            autos.sort(key=lambda a: (Decimal(a["start_beat"]), a["param"], a["auto_id"]))
+            out["automations"] = autos
     return out
 
 
@@ -786,6 +844,9 @@ def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ..
 
     if kind == "phrase":
         _add(payload.get("lyrics_node_id"))
+        for auto in payload.get("automations") or ():
+            if isinstance(auto, dict):
+                _add(auto.get("curve_node_id"))
     elif kind == "voice":
         _add(payload.get("caption_node_id"))
         _add(payload.get("timbre_ref_node_id"))
@@ -850,6 +911,9 @@ def rewrite_structural_refs(
 
     if kind == "phrase":
         _rw_field(out, "lyrics_node_id")
+        for auto in out.get("automations") or ():
+            if isinstance(auto, dict):
+                _rw_field(auto, "curve_node_id")
     elif kind == "voice":
         _rw_field(out, "caption_node_id")
         _rw_field(out, "timbre_ref_node_id")

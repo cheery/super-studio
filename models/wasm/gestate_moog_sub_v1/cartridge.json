@@ -1,0 +1,276 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_moog_sub_v1",
+  "name": "Gestate Classic Subtractive & Moog Synth (6-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 1.8,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "33880b8836974caf080ef2b2cfdc20c9999e9b5e5b488ec53984bdf95b14e380",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 189768,
+    "slot_count": 30,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 9,
+      "id": "wave",
+      "label": "Wave",
+      "default": 0.66,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 8,
+      "id": "fat",
+      "label": "Fat",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "cutoff",
+      "label": "Cutoff",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 1,
+      "id": "resonance",
+      "label": "Resonance",
+      "default": 0.36,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "env_mod",
+      "label": "Env Mod",
+      "default": 0.52,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "shape",
+      "label": "Shape",
+      "default": 0.42,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "poly": [
+        [
+          2,
+          3,
+          4,
+          5
+        ],
+        [
+          10,
+          11,
+          12,
+          13
+        ],
+        [
+          14,
+          15,
+          16,
+          17
+        ],
+        [
+          18,
+          19,
+          20,
+          21
+        ],
+        [
+          22,
+          23,
+          24,
+          25
+        ],
+        [
+          26,
+          27,
+          28,
+          29
+        ]
+      ]
+    }
+  },
+  "family": "keys",
+  "tags": [
+    "moog",
+    "subtractive",
+    "analog",
+    "sine",
+    "triangle",
+    "saw",
+    "square",
+    "bass",
+    "lead",
+    "retro",
+    "roots",
+    "synth"
+  ],
+  "description": "Back-to-roots subtractive & Minimoog synth: pure Sine/Tri/Saw/Square -> fat 3-osc sub ladder bass & lead",
+  "presets": [
+    {
+      "id": "pure_sine",
+      "label": "Pure Roots Sine",
+      "knobs": {
+        "wave": 0.0,
+        "fat": 0.0,
+        "cutoff": 0.92,
+        "resonance": 0.04,
+        "env_mod": 0.08,
+        "shape": 0.5
+      },
+      "description": "Clean nostalgic single-oscillator pure sine wave"
+    },
+    {
+      "id": "raw_saw",
+      "label": "Raw Roots Saw",
+      "knobs": {
+        "wave": 0.67,
+        "fat": 0.08,
+        "cutoff": 0.78,
+        "resonance": 0.18,
+        "env_mod": 0.35,
+        "shape": 0.48
+      },
+      "description": "Classic unfiltered back-to-roots analog sawtooth synth"
+    },
+    {
+      "id": "retro_square",
+      "label": "Retro Hollow Square",
+      "knobs": {
+        "wave": 1.0,
+        "fat": 0.12,
+        "cutoff": 0.72,
+        "resonance": 0.22,
+        "env_mod": 0.32,
+        "shape": 0.46
+      },
+      "description": "Crisp nostalgic hollow square wave for retro melodies & chiptune warmth"
+    },
+    {
+      "id": "minimoog_bass",
+      "label": "Minimoog Fat Bass",
+      "knobs": {
+        "wave": 0.7,
+        "fat": 0.88,
+        "cutoff": 0.34,
+        "resonance": 0.48,
+        "env_mod": 0.74,
+        "shape": 0.22
+      },
+      "description": "Thick 3-oscillator + sub-octave resonant 24 dB Moog ladder bass"
+    },
+    {
+      "id": "moog_lead",
+      "label": "Classic Moog Lead",
+      "knobs": {
+        "wave": 0.78,
+        "fat": 0.72,
+        "cutoff": 0.62,
+        "resonance": 0.54,
+        "env_mod": 0.58,
+        "shape": 0.52
+      },
+      "description": "Singing warm detuned saw+square Minimoog solo lead"
+    },
+    {
+      "id": "analog_pluck",
+      "label": "Warm Analog Pluck",
+      "knobs": {
+        "wave": 0.5,
+        "fat": 0.45,
+        "cutoff": 0.42,
+        "resonance": 0.42,
+        "env_mod": 0.82,
+        "shape": 0.06
+      },
+      "description": "Snappy woody triangle-saw ladder filter pluck"
+    },
+    {
+      "id": "warm_moog_pad",
+      "label": "Warm Moog Swell",
+      "knobs": {
+        "wave": 0.4,
+        "fat": 0.68,
+        "cutoff": 0.48,
+        "resonance": 0.3,
+        "env_mod": 0.46,
+        "shape": 0.94
+      },
+      "description": "Slow-blooming vintage analog ladder swell"
+    }
+  ]
+}

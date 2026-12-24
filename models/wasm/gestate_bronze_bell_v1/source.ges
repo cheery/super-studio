@@ -1,0 +1,84 @@
+# @id: gestate_bronze_bell_v1
+# @name: Gestate Modal Bronze Bell & Gamelan (6-Voice)
+# @style: keyboard_synth
+# @tail_sec: 4.0
+# Physical modal tubular bell & beating B20 bronze gamelan harvested from
+# `gestate/examples/audio/bell.ges` (`1 : 2.76 : 5.40 : 8.93`) + `examples/super/gamelan.ges` (detuned beating bronze pairs!).
+
+Key := Key Int Int
+
+voices poly 6 bellVoice : Sig Float
+
+# ── User Knobs ───────────────────────────────────────────────────────────
+shimmerChan : Chan Float
+shimmerChan = chan
+shimmer : Sig Float
+shimmer = 0.55 ::: mkSig (wait shimmerChan)
+
+decayChan : Chan Float
+decayChan = chan
+decayKnob : Sig Float
+decayKnob = 0.62 ::: mkSig (wait decayChan)
+
+strikeBrightChan : Chan Float
+strikeBrightChan = chan
+strikeBright : Sig Float
+strikeBright = 0.55 ::: mkSig (wait strikeBrightChan)
+
+roomMixChan : Chan Float
+roomMixChan = chan
+roomMix : Sig Float
+roomMix = 0.30 ::: mkSig (wait roomMixChan)
+
+# ── Beating Bronze Bell Physics ──────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 55.0 2400.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.05 1.0 (toFloat v / 127.0)
+
+shim : Sig Float
+shim = !unit shimmer
+
+dec : Sig Float
+dec = 0.35 + 1.45 * !unit decayKnob
+
+brt : Sig Float
+brt = !unit strikeBright
+
+nHit : Sig Float
+nHit = white 23
+
+# Clapper strike: wooden mallet -> bright bronze striker
+clapper : Sig Gate -> Sig Float
+clapper g = lowpassSvf (1400.0 + 9000.0 * brt) 0.20 nHit
+          * ((1.0 - brt) * perc 160.0 g + brt * perc 420.0 g)
+
+# Detuned beating bronze pair (gamelan.ges): two modes ~3..18 cents apart create living shimmer!
+detuneRatio : Sig Float
+detuneRatio = 1.0018 + 0.0085 * shim
+
+bronzePair : Sig Float -> Sig Float -> Sig Float -> Sig Float
+bronzePair hz d exc = 0.55 * resonate (map (x => clamp 40.0 16000.0 x) hz) d exc
+                    + 0.45 * resonate (map (x => clamp 40.0 16000.0 x) (hz * detuneRatio)) (d * 0.86) exc
+
+# Classic tubular bell / bronze gong inharmonic partial ratios: 1 : 2.76 : 5.40 : 8.93
+bellVoice : Sig Gate -> Sig Key -> Sig Float
+bellVoice g s = !velOf s * (0.52 * bronzePair (!hzOf s) (4.2 * dec) (clapper g)
+    + (0.34 + 0.14 * brt) * bronzePair (!hzOf s * 2.76) (2.9 * dec) (clapper g)
+    + (0.20 + 0.14 * brt) * resonate (map (x => clamp 60.0 16000.0 x) (!hzOf s * 5.40)) (1.6 * dec) (clapper g)
+    + (0.10 + 0.12 * brt) * resonate (map (x => clamp 60.0 16000.0 x) (!hzOf s * 8.93)) (0.85 * dec) (clapper g))
+
+dry : Sig Float
+dry = dcBlock (compress (Comp 0.26 3.8 0.003 0.24) (0.50 * poly))
+
+wet : Sig Float
+wet = !unit roomMix
+
+sound : Sig Float
+sound = brickwall 0.92 ((1.0 - 0.25 * wet) * dry + wet * reverb 3.0 0.32 dry)

@@ -1,0 +1,385 @@
+"""Gesso UI mixin for Anti-Loop Creative Variation Flow (`SPEC-051` / `WRK-059`).
+
+Provides:
+  - Track clip repeat-honesty badges (`×2`, `×3`, ...)
+  - 1-click Track selection bar actions (`✦ Fork`, `→ Cont`, `✂ Split`)
+  - Track clip right-click context-menu variation & split actions (`ƒ Quick Var`)
+  - Piano Roll previous-phrase final-bar ghost notes for effortless continuation
+"""
+from __future__ import annotations
+
+from .shared import *  # noqa: F401,F403
+
+
+class GessoVariationsMixin:
+    def _hook_variation_ready(self, data: Mapping[str, Any]) -> None:
+        """Open a freshly forked or continued phrase in Phrase Editor with voice/take pre-wired."""
+        g = self.controller.graph
+        vid = str(data.get("voice_id") or "")
+        if vid and vid in g:
+            self.selected_voice_id = vid
+            self.selection_by_kind["voice"] = vid
+        rid = str(data.get("realization_id") or "")
+        if rid and rid in g:
+            self.selected_realization_id = rid
+            self.selection_by_kind["realization"] = rid
+        cid = str(data.get("clip_id") or "")
+        if cid:
+            self._tr_selected_clip_ids = {cid}
+            self._tr_selected_auto_ids.clear()
+        pid = str(data.get("phrase_id") or "")
+        if pid and pid in g:
+            self._focus_node(pid, open_editor=True)
+            self._sync_render_anchor()
+
+    def _wire_variation_handlers(self, nb: Any) -> None:
+        @nb.on_click("btn_tr_fork_var")
+        def _on_tr_fork_var(ctx: Any) -> None:
+            self._track_fork_selected(ctx, place="replace")
+
+        @nb.on_click("btn_tr_cont")
+        def _on_tr_cont(ctx: Any) -> None:
+            tr = self._active_track()
+            cid = self._tr_selected_clip_id
+            if tr is not None and tr.is_editable and cid:
+                self.run_command(format_command("track.continue_clip", tr.id, cid, open=True), ctx=ctx)
+
+        @nb.on_click("btn_tr_split")
+        def _on_tr_split(ctx: Any) -> None:
+            self._track_split_selected(ctx)
+
+        @nb.on_click("btn_pr_continue")
+        def _on_pr_continue(ctx: Any) -> None:
+            phr = self._active_phrase()
+            if phr is not None:
+                self.run_command(format_command("phrase.continue", phr.id, open=True), ctx=ctx)
+
+        @nb.on_click("btn_pr_lead_tail")
+        def _on_pr_lead_tail(ctx: Any) -> None:
+            phr = self._active_phrase()
+            if phr is None or not phr.is_editable:
+                return
+            steps = (0.0, 1.0, 2.0, 4.0)
+            cur = self._phrase_lead_beats(phr)
+            nxt = next((s for s in steps if s > cur + 1e-4), 0.0)
+            res = self.run_command(format_command("phrase.set_tails", phr.id, lead=nxt, trim=True), ctx=ctx)
+            if res.ok:
+                self.pr_left_beat = -nxt if nxt > 0.0 else 0.0
+                self._sync_live_audio_if_needed()
+
+        @nb.on_click("btn_pr_back_tail")
+        def _on_pr_back_tail(ctx: Any) -> None:
+            phr = self._active_phrase()
+            if phr is None or not phr.is_editable:
+                return
+            steps = (0.0, 1.0, 2.0, 4.0)
+            cur = self._phrase_tail_beats(phr)
+            nxt = next((s for s in steps if s > cur + 1e-4), 0.0)
+            res = self.run_command(format_command("phrase.set_tails", phr.id, tail=nxt, trim=True), ctx=ctx)
+            if res.ok:
+                if nxt > 0.0:
+                    core_b = self._pr_core_beats()
+                    vis_b = self._pr_visible_beats()
+                    if self.pr_left_beat + vis_b < core_b + nxt:
+                        self._set_pr_left_beat((core_b + nxt) - vis_b + 0.5)
+                self._sync_live_audio_if_needed()
+
+    @staticmethod
+    def _phrase_lead_beats(phrase: Node | None) -> float:
+        if phrase is None:
+            return 0.0
+        return max(0.0, float(Decimal(str(phrase.payload.get("lead_in_beats", "0")))))
+
+    @staticmethod
+    def _phrase_tail_beats(phrase: Node | None) -> float:
+        if phrase is None:
+            return 0.0
+        return max(0.0, float(Decimal(str(phrase.payload.get("tail_out_beats", "0")))))
+
+    def _pr_min_beat(self) -> float:
+        return -self._phrase_lead_beats(self._active_phrase())
+
+    def _pr_core_beats(self) -> float:
+        phrase = self._active_phrase()
+        length_bars = float(phrase.payload.get("length_bars", 4.0)) if phrase else 4.0
+        bpb = self._phrase_bpb(phrase)
+        return max(bpb, length_bars * bpb)
+
+    def _draw_pr_tail_ruler(
+        self,
+        sc: Any,
+        C: Any,
+        phrase: Node | None,
+        *,
+        grid_x: float,
+        ruler_y: float,
+        px: float,
+        pw: float,
+    ) -> None:
+        """Render shaded teal Front Tail (`[-lead, 0)`) and amber Back Tail (`[core, core+tail)`) ruler zones (`SPEC-052`)."""
+        lead_b = self._phrase_lead_beats(phrase)
+        tail_b = self._phrase_tail_beats(phrase)
+        if lead_b <= 1e-6 and tail_b <= 1e-6:
+            return
+        core_b = self._pr_core_beats()
+        px_b = self.pr_px_per_beat
+
+        if lead_b > 1e-6:
+            lx0 = max(grid_x, grid_x + (-lead_b - self.pr_left_beat) * px_b)
+            lx1 = min(px + pw, grid_x + (0.0 - self.pr_left_beat) * px_b)
+            if lx1 > lx0 + 1.0:
+                sc.rounded_rect(lx0, ruler_y, lx1 - lx0, PR_RULER_H - 1.0, fill=C(13, 148, 136, 52))
+                b_tick = -int(math.ceil(lead_b))
+                while b_tick < 0:
+                    if b_tick >= -lead_b - 1e-4:
+                        tx_b = grid_x + (float(b_tick) - self.pr_left_beat) * px_b
+                        if grid_x <= tx_b <= px + pw - 8.0:
+                            sc.rounded_rect(tx_b, ruler_y + PR_RULER_H - 6.0, 1.0, 5.0, fill=C.from_hex(0x2DD4BF))
+                            sc.text(tx_b + 3.0, ruler_y + 4.0, f"{b_tick}", font_size=8.5, mono=True, color=C.from_hex(0x5EEAD4))
+                    b_tick += 1
+            bx0 = grid_x + (0.0 - self.pr_left_beat) * px_b
+            if grid_x <= bx0 <= px + pw:
+                sc.rounded_rect(bx0 - 1.0, ruler_y, 2.2, PR_RULER_H, fill=C.from_hex(0x2DD4BF))
+
+        if tail_b > 1e-6:
+            tx0 = max(grid_x, grid_x + (core_b - self.pr_left_beat) * px_b)
+            tx1 = min(px + pw, grid_x + (core_b + tail_b - self.pr_left_beat) * px_b)
+            if tx1 > tx0 + 1.0:
+                sc.rounded_rect(tx0, ruler_y, tx1 - tx0, PR_RULER_H - 1.0, fill=C(245, 158, 11, 48))
+                k = 0
+                while k < int(math.ceil(tail_b)):
+                    bt = core_b + float(k)
+                    tx_b = grid_x + (bt - self.pr_left_beat) * px_b
+                    if grid_x <= tx_b <= px + pw - 8.0:
+                        sc.rounded_rect(tx_b, ruler_y + PR_RULER_H - 6.0, 1.0, 5.0, fill=C.from_hex(0xFBBF24))
+                        lbl_t = ("+Tail" if px_b >= 42.0 else "+T") if k == 0 else f"+{k}"
+                        sc.text(tx_b + 3.0, ruler_y + 4.0, lbl_t, font_size=8.5, mono=True, color=C.from_hex(0xFDE68A))
+                    k += 1
+            bx_end = grid_x + (core_b - self.pr_left_beat) * px_b
+            if grid_x <= bx_end <= px + pw:
+                sc.rounded_rect(bx_end - 1.0, ruler_y, 2.2, PR_RULER_H, fill=C.from_hex(0xF59E0B))
+
+    def _draw_pr_tail_grid(
+        self,
+        sc: Any,
+        C: Any,
+        phrase: Node | None,
+        *,
+        grid_x: float,
+        grid_y0: float,
+        grid_h: float,
+        px: float,
+        pw: float,
+    ) -> None:
+        """Render shaded teal Front Tail and amber Back Tail grid zones + core anchor lines (`SPEC-052`)."""
+        lead_b = self._phrase_lead_beats(phrase)
+        tail_b = self._phrase_tail_beats(phrase)
+        if lead_b <= 1e-6 and tail_b <= 1e-6:
+            return
+        core_b = self._pr_core_beats()
+        px_b = self.pr_px_per_beat
+
+        if lead_b > 1e-6:
+            lx0 = max(grid_x, grid_x + (-lead_b - self.pr_left_beat) * px_b)
+            lx1 = min(px + pw, grid_x + (0.0 - self.pr_left_beat) * px_b)
+            if lx1 > lx0 + 1.0:
+                sc.rounded_rect(lx0, grid_y0, lx1 - lx0, grid_h, fill=C(13, 148, 136, 26))
+                b_tick = -int(math.ceil(lead_b))
+                while b_tick < 0:
+                    if b_tick >= -lead_b - 1e-4:
+                        tx_b = grid_x + (float(b_tick) - self.pr_left_beat) * px_b
+                        if grid_x <= tx_b <= px + pw:
+                            sc.rounded_rect(tx_b, grid_y0, 1.0, grid_h, fill=C(45, 212, 191, 48))
+                    b_tick += 1
+            bx0 = grid_x + (0.0 - self.pr_left_beat) * px_b
+            if grid_x <= bx0 <= px + pw:
+                sc.rounded_rect(bx0 - 1.0, grid_y0, 2.2, grid_h, fill=C.from_hex(0x2DD4BF))
+
+        if tail_b > 1e-6:
+            tx0 = max(grid_x, grid_x + (core_b - self.pr_left_beat) * px_b)
+            tx1 = min(px + pw, grid_x + (core_b + tail_b - self.pr_left_beat) * px_b)
+            if tx1 > tx0 + 1.0:
+                sc.rounded_rect(tx0, grid_y0, tx1 - tx0, grid_h, fill=C(245, 158, 11, 24))
+                k = 0
+                while k < int(math.ceil(tail_b)):
+                    bt = core_b + float(k)
+                    tx_b = grid_x + (bt - self.pr_left_beat) * px_b
+                    if grid_x <= tx_b <= px + pw:
+                        sc.rounded_rect(tx_b, grid_y0, 1.0, grid_h, fill=C(251, 191, 36, 48))
+                    k += 1
+            bx_end = grid_x + (core_b - self.pr_left_beat) * px_b
+            if grid_x <= bx_end <= px + pw:
+                sc.rounded_rect(bx_end - 1.0, grid_y0, 2.2, grid_h, fill=C.from_hex(0xF59E0B))
+
+    def _track_fork_selected(self, ctx: Any, *, place: str = "replace") -> None:
+        tr = self._active_track()
+        cid = self._tr_selected_clip_id
+        if tr is None or not tr.is_editable or not cid:
+            return
+        self.run_command(format_command("track.fork_clip", tr.id, cid, place=place, open=True), ctx=ctx)
+
+    def _track_split_selected(self, ctx: Any) -> None:
+        tr = self._active_track()
+        cid = self._tr_selected_clip_id
+        if tr is None or not tr.is_editable or not cid:
+            return
+        cl = next((c for c in (tr.payload.get("clips") or ()) if str(c.get("clip_id")) == cid), None)
+        if cl is None:
+            return
+        sb = float(cl.get("start_beat", 0.0))
+        _lead_b, core_b, _tail_b = self._clip_timing_beats(cl)
+        # Prefer active playhead beat if it lies cleanly inside the selected clip; else split at midpoint
+        split_b: float | None = None
+        if self.audio is not None and self.play_mode == "track":
+            cur_b = float(self.audio.position_sec) * float(self._get_bpm()) / 60.0
+            cur_snap = round(cur_b * 2.0) / 2.0
+            if sb + 0.25 <= cur_snap <= sb + core_b - 0.25:
+                split_b = cur_snap
+        if split_b is not None:
+            res = self.run_command(format_command("track.split_clip", tr.id, cid, beat=split_b), ctx=ctx)
+        else:
+            res = self.run_command(format_command("track.split_clip", tr.id, cid), ctx=ctx)
+        if res.ok and res.data.get("right_clip_id"):
+            self._tr_selected_clip_ids = {str(res.data["right_clip_id"])}
+
+    def _build_track_clip_context_items(self, node: Node) -> list[tuple[str, str, int]]:
+        """Return Track clip-scoped variation/split items when right-clicking a selected Track clip."""
+        focal = self._focal_node()
+        if self.view_mode != "editor" or focal is None or focal.kind != "track" or not focal.is_editable:
+            return []
+        cid = self._tr_selected_clip_id
+        if not cid:
+            return []
+        cl = next((c for c in (focal.payload.get("clips") or ()) if str(c.get("clip_id")) == cid), None)
+        if cl is None or str(cl.get("source_node_id") or cl.get("realization_id") or "") != node.id:
+            return []
+        out: list[tuple[str, str, int]] = []
+        has_phrase_origin = (
+            node.kind == "realization"
+            and node.is_derived
+            and hasattr(node.origin, "inputs")
+            and bool((node.origin.inputs or {}).get("phrase"))
+        )
+        if has_phrase_origin:
+            out.append(("✦ Fork Variation (In-Place)", format_command("track.fork_clip", focal.id, cid, place="replace", open=True), 0x10B981))
+            out.append(("✦ Fork Variation After (Ctrl+Shift+D)", format_command("track.fork_clip", focal.id, cid, place="after", open=True), 0x059669))
+            out.append(("→ Continue New Phrase After", format_command("track.continue_clip", focal.id, cid, open=True), 0x0EA5E9))
+            out.append(("ƒ Quick Var: +1 Oct", format_command("track.quick_var_clip", focal.id, cid, mode="oct_up", **{"async": True}), 0x8B5CF6))
+            out.append(("ƒ Quick Var: −1 Oct", format_command("track.quick_var_clip", focal.id, cid, mode="oct_down", **{"async": True}), 0x7C3AED))
+            out.append(("ƒ Quick Var: Thin 50% (B-osa)", format_command("track.quick_var_clip", focal.id, cid, mode="thin", **{"async": True}), 0xF59E0B))
+        out.append(("✂ Split Clip Here (S)", format_command("track.split_clip", focal.id, cid), 0x38BDF8))
+        return out
+
+    def _draw_clip_repeat_badge(
+        self, sc: Any, C: Any, cx_core: float, ly: float, cw_core: float, repeat_n: int
+    ) -> None:
+        """Render subtle amber `×2` / `×3` repeat-honesty badge on repeated Track clips (`SPEC-051`)."""
+        if repeat_n < 2 or cw_core < 50.0:
+            return
+        badge_txt = f"×{repeat_n}"
+        bw = max(22.0, 9.0 + len(badge_txt) * 6.5)
+        bx = cx_core + cw_core - bw - 5.0
+        by = ly + 10.0
+        sc.rounded_rect(
+            bx, by, bw, 15.0, corner_radius=3.5,
+            fill=C(180, 83, 9, 215), border_width=0.9, border_color=C.from_hex(0xFCD34D),
+        )
+        sc.text(bx + 4.5, by + 2.5, badge_txt, font_size=9.0, mono=True, bold=True, color=C.from_hex(0xFEF3C7))
+
+    def _render_track_variation_buttons(
+        self, nb: Any, C: Any, track: Node, bar_y: float, lx_b: float, right_limit: float
+    ) -> float:
+        """Render compact `✦ Fork`, `→ Cont`, and `✂ Split` buttons in the Track selection bar."""
+        cid = self._tr_selected_clip_id
+        if not track.is_editable or not cid or len(self._tr_selected_clip_ids) != 1:
+            return lx_b
+        cl = next((c for c in (track.payload.get("clips") or ()) if str(c.get("clip_id")) == cid), None)
+        if cl is None:
+            return lx_b
+        src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+        g = self.controller.graph
+        src_n = g.get(src_id) if (src_id and src_id in g) else None
+        can_fork = (
+            src_n is not None
+            and src_n.kind == "realization"
+            and src_n.is_derived
+            and hasattr(src_n.origin, "inputs")
+            and bool((src_n.origin.inputs or {}).get("phrase"))
+        )
+        btns: list[tuple[str, str, int, float]] = []
+        if can_fork:
+            btns.append(("btn_tr_fork_var", "✦ Fork", 0x10B981, 56.0))
+            btns.append(("btn_tr_cont", "→ Cont", 0x0EA5E9, 56.0))
+        btns.append(("btn_tr_split", "✂ Split", 0xD97706, 56.0))
+        for wid, lbl, acc, bw_b in btns:
+            if lx_b + bw_b < right_limit:
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=(lx_b, bar_y + 3.0, bw_b, 26.0))
+                lx_b += bw_b + 4.0
+        return lx_b
+
+    def _draw_prev_phrase_ghost_notes(
+        self,
+        sc: Any,
+        C: Any,
+        phrase: Node | None,
+        *,
+        grid_x: float,
+        grid_y0: float,
+        row_h: float,
+        bpb: float,
+        px: float,
+        pw: float,
+    ) -> None:
+        """Draw translucent ghost notes of the linked previous phrase's final bar inside Bar 1 (`SPEC-051`)."""
+        if phrase is None:
+            return
+        prev_id = str(phrase.metadata.get("prev_phrase_id") or "").strip()
+        g = self.controller.graph
+        if not prev_id or prev_id == phrase.id or prev_id not in g:
+            return
+        prev_node = g.get(prev_id)
+        if prev_node.kind != "phrase":
+            return
+        prev_notes = list(prev_node.payload.get("notes") or ())
+        if not prev_notes:
+            return
+        prev_bars = max(1.0, float(Decimal(str(prev_node.payload.get("length_bars", 4)))))
+        prev_bpb = beats_per_bar(self._phrase_time_sig(prev_node))
+        prev_total = prev_bars * prev_bpb
+        win_start = max(0.0, prev_total - prev_bpb)
+
+        ghost_fill = C(167, 139, 250, 56)
+        ghost_bdr = C(196, 181, 253, 135)
+        for gn in prev_notes:
+            gsb = float(gn.get("start_beat", 0.0))
+            gdur = _note_dur(gn)
+            if gsb + gdur <= win_start + 1e-4:
+                continue
+            rel_s = max(0.0, gsb - win_start)
+            rel_e = min(bpb, (gsb + gdur) - win_start)
+            if rel_e <= rel_s + 1e-4:
+                continue
+            pitch = int(gn.get("pitch", 60))
+            r = self.pr_top_pitch - pitch
+            if not (0 <= r < VISIBLE_PITCH_ROWS):
+                continue
+            nx = grid_x + (rel_s - self.pr_left_beat) * self.pr_px_per_beat
+            nw = max(8.0, (rel_e - rel_s) * self.pr_px_per_beat)
+            if nx + nw < grid_x or nx > px + pw:
+                continue
+            ry = grid_y0 + r * row_h
+            sc.rounded_rect(
+                nx + 1.0, ry + 1.5, max(6.0, nw - 2.0), max(6.0, row_h - 3.0),
+                corner_radius=3.0, fill=ghost_fill, border_width=1.0, border_color=ghost_bdr,
+            )
+
+        # Subtle badge showing the linked previous phrase at top-right of Piano Roll grid
+        lbl = self._trunc(f"← Ghost: {_display_name(prev_node)}", 180.0, 9.0, mono=True)
+        bw = min(192.0, max(78.0, len(lbl) * 5.8 + 14.0))
+        bx = px + pw - bw - 8.0
+        by = grid_y0 + 4.0
+        sc.rounded_rect(
+            bx, by, bw, 16.0, corner_radius=4.0,
+            fill=C(46, 16, 101, 185), border_width=0.8, border_color=C(196, 181, 253, 150),
+        )
+        sc.text(bx + 6.0, by + 3.0, lbl, font_size=9.0, mono=True, color=C.from_hex(0xDDD6FE))

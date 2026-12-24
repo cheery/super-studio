@@ -1,0 +1,251 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_waterdrop_v1",
+  "name": "Gestate Vesipisara / Waterdrop (8-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "mallet_perc",
+  "default_tail_sec": 2.2,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "1b247a419bb1b43cd507cfc5680bd4075e04ad888dd19d5bf55ed92090ebc659",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 714456,
+    "slot_count": 37,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "fmax",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 5,
+      "id": "bloop",
+      "label": "Bloop",
+      "default": 0.72,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "size",
+      "label": "Size",
+      "default": 0.48,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "splash",
+      "label": "Splash",
+      "default": 0.34,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 36,
+      "id": "ripples",
+      "label": "Ripples",
+      "default": 0.42,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "cave",
+      "label": "Cave",
+      "default": 0.38,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "poly": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          8,
+          9,
+          10,
+          11
+        ],
+        [
+          12,
+          13,
+          14,
+          15
+        ],
+        [
+          16,
+          17,
+          18,
+          19
+        ],
+        [
+          20,
+          21,
+          22,
+          23
+        ],
+        [
+          24,
+          25,
+          26,
+          27
+        ],
+        [
+          28,
+          29,
+          30,
+          31
+        ],
+        [
+          32,
+          33,
+          34,
+          35
+        ]
+      ]
+    }
+  },
+  "presets": [
+    {
+      "id": "cave_droplet",
+      "label": "Luolapisara (Cave Droplet)",
+      "description": "Pure Minnaert upward-chirping cavern water droplet with cool stone ripples",
+      "knobs": {
+        "bloop": 0.76,
+        "size": 0.46,
+        "splash": 0.34,
+        "ripples": 0.44,
+        "cave": 0.42
+      }
+    },
+    {
+      "id": "deep_cistern",
+      "label": "Syv\u00e4 kaivo (Deep Cistern)",
+      "description": "Big slow resonant hollow water bloop echoing in a deep stone well",
+      "knobs": {
+        "bloop": 0.92,
+        "size": 0.86,
+        "splash": 0.22,
+        "ripples": 0.56,
+        "cave": 0.64
+      }
+    },
+    {
+      "id": "rain_on_pond",
+      "label": "Sadepisara (Rain on Pond)",
+      "description": "Tiny crisp quick raindrops with sparkling surface splash",
+      "knobs": {
+        "bloop": 0.66,
+        "size": 0.14,
+        "splash": 0.58,
+        "ripples": 0.32,
+        "cave": 0.22
+      }
+    },
+    {
+      "id": "liquid_kalimba",
+      "label": "Nestekalimba (Liquid Kalimba)",
+      "description": "Tuned melodic water-kalimba with subtle bloop and tight percussive bloom",
+      "knobs": {
+        "bloop": 0.34,
+        "size": 0.24,
+        "splash": 0.46,
+        "ripples": 0.26,
+        "cave": 0.28
+      }
+    },
+    {
+      "id": "melting_icicle",
+      "label": "Sulava j\u00e4\u00e4puikko (Melting Icicle)",
+      "description": "Crystalline icy drips bouncing across an endless frozen cavern",
+      "knobs": {
+        "bloop": 0.84,
+        "size": 0.36,
+        "splash": 0.52,
+        "ripples": 0.74,
+        "cave": 0.76
+      }
+    }
+  ],
+  "family": "experimental",
+  "tags": [
+    "water",
+    "drop",
+    "cave",
+    "bubble",
+    "liquid",
+    "bloop",
+    "plip",
+    "ambient"
+  ],
+  "description": "Physical Minnaert water droplet chirp & subterranean cavern ripples"
+}

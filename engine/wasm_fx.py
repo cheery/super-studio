@@ -33,13 +33,15 @@ from .wasm_cartridge import (
     MAX_STATE_BYTES,
     UnsafeWasmImportError,
     WasmCartridgeError,
+    _iter_cartridge_dirs,
+    is_safe_cartridge_id,
     parse_cartridge_presets,
+    parse_cartridge_tags,
     validate_wasm_imports,
 )
 
 FX_CARTRIDGE_FORMAT_VERSION = "super-studio-wasm-fx/v1"
 WASM_FX_ABI_GESTATE_V1 = "gestate-fx-block-v1"
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WASM_FX_DIRS: tuple[Path, ...] = (
@@ -77,6 +79,9 @@ class WasmFxCartridge:
     imports: tuple[str, ...]
     knobs: tuple[CartridgeKnob, ...] = ()
     presets: tuple[CartridgePreset, ...] = ()
+    family: str = ""
+    tags: tuple[str, ...] = ()
+    description: str = ""
     source_path: Path | None = None
 
     def default_knob_values(self) -> dict[str, float]:
@@ -115,6 +120,9 @@ class WasmFxCartridge:
             "id": self.id,
             "name": self.name,
             "category": self.category,
+            "family": self.family or self.category,
+            "tags": list(self.tags),
+            "description": self.description,
             "author": self.author,
             "version": self.version,
             "default_tail_sec": self.default_tail_sec,
@@ -158,7 +166,7 @@ def load_fx_cartridge(path: Path | str) -> WasmFxCartridge:
         )
 
     cid = str(data.get("id", "")).strip()
-    if not _SAFE_ID_RE.match(cid):
+    if not is_safe_cartridge_id(cid):
         raise WasmCartridgeError(f"Invalid FX cartridge id {cid!r}")
 
     wasm_sec = data.get("wasm")
@@ -270,6 +278,9 @@ def load_fx_cartridge(path: Path | str) -> WasmFxCartridge:
         imports=actual_imports,
         knobs=tuple(knobs),
         presets=parse_cartridge_presets(data.get("presets"), knobs),
+        family=str(data.get("family") or data.get("category") or "fx").strip().lower(),
+        tags=parse_cartridge_tags(data.get("tags")),
+        description=str(data.get("description") or "").strip(),
         source_path=src_cand if src_cand.is_file() else None,
     )
 
@@ -297,14 +308,7 @@ def discover_fx_cartridges(search_dirs: Sequence[Path | str] | None = None) -> l
     dirs = [Path(d).expanduser() for d in (search_dirs if search_dirs is not None else default_wasm_fx_search_dirs())]
     by_id: dict[str, WasmFxCartridge] = {}
     for root in dirs:
-        if not root.is_dir():
-            continue
-        for child in sorted(root.iterdir()):
-            if not child.is_dir():
-                continue
-            mf = child / "cartridge.json"
-            if not mf.is_file():
-                continue
+        for child in _iter_cartridge_dirs(root):
             try:
                 cart = load_fx_cartridge(child)
                 by_id.setdefault(cart.id, cart)
@@ -316,17 +320,32 @@ def discover_fx_cartridges(search_dirs: Sequence[Path | str] | None = None) -> l
 def resolve_fx_cartridge(
     cartridge_id: str,
     search_dirs: Sequence[Path | str] | None = None,
+    *,
+    expected_sha256: str | None = None,
 ) -> WasmFxCartridge:
-    """Resolve a `WasmFxCartridge` by ID or direct directory path."""
+    """Resolve a `WasmFxCartridge` by ID or direct directory path (with optional `sha256` collision pinning)."""
     raw = str(cartridge_id or "").strip()
+    want_sha = str(expected_sha256 or "").strip().lower()
     if not raw:
         raise WasmCartridgeError("FX cartridge_id must not be empty")
     cand_path = Path(raw).expanduser()
     if cand_path.exists():
         return load_fx_cartridge(cand_path)
-    for c in discover_fx_cartridges(search_dirs):
-        if c.id == raw:
-            return c
+    dirs = [Path(d).expanduser() for d in (search_dirs if search_dirs is not None else default_wasm_fx_search_dirs())]
+    fallback: WasmFxCartridge | None = None
+    for root in dirs:
+        for child in _iter_cartridge_dirs(root):
+            try:
+                c = load_fx_cartridge(child)
+            except WasmCartridgeError:
+                continue
+            if c.id == raw or c.name.lower() == raw.lower():
+                if want_sha and c.wasm_sha256.lower() == want_sha:
+                    return c
+                if fallback is None:
+                    fallback = c
+    if fallback is not None:
+        return fallback
     raise WasmCartridgeError(f"WASM FX cartridge `{raw}` not found")
 
 
@@ -496,7 +515,7 @@ def _active_audio_span(buf: np.ndarray, threshold: float = 1e-7) -> tuple[int, i
 def process_wasm_fx_chain(
     audio: np.ndarray,
     sample_rate: int,
-    stages: Sequence[tuple[str, Mapping[str, Any] | None]],
+    stages: Sequence[tuple[Any, ...]],
     *,
     extend_tail: bool = True,
     search_dirs: Sequence[Path | str] | None = None,
@@ -507,19 +526,27 @@ def process_wasm_fx_chain(
     if len(arr) == 0 or not stages:
         return arr, 0.0, {"render_ms": 0.0, "wasm_nonfinite_samples": 0}
 
-    resolved: list[tuple[WasmFxCartridge, Mapping[str, Any] | None]] = [
-        (resolve_fx_cartridge(cid, search_dirs=search_dirs), knobs)
-        for cid, knobs in stages
+    norm_stages: list[tuple[str, Mapping[str, Any] | None, str | None, Mapping[str, np.ndarray] | None]] = []
+    for st in stages:
+        cid = str(st[0])
+        knobs = st[1] if len(st) > 1 else None
+        sha = str(st[2]).strip() if (len(st) > 2 and st[2]) else None
+        kcurves = st[3] if (len(st) > 3 and isinstance(st[3], Mapping)) else None
+        norm_stages.append((cid, knobs, sha, kcurves))
+
+    resolved: list[tuple[WasmFxCartridge, Mapping[str, Any] | None, Mapping[str, np.ndarray] | None]] = [
+        (resolve_fx_cartridge(cid, search_dirs=search_dirs, expected_sha256=sha), knobs, kcurves)
+        for cid, knobs, sha, kcurves in norm_stages
     ]
     work_sr = resolved[0][0].sample_rate
     # Fallback cleanly if mixed sample rates exist in a chain
-    if any(c.sample_rate != work_sr for c, _ in resolved):
+    if any(c.sample_rate != work_sr for c, _, _ in resolved):
         cur = arr
         tot_tail = 0.0
         last_m: dict[str, Any] = {}
-        for cid, knobs in stages:
-            cur, t_s, last_m = process_wasm_fx(
-                cur, sample_rate, cid, knobs=knobs, extend_tail=extend_tail, search_dirs=search_dirs
+        for cid, knobs, sha, kcurves in norm_stages:
+            cur, t_s, last_m = process_wasm_fx_chain(
+                cur, sample_rate, [(cid, knobs, sha, kcurves)], extend_tail=extend_tail, search_dirs=search_dirs
             )
             tot_tail += t_s
         return cur, tot_tail, last_m
@@ -527,8 +554,8 @@ def process_wasm_fx_chain(
     in_buf = resample_linear(arr, sample_rate, work_sr) if sample_rate != work_sr else arr
     in_buf = np.ascontiguousarray(in_buf, dtype=np.float32)
 
-    max_default_tail = max((c.default_tail_sec for c, _ in resolved), default=0.0)
-    sum_default_tail = sum(c.default_tail_sec for c, _ in resolved)
+    max_default_tail = max((c.default_tail_sec for c, _, _ in resolved), default=0.0)
+    sum_default_tail = sum(c.default_tail_sec for c, _, _ in resolved)
     tail_sec = max_default_tail if extend_tail else 0.0
     tail_frames = int(round(tail_sec * work_sr))
     total_out_frames = len(in_buf) + tail_frames
@@ -550,44 +577,90 @@ def process_wasm_fx_chain(
         }
 
     first_f, last_f = span
-    # Preserve generous ring-out headroom (>= 8 s or 3.0× sum of cartridge tails) after last active frame
-    ring_pad_sec = max(8.0, sum_default_tail * 3.0)
-    ring_pad_frames = int(round(ring_pad_sec * work_sr))
-    active_end = min(total_out_frames, last_f + ring_pad_frames)
-    slice_in_end = min(len(in_buf), active_end)
-    slice_tail = max(0, active_end - slice_in_end)
-    sub_in = np.ascontiguousarray(in_buf[first_f:slice_in_end], dtype=np.float32)
 
-    chain_specs = [
-        {
-            "wasm_path": str(cart.wasm_path),
-            "in_channels": cart.in_channels,
-            "out_channels": cart.out_channels,
-            "in_l_slot": cart.in_l_slot,
-            "in_r_slot": cart.in_r_slot,
-            "state_bytes": cart.state_bytes,
-            "slot_count": cart.slot_count,
-            "slot_types": list(cart.slot_types),
-            "init_slots": cart.build_init_slots(knobs),
-        }
-        for cart, knobs in resolved
-    ]
+    def _build_stage_slot_changes(
+        cart: WasmFxCartridge,
+        kcurves: Mapping[str, np.ndarray] | None,
+        start_frame: int,
+        end_frame: int,
+    ) -> list[list[Any]]:
+        if not kcurves:
+            return []
+        changes: list[list[Any]] = []
+        knob_by_id = {k.id: k for k in cart.knobs}
+        step_f = 64  # 1.33 ms @ 48 kHz — zipper-free & compact
+        span_len = max(1, end_frame - start_frame)
+        for kid, raw_arr in kcurves.items():
+            kdef = knob_by_id.get(str(kid))
+            if kdef is None or raw_arr is None or len(raw_arr) == 0:
+                continue
+            curve = np.asarray(raw_arr, dtype=np.float64)
+            if sample_rate != work_sr and len(curve) > 1:
+                src_x = np.linspace(0.0, 1.0, len(curve), dtype=np.float64)
+                dst_n = max(1, int(round(len(curve) * (work_sr / float(sample_rate)))))
+                curve = np.interp(np.linspace(0.0, 1.0, dst_n, dtype=np.float64), src_x, curve)
+            last_v: float | None = None
+            for rel_f in range(0, span_len, step_f):
+                abs_f = min(len(curve) - 1, start_frame + rel_f)
+                v = kdef.clamp_value(float(curve[abs_f]))
+                if last_v is None or abs(v - last_v) > 1e-5:
+                    changes.append([rel_f, int(kdef.slot), float(v)])
+                    last_v = v
+        changes.sort(key=lambda c: c[0])
+        return changes
 
-    with tempfile.TemporaryDirectory(prefix="ss-wasm-fx-", dir=_fast_ipc_temp_root()) as td:
-        in_path = Path(td) / "in.f32"
-        out_path = Path(td) / "out.f32"
-        sub_in.tofile(in_path)
-        job: dict[str, Any] = {
-            "mode": "audio_fx",
-            "input_pcm_path": str(in_path),
-            "output_pcm_path": str(out_path),
-            "sample_rate": work_sr,
-            "tail_frames": slice_tail,
-            "chain": chain_specs,
-        }
-        res = _FX_WORKER.run_job(job)
-        out_flat = np.fromfile(out_path, dtype=np.float32)
-        sub_out = out_flat.reshape(-1, 2)
+    def _run_span(end_frame: int) -> tuple[np.ndarray, dict[str, Any]]:
+        slice_in_end = min(len(in_buf), end_frame)
+        slice_tail = max(0, end_frame - slice_in_end)
+        sub_in = np.ascontiguousarray(in_buf[first_f:slice_in_end], dtype=np.float32)
+        chain_specs = []
+        for cart, knobs, kcurves in resolved:
+            sp: dict[str, Any] = {
+                "wasm_path": str(cart.wasm_path),
+                "in_channels": cart.in_channels,
+                "out_channels": cart.out_channels,
+                "in_l_slot": cart.in_l_slot,
+                "in_r_slot": cart.in_r_slot,
+                "state_bytes": cart.state_bytes,
+                "slot_count": cart.slot_count,
+                "slot_types": list(cart.slot_types),
+                "init_slots": cart.build_init_slots(knobs),
+            }
+            sc = _build_stage_slot_changes(cart, kcurves, first_f, end_frame)
+            if sc:
+                sp["slot_changes"] = sc
+            chain_specs.append(sp)
+        with tempfile.TemporaryDirectory(prefix="ss-wasm-fx-", dir=_fast_ipc_temp_root()) as td:
+            in_path = Path(td) / "in.f32"
+            out_path = Path(td) / "out.f32"
+            sub_in.tofile(in_path)
+            job: dict[str, Any] = {
+                "mode": "audio_fx",
+                "input_pcm_path": str(in_path),
+                "output_pcm_path": str(out_path),
+                "sample_rate": work_sr,
+                "tail_frames": slice_tail,
+                "chain": chain_specs,
+            }
+            w_res = _FX_WORKER.run_job(job)
+            out_flat = np.fromfile(out_path, dtype=np.float32)
+            return out_flat.reshape(-1, 2), w_res
+
+    # Never truncate feedback delays / tape loops (`BUG-062`); for other FX keep fast
+    # ring-out headroom and automatically extend to `total_out_frames` if the tail is still audible!
+    has_feedback_delay = any(c.category == "delay" for c, _, _ in resolved)
+    if has_feedback_delay:
+        active_end = total_out_frames
+    else:
+        ring_pad_sec = max(8.0, sum_default_tail * 3.0)
+        ring_pad_frames = int(round(ring_pad_sec * work_sr))
+        active_end = min(total_out_frames, last_f + ring_pad_frames)
+
+    sub_out, res = _run_span(active_end)
+    if active_end < total_out_frames and len(sub_out) > 0:
+        tail_chk_n = min(len(sub_out), work_sr)
+        if float(np.max(np.abs(sub_out[-tail_chk_n:]))) > 1e-4:
+            sub_out, res = _run_span(total_out_frames)
 
     if first_f == 0 and len(sub_out) == total_out_frames:
         out_stereo = sub_out

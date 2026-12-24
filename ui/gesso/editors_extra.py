@@ -143,11 +143,17 @@ class GessoExtraEditorsMixin:
             cart_opts = [(c.id, f"{c.name} ({c.wasm_path.stat().st_size / 1024.0:.0f} KB)") for c in carts]
             if not cart_opts:
                 cart_opts = [("", "(No cartridges in models/wasm/)")]
-            cart_r = (lx + 110.0, ly + 80.0, min(320.0, lw - 126.0), 28.0)
+            cart_r = (lx + 110.0, ly + 80.0, min(236.0, lw - 216.0), 28.0)
             nb.dropdown(
                 "voice_wasm_cart_sel", "", cart_opts,
                 value=active_cart.id if active_cart is not None else "",
                 rect=cart_r,
+            )
+            nb.button(
+                "btn_voice_wasm_browse",
+                "◈ Browse…",
+                accent=C.from_hex(0x0284C7),
+                rect=(cart_r[0] + cart_r[2] + 6.0, ly + 80.0, 82.0, 28.0),
             )
         else:
             sc.text(lx + 14, ly + 86, "Model", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
@@ -215,7 +221,9 @@ class GessoExtraEditorsMixin:
                     f"ABI: {active_cart.abi} · {n_v}-Voice Bank · {active_cart.sample_rate // 1000} kHz · {len(active_cart.knobs)} Knobs",
                     font_size=10.5, mono=True, color=C.from_hex(0xCBD5E1),
                 )
-                if active_cart.drum_map:
+                if active_cart.playing_tips:
+                    sc.text(lx + 24, ref_y + 60, self._trunc(f"Tip: {active_cart.playing_tips}", lw - 52.0, 10.0, mono=True), font_size=10.0, mono=True, color=C.from_hex(0xFCD34D))
+                elif active_cart.drum_map:
                     dm_str = ", ".join(f"{k}:{v}" for k, v in list(sorted(active_cart.drum_map.items()))[:6])
                     sc.text(lx + 24, ref_y + 60, self._trunc(f"GM Kit: {dm_str}", lw - 52.0, 10.0, mono=True), font_size=10.0, mono=True, color=C.from_hex(0xFBBF24))
                 sc.text(
@@ -330,13 +338,24 @@ class GessoExtraEditorsMixin:
                 sc.text(rx + 14, ky + 6, "This cartridge declares no user knobs.", font_size=11.0, color=C.from_hex(0x94A3B8))
             for kidx, kdef in enumerate(active_cart.knobs[:8]):
                 kval = float(pending_v.get(f"knob.{kdef.id}", cur_knobs.get(kdef.id, kdef.default)))
+                kp = f"knob.{kdef.id}"
+                cc_b = self._binding_for_target("voice_knob", voice.id, kp)
+                cc_armed = self._is_midi_learn_armed_for("voice_knob", voice.id, kp)
                 nb.slider(
                     f"voice_wasm_knob_{kidx}",
-                    self._trunc(kdef.label, rw - 92.0, 11.0),
+                    self._trunc(kdef.label, rw - 142.0, 11.0),
                     float(kdef.min_val),
                     float(kdef.max_val),
                     value=kval,
-                    rect=(rx + 14.0, ky, rw - 28.0, 36.0),
+                    rect=(rx + 14.0, ky, rw - 80.0, 36.0),
+                )
+                cc_lbl = "◎…" if cc_armed else (cc_b.source_label(short=True) if cc_b is not None else "CC")
+                cc_acc = 0xF59E0B if cc_armed else (0x0284C7 if cc_b is not None else 0x1E293B)
+                nb.button(
+                    f"btn_wasm_learn_{kidx}",
+                    cc_lbl,
+                    accent=C.from_hex(cc_acc),
+                    rect=(rx + rw - 60.0, ky + 12.0, 48.0, 22.0),
                 )
                 ky += 44.0
             if active_cart.gesture_bindings:
@@ -351,6 +370,32 @@ class GessoExtraEditorsMixin:
                         font_size=9.8, mono=True, color=C.from_hex(0x64748B if b.optional else 0x7DD3FC),
                     )
                     ky += 14.0
+            if active_cart.playing_tips and ky + 48.0 <= ly + lh - 8.0:
+                ky += 8.0
+                # Word-wrap `playing_tips` cleanly across up to 3 lines inside an amber tip box!
+                max_ch = max(28, int((rw - 44.0) / 6.0))
+                words = active_cart.playing_tips.split()
+                tip_lines: list[str] = []
+                cur_ln = ""
+                for w in words:
+                    cand = f"{cur_ln} {w}".strip()
+                    if len(cand) <= max_ch:
+                        cur_ln = cand
+                    else:
+                        if cur_ln:
+                            tip_lines.append(cur_ln)
+                        cur_ln = w
+                if cur_ln:
+                    tip_lines.append(cur_ln)
+                tip_lines = tip_lines[:3]
+                box_h = 22.0 + len(tip_lines) * 14.0
+                sc.rounded_rect(
+                    rx + 14.0, ky, rw - 28.0, box_h, corner_radius=6.0,
+                    fill=C(120, 53, 15, 70), border_width=1.0, border_color=C.from_hex(0xF59E0B),
+                )
+                sc.text(rx + 22.0, ky + 5.0, "◆ Playing Tip", font_size=9.8, bold=True, color=C.from_hex(0xFBBF24))
+                for li, tln in enumerate(tip_lines):
+                    sc.text(rx + 22.0, ky + 19.0 + li * 14.0, tln, font_size=9.6, mono=True, color=C.from_hex(0xFEF3C7))
         else:
             cap_nid = voice.payload.get("caption_node_id")
             cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id
@@ -547,7 +592,9 @@ class GessoExtraEditorsMixin:
             v_min, v_max = -24.0, 6.0
         elif unit == "pan":
             v_min, v_max = -1.0, 1.0
-        elif unit in ("norm", "prob", "ratio"):
+        elif unit == "bpm" or str(node.payload.get("target_param") or "").strip().lower() == "bpm":
+            v_min, v_max = 40.0, 220.0
+        elif unit in ("norm", "prob", "ratio") or "knob." in str(node.payload.get("target_param") or "").lower():
             v_min, v_max = 0.0, 1.0
         else:
             vals = [float(pt.get("value", 0.0)) for pt in pts] or [0.0, 1.0]

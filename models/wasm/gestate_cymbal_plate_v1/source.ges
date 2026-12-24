@@ -1,0 +1,156 @@
+# @id: gestate_cymbal_plate_v1
+# @name: Gestate Physical Bronze Cymbal Plate (4-Voice)
+# @style: keyboard_synth
+# @tail_sec: 3.0
+# @drum_map: {"42":"Closed Hat","46":"Open Hat","49":"B20 Crash","51":"Bronze Ride","52":"Dark China","55":"Splash","57":"Heavy Crash"}
+# Physical nonlinear dispersive B20 bronze cymbal plate:
+#   1. Wooden stick impact + detuned beating circular-plate modal pairs (`resonate`)
+#   2. Von Karman nonlinear wave-turbulence cascade (`wrapFold` + `softClip` driven by velocity!)
+#   3. 4-stage prime Schroeder `allpass` dispersion + 4 prime `damped` plate loops (highs darken naturally as plate decays)
+
+Key := Key Int Int
+
+voices hit 4 hitVoice : Sig Float
+
+# ── User Knobs ───────────────────────────────────────────────────────────
+plateBrightChan : Chan Float
+plateBrightChan = chan
+plateBright : Sig Float
+plateBright = 0.58 ::: mkSig (wait plateBrightChan)
+
+turbulenceChan : Chan Float
+turbulenceChan = chan
+turbulence : Sig Float
+turbulence = 0.62 ::: mkSig (wait turbulenceChan)
+
+decayChan : Chan Float
+decayChan = chan
+decayKnob : Sig Float
+decayKnob = 0.65 ::: mkSig (wait decayChan)
+
+# ── Helpers ──────────────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+keyOf : Key -> Int
+keyOf q = case q of
+    Key k v -> k
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.05 1.0 (toFloat v / 127.0)
+
+# Pitch scale by MIDI cymbal key (lower keys = heavier dark china/gong, higher = splash/hat!)
+sizeScale : Int -> Float
+sizeScale k = case k of
+    42 -> 1.85
+    46 -> 1.55
+    49 -> 1.00
+    51 -> 1.24
+    52 -> 0.78
+    55 -> 1.48
+    57 -> 0.90
+    _ -> clamp 0.65 1.95 (keyHz k / 146.83)
+
+# Choke/envelope selector by cymbal key (Closed Hat tight, Open Hat/Ride medium, Crash/China open!)
+isTight : Int -> Float
+isTight k = case k of
+    42 -> 1.0
+    _ -> 0.0
+
+isMid : Int -> Float
+isMid k = case k of
+    46 -> 1.0
+    51 -> 1.0
+    55 -> 1.0
+    _ -> 0.0
+
+isOpen : Int -> Float
+isOpen k = case k of
+    42 -> 0.0
+    46 -> 0.0
+    51 -> 0.0
+    55 -> 0.0
+    _ -> 1.0
+
+hitEnv : Sig Gate -> Sig Int -> Sig Float
+hitEnv g k = !isTight k * perc 22.0 g + !isMid k * perc 3.6 g + !isOpen k * perc 0.75 g
+
+nA : Sig Float
+nA = white 13
+
+nB : Sig Float
+nB = white 37
+
+brt : Sig Float
+brt = !unit plateBright
+
+turbAmt : Sig Float
+turbAmt = !unit turbulence
+
+decAmt : Sig Float
+decAmt = !unit decayKnob
+
+# Stick strike: crisp 2.5 ms wooden tip impact + bronze splash burst
+stickHit : Sig Gate -> Sig Float
+stickHit g = nA * perc 280.0 g + 0.65 * highpassSvf (2800.0 + 1800.0 * brt) 0.24 nB * perc 48.0 g
+
+# Detuned B20 bronze plate modal pair (+14 cents slow beating shimmer)
+bMode : Sig Float -> Float -> Sig Float -> Sig Float
+bMode hz dec exc = resonate (map (x => clamp 80.0 16000.0 x) hz) (!dec) exc
+                 + 0.90 * resonate (map (x => clamp 80.0 16000.0 x) (hz * 1.0081)) (!(dec * 0.90)) exc
+
+# Per-voice struck bronze plate modes scaled by cymbal diameter + velocity
+hitVoice : Sig Gate -> Sig Key -> Sig Float
+hitVoice g s = !velOf s * hitEnv g (!keyOf s) * (0.75 * stickHit g
+    + 0.14 * bMode (!sizeScale (!keyOf s) * 418.0) 1.55 (stickHit g)
+    + 0.16 * bMode (!sizeScale (!keyOf s) * 742.0) 1.35 (stickHit g)
+    + 0.18 * bMode (!sizeScale (!keyOf s) * 1287.0) 1.10 (stickHit g)
+    + 0.18 * bMode (!sizeScale (!keyOf s) * 2143.0) 0.85 (stickHit g)
+    + 0.16 * bMode (!sizeScale (!keyOf s) * 3419.0) 0.65 (stickHit g)
+    + 0.35 * highpassSvf (4400.0 + 2000.0 * brt) 0.20 nA * perc 12.0 g)
+
+# Nonlinear von Karman wave-turbulence energy cascade (soft hits stay pingy, hard hits bloom!)
+driveGain : Sig Float
+driveGain = 1.8 + 3.6 * turbAmt
+
+turb : Sig Float
+turb = 0.52 * zip (d x => wrapFold (x * d)) driveGain (highpassSvf 420.0 0.15 hit)
+     + 0.48 * zip (d x => softClip (x * (d * 1.4))) driveGain (bandpassSvf 2600.0 0.28 hit)
+     + 0.42 * highpassSvf 3600.0 0.18 (hit * nB)
+
+# Dispersive circular plate waveguide: 4 prime Schroeder allpasses smear phase into dense bronze sheet
+disp1 : Sig Float
+disp1 = allpass 0.00149 0.74 (0.62 * turb + 0.38 * hit)
+
+disp2 : Sig Float
+disp2 = allpass 0.00263 0.76 disp1
+
+disp3 : Sig Float
+disp3 = allpass 0.00449 0.74 disp2
+
+disp4 : Sig Float
+disp4 = allpass 0.00733 0.72 disp3
+
+# 4 inharmonic prime-length damped plate loops (highs darken organically as cymbal rings out!)
+plate : Sig Float
+plate = 0.27 * damped 0.01319 0.968 0.20 disp4
+      + 0.26 * damped 0.01789 0.971 0.23 disp4
+      + 0.24 * damped 0.02347 0.973 0.27 disp4
+      + 0.23 * damped 0.02969 0.974 0.31 disp4
+
+# Post-diffusion allpasses dissolve any periodicity into lush hammered bronze shimmer
+wash : Sig Float
+wash = allpass 0.00577 0.74 (allpass 0.00337 0.76 (dcBlock plate))
+
+# Blend dry struck plate + long dispersive bronze wash using `decayKnob`
+bodyMix : Sig Float
+bodyMix = (0.32 + 0.68 * decAmt) * wash + (0.35 - 0.18 * decAmt) * disp3
+
+cymOut : Sig Float
+cymOut = 0.16 * bandpassSvf 720.0 0.22 (0.4 * hit + 0.6 * bodyMix)
+       + 0.62 * bandpassSvf (3200.0 + 1800.0 * brt) 0.22 bodyMix
+       + 0.78 * highpassSvf (4600.0 + 2200.0 * brt) 0.18 bodyMix
+
+sound : Sig Float
+sound = brickwall 0.92 (1.25 * cymOut)

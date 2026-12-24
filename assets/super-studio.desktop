@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Super Studio
+GenericName=Music Synthesis Studio
+Comment=Modular Physical-Modeling Music & Provenance Studio
+Exec=/home/henri/super-studio/tools/launch_super_studio.sh
+Path=/home/henri/super-studio
+Icon=/home/henri/super-studio/assets/icons/super-studio.png
+Terminal=false
+Categories=AudioVideo;Audio;Music;Midi;Sequencer;
+Keywords=music;daw;synth;wasm;midi;super-studio;kaikukone;
+StartupNotify=true
+StartupWMClass=gesso_watch

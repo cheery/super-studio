@@ -1,0 +1,93 @@
+# @id: gestate_membrane_v1
+# @name: Gestate Physical Membrane (Timpani / War Tom / Frame Drum)
+# @style: keyboard_synth
+# @tail_sec: 2.0
+# Physical circular Bessel-function drum head harvested from `gestate/examples/audio/membrane.ges`!
+# Morph `kettle_tune` from untuned War Tom / Frame Drum (1 : 1.593 : 2.135 : 2.295 : 2.653 : 2.917)
+# -> air-loaded harmonic Orchestral Timpani (1 : 1.50 : 2.00 : 2.50)!
+
+Key := Key Int Int
+
+voices poly 6 drumHead : Sig Float
+
+# ── User Knobs ───────────────────────────────────────────────────────────
+kettleTuneChan : Chan Float
+kettleTuneChan = chan
+kettleTune : Sig Float
+kettleTune = 0.50 ::: mkSig (wait kettleTuneChan)
+
+skinDecayChan : Chan Float
+skinDecayChan = chan
+skinDecay : Sig Float
+skinDecay = 0.55 ::: mkSig (wait skinDecayChan)
+
+stickSnapChan : Chan Float
+stickSnapChan = chan
+stickSnap : Sig Float
+stickSnap = 0.55 ::: mkSig (wait stickSnapChan)
+
+roomMixChan : Chan Float
+roomMixChan = chan
+roomMix : Sig Float
+roomMix = 0.26 ::: mkSig (wait roomMixChan)
+
+# ── Circular Membrane Bessel Mode Physics ────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 38.0 880.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.05 1.0 (toFloat v / 127.0)
+
+kt : Sig Float
+kt = !unit kettleTune
+
+dec : Sig Float
+dec = 0.35 + 1.65 * !unit skinDecay
+
+snap : Sig Float
+snap = !unit stickSnap
+
+nStick : Sig Float
+nStick = white 62
+
+# Wooden stick / felt timpani mallet strike: short broadband thwack burst
+stickBurst : Sig Gate -> Sig Float
+stickBurst g = lowpassSvf (900.0 + 6200.0 * snap) 0.22 nStick
+             * ((1.0 - snap) * perc 120.0 g + snap * perc 340.0 g)
+
+# Pitch tension drop on hard hit (real drumhead tension momentarily rises then settles!)
+tensionPitch : Sig Gate -> Sig Key -> Sig Float
+tensionPitch g s = !hzOf s * (1.0 + (0.08 + 0.16 * (1.0 - kt)) * perc 34.0 g)
+
+# Circular Bessel modes morphing into Timpani bowl harmonic series!
+m2 : Sig Float
+m2 = 1.593 + (1.500 - 1.593) * kt
+
+m3 : Sig Float
+m3 = 2.135 + (2.000 - 2.135) * kt
+
+m4 : Sig Float
+m4 = 2.295 + (2.500 - 2.295) * kt
+
+drumHead : Sig Gate -> Sig Key -> Sig Float
+drumHead g s = !velOf s * (0.62 * resonate (tensionPitch g s) (0.72 * dec) (stickBurst g)
+    + 0.42 * resonate (tensionPitch g s * m2) (0.46 * dec) (stickBurst g)
+    + 0.28 * resonate (tensionPitch g s * m3) (0.30 * dec) (stickBurst g)
+    + 0.22 * resonate (tensionPitch g s * m4) (0.22 * dec) (stickBurst g)
+    + (0.18 * (1.0 - 0.65 * kt)) * resonate (tensionPitch g s * 2.653) (0.16 * dec) (stickBurst g)
+    + (0.12 * (1.0 - 0.75 * kt)) * resonate (tensionPitch g s * 2.917) (0.11 * dec) (stickBurst g)
+    + (0.14 + 0.20 * snap) * stickBurst g)
+
+dry : Sig Float
+dry = dcBlock (compress (Comp 0.22 4.5 0.002 0.18) (0.58 * poly))
+
+wet : Sig Float
+wet = !unit roomMix
+
+sound : Sig Float
+sound = brickwall 0.92 ((1.0 - 0.25 * wet) * dry + wet * reverb 2.0 0.45 dry)

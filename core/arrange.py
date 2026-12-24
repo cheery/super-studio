@@ -797,3 +797,142 @@ def shift_track_payload_bars(
     new_bars = max(1, old_bars + d_bars)
     out["length_bars"] = canonical_decimal_str(Decimal(new_bars))
     return out
+
+
+def compute_clip_repeat_counts(clips: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Return 1-based per-lane repeat occurrence index for every clip (`SPEC-051`).
+
+    Clips sharing `(lane_id, source_node_id)` are ordered by `(start_beat, clip_id)`.
+    Occurrence `1` is the first appearance; `2`, `3`, ... surface subtle `×2`, `×3`
+    repeat-honesty badges on the Track Timeline.
+    """
+    grouped: dict[tuple[str, str], list[tuple[float, str]]] = {}
+    for cl in clips:
+        cid = str(cl.get("clip_id") or "")
+        src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+        lid = str(cl.get("lane_id") or "")
+        if not cid or not src_id:
+            continue
+        sb = float(Decimal(str(cl.get("start_beat", "0"))))
+        grouped.setdefault((lid, src_id), []).append((sb, cid))
+    counts: dict[str, int] = {}
+    for entries in grouped.values():
+        entries.sort(key=lambda item: (item[0], item[1]))
+        for idx, (_, cid) in enumerate(entries, start=1):
+            counts[cid] = idx
+    return counts
+
+
+def split_track_clip_payload(
+    track_payload: Mapping[str, Any],
+    clip_id: str,
+    *,
+    split_beat: float,
+    bpm: float,
+    source_duration_sec: float,
+) -> tuple[dict[str, Any], str, str]:
+    """Purely split one clip inside a `track` payload at `split_beat` (`SPEC-051`).
+
+    Returns `(new_track_payload, left_clip_id, right_clip_id)`.
+    """
+    out = copy.deepcopy(dict(track_payload))
+    clips = [dict(c) for c in (out.get("clips") or ())]
+    target_idx = next((i for i, c in enumerate(clips) if str(c.get("clip_id")) == str(clip_id)), -1)
+    if target_idx < 0:
+        raise ValueError(f"Clip `{clip_id}` not found on track")
+
+    cl = clips[target_idx]
+    spb = 60.0 / max(20.0, float(bpm))
+    sb = float(Decimal(str(cl.get("start_beat", "0"))))
+    trim_start_s = float(Decimal(str(cl.get("trim_start_sec", "0"))))
+    orig_trim_end_raw = cl.get("trim_end_sec")
+    orig_trim_end_s = (
+        float(Decimal(str(orig_trim_end_raw)))
+        if orig_trim_end_raw is not None
+        else max(trim_start_s + 0.05, float(source_duration_sec))
+    )
+    eff_sec = max(0.0, orig_trim_end_s - trim_start_s)
+    eff_beats = eff_sec / spb
+    margin_b = 0.125
+    if not (sb + margin_b <= float(split_beat) <= sb + eff_beats - margin_b):
+        raise ValueError(
+            f"Split beat {split_beat:g} is outside clip `{clip_id}` span "
+            f"[{sb + margin_b:.3f} .. {sb + eff_beats - margin_b:.3f}]"
+        )
+
+    left_beats = float(split_beat) - sb
+    mid_trim_s = round(trim_start_s + left_beats * spb, 4)
+    if mid_trim_s <= trim_start_s + 1e-4 or mid_trim_s >= orig_trim_end_s - 1e-4:
+        raise ValueError(f"Split beat {split_beat:g} produces an empty trim slice on `{clip_id}`")
+
+    from .hashing import canonical_decimal_str
+
+    left_cl = dict(cl)
+    left_cl["trim_end_sec"] = canonical_decimal_str(_dec(mid_trim_s))
+
+    existing_ids = {str(c.get("clip_id", "")) for c in clips}
+    base_right = f"{clip_id}_r"
+    right_cid = base_right
+    suffix = 2
+    while right_cid in existing_ids:
+        right_cid = f"{base_right}{suffix}"
+        suffix += 1
+
+    right_cl = dict(cl)
+    right_cl["clip_id"] = right_cid
+    right_cl["start_beat"] = canonical_decimal_str(_dec(round(float(split_beat), 4)))
+    right_cl["trim_start_sec"] = canonical_decimal_str(_dec(mid_trim_s))
+    if orig_trim_end_raw is not None:
+        right_cl["trim_end_sec"] = canonical_decimal_str(_dec(round(orig_trim_end_s, 4)))
+    else:
+        right_cl.pop("trim_end_sec", None)
+
+    clips[target_idx] = left_cl
+    clips.insert(target_idx + 1, right_cl)
+    out["clips"] = clips
+    return out, str(clip_id), right_cid
+
+
+def thin_phrase_notes(
+    notes: Sequence[Mapping[str, Any]],
+    *,
+    keep_ratio: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Deterministically thin phrase notes for subtractive B-sections (`SPEC-051`).
+
+    Prioritizes bar downbeats and strong beats so groove anchors remain intact.
+    """
+    if not notes:
+        return []
+    ratio = max(0.1, min(1.0, float(keep_ratio)))
+    by_onset: dict[float, list[dict[str, Any]]] = {}
+    for raw_n in notes:
+        n_copy = copy.deepcopy(dict(raw_n))
+        sb = round(_note_start(n_copy), 4)
+        by_onset.setdefault(sb, []).append(n_copy)
+
+    if len(by_onset) <= 1 or ratio >= 0.999:
+        return [copy.deepcopy(dict(n)) for n in notes]
+
+    def _metric_rank(onset_b: float, grp: list[dict[str, Any]]) -> tuple[int, float, float]:
+        if abs(onset_b % 4.0) < 1e-3:
+            tier = 0
+        elif abs(onset_b % 2.0) < 1e-3:
+            tier = 1
+        elif abs(onset_b % 1.0) < 1e-3:
+            tier = 2
+        elif abs(onset_b % 0.5) < 1e-3:
+            tier = 3
+        else:
+            tier = 4
+        max_vel = max((_note_vel(x) for x in grp), default=0.8)
+        return (tier, -max_vel, onset_b)
+
+    ranked = sorted(by_onset.items(), key=lambda kv: _metric_rank(kv[0], kv[1]))
+    keep_n = max(1, int(round(len(ranked) * ratio)))
+    kept_onsets = {sb for sb, _ in ranked[:keep_n]}
+    out: list[dict[str, Any]] = []
+    for sb in sorted(kept_onsets):
+        out.extend(by_onset[sb])
+    out.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
+    return out

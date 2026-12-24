@@ -1,0 +1,231 @@
+# @id: gestate_drums_v1
+# @name: Gestate Studio Drum Kit (8-Voice GM)
+# @style: keyboard_synth
+# @tail_sec: 1.8
+# @drum_map: {"36":"Kick","37":"Rim","38":"Snare","39":"Clap","42":"Closed Hat","45":"Mid Tom","46":"Open Hat","49":"Crash","51":"Ride","54":"Tambourine"}
+# Eight-voice polyphonic GM studio/metal drum kit with B20 bronze chaotic-FM + 6-osc metallic alloy cymbals in pure Gestate WASM.
+
+Key := Key Int Int
+
+voices kit 8 drumVoice : Sig Float
+
+# ── User Knobs (distinct Chan Float prevents CSE merge) ──────────────────
+punchChan : Chan Float
+punchChan = chan
+punch : Sig Float
+punch = 0.55 ::: mkSig (wait punchChan)
+
+toneChan : Chan Float
+toneChan = chan
+tone : Sig Float
+tone = 0.55 ::: mkSig (wait toneChan)
+
+roomMixChan : Chan Float
+roomMixChan = chan
+roomMix : Sig Float
+roomMix = 0.18 ::: mkSig (wait roomMixChan)
+
+# ── Helpers ──────────────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+keyOf : Key -> Int
+keyOf q = case q of
+    Key k v -> k
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.05 1.0 (toFloat v / 127.0)
+
+isKick : Int -> Float
+isKick k = case k of
+    35 -> 1.0
+    36 -> 1.0
+    _ -> 0.0
+
+isRim : Int -> Float
+isRim k = case k of
+    37 -> 1.0
+    _ -> 0.0
+
+isSnare : Int -> Float
+isSnare k = case k of
+    38 -> 1.0
+    40 -> 1.0
+    _ -> 0.0
+
+isClap : Int -> Float
+isClap k = case k of
+    39 -> 1.0
+    _ -> 0.0
+
+isClosedHat : Int -> Float
+isClosedHat k = case k of
+    42 -> 1.0
+    44 -> 1.0
+    _ -> 0.0
+
+isOpenHat : Int -> Float
+isOpenHat k = case k of
+    46 -> 1.0
+    _ -> 0.0
+
+isTom : Int -> Float
+isTom k = case k of
+    41 -> 1.0
+    43 -> 1.0
+    45 -> 1.0
+    47 -> 1.0
+    48 -> 1.0
+    50 -> 1.0
+    _ -> 0.0
+
+tomBaseHz : Int -> Float
+tomBaseHz k = case k of
+    41 -> 74.0
+    43 -> 88.0
+    45 -> 108.0
+    47 -> 128.0
+    48 -> 148.0
+    50 -> 175.0
+    _ -> 110.0
+
+isCrash : Int -> Float
+isCrash k = case k of
+    49 -> 1.0
+    52 -> 1.0
+    55 -> 1.0
+    57 -> 1.0
+    _ -> 0.0
+
+isRide : Int -> Float
+isRide k = case k of
+    51 -> 1.0
+    53 -> 1.0
+    59 -> 1.0
+    _ -> 0.0
+
+isShaker : Int -> Float
+isShaker k = case k of
+    54 -> 1.0
+    69 -> 1.0
+    70 -> 1.0
+    81 -> 1.0
+    _ -> 0.0
+
+# ── Shared Noise & B20 Bronze Metallic Cymbal Banks ──────────────────────
+nA : Sig Float
+nA = white 13
+
+nB : Sig Float
+nB = white 37
+
+tSig : Sig Float
+tSig = map unit tone
+
+pSig : Sig Float
+pSig = map unit punch
+
+# Classic 6-oscillator inharmonic square + ring-mod metallic alloy (TR-808/909 + bronze plate ratios)
+sq1 : Sig Float
+sq1 = square 205.3
+
+sq2 : Sig Float
+sq2 = square 304.4
+
+sq3 : Sig Float
+sq3 = square 369.6
+
+sq4 : Sig Float
+sq4 = square 522.7
+
+sq5 : Sig Float
+sq5 = square 540.0
+
+sq6 : Sig Float
+sq6 = square 800.0
+
+metalAlloy : Sig Float
+metalAlloy = 0.14 * (sq1 + sq2 + sq3 + sq4 + sq5 + sq6)
+           + 0.24 * (sq1 * sq3 + sq2 * sq4 + sq5 * sq6)
+
+# Chaotic B20 bronze plate wave-turbulence FM bank (inharmonic metallic shimmer, zero bell pitch)
+metalSplash : Sig Float
+metalSplash = 0.34 * sine (1580.0 + 1150.0 * metalAlloy + 720.0 * nA)
+            + 0.34 * sine (3240.0 + 1820.0 * metalAlloy + 1350.0 * nB)
+            + 0.32 * sine (5680.0 + 2300.0 * metalAlloy + 1950.0 * nA)
+
+# ── Per-Voice Multi-Piece Drum Synth ─────────────────────────────────────
+kickPiece : Sig Gate -> Sig Float
+kickPiece g = 0.95 * sine (44.0 + 145.0 * perc 32.0 g) * perc 8.2 g
+            + (0.20 + 0.35 * pSig) * bandpassSvf 2200.0 0.45 nA * perc 95.0 g
+
+rimPiece : Sig Gate -> Sig Float
+rimPiece g = 0.85 * bandpassSvf (920.0 + 360.0 * tSig) 0.16 (triangle 440.0 + 0.55 * nB) * perc 52.0 g
+
+snarePiece : Sig Gate -> Sig Float
+snarePiece g = 0.52 * triangle (180.0 + 75.0 * perc 36.0 g) * perc 14.5 g
+             + (0.62 + 0.32 * tSig) * bandpassSvf (1750.0 + 2100.0 * tSig) 0.36 nA * perc 11.5 g
+
+clapPiece : Sig Gate -> Sig Float
+clapPiece g = 0.78 * bandpassSvf (1350.0 + 600.0 * tSig) 0.28 nB * (0.65 * perc 28.0 g + 0.55 * perc 12.5 g)
+
+# Crisp metallic closed hi-hat
+cHatPiece : Sig Gate -> Sig Float
+cHatPiece g = (0.48 * highpassSvf (6800.0 + 2000.0 * tSig) 0.34 (0.68 * metalAlloy + 0.18 * metalSplash + 0.14 * nB)
+             + 0.22 * bandpassSvf (4800.0 + 1200.0 * tSig) 0.48 metalAlloy) * perc 42.0 g
+
+# Dark shimmering metallic open hi-hat
+oHatPiece : Sig Gate -> Sig Float
+oHatPiece g = (0.44 * highpassSvf (5600.0 + 1800.0 * tSig) 0.34 (0.58 * metalAlloy + 0.28 * metalSplash + 0.14 * nB)
+             + 0.32 * bandpassSvf (3800.0 + 1200.0 * tSig) 0.46 metalSplash) * perc 5.5 g
+
+tomPiece : Sig Gate -> Sig Int -> Sig Float
+tomPiece g k = 0.82 * sine (!tomBaseHz k + 88.0 * perc 22.0 g) * perc 8.5 g
+
+# Dark hammered B20 bronze Crash: sharp metallic stick-clang transient + swirling bronze plate wash
+crashPiece : Sig Gate -> Sig Float
+crashPiece g = (0.34 * bandpassSvf 1480.0 0.52 metalSplash
+              + 0.44 * bandpassSvf 3650.0 0.56 (0.65 * metalAlloy + 0.35 * metalSplash)) * perc 24.0 g
+             + (0.46 * bandpassSvf (2850.0 + 1450.0 * tSig) 0.46 (0.62 * metalSplash + 0.26 * metalAlloy + 0.12 * nB)
+              + 0.44 * highpassSvf (5400.0 + 1800.0 * tSig) 0.36 (0.48 * metalAlloy + 0.38 * metalSplash + 0.14 * nA))
+               * perc 1.75 g
+
+# Metallic Ride cymbal: glassy stick-tip bronze ping + tight shimmering sustain
+ridePiece : Sig Gate -> Sig Float
+ridePiece g = (0.46 * bandpassSvf 3150.0 0.72 (0.75 * metalAlloy + 0.25 * metalSplash)
+             + 0.24 * bandpassSvf 6400.0 0.62 metalAlloy) * perc 32.0 g
+            + (0.32 * bandpassSvf (3900.0 + 1200.0 * tSig) 0.48 metalSplash
+             + 0.30 * highpassSvf (6200.0 + 1600.0 * tSig) 0.34 (0.68 * metalAlloy + 0.22 * metalSplash + 0.10 * nA))
+              * perc 3.6 g
+
+shkPiece : Sig Gate -> Sig Float
+shkPiece g = 0.42 * highpassSvf (7600.0 + 1800.0 * tSig) 0.20 nA * perc 24.0 g
+
+drumMix : Sig Gate -> Sig Key -> Sig Float
+drumMix g s = kickPiece g * !isKick (!keyOf s)
+            + rimPiece g * !isRim (!keyOf s)
+            + snarePiece g * !isSnare (!keyOf s)
+            + clapPiece g * !isClap (!keyOf s)
+            + cHatPiece g * !isClosedHat (!keyOf s)
+            + oHatPiece g * !isOpenHat (!keyOf s)
+            + tomPiece g (!keyOf s) * !isTom (!keyOf s)
+            + crashPiece g * !isCrash (!keyOf s)
+            + ridePiece g * !isRide (!keyOf s)
+            + shkPiece g * !isShaker (!keyOf s)
+
+drumVoice : Sig Gate -> Sig Key -> Sig Float
+drumVoice g s = !velOf s * drumMix g s
+
+# ── Master Drum Bus with Punch Saturation + Room Ambience ────────────────
+dry : Sig Float
+dry = dcBlock (gain 0.72 kit)
+
+pushed : Sig Float
+pushed = zip (p x => softClip (x * (1.0 + 1.8 * p))) pSig dry
+
+wet : Sig Float
+wet = map unit roomMix
+
+sound : Sig Float
+sound = brickwall 0.94 ((1.0 - 0.25 * wet) * pushed + wet * reverb 0.38 0.04 pushed)

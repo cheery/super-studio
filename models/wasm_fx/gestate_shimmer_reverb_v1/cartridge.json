@@ -111,5 +111,17 @@
       },
       "description": "Warm non-shimmer vintage tail"
     }
-  ]
+  ],
+  "family": "reverb",
+  "tags": [
+    "shimmer",
+    "reverb",
+    "hall",
+    "cathedral",
+    "dark",
+    "plate",
+    "ambient",
+    "space"
+  ],
+  "description": "Lush octave-shimmering cathedral hall & warm dark plate reverb"
 }

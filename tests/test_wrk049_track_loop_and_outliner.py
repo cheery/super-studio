@@ -166,3 +166,54 @@ def test_outliner_search_newest_unplaced_and_collapsible_sections(tmp_path: Path
         assert f"outliner:{tk2}" in hrs_col
     finally:
         app.close()
+
+
+def test_dag_canvas_and_outliner_natural_name_sorting(tmp_path: Path) -> None:
+    app = GessoStudioApp(tmp_path / "proj_dag_sort", enable_audio=False)
+    try:
+        # Create phrases & voices out of alphabetical / numeric order
+        p10 = str(app.run_command('phrase.create name="10 Finale" bars=2', toast=False).data["node"]["id"])
+        p2 = str(app.run_command('phrase.create name="2 Verse" bars=2', toast=False).data["node"]["id"])
+        p1 = str(app.run_command('phrase.create name="1 Intro" bars=2', toast=False).data["node"]["id"])
+        vz = str(app.run_command('voice.create name="Zebra Synth" role=instrument engine=guide_synth', toast=False).data["node"]["id"])
+        va = str(app.run_command('voice.create name="Alto Flute" role=instrument engine=guide_synth', toast=False).data["node"]["id"])
+
+        # 1. DAG Canvas defaults to natural `name` (`Sort: A–Z`)
+        assert app.lineage_sort_mode == "name"
+        app.lineage_show_all = True
+        assert app.run_command("view.lineage", toast=False).ok
+        m_az = app.notebook.build_update_messages()
+        su_az = [m for m in m_az if m.get("type") == "scene_update"][-1]
+        cards_az = {c["id"]: (float(c["x"]), float(c["y"])) for c in su_az["doc"]["cards"]}
+        # Reading order (sub_col x, then row y): 1 Intro < 2 Verse < 10 Finale, and Alto Flute < Zebra Synth
+        assert cards_az[p1] < cards_az[p2] < cards_az[p10]
+        assert cards_az[va] < cards_az[vz]
+
+        # 2. Clicking `btn_lineage_sort` cycles `name -> kind_name -> raw -> name` and triggers relayout (`preserve_geometry=False`)
+        m_kind = app.notebook.handle_event({"type": "widget_event", "id": "btn_lineage_sort", "kind": "button"})
+        assert app.lineage_sort_mode == "kind_name"
+        su_kind = [m for m in m_kind if m.get("type") == "scene_update"][-1]
+        assert su_kind["preserve_geometry"] is False
+        cards_kind = {c["id"]: (float(c["x"]), float(c["y"])) for c in su_kind["doc"]["cards"]}
+        # In `kind_name`, all phrases appear before all voices, each sorted naturally A–Z
+        assert cards_kind[p1] < cards_kind[p2] < cards_kind[p10] < cards_kind[va] < cards_kind[vz]
+
+        # Subsequent normal update restores `preserve_geometry=True`
+        su_after = [m for m in app.notebook.build_update_messages() if m.get("type") == "scene_update"][-1]
+        assert su_after["preserve_geometry"] is True
+
+        # Cycle through `raw` and back to `name`
+        app.notebook.handle_event({"type": "widget_event", "id": "btn_lineage_sort", "kind": "button"})
+        assert app.lineage_sort_mode == "raw"
+        app.notebook.handle_event({"type": "widget_event", "id": "btn_lineage_sort", "kind": "button"})
+        assert app.lineage_sort_mode == "name"
+
+        # 3. Left DAG Outliner `A–Z` sorts ALL groups naturally (including VOICES & PHRASES)
+        assert app.run_command(f"view.focus {p1} open_editor=true", toast=False).ok
+        app.notebook.handle_event({"type": "widget_event", "id": "btn_outliner_sort", "kind": "button"})
+        assert app._outliner_newest_first is False
+        hrs = _hit_region_ids(app.notebook.build_update_messages())
+        assert hrs.index(f"outliner:{p1}") < hrs.index(f"outliner:{p2}") < hrs.index(f"outliner:{p10}")
+        assert hrs.index(f"outliner:{va}") < hrs.index(f"outliner:{vz}")
+    finally:
+        app.close()

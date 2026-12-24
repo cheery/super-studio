@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from .gesso import (
     GessoAudioMixin,
+    GessoCartridgeBrowserMixin,
     GessoChromeMixin,
     GessoEditorHandlersMixin,
     GessoExtraEditorsMixin,
@@ -34,12 +35,15 @@ from .gesso import (
     GessoPhraseScoreMixin,
     GessoProjectsModalMixin,
     GessoTrackMixerMixin,
+    GessoVariationsMixin,
     GessoZenTransportMixin,
 )
 from .gesso.shared import *  # noqa: F401,F403
 
 
 class GessoStudioApp(
+    GessoCartridgeBrowserMixin,
+    GessoVariationsMixin,
     GessoAudioMixin,
     GessoEditorHandlersMixin,
     GessoMixHandlersMixin,
@@ -91,6 +95,8 @@ class GessoStudioApp(
         self._outliner_newest_first: bool = True
         self._outliner_collapsed: set[str] = set()
         self.lineage_show_all: bool = False
+        self.lineage_sort_mode: str = "name"
+        self._lineage_relayout_pending: bool = False
         self.focal_node_id: str | None = None
         self.selection_by_kind: dict[str, str] = {}
         self.selected_seed_node_id: str | None = None
@@ -156,6 +162,7 @@ class GessoStudioApp(
         self._song_title_draft: str = ""
         self._song_notes_draft: str = ""
         self._init_projects_modal_state()
+        self._init_cartridge_browser_state()
         self._init_zen_state()
         self.show_compose: bool = False
         self.show_voice_designer: bool = False
@@ -346,6 +353,7 @@ class GessoStudioApp(
                 "on_project_switched": self._hook_project_switched,
                 "on_graph_changed": self._ensure_selections,
                 "on_rendered": self._hook_rendered,
+                "on_variation_ready": self._hook_variation_ready,
                 "on_mixer_live_update": self._hook_mixer_live_update,
                 "mixer_monitor": self._hook_mixer_monitor,
                 "enqueue_render": self._hook_enqueue_render,
@@ -683,6 +691,7 @@ class GessoStudioApp(
         self.focal_node_id = n.id
         if n.kind == "phrase" and n.id != prev_phrase:
             self.selected_note_index = None
+            self.pr_left_beat = -self._phrase_lead_beats(n)
             self._sync_render_anchor()
         elif n.kind == "voice":
             self._sync_render_anchor()
@@ -1011,9 +1020,14 @@ class GessoStudioApp(
         if b1 <= b0 + 1e-4:
             return 0, mx
         sr = self.audio.sample_rate
-        spb = 60.0 / max(30.0, float(self._get_bpm()))
-        f0 = max(0, min(mx - 1, int(round(b0 * spb * sr))))
-        f1 = max(f0 + max(1, int(0.05 * sr)), int(round(b1 * spb * sr)))
+        tm = getattr(self, "_live_track_tempo_map", None)
+        if tm is not None and not getattr(tm, "is_constant", True):
+            t0, t1 = float(tm.beat_to_sec(b0)), float(tm.beat_to_sec(b1))
+        else:
+            spb = 60.0 / max(30.0, float(self._get_bpm()))
+            t0, t1 = b0 * spb, b1 * spb
+        f0 = max(0, min(mx - 1, int(round(t0 * sr))))
+        f1 = max(f0 + max(1, int(0.05 * sr)), int(round(t1 * sr)))
         f1 = min(mx, f1)
         if f1 <= f0 + 1:
             return 0, mx
@@ -1492,6 +1506,7 @@ class GessoStudioApp(
         nid = node.id
         items: list[tuple[str, str, int]] = []
         if node.kind == "decimal":
+            items.extend(self._midi_learn_context_items_for_decimal(node))
             val = node.as_decimal()
             unit = str(node.payload.get("unit", "")).lower()
             is_bpm = unit == "bpm" or "project.bpm" in self.controller.graph.tags_for_node(nid)
@@ -1530,6 +1545,7 @@ class GessoStudioApp(
                 items.append(("× Delete Node", format_command("node.delete", nid), 0xEF4444))
         elif node.kind == "phrase":
             items.append(("♪ Open Editor", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
+            items.append(("→ Continue New Phrase", format_command("phrase.continue", nid, open=True), 0x0EA5E9))
             items.append((
                 "Transpose -12 & Replace",
                 format_command("phrase.transpose", nid, semitones=-12, replace_id=nid),
@@ -1577,6 +1593,7 @@ class GessoStudioApp(
             else:
                 items.append(("× Delete Score", format_command("node.delete", nid), 0xEF4444))
         elif node.kind == "realization":
+            items.extend(self._build_track_clip_context_items(node))
             items.append(("◉ Open Take Inspector", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
             if node.is_derived and hasattr(node.origin, "inputs") and "voice" in node.origin.inputs:
                 cur_vid = str((node.origin.inputs.get("voice") or ("",))[0])
@@ -1645,7 +1662,7 @@ class GessoStudioApp(
         vw, vh = self._logical_viewport()
         mw = 326.0
         vis_items = items[:16]
-        row_step = 28.0 if len(vis_items) > 10 else 32.0
+        row_step = 28.0 if len(vis_items) > 11 else 32.0
         mh = actions_y + len(vis_items) * row_step + 8.0
         mx = max(8.0, min(screen_x, vw - mw - 8.0))
         my = max(44.0, min(screen_y, vh - mh - 42.0))
@@ -1670,8 +1687,10 @@ class GessoStudioApp(
         self._wire_mix_handlers(nb)
         self._wire_input_handlers(nb)
         self._wire_projects_modal_handlers(nb)
+        self._wire_cartridge_browser_handlers(nb)
         self._wire_zen_handlers(nb)
         self._wire_live_io_handlers(nb)
+        self._wire_variation_handlers(nb)
 
     # --- Layout & Text Metrics Helpers (Gesso SPEC-021 native modal layers & text metrics) ---
 
@@ -1891,6 +1910,8 @@ class GessoStudioApp(
             self._render_compose_modal(ctx, vw, vh)
         elif self.show_projects_modal:
             self._render_projects_modal(ctx, vw, vh)
+        elif self.show_cartridge_browser:
+            self._render_cartridge_browser_modal(ctx, vw, vh)
         elif self.show_export_modal:
             self._render_export_modal(ctx, vw, vh)
         elif self.show_midi_modal:
@@ -1926,6 +1947,12 @@ class GessoStudioApp(
                 if r is not None and len(r) == 4:
                     centers[str(w.id)] = (float(r[0]) + float(r[2]) * 0.5, float(r[1]) + float(r[3]) * 0.5)
             self._rec_widget_centers = centers
+
+        if self._lineage_relayout_pending:
+            nb.preserve_geometry = False
+            self._lineage_relayout_pending = False
+        else:
+            nb.preserve_geometry = True
 
         return ws
 

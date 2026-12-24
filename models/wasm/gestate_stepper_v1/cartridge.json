@@ -1,0 +1,180 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_stepper_v1",
+  "name": "Gestate CNC Stepper Motor (NEMA-17 / Floppy Drive)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 0.9,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "8806b7c90d5a98bda93b16bae79cbdb86e100ba05125a99c930310dd39c54eff",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 188832,
+    "slot_count": 9,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [
+    {
+      "source": "derived.f0_hz",
+      "default": 220.0,
+      "min": 20.0,
+      "max": 8000.0,
+      "slot": 3
+    },
+    {
+      "source": "gesture.amplitude",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 7
+    },
+    {
+      "source": "gesture.noisiness",
+      "default": 0.18,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 5
+    },
+    {
+      "source": "gesture.onset_impulse",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 6
+    },
+    {
+      "source": "gesture.voicing",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 8
+    }
+  ],
+  "knobs": [
+    {
+      "slot": 4,
+      "id": "microstep",
+      "label": "Microstep",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 1,
+      "id": "chassis",
+      "label": "Chassis",
+      "default": 0.64,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "torque",
+      "label": "Torque",
+      "default": 0.68,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "room_mix",
+      "label": "Room Mix",
+      "default": 0.18,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "monophonic",
+    "banks": {}
+  },
+  "presets": [
+    {
+      "id": "nema17_printer",
+      "label": "NEMA-17 3D Printer",
+      "description": "Classic singing 3D-printer stepper motor with metallic chassis whine",
+      "knobs": {
+        "microstep": 0.58,
+        "chassis": 0.64,
+        "torque": 0.68,
+        "room_mix": 0.18
+      }
+    },
+    {
+      "id": "floppy_drive",
+      "label": "Floppy Drive Choir",
+      "description": "Crisp retro 3.5-inch floppy-drive stepper buzz & bright chassis ping",
+      "knobs": {
+        "microstep": 0.78,
+        "chassis": 0.84,
+        "torque": 0.52,
+        "room_mix": 0.16
+      }
+    },
+    {
+      "id": "cnc_gantry_bass",
+      "label": "Heavy CNC Gantry Bass",
+      "description": "High-torque industrial NEMA-23 steel leadscrew bass chug",
+      "knobs": {
+        "microstep": 0.3,
+        "chassis": 0.42,
+        "torque": 0.92,
+        "room_mix": 0.14
+      }
+    },
+    {
+      "id": "laser_servo",
+      "label": "Laser Servo Lead",
+      "description": "High-microstep screaming robotic gantry lead for 1/32 cyber arps",
+      "knobs": {
+        "microstep": 0.92,
+        "chassis": 0.72,
+        "torque": 0.76,
+        "room_mix": 0.24
+      }
+    }
+  ],
+  "family": "experimental",
+  "tags": [
+    "stepper",
+    "nema17",
+    "robot",
+    "cnc",
+    "floppy",
+    "mechanical",
+    "retro",
+    "scifi",
+    "motor"
+  ],
+  "description": "Singing NEMA-17 3D-printer & floppy-drive mechanical stepper motor"
+}

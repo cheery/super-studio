@@ -33,7 +33,31 @@ ALLOWED_WASM_IMPORTS: frozenset[str] = frozenset(
 )
 MAX_WASM_BYTES = 16 * 1024 * 1024  # 16 MB binary cap
 MAX_STATE_BYTES = 16 * 1024 * 1024  # 16 MB state cap
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,31}(?:/[A-Za-z0-9][A-Za-z0-9_.\-]{0,63})?$")
+
+
+def is_safe_cartridge_id(cid: str) -> bool:
+    s = str(cid or "").strip()
+    if not s or ".." in s or "\\" in s:
+        return False
+    return bool(_SAFE_ID_RE.match(s))
+
+
+def parse_cartridge_tags(raw_tags: Any) -> tuple[str, ...]:
+    """Normalize optional `tags[]` from a WASM synth or FX manifest (`SPEC-053`)."""
+    if not isinstance(raw_tags, (list, tuple)):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_tags:
+        t = str(item or "").strip().lower()
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        out.append(t[:32])
+        if len(out) >= 16:
+            break
+    return tuple(out)
 
 
 class WasmCartridgeError(ValueError):
@@ -197,6 +221,10 @@ class WasmCartridge:
     polyphony_mode: str = "monophonic"  # "monophonic" | "voice_bank"
     polyphony_banks: dict[str, tuple[tuple[int, ...], ...]] = field(default_factory=dict)
     drum_map: dict[int, str] = field(default_factory=dict)
+    family: str = ""
+    tags: tuple[str, ...] = ()
+    description: str = ""
+    playing_tips: str = ""
     source_path: Path | None = None
 
     def default_knob_values(self) -> dict[str, float]:
@@ -215,6 +243,10 @@ class WasmCartridge:
             "name": self.name,
             "author": self.author,
             "version": self.version,
+            "family": self.family,
+            "tags": list(self.tags),
+            "description": self.description,
+            "playing_tips": self.playing_tips,
             "default_gesture_style": self.default_gesture_style,
             "default_tail_sec": self.default_tail_sec,
             "sample_rate": self.sample_rate,
@@ -393,7 +425,7 @@ def load_cartridge(path_or_dir: Path | str, *, verify_sha: bool = True) -> WasmC
         )
 
     cid = str(doc.get("id") or cart_dir.name).strip()
-    if not _SAFE_ID_RE.match(cid):
+    if not is_safe_cartridge_id(cid):
         raise WasmCartridgeError(f"Invalid cartridge id {cid!r}")
 
     wasm_sec = doc.get("wasm")
@@ -546,8 +578,29 @@ def load_cartridge(path_or_dir: Path | str, *, verify_sha: bool = True) -> WasmC
         polyphony_mode=poly_mode,
         polyphony_banks=banks_out,
         drum_map=drum_map,
+        family=str(doc.get("family") or "").strip().lower(),
+        tags=parse_cartridge_tags(doc.get("tags")),
+        description=str(doc.get("description") or "").strip(),
+        playing_tips=str(doc.get("playing_tips") or "").strip(),
         source_path=src_ges if src_ges.is_file() else None,
     )
+
+
+def _iter_cartridge_dirs(root: Path) -> list[Path]:
+    """Find `<root>/<id>` and namespaced `<root>/<author>/<slug>` cartridge dirs."""
+    out: list[Path] = []
+    if not root.is_dir():
+        return out
+    for sub in sorted(root.iterdir()):
+        if not sub.is_dir() or sub.name.startswith("."):
+            continue
+        if (sub / "cartridge.json").is_file():
+            out.append(sub)
+        else:
+            for nested in sorted(sub.iterdir()):
+                if nested.is_dir() and not nested.name.startswith(".") and (nested / "cartridge.json").is_file():
+                    out.append(nested)
+    return out
 
 
 def discover_cartridges(search_roots: Sequence[Path | str] | None = None) -> list[WasmCartridge]:
@@ -556,11 +609,7 @@ def discover_cartridges(search_roots: Sequence[Path | str] | None = None) -> lis
     found: list[WasmCartridge] = []
     seen: set[str] = set()
     for root in roots:
-        if not root.is_dir():
-            continue
-        for sub in sorted(root.iterdir()):
-            if not sub.is_dir() or not (sub / "cartridge.json").is_file():
-                continue
+        for sub in _iter_cartridge_dirs(root):
             try:
                 cart = load_cartridge(sub)
             except Exception:
@@ -575,16 +624,30 @@ def resolve_cartridge(
     ref: str,
     *,
     search_roots: Sequence[Path | str] | None = None,
+    expected_sha256: str | None = None,
 ) -> WasmCartridge:
-    """Resolve a cartridge by ID, directory path, or `cartridge.json` path."""
+    """Resolve a cartridge by ID, directory path, or `cartridge.json` path (with optional `sha256` collision pinning)."""
     cleaned = str(ref or "").strip()
+    want_sha = str(expected_sha256 or "").strip().lower()
     if cleaned:
         p = Path(cleaned).expanduser()
         if p.exists():
             return load_cartridge(p)
-        for cart in discover_cartridges(search_roots):
-            if cart.id == cleaned or cart.name.lower() == cleaned.lower():
-                return cart
+        roots = [Path(r).expanduser() for r in (search_roots if search_roots is not None else default_wasm_search_roots())]
+        fallback_match: WasmCartridge | None = None
+        for root in roots:
+            for sub in _iter_cartridge_dirs(root):
+                try:
+                    cart = load_cartridge(sub)
+                except Exception:
+                    continue
+                if cart.id == cleaned or cart.name.lower() == cleaned.lower():
+                    if want_sha and cart.wasm_sha256.lower() == want_sha:
+                        return cart
+                    if fallback_match is None:
+                        fallback_match = cart
+        if fallback_match is not None:
+            return fallback_match
         raise FileNotFoundError(
             f"WASM cartridge `{cleaned}` not found (searched: {[str(r) for r in (search_roots or default_wasm_search_roots())]})"
         )
@@ -621,10 +684,10 @@ def import_sswasm_archive(
         raw_manifest = zf.read(manifest_member)
         doc = json.loads(raw_manifest.decode("utf-8"))
         cid = str(doc.get("id") or src.stem.replace(".sswasm", "")).strip()
-        if not _SAFE_ID_RE.match(cid):
+        if not is_safe_cartridge_id(cid):
             raise WasmCartridgeError(f"Invalid cartridge id {cid!r} in archive")
 
-        staging = target_root / f".tmp_{cid}"
+        staging = target_root / f".tmp_{cid.replace('/', '__')}"
         if staging.exists():
             shutil.rmtree(staging)
         staging.mkdir(parents=True, exist_ok=True)
@@ -645,7 +708,9 @@ def import_sswasm_archive(
                 (staging / rel_parts[0]).write_bytes(zf.read(m))
             # Validate BEFORE committing to final directory!
             load_cartridge(staging)
-            final_dir = target_root / cid
+            final_dir = (target_root / cid).resolve()
+            final_dir.relative_to(target_root)
+            final_dir.parent.mkdir(parents=True, exist_ok=True)
             if final_dir.exists():
                 shutil.rmtree(final_dir)
             staging.rename(final_dir)
@@ -690,6 +755,7 @@ def bind_gesture_slots(
     stream: GestureStream,
     *,
     knobs: Mapping[str, float] | None = None,
+    knob_curves: Mapping[str, np.ndarray] | None = None,
     bpm: float = 120.0,
     duration_sec: float | None = None,
     block_frames: int = 64,
@@ -789,6 +855,18 @@ def bind_gesture_slots(
         else:
             raise GestureCompatibilityError(f"Unsupported binding source namespace: {src!r}")
 
+    # Apply continuous per-block knob automation curves (`SPEC-055` / `WRK-062`)
+    if knob_curves:
+        for kdef in cartridge.knobs:
+            raw_c = knob_curves.get(kdef.id)
+            if raw_c is None or len(raw_c) == 0:
+                continue
+            arr = np.asarray(raw_c, dtype=np.float64)
+            if len(arr) != n_blocks:
+                src_x = np.linspace(0.0, 1.0, len(arr), dtype=np.float64)
+                arr = np.interp(np.linspace(0.0, 1.0, n_blocks, dtype=np.float64), src_x, arr)
+            slot_frames[:, kdef.slot] = np.clip(arr, float(kdef.min_val), float(kdef.max_val))
+
     return slot_frames, missing_optional
 
 
@@ -802,6 +880,7 @@ def schedule_voice_bank_events(
     notes: Sequence[ScoreNote],
     *,
     knobs: Mapping[str, float] | None = None,
+    knob_curves: Mapping[str, np.ndarray] | None = None,
     block_frames: int = 64,
 ) -> tuple[list[float], list[list[Any]]]:
     """Schedule polyphonic note events onto Gestate's `voice_bank` slots (`[[sample_t, slot, value], ...]`).
@@ -877,5 +956,22 @@ def schedule_voice_bank_events(
                     released_at[i] = t
                     changes.append([t, rows[i][1], t + 1])  # offAt (1-based)
                     break
+
+    # Merge continuous per-block knob automation curves (`SPEC-055` / `WRK-062`) chronologically!
+    if knob_curves:
+        for kdef in cartridge.knobs:
+            raw_c = knob_curves.get(kdef.id)
+            if raw_c is None or len(raw_c) == 0:
+                continue
+            arr = np.asarray(raw_c, dtype=np.float64)
+            v0 = kdef.clamp_value(float(arr[0]))
+            init_slots[kdef.slot] = float(v0)
+            last_v = float(v0)
+            for b_idx in range(1, len(arr)):
+                v = kdef.clamp_value(float(arr[b_idx]))
+                if abs(v - last_v) > 1e-5:
+                    changes.append([b_idx * block_frames, int(kdef.slot), float(v)])
+                    last_v = float(v)
+        changes.sort(key=lambda c: int(c[0]))
 
     return init_slots, changes

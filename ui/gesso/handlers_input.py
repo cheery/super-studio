@@ -38,6 +38,8 @@ class GessoInputHandlersMixin:
             if rid == "projects_backdrop":
                 self.show_projects_modal = False
                 return
+            if self.show_cartridge_browser and self._handle_cartridge_browser_pointer(rid, sx, sy, clicks, ctx):
+                return
             if rid == "export_backdrop":
                 self.show_export_modal = False
                 return
@@ -378,6 +380,19 @@ class GessoInputHandlersMixin:
                             "last_val": val,
                         }
                         self._stage_fx_slider_change(fid, mi_i, pkey, val, ctx=ctx)
+                        self._render_studio(ctx)
+                elif len(parts) == 3 and btn == "right":
+                    mi_i, pi_i = int(parts[1]), int(parts[2])
+                    meta = self._fx_bar_meta.get((mi_i, pi_i))
+                    if meta is not None:
+                        fid, pkey, lo, hi, step_v, _bar_w = meta
+                        self.run_command(
+                            format_command(
+                                "midi.learn", "fx_param", fid, f"{mi_i}:{pkey}",
+                                min=float(lo), max=float(hi), step=float(step_v),
+                            ),
+                            ctx=ctx,
+                        )
                         self._render_studio(ctx)
                 return
 
@@ -1068,7 +1083,7 @@ class GessoInputHandlersMixin:
                         all_ok = True
                         for ni in self._pr_drag["indices"]:
                             if 0 <= ni < len(cur_notes):
-                                nb_t = max(0.0, float(cur_notes[ni].get("start_beat", 0.0)) + step_db)
+                                nb_t = max(self._pr_min_beat(), float(cur_notes[ni].get("start_beat", 0.0)) + step_db)
                                 np_t = max(0, min(127, int(cur_notes[ni].get("pitch", 60)) + step_dp))
                                 if not phrase_mask_is_allowed(mask_node.payload, nb_t, np_t):
                                     all_ok = False
@@ -1144,7 +1159,7 @@ class GessoInputHandlersMixin:
                     self.run_command(format_command("note.resize", phrase.id, idx=idx, dur=new_dur), ctx=ctx, toast=False)
             else:
                 delta_b = beat - float(self._pr_drag["start_beat"])
-                new_start = self._snap(max(0.0, float(self._pr_drag["orig_start"]) + delta_b), phrase)
+                new_start = self._snap(max(self._pr_min_beat(), float(self._pr_drag["orig_start"]) + delta_b), phrase)
                 eff_pitch = pitch
                 mask_node = self._active_mask_phrase(phrase)
                 if mask_node is not None and self.pr_mask_enforce:
@@ -1216,6 +1231,18 @@ class GessoInputHandlersMixin:
             rid = str(ev.get("region_id") or "")
             dx = float(ev.get("dx", 0.0))
             dy = float(ev.get("dy", 0.0))
+            if rid == "cb_list_scroll":
+                self._cb_scroll_accum += dy
+                steps = 0
+                while self._cb_scroll_accum >= 0.45:
+                    steps -= 1
+                    self._cb_scroll_accum -= 0.45
+                while self._cb_scroll_accum <= -0.45:
+                    steps += 1
+                    self._cb_scroll_accum += 0.45
+                if steps != 0:
+                    self._cb_scroll = max(0, self._cb_scroll + steps)
+                return
             if rid == "projects_list_scroll":
                 self._proj_scroll_accum += dy
                 steps = 0
@@ -1473,6 +1500,9 @@ class GessoInputHandlersMixin:
             ctrl = bool(mods.get("ctrl") or mods.get("meta"))
             shift = bool(mods.get("shift"))
 
+            if self.show_cartridge_browser and self._handle_cartridge_browser_key(key, mods, ctx):
+                return
+
             if key == "Escape":
                 if self._context_menu is not None:
                     self._context_menu = None
@@ -1638,8 +1668,17 @@ class GessoInputHandlersMixin:
                         if res.ok and res.data.get("indices"):
                             self.selected_note_indices = set(int(i) for i in res.data["indices"])
                 elif focal is not None and focal.kind == "track" and focal.is_editable:
-                    self._track_duplicate_selected(ctx)
+                    if shift:
+                        self._track_fork_selected(ctx, place="after")
+                    else:
+                        self._track_duplicate_selected(ctx)
                 return
+
+            if not ctrl and not mods.get("alt") and key.lower() == "s" and self.view_mode == "editor":
+                focal = self._focal_node()
+                if focal is not None and focal.kind == "track" and focal.is_editable and self._tr_selected_clip_id:
+                    self._track_split_selected(ctx)
+                    return
 
             if key in ("ArrowUp", "ArrowDown") and self.view_mode == "editor":
                 focal = self._focal_node()

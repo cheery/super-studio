@@ -1,0 +1,108 @@
+# @id: gestate_windpipe_v1
+# @name: Gestate Physical Blown Pipe & Reed (Gesture)
+# @style: woodwind
+# @tail_sec: 1.4
+# Physical breath-driven wind pipe / reed / didgeridoo harvested from `gestate/examples/super/longpipe.ges`,
+# driven live by Super Studio's 6-channel Gesture Controller (`gHz`, `gAmp`, `gBright`, `gNoise`, `gOnset`, `gVoicing`).
+
+# ── Named Gesture Control Slots ──────────────────────────────────────────
+gHzChan : Chan Float
+gHzChan = chan
+gHz : Sig Float
+gHz = 146.83 ::: mkSig (wait gHzChan)
+
+gAmpChan : Chan Float
+gAmpChan = chan
+gAmp : Sig Float
+gAmp = 0.0 ::: mkSig (wait gAmpChan)
+
+gBrightChan : Chan Float
+gBrightChan = chan
+gBright : Sig Float
+gBright = 0.50 ::: mkSig (wait gBrightChan)
+
+gNoiseChan : Chan Float
+gNoiseChan = chan
+gNoise : Sig Float
+gNoise = 0.18 ::: mkSig (wait gNoiseChan)
+
+gOnsetChan : Chan Float
+gOnsetChan = chan
+gOnset : Sig Float
+gOnset = 0.0 ::: mkSig (wait gOnsetChan)
+
+gVoicingChan : Chan Float
+gVoicingChan = chan
+gVoicing : Sig Float
+gVoicing = 0.0 ::: mkSig (wait gVoicingChan)
+
+# ── User Knobs ───────────────────────────────────────────────────────────
+reedBuzzChan : Chan Float
+reedBuzzChan = chan
+reedBuzz : Sig Float
+reedBuzz = 0.55 ::: mkSig (wait reedBuzzChan)
+
+boreResChan : Chan Float
+boreResChan = chan
+boreRes : Sig Float
+boreRes = 0.65 ::: mkSig (wait boreResChan)
+
+roomMixChan : Chan Float
+roomMixChan = chan
+roomMix : Sig Float
+roomMix = 0.25 ::: mkSig (wait roomMixChan)
+
+# ── Blown Pipe / Reed Physics ────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+safeHz : Float -> Float
+safeHz h = clamp 40.0 2400.0 h
+
+fHz : Sig Float
+fHz = slew 0.035 (!safeHz gHz)
+
+breath : Sig Float
+breath = slew 0.005 (!unit gAmp * (0.20 + 0.80 * !unit gVoicing))
+
+bright : Sig Float
+bright = slew 0.004 (!unit gBright)
+
+buzz : Sig Float
+buzz = !unit reedBuzz
+
+bore : Sig Float
+bore = !unit boreRes
+
+# Lip / reed self-modulation: crossfade smooth blown pipe (0.20) -> buzzy reed/didgeridoo (0.68) by breath & reedBuzz!
+reedBlend : Sig Float
+reedBlend = (0.25 + 0.75 * buzz) * (0.35 + 0.65 * breath)
+
+lips : Sig Float
+lips = ((1.0 - reedBlend) * pmSelf fHz 0.20 + reedBlend * pmSelf fHz 0.68
+      + 0.14 * buzz * pmSelf (fHz * 0.5) 0.22) * breath
+
+# Sweeping resonant mouth / vocal tract cavity riding the overtone ladder
+mouthCut : Sig Float
+mouthCut = map (x => clamp 180.0 6000.0 x) (fHz * (1.8 + 4.5 * bright) + 240.0)
+
+mouth : Sig Float
+mouth = bandpassSvf mouthCut (0.55 + 0.34 * bore) lips
+
+# Air turbulence inside the bore + tonguing onset puff
+airFlow : Sig Float
+airFlow = (0.04 + 0.14 * !unit gNoise + 0.16 * !unit gOnset) * breath
+        * bandpassSvf (map (x => clamp 250.0 5500.0 x) (fHz * 2.5 + 450.0)) 0.30 (pink (white 8))
+
+# Chest / cylindrical pipe body resonance
+chest : Sig Float
+chest = (0.06 + 0.10 * bore) * resonate fHz 0.28 (0.4 * lips + airFlow)
+
+dry : Sig Float
+dry = dcBlock (0.44 * lips + 0.72 * mouth + chest + airFlow)
+
+wet : Sig Float
+wet = !unit roomMix
+
+sound : Sig Float
+sound = brickwall 0.90 ((1.0 - 0.25 * wet) * dry + wet * reverb 1.8 0.48 dry)

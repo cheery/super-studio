@@ -1,5 +1,6 @@
 """Modular mixins backing `ui.gesso_app.GessoStudioApp`."""
 from .audio import GessoAudioMixin
+from .cartridge_browser import GessoCartridgeBrowserMixin
 from .chrome import GessoChromeMixin
 from .editors_extra import GessoExtraEditorsMixin
 from .handlers_editors import GessoEditorHandlersMixin
@@ -10,10 +11,12 @@ from .midi_mic import GessoMidiMicMixin
 from .phrase_score import GessoPhraseScoreMixin
 from .projects_modal import GessoProjectsModalMixin
 from .track_mixer import GessoTrackMixerMixin
+from .variations import GessoVariationsMixin
 from .zen_transport import GessoZenTransportMixin
 
 __all__ = [
     "GessoAudioMixin",
+    "GessoCartridgeBrowserMixin",
     "GessoChromeMixin",
     "GessoEditorHandlersMixin",
     "GessoExtraEditorsMixin",
@@ -24,5 +27,6 @@ __all__ = [
     "GessoPhraseScoreMixin",
     "GessoProjectsModalMixin",
     "GessoTrackMixerMixin",
+    "GessoVariationsMixin",
     "GessoZenTransportMixin",
 ]

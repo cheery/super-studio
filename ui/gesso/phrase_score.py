@@ -202,18 +202,19 @@ class GessoPhraseScoreMixin:
             ph_opts = [(p.id, self._trunc(_display_name(p), 120.0, 10.5)) for p in self._phrases()]
             vc_opts = [("", "(Guide)")] + [(v.id, self._trunc(_display_name(v), 120.0, 10.5)) for v in self._voices()]
             ch_val = str(sel_st.get("channel") or "").strip()
-            ch_opts = self._score_mixer_channel_options(ch_val)
             pw_sel = 136.0 if compact else 164.0
             vw_sel = 136.0 if compact else 164.0
-            cw_sel = 112.0 if compact else 132.0
+            cw_in = 96.0 if compact else 116.0
             nb.dropdown("sc_staff_phrase_sel", "Phrase", ph_opts, value=str(sel_st.get("phrase_id", "")), rect=(ix, iy + 3.0, pw_sel, 28.0))
             ix += pw_sel + 5.0
             nb.dropdown("sc_staff_voice_sel", "Voice", vc_opts, value=str(sel_st.get("voice_id", "")), rect=(ix, iy + 3.0, vw_sel, 28.0))
             ix += vw_sel + 5.0
             nb.dropdown("sc_staff_clef_sel", "Clef", SCORE_CLEF_OPTIONS, value=str(sel_st.get("clef", "auto")), rect=(ix, iy + 3.0, 88.0, 28.0))
             ix += 93.0
-            nb.dropdown("sc_staff_channel_sel", "Ch", ch_opts, value=ch_val, rect=(ix, iy + 3.0, cw_sel, 28.0))
-            ix += cw_sel + 5.0
+            sc.text(ix + 2.0, iy + 10.0, "Ch", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+            ix += 22.0
+            nb.text_input("sc_staff_channel_in", "", value=ch_val, placeholder="auto", rect=(ix, iy + 3.0, cw_in, 28.0))
+            ix += cw_in + 6.0
             pid_sel = str(sel_st.get("phrase_id", ""))
             if pid_sel in g and g.get(pid_sel).is_derived:
                 nb.button("btn_sc_thaw_staff", "Thaw ƒ", accent=C.from_hex(0xF59E0B), rect=(ix, iy + 3.0, 62.0, 28.0))
@@ -778,11 +779,17 @@ class GessoPhraseScoreMixin:
                     sx0, ruler_y + 1.0, sx1 - sx0, PR_RULER_H - 3.0, corner_radius=3.0,
                     fill=C(56, 189, 248, 70), border_width=1.0, border_color=C.from_hex(0x38BDF8),
                 )
-        # Bar numbers & beat ticks on ruler
+        # Bar numbers & beat ticks on ruler (core region; tails drawn cleanly by `_draw_pr_tail_ruler`)
+        core_beats = self._pr_core_beats()
+        tail_beats = self._phrase_tail_beats(phrase)
+        ruler_end_b = (core_beats - 1e-4) if tail_beats > 1e-6 else (total_beats + 0.01)
+        self._draw_pr_tail_ruler(
+            sc, C, phrase, grid_x=grid_x, ruler_y=ruler_y, px=px, pw=pw,
+        )
         bar_idx = max(0, int(math.floor(self.pr_left_beat / max(0.25, bpb))))
         while True:
             b_start = bar_idx * bpb
-            if b_start > total_beats + 0.01:
+            if b_start > ruler_end_b:
                 break
             bx_bar = grid_x + (b_start - self.pr_left_beat) * self.pr_px_per_beat
             if bx_bar > px + pw:
@@ -1012,6 +1019,16 @@ class GessoPhraseScoreMixin:
                     sub += b_step
                 bar_idx += 1
 
+        # Front & Back Tail zones + Bar-1 / Core-End anchor lines (`SPEC-052`)
+        self._draw_pr_tail_grid(
+            sc, C, phrase, grid_x=grid_x, grid_y0=grid_y0, grid_h=grid_h, px=px, pw=pw,
+        )
+
+        # Previous-phrase final-bar ghost notes for seamless continuation (`SPEC-051`)
+        self._draw_prev_phrase_ghost_notes(
+            sc, C, phrase, grid_x=grid_x, grid_y0=grid_y0, row_h=row_h, bpb=bpb, px=px, pw=pw,
+        )
+
         sorted_note_order = sorted(
             range(len(notes)),
             key=lambda i: (float(notes[i].get("start_beat", 0.0)), int(notes[i].get("pitch", 60))),
@@ -1056,6 +1073,14 @@ class GessoPhraseScoreMixin:
                 # Non-chord passing/tension tone: distinct warm violet (musical color, not an error!)
                 base_col = 0xA855F7 if is_sel else 0x9333EA
                 bdr_default = 0xE9D5FF
+            elif float(nt.get("start_beat", 0.0)) < -1e-6:
+                # Front Tail (pickup / anacrusis) note — teal tint (`SPEC-052`)
+                base_col = 0x14B8A6 if is_sel else 0x0D9488
+                bdr_default = 0x5EEAD4
+            elif tail_beats > 1e-6 and float(nt.get("start_beat", 0.0)) >= core_beats - 1e-6:
+                # Back Tail (overhang / turnaround) note — amber tint (`SPEC-052`)
+                base_col = 0xF59E0B if is_sel else 0xD97706
+                bdr_default = 0xFDE68A
             else:
                 base_col = 0x0EA5E9 if is_sel else 0x0284C7
                 bdr_default = 0x7DD3FC
@@ -1154,8 +1179,8 @@ class GessoPhraseScoreMixin:
                 mp = int(mn["pitch"])
                 mrow = self.pr_top_pitch - mp
                 if 0 <= mrow < VISIBLE_PITCH_ROWS:
-                    mnx = grid_x + (float(mn["start_beat"]) - self.pr_left_beat) * px_b
-                    mnw = max(8.0, float(mn["dur_beats"]) * px_b)
+                    mnx = grid_x + (float(mn["start_beat"]) - self.pr_left_beat) * self.pr_px_per_beat
+                    mnw = max(8.0, float(mn["dur_beats"]) * self.pr_px_per_beat)
                     mny = grid_y0 + mrow * row_h + 1.5
                     if mnx + mnw >= grid_x and mnx <= grid_x + grid_w:
                         sc.rounded_rect(
@@ -1181,12 +1206,16 @@ class GessoPhraseScoreMixin:
             f"b{self.pr_left_beat:.1f}", font_size=8.5, mono=True, color=C.from_hex(0x64748B),
         )
         vis_beats = self._pr_visible_beats()
-        max_left = max(0.0, total_beats - vis_beats)
-        frac_w = min(1.0, vis_beats / max(0.01, total_beats))
+        min_b = self._pr_min_beat()
+        span_beats = max(0.01, total_beats - min_b)
+        max_travel_b = max(0.0, span_beats - vis_beats)
+        frac_w = min(1.0, vis_beats / span_beats)
         thumb_w = max(28.0, (grid_w - 4.0) * frac_w)
         max_travel = max(0.0, (grid_w - 4.0) - thumb_w)
-        thumb_x = grid_x + 2.0 + (0.0 if max_left <= 1e-6 else (self.pr_left_beat / max_left) * max_travel)
-        thumb_col = 0x38BDF8 if (self._pr_hscroll_drag or max_left > 1e-6) else 0x1E293B
+        thumb_x = grid_x + 2.0 + (
+            0.0 if max_travel_b <= 1e-6 else max(0.0, min(1.0, (self.pr_left_beat - min_b) / max_travel_b)) * max_travel
+        )
+        thumb_col = 0x38BDF8 if (self._pr_hscroll_drag or max_travel_b > 1e-6) else 0x1E293B
         sc.rounded_rect(
             thumb_x, hs_y + 2.0, thumb_w, PR_HSCROLL_H - 4.0, corner_radius=3.0,
             fill=C.from_hex(thumb_col),
@@ -1252,6 +1281,10 @@ class GessoPhraseScoreMixin:
         v_w = 166.0 if compact else 196.0
         snap_w = 74.0 if compact else 86.0
         v_rect = (vw - 298.0 - snap_w - 6.0 - v_w, 87.0, v_w, 28.0)
+        cont_x = gen_x + gen_w + 5.0
+        cont_w = 56.0
+        if phrase is not None and cont_x + cont_w + 6.0 <= v_rect[0]:
+            nb.button("btn_pr_continue", "→ Cont", accent=C.from_hex(0x0D9488), rect=(cont_x, 87.0, cont_w, 28.0))
 
         if phrase is not None and not phrase.is_editable:
             thaw_x = gen_x + gen_w + 5.0
@@ -1396,7 +1429,10 @@ class GessoPhraseScoreMixin:
                     rect=(px + 229.0 + mask_w, py + 3.0, 36.0, 22.0),
                 )
                 hdr_info_x = px + 269.0 + mask_w
-            right_ctrl_x = px + pw - (324.0 if self._pr_grid_sel is not None else 234.0)
+            right_ctrl_x = px + pw - (
+                324.0 if self._pr_grid_sel is not None
+                else (336.0 if pw >= 690.0 else (256.0 if pw >= 560.0 else 152.0))
+            )
             rem_hdr_w = right_ctrl_x - hdr_info_x
             if rem_hdr_w >= 48.0:
                 if self._pr_grid_sel is not None:
@@ -1457,12 +1493,24 @@ class GessoPhraseScoreMixin:
                 ]:
                     nb.button(gwid, glbl, accent=C.from_hex(gacc), rect=(gx_p, py + 3.0, gw_b, 22.0))
                     gx_p += gw_b + 1.5
-            elif pw >= 580.0:
-                for wid, lbl, acc, rect in [
-                    ("btn_pr_oct_down", "-8va", 0x475569, (px + pw - 230.0, py + 3.0, 36.0, 22.0)),
-                    ("btn_pr_oct_up", "+8va", 0x475569, (px + pw - 190.0, py + 3.0, 36.0, 22.0)),
-                ]:
-                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
+            elif pw >= 560.0:
+                lead_b_hdr = self._phrase_lead_beats(phrase)
+                tail_b_hdr = self._phrase_tail_beats(phrase)
+                if pw >= 690.0:
+                    nb.button("btn_pr_oct_down", "-8va", accent=C.from_hex(0x475569), rect=(px + pw - 332.0, py + 3.0, 36.0, 22.0))
+                    nb.button("btn_pr_oct_up", "+8va", accent=C.from_hex(0x475569), rect=(px + pw - 292.0, py + 3.0, 36.0, 22.0))
+                nb.button(
+                    "btn_pr_lead_tail",
+                    f"←L {lead_b_hdr:g}",
+                    accent=C.from_hex(0x0F766E if lead_b_hdr > 1e-6 else 0x334155),
+                    rect=(px + pw - 252.0, py + 3.0, 48.0, 22.0),
+                )
+                nb.button(
+                    "btn_pr_back_tail",
+                    f"T {tail_b_hdr:g}→",
+                    accent=C.from_hex(0xB45309 if tail_b_hdr > 1e-6 else 0x334155),
+                    rect=(px + pw - 200.0, py + 3.0, 48.0, 22.0),
+                )
 
             # Always-visible Bar Length (`−b`/`+b`) and Zoom (`−`/`+`)
             nb.button("btn_pr_bars_dec", "−b", accent=C.from_hex(0x334155), rect=(px + pw - 148.0, py + 3.0, 26.0, 22.0))
@@ -1657,9 +1705,33 @@ class GessoPhraseScoreMixin:
                 font_size=9.5, mono=True, color=b_txt,
             )
 
-        # --- Composable Note Shells ("Nuottikuoret") Panel (`SPEC-026` + `WRK-047`) ---
+        # --- Phrase-Local Automation Curves Strip (`SPEC-057` / `WRK-064`) ---
         sh_h = 152.0
         sh_y = py + ph - 38.0 - sh_h
+        phr_autos = list(phrase.payload.get("automations") or ()) if phrase is not None else []
+        au_y = sh_y - 30.0
+        if phrase is not None and au_y >= info_y + 58.0 and (phr_autos or (phrase.is_editable and self._active_wasm_voice() is not None)):
+            sc.rounded_rect(
+                rx + 10, au_y, rw - 20, 26.0, corner_radius=5,
+                fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(0x1E293B),
+            )
+            sc.text(rx + 16, au_y + 7.0, "∿ Auto:", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x38BDF8 if phr_autos else 0x64748B))
+            px_au = rx + 66.0
+            max_au_x = rx + rw - (54.0 if (phrase.is_editable and self._active_wasm_voice() is not None) else 14.0)
+            for ai, au in enumerate(phr_autos[:3]):
+                albl = str(au.get("label") or au.get("param") or "auto")
+                if albl.startswith("knob."):
+                    albl = albl[5:]
+                short_lbl = albl if len(albl) <= 7 else (albl[:6] + "…")
+                pill_txt = f"∿ {short_lbl}"
+                pw_au = min(84.0, max(48.0, len(pill_txt) * 6.6 + 14.0))
+                if px_au + pw_au <= max_au_x:
+                    nb.button(f"btn_phr_auto_{ai}", pill_txt, accent=C.from_hex(0x0284C7), rect=(px_au, au_y + 3.0, pw_au, 20.0))
+                    px_au += pw_au + 4.0
+            if phrase.is_editable and self._active_wasm_voice() is not None:
+                nb.button("btn_phr_auto_add", "+∿", accent=C.from_hex(0x0F766E), rect=(rx + rw - 48.0, au_y + 3.0, 34.0, 20.0))
+
+        # --- Composable Note Shells ("Nuottikuoret") Panel (`SPEC-026` + `WRK-047`) ---
         sc.rounded_rect(
             rx + 10, sh_y, rw - 20, sh_h, corner_radius=6,
             fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155),

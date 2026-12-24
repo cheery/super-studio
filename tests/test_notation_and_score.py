@@ -393,13 +393,25 @@ def test_gesso_phrase_score_view_and_multi_stave_partituuri_ui(tmp_path: Path) -
             ov = studio._build_transport_overlay()
             assert len(ov.commands) > 0
 
-            # 4) BUG-043 regression:
-            #    - Route Staff 1 explicitly to Mixer channel `vocal`, Staff 3 to `piano`
+            # 4) Score Staff Channel text input (`sc_staff_channel_in`) + BUG-043 regression:
+            #    - Verify channel selector in Score view is a text input (matching Track lane Ch input)
+            #    - Route Staff 1 via `sc_staff_channel_in` submit -> custom `sproing` -> clear -> `vocal`
+            #    - Route Staff 3 to `piano`
             #    - Verify stale `ch_solo` from a larger earlier scene does NOT silence Track playback
             #    - Verify `score.to_track` derives Track, opens Track Editor with provenance UI,
             #      and clicking `▶ Track` while Score was playing switches straight into Track playback!
             st_list = studio.controller.graph.get(sc_id).payload["staves"]
-            assert studio.run_command(f"score.update_staff {sc_id} {st_list[0]['staff_id']} channel=vocal").ok
+            studio._sc_selected_staff_id = str(st_list[0]["staff_id"])
+            ui.apply(studio.notebook.build_update_messages())
+            sc_wids = set(ui.inspect().get("widgets", {}).keys())
+            assert "sc_staff_channel_in" in sc_wids
+            assert "sc_staff_channel_sel" not in sc_wids
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "sc_staff_channel_in", "kind": "text_input", "value": "sproing", "submitted": True}))
+            assert studio.controller.graph.get(sc_id).payload["staves"][0]["channel"] == "sproing"
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "sc_staff_channel_in", "kind": "text_input", "value": "", "submitted": True}))
+            assert studio.controller.graph.get(sc_id).payload["staves"][0]["channel"] == ""
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "sc_staff_channel_in", "kind": "text_input", "value": "vocal", "submitted": True}))
+            assert studio.controller.graph.get(sc_id).payload["staves"][0]["channel"] == "vocal"
             assert studio.run_command(f"score.update_staff {sc_id} {st_list[2]['staff_id']} channel=piano").ok
             ui.apply(studio.notebook.build_update_messages())
             Path("/tmp/partituuri_multi_stave.png").write_bytes(ui.render_png())

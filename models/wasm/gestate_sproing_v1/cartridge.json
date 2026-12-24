@@ -1,0 +1,225 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_sproing_v1",
+  "name": "Gestate Cartoon Sproing & Jaw Harp (6-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 1.9,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "0aaa0835c69cdc8e2116e15d0af6aca63e9542e1a24a84669268323696926977",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 190952,
+    "slot_count": 29,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 5,
+      "id": "bounce_depth",
+      "label": "Bounce Depth",
+      "default": 0.78,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "wobble_rate",
+      "label": "Wobble Rate",
+      "default": 0.52,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "spring_decay",
+      "label": "Spring Decay",
+      "default": 0.64,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 8,
+      "id": "twang",
+      "label": "Twang",
+      "default": 0.68,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "room_mix",
+      "label": "Room Mix",
+      "default": 0.18,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "poly": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          9,
+          10,
+          11,
+          12
+        ],
+        [
+          13,
+          14,
+          15,
+          16
+        ],
+        [
+          17,
+          18,
+          19,
+          20
+        ],
+        [
+          21,
+          22,
+          23,
+          24
+        ],
+        [
+          25,
+          26,
+          27,
+          28
+        ]
+      ]
+    }
+  },
+  "presets": [
+    {
+      "id": "classic_cartoon",
+      "label": "Classic Cartoon Sproing",
+      "knobs": {
+        "bounce_depth": 0.8,
+        "wobble_rate": 0.52,
+        "spring_decay": 0.66,
+        "twang": 0.7,
+        "room_mix": 0.18
+      }
+    },
+    {
+      "id": "jaw_harp",
+      "label": "Jaw Harp (Munniharppu)",
+      "knobs": {
+        "bounce_depth": 0.34,
+        "wobble_rate": 0.36,
+        "spring_decay": 0.5,
+        "twang": 0.9,
+        "room_mix": 0.14
+      }
+    },
+    {
+      "id": "flexatone_wobble",
+      "label": "Flexatone Shiver",
+      "knobs": {
+        "bounce_depth": 0.84,
+        "wobble_rate": 0.86,
+        "spring_decay": 0.78,
+        "twang": 0.76,
+        "room_mix": 0.28
+      }
+    },
+    {
+      "id": "giant_mattress_coil",
+      "label": "Giant Mattress Coil",
+      "knobs": {
+        "bounce_depth": 0.94,
+        "wobble_rate": 0.14,
+        "spring_decay": 0.88,
+        "twang": 0.54,
+        "room_mix": 0.22
+      }
+    },
+    {
+      "id": "rubbery_boing_bass",
+      "label": "Rubbery Boing Bass",
+      "knobs": {
+        "bounce_depth": 0.52,
+        "wobble_rate": 0.38,
+        "spring_decay": 0.4,
+        "twang": 0.24,
+        "room_mix": 0.12
+      }
+    }
+  ],
+  "family": "experimental",
+  "tags": [
+    "sproing",
+    "boing",
+    "cartoon",
+    "jawharp",
+    "spring",
+    "twang",
+    "funny",
+    "metal"
+  ],
+  "description": "Bouncy physical cartoon spring & vibrating metal jaw harp"
+}

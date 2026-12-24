@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 from .cmd import (
+    CmdCartridgeLibraryMixin,
     CmdInterchangeMixin,
     CmdLiveIOMixin,
     CmdPhraseVoiceScoreMixin,
     CmdProceduralLabMixin,
     CmdTrackMixerMixin,
+    CmdVariationsMixin,
 )
 from .cmd.shared import *  # noqa: F401,F403
 
 
-class CommandBus(CmdLiveIOMixin, CmdInterchangeMixin, CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerMixin):
+class CommandBus(CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, CmdInterchangeMixin, CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerMixin):
     """Single command execution & transcript recording bus for Super Studio (`SPEC-015`)."""
 
     def __init__(
@@ -101,6 +103,8 @@ class CommandBus(CmdLiveIOMixin, CmdInterchangeMixin, CmdProceduralLabMixin, Cmd
         g = c.graph
 
         for handler in (
+            self._dispatch_cartridge_library,
+            self._dispatch_variations,
             self._dispatch_live_io,
             self._dispatch_interchange,
             self._dispatch_procedural_lab,
@@ -530,6 +534,38 @@ class CommandBus(CmdLiveIOMixin, CmdInterchangeMixin, CmdProceduralLabMixin, Cmd
             disp = res.get("title") or res.get("dir_name") or target
             canon = format_command("project.new", target, title=title_arg or None, bpm=bpm_arg, key=key_arg or None)
             return f"Created project: {disp}", res, False, canon
+
+        if v == "project.sketch":
+            from engine.project_io import next_sketch_project_name
+
+            self._call_hook("before_project_switch")
+            prefix = str(kw.get("prefix") or (args[0] if args else "luonnos")).strip() or "luonnos"
+            bpm_arg = float(kw["bpm"]) if kw.get("bpm") else None
+            key_arg = str(kw.get("key") or "").strip()
+            slug, title_s = next_sketch_project_name(prefix=prefix)
+            res = c.switch_project(
+                slug,
+                create_new=True,
+                title=title_s,
+                bpm=bpm_arg,
+                key=key_arg,
+            )
+            self._undo_labels.clear()
+            self._redo_labels.clear()
+            self._call_hook("on_project_switched", res)
+            canon = format_command("project.sketch", prefix=prefix, bpm=bpm_arg, key=key_arg or None)
+            return f"New sketch ready: {res.get('title') or slug}", res, False, canon
+
+        if v == "project.rename":
+            new_name = str(kw.get("name") or (" ".join(args) if args else "")).strip()
+            if not new_name:
+                raise ValueError('Usage: project.rename "<new_name>" [title=...]')
+            title_arg = str(kw.get("title") or "").strip()
+            self._call_hook("before_project_switch")
+            res = c.rename_project(new_name, title=title_arg)
+            self._call_hook("on_project_switched", res)
+            canon = format_command("project.rename", new_name, title=title_arg or None)
+            return f"Renamed project -> {res.get('title') or res.get('dir_name')}", res, False, canon
 
         if v == "project.export":
             mode = str(kw.get("mode") or (args[0] if args else "wav")).strip().lower()

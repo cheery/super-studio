@@ -341,7 +341,7 @@ class GessoChromeMixin:
         nb.text_input("compose_euc_rot", "", value=self._comp_euc_rot, placeholder="0", rect=(mx + 216.0, my + 91.0, 42.0, 26.0), layer=10)
         nb.dropdown(
             "compose_euc_step", "",
-            [("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4")],
+            [("0.125", "1/32"), ("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4")],
             value=self._comp_euc_step,
             rect=(mx + 266.0, my + 91.0, 136.0, 26.0),
             layer=10,
@@ -371,7 +371,7 @@ class GessoChromeMixin:
         )
         nb.dropdown(
             "compose_arp_rate", "",
-            [("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4")],
+            [("0.125", "1/32"), ("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4")],
             value=self._comp_arp_rate,
             rect=(mx + 198.0, my + 151.0, 92.0, 26.0),
             layer=10,
@@ -956,10 +956,10 @@ class GessoChromeMixin:
             return False
 
         def _sort_items(items: list[Node], kind_group: str) -> list[Node]:
+            if not self._outliner_newest_first:
+                return sort_dag_nodes(items, "name")
             if kind_group in ("TAKES", "PHRASES"):
-                if self._outliner_newest_first:
-                    return list(reversed(items))
-                return sorted(items, key=lambda n: _display_name(n).lower())
+                return list(reversed(items))
             return items
 
         if self._outliner_only_takes:
@@ -1175,16 +1175,24 @@ class GessoChromeMixin:
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
-        all_r = (368.0, 56.0, 154.0, 28.0)
+        all_r = (368.0, 56.0, 142.0, 28.0)
         nb.toggle("chk_lineage_all", "Full Graph", value=self.lineage_show_all, rect=all_r)
 
-        hid_r = (530.0, 56.0, 178.0, 28.0)
+        hid_r = (516.0, 56.0, 160.0, 28.0)
         nb.toggle(
             "chk_show_hidden",
             f"Hidden ({unnamed_n})",
             value=self.show_hidden_nodes,
             rect=hid_r,
         )
+
+        sort_lbl_map = {
+            "name": ("Sort: A–Z", 0x4338CA),
+            "kind_name": ("Kind · A–Z", 0x0F766E),
+            "raw": ("Sort: Raw", 0x334155),
+        }
+        sort_lbl, sort_acc = sort_lbl_map.get(self.lineage_sort_mode, ("Sort: A–Z", 0x4338CA))
+        nb.button("btn_lineage_sort", sort_lbl, accent=C.from_hex(sort_acc), rect=(684.0, 56.0, 114.0, 28.0))
 
         # Native Gesso `Workspace` of semantic-zoom DAG cards (scoped to focal node's connected lineage by default!)
         ws = self.gesso.Workspace()
@@ -1209,7 +1217,14 @@ class GessoChromeMixin:
                 if self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "score", "voice", "realization", "track", "mix_board")
             ]
             scope_hint = f"Full Project Graph ({len(nodes)} nodes)"
-        sc.text(722, 63, scope_hint[:52], font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+        sc.text(
+            810,
+            63,
+            self._trunc(scope_hint, max(60.0, vw - 832.0), 10.5, mono=True),
+            font_size=10.5,
+            mono=True,
+            color=C.from_hex(0x94A3B8),
+        )
 
         depth_map: dict[str, int] = {}
         vis_set = {n.id for n in nodes}
@@ -1220,21 +1235,28 @@ class GessoChromeMixin:
         by_col: dict[int, list[Node]] = {}
         for n in nodes:
             by_col.setdefault(depth_map.get(n.id, 0), []).append(n)
+        for col in list(by_col.keys()):
+            by_col[col] = sort_dag_nodes(by_col[col], self.lineage_sort_mode)
 
         col_x_start: dict[int, float] = {}
+        col_rows: dict[int, int] = {}
         cur_x = 0.0
         for col in sorted(by_col.keys()):
             col_x_start[col] = cur_x
-            n_sub = max(1, (len(by_col[col]) + 2) // 3)
+            n_col = len(by_col[col])
+            rows_per_col = max(3, min(7, math.ceil(math.sqrt(max(1, n_col) * 1.25))))
+            col_rows[col] = rows_per_col
+            n_sub = max(1, (n_col + rows_per_col - 1) // rows_per_col)
             cur_x += n_sub * 340.0 + 70.0
 
         card_idx_by_id: dict[str, int] = {}
         selected_card_rect: tuple[float, float, float, float] | None = None
         queue_card_halos: list[tuple[float, float, float, float, str, int]] = []
         for col in sorted(by_col.keys()):
+            rows_per_col = col_rows[col]
             for idx_in_col, n in enumerate(by_col[col]):
-                sub_col = idx_in_col // 3
-                row = idx_in_col % 3
+                sub_col = idx_in_col // rows_per_col
+                row = idx_in_col % rows_per_col
                 x = col_x_start[col] + sub_col * 340.0
                 y = row * 255.0
                 q_st = self.render_node_status(n.id)

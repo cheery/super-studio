@@ -1,0 +1,218 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_drums_v1",
+  "name": "Gestate Studio Drum Kit (8-Voice GM)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 1.8,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "870cbe3ff46e0953b2dd7063ba92a12388d682f901ce891ef1b89839f0c85c11",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 194376,
+    "slot_count": 35,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 1,
+      "id": "punch",
+      "label": "Punch",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "tone",
+      "label": "Tone",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "room_mix",
+      "label": "Room Mix",
+      "default": 0.18,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "kit": [
+        [
+          2,
+          3,
+          4,
+          5
+        ],
+        [
+          7,
+          8,
+          9,
+          10
+        ],
+        [
+          11,
+          12,
+          13,
+          14
+        ],
+        [
+          15,
+          16,
+          17,
+          18
+        ],
+        [
+          19,
+          20,
+          21,
+          22
+        ],
+        [
+          23,
+          24,
+          25,
+          26
+        ],
+        [
+          27,
+          28,
+          29,
+          30
+        ],
+        [
+          31,
+          32,
+          33,
+          34
+        ]
+      ]
+    }
+  },
+  "drum_map": {
+    "36": "Kick",
+    "37": "Rim",
+    "38": "Snare",
+    "39": "Clap",
+    "42": "Closed Hat",
+    "45": "Mid Tom",
+    "46": "Open Hat",
+    "49": "Crash",
+    "51": "Ride",
+    "54": "Tambourine"
+  },
+  "presets": [
+    {
+      "id": "techno_gallop",
+      "label": "Techno Gallop",
+      "knobs": {
+        "punch": 0.74,
+        "tone": 0.64,
+        "room_mix": 0.14
+      },
+      "description": "Punchy four-on-the-floor electronic drive"
+    },
+    {
+      "id": "crisp_studio",
+      "label": "Crisp Studio",
+      "knobs": {
+        "punch": 0.55,
+        "tone": 0.55,
+        "room_mix": 0.18
+      },
+      "description": "Balanced natural kit"
+    },
+    {
+      "id": "tight_dry",
+      "label": "Tight Dry Kit",
+      "knobs": {
+        "punch": 0.68,
+        "tone": 0.42,
+        "room_mix": 0.04
+      },
+      "description": "Close-miked funky dry drums"
+    },
+    {
+      "id": "arena_rock",
+      "label": "Arena Rock",
+      "knobs": {
+        "punch": 0.85,
+        "tone": 0.72,
+        "room_mix": 0.44
+      },
+      "description": "Big room slams and ringing cymbals"
+    }
+  ],
+  "family": "percussion",
+  "tags": [
+    "drums",
+    "kit",
+    "kick",
+    "snare",
+    "hat",
+    "percussion",
+    "groove",
+    "acoustic"
+  ],
+  "description": "Physical 6-voice drum kit with punchy kick, snare, hats & toms"
+}

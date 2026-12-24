@@ -1,0 +1,228 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_acid_303_v1",
+  "name": "Gestate Acid 303 Bassline (4-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 1.8,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "9c66e22bd0d13d3947230274da67063b61a8895f84d51fc1277083f4ebfb6433",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 148416,
+    "slot_count": 22,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "exp"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 9,
+      "id": "wave",
+      "label": "Wave",
+      "default": 0.05,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "cutoff",
+      "label": "Cutoff",
+      "default": 0.34,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 8,
+      "id": "resonance",
+      "label": "Resonance",
+      "default": 0.78,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "env_mod",
+      "label": "Env Mod",
+      "default": 0.76,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "decay_knob",
+      "label": "Decay Knob",
+      "default": 0.42,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "drive_knob",
+      "label": "Drive Knob",
+      "default": 0.48,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "acid": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          10,
+          11,
+          12,
+          13
+        ],
+        [
+          14,
+          15,
+          16,
+          17
+        ],
+        [
+          18,
+          19,
+          20,
+          21
+        ]
+      ]
+    }
+  },
+  "family": "keys",
+  "tags": [
+    "acid",
+    "303",
+    "bass",
+    "squelch",
+    "techno",
+    "rave",
+    "analog",
+    "subtractive",
+    "saw",
+    "square",
+    "retro"
+  ],
+  "description": "Squelching TB-303 acid bassline from acidline.ges with velocity-accented resonant ladder sweep & drive",
+  "presets": [
+    {
+      "id": "classic_acid_303",
+      "label": "Classic 303 Squelch",
+      "knobs": {
+        "wave": 0.0,
+        "cutoff": 0.34,
+        "resonance": 0.8,
+        "env_mod": 0.78,
+        "decay_knob": 0.42,
+        "drive_knob": 0.48
+      },
+      "description": "Faithful acidline.ges sawtooth 303 with singing resonant ladder accent sweep"
+    },
+    {
+      "id": "square_acid",
+      "label": "Hollow Square Acid",
+      "knobs": {
+        "wave": 1.0,
+        "cutoff": 0.3,
+        "resonance": 0.84,
+        "env_mod": 0.82,
+        "decay_knob": 0.38,
+        "drive_knob": 0.52
+      },
+      "description": "Rubbery hollow square-wave TB-303 techno bassline"
+    },
+    {
+      "id": "overdriven_rave",
+      "label": "Overdriven Acid Rave",
+      "knobs": {
+        "wave": 0.15,
+        "cutoff": 0.42,
+        "resonance": 0.94,
+        "env_mod": 0.9,
+        "decay_knob": 0.56,
+        "drive_knob": 0.88
+      },
+      "description": "Screaming saturated warehouse rave acid with gritty overdrive & echo"
+    },
+    {
+      "id": "deep_sub_acid",
+      "label": "Deep Sub Acid",
+      "knobs": {
+        "wave": 0.0,
+        "cutoff": 0.18,
+        "resonance": 0.58,
+        "env_mod": 0.52,
+        "decay_knob": 0.32,
+        "drive_knob": 0.28
+      },
+      "description": "Dark round hypnotic sub-techno acid pulse"
+    },
+    {
+      "id": "liquid_lead",
+      "label": "Liquid Acid Lead",
+      "knobs": {
+        "wave": 0.35,
+        "cutoff": 0.58,
+        "resonance": 0.86,
+        "env_mod": 0.72,
+        "decay_knob": 0.68,
+        "drive_knob": 0.6
+      },
+      "description": "Open singing resonant 303 upper-register acid lead"
+    }
+  ]
+}

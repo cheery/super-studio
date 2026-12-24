@@ -1,0 +1,171 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_tuba_v1",
+  "name": "Gestate Concert Tuba & Sousaphone (Gesture)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "brass",
+  "default_tail_sec": 1.5,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "434464ce7dcd429f74936c0c8ad48d67c49e856834896f45c5885fb8442a313d",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 185368,
+    "slot_count": 9,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [
+    {
+      "source": "derived.f0_hz",
+      "default": 65.41,
+      "min": 20.0,
+      "max": 8000.0,
+      "slot": 1
+    },
+    {
+      "source": "gesture.amplitude",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 3
+    },
+    {
+      "source": "gesture.brightness",
+      "default": 0.45,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 5
+    },
+    {
+      "source": "gesture.noisiness",
+      "default": 0.14,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 8
+    },
+    {
+      "source": "gesture.onset_impulse",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 6
+    },
+    {
+      "source": "gesture.voicing",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "slot": 4
+    }
+  ],
+  "knobs": [
+    {
+      "slot": 2,
+      "id": "brassiness",
+      "label": "Brassiness",
+      "default": 0.52,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "bell_warmth",
+      "label": "Bell Warmth",
+      "default": 0.64,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "room_mix",
+      "label": "Room Mix",
+      "default": 0.22,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "monophonic",
+    "banks": {}
+  },
+  "presets": [
+    {
+      "id": "oompah_circus",
+      "label": "Oompah Circus",
+      "description": "Bouncy, punchy comic tuba for circus & polka basslines",
+      "knobs": {
+        "brassiness": 0.62,
+        "bell_warmth": 0.68,
+        "room_mix": 0.2
+      }
+    },
+    {
+      "id": "concert_tuba",
+      "label": "Concert Tuba",
+      "description": "Deep, velvety orchestral contrabass tuba",
+      "knobs": {
+        "brassiness": 0.36,
+        "bell_warmth": 0.8,
+        "room_mix": 0.3
+      }
+    },
+    {
+      "id": "sousaphone_bite",
+      "label": "Sousaphone Bite",
+      "description": "Brassy marching-band / Balkan funk blat",
+      "knobs": {
+        "brassiness": 0.86,
+        "bell_warmth": 0.5,
+        "room_mix": 0.16
+      }
+    },
+    {
+      "id": "mellow_euphonium",
+      "label": "Mellow Euphonium",
+      "description": "Warm singing mid-low baritone brass",
+      "knobs": {
+        "brassiness": 0.28,
+        "bell_warmth": 0.72,
+        "room_mix": 0.28
+      }
+    }
+  ],
+  "family": "brass",
+  "tags": [
+    "tuba",
+    "brass",
+    "bass",
+    "deep",
+    "orchestral",
+    "low",
+    "warm",
+    "horn"
+  ],
+  "description": "Deep physical concert brass tuba with lip-reed flare resonance"
+}

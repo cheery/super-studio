@@ -44,9 +44,12 @@ from engine.project_io import (
     default_projects_root,
     export_project_outputs,
     list_projects,
+    next_sketch_project_name,
     record_recent_project,
+    replace_recent_project,
     resolve_new_project_dir,
     resolve_open_project_dir,
+    resolve_rename_project_dir,
 )
 from engine.runner import StudioRunner
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF, StemSynthEngine
@@ -603,6 +606,65 @@ class StudioApp:
                 "title": t_str,
                 "created": bool(create_new),
                 "node_count": len(self.graph.nodes()),
+            }
+
+    def rename_project(
+        self,
+        new_name: str,
+        *,
+        title: str = "",
+        recent_file: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically rename the active project folder and `#project.title` (fail-closed, `SPEC-058`)."""
+        with self._lock:
+            old_dir = self.project_dir.resolve()
+            target_dir, inferred_title = resolve_rename_project_dir(old_dir, new_name)
+            eff_title = str(title or inferred_title).strip()
+
+            # Update or create `#project.title` node before moving folder
+            t_node = self.graph.get_tag_node("project.title")
+            if t_node is not None and t_node.kind == "text" and t_node.is_editable:
+                tp = t_node.payload_copy()
+                tp["value"] = eff_title
+                self.graph.update_node(t_node.id, tp)
+            else:
+                tn = self.graph.create_node(
+                    "text",
+                    {"value": eff_title, "language": "fi", "role": "project_title"},
+                    name="Song Title",
+                    label="Song Title",
+                )
+                self.graph.bind_tag("project.title", tn.id)
+            self.graph.save_json(self.graph_path)
+
+            moved = target_dir != old_dir
+            if moved:
+                old_dir.rename(target_dir)
+                self.project_dir = target_dir
+                self.graph_path = target_dir / "studio.json"
+                self.blob_store = AudioBlobStore(self.project_dir / "audio")
+                self.runner.blob_store = self.blob_store
+                set_project_wasm_search_root(self.project_dir / "wasm")
+                set_project_wasm_fx_search_dir(self.project_dir / "wasm_fx")
+                try:
+                    wasm_eng = self.runner.get_engine("wasm_synth")
+                except KeyError:
+                    wasm_eng = None
+                if wasm_eng is not None and hasattr(wasm_eng, "search_roots"):
+                    try:
+                        wasm_eng.search_roots = list(default_wasm_search_roots())
+                    except Exception:
+                        pass
+
+            self._save_gen += 1
+            self._record_disk_signature()
+            replace_recent_project(old_dir, self.project_dir, recent_file=recent_file)
+            return {
+                "old_dir": str(old_dir),
+                "project_dir": str(self.project_dir),
+                "dir_name": self.project_dir.name,
+                "title": eff_title,
+                "moved": moved,
             }
 
     def command_export_project(

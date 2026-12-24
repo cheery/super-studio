@@ -197,5 +197,18 @@
         "reverb_mix": 0.0
       }
     }
-  ]
+  ],
+  "family": "pads",
+  "tags": [
+    "pad",
+    "stereo",
+    "lush",
+    "ambient",
+    "warm",
+    "nordic",
+    "sky",
+    "chords",
+    "cinematic"
+  ],
+  "description": "Wide key-tracked stereo triangle pad with resonant filter bloom & hall"
 }

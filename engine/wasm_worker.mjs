@@ -13,8 +13,9 @@ import fs from "node:fs";
 import readline from "node:readline";
 import { performance } from "node:perf_hooks";
 
-const MAX_MEMORY_BYTES = 32 * 1024 * 1024; // 32 MB safety cap
-const MAX_TOTAL_FRAMES = 48000 * 180;      // 3-minute safety cap per clip
+const MAX_MEMORY_BYTES = 32 * 1024 * 1024;    // 32 MB safety cap per WASM instance
+const MAX_SYNTH_FRAMES = 48000 * 600;         // 10-minute safety cap per synth clip
+const MAX_AUDIO_FX_FRAMES = 48000 * 1200;     // 20-minute safety cap for full-song mixer/send FX buses (`BUG-065`)
 const CLAMP_LIMIT = 4.0;
 
 const HOST_MATH = {
@@ -147,6 +148,8 @@ function _runAudioFxStage(stage, inStereo, inFrames, totalFrames) {
   const slotR = base + inRSlot;
   const hasStereoIn = inChannels === 2 && inRSlot >= 0 && inRSlot < slotCount;
   const stereoOut = outChannels === 2;
+  const slotChanges = Array.isArray(stage.slot_changes) ? stage.slot_changes : [];
+  let scIdx = 0;
 
   let nonFiniteCount = 0;
   let peakAbs = 0.0;
@@ -154,6 +157,13 @@ function _runAudioFxStage(stage, inStereo, inFrames, totalFrames) {
   const limitNeg = -CLAMP_LIMIT;
 
   for (let i = 0; i < totalFrames; i++) {
+    while (scIdx < slotChanges.length && slotChanges[scIdx][0] <= i) {
+      const sc = slotChanges[scIdx++];
+      const sIdx = sc[1] | 0;
+      if (sIdx >= 0 && sIdx < slotCount) {
+        writeSlot(f64, i64, base, sIdx, sc[2], slotTypes[sIdx] || "Float");
+      }
+    }
     let inL = 0.0;
     let inR = 0.0;
     if (i < inFrames) {
@@ -213,8 +223,8 @@ function executeAudioFxJob(job) {
   }
   const inFrames = inStereo.length >> 1;
   const totalFrames = inFrames + tailFrames;
-  if (totalFrames > MAX_TOTAL_FRAMES) {
-    throw new Error(`audio_fx total_frames=${totalFrames} exceeds 3-minute safety cap (${MAX_TOTAL_FRAMES})`);
+  if (totalFrames > MAX_AUDIO_FX_FRAMES) {
+    throw new Error(`audio_fx total_frames=${totalFrames} exceeds 20-minute safety cap (${MAX_AUDIO_FX_FRAMES})`);
   }
 
   const stages = Array.isArray(job.chain) && job.chain.length > 0 ? job.chain : [job];
@@ -277,8 +287,8 @@ function executeJob(job) {
   const slotTypes = Array.isArray(job.slot_types) ? job.slot_types : new Array(slotCount).fill("Float");
   const mode = String(job.mode || "monophonic");
 
-  if (totalFrames > MAX_TOTAL_FRAMES) {
-    throw new Error(`total_frames=${totalFrames} exceeds 3-minute safety cap (${MAX_TOTAL_FRAMES})`);
+  if (totalFrames > MAX_SYNTH_FRAMES) {
+    throw new Error(`total_frames=${totalFrames} exceeds 10-minute safety cap (${MAX_SYNTH_FRAMES})`);
   }
 
   const { mod, warmHit } = loadCompiledModule(wasmPath);

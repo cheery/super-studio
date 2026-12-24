@@ -123,5 +123,18 @@
         "hall": 0.25
       }
     }
-  ]
+  ],
+  "family": "delay",
+  "tags": [
+    "tape",
+    "memory",
+    "5s",
+    "loop",
+    "ambient",
+    "basinski",
+    "decay",
+    "warp",
+    "ghost"
+  ],
+  "description": "5-second decaying warped tape-memory loop dissolving into hall"
 }

@@ -111,5 +111,17 @@
       },
       "description": "Long dark dub resonance"
     }
-  ]
+  ],
+  "family": "reverb",
+  "tags": [
+    "spring",
+    "reverb",
+    "dub",
+    "surf",
+    "vintage",
+    "boing",
+    "tank",
+    "metal"
+  ],
+  "description": "Physical coiled spring reverb tank with surf drip & dub dwell"
 }

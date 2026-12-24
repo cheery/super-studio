@@ -1,0 +1,202 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_bronze_bell_v1",
+  "name": "Gestate Modal Bronze Bell & Gamelan (6-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 4.0,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "812b47ee193c0bdc5bfd8242edf5cd2d57659f99c3fd8301c1604f6bfaddee99",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 190168,
+    "slot_count": 28,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 7,
+      "id": "shimmer",
+      "label": "Shimmer",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "decay_knob",
+      "label": "Decay Knob",
+      "default": 0.62,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "strike_bright",
+      "label": "Strike Bright",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "room_mix",
+      "label": "Room Mix",
+      "default": 0.3,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "poly": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          8,
+          9,
+          10,
+          11
+        ],
+        [
+          12,
+          13,
+          14,
+          15
+        ],
+        [
+          16,
+          17,
+          18,
+          19
+        ],
+        [
+          20,
+          21,
+          22,
+          23
+        ],
+        [
+          24,
+          25,
+          26,
+          27
+        ]
+      ]
+    }
+  },
+  "presets": [
+    {
+      "id": "gamelan",
+      "label": "Gamelan",
+      "knobs": {
+        "shimmer": 0.68,
+        "decay_knob": 0.72,
+        "strike_bright": 0.66,
+        "room_mix": 0.34
+      },
+      "description": "Beating Indonesian bronze gamelan"
+    },
+    {
+      "id": "cathedral_bell",
+      "label": "Cathedral Bell",
+      "knobs": {
+        "shimmer": 0.48,
+        "decay_knob": 0.9,
+        "strike_bright": 0.42,
+        "room_mix": 0.6
+      },
+      "description": "Deep long-ringing tower bell"
+    },
+    {
+      "id": "tubular_chime",
+      "label": "Tubular Chime",
+      "knobs": {
+        "shimmer": 0.22,
+        "decay_knob": 0.58,
+        "strike_bright": 0.78,
+        "room_mix": 0.25
+      },
+      "description": "Crisp orchestral chime"
+    },
+    {
+      "id": "soft_gong",
+      "label": "Soft Gong",
+      "knobs": {
+        "shimmer": 0.85,
+        "decay_knob": 0.85,
+        "strike_bright": 0.25,
+        "room_mix": 0.45
+      },
+      "description": "Dark swirling bronze swell"
+    }
+  ],
+  "family": "bells",
+  "tags": [
+    "bell",
+    "bronze",
+    "gamelan",
+    "metal",
+    "chime",
+    "cathedral",
+    "gong",
+    "modal"
+  ],
+  "description": "Modal beating B20 bronze tubular bell, cathedral bell & gamelan"
+}

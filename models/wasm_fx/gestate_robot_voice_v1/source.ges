@@ -1,0 +1,140 @@
+# @id: gestate_robot_voice_v1
+# @name: Vintage Robot Voice (Ring-Mod + Metal Throat)
+# @category: modulation
+# @tail_sec: 0.35
+# @knob.wet: label=Wet, default=0.88, min=0.0, max=1.0, step=0.05
+# @knob.carrier: label=Carrier Hz, default=0.42, min=0.0, max=1.0, step=0.05
+# @knob.metallic: label=Metal Tube, default=0.66, min=0.0, max=1.0, step=0.05
+# @knob.crunch: label=LPC Grit, default=0.48, min=0.0, max=1.0, step=0.05
+# Classic 1970s/80s sci-fi Robot Voice processor (Dalek / Cylon / Kraftwerk / Speak & Spell).
+# Combines:
+#   1) Balanced Ring Modulator (32..240 Hz dual-phase stereo carrier),
+#   2) Dual-delay metallic robot-throat comb resonator (pitched mechanical tube ring),
+#   3) Vintage intercom tin-speaker bandpass + subtle LPC grit,
+#   4) Exact 0.000000000 silence at idle (zero additive carrier bleed!).
+
+# ── Stereo Audio Inputs ──────────────────────────────────────────────────
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+# ── Tweakable Knobs ──────────────────────────────────────────────────────
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.88 ::: mkSig (wait wetChan)
+
+carrierChan : Chan Float
+carrierChan = chan
+carrier : Sig Float
+carrier = 0.42 ::: mkSig (wait carrierChan)
+
+metallicChan : Chan Float
+metallicChan = chan
+metallic : Sig Float
+metallic = 0.66 ::: mkSig (wait metallicChan)
+
+crunchChan : Chan Float
+crunchChan = chan
+crunch : Sig Float
+crunch = 0.48 ::: mkSig (wait crunchChan)
+
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = !unit wet
+
+carAmt : Sig Float
+carAmt = !unit carrier
+
+metAmt : Sig Float
+metAmt = !unit metallic
+
+crAmt : Sig Float
+crAmt = !unit crunch
+
+# ── 1. Vintage Balanced Ring Modulator (32 Hz .. 240 Hz) ─────────────────
+# carrier=0.0 -> 32 Hz (deep growling Dalek), 0.42 -> ~75 Hz (classic vintage robot),
+# 1.0 -> 240 Hz (metallic sci-fi android!)
+carHzL : Sig Float
+carHzL = 32.0 + 208.0 * carAmt * carAmt
+
+carHzR : Sig Float
+carHzR = map (h => h * 1.015) carHzL
+
+oscL : Sig Float
+oscL = sine carHzL
+
+oscR : Sig Float
+oscR = sine carHzR
+
+# Mix 78% pure ring-mod + 22% direct intelligibility carrier so Finnish words stay crisp!
+ringL : Sig Float
+ringL = inL * (0.24 + 0.92 * oscL)
+
+ringR : Sig Float
+ringR = inR * (0.24 + 0.92 * oscR)
+
+# ── 2. Metallic Robot-Throat Comb Resonator (Stereo Fixed-Pitch Tube!) ───
+# Tuned ~8.4 ms (119 Hz) & ~10.8 ms (92 Hz) comb reflections give the classic
+# hollow aluminum voice-box ring of a 1978 robot!
+delL : Sig Float
+delL = 340.0 + 220.0 * (1.0 - carAmt)
+
+delR : Sig Float
+delR = 410.0 + 240.0 * (1.0 - carAmt)
+
+combL : Sig Float
+combL = slide 1024 (old x => softClip (x + 0.64 * old)) delL ringL
+
+combR : Sig Float
+combR = slide 1024 (old x => softClip (x + 0.64 * old)) delR ringR
+
+tubeL : Sig Float
+tubeL = (1.0 - 0.55 * metAmt) * ringL + (0.68 * metAmt) * combL
+
+tubeR : Sig Float
+tubeR = (1.0 - 0.55 * metAmt) * ringR + (0.68 * metAmt) * combR
+
+# ── 3. Vintage Tin-Speaker / Speak-&-Spell LPC Grit ──────────────────────
+# Gentle odd-harmonic drive + robotic intercom speaker band (260 Hz .. 4.6 kHz)
+gritDrive : Sig Float
+gritDrive = 1.0 + 2.8 * crAmt
+
+gritNorm : Sig Float
+gritNorm = map (c => 1.0 / (0.65 + 0.65 * c)) crAmt
+
+gritL : Sig Float
+gritL = !softClip (gritDrive * tubeL) * gritNorm
+
+gritR : Sig Float
+gritR = !softClip (gritDrive * tubeR) * gritNorm
+
+# Crisp vintage robot chest-speaker EQ (keeps consonants & Finnish vowels super clear!)
+spkL : Sig Float
+spkL = dcBlock (lowpassSvf (3400.0 + 2800.0 * (1.0 - crAmt)) 0.28 (highpassSvf 210.0 0.20 gritL))
+
+spkR : Sig Float
+spkR = dcBlock (lowpassSvf (3400.0 + 2800.0 * (1.0 - crAmt)) 0.28 (highpassSvf 210.0 0.20 gritR))
+
+wetL : Sig Float
+wetL = 1.15 * spkL
+
+wetR : Sig Float
+wetR = 1.15 * spkR
+
+outL : Sig Float
+outL = brickwall 0.92 ((1.0 - wMix) * inL + wMix * wetL)
+
+outR : Sig Float
+outR = brickwall 0.92 ((1.0 - wMix) * inR + wMix * wetR)
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

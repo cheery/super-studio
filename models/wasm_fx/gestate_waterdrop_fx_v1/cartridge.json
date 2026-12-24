@@ -1,0 +1,138 @@
+{
+  "format": "super-studio-wasm-fx/v1",
+  "id": "gestate_waterdrop_fx_v1",
+  "name": "Vesipisara (Waterdrop FX)",
+  "category": "modulation",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_tail_sec": 2.8,
+  "wasm": {
+    "file": "fx.wasm",
+    "sha256": "d8a4f170c9bc77c1a153fabc474242332b41dba60d0c7f8d27309d005f5e9d02",
+    "abi": "gestate-fx-block-v1",
+    "sample_rate": 48000,
+    "in_channels": 2,
+    "out_channels": 2,
+    "in_l_slot": 1,
+    "in_r_slot": 4,
+    "state_bytes": 801336,
+    "slot_count": 6,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "fmax",
+      "sin"
+    ]
+  },
+  "knobs": [
+    {
+      "slot": 0,
+      "id": "wet",
+      "label": "Wet",
+      "default": 0.52,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "density",
+      "label": "Drips",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 3,
+      "id": "bloop",
+      "label": "Bloop",
+      "default": 0.76,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "cave",
+      "label": "Cave",
+      "default": 0.52,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "presets": [
+    {
+      "id": "cavern_condensation",
+      "label": "Luolakondensaatio (Cavern Dew)",
+      "description": "Gentle misty water droplets condensing out of sustained violins, pads or vocals",
+      "knobs": {
+        "wet": 0.48,
+        "density": 0.42,
+        "bloop": 0.76,
+        "cave": 0.56
+      }
+    },
+    {
+      "id": "drip_cave_send",
+      "label": "Tippuva luola (100% Wet Send)",
+      "description": "Pure 100% wet liquid cavern send \u2014 turns any input into singing stereo water drops",
+      "knobs": {
+        "wet": 1.0,
+        "density": 0.52,
+        "bloop": 0.84,
+        "cave": 0.62
+      }
+    },
+    {
+      "id": "rainstorm_shimmer",
+      "label": "Sadery\u00f6ppy (Rain Shower)",
+      "description": "Dense rapid sparkling stereo droplets dancing across high-Q ripples",
+      "knobs": {
+        "wet": 0.62,
+        "density": 0.88,
+        "bloop": 0.68,
+        "cave": 0.44
+      }
+    },
+    {
+      "id": "sparse_icicle_drips",
+      "label": "Harvat j\u00e4\u00e4pisarat (Sparse Drips)",
+      "description": "Slow, spacious echoing drops with deep subterranean stone tail",
+      "knobs": {
+        "wet": 0.55,
+        "density": 0.18,
+        "bloop": 0.9,
+        "cave": 0.82
+      }
+    }
+  ],
+  "family": "experimental",
+  "tags": [
+    "water",
+    "cave",
+    "drip",
+    "ripple",
+    "liquid",
+    "ambient",
+    "echo"
+  ],
+  "description": "Cavernous water-droplet resonant echo & liquid pitch shimmer"
+}

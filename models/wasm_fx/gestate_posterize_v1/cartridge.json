@@ -1,0 +1,136 @@
+{
+  "format": "super-studio-wasm-fx/v1",
+  "id": "gestate_posterize_v1",
+  "name": "Posterisaatio (Audio Posterizer)",
+  "category": "saturation",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_tail_sec": 0.15,
+  "wasm": {
+    "file": "fx.wasm",
+    "sha256": "909d5bf3b4ae2bd0e76686bebb21402f9003f276be124b7b6a4741915e6ba5ad",
+    "abi": "gestate-fx-block-v1",
+    "sample_rate": 48000,
+    "in_channels": 2,
+    "out_channels": 2,
+    "in_l_slot": 1,
+    "in_r_slot": 5,
+    "state_bytes": 3744,
+    "slot_count": 6,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "sin"
+    ]
+  },
+  "knobs": [
+    {
+      "slot": 0,
+      "id": "wet",
+      "label": "Wet",
+      "default": 0.85,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "depth",
+      "label": "Posterize",
+      "default": 0.62,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "edge",
+      "label": "Edge",
+      "default": 0.78,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 3,
+      "id": "drive",
+      "label": "Drive",
+      "default": 0.35,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "presets": [
+    {
+      "id": "silkscreen_8",
+      "label": "Silkkipaino (Silkscreen 8-Band)",
+      "description": "Bold 7-8 level graphic amplitude bands with crisp stair edges and wide stereo shimmer",
+      "knobs": {
+        "wet": 0.85,
+        "depth": 0.56,
+        "edge": 0.82,
+        "drive": 0.35
+      }
+    },
+    {
+      "id": "soft_contour",
+      "label": "Pehme\u00e4 korkeusk\u00e4yr\u00e4 (Soft Terrace)",
+      "description": "Warm rounded contour-line plateaus \u2014 graphic harmonic sheen without harsh buzz",
+      "knobs": {
+        "wet": 0.78,
+        "depth": 0.64,
+        "edge": 0.12,
+        "drive": 0.45
+      }
+    },
+    {
+      "id": "three_tone_cut",
+      "label": "3-taso Siluetti (Bold 3-Tone)",
+      "description": "Extreme 2-3 level woodcut silhouette quantization with dramatic fuzz gate",
+      "knobs": {
+        "wet": 0.92,
+        "depth": 0.94,
+        "edge": 0.96,
+        "drive": 0.55
+      }
+    },
+    {
+      "id": "subtle_steps",
+      "label": "Hienojakoinen (Fine Poster)",
+      "description": "Delicate 16-level graphic texture blended gently over strings, keys or vocals",
+      "knobs": {
+        "wet": 0.55,
+        "depth": 0.28,
+        "edge": 0.65,
+        "drive": 0.2
+      }
+    }
+  ],
+  "family": "saturation",
+  "tags": [
+    "posterize",
+    "quantize",
+    "lofi",
+    "digital",
+    "stepped",
+    "glitch",
+    "experimental"
+  ],
+  "description": "Wave-amplitude posterizer & stepped digital quantize grit"
+}

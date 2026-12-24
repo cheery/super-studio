@@ -1441,7 +1441,7 @@ class GessoLabMixin:
             hw = (iw - 6.0) / 2.0
             sc.text(ix, iy + 96.0, "Step", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
             sc.text(ix + hw + 6.0, iy + 96.0, "Bars", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
-            nb.dropdown("lab_euc_step", "", [("0.25", "1/16"), ("0.5", "1/8"), ("1", "1/4")], value=self._lab_euc_step, rect=(ix, iy + 110.0, hw, 26.0))
+            nb.dropdown("lab_euc_step", "", [("0.125", "1/32"), ("0.25", "1/16"), ("0.5", "1/8"), ("1", "1/4")], value=self._lab_euc_step, rect=(ix, iy + 110.0, hw, 26.0))
             euc_bar_opts = [(str(b), f"{b} bar" if b == 1 else f"{b} bars") for b in (1, 2, 3, 4, 5, 6, 7, 8)]
             if self._lab_euc_bars and not any(k == self._lab_euc_bars for k, _ in euc_bar_opts):
                 euc_bar_opts.append((self._lab_euc_bars, f"{self._lab_euc_bars} bars"))

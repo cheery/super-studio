@@ -34,12 +34,13 @@ from core import (
     retrograde_phrase,
     scale_time_phrase,
     slice_phrase,
+    compute_track_bar_grid,
     track_total_beats_from_grid,
     voicing_shape_phrase,
 )
 
 from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
-from .mixer_dsp import apply_gain_and_pan, evaluate_automation_samples, process_fx_chain
+from .mixer_dsp import apply_gain_and_pan, collect_fx_knob_curves, evaluate_automation_samples, process_fx_chain
 from .protocol import AudioEngine, GuideSynthEngine, RenderRequest
 from .store import AudioBlobStore
 from .voice_designer import VoiceDesignSpec, synthesize_voice_sample
@@ -114,6 +115,7 @@ __all__ = [
     "arpeggiate_phrase",
     "arrange_phrases",
     "beats_per_bar",
+    "collect_fx_knob_curves",
     "concat_phrases",
     "dataclass",
     "detect_key",
@@ -133,6 +135,7 @@ __all__ = [
     "scale_time_phrase",
     "slice_phrase",
     "synthesize_voice_sample",
+    "compute_track_bar_grid",
     "track_total_beats_from_grid",
     "voicing_shape_phrase",
 ]

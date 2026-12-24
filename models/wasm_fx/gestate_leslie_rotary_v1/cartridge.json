@@ -1,0 +1,148 @@
+{
+  "format": "super-studio-wasm-fx/v1",
+  "id": "gestate_leslie_rotary_v1",
+  "name": "Leslie Rotary",
+  "category": "modulation",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_tail_sec": 0.35,
+  "wasm": {
+    "file": "fx.wasm",
+    "sha256": "41ef297860509679ba9243b31f740be0c8c116e04a767a29c16c9edd0df918eb",
+    "abi": "gestate-fx-block-v1",
+    "sample_rate": 48000,
+    "in_channels": 2,
+    "out_channels": 2,
+    "in_l_slot": 1,
+    "in_r_slot": 5,
+    "state_bytes": 20464,
+    "slot_count": 6,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "sin"
+    ]
+  },
+  "knobs": [
+    {
+      "slot": 3,
+      "id": "speed",
+      "label": "Speed",
+      "default": 0.72,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "drive",
+      "label": "Tube",
+      "default": 0.3,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "spread",
+      "label": "Stereo",
+      "default": 0.72,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "wet",
+      "label": "Wet",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "presets": [
+    {
+      "id": "chorale_warm",
+      "label": "Chorale (Slow)",
+      "description": "Classic slow rotating Leslie 122 shimmer for Hammond, Rhodes & pads",
+      "knobs": {
+        "speed": 0.22,
+        "drive": 0.25,
+        "spread": 0.72,
+        "wet": 1.0
+      }
+    },
+    {
+      "id": "tremolo_classic",
+      "label": "Tremolo (Fast)",
+      "description": "Iconic fast dual-rotor Leslie spin with warm 6550 tube bloom",
+      "knobs": {
+        "speed": 0.75,
+        "drive": 0.35,
+        "spread": 0.78,
+        "wet": 1.0
+      }
+    },
+    {
+      "id": "rock_overdrive",
+      "label": "Rock Overdrive",
+      "description": "Snarling Jon Lord / Leslie 147 tube crunch and wide spinning horn",
+      "knobs": {
+        "speed": 0.78,
+        "drive": 0.82,
+        "spread": 0.75,
+        "wet": 1.0
+      }
+    },
+    {
+      "id": "guitar_swirl",
+      "label": "Guitar Swirl",
+      "description": "Psychedelic / blues rotary speaker blend for electric guitar",
+      "knobs": {
+        "speed": 0.62,
+        "drive": 0.45,
+        "spread": 0.85,
+        "wet": 0.82
+      }
+    },
+    {
+      "id": "brake_cab",
+      "label": "Brake (Wood Cab)",
+      "description": "Stopped rotors through warm tube preamp & wooden Leslie cabinet",
+      "knobs": {
+        "speed": 0.0,
+        "drive": 0.4,
+        "spread": 0.45,
+        "wet": 1.0
+      }
+    }
+  ],
+  "family": "modulation",
+  "tags": [
+    "leslie",
+    "rotary",
+    "organ",
+    "doppler",
+    "vintage",
+    "swirl",
+    "stereo"
+  ],
+  "description": "Dual-horn Doppler Leslie rotary speaker cabinet modulation"
+}

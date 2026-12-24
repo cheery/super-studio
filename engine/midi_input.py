@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable, Sequence
 
 from core.kinds import beats_per_bar
+from core.midi_cc import simplify_cc_points
 
 # Verified x86_64/arm64 Linux ALSA Sequencer constants (`/usr/include/alsa/seq*.h`)
 _SND_SEQ_OPEN_INPUT = 2
@@ -29,6 +30,8 @@ _SND_SEQ_PORT_TYPE_APPLICATION = 1 << 20
 _SND_SEQ_EVENT_NOTEON = 6
 _SND_SEQ_EVENT_NOTEOFF = 7
 _SND_SEQ_EVENT_CONTROLLER = 10
+_SND_SEQ_EVENT_CHANPRESS = 12
+_SND_SEQ_EVENT_PITCHBEND = 13
 _POLLIN = 0x0001
 
 
@@ -50,7 +53,7 @@ class MidiPortInfo:
 class MidiEvent:
     """Normalized live MIDI input event."""
 
-    kind: str  # "note_on" | "note_off" | "cc"
+    kind: str  # "note_on" | "note_off" | "cc" | "pitch_bend" | "aftertouch"
     pitch: int = 0
     velocity: int = 0
     channel: int = 0
@@ -249,6 +252,18 @@ class AlsaSeqMidiBackend:
                 param = int.from_bytes(raw[20:24], "little", signed=False)
                 val = int.from_bytes(raw[24:28], "little", signed=True)
                 events.append(MidiEvent(kind="cc", channel=ch, cc=param, value=max(0, min(127, val)), timestamp_sec=now))
+            elif ev_type == _SND_SEQ_EVENT_PITCHBEND:
+                ch = int(raw[16])
+                val = int.from_bytes(raw[24:28], "little", signed=True)
+                events.append(
+                    MidiEvent(kind="pitch_bend", channel=ch, cc=-1, value=max(-8192, min(8191, val)), timestamp_sec=now)
+                )
+            elif ev_type == _SND_SEQ_EVENT_CHANPRESS:
+                ch = int(raw[16])
+                val = int.from_bytes(raw[24:28], "little", signed=True)
+                events.append(
+                    MidiEvent(kind="aftertouch", channel=ch, cc=-2, value=max(0, min(127, val)), timestamp_sec=now)
+                )
             if int(lib.snd_seq_event_input_pending(self._seq, 0)) <= 0:
                 break
         return events
@@ -436,8 +451,76 @@ class MidiRecordingSession:
         return merged, new_bars, n_rec
 
 
+@dataclass
+class MidiCCRecordingSession:
+    """Captures hardware MIDI CC / Pitch Bend sweeps for simplified canonical `curve` automation (`SPEC-054`)."""
+
+    track_id: str
+    # key = (channel_key, target_param) -> dict with metadata + raw `(beat, value)` list
+    streams: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+
+    def record_sample(
+        self,
+        *,
+        channel_key: str,
+        target_param: str,
+        unit: str,
+        beat: float,
+        value: float,
+        min_val: float,
+        max_val: float,
+        label: str = "",
+    ) -> None:
+        key = (str(channel_key).strip().lower() or "master", str(target_param).strip())
+        entry = self.streams.get(key)
+        if entry is None:
+            entry = {
+                "channel": key[0],
+                "param": key[1],
+                "unit": str(unit or ""),
+                "min_val": float(min_val),
+                "max_val": float(max_val),
+                "label": str(label or f"{key[0]} {key[1]}"),
+                "samples": [],
+            }
+            self.streams[key] = entry
+        entry["samples"].append((max(0.0, float(beat)), float(value)))
+
+    @property
+    def sample_count(self) -> int:
+        return sum(len(v["samples"]) for v in self.streams.values())
+
+    def finish(self) -> list[dict[str, Any]]:
+        """Simplify each recorded CC stream into canonical `{channel, param, unit, start_beat, duration_beats, points, label}`."""
+        results: list[dict[str, Any]] = []
+        for entry in self.streams.values():
+            samples = entry["samples"]
+            if not samples:
+                continue
+            sb, dur, pts = simplify_cc_points(
+                samples,
+                min_val=float(entry["min_val"]),
+                max_val=float(entry["max_val"]),
+            )
+            if not pts:
+                continue
+            results.append(
+                {
+                    "channel": entry["channel"],
+                    "param": entry["param"],
+                    "unit": entry["unit"],
+                    "label": entry["label"],
+                    "start_beat": sb,
+                    "duration_beats": dur,
+                    "points": pts,
+                    "raw_count": len(samples),
+                }
+            )
+        return results
+
+
 class LiveMidiController:
-    """Thread-safe MIDI port manager & event dispatcher for Super Studio (`SPEC-049`)."""
+    """Thread-safe MIDI port manager & event dispatcher for Super Studio (`SPEC-049` / `SPEC-054`)."""
 
     def __init__(
         self,
@@ -454,6 +537,8 @@ class LiveMidiController:
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._held_pitches: set[int] = set()
+        self._last_cc_event: MidiEvent | None = None
+        self._pitch_bend_raw: int = 0
         self._closed = False
 
     @property
@@ -465,6 +550,16 @@ class LiveMidiController:
     def held_pitches(self) -> tuple[int, ...]:
         with self._lock:
             return tuple(sorted(self._held_pitches))
+
+    @property
+    def last_cc_event(self) -> MidiEvent | None:
+        with self._lock:
+            return self._last_cc_event
+
+    @property
+    def pitch_bend_raw(self) -> int:
+        with self._lock:
+            return int(self._pitch_bend_raw)
 
     def set_callback(self, cb: Callable[[MidiEvent], None] | None) -> None:
         with self._lock:
@@ -532,6 +627,10 @@ class LiveMidiController:
                 self._held_pitches.add(int(ev.pitch))
             elif ev.kind == "note_off" or (ev.kind == "note_on" and ev.velocity == 0):
                 self._held_pitches.discard(int(ev.pitch))
+            elif ev.kind in ("cc", "pitch_bend", "aftertouch"):
+                self._last_cc_event = ev
+                if ev.kind == "pitch_bend":
+                    self._pitch_bend_raw = max(-8192, min(8191, int(ev.value)))
             cb = self._on_event
         if cb is not None:
             try:

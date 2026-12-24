@@ -470,11 +470,68 @@ def estimate_fx_added_tail_sec(modules: Sequence[Mapping[str, Any]]) -> float:
                 try:
                     from .wasm_fx import resolve_fx_cartridge
 
-                    cart = resolve_fx_cartridge(cid)
-                    extra = max(extra, min(5.0, float(cart.default_tail_sec)))
+                    cart = resolve_fx_cartridge(
+                        cid,
+                        expected_sha256=str(mod.get("wasm_sha256") or "").strip() or None,
+                    )
+                    extra = max(extra, min(24.0, float(cart.default_tail_sec)))
                 except Exception:
                     pass
     return round(extra, 4)
+
+
+def collect_fx_knob_curves(
+    auto_by_target: Mapping[tuple[str, str], Sequence[tuple[float, float, Sequence[Mapping[str, Any]]]]],
+    *,
+    fx_chain_id: str,
+    channel_key: str,
+    modules: Sequence[Mapping[str, Any]],
+    num_samples: int,
+    sample_rate: int,
+    bpm: float,
+    lead_in_sec: float = 0.0,
+    tempo_map: Any | None = None,
+) -> dict[int, dict[str, np.ndarray]]:
+    """Collect per-sample automated WASM FX knob curves (`SPEC-055` / `WRK-062`) matching `modules`.
+
+    Matches `track.automations` targeting either:
+      - `("fx:<fx_chain_id>", "<mod_idx>:knob.<knob_id>")` (written by MIDI CC-Learn recording), or
+      - `("<channel_key>", "<mod_idx>:knob.<knob_id>")` / `("<channel_key>", "fx.<mod_idx>.knob.<knob_id>")`.
+    """
+    if not auto_by_target or not modules or num_samples <= 0:
+        return {}
+    ch_low = str(channel_key or "").strip().lower()
+    fx_ch = f"fx:{str(fx_chain_id or '').strip().lower()}" if fx_chain_id else ""
+    out: dict[int, dict[str, np.ndarray]] = {}
+    for mi, mod in enumerate(modules):
+        if not mod.get("enabled", True) or str(mod.get("type", "")).lower() != "wasm_fx":
+            continue
+        base_knobs = mod.get("knobs") if isinstance(mod.get("knobs"), Mapping) else {}
+        prefixes = (f"{mi}:knob.", f"fx.{mi}.knob.")
+        for (a_ch, a_pr), segs in auto_by_target.items():
+            if not segs:
+                continue
+            if a_ch not in (ch_low, fx_ch):
+                continue
+            kid = ""
+            for pfx in prefixes:
+                if a_pr.startswith(pfx):
+                    kid = a_pr[len(pfx) :].strip()
+                    break
+            if not kid:
+                continue
+            default_v = float(base_knobs.get(kid, 0.5))
+            curve = evaluate_automation_samples(
+                segs,
+                num_samples=num_samples,
+                sample_rate=sample_rate,
+                bpm=bpm,
+                lead_in_sec=lead_in_sec,
+                default_value=default_v,
+                tempo_map=tempo_map,
+            )
+            out.setdefault(mi, {})[kid] = curve
+    return out
 
 
 def process_fx_chain(
@@ -484,6 +541,7 @@ def process_fx_chain(
     *,
     extend_tail: bool = True,
     sidechain_buffers: Mapping[str, np.ndarray] | None = None,
+    fx_knob_curves: Mapping[int, Mapping[str, np.ndarray]] | None = None,
 ) -> tuple[np.ndarray, float]:
     """Process stereo `audio` through an ordered list of FX modules.
 
@@ -501,7 +559,7 @@ def process_fx_chain(
     sc_map = sidechain_buffers or {}
     # Fuse consecutive linear biquad modules (`hpf`, `eq3`) into one single pass for maximum throughput!
     pending_biquads: list[tuple[float, float, float, float, float]] = []
-    pending_wasm: list[tuple[str, Mapping[str, Any] | None]] = []
+    pending_wasm: list[tuple[Any, ...]] = []
 
     def _flush_biquads() -> None:
         nonlocal arr
@@ -523,7 +581,7 @@ def process_fx_chain(
             arr = out_f32.astype(np.float64)
             pending_wasm.clear()
 
-    for mod in modules:
+    for mod_idx, mod in enumerate(modules):
         if not mod.get("enabled", True):
             continue
         mtype = str(mod.get("type", "")).lower()
@@ -532,7 +590,9 @@ def process_fx_chain(
             cid = str(mod.get("cartridge_id") or "").strip()
             if cid:
                 knobs = mod.get("knobs") if isinstance(mod.get("knobs"), Mapping) else {}
-                pending_wasm.append((cid, knobs))
+                want_sha = str(mod.get("wasm_sha256") or "").strip() or None
+                kcurves = fx_knob_curves.get(mod_idx) if fx_knob_curves else None
+                pending_wasm.append((cid, knobs, want_sha, kcurves))
             continue
         _flush_wasm()
         if mtype == "hpf":
@@ -606,6 +666,7 @@ def evaluate_automation_samples(
     bpm: float,
     lead_in_sec: float,
     default_value: float,
+    tempo_map: Any | None = None,
 ) -> np.ndarray:
     """Evaluate ordered `(start_beat, duration_beats, points)` automation curves per sample.
 
@@ -614,8 +675,25 @@ def evaluate_automation_samples(
     out = np.full(num_samples, float(default_value), dtype=np.float64)
     if not segments or num_samples <= 0:
         return out
-    beats_per_sec = float(bpm) / 60.0
-    beats = (np.arange(num_samples, dtype=np.float64) / float(sample_rate) - float(lead_in_sec)) * beats_per_sec
+    times = np.arange(num_samples, dtype=np.float64) / float(sample_rate) - float(lead_in_sec)
+    if tempo_map is not None and not getattr(tempo_map, "is_constant", True):
+        beats = np.empty_like(times)
+        neg = times < 0.0
+        if np.any(neg):
+            beats[neg] = times[neg] * (float(tempo_map.segments[0].start_bpm) / 60.0)
+        for seg in tempo_map.segments:
+            m = (times >= seg.start_sec) & (times < seg.end_sec)
+            if not np.any(m):
+                continue
+            dt = times[m] - seg.start_sec
+            span_b = seg.end_beat - seg.start_beat
+            if not math.isfinite(span_b) or span_b <= 1e-9 or abs(seg.end_bpm - seg.start_bpm) <= 1e-6:
+                beats[m] = seg.start_beat + dt * (seg.start_bpm / 60.0)
+            else:
+                slope = (seg.end_bpm - seg.start_bpm) / span_b
+                beats[m] = seg.start_beat + (seg.start_bpm * np.exp(dt * slope / 60.0) - seg.start_bpm) / slope
+    else:
+        beats = times * (float(bpm) / 60.0)
 
     last_end_beat: float | None = None
     last_end_val: float | None = None

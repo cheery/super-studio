@@ -97,6 +97,7 @@ from .procedural import (
     arrange_phrases,
     bjorklund_pattern,
     chord_presets_for_key,
+    compute_clip_repeat_counts,
     compute_phrase_mask_spans,
     concat_phrases,
     count_progression_bars,
@@ -126,6 +127,8 @@ from .procedural import (
     scale_time_phrase,
     shift_track_payload_bars,
     slice_phrase,
+    split_track_clip_payload,
+    thin_phrase_notes,
     voicing_shape_phrase,
 )
 from .shells import (
@@ -222,6 +225,7 @@ __all__ = [
     "canonical_time_sig",
     "check_bowed_string_chord",
     "chord_presets_for_key",
+    "compute_clip_repeat_counts",
     "compute_content_hash",
     "compute_invocation_hash",
     "compute_recipe_hash",
@@ -263,7 +267,9 @@ __all__ = [
     "shift_track_payload_bars",
     "slice_phrase",
     "slide_pitch_offset_st",
+    "split_track_clip_payload",
     "steps_per_bar",
+    "thin_phrase_notes",
     "toggle_note_shell",
     "track_total_beats_from_grid",
 ]

@@ -318,3 +318,24 @@ def test_bug027_derived_nodes_have_delete_in_context_menu(tmp_path: Path) -> Non
             assert del_idx_d is not None
             _click_widget(ui, studio, f"ctx_item_{del_idx_d}")
             assert dd_id not in studio.controller.graph
+
+
+def test_arp_1_32_rate_supported(tmp_path: Path) -> None:
+    """Verify 1/32 (0.125 beat) arpeggiator rate works end-to-end in core and Composer UI."""
+    from core.procedural import arpeggiate_phrase
+
+    src = {
+        "length_bars": "1",
+        "notes": [
+            {"start_beat": "0", "dur_beats": "4", "pitch": 46, "velocity": 96},
+        ],
+    }
+    arp32 = arpeggiate_phrase(src, pattern="updown", rate_beats=0.125, octaves=2)
+    assert len(arp32["notes"]) == 32
+    assert float(arp32["notes"][1]["start_beat"]) == pytest.approx(0.125)
+
+    # Confirm Gesso Composer UI exposes 1/32 in compose_arp_rate dropdown
+    import inspect
+    import ui.gesso.chrome as chrome_mod
+    chrome_src = inspect.getsource(chrome_mod)
+    assert '("0.125", "1/32")' in chrome_src

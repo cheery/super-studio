@@ -1,0 +1,209 @@
+# @id: gestate_erhu_v1
+# @name: Gestate Chinese Erhu (Physical Bowed Waveguide)
+# @style: bowed_strings
+# @tail_sec: 1.9
+# True physical bowed-string waveguide model of the Chinese 2-string Erhu (二胡).
+# Combines:
+#   1) Bow-position Helmholtz comb geometry (`tap` at β ≈ 0.11..0.19 of string length),
+#   2) Rosin-excited fractional-delay steel-string waveguide (`slide 1024`),
+#   3) Subtle sympathetic D4/A4 twin-string resonance inside the bow hair,
+#   4) Hollow rosewood hexagonal soundbox micro-reflections (`allpass`) + python-skin
+#      membrane modes (zero brass-horn buzz!),
+#   5) Lush fretless portamento slides & expressive Chinese rouxian (揉弦) vibrato.
+
+# ── Named Gesture Control Slots (distinct Chan Float prevents CSE merge) ─
+gHzChan : Chan Float
+gHzChan = chan
+gHz : Sig Float
+gHz = 440.0 ::: mkSig (wait gHzChan)
+
+gAmpChan : Chan Float
+gAmpChan = chan
+gAmp : Sig Float
+gAmp = 0.0 ::: mkSig (wait gAmpChan)
+
+gBrightChan : Chan Float
+gBrightChan = chan
+gBright : Sig Float
+gBright = 0.50 ::: mkSig (wait gBrightChan)
+
+gNoiseChan : Chan Float
+gNoiseChan = chan
+gNoise : Sig Float
+gNoise = 0.16 ::: mkSig (wait gNoiseChan)
+
+gOnsetChan : Chan Float
+gOnsetChan = chan
+gOnset : Sig Float
+gOnset = 0.0 ::: mkSig (wait gOnsetChan)
+
+gVoicingChan : Chan Float
+gVoicingChan = chan
+gVoicing : Sig Float
+gVoicing = 0.0 ::: mkSig (wait gVoicingChan)
+
+gBowPosChan : Chan Float
+gBowPosChan = chan
+gBowPos : Sig Float
+gBowPos = 0.5 ::: mkSig (wait gBowPosChan)
+
+# ── User Knobs ───────────────────────────────────────────────────────────
+skinToneChan : Chan Float
+skinToneChan = chan
+skinTone : Sig Float
+skinTone = 0.55 ::: mkSig (wait skinToneChan)
+
+vibratoChan : Chan Float
+vibratoChan = chan
+vibrato : Sig Float
+vibrato = 0.64 ::: mkSig (wait vibratoChan)
+
+silkBiteChan : Chan Float
+silkBiteChan = chan
+silkBite : Sig Float
+silkBite = 0.56 ::: mkSig (wait silkBiteChan)
+
+hallMixChan : Chan Float
+hallMixChan = chan
+hallMix : Sig Float
+hallMix = 0.34 ::: mkSig (wait hallMixChan)
+
+# ── Control Shaping & Expressive Fretless Erhu Slides ────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+safeHz : Float -> Float
+safeHz h = clamp 180.0 3400.0 h
+
+# Deep, liquid fretless Chinese Erhu portamento glide (~280 ms!)
+baseHz : Sig Float
+baseHz = slew 0.00058 (!safeHz gHz)
+
+# Smooth horsehair bow-draw envelope + subtle organic bow-hand micro-pressure life
+rawBow : Sig Float
+rawBow = slew 0.0014 (!unit gAmp * (0.16 + 0.84 * !unit gVoicing))
+
+bowHandLife : Sig Float
+bowHandLife = 0.91 + 0.09 * sine 6.9 * sine 1.73
+
+bow : Sig Float
+bow = rawBow * bowHandLife
+
+# Delayed vocal rouxian (揉弦) vibrato bloom (~260 ms into sustained notes)
+vibBloom : Sig Float
+vibBloom = lowpassOnePole 2.3 rawBow
+
+bright : Sig Float
+bright = slew 0.005 (!unit gBright)
+
+rosin : Sig Float
+rosin = !unit gNoise
+
+artic : Sig Float
+artic = !unit gOnset
+
+skin : Sig Float
+skin = !unit skinTone
+
+vibAmt : Sig Float
+vibAmt = !unit vibrato
+
+silk : Sig Float
+silk = !unit silkBite
+
+bowPos : Sig Float
+bowPos = !unit gBowPos
+
+# Expressive singing Chinese rouxian vibrato (~5.65 Hz with subtle organic drift)
+vibRate : Sig Float
+vibRate = 5.45 + 0.42 * sine 0.27
+
+vibDepth : Sig Float
+vibDepth = (0.003 + 0.021 * vibAmt) * vibBloom
+
+fHz : Sig Float
+fHz = map (h => clamp 160.0 3800.0 h) (baseHz * (1.0 + vibDepth * sine vibRate))
+
+# Exact fractional string period in samples (`sampleRate / fHz`, clamped safely inside 1024-sample waveguide)
+strPeriod : Sig Float
+strPeriod = map (h => clamp 12.0 320.0 (sampleRate / h)) fHz
+
+# ── 1. Physical Bow-Position Comb Geometry (Helmholtz Bow Point β ≈ 0.12..0.19) ──
+# Real horsehair excites the steel string ~1/8th from the snakeskin bridge:
+# subtracting `tap` at β * period carves the exact acoustic bow-point notches!
+# This is the #1 physical cue that separates a real bowed string from a brass horn!
+bowBetaPos : Sig Float
+bowBetaPos = map (p => clamp 2.0 80.0 p) (strPeriod * (0.115 + 0.075 * bowPos))
+
+# Soft Helmholtz bow-stick wave (pre-filtered so harmonics decay like a real bowed string!)
+slipCut : Sig Float
+slipCut = map (h => clamp 900.0 8200.0 h) (fHz * (3.2 + 2.8 * bright + 1.6 * silk))
+
+rawSlip : Sig Float
+rawSlip = lowpassSvf slipCut 0.28 (saw fHz)
+
+helmholtz : Sig Float
+helmholtz = rawSlip - 0.88 * tap 256 bowBetaPos rawSlip
+
+# ── 2. Rosin-Excited Physical Bowed Steel-String Waveguide (`slide 1024`) ──
+# Real horsehair friction noise is injected INTO the tuned string waveguide so the
+# string's own standing wave pitches & colors the bow friction organically!
+rosinNoise : Sig Float
+rosinNoise = (0.28 + 0.55 * rosin + 0.45 * artic + 0.35 * silk)
+           * bandpassSvf (map (h => clamp 800.0 7500.0 h) (fHz * 2.4 + 1400.0)) 0.48 (white 23)
+
+bowExc : Sig Float
+bowExc = (0.58 * helmholtz + 0.42 * rosinNoise) * bow
+
+# Waveguide string loop with gentle bridge damping & stick-slip nonlinearity
+wgLoop : Sig Float
+wgLoop = slide 1024 (old x => softClip (x + 0.855 * old)) strPeriod bowExc
+
+# Warm string bridge radiation (smooth HF roll-off on the physical string wave)
+strWave : Sig Float
+strWave = dcBlock (lowpassSvf (map (h => clamp 1400.0 8800.0 h) (fHz * 4.5 + 2200.0)) 0.22 wgLoop)
+
+# Subtle direct bow-hair whisper at contact point (delicate high rosin air!)
+hairAir : Sig Float
+hairAir = (0.045 + 0.095 * rosin + 0.11 * artic + 0.08 * silk)
+        * bandpassSvf 4800.0 0.34 (white 41) * bow
+
+# ── 3. Hollow Hexagonal Rosewood Tube + Python-Skin Membrane (`蟒皮`) ────
+# Real Erhu hexagonal wood cylinder internal micro-reflections (1.7 ms, 2.9 ms, 4.3 ms)
+# — immediately cues "hollow wooden instrument box", NEVER "electronic synth or brass horn"!
+boxRefl : Sig Float
+boxRefl = allpass 0.0043 0.46 (allpass 0.0029 0.52 (allpass 0.0017 0.50 (highpassSvf 235.0 0.14 strWave)))
+
+# Coupled python-skin drum-head & rosewood air modes (wide natural acoustic Qs!)
+mWood : Sig Float
+mWood = bandpassSvf (460.0 + 130.0 * (1.0 - skin)) 0.44 boxRefl
+
+mSkin1 : Sig Float
+mSkin1 = bandpassSvf (1020.0 + 260.0 * skin + 50.0 * bowPos) 0.36 boxRefl
+
+mSkin2 : Sig Float
+mSkin2 = bandpassSvf (2220.0 + 520.0 * skin + 140.0 * bright) 0.34 boxRefl
+
+mAir : Sig Float
+mAir = bandpassSvf (3650.0 + 750.0 * silk) 0.42 boxRefl
+
+erhuBody : Sig Float
+erhuBody = 0.26 * boxRefl
+         + (0.52 + 0.24 * (1.0 - skin)) * mWood
+         + (0.64 + 0.32 * skin) * mSkin1
+         + (0.52 + 0.34 * silk) * mSkin2
+         + (0.28 + 0.26 * silk) * mAir
+         + hairAir
+
+# Clean linear studio presence (no harsh waveshaper clipping!)
+core : Sig Float
+core = dcBlock (lowpassSvf 8200.0 0.16 erhuBody)
+
+dry : Sig Float
+dry = compress (Comp 0.52 1.8 0.014 0.18) (3.4 * core)
+
+wet : Sig Float
+wet = !unit hallMix
+
+sound : Sig Float
+sound = brickwall 0.88 ((1.0 - 0.26 * wet) * dry + (0.90 * wet) * reverb 1.85 0.30 dry)

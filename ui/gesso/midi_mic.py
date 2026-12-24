@@ -1,8 +1,25 @@
 """Live MIDI Controller Input (`SPEC-049` / `WRK-029`) and Live Mic Capture (`WRK-054`) Gesso mixin."""
 from __future__ import annotations
 
+from core.midi_cc import (
+    MidiCCBinding,
+    format_midi_source,
+    load_midi_bindings_file,
+    map_midi_to_param,
+    normalize_midi_value,
+    pitch_bend_to_semitones,
+    save_midi_bindings_file,
+    splice_phrase_automation,
+    splice_track_automation,
+)
 from engine.mic_capture import AudioInputDevice, LiveMicRecorder
-from engine.midi_input import LiveMidiController, MidiEvent, MidiPortInfo, MidiRecordingSession
+from engine.midi_input import (
+    LiveMidiController,
+    MidiCCRecordingSession,
+    MidiEvent,
+    MidiPortInfo,
+    MidiRecordingSession,
+)
 from engine.wasm_audition import BUILTIN_SYNTH_CARTRIDGE_ID, WasmLiveAuditionCache
 
 from .shared import *  # noqa: F401,F403
@@ -26,6 +43,20 @@ class GessoMidiMicMixin:
         self._midi_ports_cache: list[MidiPortInfo] = []
         self._midi_dirty_ui: bool = False
         self._midi_beat_override: float | None = None
+
+        # Live MIDI CC-Learn, Mod Wheel, Pitch Bend & Automation Curves (`SPEC-054` / `WRK-057`)
+        self._midi_bindings: list[MidiCCBinding] = []
+        self._midi_bindings_dir: Path | None = None
+        self._midi_learn_armed: dict[str, Any] | None = None
+        self._midi_cc_rec_session: MidiCCRecordingSession | None = None
+        self._midi_phrase_cc_session: MidiCCRecordingSession | None = None
+        self._midi_cc_started_playback: bool = False
+        self._midi_cc_rec_start_mono: float = 0.0
+        self._midi_sustain_live_down: bool = False
+        self._midi_sustain_live_held: set[int] = set()
+        self._midi_pending_mixer_edits: dict[tuple[str, str], float] = {}
+        self._midi_mixer_dirty_at: float = 0.0
+        self._ensure_midi_bindings_loaded()
 
         # Live Audio / Microphone Recording (`SPEC-050` / `WRK-054`)
         self.mic = LiveMicRecorder()
@@ -65,6 +96,13 @@ class GessoMidiMicMixin:
             "midi_rec_start": self._hook_midi_rec_start,
             "midi_rec_stop": self._hook_midi_rec_stop,
             "midi_inject": self._hook_midi_inject,
+            "midi_learn": self._hook_midi_learn,
+            "midi_learn_cancel": self._hook_midi_learn_cancel,
+            "midi_unlearn": self._hook_midi_unlearn,
+            "midi_bindings": self._hook_midi_bindings,
+            "midi_default_track_id": self._hook_mic_default_track_id,
+            "midi_cc_rec_start": self._hook_midi_cc_rec_start,
+            "midi_cc_rec_stop": self._hook_midi_cc_rec_stop,
             "mic_devices": self._hook_mic_devices,
             "mic_monitor": self._hook_mic_monitor,
             "mic_default_track_id": self._hook_mic_default_track_id,
@@ -186,6 +224,8 @@ class GessoMidiMicMixin:
             mode=mode,
             time_sig=ts,
         )
+        # Companion phrase CC recorder (`SPEC-057` / `WRK-064`): captures Mod Wheel & learned WASM knobs in the same pass!
+        self._midi_phrase_cc_session = MidiCCRecordingSession(track_id=phrase_id)
         # Start live playback (if audio device active and stopped) so musician plays in time
         if not self.is_playing and self.audio is not None and self.audio.backend != "headless":
             try:
@@ -203,11 +243,13 @@ class GessoMidiMicMixin:
 
     def _hook_midi_rec_stop(self) -> dict[str, Any]:
         sess = self._midi_session
+        cc_sess = self._midi_phrase_cc_session
         started_pb = self._midi_started_playback
         self._midi_session = None
+        self._midi_phrase_cc_session = None
         self._midi_started_playback = False
         if sess is None:
-            return {"recording": False, "phrase_id": "", "recorded_count": 0}
+            return {"recording": False, "phrase_id": "", "recorded_count": 0, "curves_created": 0, "curve_ids": []}
         end_beat = self._current_midi_beat()
         if started_pb and self.is_playing:
             try:
@@ -216,16 +258,56 @@ class GessoMidiMicMixin:
                 pass
         g = self.controller.graph
         if sess.phrase_id not in g:
-            return {"recording": False, "phrase_id": sess.phrase_id, "recorded_count": 0}
+            return {"recording": False, "phrase_id": sess.phrase_id, "recorded_count": 0, "curves_created": 0, "curve_ids": []}
         phr = g.get(sess.phrase_id)
         existing = list(phr.payload.get("notes") or [])
         cur_bars = float(phr.payload.get("length_bars", 4.0))
         merged, new_bars, rec_n = sess.finish(end_beat, existing, existing_length_bars=cur_bars)
-        if rec_n > 0:
+        cc_streams = cc_sess.finish() if cc_sess is not None else []
+        created_curve_ids: list[str] = []
+        if rec_n > 0 or cc_streams:
+            undo_before = len(g._undo_stack)
             payload = phr.payload_copy()
-            payload["notes"] = merged
-            payload["length_bars"] = Decimal(f"{new_bars:g}")
-            self.controller.update_node(sess.phrase_id, {"payload": payload})
+            if rec_n > 0:
+                payload["notes"] = merged
+                payload["length_bars"] = Decimal(f"{new_bars:g}")
+            if cc_streams:
+                autos = list(payload.get("automations") or ())
+                bpb = self._phrase_bpb(phr)
+                max_cc_beat = 0.0
+                for idx, st in enumerate(cc_streams):
+                    c_name = f"Phrase CC: {st['label']}"
+                    c_node = g.create_node(
+                        "curve",
+                        {
+                            "target_param": st["param"],
+                            "unit": st["unit"],
+                            "points": st["points"],
+                        },
+                        name=c_name,
+                        label=c_name,
+                    )
+                    created_curve_ids.append(c_node.id)
+                    sb_f = max(0.0, float(st["start_beat"]))
+                    dur_f = max(0.25, float(st["duration_beats"]))
+                    max_cc_beat = max(max_cc_beat, sb_f + dur_f)
+                    new_auto = {
+                        "auto_id": f"pauto_cc_{c_node.id}_{idx}",
+                        "curve_node_id": c_node.id,
+                        "param": st["param"],
+                        "start_beat": Decimal(f"{sb_f:.4f}".rstrip("0").rstrip(".") or "0"),
+                        "duration_beats": Decimal(f"{dur_f:.4f}".rstrip("0").rstrip(".") or "0.25"),
+                        "label": str(st["label"]),
+                    }
+                    autos = splice_phrase_automation(autos, new_auto)
+                payload["automations"] = autos
+                eff_bars = max(float(payload.get("length_bars", cur_bars)), math.ceil(max_cc_beat / max(1.0, bpb)))
+                payload["length_bars"] = Decimal(f"{eff_bars:g}")
+                new_bars = eff_bars
+            g.update_node(sess.phrase_id, payload=payload)
+            while len(g._undo_stack) > undo_before + 1:
+                g._undo_stack.pop()
+            self.controller._save()
             self._sync_live_audio_if_needed()
         return {
             "recording": False,
@@ -234,6 +316,8 @@ class GessoMidiMicMixin:
             "total_notes": len(merged),
             "length_bars": new_bars,
             "mode": sess.mode,
+            "curves_created": len(created_curve_ids),
+            "curve_ids": created_curve_ids,
         }
 
     def _hook_midi_inject(
@@ -244,11 +328,13 @@ class GessoMidiMicMixin:
         cc: int,
         value: int,
         beat_override: float | None,
+        channel: int = 0,
     ) -> dict[str, Any]:
         ev = MidiEvent(
             kind=kind,
             pitch=int(pitch),
             velocity=int(vel),
+            channel=max(0, min(15, int(channel))),
             cc=int(cc),
             value=int(value),
             timestamp_sec=time.monotonic(),
@@ -263,14 +349,545 @@ class GessoMidiMicMixin:
             "kind": kind,
             "pitch": pitch,
             "velocity": vel,
+            "cc": cc,
+            "value": value,
             "held": list(self.midi.held_pitches),
             "recording": self._midi_session is not None,
+            "cc_recording": self._midi_cc_rec_session is not None,
+            "armed": dict(self._midi_learn_armed) if self._midi_learn_armed else None,
         }
 
-    def _on_midi_event(self, ev: MidiEvent) -> None:
-        # 1. Instant zero-GIL live auditioning routed through Mixer `Key: preview` FX when present (< 10 ms!)
+    # --- MIDI CC-Learn, Persistent Bindings & Curve Automation (`SPEC-054` / `WRK-057`) ---
+
+    def _midi_bindings_path(self) -> Path:
+        return Path(self.controller.project_dir) / "midi_bindings.json"
+
+    def _ensure_midi_bindings_loaded(self) -> None:
+        cur_dir = Path(self.controller.project_dir).resolve()
+        if self._midi_bindings_dir != cur_dir:
+            self._midi_bindings_dir = cur_dir
+            self._midi_bindings = load_midi_bindings_file(self._midi_bindings_path())
+            self._midi_learn_armed = None
+            self._midi_cc_rec_session = None
+
+    def _persist_midi_bindings(self) -> None:
+        self._midi_bindings_dir = Path(self.controller.project_dir).resolve()
+        save_midi_bindings_file(self._midi_bindings_path(), self._midi_bindings)
+
+    def _binding_for_target(self, target_kind: str, node_id: str, param: str) -> MidiCCBinding | None:
+        self._ensure_midi_bindings_loaded()
+        for b in self._midi_bindings:
+            if b.target_kind == target_kind and b.node_id == node_id and b.param == param:
+                return b
+        return None
+
+    def _is_midi_learn_armed_for(self, target_kind: str, node_id: str, param: str) -> bool:
+        a = self._midi_learn_armed
+        return bool(a and a.get("target_kind") == target_kind and a.get("node_id") == node_id and a.get("param") == param)
+
+    def _midi_learn_context_items_for_decimal(self, node: Node) -> list[tuple[str, str, int]]:
+        """Return `◎ Learn MIDI CC` context-menu actions when right-clicking a Mixer gain/pan decimal node."""
+        g = self.controller.graph
+        items: list[tuple[str, str, int]] = []
+        for ch in g.nodes(kind="mix_channel"):
+            if str(ch.payload.get("gain_node_id") or "") == node.id:
+                items.append((
+                    f"◎ Learn MIDI CC ({_display_name(ch)[:14]} Gain)",
+                    format_command("midi.learn", "mixer_gain", ch.id, "gain_db"),
+                    0x06B6D4,
+                ))
+            elif str(ch.payload.get("pan_node_id") or "") == node.id:
+                items.append((
+                    f"◎ Learn MIDI CC ({_display_name(ch)[:14]} Pan)",
+                    format_command("midi.learn", "mixer_pan", ch.id, "pan"),
+                    0x06B6D4,
+                ))
+        for bd in g.nodes(kind="mix_board"):
+            if str(bd.payload.get("gain_node_id") or "") == node.id:
+                items.append((
+                    "◎ Learn MIDI CC (Master Gain)",
+                    format_command("midi.learn", "mixer_master_gain", bd.id, "gain_db"),
+                    0x06B6D4,
+                ))
+        return items
+
+    def _resolve_midi_target_spec(
+        self,
+        target_kind: str,
+        node_id: str,
+        param: str,
+        *,
+        min_val: float | None = None,
+        max_val: float | None = None,
+        step: float | None = None,
+        label: str = "",
+    ) -> dict[str, Any]:
+        g = self.controller.graph
+        node = g.get(node_id) if node_id in g else None
+        lo, hi, st = 0.0, 1.0, 0.01
+        disp = label.strip()
+        if target_kind == "voice_knob":
+            k_id = param[5:] if param.startswith("knob.") else param
+            k_lbl = k_id
+            if node is not None and node.kind == "voice":
+                cart = self._active_wasm_cartridge(node)
+                if cart is not None:
+                    for kd in cart.knobs:
+                        if kd.id == k_id:
+                            lo, hi, st = float(kd.min_val), float(kd.max_val), float(kd.step or 0.01)
+                            k_lbl = kd.label
+                            break
+                if not disp:
+                    disp = f"{_display_name(node)} · {k_lbl}"
+            param = f"knob.{k_id}"
+        elif target_kind == "mixer_gain":
+            lo, hi, st = -36.0, 6.0, 0.25
+            if not disp and node is not None:
+                disp = f"{_display_name(node)} Gain"
+            param = "gain_db"
+        elif target_kind == "mixer_pan":
+            lo, hi, st = -1.0, 1.0, 0.02
+            if not disp and node is not None:
+                disp = f"{_display_name(node)} Pan"
+            param = "pan"
+        elif target_kind == "mixer_master_gain":
+            lo, hi, st = -36.0, 6.0, 0.25
+            if not disp:
+                disp = "Master Gain"
+            param = "gain_db"
+        elif target_kind == "fx_param":
+            # param is `<mod_idx>:<param_key>` (e.g. `0:knob.wet` or `1:threshold_db`)
+            if ":" in param:
+                mi_s, pkey = param.split(":", 1)
+                mi = int(mi_s)
+            else:
+                mi, pkey = 0, param
+            if node is not None and node.kind == "fx_chain":
+                mods = list(node.payload.get("modules") or ())
+                if 0 <= mi < len(mods):
+                    mod = mods[mi]
+                    if str(mod.get("type", "")).lower() == "wasm_fx" and pkey.startswith("knob."):
+                        kid = pkey[5:]
+                        cid = str(mod.get("cartridge_id") or "")
+                        fx_cart = next((c for c in self._get_wasm_fx_cartridges() if c.id == cid), None)
+                        if fx_cart is not None:
+                            for kd in fx_cart.knobs:
+                                if kd.id == kid:
+                                    lo, hi, st = float(kd.min_val), float(kd.max_val), float(kd.step or 0.01)
+                                    if not disp:
+                                        disp = f"{fx_cart.name} · {kd.label}"
+                                    break
+                    if not disp:
+                        disp = f"{_display_name(node)} #{mi} · {pkey}"
+            param = f"{mi}:{pkey}"
+        return {
+            "target_kind": target_kind,
+            "node_id": node_id,
+            "param": param,
+            "min_val": float(lo if min_val is None else min_val),
+            "max_val": float(hi if max_val is None else max_val),
+            "step": float(st if step is None else step),
+            "label": disp or f"{node_id} · {param}",
+        }
+
+    def _hook_midi_learn(
+        self,
+        target_kind: str,
+        node_id: str,
+        param: str,
+        source_kind: str | None,
+        cc: int | None,
+        channel: int,
+        min_val: float | None,
+        max_val: float | None,
+        step: float | None,
+        invert: bool,
+        label: str,
+    ) -> dict[str, Any]:
+        self._ensure_midi_bindings_loaded()
+        spec = self._resolve_midi_target_spec(
+            target_kind, node_id, param, min_val=min_val, max_val=max_val, step=step, label=label
+        )
+        spec["channel"] = int(channel)
+        spec["invert"] = bool(invert)
+        if source_kind is None:
+            self._midi_learn_armed = spec
+            self._midi_dirty_ui = True
+            return {"armed": True, **spec}
+        binding = self._commit_midi_binding(spec, source_kind, int(cc if cc is not None else -1), int(channel))
+        return {"armed": False, "binding": binding.to_dict(), "source_label": binding.source_label(), "label": binding.label}
+
+    def _commit_midi_binding(
+        self, spec: Mapping[str, Any], source_kind: str, cc: int, channel: int
+    ) -> MidiCCBinding:
+        tk = str(spec["target_kind"])
+        nid = str(spec["node_id"])
+        prm = str(spec["param"])
+        # Replace any previous binding for the exact same target so re-learning stays clean
+        self._midi_bindings = [
+            b for b in self._midi_bindings if not (b.target_kind == tk and b.node_id == nid and b.param == prm)
+        ]
+        safe_prm = "".join(ch if ch.isalnum() else "_" for ch in prm)
+        bid = f"cc_{source_kind}_{cc}_{nid}_{safe_prm}"
+        binding = MidiCCBinding(
+            binding_id=bid,
+            source_kind=source_kind,
+            cc=int(cc),
+            channel=int(channel),
+            target_kind=tk,
+            node_id=nid,
+            param=prm,
+            min_val=float(spec["min_val"]),
+            max_val=float(spec["max_val"]),
+            step=float(spec.get("step", 0.0)),
+            invert=bool(spec.get("invert", False)),
+            label=str(spec.get("label") or f"{nid} · {prm}"),
+        )
+        self._midi_bindings.append(binding)
+        self._persist_midi_bindings()
+        self._midi_learn_armed = None
+        self._midi_dirty_ui = True
+        return binding
+
+    def _hook_midi_learn_cancel(self) -> dict[str, Any]:
+        was = self._midi_learn_armed is not None
+        self._midi_learn_armed = None
+        self._midi_dirty_ui = True
+        return {"cancelled": was}
+
+    def _hook_midi_unlearn(self, target: str) -> dict[str, Any]:
+        self._ensure_midi_bindings_loaded()
+        before = len(self._midi_bindings)
+        t = target.strip().lower()
+        if t in ("all", "*"):
+            self._midi_bindings = []
+        else:
+            self._midi_bindings = [
+                b for b in self._midi_bindings
+                if b.binding_id.lower() != t and b.source_label(short=True).lower() != t
+            ]
+        removed = before - len(self._midi_bindings)
+        if removed > 0:
+            self._persist_midi_bindings()
+        self._midi_dirty_ui = True
+        return {"removed": removed, "remaining": len(self._midi_bindings)}
+
+    def _hook_midi_bindings(self) -> dict[str, Any]:
+        self._ensure_midi_bindings_loaded()
+        return {
+            "bindings": [b.to_dict() for b in self._midi_bindings],
+            "armed": dict(self._midi_learn_armed) if self._midi_learn_armed else None,
+            "cc_recording": self._midi_cc_rec_session is not None,
+        }
+
+    def _current_midi_cc_beat(self) -> float:
+        if self._midi_beat_override is not None:
+            return max(0.0, float(self._midi_beat_override))
+        bpm = max(30.0, float(self._get_bpm()))
+        if self.is_playing and self.audio is not None and self.audio.backend != "headless":
+            return max(0.0, float(self.audio.position_sec) * bpm / 60.0)
+        elapsed = max(0.0, time.monotonic() - self._midi_cc_rec_start_mono)
+        return elapsed * bpm / 60.0
+
+    def _hook_midi_cc_rec_start(self, track_id: str) -> dict[str, Any]:
+        self._midi_cc_rec_start_mono = time.monotonic()
+        self._midi_cc_started_playback = False
+        self._midi_cc_rec_session = MidiCCRecordingSession(track_id=track_id)
+        if not self.is_playing and self.audio is not None and self.audio.backend != "headless":
+            try:
+                self._start_playback(mode="track")
+                self._midi_cc_started_playback = True
+            except Exception:
+                pass
+        self._midi_dirty_ui = True
+        return {"cc_recording": True, "track_id": track_id}
+
+    def _hook_midi_cc_rec_stop(self) -> dict[str, Any]:
+        sess = self._midi_cc_rec_session
+        started_pb = self._midi_cc_started_playback
+        self._midi_cc_rec_session = None
+        self._midi_cc_started_playback = False
+        if started_pb and self.is_playing:
+            try:
+                self.stop_playback()
+            except Exception:
+                pass
+        if sess is None:
+            return {"cc_recording": False, "track_id": "", "curves_created": 0, "curve_ids": []}
+        g = self.controller.graph
+        if sess.track_id not in g or g.get(sess.track_id).kind != "track" or not g.get(sess.track_id).is_editable:
+            return {"cc_recording": False, "track_id": sess.track_id, "curves_created": 0, "curve_ids": []}
+        streams = sess.finish()
+        if not streams:
+            return {"cc_recording": False, "track_id": sess.track_id, "curves_created": 0, "curve_ids": []}
+
+        # Commit all simplified `curve` nodes + non-overlapping `track.automations` splice in ONE atomic Undo step!
+        undo_before = len(g._undo_stack)
+        tr = g.get(sess.track_id)
+        tr_p = tr.payload_copy()
+        autos = list(tr_p.get("automations") or ())
+        lanes = list(tr_p.get("lanes") or ())
+        auto_lane_id = next((str(ln.get("lane_id")) for ln in lanes if str(ln.get("default_channel") or "") == "master"), "")
+        if not auto_lane_id and lanes:
+            auto_lane_id = str(lanes[-1].get("lane_id") or "")
+
+        created_ids: list[str] = []
+        raw_total = 0
+        kept_total = 0
+        for idx, st in enumerate(streams):
+            raw_total += int(st["raw_count"])
+            kept_total += len(st["points"])
+            c_name = f"MIDI CC: {st['label']}"
+            c_node = g.create_node(
+                "curve",
+                {
+                    "target_param": st["param"],
+                    "unit": st["unit"],
+                    "points": st["points"],
+                },
+                name=c_name,
+                label=c_name,
+            )
+            created_ids.append(c_node.id)
+            auto_id = f"auto_cc_{c_node.id}_{idx}"
+            new_auto: dict[str, Any] = {
+                "auto_id": auto_id,
+                "curve_node_id": c_node.id,
+                "channel": st["channel"],
+                "param": st["param"],
+                "start_beat": Decimal(f"{st['start_beat']:.4f}".rstrip("0").rstrip(".") or "0"),
+                "duration_beats": Decimal(f"{max(0.25, st['duration_beats']):.4f}".rstrip("0").rstrip(".") or "0.25"),
+                "label": c_name,
+            }
+            if auto_lane_id:
+                new_auto["lane_id"] = auto_lane_id
+            autos = splice_track_automation(autos, new_auto)
+
+        tr_p["automations"] = autos
+        g.update_node(sess.track_id, payload=tr_p)
+        while len(g._undo_stack) > undo_before + 1:
+            g._undo_stack.pop()
+        self.controller._save()
+        self._sync_live_audio_if_needed()
+        self._midi_dirty_ui = True
+        return {
+            "cc_recording": False,
+            "track_id": sess.track_id,
+            "curves_created": len(created_ids),
+            "curve_ids": created_ids,
+            "raw_samples": raw_total,
+            "simplified_points": kept_total,
+        }
+
+    def _stage_midi_mixer_edit(self, target_kind: str, node_id: str, val: float) -> None:
+        """Apply `< 0.1 ms` live C Mixer change and coalesce graph Undo commits cleanly."""
+        g = self.controller.graph
+        if node_id not in g:
+            return
+        node = g.get(node_id)
         if self.audio is not None:
+            if target_kind == "mixer_master_gain":
+                self.audio.set_master_gain_db(val)
+            elif target_kind == "mixer_gain":
+                ck = str(node.payload.get("channel_key") or node.id)
+                self.audio.set_channel_gain_db(ck, val)
+            elif target_kind == "mixer_pan":
+                ck = str(node.payload.get("channel_key") or node.id)
+                self.audio.set_channel_pan(ck, val)
+        if self._meter_thread is None:
+            if target_kind in ("mixer_gain", "mixer_master_gain"):
+                self.run_command(format_command("mixer.set_gain", node_id, round(val, 2)), toast=False)
+            elif target_kind == "mixer_pan":
+                self.run_command(format_command("mixer.set_pan", node_id, round(val, 3)), toast=False)
+            return
+        with self.controller._lock:
+            self._midi_pending_mixer_edits[(target_kind, node_id)] = val
+            self._midi_mixer_dirty_at = time.monotonic()
+
+    def _flush_midi_mixer_edits(self, *, force: bool = False) -> int:
+        if not self._midi_pending_mixer_edits:
+            return 0
+        if not force and (time.monotonic() - self._midi_mixer_dirty_at) < 0.18:
+            return 0
+        with self.controller._lock:
+            items = list(self._midi_pending_mixer_edits.items())
+            self._midi_pending_mixer_edits.clear()
+        committed = 0
+        for (tk, nid), val in items:
+            if nid not in self.controller.graph:
+                continue
+            cmd = (
+                format_command("mixer.set_pan", nid, round(val, 3))
+                if tk == "mixer_pan"
+                else format_command("mixer.set_gain", nid, round(val, 2))
+            )
+            if self.run_command(cmd, toast=False, from_worker=True).ok:
+                committed += 1
+        return committed
+
+    def _apply_midi_binding(self, b: MidiCCBinding, val: float, beat: float) -> None:
+        g = self.controller.graph
+        if b.node_id not in g:
+            return
+        node = g.get(b.node_id)
+        rec_ch = "master"
+        rec_param = b.param
+        rec_unit = ""
+        if b.target_kind == "voice_knob":
+            if node.kind == "voice" and node.is_editable:
+                self._stage_wasm_slider_change(node.id, b.param, round(val, 3))
+                rec_ch = f"voice:{node.id}"
+                rec_param = b.param
+        elif b.target_kind in ("mixer_gain", "mixer_pan", "mixer_master_gain"):
+            self._stage_midi_mixer_edit(b.target_kind, node.id, val)
+            rec_ch = "master" if b.target_kind == "mixer_master_gain" else str(node.payload.get("channel_key") or node.id)
+            rec_param = "pan" if b.target_kind == "mixer_pan" else "gain_db"
+            rec_unit = "pan" if b.target_kind == "mixer_pan" else "dB"
+        elif b.target_kind == "fx_param":
+            if node.kind == "fx_chain" and node.is_editable and ":" in b.param:
+                mi_s, pkey = b.param.split(":", 1)
+                self._stage_fx_slider_change(node.id, int(mi_s), pkey, round(val, 3))
+                rec_ch = f"fx:{node.id}"
+                rec_param = b.param
+        cc_sess = self._midi_cc_rec_session
+        if cc_sess is not None:
+            cc_sess.record_sample(
+                channel_key=rec_ch,
+                target_param=rec_param,
+                unit=rec_unit,
+                beat=beat,
+                value=val,
+                min_val=b.min_val,
+                max_val=b.max_val,
+                label=b.label,
+            )
+        p_cc_sess = self._midi_phrase_cc_session
+        if p_cc_sess is not None and b.target_kind == "voice_knob":
+            p_cc_sess.record_sample(
+                channel_key="phrase",
+                target_param=rec_param,
+                unit=rec_unit,
+                beat=self._current_midi_beat(),
+                value=val,
+                min_val=b.min_val,
+                max_val=b.max_val,
+                label=b.label,
+            )
+
+    def _apply_default_midi_cc(self, ev: MidiEvent, beat: float) -> None:
+        """Zero-setup musical CC defaults when no explicit MIDI Learn binding matched."""
+        if ev.kind != "cc":
+            return
+        cc_num = int(ev.cc)
+        norm = normalize_midi_value("cc", ev.value)
+        if cc_num == 1:
+            # CC 1 Mod Wheel -> drive active WASM cartridge's primary expressive timbre knob!
+            v = self._active_voice()
+            if v is not None and v.is_editable and str(v.payload.get("engine_id", "")) == "wasm_synth":
+                cart = self._active_wasm_cartridge(v)
+                if cart is not None and cart.knobs:
+                    pref = ("cutoff", "shimmer", "tear", "brightness", "drive_knob", "morph", "vibrato", "resonance")
+                    chosen = next((kd for p in pref for kd in cart.knobs if kd.id == p), cart.knobs[0])
+                    val = map_midi_to_param(norm, chosen.min_val, chosen.max_val, step=chosen.step or 0.01)
+                    self._stage_wasm_slider_change(v.id, f"knob.{chosen.id}", round(val, 3))
+                    if self._midi_cc_rec_session is not None:
+                        self._midi_cc_rec_session.record_sample(
+                            channel_key=f"voice:{v.id}",
+                            target_param=f"knob.{chosen.id}",
+                            unit="",
+                            beat=beat,
+                            value=val,
+                            min_val=chosen.min_val,
+                            max_val=chosen.max_val,
+                            label=f"{_display_name(v)} · {chosen.label}",
+                        )
+                    if self._midi_phrase_cc_session is not None:
+                        self._midi_phrase_cc_session.record_sample(
+                            channel_key="phrase",
+                            target_param=f"knob.{chosen.id}",
+                            unit="",
+                            beat=self._current_midi_beat(),
+                            value=val,
+                            min_val=chosen.min_val,
+                            max_val=chosen.max_val,
+                            label=chosen.label,
+                        )
+        elif cc_num in (7, 11):
+            # CC 7 Volume / CC 11 Expression -> preview Mixer channel gain (when present)
+            pv = self._preview_mixer_channel()
+            if pv is not None:
+                db = map_midi_to_param(norm, -24.0, 3.0, step=0.25)
+                self._stage_midi_mixer_edit("mixer_gain", pv.id, db)
+                if self._midi_cc_rec_session is not None:
+                    self._midi_cc_rec_session.record_sample(
+                        channel_key="preview",
+                        target_param="gain_db",
+                        unit="dB",
+                        beat=beat,
+                        value=db,
+                        min_val=-24.0,
+                        max_val=3.0,
+                        label="Preview Gain",
+                    )
+        elif cc_num == 10:
+            # CC 10 Pan -> preview Mixer channel pan (when present)
+            pv = self._preview_mixer_channel()
+            if pv is not None:
+                pan = map_midi_to_param(norm, -1.0, 1.0, step=0.02)
+                self._stage_midi_mixer_edit("mixer_pan", pv.id, pan)
+                if self._midi_cc_rec_session is not None:
+                    self._midi_cc_rec_session.record_sample(
+                        channel_key="preview",
+                        target_param="pan",
+                        unit="pan",
+                        beat=beat,
+                        value=pan,
+                        min_val=-1.0,
+                        max_val=1.0,
+                        label="Preview Pan",
+                    )
+
+    def _handle_midi_cc_event(self, ev: MidiEvent) -> None:
+        self._ensure_midi_bindings_loaded()
+        beat = self._current_midi_cc_beat()
+        # 1. Interactive MIDI Learn capture!
+        if self._midi_learn_armed is not None:
+            spec = dict(self._midi_learn_armed)
+            ch_cfg = int(spec.get("channel", -1))
+            bind = self._commit_midi_binding(spec, ev.kind, int(ev.cc), ch_cfg)
+            self._apply_midi_binding(bind, bind.map_raw(ev.value), beat)
+            try:
+                self.notebook.push_toast(f"◎ Bound {bind.source_label()} → {bind.label}")
+            except Exception:
+                pass
+            return
+        # 2. Dispatch all matching learned bindings
+        matched = [b for b in self._midi_bindings if b.matches_event(ev.kind, int(ev.cc), int(ev.channel))]
+        if matched:
+            for b in matched:
+                self._apply_midi_binding(b, b.map_raw(ev.value), beat)
+            return
+        # 3. Musical zero-setup defaults (CC1 Mod Wheel, CC7/11 Vol/Expr, CC10 Pan)
+        self._apply_default_midi_cc(ev, beat)
+
+    def _on_midi_event(self, ev: MidiEvent) -> None:
+        # 0. CC / Pitch Bend / Aftertouch routing (`SPEC-054`) + CC 64 live preview sustain hold
+        if ev.kind in ("cc", "pitch_bend", "aftertouch"):
+            if ev.kind == "cc" and int(ev.cc) == 64:
+                down = int(ev.value) >= 64
+                if self._midi_sustain_live_down and not down and self.audio is not None:
+                    for p_int in list(self._midi_sustain_live_held):
+                        self.audio.audition_sample_off(p_int)
+                        self.audio.audition_note_off(p_int)
+                    self._midi_sustain_live_held.clear()
+                self._midi_sustain_live_down = down
+            self._handle_midi_cc_event(ev)
+        # 1. Instant zero-GIL live auditioning routed through Mixer `Key: preview` FX when present (< 10 ms!)
+        elif self.audio is not None:
             if ev.kind == "note_on" and ev.velocity > 0:
+                self._midi_sustain_live_held.discard(int(ev.pitch))
+                bend_semi = pitch_bend_to_semitones(self.midi.pitch_bend_raw, bend_range=2.0)
+                aud_pitch = max(0.0, min(127.0, float(ev.pitch) + bend_semi))
                 fx_spec = self._build_preview_fx_spec(include_pan_in_sig=True)
                 if fx_spec is not None and fx_spec["mute"]:
                     self._midi_perc_pitches.discard(int(ev.pitch))
@@ -283,7 +900,7 @@ class GessoMidiMicMixin:
                     )
                     eff_gain = max(0.01, min(2.5, vel_f * gain_mult))
                     played_sample = False
-                    if self._midi_preview_source == "revolver":
+                    if self._midi_preview_source == "revolver" and abs(bend_semi) < 0.05:
                         v = self._active_voice()
                         if v is not None:
                             hit = self._wasm_audition.get_note_sample(v.payload, ev.pitch, fx_spec=fx_spec)
@@ -295,7 +912,7 @@ class GessoMidiMicMixin:
                                 else:
                                     self._midi_perc_pitches.discard(int(ev.pitch))
                                 played_sample = True
-                    if not played_sample and ((fx_spec is not None and fx_spec["has_fx"]) or self._midi_preview_ring):
+                    if not played_sample and abs(bend_semi) < 0.05 and ((fx_spec is not None and fx_spec["has_fx"]) or self._midi_preview_ring):
                         hit = self._wasm_audition.get_note_sample(
                             {"engine_id": BUILTIN_SYNTH_CARTRIDGE_ID}, ev.pitch, fx_spec=fx_spec
                         )
@@ -306,10 +923,12 @@ class GessoMidiMicMixin:
                             played_sample = True
                     if not played_sample:
                         self._midi_perc_pitches.discard(int(ev.pitch))
-                        self.audio.audition_note_on(ev.pitch, velocity=min(1.5, eff_gain))
+                        self.audio.audition_note_on(aud_pitch, velocity=min(1.5, eff_gain))
             elif ev.kind == "note_off" or (ev.kind == "note_on" and ev.velocity == 0):
                 p_int = int(ev.pitch)
-                if self._midi_preview_ring:
+                if self._midi_sustain_live_down:
+                    self._midi_sustain_live_held.add(p_int)
+                elif self._midi_preview_ring:
                     # Ring mode ON: let cached WASM/FX sample voices ring out their full Tape/Reverb tail!
                     self._midi_perc_pitches.discard(p_int)
                     self.audio.audition_note_off(p_int)
@@ -326,12 +945,14 @@ class GessoMidiMicMixin:
         self._midi_dirty_ui = True
 
     def _poll_live_io_ui(self) -> None:
+        self._ensure_midi_bindings_loaded()
+        self._flush_midi_mixer_edits()
         if self.midi.connected_port is not None or self.show_midi_modal:
             self._maybe_prewarm_midi_voice()
         if self._midi_dirty_ui:
             self._midi_dirty_ui = False
             self._push_notebook_update()
-        elif self._midi_session is not None:
+        elif self._midi_session is not None or self._midi_cc_rec_session is not None:
             self._mic_meter_tick += 1
             if self._mic_meter_tick % 3 == 0:
                 self._push_notebook_update()
@@ -659,24 +1280,94 @@ class GessoMidiMicMixin:
                 )
             self._render_studio(ctx)
 
+        @nb.on_click("btn_midi_cc_rec_toggle")
+        def _on_midi_cc_rec_toggle(ctx: Any) -> None:
+            if self._midi_cc_rec_session is not None:
+                self.run_command("midi.cc_rec_stop", ctx=ctx)
+            else:
+                tr = self._active_track()
+                tid = tr.id if tr is not None else ""
+                self.run_command(format_command("midi.cc_rec_start", tid or None), ctx=ctx)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_learn_cancel")
+        def _on_midi_learn_cancel(ctx: Any) -> None:
+            self.run_command("midi.learn_cancel", ctx=ctx, toast=False)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_learn_master")
+        def _on_midi_learn_master(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            if bd is not None:
+                self.run_command(format_command("midi.learn", "mixer_master_gain", bd.id, "gain_db"), ctx=ctx)
+                self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_learn_ch_gain")
+        def _on_midi_learn_ch_gain(ctx: Any) -> None:
+            g = self.controller.graph
+            cid = self.selected_mixer_channel_id
+            if not cid or cid not in g:
+                bd = self._active_mix_board()
+                cids = list(bd.payload.get("channel_ids") or ()) if bd is not None else []
+                cid = str(cids[0]) if cids else ""
+            if cid and cid in g:
+                self.run_command(format_command("midi.learn", "mixer_gain", cid, "gain_db"), ctx=ctx)
+                self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_learn_ch_pan")
+        def _on_midi_learn_ch_pan(ctx: Any) -> None:
+            g = self.controller.graph
+            cid = self.selected_mixer_channel_id
+            if not cid or cid not in g:
+                bd = self._active_mix_board()
+                cids = list(bd.payload.get("channel_ids") or ()) if bd is not None else []
+                cid = str(cids[0]) if cids else ""
+            if cid and cid in g:
+                self.run_command(format_command("midi.learn", "mixer_pan", cid, "pan"), ctx=ctx)
+                self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_unlearn_all")
+        def _on_midi_unlearn_all(ctx: Any) -> None:
+            self.run_command("midi.unlearn all", ctx=ctx)
+            self._render_studio(ctx)
+
+        for _bi in range(4):
+            def _make_unlearn_row_handler(idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    self._ensure_midi_bindings_loaded()
+                    if 0 <= idx < len(self._midi_bindings):
+                        bid = self._midi_bindings[idx].binding_id
+                        self.run_command(format_command("midi.unlearn", bid), ctx=ctx)
+                        self._render_studio(ctx)
+                return _h
+            nb.on_click(f"btn_midi_unlearn_{_bi}")(_make_unlearn_row_handler(_bi))
+
     # --- Live MIDI Popover Renderer (`z_layer=10`) ---
 
     def _render_midi_modal(self, ctx: Any, vw: float, vh: float) -> None:
+        self._ensure_midi_bindings_loaded()
         nb = self.notebook
         C = self.gesso.Color
-        mw, mh = 516.0, 282.0
+        vis_binds = self._midi_bindings[:4]
+        mw = 548.0
+        mh = 412.0 if (vis_binds or self._midi_learn_armed) else 368.0
         mx = max(16.0, (vw - mw) * 0.5)
-        my = max(92.0, vh - mh - 96.0)
+        my = max(72.0, (vh - mh) * 0.48)
 
         ov = self.gesso.ScreenCanvas()
         ctx.screen.hit_region("midi_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
         ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(2, 6, 23, 120))
+        border_col = (
+            0xEF4444
+            if (self._midi_session is not None or self._midi_cc_rec_session is not None)
+            else (0xF59E0B if self._midi_learn_armed else 0x38BDF8)
+        )
         ov.rounded_rect(
             mx, my, mw, mh, corner_radius=10.0,
             fill=C.from_hex(0x0F172A), border_width=1.6,
-            border_color=C.from_hex(0xEF4444 if self._midi_session is not None else 0x38BDF8),
+            border_color=C.from_hex(border_col),
         )
-        ov.text(mx + 14.0, my + 12.0, "▦ Live MIDI Controller Input & Recorder", font_size=12.0, bold=True, color=C.from_hex(0xF8FAFC))
+        ov.text(mx + 14.0, my + 12.0, "▦ Live MIDI Controller, CC-Learn & Automation", font_size=12.0, bold=True, color=C.from_hex(0xF8FAFC))
         nb.button("btn_close_midi", "×", accent=C.from_hex(0x475569), rect=(mx + mw - 34.0, my + 8.0, 24.0, 22.0), layer=10)
         ov.rounded_rect(mx + 10.0, my + 36.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
 
@@ -684,18 +1375,18 @@ class GessoMidiMicMixin:
         conn = self.midi.connected_port
         port_opts: list[tuple[str, str]] = [("off", "Off (Disconnected)")]
         for p in self._midi_ports_cache:
-            port_opts.append((p.port_id, self._trunc(f"{p.name} ({p.port_id})", 240.0, 10.0)))
+            port_opts.append((p.port_id, self._trunc(f"{p.name} ({p.port_id})", 260.0, 10.0)))
         if conn is not None and not any(k == conn.port_id for k, _ in port_opts):
-            port_opts.append((conn.port_id, self._trunc(f"{conn.name} ({conn.port_id})", 240.0, 10.0)))
+            port_opts.append((conn.port_id, self._trunc(f"{conn.name} ({conn.port_id})", 260.0, 10.0)))
         ov.text(mx + 14.0, my + 52.0, "MIDI Port", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
         nb.dropdown(
             "midi_port_sel", "",
             port_opts,
             value=conn.port_id if conn is not None else "off",
-            rect=(mx + 92.0, my + 45.0, 332.0, 26.0),
+            rect=(mx + 92.0, my + 45.0, mw - 184.0, 26.0),
             layer=10,
         )
-        nb.button("btn_midi_rescan", "↻ Scan", accent=C.from_hex(0x334155), rect=(mx + 430.0, my + 45.0, 72.0, 26.0), layer=10)
+        nb.button("btn_midi_rescan", "↻ Scan", accent=C.from_hex(0x334155), rect=(mx + mw - 86.0, my + 45.0, 72.0, 26.0), layer=10)
 
         # Row 2: Live Preview Sound (Revolver Voice vs Built-in Synth) + Active Voice status
         v_cur = self._active_voice()
@@ -703,12 +1394,12 @@ class GessoMidiMicMixin:
         is_w, w_c, w_t = self._wasm_audition.status_for_voice(
             v_cur.payload if v_cur is not None else None, fx_spec=pv_spec
         )
-        ov.text(mx + 14.0, my + 89.0, "Preview", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        ov.text(mx + 14.0, my + 87.0, "Preview", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
         nb.dropdown(
             "midi_preview_sel", "",
             [("revolver", "Revolver Voice"), ("synth", "Built-in Synth")],
             value=self._midi_preview_source,
-            rect=(mx + 92.0, my + 82.0, 152.0, 26.0),
+            rect=(mx + 92.0, my + 80.0, 152.0, 26.0),
             layer=10,
         )
         if self._midi_preview_source == "synth":
@@ -733,19 +1424,19 @@ class GessoMidiMicMixin:
             v_stat_s = "No Revolver voice selected"
             v_stat_c = 0x64748B
         ov.text(
-            mx + 252.0, my + 89.0,
-            self._trunc(v_stat_s, 250.0, 9.6, mono=True),
+            mx + 252.0, my + 87.0,
+            self._trunc(v_stat_s, mw - 266.0, 9.6, mono=True),
             font_size=9.6, mono=True, color=C.from_hex(v_stat_c),
         )
 
         # Row 2b: Mixer `preview` Routing Key Reminder & Quick FX Access
-        ov.text(mx + 14.0, my + 121.0, "Mixer FX", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        ov.text(mx + 14.0, my + 119.0, "Mixer FX", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
         if pv_spec is not None:
             pv_muted = bool(pv_spec["mute"])
             fx_n = int(pv_spec["fx_count"])
             sd_n = int(pv_spec["send_count"])
             if pv_muted:
-                rt_s = f'→ key "preview" · MUTED'
+                rt_s = '→ key "preview" · MUTED'
                 rt_border = 0xEF4444
                 rt_txt = 0xFCA5A5
             else:
@@ -767,31 +1458,31 @@ class GessoMidiMicMixin:
             pv_btn_lbl = "+ Preview Ch"
             pv_btn_acc = 0x0284C7
         ov.rounded_rect(
-            mx + 92.0, my + 114.0, 224.0, 24.0, corner_radius=5.0,
+            mx + 92.0, my + 112.0, mw - 284.0, 24.0, corner_radius=5.0,
             fill=C.from_hex(0x0B1220), border_width=1.0, border_color=C.from_hex(rt_border),
         )
         ov.text(
-            mx + 100.0, my + 120.0,
-            self._trunc(rt_s, 210.0, 9.2, mono=True),
+            mx + 100.0, my + 118.0,
+            self._trunc(rt_s, mw - 298.0, 9.2, mono=True),
             font_size=9.2, mono=True, color=C.from_hex(rt_txt),
         )
         nb.button(
             "btn_midi_preview_ring",
             "∞ Ring ON" if self._midi_preview_ring else "∞ Ring",
             accent=C.from_hex(0x14B8A6 if self._midi_preview_ring else 0x334155),
-            rect=(mx + 322.0, my + 114.0, 74.0, 24.0),
+            rect=(mx + mw - 186.0, my + 112.0, 74.0, 24.0),
             layer=10,
         )
         nb.button(
             "btn_midi_preview_fx",
             pv_btn_lbl,
             accent=C.from_hex(pv_btn_acc),
-            rect=(mx + 402.0, my + 114.0, 100.0, 24.0),
+            rect=(mx + mw - 106.0, my + 112.0, 92.0, 24.0),
             layer=10,
         )
 
         # Row 3: Quantize + Mode
-        ov.text(mx + 14.0, my + 157.0, "Quantize", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        ov.text(mx + 14.0, my + 153.0, "Quantize", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
         nb.dropdown(
             "midi_quant_sel", "",
             [
@@ -802,59 +1493,129 @@ class GessoMidiMicMixin:
                 ("1.0", "1/4 Grid"),
             ],
             value=self._midi_quantize,
-            rect=(mx + 92.0, my + 150.0, 152.0, 26.0),
+            rect=(mx + 92.0, my + 146.0, 152.0, 26.0),
             layer=10,
         )
-        ov.text(mx + 258.0, my + 157.0, "Mode", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        ov.text(mx + 258.0, my + 153.0, "Mode", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
         nb.dropdown(
             "midi_mode_sel", "",
             [("overdub", "Overdub"), ("replace", "Replace")],
             value=self._midi_rec_mode,
-            rect=(mx + 302.0, my + 150.0, 200.0, 26.0),
+            rect=(mx + 302.0, my + 146.0, mw - 316.0, 26.0),
             layer=10,
         )
 
-        # Row 4: Live Record Toggle + Status
+        # Row 4: Live Record Notes + Record CC → Track Curve
         is_rec = self._midi_session is not None
-        phr = self._active_phrase()
         rec_n = len(self._midi_session.completed_notes) + len(self._midi_session.active_notes) if is_rec else 0
-        rec_lbl = f"■ Stop & Commit ({rec_n}n)" if is_rec else "● Record into Phrase"
+        rec_lbl = f"■ Stop Notes ({rec_n}n)" if is_rec else "● Record Notes"
         nb.button(
             "btn_midi_rec_toggle",
             rec_lbl,
             accent=C.from_hex(0xDC2626 if is_rec else 0x10B981),
-            rect=(mx + 14.0, my + 188.0, 224.0, 30.0),
+            rect=(mx + 14.0, my + 182.0, 186.0, 28.0),
             layer=10,
         )
+        cc_rec = self._midi_cc_rec_session is not None
+        cc_n = self._midi_cc_rec_session.sample_count if cc_rec else 0
+        nb.button(
+            "btn_midi_cc_rec_toggle",
+            f"■ Stop CC ({cc_n}pt)" if cc_rec else "● Rec CC → Curve",
+            accent=C.from_hex(0xDC2626 if cc_rec else 0x0EA5E9),
+            rect=(mx + 208.0, my + 182.0, 178.0, 28.0),
+            layer=10,
+        )
+        phr = self._active_phrase()
         target_lbl = (
-            f"● REC · Beat {self._current_midi_beat():.1f} · {rec_n} note(s)"
+            f"REC b{self._current_midi_beat():.1f}"
             if is_rec
-            else (f"Target: {_display_name(phr)}" if phr is not None else "Target: (no editable phrase)")
+            else (f"CC b{self._current_midi_cc_beat():.1f}" if cc_rec else (_display_name(phr) if phr else "No phrase"))
         )
         ov.text(
-            mx + 248.0, my + 197.0,
-            self._trunc(target_lbl, 252.0, 10.0, mono=True),
-            font_size=10.0, mono=True, color=C.from_hex(0xFCA5A5 if is_rec else (0xFBBF24 if (phr and not phr.is_editable) else 0xCBD5E1)),
+            mx + 394.0, my + 190.0,
+            self._trunc(target_lbl, mw - 408.0, 9.5, mono=True),
+            font_size=9.5, mono=True, color=C.from_hex(0xFCA5A5 if (is_rec or cc_rec) else 0xCBD5E1),
         )
 
-        # Row 5: Live Monitor Bar (Held Keys + Sustain Pedal)
+        # Row 5: MIDI CC-Learn Quick Actions & Bindings (`SPEC-054`)
+        cy = my + 220.0
+        ov.rounded_rect(mx + 10.0, cy - 4.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+        ov.text(
+            mx + 14.0, cy + 4.0,
+            f"◎ MIDI CC-Learn ({len(self._midi_bindings)} bound)",
+            font_size=10.2, bold=True, color=C.from_hex(0xF8FAFC),
+        )
+        nb.button("btn_midi_learn_ch_gain", "+ Ch Gain", accent=C.from_hex(0x1E293B), rect=(mx + 216.0, cy, 80.0, 22.0), layer=10)
+        nb.button("btn_midi_learn_ch_pan", "+ Ch Pan", accent=C.from_hex(0x1E293B), rect=(mx + 302.0, cy, 76.0, 22.0), layer=10)
+        nb.button("btn_midi_learn_master", "+ Master", accent=C.from_hex(0x1E293B), rect=(mx + 384.0, cy, 76.0, 22.0), layer=10)
+        if self._midi_bindings:
+            nb.button("btn_midi_unlearn_all", "Clear", accent=C.from_hex(0x7F1D1D), rect=(mx + 466.0, cy, 68.0, 22.0), layer=10)
+
+        cy += 28.0
+        if self._midi_learn_armed is not None:
+            ov.rounded_rect(
+                mx + 14.0, cy, mw - 28.0, 24.0, corner_radius=5.0,
+                fill=C.from_hex(0x2E1A05), border_width=1.2, border_color=C.from_hex(0xF59E0B),
+            )
+            ov.text(
+                mx + 22.0, cy + 6.0,
+                self._trunc(f"◎ Listening for MIDI CC / Pitch Bend → {self._midi_learn_armed.get('label', '')}", mw - 110.0, 9.5, mono=True),
+                font_size=9.5, mono=True, bold=True, color=C.from_hex(0xFCD34D),
+            )
+            nb.button("btn_midi_learn_cancel", "Cancel", accent=C.from_hex(0x92400E), rect=(mx + mw - 78.0, cy + 2.0, 58.0, 20.0), layer=10)
+            cy += 28.0
+
+        if vis_binds:
+            for bi, b in enumerate(vis_binds):
+                ry = cy + bi * 22.0
+                ov.rounded_rect(
+                    mx + 14.0, ry, mw - 28.0, 20.0, corner_radius=4.0,
+                    fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B),
+                )
+                ov.text(
+                    mx + 22.0, ry + 4.0,
+                    self._trunc(f"{b.source_label()}  →  {b.label}  [{b.min_val:g}..{b.max_val:g}]", mw - 72.0, 9.2, mono=True),
+                    font_size=9.2, mono=True, color=C.from_hex(0x7DD3FC),
+                )
+                nb.button(f"btn_midi_unlearn_{bi}", "×", accent=C.from_hex(0x334155), rect=(mx + mw - 38.0, ry + 1.0, 22.0, 18.0), layer=10)
+        elif not self._midi_learn_armed:
+            ov.text(
+                mx + 16.0, cy + 4.0,
+                "Click `CC` next to any WASM knob, right-click Mixer faders/FX bars, or use + buttons above.",
+                font_size=9.2, color=C.from_hex(0x64748B),
+            )
+            ov.text(
+                mx + 16.0, cy + 20.0,
+                "Auto defaults: CC1 Mod → active WASM knob · CC7/11 Vol · CC10 Pan · Pitch Bend ±2 st.",
+                font_size=9.2, color=C.from_hex(0x64748B),
+            )
+
+        # Bottom Live Monitor Bar (Held Keys + Last CC + Pitch Bend)
+        mon_y = my + mh - 48.0
         ov.rounded_rect(
-            mx + 14.0, my + 230.0, mw - 28.0, 38.0, corner_radius=6.0,
+            mx + 14.0, mon_y, mw - 28.0, 38.0, corner_radius=6.0,
             fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B),
         )
         held = self.midi.held_pitches
-        held_s = " ".join(midi_name(p) for p in held[:10]) if held else "—"
-        sus_s = " · PEDAL" if (self._midi_session is not None and self._midi_session.sustain_down) else ""
+        held_s = " ".join(midi_name(p) for p in held[:8]) if held else "—"
+        sus_s = " · PEDAL" if (self._midi_sustain_live_down or (self._midi_session is not None and self._midi_session.sustain_down)) else ""
+        last_cc = self.midi.last_cc_event
+        if last_cc is not None:
+            cc_lbl = format_midi_source(last_cc.kind, last_cc.cc, last_cc.channel)
+            cc_s = f"{cc_lbl}={last_cc.value}"
+        else:
+            cc_s = "—"
+        pb_semi = pitch_bend_to_semitones(self.midi.pitch_bend_raw, bend_range=2.0)
         conn_s = f"● {conn.name}" if conn is not None else "○ Disconnected (connect USB MIDI & Scan)"
         ov.text(
-            mx + 22.0, my + 236.0,
-            self._trunc(conn_s, mw - 44.0, 9.5, mono=True),
-            font_size=9.5, mono=True, color=C.from_hex(0x34D399 if conn is not None else 0x94A3B8),
+            mx + 22.0, mon_y + 6.0,
+            self._trunc(f"{conn_s}  ·  Last CC: {cc_s}  ·  PB: {pb_semi:+.2f}st", mw - 44.0, 9.3, mono=True),
+            font_size=9.3, mono=True, color=C.from_hex(0x34D399 if conn is not None else 0x94A3B8),
         )
         ov.text(
-            mx + 22.0, my + 252.0,
-            self._trunc(f"Held keys: {held_s}{sus_s}  ·  CC64 sustain supported", mw - 44.0, 9.5, mono=True),
-            font_size=9.5, mono=True, color=C.from_hex(0x38BDF8 if held else 0x64748B),
+            mx + 22.0, mon_y + 22.0,
+            self._trunc(f"Held: {held_s}{sus_s}  ·  CC64 sustain + CC1/7/10/11 + Pitch Bend active", mw - 44.0, 9.3, mono=True),
+            font_size=9.3, mono=True, color=C.from_hex(0x38BDF8 if held else 0x64748B),
         )
         ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
 

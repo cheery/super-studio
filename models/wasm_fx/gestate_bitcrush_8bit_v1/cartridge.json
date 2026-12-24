@@ -1,0 +1,138 @@
+{
+  "format": "super-studio-wasm-fx/v1",
+  "id": "gestate_bitcrush_8bit_v1",
+  "name": "8-Bit Crush (Retro Decimator)",
+  "category": "saturation",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_tail_sec": 0.15,
+  "wasm": {
+    "file": "fx.wasm",
+    "sha256": "4e47503a4c9aa1dd0077459b038869d0dbb478f574e84db5f882db87c1193134",
+    "abi": "gestate-fx-block-v1",
+    "sample_rate": 48000,
+    "in_channels": 2,
+    "out_channels": 2,
+    "in_l_slot": 1,
+    "in_r_slot": 5,
+    "state_bytes": 3808,
+    "slot_count": 6,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "sin"
+    ]
+  },
+  "knobs": [
+    {
+      "slot": 0,
+      "id": "wet",
+      "label": "Wet",
+      "default": 0.88,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "crush",
+      "label": "Rate Crush",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 3,
+      "id": "bits",
+      "label": "Bit Depth",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "tone",
+      "label": "CRT Filter",
+      "default": 0.64,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "presets": [
+    {
+      "id": "nes_classic",
+      "label": "NES / 8-Bit Classic",
+      "description": "Iconic 8-bit sample-and-hold aliasing crunch with balanced retro CRT speaker roll-off",
+      "knobs": {
+        "wet": 0.88,
+        "crush": 0.56,
+        "bits": 0.58,
+        "tone": 0.64
+      }
+    },
+    {
+      "id": "amiga_sampler",
+      "label": "Amiga / SP-1200 Crunch",
+      "description": "Warm 12 kHz / 8-bit vintage hardware sampler punch for drums and melodies",
+      "knobs": {
+        "wet": 0.8,
+        "crush": 0.34,
+        "bits": 0.36,
+        "tone": 0.54
+      }
+    },
+    {
+      "id": "gameboy_pocket",
+      "label": "GameBoy 4-Bit Grit",
+      "description": "Aggressive 4-bit quantization and metallic ringing aliasing straight from 1989",
+      "knobs": {
+        "wet": 0.94,
+        "crush": 0.74,
+        "bits": 0.82,
+        "tone": 0.78
+      }
+    },
+    {
+      "id": "robot_meltdown",
+      "label": "Robottisulatus (1 kHz Melt)",
+      "description": "Extreme 1 kHz sample-rate decimation turning instruments into alien arcade ring-mod",
+      "knobs": {
+        "wet": 0.96,
+        "crush": 0.94,
+        "bits": 0.88,
+        "tone": 0.84
+      }
+    }
+  ],
+  "family": "saturation",
+  "tags": [
+    "8bit",
+    "bitcrush",
+    "retro",
+    "nes",
+    "gameboy",
+    "aliasing",
+    "lofi",
+    "grit"
+  ],
+  "description": "8-bit sample-rate decimator, bit depth crusher & CRT tone filter"
+}

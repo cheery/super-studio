@@ -1,0 +1,72 @@
+# @id: gestate_polysaw_v1
+# @name: Gestate Analog Polysaw (8-Voice)
+# @style: keyboard_synth
+# @tail_sec: 1.4
+# Eight-voice polyphonic analog detuned saw synth with resonant ladder filter and user knobs.
+
+Key := Key Int Int
+
+voices poly 8 sawVoice : Sig Float
+
+# ── User Knobs (distinct Chan Float prevents CSE merge) ──────────────────
+cutoffChan : Chan Float
+cutoffChan = chan
+cutoff : Sig Float
+cutoff = 0.55 ::: mkSig (wait cutoffChan)
+
+resonanceChan : Chan Float
+resonanceChan = chan
+resonance : Sig Float
+resonance = 0.58 ::: mkSig (wait resonanceChan)
+
+detuneChan : Chan Float
+detuneChan = chan
+detune : Sig Float
+detune = 0.35 ::: mkSig (wait detuneChan)
+
+driveAmtChan : Chan Float
+driveAmtChan = chan
+driveAmt : Sig Float
+driveAmt = 0.15 ::: mkSig (wait driveAmtChan)
+
+# ── Voice Engine ─────────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> keyHz k
+
+levelOf : Key -> Float
+levelOf q = case q of
+    Key k v -> toFloat v / 127.0 * 0.48
+
+ampEnv : Adsr
+ampEnv = Adsr 0.012 0.32 0.58 0.45
+
+filtEnv : Adsr
+filtEnv = Adsr 0.006 0.55 0.22 0.32
+
+cutSig : Sig Gate -> Sig Float
+cutSig g = zip (c e => clamp 60.0 nyquist (140.0 + (600.0 + 5400.0 * unit c * unit c) * (0.18 + 0.82 * e))) cutoff (adsr filtEnv g)
+
+qSig : Sig Float
+qSig = map (r => clamp 0.05 0.90 (0.12 + 0.76 * unit r)) resonance
+
+oscPair : Sig Float -> Sig Float
+oscPair hz = 0.5 * saw (zip (h d => centsHz (negate (1.5 + 14.0 * unit d)) h) hz detune)
+           + 0.5 * saw (zip (h d => centsHz (1.5 + 14.0 * unit d) h) hz detune)
+
+sawVoice : Sig Gate -> Sig Key -> Sig Float
+sawVoice g s = lowpassLadder (cutSig g) qSig (oscPair (!hzOf s))
+             * adsr ampEnv g * !levelOf s
+
+# ── Mix & Warm Soft-Clip ─────────────────────────────────────────────────
+dry : Sig Float
+dry = dcBlock (gain 0.42 poly)
+
+pushed : Sig Float
+pushed = zip (d x => softClip (x * (1.0 + 2.2 * unit d))) driveAmt dry
+
+sound : Sig Float
+sound = brickwall 0.92 (pushed + 0.16 * reverb 0.42 0.04 dry)

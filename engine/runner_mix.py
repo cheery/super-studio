@@ -1,6 +1,10 @@
 """Track flattening, arrangement synthesis, mix board bouncing, FX chains, and score-to-track rendering."""
 from __future__ import annotations
 
+import math
+
+from core.tempo_map import TempoMap
+from .audio_io import ensure_stereo_f32
 from .runner_shared import *  # noqa: F401,F403
 
 
@@ -103,7 +107,11 @@ class RunnerMixMixin:
             c_node = graph.get(str(auto["curve_node_id"]))
             if c_node.kind != "curve":
                 raise TypeError(f"Automation `{auto['auto_id']}` references `{c_node.id}` of kind `{c_node.kind}`, expected `curve`")
-            ch_key = self._norm_ch_key(channel_override or str(auto.get("channel") or "master"))
+            raw_auto_ch = str(auto.get("channel") or "master").strip()
+            if not channel_override and raw_auto_ch.lower().startswith(("voice:", "fx:")):
+                ch_key = raw_auto_ch.lower()
+            else:
+                ch_key = self._norm_ch_key(channel_override or raw_auto_ch)
             own_autos.append(
                 {
                     "channel": ch_key,
@@ -115,6 +123,107 @@ class RunnerMixMixin:
             )
         return clips_out, inner_autos + own_autos
 
+    def render_automated_wasm_clip_audio(
+        self,
+        graph: ProvenanceGraph,
+        realization_node: Node,
+        *,
+        channel_key: str,
+        clip_start_beat: float,
+        auto_by_target: Mapping[tuple[str, str], Sequence[tuple[float, float, Sequence[Mapping[str, Any]]]]],
+        bpm: float,
+        sample_rate: int,
+        tempo_map: Any | None = None,
+        skip_eval: bool = True,
+    ) -> tuple[np.ndarray, str] | None:
+        """If `auto_by_target` contains `knob.<id>` curves for a `wasm_synth` take (or a `tempo_map` alters tempo),
+        re-synthesize the take cleanly with per-block `knob_curves` (`SPEC-055`) / `tempo_map` (`SPEC-056`).
+        Returns `(stereo_f32, cache_sig)` or `None` when static cached audio is already exact.
+        """
+        if not realization_node.is_derived or not hasattr(realization_node.origin, "inputs"):
+            return None
+        ins = realization_node.origin.inputs
+        pids = ins.get("phrase") or ()
+        vids = ins.get("voice") or ()
+        if not pids or not vids:
+            return None
+        pid, vid = str(pids[0]), str(vids[0])
+        if pid not in graph or vid not in graph:
+            return None
+        phrase = graph.get(pid)
+        voice = graph.get(vid)
+        if phrase.kind != "phrase" or voice.kind != "voice":
+            return None
+        if str(voice.payload.get("engine_id") or "") != "wasm_synth":
+            return None
+        eng = self._engines.get("wasm_synth")
+        if eng is None:
+            return None
+
+        ch_low = self._norm_ch_key(channel_key)
+        v_ch = f"voice:{voice.id.lower()}"
+        p_bars = float(Decimal(str(phrase.payload.get("length_bars", 4))))
+        bpb = beats_per_bar(str(phrase.payload.get("time_sig") or "4/4"))
+        lead_b = float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
+        tail_b = float(Decimal(str(phrase.payload.get("tail_out_beats", 0) or 0)))
+        clip_s = float(clip_start_beat)
+        clip_e = clip_s + p_bars * bpb + tail_b
+
+        phr_curves, _phr_cids, phr_ksig = self.collect_phrase_knob_curves(graph, phrase, lead_in_beats=lead_b)
+        shifted_curves: dict[str, list[tuple[float, float, list[dict[str, Any]]]]] = {
+            k: list(v) for k, v in phr_curves.items()
+        }
+        sig_parts: list[Any] = [phr_ksig] if phr_ksig else []
+        track_has_curves = False
+        if auto_by_target:
+            for (a_ch, a_pr), segs in auto_by_target.items():
+                if not segs or a_ch not in (v_ch, ch_low) or not a_pr.startswith("knob."):
+                    continue
+                kid = a_pr[5:].strip()
+                if not kid:
+                    continue
+                hit_segs: list[tuple[float, float, list[dict[str, Any]]]] = []
+                for sb, dur, pts in segs:
+                    se = float(sb) + float(dur)
+                    if se <= clip_s - lead_b or float(sb) >= clip_e:
+                        continue
+                    local_sb = float(sb) - clip_s + lead_b
+                    hit_segs.append((local_sb, float(dur), [dict(pt) for pt in pts]))
+                    sig_parts.append((kid, round(local_sb, 4), round(float(dur), 4), len(pts), str(pts[0].get("value")), str(pts[-1].get("value"))))
+                if hit_segs:
+                    shifted_curves.setdefault(kid, []).extend(hit_segs)
+                    track_has_curves = True
+
+        need_tempo = tempo_map is not None and not getattr(tempo_map, "is_constant", True)
+        if not track_has_curves and not need_tempo:
+            return None
+
+        prep_notes, eff_bars, _bpb_r, _lead_s, _core_s = self._prepare_phrase_render_spec(phrase, bpm=bpm)
+        params = dict(voice.payload.get("default_params") or {})
+        params["skip_eval"] = bool(skip_eval)
+        if shifted_curves:
+            params["knob_curves"] = shifted_curves
+        if need_tempo:
+            params["tempo_map"] = tempo_map
+            params["tempo_map_offset_beat"] = clip_s - lead_b
+        req = RenderRequest(
+            phrase_notes=prep_notes,
+            length_bars=eff_bars,
+            beats_per_bar=bpb,
+            bpm=float(bpm),
+            key="C major",
+            voice_name=str(voice.payload.get("name") or voice.id),
+            voice_role=str(voice.payload.get("role") or "instrument"),
+            caption=str(voice.payload.get("caption") or ""),
+            model_ref=str(voice.payload.get("model_ref") or ""),
+            seed=int(realization_node.payload.get("seed", 0) or 0),
+            sample_rate=int(sample_rate),
+            params=params,
+        )
+        res = eng.render(req)
+        sig = f"wauto:{realization_node.id}:{voice.content_hash}:{phrase.content_hash}:{tuple(sig_parts)}:{getattr(tempo_map, 'sig', '')}"
+        return ensure_stereo_f32(res.audio), sig
+
     def _sum_clip_events(
         self,
         graph: ProvenanceGraph,
@@ -122,6 +231,9 @@ class RunnerMixMixin:
         *,
         bpm: float,
         sample_rate: int,
+        min_duration_sec: float = 0.0,
+        auto_by_target: Mapping[tuple[str, str], Sequence[tuple[float, float, Sequence[Mapping[str, Any]]]]] | None = None,
+        tempo_map: Any | None = None,
     ) -> tuple[np.ndarray, float, float]:
         """Sum a list of flat clip events into a single aligned `(stereo_f32, lead_in_sec, tail_sec)` buffer."""
         sec_per_beat = 60.0 / max(1.0, float(bpm))
@@ -129,9 +241,27 @@ class RunnerMixMixin:
         for ev in events:
             r_node = graph.get(str(ev["realization_id"]))
             sha = str(r_node.payload.get("audio_sha256", ""))
-            if not sha or not self.blob_store.has(sha):
-                continue
-            audio, _ = self.blob_store.get_audio(sha, target_sr=sample_rate)
+            auto_hit = (
+                self.render_automated_wasm_clip_audio(
+                    graph,
+                    r_node,
+                    channel_key=str(ev.get("channel") or "main"),
+                    clip_start_beat=float(ev["start_beat"]),
+                    auto_by_target=auto_by_target or {},
+                    bpm=bpm,
+                    sample_rate=sample_rate,
+                    tempo_map=tempo_map,
+                    skip_eval=True,
+                )
+                if (auto_by_target or tempo_map is not None)
+                else None
+            )
+            if auto_hit is not None:
+                audio = auto_hit[0]
+            else:
+                if not sha or not self.blob_store.has(sha):
+                    continue
+                audio, _ = self.blob_store.get_audio(sha, target_sr=sample_rate)
             clip_lead_in = float(Decimal(r_node.payload.get("lead_in_sec", "0")))
             clip_tail = float(Decimal(r_node.payload.get("tail_sec", "0")))
             trim_start_s = float(ev.get("trim_start_sec", 0.0))
@@ -167,7 +297,11 @@ class RunnerMixMixin:
                 seg[-fade_out_n:] *= (0.5 * (1.0 + np.cos(t_out)))[:, None]
 
             eff_lead_in = max(0.0, clip_lead_in - trim_start_s)
-            downbeat_sec = float(ev["start_beat"]) * sec_per_beat
+            downbeat_sec = (
+                float(tempo_map.beat_to_sec(float(ev["start_beat"])))
+                if (tempo_map is not None and not tempo_map.is_constant)
+                else float(ev["start_beat"]) * sec_per_beat
+            )
             audio_start_sec = downbeat_sec - eff_lead_in
             seg_dur_sec = float(len(seg)) / float(sample_rate)
             audio_end_sec = audio_start_sec + seg_dur_sec
@@ -180,7 +314,7 @@ class RunnerMixMixin:
         min_audio_start = min(p[0] for p in prepared)
         lead_in_sec = round(max(0.0, -min_audio_start), 4)
         max_core_end = max(p[1] for p in prepared)
-        max_audio_end = max(p[2] for p in prepared)
+        max_audio_end = max(max(p[2] for p in prepared), float(min_duration_sec))
         tail_sec = round(max(0.0, max_audio_end - max_core_end), 4)
 
         total_samples = max(1, int(round((max_audio_end + lead_in_sec) * sample_rate)))
@@ -211,15 +345,62 @@ class RunnerMixMixin:
         for ev in clip_events:
             by_ch.setdefault(ev["channel"], []).append(ev)
 
-        routed_buffers: dict[str, tuple[np.ndarray, float, float]] = {}
-        for ch_key, evs in by_ch.items():
-            routed_buffers[ch_key] = self._sum_clip_events(graph, evs, bpm=bpm, sample_rate=sample_rate)
+        # Pad channels with time-based FX / sends to the Track's full `length_bars` (`BUG-062`)
+        # so Tape Loop / Tape Memory / Delay / Reverb ring out identically in offline WAV bounce and live Play!
+        tr_node = graph.get(track_id)
+        tr_p = tr_node.payload
+        tr_bars = max(1.0, float(Decimal(str(tr_p.get("length_bars", 8)))))
+        tr_dur_sec = track_total_beats_from_grid(
+            tr_bars, str(tr_p.get("time_sig") or "4/4"), tr_p.get("meter_changes") or ()
+        ) * (60.0 / max(1.0, float(bpm)))
+        time_fx_keys: set[str] = set()
+        pad_all_channels = False
+        if mixer_id is not None and mixer_id in graph:
+            m_node = graph.get(mixer_id)
+            if any(
+                bool(m.get("enabled", True)) and str(m.get("type", "")).lower() in ("delay", "room", "wasm_fx")
+                for m in self._resolve_fx_modules(graph, m_node.payload)
+            ):
+                pad_all_channels = True
+            for cid in (m_node.payload.get("channel_ids") or ()):
+                scid = str(cid)
+                if scid not in graph:
+                    continue
+                cn = graph.get(scid)
+                if cn.kind != "mix_channel":
+                    continue
+                ck_norm = self._norm_ch_key(str(cn.payload.get("channel_key") or cn.id))
+                c_mods = self._resolve_fx_modules(graph, cn.payload)
+                if bool(cn.payload.get("sends")) or any(
+                    bool(m.get("enabled", True)) and str(m.get("type", "")).lower() in ("delay", "room", "wasm_fx")
+                    for m in c_mods
+                ):
+                    time_fx_keys.add(ck_norm)
 
-        # Group automation curves by `(channel_key, param)`
+        # Group automation curves by `(channel_key, param)` BEFORE clip summing so WASM synth knob curves & Tempo Map apply!
         auto_by_target: dict[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] = {}
         for a in auto_events:
             auto_by_target.setdefault((a["channel"], a["param"]), []).append(
                 (a["start_beat"], a["duration_beats"], a["points"])
+            )
+        tempo_map = TempoMap.from_automation_segments(bpm, auto_by_target.get(("master", "bpm"), ()))
+        if not tempo_map.is_constant:
+            tr_total_b = track_total_beats_from_grid(
+                tr_bars, str(tr_p.get("time_sig") or "4/4"), tr_p.get("meter_changes") or ()
+            )
+            tr_dur_sec = float(tempo_map.beat_to_sec(tr_total_b))
+
+        routed_buffers: dict[str, tuple[np.ndarray, float, float]] = {}
+        for ch_key, evs in by_ch.items():
+            min_dur = tr_dur_sec if (pad_all_channels or self._norm_ch_key(ch_key) in time_fx_keys) else 0.0
+            routed_buffers[ch_key] = self._sum_clip_events(
+                graph,
+                evs,
+                bpm=bpm,
+                sample_rate=sample_rate,
+                min_duration_sec=min_dur,
+                auto_by_target=auto_by_target,
+                tempo_map=tempo_map,
             )
 
         if mixer_id is None:
@@ -229,12 +410,12 @@ class RunnerMixMixin:
                 gain_segs = auto_by_target.get((ch_key, "gain_db"), [])
                 pan_segs = auto_by_target.get((ch_key, "pan"), [])
                 g = (
-                    evaluate_automation_samples(gain_segs, num_samples=len(buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=0.0)
+                    evaluate_automation_samples(gain_segs, num_samples=len(buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=0.0, tempo_map=tempo_map)
                     if gain_segs
                     else 0.0
                 )
                 pn = (
-                    evaluate_automation_samples(pan_segs, num_samples=len(buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=0.0)
+                    evaluate_automation_samples(pan_segs, num_samples=len(buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=0.0, tempo_map=tempo_map)
                     if pan_segs
                     else 0.0
                 )
@@ -254,6 +435,7 @@ class RunnerMixMixin:
             auto_by_target=auto_by_target,
             consumed_keys=consumed_keys,
             is_root_board=True,
+            tempo_map=tempo_map,
         )
 
         # Pass any unmapped Track channels cleanly through to Master at 0 dB + emit warning (TM-3)
@@ -696,6 +878,7 @@ class RunnerMixMixin:
         auto_by_target: Mapping[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] | None = None,
         consumed_keys: set[str] | None = None,
         is_root_board: bool = False,
+        tempo_map: Any | None = None,
     ) -> tuple[np.ndarray, float, float]:
         """Recursively render a `mix_board`, `mix_channel`, `track`, or `realization` into aligned stereo audio."""
         if node_id in visiting:
@@ -753,8 +936,19 @@ class RunnerMixMixin:
                     routed_buffers=routed_buffers,
                     auto_by_target=auto_by_target,
                 )
+                fx_kc = collect_fx_knob_curves(
+                    autos,
+                    fx_chain_id=str(p.get("fx_chain_node_id") or ""),
+                    channel_key=ch_key,
+                    modules=modules,
+                    num_samples=len(raw_buf),
+                    sample_rate=sample_rate,
+                    bpm=bpm,
+                    lead_in_sec=lead,
+                    tempo_map=tempo_map,
+                )
                 proc_buf, added_tail = process_fx_chain(
-                    raw_buf, sample_rate, modules, extend_tail=True, sidechain_buffers=sc_bufs
+                    raw_buf, sample_rate, modules, extend_tail=True, sidechain_buffers=sc_bufs, fx_knob_curves=fx_kc or None
                 )
                 tail = round(tail + added_tail, 4)
 
@@ -763,12 +957,12 @@ class RunnerMixMixin:
                 g_segs = autos.get((ch_key, "gain_db"), [])
                 p_segs = autos.get((ch_key, "pan"), [])
                 gain_param: float | np.ndarray = (
-                    evaluate_automation_samples(g_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_gain)
+                    evaluate_automation_samples(g_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_gain, tempo_map=tempo_map)
                     if g_segs
                     else base_gain
                 )
                 pan_param: float | np.ndarray = (
-                    evaluate_automation_samples(p_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_pan)
+                    evaluate_automation_samples(p_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_pan, tempo_map=tempo_map)
                     if p_segs
                     else base_pan
                 )
@@ -821,6 +1015,7 @@ class RunnerMixMixin:
                         routed_buffers=routed_buffers,
                         auto_by_target=auto_by_target,
                         consumed_keys=consumed_keys,
+                        tempo_map=tempo_map,
                     )
                     if not muted:
                         summed_items.append((c_buf, c_lead, c_tail))
@@ -836,8 +1031,19 @@ class RunnerMixMixin:
                     routed_buffers=routed_buffers,
                     auto_by_target=auto_by_target,
                 )
+                fx_kc = collect_fx_knob_curves(
+                    autos,
+                    fx_chain_id=str(p.get("fx_chain_node_id") or ""),
+                    channel_key=board_key,
+                    modules=modules,
+                    num_samples=len(raw_buf),
+                    sample_rate=sample_rate,
+                    bpm=bpm,
+                    lead_in_sec=lead,
+                    tempo_map=tempo_map,
+                )
                 proc_buf, added_tail = process_fx_chain(
-                    raw_buf, sample_rate, modules, extend_tail=True, sidechain_buffers=sc_bufs
+                    raw_buf, sample_rate, modules, extend_tail=True, sidechain_buffers=sc_bufs, fx_knob_curves=fx_kc or None
                 )
                 tail = round(tail + added_tail, 4)
                 base_gain = self._resolve_decimal_param(graph, p, "gain_node_id", "gain_db", 0.0)
@@ -845,12 +1051,12 @@ class RunnerMixMixin:
                 g_segs = autos.get((board_key, "gain_db"), [])
                 p_segs = autos.get((board_key, "pan"), [])
                 gain_param = (
-                    evaluate_automation_samples(g_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_gain)
+                    evaluate_automation_samples(g_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_gain, tempo_map=tempo_map)
                     if g_segs
                     else base_gain
                 )
                 pan_param = (
-                    evaluate_automation_samples(p_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_pan)
+                    evaluate_automation_samples(p_segs, num_samples=len(proc_buf), sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, default_value=base_pan, tempo_map=tempo_map)
                     if p_segs
                     else base_pan
                 )

@@ -1,0 +1,175 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_cymbal_plate_v1",
+  "name": "Gestate Physical Bronze Cymbal Plate (4-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 3.0,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "724125f9edfb751b0dfd45c68a71b51beb555fff0864bddf78783551eee3a41f",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 1,
+    "state_bytes": 135336,
+    "slot_count": 19,
+    "slot_types": [
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 4,
+      "id": "plate_bright",
+      "label": "Plate Bright",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 18,
+      "id": "turbulence",
+      "label": "Turbulence",
+      "default": 0.62,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 17,
+      "id": "decay_knob",
+      "label": "Decay Knob",
+      "default": 0.65,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "hit": [
+        [
+          0,
+          1,
+          2,
+          3
+        ],
+        [
+          5,
+          6,
+          7,
+          8
+        ],
+        [
+          9,
+          10,
+          11,
+          12
+        ],
+        [
+          13,
+          14,
+          15,
+          16
+        ]
+      ]
+    }
+  },
+  "drum_map": {
+    "42": "Closed Hat",
+    "46": "Open Hat",
+    "49": "B20 Crash",
+    "51": "Bronze Ride",
+    "52": "Dark China",
+    "55": "Splash",
+    "57": "Heavy Crash"
+  },
+  "presets": [
+    {
+      "id": "b20_jazz",
+      "label": "B20 Jazz Ride",
+      "knobs": {
+        "plate_bright": 0.52,
+        "turbulence": 0.45,
+        "decay_knob": 0.6
+      },
+      "description": "Warm articulated jazz bronze"
+    },
+    {
+      "id": "bright_crash",
+      "label": "Bright Crash",
+      "knobs": {
+        "plate_bright": 0.85,
+        "turbulence": 0.78,
+        "decay_knob": 0.82
+      },
+      "description": "Explosive shimmering crash plate"
+    },
+    {
+      "id": "dark_trash",
+      "label": "Dark China / Trash",
+      "knobs": {
+        "plate_bright": 0.3,
+        "turbulence": 0.92,
+        "decay_knob": 0.45
+      },
+      "description": "Short turbulent nonlinear sizzle"
+    },
+    {
+      "id": "dry_studio",
+      "label": "Dry Studio",
+      "knobs": {
+        "plate_bright": 0.58,
+        "turbulence": 0.3,
+        "decay_knob": 0.35
+      },
+      "description": "Tight controlled cymbal decay"
+    }
+  ],
+  "family": "percussion",
+  "tags": [
+    "cymbal",
+    "metal",
+    "bronze",
+    "crash",
+    "ride",
+    "hihat",
+    "china",
+    "drums"
+  ],
+  "description": "Nonlinear dispersive B20 bronze cymbal plate kit (hat/ride/crash/china)"
+}

@@ -1,0 +1,139 @@
+{
+  "format": "super-studio-wasm-fx/v1",
+  "id": "gestate_robot_voice_v1",
+  "name": "Vintage Robot Voice (Ring-Mod + Metal Throat)",
+  "category": "modulation",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_tail_sec": 0.35,
+  "wasm": {
+    "file": "fx.wasm",
+    "sha256": "1681501137d5360c53670594f54819d7b79879e2dcab7136a2d718d1c7f95cd8",
+    "abi": "gestate-fx-block-v1",
+    "sample_rate": 48000,
+    "in_channels": 2,
+    "out_channels": 2,
+    "in_l_slot": 1,
+    "in_r_slot": 5,
+    "state_bytes": 20592,
+    "slot_count": 6,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "fmax",
+      "sin"
+    ]
+  },
+  "knobs": [
+    {
+      "slot": 0,
+      "id": "wet",
+      "label": "Wet",
+      "default": 0.88,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "carrier",
+      "label": "Carrier Hz",
+      "default": 0.42,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 3,
+      "id": "metallic",
+      "label": "Metal Tube",
+      "default": 0.66,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "crunch",
+      "label": "LPC Grit",
+      "default": 0.48,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "presets": [
+    {
+      "id": "classic_1978",
+      "label": "1978 Kraftwerk Robot",
+      "description": "Classic vintage ring-mod & metallic vocal-tube robot voice",
+      "knobs": {
+        "wet": 0.88,
+        "carrier": 0.42,
+        "metallic": 0.66,
+        "crunch": 0.48
+      }
+    },
+    {
+      "id": "dalek_cylon",
+      "label": "Dalek / Cylon Ring-Mod",
+      "description": "Deep growling 45 Hz ring-modulator metallic voice",
+      "knobs": {
+        "wet": 0.94,
+        "carrier": 0.24,
+        "metallic": 0.78,
+        "crunch": 0.66
+      }
+    },
+    {
+      "id": "speak_spell",
+      "label": "Speak & Spell Toy",
+      "description": "Gritty 1979 LPC toy chest-speaker robot voice",
+      "knobs": {
+        "wet": 0.86,
+        "carrier": 0.58,
+        "metallic": 0.5,
+        "crunch": 0.82
+      }
+    },
+    {
+      "id": "cyber_android",
+      "label": "Cyber-Android Intercom",
+      "description": "Crisp high-carrier futuristic neon city AI announcer",
+      "knobs": {
+        "wet": 0.8,
+        "carrier": 0.72,
+        "metallic": 0.58,
+        "crunch": 0.34
+      }
+    }
+  ],
+  "family": "experimental",
+  "tags": [
+    "robot",
+    "vocoder",
+    "ringmod",
+    "scifi",
+    "alien",
+    "cyber",
+    "voice",
+    "metal"
+  ],
+  "description": "Vintage sci-fi robot voice ring-modulator & metallic formant box"
+}

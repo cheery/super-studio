@@ -1,0 +1,217 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_shaker_bells_v1",
+  "name": "Gestate Sleigh Bells, Maracas & Tambourine (6-Voice Stereo)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 1.8,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "ccaa23362b79b9122b25a01395510a9e1628560af1066a35f2ecd27a7705ea52",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 2,
+    "state_bytes": 672120,
+    "slot_count": 28,
+    "slot_types": [
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 6,
+      "id": "shimmer",
+      "label": "Shimmer",
+      "default": 0.68,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "shake",
+      "label": "Shake",
+      "default": 0.56,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "body",
+      "label": "Body",
+      "default": 0.52,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 27,
+      "id": "room",
+      "label": "Room",
+      "default": 0.22,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "hit": [
+        [
+          0,
+          1,
+          2,
+          3
+        ],
+        [
+          7,
+          8,
+          9,
+          10
+        ],
+        [
+          11,
+          12,
+          13,
+          14
+        ],
+        [
+          15,
+          16,
+          17,
+          18
+        ],
+        [
+          19,
+          20,
+          21,
+          22
+        ],
+        [
+          23,
+          24,
+          25,
+          26
+        ]
+      ]
+    }
+  },
+  "drum_map": {
+    "54": "Tambourine Hit",
+    "55": "Tambourine Shake",
+    "56": "Tambourine Rim",
+    "69": "Cabasa Shaker",
+    "70": "Maracas Forward",
+    "71": "Maracas Back",
+    "82": "Sleigh Bells Soft",
+    "83": "Sleigh Bells Shake",
+    "84": "Sleigh Bells Accent"
+  },
+  "presets": [
+    {
+      "id": "winter_sleigh",
+      "label": "Joulukulkuset (Winter Sleigh)",
+      "knobs": {
+        "shimmer": 0.78,
+        "shake": 0.68,
+        "body": 0.44,
+        "room": 0.34
+      },
+      "description": "Sparkling frosty Finnish sleigh-bell strap in crisp winter hall air"
+    },
+    {
+      "id": "studio_maracas",
+      "label": "Studio Gourd Maracas",
+      "knobs": {
+        "shimmer": 0.48,
+        "shake": 0.52,
+        "body": 0.72,
+        "room": 0.14
+      },
+      "description": "Warm close-miked wooden gourd maracas & dry sandy bead rattle"
+    },
+    {
+      "id": "rave_tambourine",
+      "label": "Rave Club Tambourine",
+      "knobs": {
+        "shimmer": 0.86,
+        "shake": 0.42,
+        "body": 0.64,
+        "room": 0.24
+      },
+      "description": "Tight punchy skin slap & bright cutting brass zills for 140+ BPM rave"
+    },
+    {
+      "id": "dry_foley",
+      "label": "Dry Close Studio",
+      "knobs": {
+        "shimmer": 0.56,
+        "shake": 0.36,
+        "body": 0.58,
+        "room": 0.04
+      },
+      "description": "Bone-dry tight handheld percussion ready for external Tape Loop or Hall FX"
+    }
+  ],
+  "family": "percussion",
+  "tags": [
+    "sleigh_bells",
+    "joulukulkuset",
+    "maracas",
+    "marakassi",
+    "tambourine",
+    "tamburiini",
+    "shaker",
+    "cabasa",
+    "christmas",
+    "percussion",
+    "physical",
+    "stereo"
+  ],
+  "description": "Physical-modeling stereo sleigh bells (joulukulkuset), PhISEM wooden maracas/cabasa & skin+brass tambourine"
+}

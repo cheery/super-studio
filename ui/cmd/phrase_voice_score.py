@@ -224,6 +224,140 @@ class CmdPhraseVoiceScoreMixin:
             res = c.update_node(pid, {"payload": p})
             return f"Phrase meter = {ts}", res, True, format_command("phrase.set_meter", pid, ts)
 
+        if v == "phrase.set_tails":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.set_tails <phrase_id> [lead=0..16] [tail=0..16] [trim=true|false]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            p = phrase.payload_copy()
+            cur_lead = float(Decimal(str(p.get("lead_in_beats", "0"))))
+            cur_tail = float(Decimal(str(p.get("tail_out_beats", "0"))))
+            new_lead = round(float(kw["lead"]), 4) if "lead" in kw else cur_lead
+            new_tail = round(float(kw["tail"]), 4) if "tail" in kw else cur_tail
+            if not (0.0 <= new_lead <= 16.0):
+                raise ValueError(f"`lead` must be in [0, 16] beats, got {new_lead}")
+            if not (0.0 <= new_tail <= 16.0):
+                raise ValueError(f"`tail` must be in [0, 16] beats, got {new_tail}")
+            trim_notes = _as_bool(kw.get("trim"), False)
+            notes = [dict(n) for n in (p.get("notes") or [])]
+            oob = [n for n in notes if float(Decimal(str(n.get("start_beat", "0")))) < -new_lead - 1e-6]
+            if oob:
+                if not trim_notes:
+                    raise ValueError(
+                        f"Cannot shrink lead_in_beats to {new_lead:g}: {len(oob)} note(s) start before -{new_lead:g} (pass trim=true to drop them)"
+                    )
+                notes = [n for n in notes if float(Decimal(str(n.get("start_beat", "0")))) >= -new_lead - 1e-6]
+                p["notes"] = notes
+            if new_lead > 1e-6:
+                p["lead_in_beats"] = Decimal(str(new_lead))
+            else:
+                p.pop("lead_in_beats", None)
+            if new_tail > 1e-6:
+                p["tail_out_beats"] = Decimal(str(new_tail))
+            else:
+                p.pop("tail_out_beats", None)
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command("phrase.set_tails", pid, lead=new_lead, tail=new_tail, **({"trim": True} if trim_notes else {}))
+            trimmed_cnt = len(oob) if (oob and trim_notes) else 0
+            return f"Phrase tails: lead={new_lead:g}b, tail={new_tail:g}b", {"trimmed_notes": trimmed_cnt, **res}, True, canon
+
+        if v == "phrase.add_auto":
+            if len(args) < 1:
+                raise ValueError(
+                    "Usage: phrase.add_auto <phrase_id> param=knob.<id> [beat=0] [dur=<beats>] [from=0.1] [to=0.9]"
+                )
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            if not phrase.is_editable:
+                raise ValueError(f"Phrase `{pid}` is derived (immutable) — Thaw a copy to attach automations")
+            param = str(kw.get("param") or "").strip().lower()
+            if not param:
+                raise ValueError("`phrase.add_auto` requires `param=knob.<id>`")
+            from core.midi_cc import splice_phrase_automation
+
+            bpb = beats_per_bar(str(phrase.payload.get("time_sig") or "4/4"))
+            def_dur = max(1.0, float(Decimal(str(phrase.payload.get("length_bars", 4)))) * bpb)
+            min_b = -float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
+            sb = max(min_b, float(kw.get("beat", "0")))
+            dur = max(0.25, float(kw.get("dur", str(def_dur))))
+            v0 = float(kw.get("from", "0.15"))
+            v1 = float(kw.get("to", "0.85"))
+            lbl = str(kw.get("label") or (param[5:] if param.startswith("knob.") else param)).strip()
+            undo_before = len(g._undo_stack)
+            c_node = g.create_node(
+                "curve",
+                {
+                    "target_param": param,
+                    "unit": "",
+                    "points": [
+                        {"beat": Decimal("0"), "value": Decimal(f"{v0:.4f}".rstrip("0").rstrip(".") or "0"), "interp": "linear"},
+                        {"beat": Decimal(f"{dur:.4f}".rstrip("0").rstrip(".") or "1"), "value": Decimal(f"{v1:.4f}".rstrip("0").rstrip(".") or "0"), "interp": "linear"},
+                    ],
+                },
+                name=f"Phrase: {lbl}",
+                label=f"{phrase.name or pid} · {lbl}",
+            )
+            p = phrase.payload_copy()
+            autos = list(p.get("automations") or ())
+            auto_id = f"pauto_{c_node.id}"
+            new_au = {
+                "auto_id": auto_id,
+                "curve_node_id": c_node.id,
+                "param": param,
+                "start_beat": Decimal(f"{sb:.4f}".rstrip("0").rstrip(".") or "0"),
+                "duration_beats": Decimal(f"{dur:.4f}".rstrip("0").rstrip(".") or "1"),
+                "label": lbl,
+            }
+            p["automations"] = splice_phrase_automation(autos, new_au)
+            g.update_node(pid, payload=p)
+            while len(g._undo_stack) > undo_before + 1:
+                g._undo_stack.pop()
+            c._save()
+            canon = format_command("phrase.add_auto", pid, param=param, beat=sb, dur=dur, **{"from": v0, "to": v1})
+            return (
+                f"Added phrase automation `{param}` on {phrase.name or pid}",
+                {"auto_id": auto_id, "curve": c_node.to_dict(), "phrase": g.get(pid).to_dict()},
+                True,
+                canon,
+            )
+
+        if v == "phrase.remove_auto":
+            if len(args) < 2:
+                raise ValueError("Usage: phrase.remove_auto <phrase_id> <auto_id|param|all>")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            tgt = args[1].strip().lower()
+            p = phrase.payload_copy()
+            before = list(p.get("automations") or ())
+            if tgt in ("all", "*"):
+                after = []
+            else:
+                after = [
+                    a for a in before
+                    if str(a.get("auto_id") or "").lower() != tgt
+                    and str(a.get("param") or "").lower() != tgt
+                    and str(a.get("curve_node_id") or "").lower() != tgt
+                ]
+            if len(after) == len(before):
+                raise ValueError(f"No phrase automation matching `{args[1]}` on {pid}")
+            if after:
+                p["automations"] = after
+            else:
+                p.pop("automations", None)
+            res = c.update_node(pid, {"payload": p})
+            return (
+                f"Removed {len(before) - len(after)} phrase automation(s) from {phrase.name or pid}",
+                {"removed": len(before) - len(after), **res},
+                True,
+                format_command("phrase.remove_auto", pid, args[1]),
+            )
+
         if v == "note.move_many":
             if len(args) < 1 or "indices" not in kw:
                 raise ValueError("Usage: note.move_many <phrase_id> indices=0,1 dbeat=1.0 dpitch=0")
@@ -233,14 +367,15 @@ class CmdPhraseVoiceScoreMixin:
             dpitch = int(kw.get("dpitch", "0"))
             phrase = g.get(pid)
             p = phrase.payload_copy()
+            min_allowed = -float(Decimal(str(p.get("lead_in_beats", "0"))))
             notes = [dict(n) for n in (p.get("notes") or [])]
             if not idxs:
                 raise ValueError("No note indices specified")
             min_b = min(float(notes[i].get("start_beat", 0.0)) for i in idxs if 0 <= i < len(notes))
-            eff_db = max(-min_b, dbeat)
+            eff_db = max(min_allowed - min_b, dbeat)
             for i in idxs:
                 if 0 <= i < len(notes):
-                    notes[i]["start_beat"] = max(0.0, round((float(notes[i].get("start_beat", 0.0)) + eff_db) * 16.0) / 16.0)
+                    notes[i]["start_beat"] = max(min_allowed, round((float(notes[i].get("start_beat", 0.0)) + eff_db) * 16.0) / 16.0)
                     notes[i]["pitch"] = max(0, min(127, int(notes[i].get("pitch", 60)) + dpitch))
             p["notes"] = notes
             res = c.update_node(pid, {"payload": p})
@@ -398,11 +533,12 @@ class CmdPhraseVoiceScoreMixin:
             offset_b = float(kw.get("offset_beat", "0"))
             phrase = g.get(pid)
             p = phrase.payload_copy()
+            min_allowed = -float(Decimal(str(p.get("lead_in_beats", "0"))))
             notes = [dict(n) for n in (p.get("notes") or [])]
             start_idx = len(notes)
             for item in raw_list:
                 nt = dict(item)
-                nt["start_beat"] = max(0.0, float(nt.get("start_beat", 0.0)) + offset_b)
+                nt["start_beat"] = max(min_allowed, float(nt.get("start_beat", 0.0)) + offset_b)
                 nt["dur_beats"] = max(0.0625, float(nt.get("dur_beats", nt.get("duration_beats", 0.5))))
                 nt["pitch"] = max(0, min(127, int(nt.get("pitch", 60))))
                 nt["velocity"] = max(1, min(127, int(nt.get("velocity", 96))))
@@ -720,10 +856,20 @@ class CmdPhraseVoiceScoreMixin:
                     vp["model_ref"] = DEFAULT_STEM_MODEL_REF
                 dp.setdefault("instrument", "piano")
             elif str(vp.get("engine_id", "")).strip() == "wasm_synth":
+                if "cartridge" in kw and kw["cartridge"].strip():
+                    vp["model_ref"] = kw["cartridge"].strip()
                 if not str(vp.get("model_ref", "")).strip():
                     carts = discover_cartridges()
                     if carts:
                         vp["model_ref"] = carts[0].id
+                if "wasm_sha256" in kw and kw["wasm_sha256"].strip():
+                    dp["wasm_sha256"] = kw["wasm_sha256"].strip().lower()
+                elif ("model" in kw or "cartridge" in kw) and str(vp.get("model_ref", "")).strip():
+                    try:
+                        resolved_c = resolve_cartridge(str(vp["model_ref"]))
+                        dp["wasm_sha256"] = resolved_c.wasm_sha256
+                    except Exception:
+                        dp.pop("wasm_sha256", None)
             vp["default_params"] = dp
             forced = forced_role_for_engine(str(vp.get("engine_id", "")), str(vp.get("model_ref", "")))
             if forced is not None:

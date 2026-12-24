@@ -1,0 +1,284 @@
+# @id: gestate_waterdrop_fx_v1
+# @name: Vesipisara (Waterdrop FX)
+# @category: modulation
+# @tail_sec: 2.8
+# @knob.wet: label=Wet, default=0.52, min=0.0, max=1.0, step=0.05
+# @knob.density: label=Drips, default=0.50, min=0.0, max=1.0, step=0.05
+# @knob.bloop: label=Bloop, default=0.76, min=0.0, max=1.0, step=0.05
+# @knob.cave: label=Cave, default=0.52, min=0.0, max=1.0, step=0.05
+# Liquid Minnaert water-droplet condenser & cavernous dripping echo.
+# Signal-excited (exact 0.0 at idle): condenses sustained strings, pads & vocals
+# into unmistakable upward-chirping stereo water droplets ("bloop / plip!")
+# echoing across a cool subterranean cavern, and splashes on percussive hits.
+
+# ── Stereo Audio Inputs ──────────────────────────────────────────────────
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+# ── Tweakable Knobs (distinct Chan Float prevents CSE merge) ─────────────
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.52 ::: mkSig (wait wetChan)
+
+densityChan : Chan Float
+densityChan = chan
+density : Sig Float
+density = 0.50 ::: mkSig (wait densityChan)
+
+bloopChan : Chan Float
+bloopChan = chan
+bloop : Sig Float
+bloop = 0.76 ::: mkSig (wait bloopChan)
+
+caveChan : Chan Float
+caveChan = chan
+cave : Sig Float
+cave = 0.52 ::: mkSig (wait caveChan)
+
+# ── Clamped Control Signals ──────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = !unit wet
+
+dens : Sig Float
+dens = !unit density
+
+bpAmt : Sig Float
+bpAmt = !unit bloop
+
+caveAmt : Sig Float
+caveAmt = !unit cave
+
+# ── Signal Envelope & Transient Detector (Exact 0.0 at idle!) ────────────
+absL : Sig Float
+absL = map (x => abs x) inL
+
+absR : Sig Float
+absR = map (x => abs x) inR
+
+fastEnvL : Sig Float
+fastEnvL = lowpassOnePole 36.0 absL
+
+slowEnvL : Sig Float
+slowEnvL = lowpassOnePole 5.5 absL
+
+fastEnvR : Sig Float
+fastEnvR = lowpassOnePole 36.0 absR
+
+slowEnvR : Sig Float
+slowEnvR = lowpassOnePole 5.5 absR
+
+# Soft-compressed drive envelope: exact 0.0 on silence, healthy 0.5..0.95 on real music!
+drvFn : Float -> Float
+drvFn e = softClip (6.2 * e)
+
+drvL : Sig Float
+drvL = !drvFn fastEnvL
+
+drvR : Sig Float
+drvR = !drvFn fastEnvR
+
+transFn : Float -> Float -> Float
+transFn f s = clamp 0.0 1.0 (7.0 * (f - s))
+
+transL : Sig Float
+transL = zip transFn fastEnvL slowEnvL
+
+transR : Sig Float
+transR = zip transFn fastEnvR slowEnvR
+
+# ── Upward-Chirping Water-Droplet Condensation Clocks ────────────────────
+# Four mutually-prime asynchronous droplet clocks so drips fall organically across stereo space
+rateScale : Sig Float
+rateScale = 0.42 + 1.48 * dens
+
+u1 : Sig Float
+u1 = map (x => clamp 0.0 1.0 (0.5 * (x + 1.0))) (saw (0.67 * rateScale))
+
+u2 : Sig Float
+u2 = map (x => clamp 0.0 1.0 (0.5 * (x + 1.0))) (saw (1.09 * rateScale))
+
+u3 : Sig Float
+u3 = map (x => clamp 0.0 1.0 (0.5 * (x + 1.0))) (saw (1.51 * rateScale))
+
+u4 : Sig Float
+u4 = map (x => clamp 0.0 1.0 (0.5 * (x + 1.0))) (saw (2.03 * rateScale))
+
+# Authentic liquid bubble envelope: crisp ~80 ms drop window (smooth 4 ms onset, exponential-like tail)
+dropEnvFn : Float -> Float
+dropEnvFn u =
+    let t = clamp 0.0 1.0 (u / 0.11)
+        inv = 1.0 - t
+        rise = clamp 0.0 1.0 (t * 14.0)
+        gate = clamp 0.0 1.0 ((0.112 - u) * 260.0)
+    in gate * rise * inv * inv
+
+# Concave upward Minnaert chirp curve: starts low and rockets rapidly UP into target pitch ("b-WOO-ip!")
+dropChirpFn : Float -> Float
+dropChirpFn u =
+    let t = clamp 0.0 1.0 (u / 0.11)
+        inv = 1.0 - t
+    in 1.0 - inv * inv * inv
+
+# Micro water-surface splash impulse right at t=0 of each droplet
+splashEnvFn : Float -> Float
+splashEnvFn u =
+    let t = clamp 0.0 1.0 (u / 0.014)
+        inv = 1.0 - t
+        gate = clamp 0.0 1.0 ((0.015 - u) * 320.0)
+    in gate * inv * inv
+
+e1 : Sig Float
+e1 = !dropEnvFn u1
+
+e2 : Sig Float
+e2 = !dropEnvFn u2
+
+e3 : Sig Float
+e3 = !dropEnvFn u3
+
+e4 : Sig Float
+e4 = !dropEnvFn u4
+
+c1 : Sig Float
+c1 = !dropChirpFn u1
+
+c2 : Sig Float
+c2 = !dropChirpFn u2
+
+c3 : Sig Float
+c3 = !dropChirpFn u3
+
+c4 : Sig Float
+c4 = !dropChirpFn u4
+
+sp1 : Sig Float
+sp1 = !splashEnvFn u1
+
+sp2 : Sig Float
+sp2 = !splashEnvFn u2
+
+sp3 : Sig Float
+sp3 = !splashEnvFn u3
+
+sp4 : Sig Float
+sp4 = !splashEnvFn u4
+
+# Minnaert bubble target pitches (slowly drifting cavern drops across 520 Hz .. 2100 Hz)
+# Chirp starts at (1 - 0.48 * bpAmt) * target and sweeps smoothly UP to (1 + 0.08 * bpAmt) * target!
+chirpMul : Sig Float -> Sig Float
+chirpMul c = (1.0 - 0.48 * bpAmt) + (0.56 * bpAmt) * c
+
+f1 : Sig Float
+f1 = map (x => clamp 240.0 4600.0 x) ((580.0 + 340.0 * (0.5 + 0.5 * sine 0.17)) * chirpMul c1)
+
+f2 : Sig Float
+f2 = map (x => clamp 280.0 5200.0 x) ((860.0 + 460.0 * (0.5 + 0.5 * sine 0.23)) * chirpMul c2)
+
+f3 : Sig Float
+f3 = map (x => clamp 340.0 5800.0 x) ((1180.0 + 540.0 * (0.5 + 0.5 * sine 0.11)) * chirpMul c3)
+
+f4 : Sig Float
+f4 = map (x => clamp 420.0 6400.0 x) ((1580.0 + 660.0 * (0.5 + 0.5 * sine 0.29)) * chirpMul c4)
+
+# Input-colored liquid droplets: BOTH pure Minnaert bubble sine (gated by drvL/drvR)
+# AND high-Q resonant bandpass filtering of the actual input audio + tiny capillary splash!
+n1 : Sig Float
+n1 = white 17
+
+n2 : Sig Float
+n2 = white 31
+
+hpInL : Sig Float
+hpInL = highpassSvf 220.0 0.14 inL
+
+hpInR : Sig Float
+hpInR = highpassSvf 220.0 0.14 inR
+
+drop1L : Sig Float
+drop1L = (0.62 * drvL * sine f1 + 2.40 * bandpassSvf f1 0.028 hpInL) * e1
+       + 0.16 * drvL * bandpassSvf 3600.0 0.24 n1 * sp1
+
+drop2R : Sig Float
+drop2R = (0.62 * drvR * sine f2 + 2.40 * bandpassSvf f2 0.028 hpInR) * e2
+       + 0.16 * drvR * bandpassSvf 4200.0 0.24 n2 * sp2
+
+drop3L : Sig Float
+drop3L = (0.52 * drvL * sine f3 + 2.20 * bandpassSvf f3 0.026 hpInL) * e3
+       + 0.14 * drvL * bandpassSvf 4800.0 0.24 n1 * sp3
+
+drop4R : Sig Float
+drop4R = (0.52 * drvR * sine f4 + 2.20 * bandpassSvf f4 0.026 hpInR) * e4
+       + 0.14 * drvR * bandpassSvf 5200.0 0.24 n2 * sp4
+
+# Direct transient liquid ring on sharp percussive hits
+trHzL : Sig Float
+trHzL = map (x => clamp 380.0 4200.0 x) ((740.0 + 380.0 * (0.5 + 0.5 * sine 0.41)) * (1.0 + 0.55 * bpAmt * (1.0 - transL)))
+
+trHzR : Sig Float
+trHzR = map (x => clamp 380.0 4200.0 x) ((880.0 + 420.0 * (0.5 + 0.5 * sine 0.37)) * (1.0 + 0.55 * bpAmt * (1.0 - transR)))
+
+trDropL : Sig Float
+trDropL = (0.45 * transL * sine trHzL + 1.80 * bandpassSvf trHzL 0.032 hpInL) * transL
+
+trDropR : Sig Float
+trDropR = (0.45 * transR * sine trHzR + 1.80 * bandpassSvf trHzR 0.032 hpInR) * transR
+
+# Stereo droplet field (wide L/R condensation with subtle cross-presence)
+dripsL : Sig Float
+dripsL = dcBlock (0.85 * drop1L + 0.72 * drop3L + 0.20 * drop2R + 0.55 * trDropL)
+
+dripsR : Sig Float
+dripsR = dcBlock (0.85 * drop2R + 0.72 * drop4R + 0.20 * drop1L + 0.55 * trDropR)
+
+# ── Cavernous Stereo Dripping Multi-Tap Echo & Stone Tank ────────────────
+delPosL : Sig Float
+delPosL = map (x => clamp 6000.0 30000.0 x) ((12400.0 + 11500.0 * caveAmt) * (1.0 + 0.003 * sine 0.41))
+
+delPosR : Sig Float
+delPosR = map (x => clamp 6000.0 31500.0 x) ((17200.0 + 12500.0 * caveAmt) * (1.0 + 0.003 * sine 0.33))
+
+echoL : Sig Float
+echoL = slide 32768 (old x => softClip (x + 0.56 * old)) delPosL (dripsL + 0.30 * dripsR) - (dripsL + 0.30 * dripsR)
+
+echoR : Sig Float
+echoR = slide 32768 (old x => softClip (x + 0.56 * old)) delPosR (dripsR + 0.30 * dripsL) - (dripsR + 0.30 * dripsL)
+
+# Cool wet stone cave reflection (Schroeder allpass + prime damped echoes)
+caveInL : Sig Float
+caveInL = allpass 0.0061 0.62 (dripsL + 0.75 * echoL)
+
+caveInR : Sig Float
+caveInR = allpass 0.0073 0.62 (dripsR + 0.75 * echoR)
+
+stoneL : Sig Float
+stoneL = 0.36 * damped 0.0281 0.89 0.25 caveInL + 0.34 * damped 0.0367 0.91 0.27 caveInL + 0.30 * damped 0.0431 0.92 0.29 caveInR
+
+stoneR : Sig Float
+stoneR = 0.36 * damped 0.0293 0.89 0.25 caveInR + 0.34 * damped 0.0389 0.91 0.27 caveInR + 0.30 * damped 0.0449 0.92 0.29 caveInL
+
+wetL : Sig Float
+wetL = lowpassSvf 7400.0 0.14 (dcBlock (dripsL + 0.72 * echoL + (0.95 * caveAmt) * stoneL))
+
+wetR : Sig Float
+wetR = lowpassSvf 7400.0 0.14 (dcBlock (dripsR + 0.72 * echoR + (0.95 * caveAmt) * stoneR))
+
+# True 0..100% Dry/Wet blend (usable both as insert AND as 100% Wet Aux Send!)
+outL : Sig Float
+outL = brickwall 0.92 ((1.0 - wMix) * inL + (1.18 * wMix) * wetL)
+
+outR : Sig Float
+outR = brickwall 0.92 ((1.0 - wMix) * inR + (1.18 * wMix) * wetR)
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

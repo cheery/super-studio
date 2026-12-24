@@ -29,6 +29,84 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             )
         return self._engines[engine_id]
 
+    @staticmethod
+    def _prepare_phrase_render_spec(
+        phrase: Node, *, bpm: float
+    ) -> tuple[tuple[dict[str, Any], ...], float, float, float, float | None]:
+        """Prepare `(render_notes, req_length_bars, bpb, phrase_lead_sec, phrase_core_sec)` honoring Front/Back tails (`SPEC-052`)."""
+        bpb = beats_per_bar(phrase.payload.get("time_sig", "4/4"))
+        core_bars = float(Decimal(phrase.payload["length_bars"]))
+        lead_b = float(Decimal(str(phrase.payload.get("lead_in_beats", "0"))))
+        tail_b = float(Decimal(str(phrase.payload.get("tail_out_beats", "0"))))
+        raw_notes = tuple(phrase.payload["notes"])
+        if lead_b <= 1e-6 and tail_b <= 1e-6:
+            return raw_notes, core_bars, bpb, 0.0, None
+        spb = 60.0 / max(20.0, float(bpm))
+        core_beats = core_bars * bpb
+        shifted: list[dict[str, Any]] = []
+        for nt in raw_notes:
+            nc = dict(nt)
+            sb = float(Decimal(str(nc.get("start_beat", "0")))) + lead_b
+            nc["start_beat"] = str(round(max(0.0, sb), 4))
+            shifted.append(nc)
+        req_bars = (lead_b + core_beats + tail_b) / max(0.25, bpb)
+        return tuple(shifted), req_bars, bpb, round(lead_b * spb, 4), round(core_beats * spb, 4)
+
+    @staticmethod
+    def collect_phrase_knob_curves(
+        graph: ProvenanceGraph,
+        phrase: Node,
+        *,
+        lead_in_beats: float = 0.0,
+    ) -> tuple[dict[str, list[tuple[float, float, list[dict[str, Any]]]]], list[str], tuple[Any, ...]]:
+        """Resolve `phrase.automations` targeting `knob.<id>` into `(knob_curves, curve_node_ids, sig)` (`SPEC-057`)."""
+        raw_autos = phrase.payload.get("automations") or ()
+        if not raw_autos:
+            return {}, [], ()
+        curves_out: dict[str, list[tuple[float, float, list[dict[str, Any]]]]] = {}
+        curve_ids: list[str] = []
+        sig_parts: list[Any] = []
+        lb = float(lead_in_beats)
+        for au in raw_autos:
+            if not isinstance(au, Mapping):
+                continue
+            cid = str(au.get("curve_node_id") or "").strip()
+            param = str(au.get("param") or "").strip().lower()
+            if not cid or cid not in graph or not param.startswith("knob."):
+                continue
+            cn = graph.get(cid)
+            if cn.kind != "curve":
+                continue
+            pts = list(cn.payload.get("points") or ())
+            if not pts:
+                continue
+            kid = param[5:].strip()
+            if not kid:
+                continue
+            if cid not in curve_ids:
+                curve_ids.append(cid)
+            sb = float(Decimal(str(au.get("start_beat", 0)))) + lb
+            dur = float(Decimal(str(au.get("duration_beats", 4))))
+            curves_out.setdefault(kid, []).append((sb, dur, [dict(pt) for pt in pts]))
+            sig_parts.append((kid, cid, cn.content_hash, round(sb, 4), round(dur, 4)))
+        return curves_out, curve_ids, tuple(sig_parts)
+
+    @staticmethod
+    def _finalize_phrase_timing(
+        res: Any, *, phrase_lead_sec: float, phrase_core_sec: float | None
+    ) -> tuple[float, float, float]:
+        """Return `(lead_in_sec, core_duration_sec, tail_sec)` combining engine and phrase front/back tails."""
+        dur_s = max(0.0, float(res.duration_sec))
+        if phrase_core_sec is None:
+            lead_s = max(0.0, float(res.lead_in_sec))
+            tail_s = max(0.0, float(res.tail_sec))
+            core_s = max(0.0, round(dur_s - lead_s - tail_s, 4))
+            return round(lead_s, 4), core_s, round(tail_s, 4)
+        lead_s = round(max(0.0, float(res.lead_in_sec)) + max(0.0, phrase_lead_sec), 4)
+        core_s = round(min(max(0.0, dur_s - lead_s), max(0.0, phrase_core_sec)), 4)
+        tail_s = round(max(0.0, dur_s - lead_s - core_s), 4)
+        return lead_s, core_s, tail_s
+
 
     def synthesize_voice_reference(
         self,
@@ -342,7 +420,11 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         )
 
         # Build canonical derivation inputs
-        inputs: dict[str, str] = {"phrase": phrase.id, "voice": voice.id, **ctx_inputs}
+        inputs: dict[str, str | tuple[str, ...]] = {"phrase": phrase.id, "voice": voice.id, **ctx_inputs}
+        phr_lead_b = float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
+        phr_kcurves, phr_cids, _phr_ksig = self.collect_phrase_knob_curves(graph, phrase, lead_in_beats=phr_lead_b)
+        if phr_cids:
+            inputs["auto_curves"] = tuple(phr_cids)
         if lyrics_node_id is not None:
             inputs["lyrics"] = graph.get(lyrics_node_id).id
         resolved_seed = int(seed)
@@ -421,9 +503,13 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         ref_path = self._resolve_timbre_ref_path(graph, voice)
         caption = self._resolve_voice_caption(graph, voice)
 
+        ren_notes, ren_bars, ren_bpb, phr_lead_s, phr_core_s = self._prepare_phrase_render_spec(phrase, bpm=bpm)
+        req_params = dict(merged_params)
+        if phr_kcurves and target_engine_id == "wasm_synth" and "knob_curves" not in req_params:
+            req_params["knob_curves"] = phr_kcurves
         req = RenderRequest(
-            phrase_notes=tuple(phrase.payload["notes"]),
-            length_bars=float(Decimal(phrase.payload["length_bars"])),
+            phrase_notes=ren_notes,
+            length_bars=ren_bars,
             bpm=bpm,
             key=key,
             voice_name=str(voice.payload["name"]),
@@ -435,24 +521,24 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             section_name=section_name,
             seed=resolved_seed,
             sample_rate=int(sample_rate),
-            params=merged_params,
+            params=req_params,
             reference_audio_path=ref_path,
             prefix_audio_path=prefix_path,
-            beats_per_bar=beats_per_bar(phrase.payload.get("time_sig", "4/4")),
+            beats_per_bar=ren_bpb,
         )
         res = engine.render(req)
         sha, audio_path = self.blob_store.put_audio(res.audio, res.sample_rate)
 
-        lead_s = max(0.0, float(res.lead_in_sec))
-        tail_s = max(0.0, float(res.tail_sec))
-        core_s = max(0.0, round(float(res.duration_sec) - lead_s - tail_s, 4))
+        lead_s, core_s, tail_s = self._finalize_phrase_timing(
+            res, phrase_lead_sec=phr_lead_s, phrase_core_sec=phr_core_s
+        )
         realization_payload = {
             "audio_sha256": sha,
             "sample_rate": res.sample_rate,
             "duration_sec": Decimal(str(res.duration_sec)),
-            "lead_in_sec": Decimal(str(round(lead_s, 4))),
+            "lead_in_sec": Decimal(str(lead_s)),
             "core_duration_sec": Decimal(str(core_s)),
-            "tail_sec": Decimal(str(round(tail_s, 4))),
+            "tail_sec": Decimal(str(tail_s)),
             "section_name": section_name,
             "metrics": {
                 **res.metrics,
@@ -701,9 +787,17 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             section_name = str(orig.params.get("section_name", ""))
             sample_rate = int(orig.params.get("sample_rate", 48000))
 
+            ren_notes, ren_bars, ren_bpb, phr_lead_s, phr_core_s = self._prepare_phrase_render_spec(phrase, bpm=bpm)
+            rec_params = dict(render_params)
+            if engine.engine_id == "wasm_synth" and "knob_curves" not in rec_params:
+                pkc, _pcids, _psig = self.collect_phrase_knob_curves(
+                    graph, phrase, lead_in_beats=float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
+                )
+                if pkc:
+                    rec_params["knob_curves"] = pkc
             req = RenderRequest(
-                phrase_notes=tuple(phrase.payload["notes"]),
-                length_bars=float(Decimal(phrase.payload["length_bars"])),
+                phrase_notes=ren_notes,
+                length_bars=ren_bars,
                 bpm=bpm,
                 key=key,
                 voice_name=self._node_disp(voice),
@@ -715,23 +809,23 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                 section_name=section_name,
                 seed=seed,
                 sample_rate=sample_rate,
-                params=render_params,
+                params=rec_params,
                 reference_audio_path=ref_path,
                 prefix_audio_path=prefix_path,
-                beats_per_bar=beats_per_bar(phrase.payload.get("time_sig", "4/4")),
+                beats_per_bar=ren_bpb,
             )
             res = engine.render(req)
             sha, _ = self.blob_store.put_audio(res.audio, res.sample_rate)
-            lead_s = max(0.0, float(res.lead_in_sec))
-            tail_s = max(0.0, float(res.tail_sec))
-            core_s = max(0.0, round(float(res.duration_sec) - lead_s - tail_s, 4))
+            lead_s, core_s, tail_s = self._finalize_phrase_timing(
+                res, phrase_lead_sec=phr_lead_s, phrase_core_sec=phr_core_s
+            )
             payload = {
                 "audio_sha256": sha,
                 "sample_rate": res.sample_rate,
                 "duration_sec": Decimal(str(res.duration_sec)),
-                "lead_in_sec": Decimal(str(round(lead_s, 4))),
+                "lead_in_sec": Decimal(str(lead_s)),
                 "core_duration_sec": Decimal(str(core_s)),
-                "tail_sec": Decimal(str(round(tail_s, 4))),
+                "tail_sec": Decimal(str(tail_s)),
                 "section_name": section_name,
                 "metrics": {
                     **res.metrics,
@@ -1151,9 +1245,17 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             section_name = str(orig.params.get("section_name", ""))
             sample_rate = int(orig.params.get("sample_rate", 48000))
 
+            ren_notes, ren_bars, ren_bpb, phr_lead_s, phr_core_s = self._prepare_phrase_render_spec(phrase, bpm=bpm)
+            rec_params = dict(render_params)
+            if engine.engine_id == "wasm_synth" and "knob_curves" not in rec_params:
+                pkc, _pcids, _psig = self.collect_phrase_knob_curves(
+                    graph, phrase, lead_in_beats=float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
+                )
+                if pkc:
+                    rec_params["knob_curves"] = pkc
             req = RenderRequest(
-                phrase_notes=tuple(phrase.payload["notes"]),
-                length_bars=float(Decimal(phrase.payload["length_bars"])),
+                phrase_notes=ren_notes,
+                length_bars=ren_bars,
                 bpm=bpm,
                 key=key,
                 voice_name=self._node_disp(voice),
@@ -1165,25 +1267,25 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                 section_name=section_name,
                 seed=seed,
                 sample_rate=sample_rate,
-                params=render_params,
+                params=rec_params,
                 reference_audio_path=ref_path,
                 prefix_audio_path=prefix_path,
-                beats_per_bar=beats_per_bar(phrase.payload.get("time_sig", "4/4")),
+                beats_per_bar=ren_bpb,
             )
 
             def _work_render() -> tuple[dict[str, Any], tuple[str, ...]]:
                 res = engine.render(req)
                 sha, _ = self.blob_store.put_audio(res.audio, res.sample_rate)
-                lead_s = max(0.0, float(res.lead_in_sec))
-                tail_s = max(0.0, float(res.tail_sec))
-                core_s = max(0.0, round(float(res.duration_sec) - lead_s - tail_s, 4))
+                lead_s, core_s, tail_s = self._finalize_phrase_timing(
+                    res, phrase_lead_sec=phr_lead_s, phrase_core_sec=phr_core_s
+                )
                 payload = {
                     "audio_sha256": sha,
                     "sample_rate": res.sample_rate,
                     "duration_sec": Decimal(str(res.duration_sec)),
-                    "lead_in_sec": Decimal(str(round(lead_s, 4))),
+                    "lead_in_sec": Decimal(str(lead_s)),
                     "core_duration_sec": Decimal(str(core_s)),
-                    "tail_sec": Decimal(str(round(tail_s, 4))),
+                    "tail_sec": Decimal(str(tail_s)),
                     "section_name": section_name,
                     "metrics": {
                         **res.metrics,

@@ -1,0 +1,101 @@
+# @id: gestate_violin_v1
+# @name: Gestate Concert Violin (Gesture)
+# @style: bowed_strings
+# @tail_sec: 1.5
+# Expressive physical violin driven live by Super Studio's 6-channel Gesture Controller.
+
+# ── Named Gesture Control Slots (distinct Chan Float prevents CSE merge) ─
+gHzChan : Chan Float
+gHzChan = chan
+gHz : Sig Float
+gHz = 440.0 ::: mkSig (wait gHzChan)
+
+gAmpChan : Chan Float
+gAmpChan = chan
+gAmp : Sig Float
+gAmp = 0.0 ::: mkSig (wait gAmpChan)
+
+gBrightChan : Chan Float
+gBrightChan = chan
+gBright : Sig Float
+gBright = 0.5 ::: mkSig (wait gBrightChan)
+
+gNoiseChan : Chan Float
+gNoiseChan = chan
+gNoise : Sig Float
+gNoise = 0.12 ::: mkSig (wait gNoiseChan)
+
+gOnsetChan : Chan Float
+gOnsetChan = chan
+gOnset : Sig Float
+gOnset = 0.0 ::: mkSig (wait gOnsetChan)
+
+gVoicingChan : Chan Float
+gVoicingChan = chan
+gVoicing : Sig Float
+gVoicing = 0.0 ::: mkSig (wait gVoicingChan)
+
+gBowPosChan : Chan Float
+gBowPosChan = chan
+gBowPos : Sig Float
+gBowPos = 0.5 ::: mkSig (wait gBowPosChan)
+
+# ── User Knobs (rendered automatically as sliders in Super Studio!) ──────
+bodyWarmthChan : Chan Float
+bodyWarmthChan = chan
+bodyWarmth : Sig Float
+bodyWarmth = 0.65 ::: mkSig (wait bodyWarmthChan)
+
+reverbMixChan : Chan Float
+reverbMixChan = chan
+reverbMix : Sig Float
+reverbMix = 0.24 ::: mkSig (wait reverbMixChan)
+
+# ── Violin Synthesis ─────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+safeHz : Float -> Float
+safeHz h = clamp 20.0 8000.0 h
+
+fHz : Sig Float
+fHz = slew 0.04 (!safeHz gHz)
+
+bow : Sig Float
+bow = slew 0.003 (!unit gAmp * (0.25 + 0.75 * !unit gVoicing))
+
+bright : Sig Float
+bright = slew 0.002 (!unit gBright)
+
+rosin : Sig Float
+rosin = !unit gNoise
+
+artic : Sig Float
+artic = !unit gOnset
+
+warm : Sig Float
+warm = !unit bodyWarmth
+
+bowPos : Sig Float
+bowPos = !unit gBowPos
+
+exc : Sig Float
+exc = lowpassSvf (800.0 + 4600.0 * bright) 0.42 (saw fHz)
+
+body : Sig Float -> Sig Float
+body s = (0.7 + 0.6 * warm) * bandpassSvf 290.0 0.7 s
+       + 0.85 * bandpassSvf (580.0 + 180.0 * bowPos) (0.48 + 0.28 * bright) s
+       + 0.48 * bandpassSvf (1250.0 + 520.0 * bright) 0.50 s
+       + (0.16 + 0.24 * bright) * s
+
+scratch : Sig Float
+scratch = (0.02 + 0.11 * rosin + 0.09 * artic) * bandpassSvf 3600.0 0.35 (white 7) * bow
+
+raw : Sig Float
+raw = 0.68 * body exc * bow + scratch
+
+wet : Sig Float
+wet = !unit reverbMix
+
+sound : Sig Float
+sound = brickwall 0.92 ((1.0 - 0.3 * wet) * raw + wet * reverb 0.48 0.03 raw)
