@@ -414,6 +414,33 @@ def test_cartridge_browser_live_midi_play_button_auto_connect_and_audition(tmp_p
         assert "C2 (36)" in app._cb_last_midi_note
         app.midi.inject_event(MidiEvent(kind="note_off", pitch=36, velocity=0, channel=0))
 
+        # MIDI Pitch Bend scrolls cassettes cleanly when no keys are held!
+        vis_ids = [e.id for e in app._cb_filtered_entries()]
+        assert len(vis_ids) >= 3
+        app._cb_selected_id = vis_ids[0]
+        # Flick Pitch Bend DOWN (-5000) -> steps to next cassette (index 1)
+        app.midi.inject_event(MidiEvent(kind="pitch_bend", value=-5000, channel=0))
+        assert app._cb_selected_id == vis_ids[1]
+        assert "PB ↓" in app._cb_status
+        # Hold Pitch Bend DOWN past repeat interval -> steps again (index 2)
+        assert app._cb_poll_midi_pitch_bend(now_mono=app._cb_pb_last_step_mono + 0.5) is True
+        assert app._cb_selected_id == vis_ids[2]
+        # Return to center deadzone (0) -> resets detent without stepping
+        app.midi.inject_event(MidiEvent(kind="pitch_bend", value=0, channel=0))
+        assert app._cb_pb_dir == 0
+        assert app._cb_selected_id == vis_ids[2]
+        # Flick Pitch Bend UP (+5000) -> steps back (index 1)
+        app.midi.inject_event(MidiEvent(kind="pitch_bend", value=5000, channel=0))
+        assert app._cb_selected_id == vis_ids[1]
+        assert "PB ↑" in app._cb_status
+        app.midi.inject_event(MidiEvent(kind="pitch_bend", value=0, channel=0))
+        # While a MIDI key IS held, Pitch Bend bends the note instead of scrolling cassettes!
+        app.midi.inject_event(MidiEvent(kind="note_on", pitch=60, velocity=100, channel=0))
+        app.midi.inject_event(MidiEvent(kind="pitch_bend", value=-6000, channel=0))
+        assert app._cb_selected_id == vis_ids[1]
+        app.midi.inject_event(MidiEvent(kind="pitch_bend", value=0, channel=0))
+        app.midi.inject_event(MidiEvent(kind="note_off", pitch=60, velocity=0, channel=0))
+
         # Closing browser via Escape immediately stops browser MIDI override (returns to Revolver voice)
         assert app._handle_cartridge_browser_key("Escape", {}, app.notebook.ctx) is True
         assert app.show_cartridge_browser is False

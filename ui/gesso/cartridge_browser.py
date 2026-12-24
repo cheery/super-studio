@@ -51,6 +51,9 @@ class GessoCartridgeBrowserMixin:
         self._cb_last_midi_note: str = ""
         self._cb_last_prewarm_sig: tuple[Any, ...] | None = None
         self._cb_last_warm_pair: tuple[int, int] = (0, 0)
+        self._cb_pb_dir: int = 0
+        self._cb_pb_raw: int = 0
+        self._cb_pb_last_step_mono: float = 0.0
         self._cb_status: str = ""
 
     def _cb_store(self) -> CartridgeLibraryStore:
@@ -121,6 +124,9 @@ class GessoCartridgeBrowserMixin:
         self.show_cartridge_browser = True
         self._cb_last_midi_note = ""
         self._cb_last_prewarm_sig = None
+        self._cb_pb_dir = 0
+        self._cb_pb_raw = 0
+        self._cb_pb_last_step_mono = 0.0
         if self._cb_kind == "synth" and self._cb_midi_play:
             self._cb_prewarm_selected_for_midi(prioritize=True)
         if ctx is not None:
@@ -130,6 +136,9 @@ class GessoCartridgeBrowserMixin:
         self.show_cartridge_browser = False
         self._cb_last_midi_note = ""
         self._cb_last_prewarm_sig = None
+        self._cb_pb_dir = 0
+        self._cb_pb_raw = 0
+        self._cb_pb_last_step_mono = 0.0
         if self._cb_midi_play and self.audio is not None:
             self.audio.audition_sample_off(-1)
 
@@ -414,6 +423,59 @@ class GessoCartridgeBrowserMixin:
             self._cb_prewarm_selected_for_midi(prioritize=True)
         if ctx is not None:
             self._render_studio(ctx)
+
+    def _cb_pb_repeat_interval(self, raw_val: int) -> float:
+        """Map pitch-bend throw depth (`2200..8191`) to smooth cassette hold-scroll interval (`0.36s..0.13s`)."""
+        mag = max(0.0, min(1.0, (abs(int(raw_val)) - 2200.0) / (8191.0 - 2200.0)))
+        return 0.36 - 0.23 * mag
+
+    def _cb_handle_midi_pitch_bend(self, raw_val: int, *, now_mono: float | None = None) -> bool:
+        """Scroll Cartridge Browser cassettes with MIDI Pitch Bend wheel when open and no keys are held."""
+        if not self.show_cartridge_browser or self.midi.held_pitches:
+            self._cb_pb_dir = 0
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        raw = int(raw_val)
+        self._cb_pb_raw = raw
+        if abs(raw) < 2200:
+            self._cb_pb_dir = 0
+            self._cb_pb_last_step_mono = 0.0
+            return True
+        direction = 1 if raw <= -2200 else -1
+        if direction != self._cb_pb_dir:
+            self._cb_pb_dir = direction
+            self._cb_pb_last_step_mono = now
+            self._cb_move_selection(direction)
+            vis = self._cb_filtered_entries()
+            sel = self._cb_selected_entry(vis)
+            if sel is not None:
+                self._cb_status = f"PB {'↓' if direction > 0 else '↑'} {sel.name}"
+            return True
+        if now - self._cb_pb_last_step_mono >= self._cb_pb_repeat_interval(raw):
+            self._cb_pb_last_step_mono = now
+            self._cb_move_selection(direction)
+            vis = self._cb_filtered_entries()
+            sel = self._cb_selected_entry(vis)
+            if sel is not None:
+                self._cb_status = f"PB {'↓' if direction > 0 else '↑'} {sel.name}"
+            return True
+        return True
+
+    def _cb_poll_midi_pitch_bend(self, *, now_mono: float | None = None) -> bool:
+        """Advance cassette scroll continuously while the hardware Pitch Bend wheel is held deflected."""
+        if not self.show_cartridge_browser or self._cb_pb_dir == 0 or self.midi.held_pitches:
+            self._cb_pb_dir = 0
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if now - self._cb_pb_last_step_mono >= self._cb_pb_repeat_interval(self._cb_pb_raw):
+            self._cb_pb_last_step_mono = now
+            self._cb_move_selection(self._cb_pb_dir)
+            vis = self._cb_filtered_entries()
+            sel = self._cb_selected_entry(vis)
+            if sel is not None:
+                self._cb_status = f"PB {'↓' if self._cb_pb_dir > 0 else '↑'} {sel.name}"
+            return True
+        return False
 
     def _handle_cartridge_browser_key(self, key: str, mods: Mapping[str, Any], ctx: Any) -> bool:
         """Handle keyboard navigation (`Up`/`Down`/`Enter`/`Space`/`Escape`) while Browser is open."""
@@ -703,7 +765,7 @@ class GessoCartridgeBrowserMixin:
                     hint = f"▦ MIDI ON · no port · {rdy_s}"
                     hint_col = 0xFBBF24
             else:
-                hint = self._cb_status or "↑/↓ select · Enter use · Ctrl+Space play · Double-click row"
+                hint = self._cb_status or "↑/↓ or MIDI PB select · Enter use · Ctrl+Space play"
             ov.text(bx, fy + 45.0, self._trunc(hint, 296.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(hint_col))
         else:
             ov.text(mx + 26.0, fy + 26.0, "No cartridges match the current filters.", font_size=11.0, color=C.from_hex(0x94A3B8))

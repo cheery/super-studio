@@ -943,6 +943,10 @@ class GessoMidiMicMixin:
     def _on_midi_event(self, ev: MidiEvent) -> None:
         # 0. CC / Pitch Bend / Aftertouch routing (`SPEC-054`) + CC 64 live preview sustain hold
         if ev.kind in ("cc", "pitch_bend", "aftertouch"):
+            if ev.kind == "pitch_bend" and self.show_cartridge_browser and not self.midi.held_pitches:
+                if self._cb_handle_midi_pitch_bend(int(ev.value)):
+                    self._midi_dirty_ui = True
+                    return
             if ev.kind == "cc" and int(ev.cc) == 64:
                 down = int(ev.value) >= 64
                 if self._midi_sustain_live_down and not down and self.audio is not None:
@@ -1056,6 +1060,9 @@ class GessoMidiMicMixin:
                 self._midi_dirty_ui = True
             elif not in_ci and self._midi_in_turnaround:
                 self._midi_in_turnaround = False
+                self._midi_dirty_ui = True
+        if self.show_cartridge_browser and getattr(self, "_cb_pb_dir", 0) != 0:
+            if self._cb_poll_midi_pitch_bend():
                 self._midi_dirty_ui = True
         if self.show_cartridge_browser and self._cb_midi_play and self._cb_kind == "synth":
             self._cb_prewarm_selected_for_midi(prioritize=False)
