@@ -66,10 +66,19 @@ class GessoInputHandlersMixin:
                     self._render_studio(ctx)
                 return
 
+            # 1-click `◈` chamber toggle on VOICES rows in Outliner (switch chambered Voice without leaving Track!)
+            if rid.startswith("outliner_chamber:"):
+                vid = rid[len("outliner_chamber:") :]
+                if btn == "left" and vid in self.controller.graph and self.controller.graph.get(vid).kind == "voice":
+                    self._set_voice(vid)
+                    ctx.toast(f"Chambered voice: {_display_name(self.controller.graph.get(vid))}")
+                return
+
             # Left DAG Outliner row clicks (`outliner:<node_id>`)
-            # Green `+` button inside Left DAG Outliner Rail: place Take or nested Track into active editable Track!
-            if rid.startswith("outliner_add:"):
-                src_id = rid[len("outliner_add:") :]
+            # `◉`/`✦` button inside Outliner: pick existing Take for (Phrase + chambered Voice) or render & place it!
+            if rid.startswith("outliner_render_add:") or rid.startswith("outliner_add:"):
+                is_render_add = rid.startswith("outliner_render_add:")
+                src_id = rid[len("outliner_render_add:") :] if is_render_add else rid[len("outliner_add:") :]
                 if btn != "left" or src_id not in self.controller.graph:
                     return
                 tr = self._active_track()
@@ -82,7 +91,14 @@ class GessoInputHandlersMixin:
                     if cl.get("lane_id") == lane_id:
                         end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
                         next_beat = max(next_beat, math.ceil(end_b))
-                res = self.run_command(format_command("track.add_clip", tr.id, src_id, lane=lane_id, beat=next_beat), ctx=ctx)
+                src_n_add = self.controller.graph.get(src_id)
+                add_voice = self._active_voice().id if (src_n_add.kind == "phrase" and self._active_voice() is not None) else None
+                cmd_kw: dict[str, Any] = {"lane": lane_id, "beat": next_beat, "voice": add_voice}
+                if is_render_add and src_n_add.kind == "phrase":
+                    cmd_kw["render"] = True
+                    cmd_kw["seed"] = self.seed_value
+                    cmd_kw["async"] = True
+                res = self.run_command(format_command("track.add_clip", tr.id, src_id, **cmd_kw), ctx=ctx)
                 if res.ok and res.data.get("clip_id"):
                     self._tr_selected_clip_ids = {str(res.data["clip_id"])}
                     self._tr_selected_auto_ids.clear()
@@ -106,21 +122,7 @@ class GessoInputHandlersMixin:
                     if node is not None:
                         self.open_context_menu(node.id, sx, sy)
                 elif btn == "left":
-                    if kind == "score" and not self._scores():
-                        ph = self._active_phrase()
-                        vc = self._active_voice()
-                        self.run_command(
-                            format_command(
-                                "score.create",
-                                name="Full Score",
-                                phrase=(ph.id if ph else None),
-                                voice=(vc.id if vc else None),
-                                clef="auto",
-                            ),
-                            ctx=ctx,
-                        )
-                    else:
-                        self.run_command(format_command("focus.kind", kind, open_editor=True), ctx=ctx, toast=False)
+                    self.run_command(format_command("focus.kind", kind, open_editor=True), ctx=ctx, toast=False)
                 return
 
             if rid.startswith("crumb:"):
@@ -180,6 +182,25 @@ class GessoInputHandlersMixin:
                 self._handle_curve_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
                 return
 
+            if rid.startswith("tr_roll_staff:"):
+                if btn == "left":
+                    self._tr_roll_staff_idx = int(rid.split(":", 1)[1])
+                return
+
+            if rid.startswith("tr_roll_ghost:"):
+                if btn == "left":
+                    sid_g = rid.split(":", 1)[1]
+                    if sid_g in self._tr_roll_hidden_staves:
+                        self._tr_roll_hidden_staves.remove(sid_g)
+                    else:
+                        self._tr_roll_hidden_staves.add(sid_g)
+                return
+
+            if rid == "track_roll_grid":
+                self._context_menu = None
+                self._handle_track_roll_pointer_down(ctx, sx, sy, btn, ev.get("modifiers") or {})
+                return
+
             if rid == "track_ruler":
                 self._context_menu = None
                 loc = ev.get("local")
@@ -189,6 +210,17 @@ class GessoInputHandlersMixin:
                 self._handle_track_ruler_pointer_down(ctx, float(loc[0]), float(loc[1]), btn, shift_held=shift_h)
                 return
 
+            if rid == "track_roll_grid":
+                mods = ev.get("modifiers") or {}
+                if mods.get("ctrl"):
+                    self.tr_px_per_beat = max(TR_ZOOM_MIN, min(TR_ZOOM_MAX, round(self.tr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
+                    self._set_tr_left_beat(self.tr_left_beat)
+                elif mods.get("shift") or abs(dx) > 1e-6:
+                    delta_h = -dx if abs(dx) > 1e-6 else -dy
+                    self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
+                else:
+                    self._tr_roll_top_pitch = max(48, min(108, self._tr_roll_top_pitch + (2 if dy > 0 else -2)))
+                return
             if rid == "track_timeline":
                 self._context_menu = None
                 loc = ev.get("local")
@@ -786,6 +818,9 @@ class GessoInputHandlersMixin:
                     self.audio.audition_note(pitch, velocity=0.85, duration_sec=0.35)
                 return
 
+            if btn == "left" and bool(mods.get("alt")) and self._try_alt_click_phrase_ctx_ghost(sx, sy, ctx):
+                return
+
             hit = self._hit_test_note(notes, lx, ly)
             if btn == "right":
                 if hit is not None and phrase.is_editable:
@@ -1332,6 +1367,17 @@ class GessoInputHandlersMixin:
                 self._handle_curve_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
                 return
 
+            if rid == "track_roll_grid":
+                mods = ev.get("modifiers") or {}
+                if mods.get("ctrl"):
+                    self.tr_px_per_beat = max(TR_ZOOM_MIN, min(TR_ZOOM_MAX, round(self.tr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
+                    self._set_tr_left_beat(self.tr_left_beat)
+                elif mods.get("shift") or abs(dx) > 1e-6:
+                    delta_h = -dx if abs(dx) > 1e-6 else -dy
+                    self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
+                else:
+                    self._tr_roll_top_pitch = max(48, min(108, self._tr_roll_top_pitch + (2 if dy > 0 else -2)))
+                return
             if rid == "track_timeline":
                 mods = ev.get("modifiers") or {}
                 if mods.get("ctrl"):

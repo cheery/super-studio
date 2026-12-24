@@ -40,6 +40,501 @@ class GessoScoreRollMixin:
         self._sc_roll_ghost_boxes: list[tuple[float, float, float, float, str]] = []
         self._sc_roll_framed_score_staff: tuple[str, str] | None = None
         self._sc_mod_bar: int = 1
+        # Live Multi-Lane Score Draft Injection into Track Playback (`SPEC-062` / `WRK-069`)
+        self.sc_draft_inject_enabled: bool = False
+        self._sc_draft_bar_override: int | None = None
+        self._sc_draft_preroll_bars: int = 2
+        self._sc_draft_active_anchor_beat: float | None = None
+
+    def _active_score_live_sig(self) -> tuple[Any, ...] | None:
+        sc = self._active_score()
+        if sc is None:
+            return None
+        g = self.controller.graph
+        bpm = round(float(self._get_bpm()), 4)
+        st_sigs: list[tuple[Any, ...]] = []
+        for st in sc.payload.get("staves") or ():
+            pid = str(st.get("phrase_id", ""))
+            vid = str(st.get("voice_id", ""))
+            ph = g.get(pid).content_hash if (pid in g and g.get(pid).kind == "phrase") else ""
+            vh = g.get(vid).content_hash if (vid in g and g.get(vid).kind == "voice") else ""
+            ksig: tuple[Any, ...] = ()
+            if pid in g and g.get(pid).kind == "phrase":
+                pnode = g.get(pid)
+                _kc, _cids, ksig = self.controller.runner.collect_phrase_knob_curves(
+                    g, pnode, lead_in_beats=self._phrase_lead_beats(pnode)
+                )
+            st_sigs.append((st.get("staff_id"), pid, ph, vid, vh, bool(st.get("mute")), bool(st.get("solo")), ksig))
+        return (sc.id, sc.content_hash, bpm, tuple(st_sigs))
+
+    # --- Live Multi-Lane Score Draft Injection Into Track Playback (`SPEC-062` / `WRK-069`) ---
+
+    def _find_score_derived_track_ids(self, score_id: str) -> set[str]:
+        g = self.controller.graph
+        out: set[str] = set()
+        for tn in g.nodes(kind="track"):
+            if (
+                tn.is_derived
+                and getattr(tn.origin, "command", "") == "score.to_track"
+                and getattr(tn.origin, "inputs", {}).get("score") == (score_id,)
+            ):
+                out.add(tn.id)
+        return out
+
+    def _find_track_placements(
+        self,
+        root_track: Node,
+        target_track_ids: set[str],
+    ) -> list[tuple[str, float]]:
+        """Walk `root_track` (including nested tracks) and return `[(target_tid, abs_beat), ...]`."""
+        if not target_track_ids:
+            return []
+        g = self.controller.graph
+        found: list[tuple[str, float]] = []
+
+        def _walk(tr: Node, beat_off: float, visiting: set[str]) -> None:
+            if tr.id in visiting:
+                return
+            vis = visiting | {tr.id}
+            for cl in tr.payload.get("clips") or ():
+                sid = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+                if not sid or sid not in g:
+                    continue
+                abs_b = beat_off + float(Decimal(str(cl.get("start_beat", "0"))))
+                if sid in target_track_ids:
+                    found.append((sid, abs_b))
+                else:
+                    sn = g.get(sid)
+                    if sn.kind == "track":
+                        _walk(sn, abs_b, vis)
+
+        _walk(root_track, 0.0, set())
+        return found
+
+    def _preferred_score_context_track(self, score: Node, fallback: Node | None = None) -> Node | None:
+        """Pick the enclosing arrangement Track for `score` (preferring pinned or `active=True` parent over `score`'s own sub-track)."""
+        g = self.controller.graph
+        derived_ids = self._find_score_derived_track_ids(score.id)
+        tr = fallback if fallback is not None else self._playback_track()
+        if tr is not None and tr.kind == "track" and tr.id not in derived_ids:
+            return tr
+        # If no track or only the score's own derived sub-track was active, prefer an enclosing arrangement track!
+        all_tracks = [t for t in self._tracks() if t.id not in derived_ids]
+        for cand in all_tracks:
+            if self._find_track_placements(cand, derived_ids):
+                return cand
+        for cand in all_tracks:
+            if cand.metadata.get("active") is True:
+                return cand
+        if all_tracks:
+            return all_tracks[0]
+        return tr
+
+    def _resolve_score_draft_plan(
+        self,
+        track: Node | None = None,
+        score: Node | None = None,
+    ) -> dict[str, Any] | None:
+        """Resolve anchor bar(s), substitution mode, and excluded stale sub-tracks for live Score Draft Injection."""
+        sc = score if score is not None else self._active_score()
+        if sc is None or sc.kind != "score":
+            return None
+        tr = track if track is not None else self._preferred_score_context_track(sc)
+        if tr is None or tr.kind != "track":
+            return None
+        tr_bpb = max(0.25, beats_per_bar(str(tr.payload.get("time_sig") or "4/4")))
+        derived_ids = self._find_score_derived_track_ids(sc.id)
+        placements = self._find_track_placements(tr, derived_ids) if tr.id not in derived_ids else []
+
+        if self._sc_draft_bar_override is not None:
+            anchor_b = max(0.0, float(self._sc_draft_bar_override - 1) * tr_bpb)
+            matching_tids = {tid for tid, pb in placements if abs(pb - anchor_b) < 1e-3}
+            if matching_tids:
+                mode = "substitute"
+                excl = frozenset(matching_tids)
+            else:
+                mode = "inject"
+                excl = frozenset()
+            anchor_beats = (anchor_b,)
+        elif tr.id in derived_ids:
+            mode = "substitute"
+            anchor_beats = (0.0,)
+            excl = frozenset({tr.id})
+        elif placements:
+            mode = "substitute"
+            uniq_beats = sorted({round(pb, 4) for _tid, pb in placements})
+            anchor_beats = tuple(uniq_beats)
+            excl = frozenset(tid for tid, _pb in placements)
+        else:
+            # Unplaced Score: default to next bar boundary after existing Track clips (or Bar 1 if empty)
+            mode = "inject"
+            end_b = 0.0
+            try:
+                flat_c, _ = self.controller.runner.flatten_track(self.controller.graph, tr.id)
+                bpm_cur = max(30.0, float(self._get_bpm()))
+                g = self.controller.graph
+                for fc in flat_c:
+                    rid = str(fc.get("realization_id") or "")
+                    dur_b = tr_bpb
+                    if rid in g and g.get(rid).kind == "realization":
+                        rn = g.get(rid)
+                        dur_s = float(Decimal(str(rn.payload.get("core_duration_sec") or rn.payload.get("duration_sec") or "0")))
+                        if dur_s > 0.0:
+                            dur_b = dur_s * bpm_cur / 60.0
+                    end_b = max(end_b, float(fc.get("start_beat", 0.0)) + dur_b)
+            except Exception:
+                end_b = 0.0
+            next_bar_b = math.ceil((end_b - 1e-4) / tr_bpb) * tr_bpb if end_b > 1e-3 else 0.0
+            anchor_beats = (max(0.0, float(next_bar_b)),)
+            excl = frozenset()
+
+        primary_b = float(anchor_beats[0])
+        primary_bar = int(round(primary_b / tr_bpb)) + 1
+        return {
+            "score_id": sc.id,
+            "track_id": tr.id,
+            "mode": mode,
+            "anchor_beats": anchor_beats,
+            "primary_beat": primary_b,
+            "primary_bar": max(1, primary_bar),
+            "exclude_track_ids": excl,
+            "track_bpb": tr_bpb,
+        }
+
+    def _active_score_draft_plan(self, track: Node | None = None) -> dict[str, Any] | None:
+        """Return the active Score Draft Injection plan ONLY when enabled and editing a `score` node."""
+        if not self.sc_draft_inject_enabled:
+            return None
+        if self.view_mode != "editor":
+            return None
+        focal = self._focal_node()
+        if focal is None or focal.kind != "score":
+            return None
+        return self._resolve_score_draft_plan(track=track, score=focal)
+
+    def _set_draft_inject(
+        self,
+        action: str = "toggle",
+        *,
+        bar: Any = None,
+        preroll: Any = None,
+    ) -> dict[str, Any]:
+        act = str(action or "toggle").strip().lower()
+        if act in ("on", "true", "1"):
+            want = True
+        elif act in ("off", "false", "0"):
+            want = False
+        elif act == "toggle":
+            want = not self.sc_draft_inject_enabled
+        elif act == "keep":
+            want = self.sc_draft_inject_enabled
+        else:
+            raise ValueError(f"Invalid draft_inject mode `{action}` (expected on, off, or toggle)")
+
+        new_bar_ov = self._sc_draft_bar_override
+        if bar is not None:
+            raw_b = str(bar).strip().lower()
+            if raw_b in ("auto", "none", "clear", ""):
+                new_bar_ov = None
+            else:
+                try:
+                    bi = int(raw_b)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid draft_inject bar `{bar}` (expected `auto` or integer >= 1)") from exc
+                if bi < 1:
+                    raise ValueError(f"Invalid draft_inject bar `{bi}` (must be >= 1)")
+                new_bar_ov = bi
+
+        new_pr = self._sc_draft_preroll_bars
+        if preroll is not None:
+            try:
+                pi = int(str(preroll).strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid draft_inject preroll `{preroll}` (expected integer 0..8)") from exc
+            if pi < 0 or pi > 8:
+                raise ValueError(f"Invalid draft_inject preroll `{pi}` (must be in 0..8)")
+            new_pr = pi
+
+        self.sc_draft_inject_enabled = want
+        self._sc_draft_bar_override = new_bar_ov
+        self._sc_draft_preroll_bars = new_pr
+        self._live_track_sig = None
+        self._warm_track_sig = None
+        if self.is_playing and self.play_mode == "track":
+            self._sync_live_audio_if_needed(verb="view.draft_inject")
+        plan = self._resolve_score_draft_plan()
+        return {
+            "enabled": self.sc_draft_inject_enabled,
+            "bar_override": self._sc_draft_bar_override,
+            "preroll_bars": self._sc_draft_preroll_bars,
+            "plan": {
+                "mode": plan["mode"],
+                "primary_bar": plan["primary_bar"],
+                "primary_beat": plan["primary_beat"],
+                "track_id": plan["track_id"],
+                "score_id": plan["score_id"],
+            }
+            if plan is not None
+            else None,
+        }
+
+    def _score_ctx_start_frame(self, plan: Mapping[str, Any]) -> int:
+        """Compute the Track pre-roll start frame for `transport.play score_ctx`."""
+        if self.audio is None:
+            return 0
+        sr = int(self.audio.sample_rate)
+        bpb = float(plan.get("track_bpb") or 4.0)
+        primary_b = float(plan.get("primary_beat") or 0.0)
+        start_b = max(0.0, primary_b - float(self._sc_draft_preroll_bars) * bpb)
+        tm = getattr(self, "_live_track_tempo_map", None)
+        if tm is not None and not tm.is_constant:
+            sec = tm.beat_to_sec(start_b)
+        else:
+            sec = start_b * (60.0 / max(30.0, float(self._get_bpm())))
+        return max(0, int(round(sec * sr)))
+
+    def _synthesize_score_draft_staves(
+        self,
+        sc_node: Node,
+        *,
+        bpm: float,
+        sr: int,
+    ) -> list[tuple[str, np.ndarray, tuple[Any, ...]]]:
+        """Synthesize fast multi-channel stereo draft PCM for each active staff of `sc_node` (`SPEC-062`).
+
+        Returns `[(mixer_channel_key, stereo_f32_pcm, staff_sig), ...]`, routing each staff to the exact
+        same Mixer channel key that `score.to_track` uses so real channel FX, Sends, and Pan apply live!
+        """
+        g = self.controller.graph
+        staves = list(sc_node.payload.get("staves") or [])
+        any_solo = any(bool(s.get("solo")) for s in staves)
+        active = [s for s in staves if (bool(s.get("solo")) if any_solo else not bool(s.get("mute")))]
+        if not active:
+            return []
+
+        total_beats = self._score_total_beats(sc_node)
+        sec_per_beat = 60.0 / max(30.0, float(bpm))
+        carts_by_id = {c.id: c for c in self._get_wasm_cartridges()}
+        out: list[tuple[str, np.ndarray, tuple[Any, ...]]] = []
+
+        for idx, st in enumerate(active):
+            pid = str(st.get("phrase_id", ""))
+            if pid not in g or g.get(pid).kind != "phrase":
+                continue
+            phrase = g.get(pid)
+            raw_notes = list(phrase.payload.get("notes") or [])
+            if not raw_notes:
+                continue
+            p_bars = float(Decimal(str(phrase.payload.get("length_bars", 4))))
+            p_bpb = self._phrase_bpb(phrase)
+            vid = str(st.get("voice_id", ""))
+            voice = g.get(vid) if (vid in g and g.get(vid).kind == "voice") else None
+
+            st_label = str(st.get("label") or "").strip() or (
+                f"{_display_name(voice)} ({_display_name(phrase)})" if voice is not None else _display_name(phrase)
+            )
+            ch_key = self.controller.runner._resolve_mixer_channel_key(
+                g, str(st.get("channel") or ""), st_label, voice
+            )
+
+            pcm: np.ndarray | None = None
+            ksig: tuple[Any, ...] = ()
+            if voice is not None and str(voice.payload.get("engine_id", "")) == "wasm_synth":
+                cart = carts_by_id.get(str(voice.payload.get("model_ref", "")).strip())
+                if cart is not None:
+                    p_kc, _p_cids, ksig = self.controller.runner.collect_phrase_knob_curves(
+                        g, phrase, lead_in_beats=self._phrase_lead_beats(phrase)
+                    )
+                    pcm = self._render_wasm_preview_pcm(
+                        voice, cart, raw_notes,
+                        length_bars=max(p_bars, total_beats / max(0.25, p_bpb)),
+                        bpm=bpm, bpb=p_bpb, sample_rate=sr,
+                        knob_curves=p_kc or None, knob_curves_sig=ksig,
+                    )
+            if pcm is None:
+                g_notes, core_dur = phrase_notes_to_guide_notes(
+                    raw_notes, bpm=bpm, length_bars=p_bars, beats_per_bar=p_bpb
+                )
+                span_s = max(core_dur, total_beats * sec_per_beat)
+                pcm = render_notes_to_guide(g_notes, span_s, sample_rate=sr, sec_per_beat=sec_per_beat)
+            if pcm is not None and len(pcm) > 0:
+                buf = ensure_stereo_f32(pcm)
+                vh = voice.content_hash if voice is not None else ""
+                st_sig = ("score_draft", sc_node.id, str(st.get("staff_id") or idx), phrase.content_hash, vh, ksig, round(float(bpm), 4))
+                out.append((ch_key, buf, st_sig))
+        return out
+
+    def _sync_audio_for_score(
+        self,
+        *,
+        preserve_position: bool = False,
+        start_frame_override: int | None = None,
+    ) -> bool:
+        """Render & publish all active staves of the active `score` node simultaneously (`SPEC-032`)."""
+        if self.audio is None:
+            return False
+        sc_node = self._active_score()
+        if sc_node is None:
+            return False
+        g = self.controller.graph
+        staves = list(sc_node.payload.get("staves") or [])
+        any_solo = any(bool(s.get("solo")) for s in staves)
+        active = [s for s in staves if (bool(s.get("solo")) if any_solo else not bool(s.get("mute")))]
+        bpm = float(self._get_bpm())
+        ts = self._score_time_sig(sc_node)
+        bpb = beats_per_bar(ts)
+        total_beats = self._score_total_beats(sc_node)
+        loop_sec = total_beats * 60.0 / max(30.0, bpm)
+        sr = self.audio.sample_rate
+        loop_frames = max(1, int(round(loop_sec * sr)))
+
+        target_frame = 0
+        need_seek = not preserve_position
+        if start_frame_override is not None:
+            target_frame = max(0, min(loop_frames - 1, int(start_frame_override)))
+            need_seek = True
+        elif preserve_position:
+            cur_pos = max(0, int(self.audio.position))
+            if self._live_score_sig is not None and self._live_score_sig[0] == sc_node.id:
+                old_bpm = float(self._live_score_sig[2])
+                if old_bpm > 0.0 and abs(old_bpm - bpm) > 1e-4:
+                    cur_pos = int(round(cur_pos * (old_bpm / max(30.0, bpm))))
+                    need_seek = True
+            if cur_pos >= loop_frames:
+                cur_pos = cur_pos % loop_frames
+                need_seek = True
+            target_frame = cur_pos
+
+        channels: list[dict[str, Any]] = []
+        n_act = max(1, len(active))
+        gain_trim_db = -3.0 - (3.0 * math.log2(n_act) if n_act > 1 else 0.0)
+        carts_by_id = {c.id: c for c in self._get_wasm_cartridges()}
+
+        for idx, st in enumerate(active):
+            pid = str(st.get("phrase_id", ""))
+            if pid not in g or g.get(pid).kind != "phrase":
+                continue
+            phrase = g.get(pid)
+            raw_notes = list(phrase.payload.get("notes") or [])
+            if not raw_notes:
+                continue
+            p_bars = float(Decimal(str(phrase.payload.get("length_bars", 4))))
+            p_bpb = self._phrase_bpb(phrase)
+            vid = str(st.get("voice_id", ""))
+            voice = g.get(vid) if (vid in g and g.get(vid).kind == "voice") else None
+
+            pcm: np.ndarray | None = None
+            if voice is not None and str(voice.payload.get("engine_id", "")) == "wasm_synth":
+                cart = carts_by_id.get(str(voice.payload.get("model_ref", "")).strip())
+                if cart is not None:
+                    p_kc, _p_cids, p_ksig = self.controller.runner.collect_phrase_knob_curves(
+                        g, phrase, lead_in_beats=self._phrase_lead_beats(phrase)
+                    )
+                    pcm = self._render_wasm_preview_pcm(
+                        voice, cart, raw_notes,
+                        length_bars=max(p_bars, total_beats / max(0.25, p_bpb)),
+                        bpm=bpm, bpb=p_bpb, sample_rate=sr,
+                        knob_curves=p_kc or None, knob_curves_sig=p_ksig,
+                    )
+            if pcm is None:
+                g_notes, core_dur = phrase_notes_to_guide_notes(
+                    raw_notes, bpm=bpm, length_bars=p_bars, beats_per_bar=p_bpb
+                )
+                pcm = render_notes_to_guide(
+                    g_notes, max(loop_sec, core_dur), sample_rate=sr, sec_per_beat=60.0 / max(30.0, bpm)
+                )
+            if pcm is not None and len(pcm) > 0:
+                buf = ensure_stereo_f32(pcm)
+                if len(buf) < loop_frames:
+                    padded = np.zeros((loop_frames, 2), dtype=np.float32)
+                    padded[: len(buf)] = buf
+                    buf = padded
+                elif len(buf) > loop_frames:
+                    buf = buf[:loop_frames].copy()
+                pan = 0.0 if n_act <= 1 else round(-0.45 + 0.90 * (idx / max(1, n_act - 1)), 2)
+                channels.append(
+                    {
+                        "key": f"score_{st.get('staff_id', idx)}",
+                        "audio": buf,
+                        "gain_db": gain_trim_db,
+                        "pan": pan,
+                    }
+                )
+
+        if not channels:
+            channels = [{"key": "score_silence", "audio": np.zeros((loop_frames, 2), dtype=np.float32), "gain_db": 0.0}]
+        self.audio.publish_scene(channels=channels, start_frame=target_frame if need_seek else None)
+        self.audio.set_loop(0, loop_frames)
+        if need_seek:
+            self.audio.seek(target_frame)
+        ssig = self._active_score_live_sig()
+        self._live_score_sig = ssig
+        self._warm_score_sig = ssig
+        self._warm_track_sig = None
+        return True
+
+    def _start_score_playback_worker(self, req_seq: int) -> None:
+        """Prepare multi-stave Score audio off the UI thread so Play shows `⏳ Load` and never freezes (`BUG-069`)."""
+        try:
+            if req_seq != self._play_req_seq:
+                return
+            ok = self._sync_audio_for_score()
+            with self.controller._lock:
+                if req_seq != self._play_req_seq:
+                    return
+                if not ok:
+                    self._sync_audio_for_melody()
+                    self._warm_score_sig = None
+                if self.audio is not None:
+                    self.audio.set_transport_gates(mix_enabled=True, notes_enabled=(not ok))
+                    self.audio.seek(0)
+                    self.audio.advancing = True
+                    self.audio.playing = True
+                self._play_loading = False
+                self.is_playing = True
+                self.status_message = "Playing (score)"
+                self.notebook.shell_policy = self._policy_for_view(self.view_mode)
+                self.notebook.push_overlay("live_transport", self._build_transport_overlay().commands)
+                self.notebook.push_update()
+        except Exception as exc:
+            print(f"[super-studio] Score playback failed: {exc}", file=sys.stderr, flush=True)
+            with self.controller._lock:
+                if req_seq == self._play_req_seq:
+                    self._play_loading = False
+                    self.is_playing = False
+                    self.status_message = f"Play error: {str(exc)[:32]}"
+                    self.notebook.push_toast(f"Score playback failed: {exc}")
+                    self.notebook.push_update()
+
+    def _begin_score_playback(self, req_seq: int, sf: int) -> bool:
+        """Fast-path warm Score replay (`< 1 ms`), async desktop worker (`BUG-069`), or sync headless render."""
+        self._warm_track_sig = None
+        ssig = self._active_score_live_sig()
+        if ssig is not None and self._warm_score_sig == ssig and sf == 0 and self.audio is not None:
+            self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
+            self.audio.seek(0)
+            self.audio.advancing = True
+            self.audio.playing = True
+            self._live_score_sig = ssig
+            self.is_playing = True
+            self._sync_shell_policy()
+            self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+            return True
+        if self._meter_thread is not None and sf == 0:
+            self._play_loading = True
+            self.is_playing = False
+            self.status_message = "Loading..."
+            self._sync_shell_policy()
+            threading.Thread(
+                target=self._start_score_playback_worker,
+                args=(req_seq,),
+                name="super-studio-score-play-prep",
+                daemon=True,
+            ).start()
+            return True
+        if not self._sync_audio_for_score():
+            self._sync_audio_for_melody()
+        return False
 
     def _set_sc_roll_top_pitch(self, top_pitch: int) -> None:
         lo = SCORE_ROLL_MIN_PITCH + SCORE_ROLL_VISIBLE_ROWS - 1

@@ -153,16 +153,17 @@ def test_pos04_neg01_commandbus_drag_drop_context_menu_and_export_modal(tmp_path
         with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
             ui.apply(studio.notebook.build_update_messages())
 
-            # POS-04a: Drag-and-drop `.mid` imports both tracks + creates multi-stave Score and focuses it!
+            # POS-04a: Drag-and-drop multi-track `.mid` imports both tracks directly into a multi-lane Track
+            # with Draft `(phrase, voice)` clips (ZERO legacy `score` objects created under `SPEC-063`!)
             ui.apply(studio.notebook.handle_event({"type": "file_drop", "paths": [str(sketch_mid)]}))
-            scores = studio.controller.graph.nodes(kind="score")
-            assert len(scores) == 1
-            sc_node = scores[0]
-            assert studio.focal_node_id == sc_node.id
-            assert len(sc_node.payload["staves"]) == 2
+            assert len(studio.controller.graph.nodes(kind="score")) == 0
+            tr_node = studio.controller.graph.get(studio.focal_node_id)
+            assert tr_node.kind == "track"
+            assert len(tr_node.payload["clips"]) == 2
+            assert all(studio.controller.graph.get(c["source_node_id"]).kind == "phrase" for c in tr_node.payload["clips"])
 
-            # POS-04b: Right-click context menu on Score exposes Export MIDI / MusicXML / Sheet PDF
-            studio.open_context_menu(sc_node.id, 300.0, 200.0)
+            # POS-04b: Right-click context menu on Track exposes Export MIDI / MusicXML / Sheet PDF
+            studio.open_context_menu(tr_node.id, 300.0, 200.0)
             assert studio._context_menu is not None
             labels = [it[0] for it in studio._context_menu["items"]]
             assert any("Export MIDI" in lbl for lbl in labels)

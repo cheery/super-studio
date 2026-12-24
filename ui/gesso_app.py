@@ -35,6 +35,7 @@ from .gesso import (
     GessoPhraseScoreMixin,
     GessoProjectsModalMixin,
     GessoScoreRollMixin,
+    GessoTrackComposeMixin,
     GessoTrackMixerMixin,
     GessoVariationsMixin,
     GessoZenTransportMixin,
@@ -54,6 +55,7 @@ class GessoStudioApp(
     GessoZenTransportMixin,
     GessoExtraEditorsMixin,
     GessoTrackMixerMixin,
+    GessoTrackComposeMixin,
     GessoPhraseScoreMixin,
     GessoScoreRollMixin,
     GessoLabMixin,
@@ -167,6 +169,7 @@ class GessoStudioApp(
         self._init_cartridge_browser_state()
         self._init_zen_state()
         self._init_score_roll_state()
+        self._init_track_compose_state()
         self.show_compose: bool = False
         self.show_voice_designer: bool = False
         self._vd_mode: str = "synth"
@@ -209,6 +212,7 @@ class GessoStudioApp(
         self._live_melody_sig: tuple[Any, ...] | None = None
         self._live_track_sig: tuple[Any, ...] | None = None
         self._warm_track_sig: tuple[Any, ...] | None = None
+        self._warm_score_sig: tuple[Any, ...] | None = None
         self._live_realization_sig: tuple[str, str] | None = None
         self._live_pcm_cache: dict[tuple[str, int], np.ndarray] = {}
         self._live_fx_cache: dict[tuple[Any, ...], np.ndarray] = {}
@@ -377,7 +381,10 @@ class GessoStudioApp(
                 "view_toggle_hidden": self._set_show_hidden,
                 "view_toggle_outliner": self._set_show_outliner,
                 "view_zen": self._set_zen_mode,
+                "view_draft_inject": self._set_draft_inject,
                 "view_score_mode": self._set_score_view_mode,
+                "view_track_mode": self._set_track_view_mode,
+                "view_phrase_context": self._set_phrase_context,
                 "view_pin_track": self._set_pinned_track,
                 "track_resync": self._resync_pinned_track,
                 "studio_rec_start": self.start_video_recording,
@@ -818,7 +825,7 @@ class GessoStudioApp(
             self._render_started_at = time.monotonic()
         self.render_status = f"Queued ({total})"
         self._sync_shell_policy()
-        self.notebook.ctx.patch_overlay("live_render", self._build_render_overlay())
+        self.notebook.ctx.patch_overlay("live_render", self._build_render_overlay(), z_layer=5)
         for nid in added:
             self._render_queue.put({"kind": "recompute_node", "node_id": nid})
 
@@ -1572,6 +1579,7 @@ class GessoStudioApp(
             ))
             items.append(("Repeat ×2", format_command("phrase.repeat", nid, times=2), 0x6366F1))
             items.append(("Detect Key → #key", format_command("key.detect", nid, bind=True), 0x818CF8))
+            items.extend(self._build_phrase_track_context_items(node))
             items.append(("⬇ Export MIDI (.mid)", format_command("export.midi", nid), 0x16A34A))
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid), 0xF59E0B))
@@ -1619,6 +1627,8 @@ class GessoStudioApp(
         else:
             if node.kind == "track":
                 items.append(("⬇ Export MIDI (.mid)", format_command("export.midi", nid), 0x16A34A))
+                items.append(("⬇ Export MusicXML", format_command("export.musicxml", nid), 0x0284C7))
+                items.append(("⬇ Export Sheet PDF", format_command("export.pdf", nid), 0x7C3AED))
             if node.is_derived:
                 items.append(("Thaw Editable Copy", format_command("node.thaw", nid, rebind_tags=True), 0xF59E0B))
                 items.append(("↻ Recompute", format_command("node.recompute", nid, **{"async": True}), 0x0EA5E9))
@@ -1695,6 +1705,7 @@ class GessoStudioApp(
         self._wire_zen_handlers(nb)
         self._wire_live_io_handlers(nb)
         self._wire_variation_handlers(nb)
+        self._wire_track_compose_handlers(nb)
 
     # --- Layout & Text Metrics Helpers (Gesso SPEC-021 native modal layers & text metrics) ---
 
@@ -1735,7 +1746,9 @@ class GessoStudioApp(
         sc = ctx.screen
         C = self.gesso.Color
         if self.render_busy:
-            ctx.patch_overlay("live_render", self._build_render_overlay())
+            ctx.patch_overlay("live_render", self._build_render_overlay(), z_layer=5)
+        else:
+            ctx.patch_overlay("live_render", [], z_layer=5)
 
         # 1. Persistent Topbar
         sc.rounded_rect(

@@ -576,6 +576,13 @@ class GessoEditorHandlersMixin:
                         toast=False,
                     )
 
+        @nb.on_click("btn_play_score_in_track")
+        def _on_play_score_in_track(ctx: Any) -> None:
+            if self._play_loading or (self.is_playing and self.play_mode == "track" and self.sc_draft_inject_enabled):
+                self.run_command("transport.stop", ctx=ctx, toast=False)
+            else:
+                self.run_command("transport.play score_ctx", ctx=ctx, toast=False)
+
         @nb.on_click("btn_score_to_track")
         def _on_score_to_track(ctx: Any) -> None:
             sc_node = self._active_score()

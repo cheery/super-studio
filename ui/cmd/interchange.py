@@ -13,6 +13,7 @@ from core.interchange import (
     read_midi_file,
     write_midi_file,
 )
+from core.track_context import build_combined_staff_notes, project_track_staves
 from engine.project_io import slugify_project_name
 from .shared import *  # noqa: F401,F403
 
@@ -78,12 +79,45 @@ def _collect_staves_for_node(g: Any, node: Any, *, default_key: str) -> tuple[st
             raise ValueError(f"Score `{node.id}` has no staves to export")
         return sc_title, staves_out
 
-    raise TypeError(f"Notation export requires a `phrase` or `score` node, got `{node.kind}` ({node.id})")
+    if node.kind == "track":
+        pl = node.payload
+        tr_title = str(node.name or pl.get("name") or node.id)
+        tr_ts = str(pl.get("time_sig") or "4/4")
+        tr_bars = float(Decimal(str(pl.get("length_bars", 8))))
+        proj = project_track_staves(g, node.id, include_muted=False)
+        staves_out = []
+        for idx, pst in enumerate(proj):
+            comb_notes = build_combined_staff_notes(g, pst)
+            if not comb_notes:
+                continue
+            vnode = g.get(pst.voice_id) if (pst.voice_id and pst.voice_id in g and g.get(pst.voice_id).kind == "voice") else None
+            max_end_b = max(
+                (float(Decimal(str(n.get("start_beat", "0")))) + float(Decimal(str(n.get("dur_beats", n.get("duration_beats", "0.5"))))) for n in comb_notes),
+                default=tr_bars * 4.0,
+            )
+            eff_bars = max(tr_bars, max_end_b / 4.0)
+            staves_out.append(
+                StaffExportSpec(
+                    name=pst.label or f"Lane {idx + 1}",
+                    notes=comb_notes,
+                    length_bars=eff_bars,
+                    time_sig=tr_ts,
+                    key=default_key,
+                    clef=pst.clef,
+                    voice_payload=(vnode.payload if vnode is not None else None),
+                    channel=idx % 15 if (idx % 15) != 9 else 10,
+                )
+            )
+        if not staves_out:
+            raise ValueError(f"Track `{node.id}` has no phrase-backed staves to export")
+        return tr_title, staves_out
+
+    raise TypeError(f"Notation export requires a `phrase`, `score`, or `track` node, got `{node.kind}` ({node.id})")
 
 
 def _collect_midi_tracks_for_node(g: Any, node: Any, *, default_key: str) -> tuple[str, list[MidiTrackData], str]:
     """Build `(title, [MidiTrackData, ...], time_sig)` from `phrase`, `score`, or `track`."""
-    if node.kind in ("phrase", "score"):
+    if node.kind in ("phrase", "score", "track"):
         title, specs = _collect_staves_for_node(g, node, default_key=default_key)
         ts = specs[0].time_sig if specs else "4/4"
         tracks: list[MidiTrackData] = []
@@ -101,48 +135,6 @@ def _collect_midi_tracks_for_node(g: Any, node: Any, *, default_key: str) -> tup
             )
         return title, tracks, ts
 
-    if node.kind == "track":
-        # Collect phrase notes from each placed realization (offset by clip start_beat!)
-        tr_name = str(node.name or node.payload.get("name") or node.id)
-        ts = str(node.payload.get("time_sig") or "4/4")
-        by_lane: dict[str, list[dict[str, Any]]] = {}
-        for cl in node.payload.get("clips") or ():
-            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
-            if not src_id or src_id not in g:
-                continue
-            src = g.get(src_id)
-            if src.kind != "realization" or src.origin is None or not hasattr(src.origin, "inputs"):
-                continue
-            p_ids = src.origin.inputs.get("phrase") or ()
-            if not p_ids or p_ids[0] not in g:
-                continue
-            pn = g.get(p_ids[0])
-            if pn.kind != "phrase":
-                continue
-            c_start = float(Decimal(str(cl.get("start_beat", 0))))
-            lane_key = str(cl.get("channel") or cl.get("lane_id") or "track")
-            dst = by_lane.setdefault(lane_key, [])
-            for n in pn.payload.get("notes") or ():
-                sb = float(Decimal(str(n.get("start_beat", 0)))) + c_start
-                item = {
-                    "start_beat": f"{sb:.4f}".rstrip("0").rstrip(".") or "0",
-                    "dur_beats": str(n.get("dur_beats", "0.5")),
-                    "pitch": int(n.get("pitch", 60)),
-                    "velocity": int(n.get("velocity", 92)),
-                }
-                if n.get("syllable"):
-                    item["syllable"] = str(n["syllable"])
-                dst.append(item)
-        if not by_lane:
-            raise ValueError(f"Track `{node.id}` has no phrase-backed clips to export as MIDI")
-        tracks_t: list[MidiTrackData] = []
-        for idx, (lk, lnotes) in enumerate(by_lane.items()):
-            lnotes.sort(key=lambda x: (float(x["start_beat"]), int(x["pitch"])))
-            is_perc = lk.lower() in ("drums", "percussion", "kit")
-            ch = 9 if is_perc else (idx % 15 if idx % 15 != 9 else 10)
-            tracks_t.append(MidiTrackData(name=lk, notes=tuple(lnotes), channel=ch, is_percussion=is_perc, time_sig=ts))
-        return tr_name, tracks_t, ts
-
     raise TypeError(f"MIDI export requires a `phrase`, `score`, or `track` node, got `{node.kind}` ({node.id})")
 
 
@@ -159,7 +151,7 @@ class CmdInterchangeMixin:
         if v == "import.midi":
             raw_path = str(kw.get("path") or (args[0] if args else "")).strip()
             if not raw_path:
-                raise ValueError("Usage: import.midi <path.mid> [create_score=auto|true|false] [set_bpm=false]")
+                raise ValueError("Usage: import.midi <path.mid> [create_track=auto|true|false] [create_score=false|true] [set_bpm=false]")
             doc = read_midi_file(raw_path)
             if not doc.tracks:
                 raise ValueError(f"MIDI file `{Path(raw_path).name}` contains no playable notes")
@@ -194,13 +186,54 @@ class CmdInterchangeMixin:
                     bp["value"] = Decimal(str(round(doc.bpm, 2)))
                     c.update_node(bpm_n.id, {"payload": bp})
 
-            # For multi-track MIDI files, also create a convenient multi-stave Partituuri `score`!
-            create_sc_raw = str(kw.get("create_score", "auto")).strip().lower()
-            want_score = (create_sc_raw == "true") or (create_sc_raw == "auto" and len(created_phrase_ids) >= 2)
+            # Unified Track Composition (`SPEC-063`): multi-track MIDI creates a multi-lane Track
+            # with direct Draft `(phrase, voice)` clips by default (never spawns a legacy `score`
+            # unless explicitly requested via `create_score=true`).
+            create_sc_raw = str(kw.get("create_score", "false")).strip().lower()
+            want_score = create_sc_raw == "true"
+            create_tr_raw = str(kw.get("create_track", "auto")).strip().lower()
+            want_track = (not want_score) and (
+                create_tr_raw == "true" or (create_tr_raw == "auto" and len(created_phrase_ids) >= 2)
+            )
             created_score_id: str | None = None
-            if want_score:
-                voices = g.nodes(kind="voice")
-                default_vid = voices[0].id if voices else ""
+            created_track_id: str | None = None
+            voices = g.nodes(kind="voice")
+            default_vid = voices[0].id if voices else ""
+            if want_track:
+                lanes = []
+                clips = []
+                for idx, (pid, tr) in enumerate(zip(created_phrase_ids, doc.tracks)):
+                    lbl = tr.name[:24] or f"Part {idx + 1}"
+                    ch = slugify_project_name(tr.name) or f"ch_{idx + 1}"
+                    lid = f"lane_{idx + 1}"
+                    lanes.append({"lane_id": lid, "label": lbl, "default_channel": ch})
+                    cl: dict[str, Any] = {
+                        "clip_id": f"clip_{idx + 1}",
+                        "lane_id": lid,
+                        "source_node_id": pid,
+                        "start_beat": Decimal("0"),
+                        "channel": ch,
+                        "gain_db": Decimal("0"),
+                        "pan": Decimal("0"),
+                    }
+                    if default_vid:
+                        cl["voice_node_id"] = default_vid
+                    clips.append(cl)
+                res_tr = c.create_node({
+                    "kind": "track",
+                    "name": stem,
+                    "label": f"Track: {stem}",
+                    "payload": {
+                        "name": stem,
+                        "length_bars": max(tr.length_bars for tr in doc.tracks),
+                        "time_sig": doc.time_sig,
+                        "lanes": lanes,
+                        "clips": clips,
+                        "automations": [],
+                    },
+                })
+                created_track_id = str(res_tr["node"]["id"])
+            elif want_score:
                 staves = []
                 for idx, (pid, tr) in enumerate(zip(created_phrase_ids, doc.tracks)):
                     staves.append({
@@ -227,16 +260,18 @@ class CmdInterchangeMixin:
                 })
                 created_score_id = str(res_sc["node"]["id"])
 
-            focus_id = created_score_id or created_phrase_ids[0]
+            focus_id = created_track_id or created_score_id or created_phrase_ids[0]
             self._call_hook("on_graph_changed")
             self._call_hook("view_focus", focus_id, True)
             msg = (
                 f"Imported MIDI `{Path(raw_path).name}`: {len(created_phrase_ids)} phrase(s)"
+                + (f" + Track `{created_track_id}`" if created_track_id else "")
                 + (f" + Score `{created_score_id}`" if created_score_id else "")
                 + f" ({doc.bpm:g} BPM · {doc.time_sig})"
             )
             data = {
                 "phrase_ids": created_phrase_ids,
+                "track_id": created_track_id,
                 "score_id": created_score_id,
                 "bpm": doc.bpm,
                 "time_sig": doc.time_sig,

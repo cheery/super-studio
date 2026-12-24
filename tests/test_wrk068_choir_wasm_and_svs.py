@@ -255,3 +255,53 @@ def test_pos03_neg01_voice_update_and_gesso_choir_panel(tmp_path: Path) -> None:
         assert "choir_voices" not in dp_after
         assert "choir_section" not in dp_after
         assert "choir_spread" not in dp_after
+
+
+# ── BUG-069: Fast Non-Blocking Score Play with Sparse WASM Choir Staves ───────
+
+def test_bug069_score_play_fast_trimmed_wasm_and_warm_replay(tmp_path: Path) -> None:
+    import time
+
+    with GessoStudioApp(
+        tmp_path / "proj_bug069",
+        enable_audio=True,
+        start_audio_device=False,
+        audio_fade_in=False,
+        initial_view="canvas",
+        show_outliner=False,
+    ) as app:
+        bus = app.bus
+        assert bus.execute("bpm 58").ok
+        r_v = bus.execute('voice.create name="Hushed Choir" role=instrument engine=wasm_synth model=gestate_choir_v1')
+        assert r_v.ok
+        v_ch = str(r_v.data["node"]["id"])
+        r_p = bus.execute('phrase.create name="Sparse Choir" bars=9')
+        assert r_p.ok
+        p_ch = str(r_p.data["node"]["id"])
+        assert bus.execute(f"note.add {p_ch} beat=0 dur=4 pitch=60 vel=90").ok
+        assert bus.execute(f"note.add {p_ch} beat=0 dur=4 pitch=63 vel=88").ok
+        r_sc = bus.execute(f'score.create name="Ambient Score" bars=9 phrase={p_ch} voice={v_ch}')
+        assert r_sc.ok
+        sc_id = str(r_sc.data["node"]["id"])
+
+        app.run_command(f"view.focus {sc_id} open_editor=true", toast=False)
+        # Cold Play on 9-bar 58 BPM sparse choir score must complete fast (trimmed trailing silence + LTI bus)
+        t0 = time.perf_counter()
+        r_play = app.run_command("transport.play score", toast=False)
+        dt_cold = time.perf_counter() - t0
+        assert r_play.ok
+        assert app.is_playing and app.play_mode == "score"
+        assert dt_cold < 8.0, f"Sparse 9-bar choir score took too long: {dt_cold:.2f}s"
+        blk = app.audio.fill(24000)
+        assert float(np.max(np.abs(blk))) > 0.05
+
+        # Stop -> Warm Replay must hit `_warm_score_sig` in < 50 ms
+        app.stop_playback()
+        assert app._warm_score_sig is not None
+        t1 = time.perf_counter()
+        r_warm = app.run_command("transport.play score", toast=False)
+        dt_warm = time.perf_counter() - t1
+        assert r_warm.ok
+        assert app.is_playing and app.play_mode == "score"
+        assert dt_warm < 0.05, f"Warm Score replay should be instant, took {dt_warm*1000:.1f} ms"
+        app.stop_playback()

@@ -206,6 +206,28 @@ class CommandBus(CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, C
             is_on = bool(self._call_hook("view_zen", act))
             return f"Zen Focus {'ON' if is_on else 'OFF'}", {"zen_mode": is_on}, False, format_command("view.zen", "on" if is_on else "off")
 
+        if v == "view.draft_inject":
+            act = str(args[0]).strip().lower() if args else ("keep" if ("bar" in kw or "preroll" in kw) else "toggle")
+            if act not in ("on", "off", "toggle", "true", "false", "1", "0", "keep"):
+                raise ValueError(f"Usage: view.draft_inject [on|off|toggle] [bar=auto|<N>] [preroll=<0..8>], got `{act}`")
+            st = self._call_hook("view_draft_inject", act, bar=kw.get("bar"), preroll=kw.get("preroll"))
+            if not isinstance(st, dict):
+                st = {"enabled": act in ("on", "true", "1"), "bar_override": None, "preroll_bars": 2, "plan": None}
+            en = bool(st.get("enabled", False))
+            pl = st.get("plan") or {}
+            bar_s = f" @B{pl['primary_bar']}" if pl.get("primary_bar") else ""
+            canon_kw: dict[str, Any] = {}
+            if "bar" in kw:
+                canon_kw["bar"] = "auto" if st.get("bar_override") is None else st["bar_override"]
+            if "preroll" in kw:
+                canon_kw["preroll"] = st.get("preroll_bars", 2)
+            return (
+                f"Live Score Draft {'ON' if en else 'OFF'}{bar_s}",
+                st,
+                False,
+                format_command("view.draft_inject", "on" if en else "off", **canon_kw),
+            )
+
         if v == "view.score_mode":
             act = str(args[0]).strip().lower() if args else "toggle"
             if act not in ("sheet", "roll", "toggle"):
@@ -220,6 +242,38 @@ class CommandBus(CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, C
             g_out = bool(st.get("ghosts", True))
             canon = format_command("view.score_mode", m_out, ghosts=("on" if g_out else "off") if ghosts_kw is not None else None)
             return f"Score view: {m_out} (ghosts {'ON' if g_out else 'OFF'})", st, False, canon
+
+        if v == "view.track_mode":
+            act = str(args[0]).strip().lower() if args else "toggle"
+            if act not in ("timeline", "roll", "sheet", "toggle"):
+                raise ValueError(f"Usage: view.track_mode [timeline|roll|sheet|toggle], got `{act}`")
+            st = self._call_hook("view_track_mode", act)
+            if not isinstance(st, dict):
+                st = {"track_view_mode": act if act != "toggle" else "roll"}
+            m_out = str(st.get("track_view_mode", "timeline"))
+            return f"Track view: {m_out}", st, False, format_command("view.track_mode", m_out)
+
+        if v == "view.phrase_context":
+            raw_act = str(args[0]).strip().lower() if args else ("keep" if "ghosts" in kw else "next")
+            if raw_act not in ("next", "prev", "off", "auto", "keep"):
+                try:
+                    ci = int(raw_act)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Usage: view.phrase_context [next|prev|off|auto|<idx>] [ghosts=on|off|toggle], got `{raw_act}`"
+                    ) from exc
+                if ci < 0:
+                    raise ValueError(f"Invalid phrase context index `{ci}` (must be >= 0)")
+            ghosts_kw = kw.get("ghosts")
+            if ghosts_kw is not None and str(ghosts_kw).strip().lower() not in ("on", "off", "toggle", "true", "false", "1", "0"):
+                raise ValueError(f"Invalid ghosts value `{ghosts_kw}`; expected on|off|toggle")
+            st = self._call_hook("view_phrase_context", raw_act, ghosts=ghosts_kw)
+            if not isinstance(st, dict):
+                st = {"enabled": raw_act != "off", "ghosts": True, "index": 0, "count": 0}
+            lbl = f"Track Context @B{st['bar']}" if (st.get("enabled") and st.get("bar")) else (
+                "Track Context OFF" if not st.get("enabled") else "Track Context (unplaced)"
+            )
+            return lbl, st, False, format_command("view.phrase_context", raw_act, ghosts=ghosts_kw)
 
         if v == "view.pin_track":
             raw_t = str(args[0]).strip() if args else "auto"

@@ -861,23 +861,24 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
 
     @staticmethod
     def compute_in_use_ids(graph: ProvenanceGraph) -> set[str]:
-        """Return node IDs actively used by `#project.master`, active tracks, or `project.*` tags."""
+        """Return node IDs actively used by `#project.master`, active/populated/score tracks, or `project.*` tags."""
         roots: list[str] = []
         for tag, nid in graph.list_tags().items():
             if tag.startswith("project."):
                 roots.append(nid)
         for n in graph.nodes(kind="track"):
-            if n.metadata.get("active") is True:
+            is_score_track = isinstance(n.origin, Derivation) and n.origin.command == "score.to_track"
+            has_content = bool(n.payload.get("clips") or n.payload.get("automations"))
+            if n.metadata.get("active") is True or is_score_track or has_content:
                 roots.append(n.id)
-        # Also include any derived bounce whose upstream track is explicitly active
+        # Also include any derived bounce whose upstream track is in use
         in_use: set[str] = set()
         for r in roots:
             if r not in graph:
                 continue
             in_use.add(r)
             in_use.update(graph.upstream(r, recursive=True, include_structural=True))
-        # Mark tracks wired into any channel of #project.master (already covered by upstream!)
-        # and mark any `track.bounce` / `arrangement.render` of an active track as in-use too
+        # Mark any `track.bounce` / `arrangement.render` of an in-use track as in-use too
         for n in graph.nodes(kind="realization"):
             if isinstance(n.origin, Derivation) and n.origin.command in ("track.bounce", "arrangement.render"):
                 tr_ids = n.origin.inputs.get("track", ())
@@ -885,6 +886,24 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                     in_use.add(n.id)
                     in_use.update(graph.upstream(n.id, recursive=True, include_structural=True))
         return in_use
+
+    @classmethod
+    def find_unused_take_ids(
+        cls,
+        graph: ProvenanceGraph,
+        *,
+        in_use_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Return unnamed derived `realization` IDs safe to prune (not in-use, 0 structural owners, 0 dependents)."""
+        in_use = in_use_ids if in_use_ids is not None else cls.compute_in_use_ids(graph)
+        out: list[str] = []
+        for n in graph.nodes(kind="realization"):
+            if not n.is_derived or n.is_named or n.id in in_use:
+                continue
+            if graph.owner_ids(n.id) or graph.downstream(n.id, recursive=False):
+                continue
+            out.append(n.id)
+        return out
 
     def recompute_all_stale(self, graph: ProvenanceGraph, *, active_only: bool = False) -> RecomputeReport:
         """Recompute stale derived nodes in upstream-before-downstream topological order.

@@ -191,15 +191,52 @@ class CmdTrackMixerMixin:
 
         if v == "track.add_clip":
             if len(args) < 2:
-                raise ValueError("Usage: track.add_clip <track_id> <source_id> [lane=...] [beat=0] [channel=...]")
+                raise ValueError("Usage: track.add_clip <track_id> <source_id> [lane=...] [beat=0] [channel=...] [voice=...] [render=true|false]")
             tid = self._resolve_node_ref(args[0])
             src_id = self._resolve_node_ref(args[1])
             tr = g.get(tid)
             src = g.get(src_id)
             if tr.kind != "track":
                 raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
-            if src.kind not in ("realization", "track"):
-                raise TypeError(f"Clip source must be `realization` or `track`, got `{src.kind}` ({src_id})")
+            if src.kind not in ("realization", "track", "phrase"):
+                raise TypeError(f"Clip source must be `realization`, `phrase`, or `track`, got `{src.kind}` ({src_id})")
+            render_take = _as_bool(kw.get("render"), False)
+            voice_nid = ""
+            reused_take: bool | None = None
+            queued_take_ids: list[str] = []
+            resolved_take_id: str | None = None
+            if src.kind == "phrase":
+                raw_v = str(kw.get("voice") or "").strip()
+                if raw_v:
+                    voice_nid = self._resolve_node_ref(raw_v)
+                    if g.get(voice_nid).kind != "voice":
+                        raise TypeError(f"Expected `voice` node for clip voice, got `{g.get(voice_nid).kind}` ({voice_nid})")
+                else:
+                    voices_all = g.nodes(kind="voice")
+                    voice_nid = voices_all[0].id if voices_all else ""
+                if render_take:
+                    if not voice_nid:
+                        raise ValueError("Need an active or explicit `voice=<voice_id>` to resolve/render a take for this phrase")
+                    seed = int(kw.get("seed", "42"))
+                    eng_ov = str(kw.get("engine") or "").strip() or None
+                    async_m = _as_bool(kw.get("async"), False)
+                    with c._lock:
+                        tr_res = c.runner.resolve_or_render_phrase_take(
+                            g,
+                            src.id,
+                            voice_nid,
+                            seed=seed,
+                            engine_override=eng_ov,
+                            placeholder_only=async_m,
+                        )
+                    take_node = tr_res["take_node"]
+                    resolved_take_id = take_node.id
+                    reused_take = bool(tr_res["reused"])
+                    queued_take_ids = list(tr_res["queued_ids"])
+                    # Replace clip source with the canonical take (`realization`), clearing draft `voice_node_id`!
+                    src = take_node
+                    src_id = take_node.id
+                    voice_nid = ""
             tp = tr.payload_copy()
             lanes = list(tp.get("lanes") or [])
             lane_id = kw.get("lane") or (lanes[0]["lane_id"] if lanes else "lane_1")
@@ -216,18 +253,72 @@ class CmdTrackMixerMixin:
             clip_id = kw.get("clip_id") or f"clip_{len(clips) + 1}_{src_id[-4:]}"
             while any(cl.get("clip_id") == clip_id for cl in clips):
                 clip_id += "x"
-            clips.append({
+            clip_entry: dict[str, Any] = {
                 "clip_id": clip_id,
                 "source_node_id": src_id,
                 "lane_id": lane_id,
                 "start_beat": start_beat,
                 "channel": channel,
                 "label": kw.get("label", ""),
-            })
+            }
+            if voice_nid:
+                clip_entry["voice_node_id"] = voice_nid
+            clips.append(clip_entry)
             tp["clips"] = clips
             res = c.update_node(tid, {"payload": tp})
-            canon = format_command("track.add_clip", tid, src_id, lane=lane_id, beat=start_beat, channel=(channel if (channel or src.kind != "track") else None))
-            return f"Placed {src.name or src_id} @ beat {start_beat:g}", {"clip_id": clip_id, **res}, True, canon
+            if queued_take_ids and "enqueue_nodes" in self.view_hooks:
+                self._call_hook("enqueue_nodes", queued_take_ids)
+            canon = format_command(
+                "track.add_clip",
+                tid,
+                args[1] if render_take else src_id,
+                lane=lane_id,
+                beat=start_beat,
+                channel=(channel if (channel or src.kind != "track") else None),
+                voice=(kw.get("voice") if render_take else (voice_nid or None)),
+                render=(True if render_take else None),
+            )
+            extra_data: dict[str, Any] = {"clip_id": clip_id, **res}
+            if resolved_take_id is not None:
+                extra_data["take_id"] = resolved_take_id
+                extra_data["reused"] = bool(reused_take)
+                extra_data["queued_ids"] = queued_take_ids
+                if reused_take:
+                    msg = f"Picked existing take {src.name or src.label or src_id} @ beat {start_beat:g}"
+                elif queued_take_ids:
+                    msg = f"Queued render & placed {src.name or src.label or src_id} @ beat {start_beat:g}"
+                else:
+                    msg = f"Rendered & placed {src.name or src.label or src_id} @ beat {start_beat:g}"
+                return msg, extra_data, True, canon
+            tag_s = "Draft " if src.kind == "phrase" else ""
+            return f"Placed {tag_s}{src.name or src_id} @ beat {start_beat:g}", extra_data, True, canon
+
+        if v == "track.freeze_drafts":
+            if len(args) < 1:
+                raise ValueError("Usage: track.freeze_drafts <track_id> [seed=42] [engine=...] [async=true|false]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            seed = int(kw.get("seed", "42"))
+            eng = kw.get("engine") or None
+            async_m = _as_bool(kw.get("async"), False)
+            body: dict[str, Any] = {"track_id": tid, "seed": seed, "placeholder_only": async_m}
+            if eng:
+                body["engine_id"] = eng
+            res = c.command_freeze_track_drafts(body)
+            q_ids = list(res.get("queued_ids") or ())
+            if async_m and q_ids and "enqueue_nodes" in self.view_hooks:
+                self._call_hook("enqueue_nodes", q_ids)
+            self._call_hook("on_graph_changed")
+            n_fr = len(res.get("frozen_ids") or ())
+            msg = (
+                f"Frozen {n_fr} draft clip(s)" + (f" (+{len(q_ids)} queued)" if q_ids else "")
+                if n_fr
+                else "No draft clips to freeze"
+            )
+            canon = format_command("track.freeze_drafts", tid, seed=seed, engine=eng)
+            return msg, res, bool(n_fr), canon
 
         if v == "track.move_clip":
             if len(args) < 1 or "clip_id" not in kw:

@@ -34,7 +34,7 @@ class GessoZenTransportMixin:
         return self._active_track() or tracks[0]
 
     def _playback_track(self) -> Node | None:
-        """Resolve which Track backs `play_mode == 'track'` (focal Track if editing Track, else pinned Track)."""
+        """Resolve which Track backs `play_mode == 'track'` (focal Track if editing Track, else pinned/context Track)."""
         focal = self._focal_node()
         if not self.zen_mode and self.view_mode == "editor" and focal is not None and focal.kind == "track":
             return focal
@@ -46,6 +46,10 @@ class GessoZenTransportMixin:
             pt = self._pinned_track()
             if pt is not None:
                 return pt
+        if self.sc_draft_inject_enabled and self.view_mode == "editor" and focal is not None and focal.kind == "score":
+            ct = self._preferred_score_context_track(focal, fallback=self._active_track())
+            if ct is not None:
+                return ct
         return self._active_track()
 
     def _pinned_track_stale_take_ids(self, track: Node | None = None) -> list[str]:
@@ -152,6 +156,7 @@ class GessoZenTransportMixin:
         # 2. Force-refresh live Track audio scene with click-free crossfade (preserving playhead & loop!)
         self._live_track_sig = None
         self._warm_track_sig = None
+        self._warm_score_sig = None
         self._anchor_cache_key = None
         self._hygiene_cache_ver = -1
         hot_swapped = False
@@ -194,9 +199,10 @@ class GessoZenTransportMixin:
 
         focal_s = f"{_display_name(focal)} ({focal.kind})" if focal is not None else "Studio"
         info_s = f"{focal_s}  ·  {self._get_bpm():.0f} BPM  ·  {self._get_key()}"
+        info_max_w = (self._render_pill_rect(vw)[0] - 124.0) if self.render_busy else (vw - 260.0)
         sc.text(
             114.0, 59.0,
-            self._trunc(info_s, max(160.0, vw - 260.0), 10.5, mono=True),
+            self._trunc(info_s, max(120.0, info_max_w), 10.5, mono=True),
             font_size=10.5, mono=True, color=C.from_hex(0xCBD5E1),
         )
         nb.button(
@@ -221,13 +227,14 @@ class GessoZenTransportMixin:
 
         tr = self._pinned_track()
         is_tr_play = bool(self.is_playing and self.play_mode == "track")
+        is_tr_load = bool(self._play_loading and self.play_mode == "track")
 
         # 1. Play / Stop pinned Track
         x = 12.0
         nb.button(
             "btn_zen_play",
-            "■ Stop" if is_tr_play else "▶ Backing",
-            accent=C.from_hex(0xEF4444 if is_tr_play else 0x16A34A),
+            "⏳ Load" if is_tr_load else ("■ Stop" if is_tr_play else "▶ Backing"),
+            accent=C.from_hex(0xF59E0B if is_tr_load else (0xEF4444 if is_tr_play else 0x16A34A)),
             rect=(x, by + 1.0, 84.0, 28.0),
         )
         x += 90.0
@@ -252,6 +259,21 @@ class GessoZenTransportMixin:
             loop_acc = 0x0284C7 if self._tr_loop_enabled else 0x334155
         nb.button("btn_zen_loop", loop_lbl, accent=C.from_hex(loop_acc), rect=(x, by + 1.0, 82.0, 28.0))
         x += 88.0
+
+        # 3b. Live Score Draft Injection toggle when editing a Score in Zen Mode (`SPEC-062` / `WRK-069`)
+        focal_z = self._focal_node()
+        if focal_z is not None and focal_z.kind == "score":
+            dplan = self._resolve_score_draft_plan(track=tr, score=focal_z)
+            dbar = f" @B{dplan['primary_bar']}" if dplan is not None else ""
+            dlbl = f"⚡ Draft{dbar}" if self.sc_draft_inject_enabled else "○ Draft"
+            dw = 96.0 if self.sc_draft_inject_enabled else 72.0
+            nb.button(
+                "btn_zen_draft",
+                dlbl,
+                accent=C.from_hex(0x0D9488 if self.sc_draft_inject_enabled else 0x334155),
+                rect=(x, by + 1.0, dw, 28.0),
+            )
+            x += dw + 6.0
 
         # Right-aligned Resync + Exit Zen buttons
         exit_w = 56.0
@@ -315,7 +337,7 @@ class GessoZenTransportMixin:
 
         @nb.on_click("btn_zen_play")
         def _on_zen_play(ctx: Any) -> None:
-            if self.is_playing and self.play_mode == "track":
+            if self._play_loading or (self.is_playing and self.play_mode == "track"):
                 self.run_command("transport.stop", ctx=ctx, toast=False)
             else:
                 self.run_command("transport.play track", ctx=ctx, toast=False)
@@ -329,6 +351,10 @@ class GessoZenTransportMixin:
         @nb.on_click("btn_zen_loop")
         def _on_zen_loop(ctx: Any) -> None:
             self.run_command("view.loop toggle", ctx=ctx, toast=False)
+
+        @nb.on_click("btn_zen_draft")
+        def _on_zen_draft(ctx: Any) -> None:
+            self.run_command("view.draft_inject toggle", ctx=ctx, toast=True)
 
         @nb.on_click("btn_zen_resync")
         def _on_zen_resync(ctx: Any) -> None:
@@ -396,14 +422,26 @@ class GessoZenTransportMixin:
             if beat > self.tr_left_beat + vis_b * 0.80 or beat < self.tr_left_beat:
                 self._set_tr_left_beat(beat - vis_b * 0.15, focal)
             return abs(self.tr_left_beat - old_l) > 1e-3
-        elif focal.kind == "score" and self.play_mode == "score":
+        elif focal.kind == "score" and (
+            self.play_mode == "score"
+            or (self.play_mode == "track" and self._active_score_draft_plan() is not None)
+        ):
+            sc_beat = beat
+            if self.play_mode == "track":
+                dplan = self._active_score_draft_plan()
+                if dplan is None:
+                    return False
+                sc_beat = beat - float(dplan["primary_beat"])
+                tot_sc = self._score_total_beats(focal) if hasattr(self, "_score_total_beats") else 16.0
+                if sc_beat < 0.0 or sc_beat > tot_sc:
+                    return False
             vis_b = max(40.0, float(self._sc_shared_measure_w)) / max(10.0, float(self.sc_px_per_beat))
             max_l = max(0.0, self._score_total_beats(focal) - vis_b) if hasattr(self, "_score_total_beats") else 0.0
             if max_l <= 1e-4 or vis_b <= 1.0:
                 return False
             old_l = self.sc_left_beat
-            if beat > self.sc_left_beat + vis_b * 0.80 or beat < self.sc_left_beat:
-                self._set_sc_left_beat(beat - vis_b * 0.15)
+            if sc_beat > self.sc_left_beat + vis_b * 0.80 or sc_beat < self.sc_left_beat:
+                self._set_sc_left_beat(sc_beat - vis_b * 0.15)
             return abs(self.sc_left_beat - old_l) > 1e-3
         return False
 
@@ -518,30 +556,70 @@ class GessoZenTransportMixin:
                                 self._pr_grid_h(),
                                 fill=self.gesso.Color.from_hex(0xF43F5E if is_rec_this else 0x22D3EE),
                             )
-            elif self.is_playing and focal.kind == "score" and self.play_mode == "score":
+            elif self.is_playing and focal.kind == "score" and (
+                self.play_mode == "score"
+                or (self.play_mode == "track" and self._active_score_draft_plan() is not None)
+            ):
                 sx, sy, sw, sh = self._sc_rect
                 mx0 = self._sc_shared_measure_x0
                 mw = self._sc_shared_measure_w
-                hx = mx0 + (beat - self.sc_left_beat) * self.sc_px_per_beat
-                if mx0 <= hx <= mx0 + mw:
+                sc_beat = beat
+                in_preroll = False
+                in_span = True
+                if self.play_mode == "track":
+                    dplan = self._active_score_draft_plan()
+                    if dplan is not None:
+                        sc_beat = beat - float(dplan["primary_beat"])
+                        tot_sc = self._score_total_beats(focal) if hasattr(self, "_score_total_beats") else 16.0
+                        if sc_beat < 0.0:
+                            in_preroll = True
+                            in_span = False
+                        elif sc_beat > tot_sc:
+                            in_span = False
+                if in_preroll:
+                    rem_b = max(0.1, -sc_beat)
+                    px_pr = max(sx + 10.0, mx0 + 8.0)
+                    py_pr = sy + 26.0
                     ov.rounded_rect(
-                        hx - 1.5,
-                        sy + 2.0,
-                        3.0,
-                        max(40.0, sh - SC_HSCROLL_H - 4.0),
-                        fill=self.gesso.Color.from_hex(0x22D3EE),
+                        px_pr, py_pr, 134.0, 22.0, corner_radius=5.0,
+                        fill=self.gesso.Color(15, 23, 42, 238),
+                        border_width=1.2,
+                        border_color=self.gesso.Color.from_hex(0xF59E0B),
                     )
+                    ov.text(
+                        px_pr + 8.0, py_pr + 5.0,
+                        f"PRE-ROLL -{rem_b:.1f}b",
+                        font_size=9.8, mono=True, bold=True,
+                        color=self.gesso.Color.from_hex(0xFDE68A),
+                    )
+                elif in_span:
+                    hx = mx0 + (sc_beat - self.sc_left_beat) * self.sc_px_per_beat
+                    if mx0 <= hx <= mx0 + mw:
+                        ov.rounded_rect(
+                            hx - 1.5,
+                            sy + 2.0,
+                            3.0,
+                            max(40.0, sh - SC_HSCROLL_H - 4.0),
+                            fill=self.gesso.Color.from_hex(0x22D3EE),
+                        )
             elif self.is_playing and focal.kind == "track" and self.play_mode == "track":
                 tx, ty, tw, th = self._tr_rect
-                grid_x = tx + TR_LANE_W
-                grid_w = max(40.0, tw - TR_LANE_W)
+                if self.track_view_mode == "sheet":
+                    grid_x = float(getattr(self, "_tr_sheet_measure_x0", tx + 196.0))
+                    grid_w = max(40.0, float(getattr(self, "_tr_sheet_measure_w", tw - 204.0)))
+                    top_pad = 38.0
+                else:
+                    left_pad = 224.0 if self.track_view_mode == "roll" else TR_LANE_W
+                    top_pad = 26.0 if self.track_view_mode == "roll" else TR_HEADER_H
+                    grid_x = tx + left_pad
+                    grid_w = max(40.0, tw - left_pad)
                 hx = grid_x + (beat - self.tr_left_beat) * self.tr_px_per_beat
                 if grid_x <= hx <= grid_x + grid_w:
                     ov.rounded_rect(
                         hx - 1.5,
-                        ty + TR_HEADER_H,
+                        ty + top_pad,
                         3.0,
-                        max(40.0, th - TR_HEADER_H - TR_HSCROLL_H),
+                        max(40.0, th - top_pad - TR_HSCROLL_H),
                         fill=self.gesso.Color.from_hex(0x22D3EE),
                     )
             elif focal.kind in ("mix_board", "mix_channel", "fx_chain"):
@@ -616,7 +694,10 @@ class GessoZenTransportMixin:
                         self.notebook.push_overlay("live_transport", [])
                         idle_meter_active = False
             if self.render_busy and (tick % 3 == 0):
-                self.notebook.push_overlay("live_render", self._build_render_overlay())
+                try:
+                    self.notebook.push_overlay("live_render", self._build_render_overlay(), z_layer=5)
+                except Exception as exc:
+                    print(f"[super-studio] Render overlay error: {exc}", file=sys.stderr, flush=True)
             if self._wasm_live_dirty_voice_id is not None:
                 try:
                     self.flush_wasm_live_recompute()

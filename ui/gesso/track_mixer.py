@@ -38,49 +38,6 @@ class GessoTrackMixerMixin:
                 sel.add(idx)
         self.selected_note_indices = sel
 
-    def _get_clip_peaks(self, sha: str, bins: int = 48) -> list[float]:
-        if not sha:
-            return []
-        cached = self._waveform_cache.get(sha)
-        if cached is not None:
-            return cached
-        if not self.controller.blob_store.has(sha):
-            self._waveform_cache[sha] = []
-            return []
-        try:
-            peaks = read_audio_peaks(self.controller.blob_store.path_for(sha), bins=bins)
-            self._waveform_cache[sha] = peaks
-            return peaks
-        except Exception:
-            self._waveform_cache[sha] = []
-            return []
-
-    def _clip_timing_beats(self, clip: Mapping[str, Any]) -> tuple[float, float, float]:
-        """Return `(lead_in_beats, core_beats, tail_beats)` for a Track clip (`SPEC-027`)."""
-        g = self.controller.graph
-        src_id = str(clip.get("source_node_id") or clip.get("realization_id") or "")
-        bpm = self._get_bpm()
-        b_per_sec = max(30.0, bpm) / 60.0
-        if src_id in g:
-            src = g.get(src_id)
-            if src.kind == "realization":
-                total_s = float(src.payload.get("duration_sec") or src.payload.get("core_duration_sec") or 0.0)
-                lead_s = float(src.payload.get("lead_in_sec") or 0.0)
-                tail_s = float(src.payload.get("tail_sec") or 0.0)
-                trim_s = float(clip.get("trim_start_sec") or 0.0)
-                raw_te = clip.get("trim_end_sec")
-                if total_s > 0.0:
-                    eff_end = float(raw_te) if raw_te is not None else total_s
-                    eff_total = max(0.05, eff_end - trim_s)
-                    eff_lead = max(0.0, min(eff_total - 0.05, lead_s - trim_s))
-                    eff_tail = 0.0 if raw_te is not None else max(0.0, min(tail_s, eff_total - eff_lead - 0.05))
-                    core_s = max(0.05, eff_total - eff_lead - eff_tail)
-                    return eff_lead * b_per_sec, core_s * b_per_sec, eff_tail * b_per_sec
-            elif src.kind == "track":
-                bpb = beats_per_bar(str(src.payload.get("time_sig") or "4/4"))
-                return 0.0, max(bpb, float(src.payload.get("length_bars", 4.0)) * bpb), 0.0
-        return 0.0, 4.0, 0.0
-
     def _clip_duration_beats(self, clip: Mapping[str, Any]) -> float:
         _lead_b, core_b, tail_b = self._clip_timing_beats(clip)
         return max(0.5, core_b + tail_b)
@@ -785,7 +742,9 @@ class GessoTrackMixerMixin:
             auto_r = (play_tr_r[0] - 60.0, 87.0, 54.0, 28.0)
             pre_w = 94.0 if compact else 108.0
             pre_r = (auto_r[0] - pre_w - 4.0, 87.0, pre_w, 28.0)
-            # Track Bar Shift / Insert buttons (`SPEC-043`) whenever space exists between Loop and Automation Preset
+            # Track View Switcher (`Timeline | Roll | Sheet`) + `✦ Freeze (N)` (`SPEC-063`)
+            bx = self._render_track_view_controls(ctx, track, bx=bx, limit_x=pre_r[0] - 4.0, compact=compact)
+            # Track Bar Shift / Insert buttons (`SPEC-043`) whenever space exists
             if bx + 78.0 <= pre_r[0] - 4.0:
                 nb.button("btn_tr_ins_intro", "+4b Intro", accent=C.from_hex(0x0F766E), rect=(bx, 87.0, 74.0, 28.0))
                 bx += 78.0
@@ -820,6 +779,12 @@ class GessoTrackMixerMixin:
             tx, ty, tw, th, corner_radius=8,
             fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x334155),
         )
+        if self.track_view_mode == "roll":
+            self._render_track_roll_body(ctx, track, tx=tx, ty=ty, tw=tw, th=th)
+            return
+        if self.track_view_mode == "sheet":
+            self._render_track_sheet_body(ctx, track, tx=tx, ty=ty, tw=tw, th=th)
+            return
         sc.rounded_rect(tx, ty, tw, TR_HEADER_H, fill=C.from_hex(0x111827))
 
         lanes = list(track.payload.get("lanes") or [])
@@ -1171,7 +1136,8 @@ class GessoTrackMixerMixin:
                     tail_s_disp = tail_b * 60.0 / max(30.0, self._get_bpm())
                     sc.text(cx_core_end + 4.0, ly + 14.0, f"+{tail_s_disp:.1f}s", font_size=8.5, mono=True, color=C.from_hex(0xFDE68A))
 
-            cl_lbl = ("▤ " if is_nested_tr else "") + self._clip_display_label(cl)
+            is_draft_cl = src_node is not None and src_node.kind == "phrase"
+            cl_lbl = ("✎ " if is_draft_cl else ("▤ " if is_nested_tr else "")) + self._clip_display_label(cl)
             if len(cl_lbl) > max(6, int(cw_core // 7)):
                 cl_lbl = cl_lbl[: max(5, int(cw_core // 7) - 1)] + "…"
             sc.text(cx_core + 7.0, ly + 12.0, cl_lbl, font_size=10.5, bold=True, color=C.from_hex(0x94A3B8 if is_clip_silenced else 0xF8FAFC))
@@ -1179,6 +1145,8 @@ class GessoTrackMixerMixin:
             if cw_core >= 58.0:
                 if is_missing:
                     sub_t = "⚠ Missing Take (Sync!)"
+                elif is_draft_cl:
+                    sub_t = f"{core_b:.1f}b · Draft ({cl.get('channel') or 'piano'})"
                 elif is_nested_tr and src_node is not None:
                     n_sub = len(src_node.payload.get("clips") or ())
                     ch_ov = str(cl.get("channel") or "").strip()

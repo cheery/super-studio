@@ -1134,11 +1134,12 @@ class GessoLabMixin:
             rect=(cx + cw - 98.0, by, 92.0, bh),
         )
         mode_hint = "✂ Click block to cut" if is_cut else (f"{len(blocks)} blk" if is_native_board else f"Preview ({len(blocks)} blk)")
-        sc.text(
-            cx + cw - 234.0, by + 7.0,
-            mode_hint,
-            font_size=9.5, mono=True, color=C.from_hex(0xFBBF24 if (is_cut or not is_native_board) else 0x38BDF8),
-        )
+        if not self.render_busy:
+            sc.text(
+                cx + cw - 234.0, by + 7.0,
+                mode_hint,
+                font_size=9.5, mono=True, color=C.from_hex(0xFBBF24 if (is_cut or not is_native_board) else 0x38BDF8),
+            )
 
         # 2. Three-Column Body (`Left Palette 200px` | `Center Piano-Roll Motif Board` | `Right Inspector 252px`)
         body_y = tb_y + tb_h + 8.0

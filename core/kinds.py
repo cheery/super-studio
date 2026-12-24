@@ -703,6 +703,9 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
                 if Decimal(fv) < 0:
                     raise PayloadValidationError(f"`track.clips[{idx}].{fk}` must be >= 0, got {fv}")
                 entry[fk] = fv
+        raw_vid = clip.get("voice_node_id")
+        if raw_vid is not None and str(raw_vid).strip():
+            entry["voice_node_id"] = _require_str("track", f"clips[{idx}].voice_node_id", raw_vid, allow_empty=False).strip()
         clips.append(entry)
 
     # Automation curves with strict non-overlapping validation per `(channel, param)` (TM-1)
@@ -908,6 +911,7 @@ def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ..
         for clip in payload.get("clips") or ():
             if isinstance(clip, dict):
                 _add(clip.get("source_node_id") or clip.get("realization_id"))
+                _add(clip.get("voice_node_id"))
         for auto in payload.get("automations") or ():
             if isinstance(auto, dict):
                 _add(auto.get("curve_node_id"))
@@ -978,6 +982,7 @@ def rewrite_structural_refs(
             if isinstance(clip, dict):
                 _rw_field(clip, "source_node_id")
                 _rw_field(clip, "realization_id")
+                _rw_field(clip, "voice_node_id")
         for auto in out.get("automations") or ():
             if isinstance(auto, dict):
                 _rw_field(auto, "curve_node_id")

@@ -96,8 +96,8 @@ class GessoPhraseScoreMixin:
             (s.id, self._trunc(_display_name(s), 130.0, 10.5))
             for s in self._scores()
         ]
-        s_sel_w = 122.0 if compact else 156.0
-        s_ren_w = 82.0 if compact else 112.0
+        s_sel_w = 112.0 if compact else 148.0
+        s_ren_w = 76.0 if compact else 104.0
         s_sel_r = (cx + 6.0, 87.0, s_sel_w, 28.0)
         nb.dropdown("score_ed_sel", "Score", score_opts, value=score.id, rect=s_sel_r)
         sc.hit_region(f"node:{score.id}", *s_sel_r, capture_drag=False)
@@ -173,13 +173,37 @@ class GessoPhraseScoreMixin:
                 rect=(bx, 87.0, 24.0, 28.0),
             )
 
-        # Right-aligned playback & Score -> Track buttons (indicate stale existing derived Track!)
+        # Right-aligned playback (`▶ Score`, `▶ @B<n>` In-Track Draft Context) & Score -> Track buttons
+        tr_btn_w = 88.0 if compact else 96.0
+        sc_play_w = 68.0 if compact else 76.0
+        ctx_btn_w = 82.0 if compact else 96.0
+        tr_btn_x = cx + cw - tr_btn_w - 6.0
+        sc_play_x = tr_btn_x - sc_play_w - 5.0
+        ctx_btn_x = sc_play_x - ctx_btn_w - 5.0
+
+        dplan_ui = self._resolve_score_draft_plan(score=score)
+        dbar_ui = dplan_ui["primary_bar"] if dplan_ui is not None else 1
+        is_ctx_load = self._play_loading and self.play_mode == "track" and self.sc_draft_inject_enabled
+        is_ctx_play = self.is_playing and self.play_mode == "track" and self.sc_draft_inject_enabled
+        ctx_lbl = (
+            "⏳ Load"
+            if is_ctx_load
+            else ("■ Stop" if is_ctx_play else (f"▶ @B{dbar_ui}" if compact else f"▶ Trk @B{dbar_ui}"))
+        )
+        nb.button(
+            "btn_play_score_in_track",
+            ctx_lbl,
+            accent=C.from_hex(0xF59E0B if is_ctx_load else (0xEF4444 if is_ctx_play else 0x0D9488)),
+            rect=(ctx_btn_x, 87.0, ctx_btn_w, 28.0),
+        )
+
+        is_sc_load = self._play_loading and self.play_mode == "score"
         is_sc_play = self.is_playing and self.play_mode == "score"
         nb.button(
             "btn_play_score",
-            "■ Stop" if is_sc_play else "▶ Score",
-            accent=C.from_hex(0xEF4444 if is_sc_play else 0x22C55E),
-            rect=(cx + cw - 186.0, 87.0, 78.0, 28.0),
+            "⏳ Load" if is_sc_load else ("■ Stop" if is_sc_play else "▶ Score"),
+            accent=C.from_hex(0xF59E0B if is_sc_load else (0xEF4444 if is_sc_play else 0x22C55E)),
+            rect=(sc_play_x, 87.0, sc_play_w, 28.0),
         )
         linked_tr = next(
             (
@@ -210,7 +234,7 @@ class GessoPhraseScoreMixin:
             "btn_score_to_track",
             tr_btn_lbl,
             accent=C.from_hex(tr_btn_col),
-            rect=(cx + cw - 102.0, 87.0, 96.0, 28.0),
+            rect=(tr_btn_x, 87.0, tr_btn_w, 28.0),
         )
 
         # 2. Selected Staff Inspector Bar (`y = 122..156`)
@@ -1137,9 +1161,12 @@ class GessoPhraseScoreMixin:
             sc, C, phrase, grid_x=grid_x, grid_y0=grid_y0, grid_h=grid_h, px=px, pw=pw,
         )
 
-        # Previous-phrase final-bar ghost notes for seamless continuation (`SPEC-051`)
+        # Previous-phrase final-bar ghost notes (`SPEC-051`) + Revolver Track sibling ghosts (`SPEC-063`)
         self._draw_prev_phrase_ghost_notes(
             sc, C, phrase, grid_x=grid_x, grid_y0=grid_y0, row_h=row_h, bpb=bpb, px=px, pw=pw,
+        )
+        self._render_phrase_track_ctx_ghosts(
+            sc, phrase, grid_x=grid_x, grid_y=grid_y0, grid_w=max(40.0, pw - KEY_RAIL_W), grid_h=grid_h, row_h=row_h,
         )
 
         sorted_note_order = sorted(
@@ -1496,7 +1523,7 @@ class GessoPhraseScoreMixin:
         # View Mode Toggle: Piano Roll | Step Sequencer | Sheet Music (`SPEC-022` / `SPEC-032`) + Meter Selector (`WRK-027`)
         nb.segmented_tabs(
             "phrase_view_tabs",
-            [("piano", "Piano"), ("steps", "Steps"), ("score", "Score")],
+            [("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")],
             value=self.phrase_view_mode,
             rect=(px + 6.0, py + 3.0, 156.0, 22.0),
         )
@@ -1671,9 +1698,12 @@ class GessoPhraseScoreMixin:
             else:
                 state_txt, bar_col = "", (0x38BDF8 if self._anchor_hit else 0xE2E8F0)
             prefix = "◆ Anchored:" if self._anchor_hit else "Take:"
+            ctx_left_x = self._render_phrase_track_ctx_take_bar_controls(
+                ctx, phrase, right_x=px + pw - 184.0, bar_y=bar_y, min_x=px + 130.0
+            )
             take_bar_txt = self._trunc(
                 f"{prefix} {_display_name(rn)} ({eng_id}, {dur_s:.1f}s){state_txt} · {self.render_status}",
-                max(80.0, pw - 204.0),
+                max(80.0, ctx_left_x - px - 20.0),
                 11.0,
                 mono=True,
             )
@@ -1687,11 +1717,14 @@ class GessoPhraseScoreMixin:
             nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
             sc.hit_region(f"node:{rn.id}", px, bar_y, pw - 190.0, 32.0, capture_drag=False)
         else:
+            ctx_left_x = self._render_phrase_track_ctx_take_bar_controls(
+                ctx, phrase, right_x=px + pw - 82.0, bar_y=bar_y, min_x=px + 130.0
+            )
             sc.text(
                 px + 12, bar_y + 9,
                 self._trunc(
                     f"No clip for seed={self.seed_value} — click ⚡ Guide or ✦ Render · {self.render_status}",
-                    max(80.0, pw - 96.0),
+                    max(80.0, ctx_left_x - px - 20.0),
                     11.0,
                     mono=True,
                 ),

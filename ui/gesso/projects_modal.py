@@ -50,6 +50,7 @@ class GessoProjectsModalMixin:
         self._live_melody_sig = None
         self._live_track_sig = None
         self._warm_track_sig = None
+        self._warm_score_sig = None
         self._live_realization_sig = None
         self._live_score_sig = None
         self._live_pcm_cache.clear()
@@ -574,13 +575,15 @@ class GessoProjectsModalMixin:
         def _make_notation_export_handler(verb: str) -> Any:
             def _h(ctx: Any) -> None:
                 focal = self._focal_node()
+                tr_active = self._active_track()
+                tr_has_clips = bool(tr_active is not None and (tr_active.payload.get("clips") or ()))
                 target = (
                     focal
-                    if (focal is not None and focal.kind in ("score", "phrase"))
-                    else (self._active_score() or self._active_phrase())
+                    if (focal is not None and focal.kind in ("track", "phrase", "score"))
+                    else ((tr_active if tr_has_clips else None) or self._active_phrase() or self._active_score())
                 )
                 if target is None:
-                    self._export_modal_err = "No Score or Phrase available to export."
+                    self._export_modal_err = "No Track or Phrase available to export."
                     return
                 self._export_modal_err = ""
                 res = self.run_command(format_command(verb, target.id), ctx=ctx)

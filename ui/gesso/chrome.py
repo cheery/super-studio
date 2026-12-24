@@ -759,14 +759,13 @@ class GessoChromeMixin:
         nb.button("btn_back_canvas", "☍ Lineage", accent=C.from_hex(0x334155), rect=back_rect)
 
         cx = 104.0
-        # Revolver chambers: each kind remembers its own chambered node; left-click rotates, right-click opens menu!
+        # Revolver chambers: 5 orthogonal core primitives (`SPEC-063` retires `score` from primary Revolver; legacy scores remain readable!)
         chambers: list[tuple[str, str]] = [
             ("phrase", "♪ Phrase"),
             ("voice", "◈ Voice"),
             ("realization", "◉ Take"),
             ("track", "▤ Track"),
             ("mix_board", "⊞ Mixer"),
-            ("score", "♬ Score"),
         ]
         focal_kind = focal.kind if focal is not None else ""
         for kind, lbl in chambers:
@@ -774,10 +773,10 @@ class GessoChromeMixin:
             chamber_node = self._chamber_node(kind)
             is_active = focal_kind == kind
             cw = 88.0 if kind in ("phrase", "voice") else 76.0
-            can_click = has_any or chamber_node is not None or kind == "score"
+            can_click = has_any or chamber_node is not None
             fill_hex = 0x0284C7 if is_active else (0x111827 if can_click else 0x0A101D)
             bdr_hex = 0x38BDF8 if is_active else (0x334155 if can_click else 0x1E293B)
-            txt_hex = 0xF8FAFC if is_active else (0xCBD5E1 if has_any else (0x94A3B8 if kind == "score" else 0x475569))
+            txt_hex = 0xF8FAFC if is_active else (0xCBD5E1 if has_any else 0x475569)
             sc.rounded_rect(
                 cx, 53, cw, 24, corner_radius=5,
                 fill=C.from_hex(fill_hex), border_width=1.2 if is_active else 1.0, border_color=C.from_hex(bdr_hex),
@@ -798,9 +797,11 @@ class GessoChromeMixin:
         up_ids = list(g.upstream(focal.id, recursive=False, include_structural=True))
         down_ids = list(g.downstream(focal.id, recursive=False))
 
+        chip_right_lim = (self._render_pill_rect(vw)[0] - 8.0) if self.render_busy else (vw - 90.0)
+
         def _draw_chip(nid: str, *, active: bool = False) -> None:
             nonlocal cx
-            if nid not in g or cx > vw - 184.0:
+            if nid not in g or cx > chip_right_lim - 94.0:
                 return
             node = g.get(nid)
             q_st = self.render_node_status(nid)
@@ -808,7 +809,7 @@ class GessoChromeMixin:
             raw_lbl = f"{q_pre}{_display_name(node)}"
             lbl = (raw_lbl[:17] + "…") if len(raw_lbl) > 18 else raw_lbl
             cw = max(68.0, min(168.0, len(lbl) * 6.8 + 18.0))
-            if cx + cw > vw - 90.0:
+            if cx + cw > chip_right_lim:
                 return
             if q_st == "rendering":
                 fill_hex, bdr_hex = 0x2E1065, 0xC084FC
@@ -837,7 +838,7 @@ class GessoChromeMixin:
 
         _draw_chip(focal.id, active=True)
 
-        if down_ids and cx + 80.0 < vw - 90.0:
+        if down_ids and cx + 80.0 < chip_right_lim:
             sc.text(cx - 1, 59, "→", font_size=10.5, color=C.from_hex(0x64748B))
             cx += 13.0
             _draw_chip(down_ids[0])
@@ -862,10 +863,7 @@ class GessoChromeMixin:
         in_use_ids = self.controller.runner.compute_in_use_ids(g)
         stale_all = g.stale_nodes()
         active_stale = sum(1 for nid in stale_all if nid in in_use_ids)
-        unused_takes = sum(
-            1 for n in all_nodes
-            if n.kind == "realization" and n.is_derived and n.id not in in_use_ids and not n.is_named
-        )
+        unused_takes = len(self.controller.runner.find_unused_take_ids(g, in_use_ids=in_use_ids))
         unnamed = sum(1 for n in all_nodes if not n.is_named)
         self._hygiene_cache = (active_stale, unused_takes, unnamed)
         self._hygiene_cache_ver = ver
@@ -1018,6 +1016,19 @@ class GessoChromeMixin:
             and focal_now.kind == "track"
             and focal_now.is_editable
         )
+        chamber_voice = self._active_voice() if can_add_to_track else None
+        chamber_vid = chamber_voice.id if chamber_voice is not None else ""
+        # Pre-compute which phrases already have a rendered take for the chambered Voice (`◉` pick vs `✦` render!)
+        phrases_with_chamber_take: set[str] = set()
+        if can_add_to_track and chamber_vid:
+            for tk in g.nodes(kind="realization"):
+                if not tk.is_derived or tk.origin is None or not hasattr(tk.origin, "inputs"):
+                    continue
+                if tk.payload.get("pending"):
+                    continue
+                if (tk.origin.inputs.get("voice") or ()) == (chamber_vid,):
+                    for pid_t in tk.origin.inputs.get("phrase") or ():
+                        phrases_with_chamber_take.add(str(pid_t))
 
         sc.push_clip(ox + 2, list_y, ow - 4 - sb_w, list_h)
         ry = list_y
@@ -1026,7 +1037,14 @@ class GessoChromeMixin:
                 break
             if node is None:
                 sc.rounded_rect(ox + 6, ry + 2, row_w, row_h - 4, corner_radius=3, fill=C.from_hex(0x0F1B2E))
-                sc.text(ox + 10, ry + 5, heading, font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+                if sec_title == "PHRASES" and chamber_voice is not None:
+                    sc.text(ox + 10, ry + 5, heading, font_size=9.2, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+                    vx0 = ox + 10 + min(row_w - 50.0, len(heading) * 5.7 + 4.0)
+                    v_rem = max(32.0, (ox + 6 + row_w - 4.0) - vx0)
+                    v_short = self._trunc(f"◈ {_display_name(chamber_voice)}", v_rem, 8.8, mono=True, bold=True)
+                    sc.text(vx0, ry + 5.2, v_short, font_size=8.8, mono=True, bold=True, color=C.from_hex(0x38BDF8))
+                else:
+                    sc.text(ox + 10, ry + 5, self._trunc(heading, row_w - 10.0, 9.2, mono=True, bold=True), font_size=9.2, mono=True, bold=True, color=C.from_hex(0x94A3B8))
                 sc.hit_region(f"outliner_sec:{sec_title}", ox + 6, ry + 1, row_w, row_h - 2, capture_drag=False, cursor="pointer")
             else:
                 is_focal = node.id == self.focal_node_id
@@ -1040,12 +1058,16 @@ class GessoChromeMixin:
                     and not is_empty_ph
                     and node.id not in placed_take_ids
                 )
+                is_chamber_voice_row = can_add_to_track and node.kind == "voice" and node.id == chamber_vid
                 if q_st == "rendering":
                     fill_hex, bdr_hex = 0x2E1065, 0xC084FC
                     prefix, pre_col = "◌", 0xC084FC
                 elif q_st == "queued":
                     fill_hex, bdr_hex = 0x172554, 0x38BDF8
                     prefix, pre_col = "↻", 0x38BDF8
+                elif is_chamber_voice_row:
+                    fill_hex, bdr_hex = 0x132844, 0x38BDF8
+                    prefix, pre_col = "◈", 0x38BDF8
                 else:
                     fill_hex = 0x1E3A5F if is_focal else (0x131D31 if is_chamber else 0x0B1220)
                     bdr_hex = 0x38BDF8 if is_focal else (0x22C55E if is_unplaced_take else (0x334155 if is_chamber else 0x162033))
@@ -1058,33 +1080,60 @@ class GessoChromeMixin:
                         else (0xEF4444 if stale else (0x4ADE80 if is_unplaced_take else (0xFBBF24 if node.is_derived else (0x38BDF8 if is_focal else 0x64748B))))
                     )
 
-                # Show green `+` button on eligible TAKES & TRACKS when an editable Track is open!
+                # Show `+` (Draft/Place), on PHRASES also `◉`/`✦` (Pick/Render), and on VOICES `◈` (Chamber without leaving Track!)
                 show_add_btn = False
-                if can_add_to_track and focal_now is not None and node.kind in ("realization", "track") and node.id != focal_now.id:
-                    if node.kind == "realization":
+                show_render_add_btn = False
+                show_chamber_voice_btn = can_add_to_track and node.kind == "voice"
+                if can_add_to_track and focal_now is not None and node.kind in ("phrase", "realization", "track") and node.id != focal_now.id:
+                    if node.kind == "phrase":
+                        show_add_btn = True
+                        show_render_add_btn = bool(chamber_vid)
+                    elif node.kind == "realization":
                         show_add_btn = True
                     else:
                         # Cycle-safe check: only allow nesting tracks that don't already contain `focal_now`
                         show_add_btn = focal_now.id not in g.upstream(node.id, recursive=True, include_structural=True)
 
-                add_btn_w = 22.0 if show_add_btn else 0.0
+                add_btn_w = (42.0 if show_render_add_btn else 22.0) if show_add_btn else (22.0 if show_chamber_voice_btn else 0.0)
                 body_w = row_w - add_btn_w
                 sc.rounded_rect(
                     ox + 6, ry + 1, body_w, row_h - 3, corner_radius=4,
-                    fill=C.from_hex(fill_hex), border_width=1.2 if (is_focal or is_chamber or q_st) else 0.5,
+                    fill=C.from_hex(fill_hex), border_width=1.2 if (is_focal or is_chamber or is_chamber_voice_row or q_st) else 0.5,
                     border_color=C.from_hex(bdr_hex),
                 )
                 sc.text(ox + 10, ry + 5, prefix, font_size=10.0, mono=True, bold=True, color=C.from_hex(pre_col))
                 raw_n = _display_name(node)
-                shown = self._trunc(raw_n, body_w - 22.0, 10.0, mono=True, bold=(is_focal or bool(q_st)))
+                shown = self._trunc(raw_n, body_w - 22.0, 10.0, mono=True, bold=(is_focal or is_chamber_voice_row or bool(q_st)))
                 sc.text(
                     ox + 22, ry + 5, shown,
-                    font_size=10.0, mono=True, bold=(is_focal or bool(q_st)),
-                    color=C.from_hex(0xE9D5FF if q_st == "rendering" else (0xBAE6FD if q_st == "queued" else (0xF8FAFC if is_focal else 0xCBD5E1))),
+                    font_size=10.0, mono=True, bold=(is_focal or is_chamber_voice_row or bool(q_st)),
+                    color=C.from_hex(0xE9D5FF if q_st == "rendering" else (0xBAE6FD if q_st == "queued" else (0xF8FAFC if (is_focal or is_chamber_voice_row) else 0xCBD5E1))),
                 )
                 sc.hit_region(f"outliner:{node.id}", ox + 6, ry + 1, body_w, row_h - 3, capture_drag=False, cursor="pointer")
-                if show_add_btn:
+                if show_chamber_voice_btn:
                     ax = ox + 6 + body_w + 2.0
+                    sc.rounded_rect(
+                        ax, ry + 2, 19.0, row_h - 5, corner_radius=4,
+                        fill=C.from_hex(0x0284C7 if is_chamber_voice_row else 0x162238),
+                        border_width=1.0,
+                        border_color=C.from_hex(0x38BDF8 if is_chamber_voice_row else 0x334155),
+                    )
+                    sc.text(ax + 4.8, ry + 4.5, "◈", font_size=10.2, mono=True, bold=True, color=C.from_hex(0xF8FAFC if is_chamber_voice_row else 0x7DD3FC))
+                    sc.hit_region(f"outliner_chamber:{node.id}", ax, ry + 1, 20.0, row_h - 3, capture_drag=False, cursor="pointer")
+                elif show_add_btn:
+                    ax = ox + 6 + body_w + 2.0
+                    if show_render_add_btn:
+                        has_tk = node.id in phrases_with_chamber_take
+                        r_fill = 0x0284C7 if has_tk else 0x7C3AED
+                        r_bdr = 0x38BDF8 if has_tk else 0xC084FC
+                        r_sym = "◉" if has_tk else "✦"
+                        sc.rounded_rect(
+                            ax, ry + 2, 19.0, row_h - 5, corner_radius=4,
+                            fill=C.from_hex(r_fill), border_width=1.0, border_color=C.from_hex(r_bdr),
+                        )
+                        sc.text(ax + 4.8, ry + 4.5, r_sym, font_size=10.2, mono=True, bold=True, color=C.from_hex(0xF8FAFC))
+                        sc.hit_region(f"outliner_render_add:{node.id}", ax, ry + 1, 20.0, row_h - 3, capture_drag=False, cursor="pointer")
+                        ax += 21.0
                     sc.rounded_rect(
                         ax, ry + 2, 19.0, row_h - 5, corner_radius=4,
                         fill=C.from_hex(0x16A34A), border_width=1.0, border_color=C.from_hex(0x4ADE80),
@@ -1217,10 +1266,11 @@ class GessoChromeMixin:
                 if self.show_hidden_nodes or n.is_named or n.kind in ("phrase", "score", "voice", "realization", "track", "mix_board")
             ]
             scope_hint = f"Full Project Graph ({len(nodes)} nodes)"
+        scope_max_w = (self._render_pill_rect(vw)[0] - 822.0) if self.render_busy else (vw - 832.0)
         sc.text(
             810,
             63,
-            self._trunc(scope_hint, max(60.0, vw - 832.0), 10.5, mono=True),
+            self._trunc(scope_hint, max(60.0, scope_max_w), 10.5, mono=True),
             font_size=10.5,
             mono=True,
             color=C.from_hex(0x94A3B8),

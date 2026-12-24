@@ -480,6 +480,55 @@ def test_bug005_and_bug006_bpm_guard_active_only_refresh_and_prune(live_server) 
     assert any(n["id"] == used_id for n in pruned["state"]["nodes"])
 
 
+def test_bug072_prune_unused_preserves_score_tracks_and_structurally_owned_takes(live_server) -> None:
+    """BUG-072 regression: Score Tracks (`score.to_track`, not marked `active=True`) and any takes referenced by
+    clips or bounces on non-active tracks must NEVER appear in `unused_takes` or be deleted by `prune-unused`."""
+    base_url, app = live_server
+
+    # 1. Create a Score and derive a Score Track (`score.to_track`, NOT placed on `track_song` and NOT `active=True`)
+    sc = app.graph.create_node(
+        "score",
+        {
+            "name": "Test Score",
+            "time_sig": "4/4",
+            "staves": [{"staff_id": "s1", "phrase_id": "phrase_piano", "voice_id": "voice_piano", "channel": "piano"}],
+        },
+        name="Test Score",
+    )
+    res_st = app.command_score_to_track({"score_id": sc.id, "seed": 42, "engine_override": "guide_synth"})
+    st_track_id = res_st["track"]["id"]
+    st_take_ids = list(res_st["realization_ids"])
+    assert st_take_ids
+    assert app.graph.get(st_track_id).metadata.get("active") is not True
+
+    # 2. Also bounce the unplaced Score Track (`arrangement.render`) + create one genuinely orphaned take
+    bounce_res = app.command_render_arrangement({"track_id": st_track_id, "mixer_id": "mix_master"})
+    bounce_id = bounce_res["node"]["id"]
+    _, r_orphan = _http_json(
+        base_url,
+        "POST",
+        "/api/commands/render",
+        {"phrase_id": "phrase_piano", "voice_id": "voice_piano", "seed": 999, "engine_id": "guide_synth"},
+    )
+    orphan_id = r_orphan["node"]["id"]
+
+    # 3. Verify ONLY the genuine orphan is listed in `unused_takes`; all Score Track takes + bounce are in_use!
+    st = app.get_state()
+    assert orphan_id in st["unused_takes"]
+    for rid in st_take_ids + [bounce_id]:
+        assert rid not in st["unused_takes"], f"In-use score render {rid} falsely flagged as unused!"
+
+    # 4. Run `prune-unused` -> deletes ONLY the orphan; every clip in `st_track_id` and its bounce remain intact!
+    status, pruned = _http_json(base_url, "POST", "/api/commands/prune-unused", {})
+    assert status == 200
+    assert orphan_id in pruned["pruned_ids"]
+    for rid in st_take_ids + [bounce_id]:
+        assert rid not in pruned["pruned_ids"]
+        assert rid in app.graph
+    for cl in app.graph.get(st_track_id).payload["clips"]:
+        assert cl["realization_id"] in app.graph
+
+
 def test_bug011_per_realization_private_seed_isolation(live_server) -> None:
     """BUG-011 regression: each realization gets its own private seed node so rerolling one take never stales others."""
     base_url, _app = live_server

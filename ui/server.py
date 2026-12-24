@@ -777,9 +777,7 @@ class StudioApp:
             in_use_ids = self.runner.compute_in_use_ids(self.graph)
             stale_all = list(self.graph.stale_nodes())
             active_stale = [nid for nid in stale_all if nid in in_use_ids]
-            unused_takes = [
-                n.id for n in all_nodes if n.kind == "realization" and n.is_derived and n.id not in in_use_ids and not n.is_named
-            ]
+            unused_takes = self.runner.find_unused_take_ids(self.graph, in_use_ids=in_use_ids)
             named_count = sum(1 for n in all_nodes if n.is_named)
             track_routing: dict[str, dict[str, int]] = {}
             for tr in self.graph.nodes(kind="track"):
@@ -926,18 +924,17 @@ class StudioApp:
             }
 
     def prune_unused_takes(self) -> dict[str, Any]:
-        """Delete all unnamed, unreferenced derived `realization` takes not reachable from active roots."""
+        """Delete all unnamed, unreferenced derived `realization` takes not reachable from active/track roots."""
         with self._lock:
-            in_use = self.runner.compute_in_use_ids(self.graph)
+            candidates = self.runner.find_unused_take_ids(self.graph)
             pruned: list[str] = []
-            # Delete downstream-first so leaves go cleanly
-            candidates = [
-                n.id
-                for n in self.graph.nodes(kind="realization")
-                if n.is_derived and n.id not in in_use and not n.is_named
-            ]
+            # Delete downstream-first so leaves go cleanly; never delete any node with live owners or dependents (`BUG-072`)
             for nid in reversed(self.graph.topological_order(candidates)):
-                if nid in self.graph and not self.graph.downstream(nid, recursive=False):
+                if (
+                    nid in self.graph
+                    and not self.graph.downstream(nid, recursive=False)
+                    and not self.graph.owner_ids(nid)
+                ):
                     self.graph.delete_node(nid)
                     pruned.append(nid)
             if pruned:
@@ -1924,6 +1921,27 @@ class StudioApp:
                 "rendered_count": res.rendered_count,
                 "reused_count": res.reused_count,
                 "warnings": list(res.warnings),
+            }
+
+    def command_freeze_track_drafts(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Freeze all direct `draft_phrase` clips on a `track` into canonical `realization` takes (`SPEC-063`)."""
+        with self._lock:
+            track_id = str(body["track_id"])
+            res = self.runner.freeze_track_drafts(
+                self.graph,
+                track_id,
+                seed=int(body.get("seed", 42)),
+                engine_override=(str(body["engine_id"]) if body.get("engine_id") else None),
+                placeholder_only=bool(body.get("placeholder_only", False)),
+            )
+            if res["frozen_ids"]:
+                self._save()
+            return {
+                "track": self._serialize_node(res["track_node"]),
+                "track_id": res["track_node"].id,
+                "frozen_ids": list(res["frozen_ids"]),
+                "queued_ids": list(res["queued_ids"]),
+                "warnings": list(res["warnings"]),
             }
 
     def command_bounce_track(self, body: Mapping[str, Any]) -> dict[str, Any]:

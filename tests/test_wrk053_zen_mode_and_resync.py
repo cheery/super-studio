@@ -135,3 +135,97 @@ def test_pos01_pos02_pos03_neg01_zen_mode_pinned_transport_scrub_and_resync(tmp_
             assert studio.zen_mode is False
             assert studio.show_outliner is True
             assert studio.is_playing is True
+
+
+def test_bug070_bug071_zen_mode_track_play_live_recompute_fx_cache_and_render_pill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for `BUG-070` (`NameError: beat` in `_build_render_overlay` + `ValueError` ndarray truthiness
+    in `_live_fx_cache` channel/send hits) and `BUG-071` (`live_render` pill overlapping Topbar Proj/Export)."""
+    monkeypatch.setenv("SUPER_STUDIO_PROJECTS_DIR", str(tmp_path / "projects"))
+    monkeypatch.setenv("SUPER_STUDIO_RECENT_FILE", str(tmp_path / "recent.json"))
+
+    proj_dir = tmp_path / "projects" / "zen_bug070"
+    gesso = _import_gesso()
+
+    def _overlaps(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+        return not (a[0] + a[2] <= b[0] or b[0] + b[2] <= a[0] or a[1] + a[3] <= b[1] or b[1] + b[3] <= a[1])
+
+    with _make_studio(proj_dir) as studio:
+        # Place a guide_synth take on track_song with active channel FX + send FX so `_live_fx_cache` populates both!
+        r1 = studio.run_command("render.run phrase_piano voice_piano seed=42 engine=guide_synth")
+        assert r1.ok, r1.error
+        take_id = r1.data["node"]["id"]
+        assert studio.run_command(f"track.add_clip track_song {take_id} lane=lane_piano channel=piano beat=0").ok
+        ch_piano_n = studio.controller.graph.get("ch_piano")
+        fx_id = str(ch_piano_n.payload["fx_chain_node_id"])
+        assert studio.run_command(f"fx.add_module {fx_id} type=eq3").ok
+        sends = list(ch_piano_n.payload.get("sends") or ())
+        if sends:
+            sid = str(sends[0].get("send_id") or "")
+            assert studio.run_command(f"mixer.set_send ch_piano send_id={sid} level=0.35").ok
+        else:
+            assert studio.run_command("mixer.add_send ch_piano ch_room level=0.35").ok
+        assert studio.run_command("view.focus phrase_piano open_editor=true").ok
+
+        with gesso.HeadlessSession(studio.notebook, 1219, 686, software=True) as ui:
+            assert studio.run_command("view.zen on").ok
+            msgs_z = studio.notebook.build_update_messages()
+            ui.apply(msgs_z)
+
+            # Start track playback in Zen Mode (cold FX cache populate)
+            assert studio.run_command("transport.play track").ok
+            assert studio.is_playing and studio.play_mode == "track"
+            assert len(studio._live_fx_cache) >= 2  # both channel FX + send FX cached as np.ndarray!
+
+            # BUG-070 (part 2): Second track sync hitting warm `_live_fx_cache` (channel + send) must NOT raise ValueError!
+            studio._live_track_sig = None
+            assert studio._sync_audio_for_track(preserve_position=True) is True
+            chunk = studio.audio.fill(1024)
+            assert float(np.max(np.abs(chunk))) > 1e-4
+
+            # BUG-070 (part 1): Real background render while Zen Mode + `play_mode == "track"` must NOT raise NameError `beat`!
+            p_node = studio.controller.graph.get("phrase_piano")
+            notes = list(p_node.payload["notes"])
+            notes.append({"start_beat": "14", "dur_beats": "1", "pitch": 74, "velocity": 96})
+            studio.controller.update_node("phrase_piano", {"payload": {**p_node.payload, "notes": notes}})
+            assert studio.controller.graph.is_stale(take_id)
+
+            studio._hook_enqueue_nodes([take_id])
+            ov_busy = studio._build_render_overlay()
+            assert ov_busy.commands
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio.wait_for_render_queue(timeout=15.0)
+            assert studio._last_render_error is None
+            assert not studio.controller.graph.is_stale(take_id)
+
+            # BUG-071: Render pill at `1219x686` must NEVER overlap Topbar `Proj`/`Export`/`Notes`/`?`/`Undo`/`Redo` or bar buttons!
+            studio.render_busy = True
+            studio._render_job_desc = "Hushed Choir"
+            topbar_ids = (
+                "btn_rec_video",
+                "btn_open_projects",
+                "btn_open_export",
+                "btn_toggle_song_info",
+                "btn_toggle_help",
+                "btn_undo",
+                "btn_redo",
+                "btn_toggle_zen",
+                "btn_lab_play_board",
+            )
+            for view_cmd in ("view.zen on", "view.zen off", "view.lineage", "view.lab"):
+                assert studio.run_command(view_cmd).ok
+                msgs_v = studio.notebook.build_update_messages()
+                ui.apply(msgs_v)
+                ov_v = studio._build_render_overlay()
+                rects = [c for c in ov_v.commands if c.get("type") == "rounded_rect"]
+                assert rects
+                pr = (float(rects[0]["x"]), float(rects[0]["y"]), float(rects[0]["w"]), float(rects[0]["h"]))
+                assert pr[0] >= 890.0
+                assert pr[1] >= 53.0
+                wmap_v = {w["id"]: w for w in msgs_v[-1]["doc"]["widgets"]}
+                for bid in topbar_ids:
+                    if bid in wmap_v:
+                        br = tuple(float(v) for v in wmap_v[bid]["rect"])
+                        assert not _overlaps(pr, br), f"Render pill {pr} overlaps {bid} {br} in {view_cmd}"
+            studio.render_busy = False

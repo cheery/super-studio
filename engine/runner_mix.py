@@ -104,6 +104,7 @@ class RunnerMixMixin:
         channel_override: str = "",
         visiting: set[str] | None = None,
         lane_overrides: Mapping[str, Mapping[str, tuple[bool, bool]]] | None = None,
+        exclude_track_ids: Collection[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Recursively flatten a `track` (and any nested `track`s) into routed clip & automation events.
 
@@ -147,6 +148,8 @@ class RunnerMixMixin:
             clip_ch = channel_override or str(clip.get("channel") or "").strip()
 
             if src.kind == "track":
+                if exclude_track_ids and src.id in exclude_track_ids:
+                    continue
                 sub_clips, sub_autos = self.flatten_track(
                     graph,
                     src.id,
@@ -155,6 +158,7 @@ class RunnerMixMixin:
                     channel_override=clip_ch,
                     visiting=seen,
                     lane_overrides=lane_overrides,
+                    exclude_track_ids=exclude_track_ids,
                 )
                 clips_out.extend(sub_clips)
                 inner_autos.extend(sub_autos)
@@ -171,10 +175,30 @@ class RunnerMixMixin:
                         "fade_out_sec": float(Decimal(clip["fade_out_sec"])) if clip.get("fade_out_sec") is not None else None,
                     }
                 )
+            elif src.kind == "phrase":
+                vid = str(clip.get("voice_node_id") or "").strip()
+                clips_out.append(
+                    {
+                        "clip_kind": "draft_phrase",
+                        "realization_id": "",
+                        "source_node_id": src.id,
+                        "phrase_id": src.id,
+                        "voice_id": vid,
+                        "track_id": tr.id,
+                        "clip_id": str(clip.get("clip_id") or ""),
+                        "channel": self._norm_ch_key(clip_ch) if clip_ch else self._norm_ch_key(tr.payload["name"]),
+                        "start_beat": abs_beat,
+                        "gain_db": eff_gain,
+                        "trim_start_sec": float(Decimal(clip.get("trim_start_sec", "0"))),
+                        "trim_end_sec": float(Decimal(clip["trim_end_sec"])) if clip.get("trim_end_sec") is not None else None,
+                        "fade_in_sec": float(Decimal(clip["fade_in_sec"])) if clip.get("fade_in_sec") is not None else None,
+                        "fade_out_sec": float(Decimal(clip["fade_out_sec"])) if clip.get("fade_out_sec") is not None else None,
+                    }
+                )
             else:
                 raise TypeError(
                     f"Track clip `{clip.get('clip_id')}` references `{src_id}` of kind `{src.kind}`, "
-                    "expected `realization` or nested `track`."
+                    "expected `realization`, `phrase`, or nested `track`."
                 )
 
         own_autos: list[dict[str, Any]] = []
@@ -440,6 +464,55 @@ class RunnerMixMixin:
                         results[idx] = (aud, sg)
         return results
 
+    def _render_draft_phrase_audio(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        voice_id: str,
+        *,
+        bpm: float,
+        sample_rate: int,
+    ) -> tuple[np.ndarray, float, float]:
+        """Synthesize fast offline/bounce stereo audio for an unfrozen `draft_phrase` Track clip (`SPEC-063`)."""
+        from .guide_synth import render_notes_to_guide
+        from .protocol import phrase_notes_to_guide_notes
+
+        if phrase_id not in graph:
+            return np.zeros((max(1, int(0.1 * sample_rate)), 2), dtype=np.float32), 0.0, 0.0
+        phrase = graph.get(phrase_id)
+        notes = list(phrase.payload.get("notes") or [])
+        ts = str(phrase.payload.get("time_sig") or "4/4")
+        bpb = max(0.25, beats_per_bar(ts))
+        bars = float(Decimal(str(phrase.payload.get("length_bars", "4"))))
+        lead_b = max(0.0, float(Decimal(str(phrase.payload.get("lead_in_beats", "0")))))
+        tail_b = max(0.0, float(Decimal(str(phrase.payload.get("tail_out_beats", "0")))))
+        spb = 60.0 / max(30.0, float(bpm))
+        lead_s = lead_b * spb
+        tail_s = tail_b * spb
+
+        voice = graph.get(voice_id) if (voice_id and voice_id in graph and graph.get(voice_id).kind == "voice") else None
+        if voice is not None and str(voice.payload.get("engine_id", "")) == "wasm_synth" and "wasm_synth" in self._engines:
+            try:
+                ex = self.render_realization(graph, phrase_id=phrase.id, voice_id=voice.id, seed=42, engine_id="wasm_synth")
+                arr, _ = self.blob_store.get_audio(str(ex.node.payload["audio_sha256"]), target_sr=sample_rate)
+                return (
+                    ensure_stereo_f32(arr),
+                    float(Decimal(str(ex.node.payload.get("lead_in_sec", "0")))),
+                    float(Decimal(str(ex.node.payload.get("tail_sec", "0")))),
+                )
+            except Exception:
+                pass
+
+        shifted = (
+            [{**nt, "start_beat": round(max(0.0, float(Decimal(str(nt.get("start_beat", "0")))) + lead_b), 4)} for nt in notes]
+            if lead_b > 1e-6
+            else notes
+        )
+        span_bars = (lead_b + bars * bpb + tail_b) / bpb
+        g_notes, core_dur = phrase_notes_to_guide_notes(shifted, bpm=bpm, length_bars=span_bars, beats_per_bar=bpb)
+        pcm = render_notes_to_guide(g_notes, max(0.25, core_dur), sample_rate=sample_rate, sec_per_beat=spb)
+        return ensure_stereo_f32(pcm), round(lead_s, 4), round(tail_s, 4)
+
     def _sum_clip_events(
         self,
         graph: ProvenanceGraph,
@@ -459,28 +532,39 @@ class RunnerMixMixin:
             batch_items = [
                 (idx_ev, graph.get(str(ev["realization_id"])), str(ev.get("channel") or "main"), float(ev["start_beat"]))
                 for idx_ev, ev in enumerate(events)
+                if ev.get("clip_kind") != "draft_phrase" and str(ev.get("realization_id") or "") in graph
             ]
-            auto_batch = self.batch_render_automated_wasm_clips(
-                graph,
-                batch_items,
-                auto_by_target=auto_by_target or {},
-                bpm=bpm,
-                sample_rate=sample_rate,
-                tempo_map=tempo_map,
-                skip_eval=True,
-            )
+            if batch_items:
+                auto_batch = self.batch_render_automated_wasm_clips(
+                    graph,
+                    batch_items,
+                    auto_by_target=auto_by_target or {},
+                    bpm=bpm,
+                    sample_rate=sample_rate,
+                    tempo_map=tempo_map,
+                    skip_eval=True,
+                )
         for idx_ev, ev in enumerate(events):
-            r_node = graph.get(str(ev["realization_id"]))
-            sha = str(r_node.payload.get("audio_sha256", ""))
-            auto_hit = auto_batch.get(idx_ev)
-            if auto_hit is not None:
-                audio = auto_hit[0]
+            if ev.get("clip_kind") == "draft_phrase":
+                audio, clip_lead_in, clip_tail = self._render_draft_phrase_audio(
+                    graph,
+                    str(ev.get("phrase_id") or ""),
+                    str(ev.get("voice_id") or ""),
+                    bpm=bpm,
+                    sample_rate=sample_rate,
+                )
             else:
-                if not sha or not self.blob_store.has(sha):
-                    continue
-                audio, _ = self.blob_store.get_audio(sha, target_sr=sample_rate)
-            clip_lead_in = float(Decimal(r_node.payload.get("lead_in_sec", "0")))
-            clip_tail = float(Decimal(r_node.payload.get("tail_sec", "0")))
+                r_node = graph.get(str(ev["realization_id"]))
+                sha = str(r_node.payload.get("audio_sha256", ""))
+                auto_hit = auto_batch.get(idx_ev)
+                if auto_hit is not None:
+                    audio = auto_hit[0]
+                else:
+                    if not sha or not self.blob_store.has(sha):
+                        continue
+                    audio, _ = self.blob_store.get_audio(sha, target_sr=sample_rate)
+                clip_lead_in = float(Decimal(r_node.payload.get("lead_in_sec", "0")))
+                clip_tail = float(Decimal(r_node.payload.get("tail_sec", "0")))
             trim_start_s = float(ev.get("trim_start_sec", 0.0))
             trim_start = int(round(trim_start_s * sample_rate))
             trim_end = int(round(float(ev["trim_end_sec"]) * sample_rate)) if ev.get("trim_end_sec") is not None else len(audio)
@@ -1689,3 +1773,177 @@ class RunnerMixMixin:
             ),
             queued_ids,
         )
+
+    def freeze_track_drafts(
+        self,
+        graph: ProvenanceGraph,
+        track_id: str,
+        *,
+        seed: int = 42,
+        engine_override: str | None = None,
+        placeholder_only: bool = False,
+    ) -> dict[str, Any]:
+        """Convert all direct `draft_phrase` clips on `track_id` into canonical rendered `realization` clips (`SPEC-063`)."""
+        tr = graph.get(track_id)
+        if tr.kind != "track":
+            raise TypeError(f"Expected `track` node, got `{tr.kind}` ({track_id})")
+        if not tr.is_editable:
+            raise ValueError(f"Track `{track_id}` is derived; thaw it before freezing drafts.")
+
+        clips = [dict(c) for c in (tr.payload.get("clips") or ())]
+        voices = graph.nodes(kind="voice")
+        default_vid = voices[0].id if voices else ""
+        frozen_ids: list[str] = []
+        queued_ids: list[str] = []
+        warnings: list[str] = []
+        changed = False
+
+        for cl in clips:
+            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+            if not src_id or src_id not in graph:
+                continue
+            src = graph.get(src_id)
+            if src.kind != "phrase":
+                continue
+            vid = str(cl.get("voice_node_id") or "").strip() or default_vid
+            if not vid or vid not in graph or graph.get(vid).kind != "voice":
+                raise ValueError(f"Draft clip `{cl.get('clip_id')}` needs a valid voice to freeze.")
+            vnode = graph.get(vid)
+            eng = (engine_override or "").strip()
+            if not eng:
+                v_eng = str(vnode.payload.get("engine_id", "guide_synth")).strip()
+                eng = v_eng if v_eng in self._engines else "guide_synth"
+            lyrics_txt = self._extract_canonical_lyrics(graph, src, None)
+            if str(vnode.payload.get("role", "instrument")) == "vocal" and not lyrics_txt and eng != "guide_synth":
+                warnings.append(f"Draft clip `{cl.get('clip_id')}` has no lyrics; rendered via guide_synth.")
+                eng = "guide_synth"
+
+            if placeholder_only:
+                rnode, cache_hit = self.prepare_realization_placeholder(
+                    graph, phrase_id=src.id, voice_id=vid, seed=int(seed), engine_id=eng
+                )
+                rid = rnode.id
+                if not cache_hit or graph.is_stale(rid):
+                    if rid not in queued_ids:
+                        queued_ids.append(rid)
+            else:
+                ex = self.render_realization(
+                    graph, phrase_id=src.id, voice_id=vid, seed=int(seed), engine_id=eng
+                )
+                rid = ex.node.id
+                warnings.extend(ex.warnings)
+            cl["source_node_id"] = rid
+            cl["realization_id"] = rid
+            cl.pop("voice_node_id", None)
+            frozen_ids.append(rid)
+            changed = True
+
+        updated = graph.update_node(track_id, {**tr.payload, "clips": clips}) if changed else tr
+        return {
+            "track_node": updated,
+            "frozen_ids": tuple(frozen_ids),
+            "queued_ids": tuple(queued_ids),
+            "warnings": tuple(warnings),
+        }
+
+    def find_existing_phrase_voice_take(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        voice_id: str,
+        *,
+        preferred_engine_id: str | None = None,
+        include_pending: bool = False,
+    ) -> Node | None:
+        """Find the best existing derived `realization` take matching `(phrase_id, voice_id)`."""
+        pref_eng = (preferred_engine_id or "").strip()
+        if not pref_eng and voice_id in graph and graph.get(voice_id).kind == "voice":
+            pref_eng = str(graph.get(voice_id).payload.get("engine_id") or "").strip()
+
+        best_node: Node | None = None
+        best_score: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
+        for idx, n in enumerate(graph.nodes(kind="realization")):
+            if not n.is_derived or n.origin is None or not hasattr(n.origin, "inputs"):
+                continue
+            inp = n.origin.inputs
+            if (inp.get("phrase") or ()) != (phrase_id,) or (inp.get("voice") or ()) != (voice_id,):
+                continue
+            is_pend = bool(n.payload.get("pending"))
+            if is_pend and not include_pending:
+                continue
+            sha = str(n.payload.get("audio_sha256") or "")
+            has_blob = 1 if (not is_pend and sha and self.blob_store.has(sha)) else 0
+            if not is_pend and not has_blob:
+                continue
+            fresh = 0 if graph.is_stale(n.id) else 1
+            eng_used = str((n.payload.get("metrics") or {}).get("engine_id") or (n.origin.params or {}).get("engine_id") or "")
+            eng_match = 1 if (pref_eng and eng_used == pref_eng) else 0
+            ready = 0 if is_pend else 1
+            score = (ready, fresh, eng_match, has_blob, idx)
+            if score > best_score:
+                best_score = score
+                best_node = n
+        return best_node
+
+    def resolve_or_render_phrase_take(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        voice_id: str,
+        *,
+        seed: int = 42,
+        engine_override: str | None = None,
+        placeholder_only: bool = False,
+    ) -> dict[str, Any]:
+        """Return an existing `(phrase_id, voice_id)` take if present, else render/queue one cleanly."""
+        ph = graph.get(phrase_id)
+        if ph.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{ph.kind}` ({phrase_id})")
+        vo = graph.get(voice_id)
+        if vo.kind != "voice":
+            raise TypeError(f"Expected `voice` node, got `{vo.kind}` ({voice_id})")
+
+        eng = (engine_override or "").strip()
+        if not eng:
+            v_eng = str(vo.payload.get("engine_id", "guide_synth")).strip()
+            eng = v_eng if v_eng in self._engines else "guide_synth"
+
+        warnings: list[str] = []
+        existing = self.find_existing_phrase_voice_take(
+            graph, phrase_id, voice_id, preferred_engine_id=eng, include_pending=placeholder_only
+        )
+        if existing is not None:
+            is_pend = bool(existing.payload.get("pending"))
+            queued = (existing.id,) if (placeholder_only and is_pend) else ()
+            return {
+                "take_node": existing,
+                "reused": not is_pend,
+                "queued_ids": queued,
+                "warnings": tuple(warnings),
+            }
+
+        lyrics_txt = self._extract_canonical_lyrics(graph, ph, None)
+        if str(vo.payload.get("role", "instrument")) == "vocal" and not lyrics_txt and eng != "guide_synth":
+            warnings.append(f"Phrase `{ph.name or ph.id}` has no lyrics; rendered via guide_synth.")
+            eng = "guide_synth"
+
+        if placeholder_only:
+            rnode, cache_hit = self.prepare_realization_placeholder(
+                graph, phrase_id=ph.id, voice_id=vo.id, seed=int(seed), engine_id=eng
+            )
+            queued = () if (cache_hit and not graph.is_stale(rnode.id)) else (rnode.id,)
+            return {
+                "take_node": rnode,
+                "reused": bool(cache_hit and not queued),
+                "queued_ids": queued,
+                "warnings": tuple(warnings),
+            }
+
+        ex = self.render_realization(graph, phrase_id=ph.id, voice_id=vo.id, seed=int(seed), engine_id=eng)
+        warnings.extend(ex.warnings)
+        return {
+            "take_node": ex.node,
+            "reused": bool(ex.cache_hit),
+            "queued_ids": (),
+            "warnings": tuple(warnings),
+        }

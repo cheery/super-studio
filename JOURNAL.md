@@ -2,6 +2,16 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
+## 2026-12-24 — Session 044: Fix `BUG-069`–`BUG-073`, Ship `WRK-069` Score Live Draft (`SPEC-062`) & Ship `WRK-070` Unified Track Composition (`SPEC-063`)
+
+- **Decisions:** `DEC-089`, `DEC-090` (see [DECISIONS.md](DECISIONS.md)).
+
+### Kaizen
+
+- **Learned:** (1) Pure-stdlib AST undefined-name checks quickly isolated `ui/gesso/audio.py:1536` (`BUG-070`), and reproducing live on `luonnos_2026-12-24_01` caught companion `_live_fx_cache` NumPy truthiness crashes; (2) `StudioRunner.find_unused_take_ids()` verifying both `compute_in_use_ids()` and zero `owner_ids` makes DAG `×N` prune safe for `score.to_track` sub-tracks (`BUG-072`); (3) unifying multi-instrument composition directly onto `Track` (`core/track_context.py` + `draft_phrase` clips + `ui/gesso/track_compose.py` `Timeline | Roll | Sheet` + Phrase Revolver Track-Context ghosts + score-free `import.midi` + 1-click Outliner `◉`/`✦` pick-or-render & `◈` in-place voice chambering) eliminates the 5-hop `Score` detour cleanly while keeping legacy `score` projects 100% readable and all `ui/gesso/*.py` modules under the 2,000-line `L02` budget.
+- **Mistakes & mechanism:** (1) Initial `WRK-069` `_resolve_score_draft_plan()` targeted the Score's own sub-track at beat 0 instead of `Main Arrangement` (`_preferred_score_context_track()`), and initial `PRE-ROLL` badge overlapped the top staff card -> caught by tests & PNG inspection; (2) initial `ui/gesso/track_compose.py` called `draw_staff_system` / `st.staff_key` instead of `draw_engraved_staff` / `st.staff_id`, and the Track Roll footer hint sat right above the horizontal scrollbar -> caught immediately by `pytest` + headless PNG visual inspection; (3) `project_track_staves()` initially inherited alphabetical channel sorting from `extract_track_phrase_events()` instead of ranking by the root Track's `lanes` list (`BUG-073`) -> caught live by Henri on `luonnos_2026-12-24_01`, fixed with canonical lane ranking + visible-window Roll pitch auto-framing.
+- **Next:** Queue open (`WORK.md` `## Now` empty, 0 open bugs, `tools/gate.py` 7/7 + 0 lamps). Ready for Henri's next songwriting session or `WRK-058` (Sampler & Transient Slicer).
+
 ## 2026-12-24 — Session 043: Fix `BUG-068` (`konehuone_heraa` 152 s → 1 s Play) & Ship `WRK-068` Choir Instruments (`gestate_choir_v1` WASM + Finnish SVS Multi-Singer Choir, `SPEC-061`)
 
 - **Decisions:** `DEC-088` (see [DECISIONS.md](DECISIONS.md)); also committed & pushed `BUG-068` (`d223b28`).
@@ -91,13 +101,3 @@
 - **Learned:** (1) Literally ear-checking `finnish_svs_v2` A/B renders caught a subtle acoustic trap unit tests couldn't see: a `32 ms` `<sil>` gap between vowels (`ja | es`) mimics an unvoiced stop closure (`ja-t-esteet`), whereas `75–90 ms` (`6–8` frames) synthesizes a clean glottal/breath reset (`-23.0 -> -38.5 dB`) and eliminates `"kun aamu"` → `"ku-naa-mu"` smearing; (2) probing exact `snd_seq_event_t` byte offsets with `clang` (`sizeof=28, off_data=16`) let `WRK-029` talk directly to Linux `libasound.so.2` via stdlib `ctypes` with zero pip dependencies; (3) routing `WRK-054` mic commits through existing `AudioBlobStore.put_audio()` gave live human vocal/instrument takes automatic Mixer FX, Undo/Redo, and `project.bundle` portability out of the box.
 - **Mistakes & mechanism:** (1) Initial `BUG-058` helpers weren't added to `ui/gesso/shared.py::__all__` -> fixed immediately; (2) initial `WRK-050` glottal gap (`32 ms`) sounded like a brief `t` -> ear-swept `0/55/75/95 ms` on real `finnish_svs_v2` and calibrated `68–105 ms` thresholds with a `>= 60 ms` floor; (3) `BUG-057`'s `play_mode == "track"` gate broke `test_bug026`'s Track playhead assertion which hadn't switched from `transport.play melody` to `transport.play track` -> updated `test_bug026` to switch playback mode cleanly.
 - **Next:** All local roadmap cards in `WORK.md` are shipped (`WRK-050`, `WRK-029`, `WRK-054`); ready to help Henri finish `/home/henri/super-studio-projects/avaruuden_tutkimus/` with live lyrics/vocals!
-
-## 2026-12-23 — Session 034: Ship `docs/learning/` + `WRK-051` Project Switcher/Export, `WRK-052` C Monitor A/B, `WRK-053` Zen Mode & `WRK-055` Zero-Dep MIDI/MusicXML/PDF
-
-- **Decisions:** `DEC-071`, `DEC-072`, `DEC-073`, `DEC-074` (see [DECISIONS.md](DECISIONS.md)).
-
-### Kaizen
-
-- **Learned:** (1) Keeping new UI features in dedicated mixins (`ui/gesso/projects_modal.py`, `ui/gesso/zen_transport.py`) and pure stdlib modules (`core/interchange.py`, `engine/project_io.py`) after Session 033's modularization let four full roadmap cards ship cleanly with zero `L02-vertical-file-size` lamps; (2) rendering real `pdftoppm` PNGs of our zero-dep PDF exporter immediately caught tight 4-flat header spacing and touching adjacent syllables (`"nemars"` → `"nen  mars"`).
-- **Mistakes & mechanism:** (1) Initial `WRK-051` Topbar layout shifted `?` away from `vw - 210` (caught by `tests/test_mixer_complete.py::test_in_context_help_popover_adapts_by_view_and_stays_compact`) → restored canonical `?`/`Undo`/`Redo` anchors with responsive `◫`/`⬇`/`¶` sizing across `1219 px`–`1440+ px`; (2) `WRK-053` `track.resync` initially called `cascade_stale_procedural_phrases(g)` without `root_id` (caught immediately by `tests/test_wrk053_zen_mode_and_resync.py`) → switched to direct derived-phrase stale refresh before take recompute; (3) `L01-cold-start-size` caught `DECISIONS.md` crossing `40.8 KB` → archived `DEC-050..059` verbatim to `docs/archive/DECISIONS-2026-12-early.md`.
-- **Next:** Ready to pull `WRK-050` (Finnish SVS word-boundary & quantity clarity), `WRK-029` (Live MIDI controller input), or `WRK-054` (Live mic/audio recording).

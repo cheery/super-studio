@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-<!-- Queue open: pull the next card from `## Next` when ready. -->
+*(Queue open — pick top card from `Next` or user request.)*
 
 ## Next (Ordered Roadmap)
 
@@ -31,7 +31,17 @@
 
 ## Done
 
-> Showing the 16 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-052`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 18 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-052`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-070: [Local] Unified Track Composition — Direct Draft `(phrase, voice)` Clips, Revolver Track-Context Ghosts, Track `Timeline | Roll | Sheet` Views & Retiring `♬ Score` (`SPEC-063`)
+- **Because:** Keeping `score` as a primary Revolver node duplicated `track`'s multi-instrument timeline and forced a 5-hop `Phrases → Score → score.to_track → Sub-Track → Track` loop, while Phrase Editor could not show sibling instruments across all occurrences where a phrase plays on the Revolver's active Track, and Track lanes could not hold live unrendered `(phrase, voice)` sketches directly.
+- **Spec:** `specs/063-unified-track-draft-clips-and-context.md`
+- **Postcondition:** Shipped optional `voice_node_id` on `track.clips[]` (`core/kinds.py`, omitted when empty for zero `v1` hash drift, tracked in `extract_structural_refs`/`rewrite_structural_refs`); `draft_phrase` flattening, offline bounce, and `freeze_track_drafts()` (`engine/runner_mix.py`, `ui/server.py`, `ui/cmd/track_mixer.py` `track.add_clip`/`track.freeze_drafts`); pure stdlib `core/track_context.py` (`G06` clean) resolving all multi-occurrence Phrase contexts & Track stave projections across drafts, takes, and nested sub-tracks; dedicated `ui/gesso/track_compose.py` mixin delivering Track Editor `Timeline | Roll | Sheet` views (`view.track_mode`), `✦ Freeze (N)`, Track MusicXML/PDF export (`ui/cmd/interchange.py`), Outliner `+` draft placement, and Phrase Editor Revolver Track-Context controls (`B<n>` occurrence cycle, `◉` sibling ghost notes, `Alt+Click` lane jump, `▶ Trk` pre-roll live draft substitution via `view.phrase_context`); and retired `♬ Score` from the primary 5-chamber Revolver (`ui/gesso/chrome.py`) while keeping legacy `score` projects 100% readable; verified by `tests/test_wrk070_unified_track_drafts_and_context.py` + 7 regression suites (`29 passed in 24.88s`), visual GPU PNGs on `~/super-studio-projects/luonnos_2026-12-24_01` (`/tmp/wrk070_phrase_track_ctx_ghosts.png`, `/tmp/wrk070_track_roll_luonnos_v2.png`, `/tmp/wrk070_track_sheet_luonnos.png`), and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
+
+### WRK-069: [Local] Live Multi-Lane Score Draft Injection Into Track Playback (`SPEC-062`)
+- **Because:** Editing a multi-stave `score` (e.g. `02 Score` in `luonnos_2026-12-24_01`) previously forced choosing between isolated `▶ Score` playback (no pre-roll, no other Track lanes, no real Mixer FX/sends) or `▶ Track` playback of stale already-rendered WAVs (requiring a full `✦ → Track` neural render before hearing edits in context).
+- **Spec:** `specs/062-score-in-track-context-live-draft.md`
+- **Postcondition:** Shipped zero-schema Live Multi-Lane Score Draft Substitution & Injection across `engine/runner_mix.py` (`flatten_track(..., exclude_track_ids=...)`), `ui/gesso/score_roll.py` (`_preferred_score_context_track`, `_resolve_score_draft_plan`, `_set_draft_inject`, `_score_ctx_start_frame`, `_synthesize_score_draft_staves` routing each active staff via `_resolve_mixer_channel_key` with WASM LRU cache + phrase `knob.*` curves or instant guide synth), `ui/gesso/audio.py` (`_active_track_live_sig`, `_sync_audio_for_track(..., start_frame_override=...)`, `_start_track_playback_worker(req_seq, start_frame=...)`, `transport.play score_ctx`), `ui/gesso/zen_transport.py` (synced Score playhead + `PRE-ROLL` badge + Zen `⚡ Draft @B<n>` toggle), `ui/gesso/{phrase_score,handlers_editors}.py` (`btn_play_score_in_track` `▶ @B<n>` / `▶ Trk @B<n>`), and `ui/commands.py` (`view.draft_inject`); verified by `tests/test_wrk069_score_draft_track_context.py` + Zen/Score/Compat suites (`14 passed in 13.32s`), real-project pre-roll/live-edit verification (`beat=64.00 -> 72.00`, `diff_rms=0.15463`) & visual PNGs (`/tmp/wrk069_score_roll_ctx_{1219,1440}.png`, `/tmp/wrk069_zen_score_preroll_1219_v2.png`) on `~/super-studio-projects/luonnos_2026-12-24_01`, and `tools/gate.py` 7/7 + `--self-test` green.
 
 ### WRK-068: [Local] Choir Instruments — `gestate_choir_v1` Polyphonic Formant Choir WASM & Finnish SVS Multi-Singer Choir Ensemble (`SPEC-061`)
 - **Because:** Super Studio ships solo Finnish vocals and 24 instrumental WASM synths, yet lacks both an instant playable polyphonic vowel-morphing choir (`Mmm → Ooh → Oh → Aah → Eeh`) and a multi-singer stereo choir ensemble mode for singing real Finnish lyrics.

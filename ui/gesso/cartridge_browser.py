@@ -382,6 +382,7 @@ class GessoCartridgeBrowserMixin:
             if len(pcm) == 0:
                 return False
             self._warm_track_sig = None
+            self._warm_score_sig = None
             pub_len = self._publish_preview_audio(pcm, fallback_key="wasm_audition", trim_db=-6.0, start_frame=0)
             self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
             self.audio.set_loop(0, max(1, pub_len))
