@@ -400,14 +400,18 @@ class GessoExtraEditorsMixin:
             cap_nid = voice.payload.get("caption_node_id")
             cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id
             sc.text(rx + 14, ly + 12, "Timbre / Performance Caption", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
+            is_svs = eng == "finnish_svs"
+            choir_card_h = 148.0 if is_svs else 0.0
+            cap_region_h = (lh - choir_card_h - 14.0) if is_svs else lh
             # BUG-022 fix: cover BOTH header AND caption TextArea so right-click works anywhere inside the box!
-            sc.hit_region(f"node:{cap_target}", rx, ly, rw, lh, capture_drag=False)
+            sc.hit_region(f"node:{cap_target}", rx, ly, rw, cap_region_h, capture_drag=False)
             sc.text(
                 rx + 14, ly + 32,
                 f"Node: {cap_nid} (right-click header for DAG menu)" if cap_nid else "Inline voice caption",
                 font_size=10.0, mono=True, color=C.from_hex(0x64748B),
             )
-            cap_r = (rx + 12.0, ly + 52.0, rw - 24.0, max(160.0, lh - 120.0))
+            cap_h = max(84.0, cap_region_h - 62.0) if is_svs else max(160.0, lh - 120.0)
+            cap_r = (rx + 12.0, ly + 52.0, rw - 24.0, cap_h)
             nb.text_area(
                 "voice_caption_area",
                 "",
@@ -415,6 +419,64 @@ class GessoExtraEditorsMixin:
                 placeholder="Describe timbre, mic placement, and style...",
                 rect=cap_r,
             )
+            if is_svs:
+                cy_ch = ly + lh - choir_card_h - 10.0
+                cur_cv = max(1, min(6, int(dp.get("choir_voices", 1) or 1)))
+                cur_sec = str(dp.get("choir_section", "mixed") or "mixed").strip().lower()
+                if cur_sec not in ("mixed", "female", "male", "same"):
+                    cur_sec = "mixed"
+                cur_sp = max(0.0, min(1.0, float(dp.get("choir_spread", 0.65))))
+                is_choir = cur_cv > 1
+                sc.rounded_rect(
+                    rx + 12.0, cy_ch, rw - 24.0, choir_card_h, corner_radius=7,
+                    fill=C.from_hex(0x0B1220),
+                    border_width=1.2,
+                    border_color=C.from_hex(0x22C55E if is_choir else 0x334155),
+                )
+                sc.text(
+                    rx + 22.0, cy_ch + 10.0,
+                    "♬ Choir Ensemble · Multi-Singer SVS",
+                    font_size=11.0, bold=True, color=C.from_hex(0x38BDF8 if is_choir else 0xE2E8F0),
+                )
+                badge_txt = f"{cur_cv} SINGERS · {cur_sec.upper()}" if is_choir else "SOLO"
+                sc.text(
+                    rx + rw - 134.0, cy_ch + 11.0,
+                    self._trunc(badge_txt, 112.0, 9.5, mono=True),
+                    font_size=9.5, mono=True, bold=True,
+                    color=C.from_hex(0x22C55E if is_choir else 0x64748B),
+                )
+                ctrl_w = max(140.0, rw - 116.0)
+                sc.text(rx + 22.0, cy_ch + 39.0, "Singers", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+                nb.dropdown(
+                    "voice_svs_choir_sel", "",
+                    [
+                        ("1", "Solo (1 singer)"),
+                        ("2", "2 · Duet"),
+                        ("3", "3 · Trio"),
+                        ("4", "4 · Quartet (SATB)"),
+                        ("6", "6 · Full Choir"),
+                    ],
+                    value=str(cur_cv) if cur_cv in (1, 2, 3, 4, 6) else "4",
+                    rect=(rx + 84.0, cy_ch + 33.0, ctrl_w, 26.0),
+                )
+                sc.text(rx + 22.0, cy_ch + 72.0, "Section", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
+                nb.dropdown(
+                    "voice_svs_section_sel", "",
+                    [
+                        ("mixed", "Mixed SATB (S/T/A/B)"),
+                        ("female", "Female SA"),
+                        ("male", "Male TB"),
+                        ("same", "Same Singer (Chorus)"),
+                    ],
+                    value=cur_sec,
+                    rect=(rx + 84.0, cy_ch + 66.0, ctrl_w, 26.0),
+                )
+                nb.slider(
+                    "voice_svs_spread_sl",
+                    "Stereo Spread",
+                    0.0, 1.0, value=cur_sp,
+                    rect=(rx + 22.0, cy_ch + 100.0, rw - 44.0, 36.0),
+                )
 
     def _render_realization_editor(self, ctx: Any, vw: float, vh: float, real: Node) -> None:
         """Kind Editor for `realization` (Take) nodes (`SPEC-016` §2)."""

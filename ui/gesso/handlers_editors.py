@@ -1061,6 +1061,29 @@ class GessoEditorHandlersMixin:
             if v is not None and v.is_editable:
                 self.run_command(format_command("voice.update", v.id, model=str(ctx.value("voice_model_sel"))), ctx=ctx)
 
+        @nb.on_change("voice_svs_choir_sel")
+        def _on_voice_svs_choir(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                cv = str(ctx.value("voice_svs_choir_sel")).strip()
+                if cv:
+                    self.run_command(format_command("voice.update", v.id, choir_voices=int(cv)), ctx=ctx)
+
+        @nb.on_change("voice_svs_section_sel")
+        def _on_voice_svs_section(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                sec = str(ctx.value("voice_svs_section_sel")).strip().lower()
+                if sec:
+                    self.run_command(format_command("voice.update", v.id, choir_section=sec), ctx=ctx)
+
+        @nb.on_change("voice_svs_spread_sl")
+        def _on_voice_svs_spread(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                sp = round(float(ctx.value("voice_svs_spread_sl")), 2)
+                self.run_command(format_command("voice.update", v.id, choir_spread=sp), ctx=ctx, toast=False)
+
         @nb.on_change("voice_stem_inst_sel")
         def _on_voice_stem_inst(ctx: Any) -> None:
             v = self._active_voice()

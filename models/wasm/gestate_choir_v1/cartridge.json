@@ -1,0 +1,251 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_choir_v1",
+  "name": "Gestate Formant Cathedral Choir (6-Voice)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 2.6,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "10ae8b59c324a9b996e56effd4e1e882050cee0243a5150c29eddf201692df70",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 2,
+    "state_bytes": 382232,
+    "slot_count": 30,
+    "slot_types": [
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 7,
+      "id": "vowel",
+      "label": "Vowel",
+      "default": 0.72,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 8,
+      "id": "tract",
+      "label": "Tract",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "ensemble",
+      "label": "Ensemble",
+      "default": 0.6,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "breath",
+      "label": "Breath",
+      "default": 0.24,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 4,
+      "id": "vibrato",
+      "label": "Vibrato",
+      "default": 0.42,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 29,
+      "id": "hall",
+      "label": "Hall",
+      "default": 0.46,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "choir": [
+        [
+          0,
+          1,
+          2,
+          3
+        ],
+        [
+          9,
+          10,
+          11,
+          12
+        ],
+        [
+          13,
+          14,
+          15,
+          16
+        ],
+        [
+          17,
+          18,
+          19,
+          20
+        ],
+        [
+          21,
+          22,
+          23,
+          24
+        ],
+        [
+          25,
+          26,
+          27,
+          28
+        ]
+      ]
+    }
+  },
+  "family": "pads",
+  "tags": [
+    "choir",
+    "vocal",
+    "aah",
+    "ooh",
+    "mmm",
+    "formant",
+    "cathedral",
+    "pad",
+    "stereo",
+    "cinematic",
+    "chords"
+  ],
+  "description": "6-voice stereo formant cathedral choir (Mmm/Ooh/Oh/Aah/Eeh vowel morph, vocal-tract scaling, 3 singers per note, human vibrato & stone hall)",
+  "playing_tips": "Bind Mod Wheel (CC1) or phrase automation to Vowel to morph Mmm -> Ooh -> Aah -> Eeh mid-chord; lower Tract for male Bass/Baritone choir or raise for angelic Soprano.",
+  "presets": [
+    {
+      "id": "cathedral_aah",
+      "name": "Cathedral Aah",
+      "description": "Warm mixed SATB choir singing open Aah in a stone cathedral",
+      "knobs": {
+        "vowel": 0.75,
+        "tract": 0.5,
+        "ensemble": 0.65,
+        "breath": 0.24,
+        "vibrato": 0.45,
+        "hall": 0.52
+      }
+    },
+    {
+      "id": "monastery_ooh",
+      "name": "Monastery Ooh",
+      "description": "Deep, velvety monastic Ooh voices in a cavernous resonant hall",
+      "knobs": {
+        "vowel": 0.25,
+        "tract": 0.36,
+        "ensemble": 0.7,
+        "breath": 0.2,
+        "vibrato": 0.36,
+        "hall": 0.68
+      }
+    },
+    {
+      "id": "hushed_mmm",
+      "name": "Hushed Mmm",
+      "description": "Intimate closed-mouth humming choir for ballads and quiet intros",
+      "knobs": {
+        "vowel": 0.0,
+        "tract": 0.48,
+        "ensemble": 0.55,
+        "breath": 0.14,
+        "vibrato": 0.3,
+        "hall": 0.44
+      }
+    },
+    {
+      "id": "angelic_soprano",
+      "name": "Angelic Soprano",
+      "description": "Luminous high-tract soprano ensemble with airy breath and shimmer",
+      "knobs": {
+        "vowel": 0.82,
+        "tract": 0.78,
+        "ensemble": 0.62,
+        "breath": 0.32,
+        "vibrato": 0.52,
+        "hall": 0.62
+      }
+    },
+    {
+      "id": "dark_cinema_choir",
+      "name": "Dark Cinema Choir",
+      "description": "Wide low-tract male bass/baritone choir for dramatic trailer chords",
+      "knobs": {
+        "vowel": 0.46,
+        "tract": 0.18,
+        "ensemble": 0.8,
+        "breath": 0.26,
+        "vibrato": 0.34,
+        "hall": 0.72
+      }
+    }
+  ]
+}

@@ -2,6 +2,16 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
+## 2026-12-24 — Session 043: Fix `BUG-068` (`konehuone_heraa` 152 s → 1 s Play) & Ship `WRK-068` Choir Instruments (`gestate_choir_v1` WASM + Finnish SVS Multi-Singer Choir, `SPEC-061`)
+
+- **Decisions:** `DEC-088` (see [DECISIONS.md](DECISIONS.md)); also committed & pushed `BUG-068` (`d223b28`).
+
+### Kaizen
+
+- **Learned:** (1) Ear-checking `gestate_choir_v1` v1 WAV immediately caught a catastrophic DSP bug that flat numerical checks missed: in Gestate, `pmSelf` depth is in *turns* (`2π` radians), so `0.48` turns (`3.01 rad`) crossed the `1/(2π) ≈ 0.159` turns chaos threshold into jet-engine hiss, AND `bandpassSvf` needs `res=0.86..0.90` (not `0.58`) for sharp vocal formants — fixing both turned v2 into unmistakably clear `Mmm → Ooh → Oh → Aah → Eeh` (`820 → 2032 Hz`) cathedral vocals; (2) sequential single-worker multi-singer SVS blending (`plan_choir_singers()` with distinct `models/voices/` timbres, zero-mean `±5..10c` pitch drift, `±14..22 ms` non-overlapping note jitter, staggered vibrato, and symmetric stereo pan) rendered `"Yö on hiljainen, tähdet loistaa"` in 4-singer SATB stereo (`97.8%` `oct_fold`, `side/mid=0.43`) cleanly on the single Intel Arc XPU with zero metallic flanging.
+- **Mistakes & mechanism:** (1) Initial `gestate_choir_v1` v1 used `pmSelf fCur 0.48` and `res=0.58` without checking `/home/henri/gestate/gestate/synth.ges` first -> caught immediately by Rule #4 ear-check (`read_file` on WAV), fixed cleanly in v2; (2) initial `test_wrk068_choir_wasm_and_svs.py` called `load_cartridge(zip_path)` instead of `import_sswasm_archive()` -> caught by first pytest run and updated to test real zip import end-to-end.
+- **Next:** Queue open (`WORK.md` `## Now` empty, 0 open bugs, `tools/gate.py` 7/7 + 0 lamps). Both `gestate_choir_v1` (polyphonic vowel-morphing cathedral choir) and Finnish SVS Choir Ensemble (`2–6` singers, `Mixed SATB / Female SA / Male TB / Same`) are ready for Henri to compose with!
+
 ## 2026-12-24 — Session 042: Fix `BUG-066`/`067` & Ship `WRK-066` Score Piano-Roll Ghost Notes (`SPEC-059`) + `WRK-067` Bar-Scoped Key Modulations (`SPEC-060`)
 
 - **Decisions:** `DEC-086`, `DEC-087` (see [DECISIONS.md](DECISIONS.md)).
@@ -91,13 +101,3 @@
 - **Learned:** (1) Keeping new UI features in dedicated mixins (`ui/gesso/projects_modal.py`, `ui/gesso/zen_transport.py`) and pure stdlib modules (`core/interchange.py`, `engine/project_io.py`) after Session 033's modularization let four full roadmap cards ship cleanly with zero `L02-vertical-file-size` lamps; (2) rendering real `pdftoppm` PNGs of our zero-dep PDF exporter immediately caught tight 4-flat header spacing and touching adjacent syllables (`"nemars"` → `"nen  mars"`).
 - **Mistakes & mechanism:** (1) Initial `WRK-051` Topbar layout shifted `?` away from `vw - 210` (caught by `tests/test_mixer_complete.py::test_in_context_help_popover_adapts_by_view_and_stays_compact`) → restored canonical `?`/`Undo`/`Redo` anchors with responsive `◫`/`⬇`/`¶` sizing across `1219 px`–`1440+ px`; (2) `WRK-053` `track.resync` initially called `cascade_stale_procedural_phrases(g)` without `root_id` (caught immediately by `tests/test_wrk053_zen_mode_and_resync.py`) → switched to direct derived-phrase stale refresh before take recompute; (3) `L01-cold-start-size` caught `DECISIONS.md` crossing `40.8 KB` → archived `DEC-050..059` verbatim to `docs/archive/DECISIONS-2026-12-early.md`.
 - **Next:** Ready to pull `WRK-050` (Finnish SVS word-boundary & quantity clarity), `WRK-029` (Live MIDI controller input), or `WRK-054` (Live mic/audio recording).
-
-## 2026-12-23 — Session 033: 5S Lean Maintenance Audit, `BUG-056` Fail-Closed Gate Fix, `DECISIONS.md` Split & Monolith Modularization
-
-- **Decisions:** `DEC-068`, `DEC-069`, `DEC-070` (see [DECISIONS.md](DECISIONS.md)); also logged commit `3342a2b` (Song Title `#project.title` & Memories `#project.notes` canonical text nodes).
-
-### Kaizen
-
-- **Learned:** Applying `~/lean/LEAN.md` Session 002's 5S hygiene audit directly to `super-studio` caught four silent governance drifts (`G04` checking `0/55` dated bugs, `225 KB` cold-start ledgers, untracked `670 MB` `albums/`, stale Day-1 docs) and surfaced five vertical monoliths led by `ui/gesso_app.py` (`14,924 L`). Mixin + shared-export decomposition split all five below `2,000 L` with zero API churn.
-- **Mistakes & mechanism:** `check_bugs_schema()` matched bare `status == "fixed"` and failed open on unrecognized statuses (`BUG-056`) -> upgraded `tools/gate.py` to fail closed via `BUG_STATUS_RE` + 10-mutation `--self-test`, split `DECISIONS.md` (`G05` validated), archived old `Done`/`Fixed` history under `docs/archive/`, added non-blocking `L01`/`L02` advisory lamps, added `albums/` to `.gitignore`, modularized `ui/gesso/`, `ui/cmd/`, `engine/runner_*`, `ui/http_server.py`, and `core/arrange.py`, moved song scripts into `tools/songs/`, and standardized `specs/` status headers.
-- **Next:** Factory floor spotless (`0` `L01`/`L02` lamps, `7/7` gates, `242` tests); ready to pull the next roadmap feature card from `WORK.md` (`WRK-029`, `WRK-050`, or `WRK-051`).

@@ -823,6 +823,36 @@ class CmdPhraseVoiceScoreMixin:
                 dp["intensity"] = max(0.0, min(1.0, round(float(kw["intensity"]), 3)))
             if "expression" in kw:
                 dp["expression_strength"] = max(0.0, min(2.0, round(float(kw["expression"]), 3)))
+            if "choir_voices" in kw:
+                try:
+                    cv_i = int(str(kw["choir_voices"]).strip())
+                except ValueError as exc:
+                    raise ValueError(f"`choir_voices` must be an integer in 1..6, got {kw['choir_voices']!r}") from exc
+                if not (1 <= cv_i <= 6):
+                    raise ValueError(f"`choir_voices` must be in 1..6, got {cv_i}")
+                if cv_i == 1:
+                    dp.pop("choir_voices", None)
+                    dp.pop("choir_section", None)
+                    dp.pop("choir_spread", None)
+                else:
+                    dp["choir_voices"] = cv_i
+                    dp.setdefault("choir_section", "mixed")
+                    dp.setdefault("choir_spread", 0.65)
+            if "choir_section" in kw:
+                sec = str(kw["choir_section"]).strip().lower()
+                if sec not in ("mixed", "female", "male", "same"):
+                    raise ValueError(f"`choir_section` must be one of mixed|female|male|same, got {kw['choir_section']!r}")
+                if int(dp.get("choir_voices", 1) or 1) > 1 or "choir_voices" not in kw:
+                    dp["choir_section"] = sec
+            if "choir_spread" in kw:
+                try:
+                    sp_f = float(str(kw["choir_spread"]).strip())
+                except ValueError as exc:
+                    raise ValueError(f"`choir_spread` must be a float in 0..1, got {kw['choir_spread']!r}") from exc
+                if not (0.0 <= sp_f <= 1.0):
+                    raise ValueError(f"`choir_spread` must be in 0.0..1.0, got {sp_f}")
+                if int(dp.get("choir_voices", 1) or 1) > 1 or "choir_voices" not in kw:
+                    dp["choir_spread"] = round(sp_f, 3)
             if kw.get("reset_knobs", "").strip().lower() in ("1", "true", "yes"):
                 dp.pop("knobs", None)
             if "preset" in kw and str(kw["preset"]).strip():
@@ -883,6 +913,9 @@ class CmdPhraseVoiceScoreMixin:
                 "gesture_style": dp.get("gesture_style") if "gesture_style" in kw else None,
                 "intensity": dp.get("intensity") if "intensity" in kw else None,
                 "expression": dp.get("expression_strength") if "expression" in kw else None,
+                "choir_voices": (dp.get("choir_voices", 1) if "choir_voices" in kw else None),
+                "choir_section": (dp.get("choir_section") if "choir_section" in kw else None),
+                "choir_spread": (dp.get("choir_spread") if "choir_spread" in kw else None),
                 "ref": kw.get("ref"),
             }
             for kid, kval in knob_updates.items():
