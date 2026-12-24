@@ -15,7 +15,7 @@
 - `core/` — Pure stdlib Provenance DAG (`graph`, `kinds`, `procedural`, `arrange`, `notation`, `rhythm_grid`, `shells`).
 - `engine/` — Super-Instrument 2.0 (`runner*`, `SVS 2.0`, `Stem Synth v1`, `GestureController v1`, Gestate WASM Synth/FX, native C ALSA/PipeWire live audio, 1080p recorder, bundler).
 - `ui/` — Native Vulkan Gesso desktop studio (`gesso_app.py` + `ui/gesso/`, `commands.py` + `ui/cmd/`, `server.py` + `http_server.py`, `notation_draw.py`, `phrase_lab_draw.py`) + legacy web UI (`static/`).
-- `tools/` — Sub-second fail-closed `gate.py` (`.githooks/pre-commit`), `bundle_project.py`, `record_youtube_demo.py`, and reproducible song scripts (`tools/songs/`).
+- `tools/` — Sub-second fail-closed `gate.py` (`.githooks/pre-commit`), `studio_info.py` (catalog & vertical harmony inspector), `bundle_project.py`, `record_youtube_demo.py`, and reproducible song scripts (`tools/songs/`).
 
 ## Commands
 

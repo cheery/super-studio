@@ -378,3 +378,42 @@ def test_bug073_track_staves_follow_track_lane_order_not_alphabetical(
         assert studio.run_command(f"track.move_lane track_song lane_id={l_choir} index=0").ok
         staves2 = project_track_staves(g, "track_song", bpm=120.0)
         assert [s.channel for s in staves2] == ["choir", "piano", "cello"]
+
+
+def test_auto_infer_curve_duration_beats_and_studio_info_inspector(tmp_path: Path) -> None:
+    """Omitting `duration_beats` on `track.automations[]` infers the full curve span (never silently truncating
+    a 144-beat curve to 4 beats), and `tools/studio_info.py` emits both catalog & vertical harmony views."""
+    from core import ProvenanceGraph
+    from tools.studio_info import format_catalog, format_project_report
+    from ui.server import build_starter_graph
+
+    g: ProvenanceGraph = build_starter_graph()
+    cv = g.create_node(
+        "curve",
+        {
+            "target_param": "bpm",
+            "unit": "bpm",
+            "points": [{"beat": "0", "value": "58"}, {"beat": "144", "value": "44"}],
+        },
+        name="Long Ritardando",
+    )
+    tr = g.get("track_song")
+    tp = tr.payload_copy()
+    tp["clips"] = [{"clip_id": "c1", "lane_id": "lane_piano", "source_node_id": "phrase_piano", "start_beat": "0", "channel": "piano", "voice_node_id": "voice_piano"}]
+    tp["automations"] = [{"auto_id": "a1", "lane_id": "lane_auto", "curve_node_id": cv.id, "start_beat": "0", "channel": "master", "param": "bpm"}]
+    updated = g.update_node("track_song", tp)
+    assert updated.payload["automations"][0]["duration_beats"] == "144"
+
+    pdir = tmp_path / "insp_proj"
+    pdir.mkdir()
+    g.save_json(pdir / "studio.json")
+
+    cat = format_catalog()
+    assert "Valid fx_chain module types" in cat
+    assert "gestate_choir_v1" in cat
+    assert "WASM FX Cartridges" in cat
+
+    rep = format_project_report(pdir)
+    assert "VERTICAL HARMONY TABLE" in rep
+    assert "auto a1: master.bpm @b0+144b" in rep
+    assert "B01" in rep

@@ -15,6 +15,7 @@ import os
 import tempfile
 from copy import deepcopy
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -774,6 +775,36 @@ class ProvenanceGraph:
     # Source (editable) nodes
     # ------------------------------------------------------------------
 
+    def _infer_missing_auto_durations(self, kind: str, payload: Any) -> Any:
+        """Infer omitted `duration_beats` on `track`/`phrase` automations from the referenced `curve` span."""
+        if kind not in ("track", "phrase") or not isinstance(payload, Mapping):
+            return payload
+        raw_autos = payload.get("automations")
+        if not isinstance(raw_autos, list) or not raw_autos:
+            return payload
+        needs_fix = any(
+            isinstance(a, Mapping) and (a.get("duration_beats") is None) and str(a.get("curve_node_id") or "") in self._nodes
+            for a in raw_autos
+        )
+        if not needs_fix:
+            return payload
+        out_pl = dict(payload)
+        out_autos: list[Any] = []
+        for a in raw_autos:
+            if isinstance(a, Mapping) and a.get("duration_beats") is None:
+                cid = str(a.get("curve_node_id") or "")
+                cv = self._nodes.get(cid)
+                if cv is not None and cv.kind == "curve":
+                    pts = cv.payload.get("points") or ()
+                    max_b = max((Decimal(str(pt.get("beat", 0))) for pt in pts if isinstance(pt, Mapping)), default=Decimal("4"))
+                    ac = dict(a)
+                    ac["duration_beats"] = max(Decimal("4"), max_b)
+                    out_autos.append(ac)
+                    continue
+            out_autos.append(a)
+        out_pl["automations"] = out_autos
+        return out_pl
+
     def create_node(
         self,
         kind: str,
@@ -785,7 +816,7 @@ class ProvenanceGraph:
         metadata: Mapping[str, Any] | None = None,
     ) -> Node:
         """Create a new editable source node (`origin=None`)."""
-        norm_payload = self._registry.validate_and_normalize(kind, payload)
+        norm_payload = self._registry.validate_and_normalize(kind, self._infer_missing_auto_durations(kind, payload))
         nid = node_id.strip() if node_id is not None else self._next_id(kind)
         if not nid:
             raise ValueError("node_id must not be empty")
@@ -827,7 +858,9 @@ class ProvenanceGraph:
             raise ImmutableNodeError(
                 f"Derived node `{node_id}` is immutable; call `thaw({node_id!r})` to create an editable copy."
             )
-        norm_payload = self._registry.validate_and_normalize(existing.kind, payload)
+        norm_payload = self._registry.validate_and_normalize(
+            existing.kind, self._infer_missing_auto_durations(existing.kind, payload)
+        )
         refs = [r for r in extract_structural_refs(existing.kind, norm_payload) if r in self._nodes or r == node_id]
         if refs:
             self._assert_no_cycle(node_id, refs)
