@@ -539,10 +539,51 @@ class GessoInputHandlersMixin:
                     self._set_sc_scroll_y(frac * self._sc_max_scroll_y())
                 return
 
+            if rid == "score_roll_vscroll":
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 2:
+                    self._sc_roll_vscroll_drag = True
+                    gh = max(40.0, float(self._sc_roll_grid_rect[3]))
+                    frac = max(0.0, min(1.0, float(loc[1]) / gh))
+                    lo_top = 21 + 28 - 1
+                    self._set_sc_roll_top_pitch(int(round(108 - frac * (108 - lo_top))))
+                return
+
+            if rid == "score_roll_ruler":
+                self._context_menu = None
+                sc_node = self._active_score()
+                loc = ev.get("local")
+                if sc_node is not None and isinstance(loc, list) and len(loc) >= 1:
+                    bpb_r = max(0.25, beats_per_bar(self._score_time_sig(sc_node)))
+                    raw_b = max(0.0, self.sc_left_beat + float(loc[0]) / max(10.0, float(self.sc_px_per_beat)))
+                    max_bars_r = max(1, int(round(float(Decimal(str(sc_node.payload.get("length_bars", 4)))))))
+                    self._sc_mod_bar = max(1, min(max_bars_r, int(raw_b // bpb_r) + 1))
+                return
+
+            if rid == "score_roll_canvas":
+                self._handle_score_roll_pointer_down(ctx, ev, sx, sy, btn)
+                return
+
+            if rid.startswith("sc_staff_ghost:"):
+                sid = rid[len("sc_staff_ghost:") :]
+                if btn == "left":
+                    if sid == self._sc_selected_staff_id:
+                        self.run_command(format_command("view.score_mode", self.score_view_mode, ghosts="toggle"), ctx=ctx, toast=False)
+                    elif sid in self._sc_hidden_ghost_staff_ids:
+                        self._sc_hidden_ghost_staff_ids.discard(sid)
+                    else:
+                        self._sc_hidden_ghost_staff_ids.add(sid)
+                return
+
             if rid.startswith("sc_staff_row:"):
                 sid = rid[len("sc_staff_row:") :]
                 sc_node = self._active_score()
-                self._sc_selected_staff_id = sid
+                if self._sc_selected_staff_id != sid:
+                    self._sc_selected_staff_id = sid
+                    self.selected_note_indices.clear()
+                    if self.score_view_mode == "roll" and sc_node is not None:
+                        self._auto_frame_score_roll_for_staff(sc_node, sid, force=False)
+                        self._sc_roll_framed_score_staff = (sc_node.id, sid)
                 if btn == "right" and sc_node is not None:
                     st = next((s for s in (sc_node.payload.get("staves") or ()) if str(s.get("staff_id")) == sid), None)
                     pid = str(st.get("phrase_id", "")) if st else ""
@@ -884,6 +925,8 @@ class GessoInputHandlersMixin:
                     frac = max(0.0, min(1.0, float(loc[1]) / max(1.0, vis_h)))
                     self._set_sc_scroll_y(frac * self._sc_max_scroll_y())
                 return
+            if self._handle_score_roll_pointer_move(ctx, ev):
+                return
             if self._score_drag and ev.get("dragging"):
                 scr = ev.get("screen")
                 if isinstance(scr, list) and len(scr) >= 2:
@@ -1187,7 +1230,7 @@ class GessoInputHandlersMixin:
             if self._zen_scrub_drag:
                 self._zen_scrub_drag = False
                 return
-            was_drag = bool(self._tr_drag or self._mixer_drag or self._pr_drag or self._score_drag)
+            was_drag = bool(self._tr_drag or self._mixer_drag or self._pr_drag or self._score_drag or self._sc_roll_drag)
             was_fx_drag = bool(self._mixer_drag and self._mixer_drag.get("kind") == "fx_bar")
             ruler_drag = self._tr_ruler_drag
             self._tr_ruler_drag = None
@@ -1206,6 +1249,9 @@ class GessoInputHandlersMixin:
             self._pr_marquee = None
             self._pr_grid_drag = None
             self._score_drag = None
+            self._sc_roll_drag = None
+            self._sc_roll_marquee = None
+            self._sc_roll_vscroll_drag = False
             self._sc_hscroll_drag = False
             self._sc_vscroll_drag = False
             self._tr_drag = None
@@ -1318,6 +1364,8 @@ class GessoInputHandlersMixin:
                 return
             if rid == "score_vscroll":
                 self._set_sc_scroll_y(self.sc_scroll_y - dy * 48.0)
+                return
+            if self._handle_score_roll_wheel(rid, dx, dy, ev.get("modifiers") or {}):
                 return
             if rid == "score_canvas":
                 mods = ev.get("modifiers") or {}
@@ -1599,6 +1647,10 @@ class GessoInputHandlersMixin:
                 focal = self._focal_node()
                 if focal is not None and focal.kind == "phrase":
                     self.selected_note_indices = set(range(len(focal.payload.get("notes") or [])))
+                elif focal is not None and focal.kind == "score" and self.score_view_mode == "roll":
+                    _st, p_sc, _vn, _c = self._score_selected_staff_bundle(focal)
+                    if p_sc is not None:
+                        self.selected_note_indices = set(range(len(p_sc.payload.get("notes") or [])))
                 elif focal is not None and focal.kind == "track":
                     self._tr_selected_clip_ids = {str(cl["clip_id"]) for cl in (focal.payload.get("clips") or ())}
                     self._tr_selected_auto_ids = {str(au["auto_id"]) for au in (focal.payload.get("automations") or ())}
@@ -1606,8 +1658,13 @@ class GessoInputHandlersMixin:
 
             if ctrl and key.lower() == "c" and self.view_mode == "editor":
                 focal = self._focal_node()
-                if focal is not None and focal.kind == "phrase" and self.selected_note_indices:
-                    notes = focal.payload.get("notes") or []
+                p_tgt = focal if (focal is not None and focal.kind == "phrase") else (
+                    self._score_selected_staff_bundle(focal)[1]
+                    if (focal is not None and focal.kind == "score" and self.score_view_mode == "roll")
+                    else None
+                )
+                if p_tgt is not None and self.selected_note_indices:
+                    notes = p_tgt.payload.get("notes") or []
                     sel = [dict(notes[i]) for i in sorted(self.selected_note_indices) if 0 <= i < len(notes)]
                     if sel:
                         min_b = min(float(n.get("start_beat", 0.0)) for n in sel)
@@ -1627,15 +1684,20 @@ class GessoInputHandlersMixin:
 
             if ctrl and key.lower() == "v" and self.view_mode == "editor":
                 focal = self._focal_node()
-                if focal is not None and focal.kind == "phrase" and focal.is_editable and self._note_clipboard:
-                    notes = focal.payload.get("notes") or []
+                p_tgt = focal if (focal is not None and focal.kind == "phrase") else (
+                    self._score_selected_staff_bundle(focal)[1]
+                    if (focal is not None and focal.kind == "score" and self.score_view_mode == "roll")
+                    else None
+                )
+                if p_tgt is not None and p_tgt.is_editable and self._note_clipboard:
+                    notes = p_tgt.payload.get("notes") or []
                     if self.selected_note_indices:
                         sel_notes = [notes[i] for i in self.selected_note_indices if 0 <= i < len(notes)]
                         offset_b = max((float(n.get("start_beat", 0.0)) + _note_dur(n) for n in sel_notes), default=0.0)
                     else:
                         offset_b = max((float(n.get("start_beat", 0.0)) + _note_dur(n) for n in notes), default=0.0)
                     res = self.run_command(
-                        format_command("note.paste", focal.id, notes_json=json.dumps(self._note_clipboard), offset_beat=offset_b),
+                        format_command("note.paste", p_tgt.id, notes_json=json.dumps(self._note_clipboard), offset_beat=offset_b),
                         ctx=ctx,
                     )
                     if res.ok and res.data.get("indices"):
@@ -1646,8 +1708,13 @@ class GessoInputHandlersMixin:
 
             if ctrl and key.lower() == "d" and self.view_mode == "editor":
                 focal = self._focal_node()
-                if focal is not None and focal.kind == "phrase" and focal.is_editable and self.selected_note_indices:
-                    notes = focal.payload.get("notes") or []
+                p_tgt = focal if (focal is not None and focal.kind == "phrase") else (
+                    self._score_selected_staff_bundle(focal)[1]
+                    if (focal is not None and focal.kind == "score" and self.score_view_mode == "roll")
+                    else None
+                )
+                if p_tgt is not None and p_tgt.is_editable and self.selected_note_indices:
+                    notes = p_tgt.payload.get("notes") or []
                     sel = [dict(notes[i]) for i in sorted(self.selected_note_indices) if 0 <= i < len(notes)]
                     if sel:
                         min_b = min(float(n.get("start_beat", 0.0)) for n in sel)
@@ -1662,7 +1729,7 @@ class GessoInputHandlersMixin:
                             for n in sel
                         ]
                         res = self.run_command(
-                            format_command("note.paste", focal.id, notes_json=json.dumps(rel), offset_beat=max_e),
+                            format_command("note.paste", p_tgt.id, notes_json=json.dumps(rel), offset_beat=max_e),
                             ctx=ctx,
                         )
                         if res.ok and res.data.get("indices"):
@@ -1682,24 +1749,38 @@ class GessoInputHandlersMixin:
 
             if key in ("ArrowUp", "ArrowDown") and self.view_mode == "editor":
                 focal = self._focal_node()
-                if focal is not None and focal.kind == "phrase" and focal.is_editable:
-                    alt = bool(mods.get("alt"))
-                    if shift or alt:
-                        semi = (12 if shift else 1) * (1 if key == "ArrowUp" else -1)
+                alt = bool(mods.get("alt"))
+                if shift or alt:
+                    semi = (12 if shift else 1) * (1 if key == "ArrowUp" else -1)
+                    if focal is not None and focal.kind == "phrase" and focal.is_editable:
                         self._transpose_active_phrase_notes(ctx, semi)
                         return
+                    if focal is not None and focal.kind == "score" and self.score_view_mode == "roll":
+                        _st, p_sc, _vn, _c = self._score_selected_staff_bundle(focal)
+                        if p_sc is not None and p_sc.is_editable and self.selected_note_indices:
+                            idx_s = ",".join(str(i) for i in sorted(self.selected_note_indices))
+                            self.run_command(format_command("note.move_many", p_sc.id, indices=idx_s, dbeat=0.0, dpitch=semi), ctx=ctx, toast=False)
+                            return
 
             if key in ("Delete", "Backspace") and self.view_mode == "editor":
                 focal = self._focal_node()
-                if focal is not None and focal.kind == "phrase" and focal.is_editable and self.selected_note_indices:
-                    notes = focal.payload.get("notes") or []
+                p_tgt = focal if (focal is not None and focal.kind == "phrase") else (
+                    self._score_selected_staff_bundle(focal)[1]
+                    if (focal is not None and focal.kind == "score" and self.score_view_mode == "roll")
+                    else None
+                )
+                if p_tgt is not None and self.selected_note_indices:
+                    if not p_tgt.is_editable:
+                        ctx.toast("Derived phrase is read-only — click Thaw ƒ to hand-edit")
+                        return
+                    notes = p_tgt.payload.get("notes") or []
                     valid = sorted(i for i in self.selected_note_indices if 0 <= i < len(notes))
                     self.selected_note_indices.clear()
                     if len(valid) == 1:
-                        self.run_command(format_command("note.delete", focal.id, idx=valid[0]), ctx=ctx)
+                        self.run_command(format_command("note.delete", p_tgt.id, idx=valid[0]), ctx=ctx)
                     elif len(valid) > 1:
                         self.run_command(
-                            format_command("note.delete_many", focal.id, indices=",".join(str(i) for i in valid)),
+                            format_command("note.delete_many", p_tgt.id, indices=",".join(str(i) for i in valid)),
                             ctx=ctx,
                         )
                 elif focal is not None and focal.kind == "track" and focal.is_editable:

@@ -96,8 +96,8 @@ class GessoPhraseScoreMixin:
             (s.id, self._trunc(_display_name(s), 130.0, 10.5))
             for s in self._scores()
         ]
-        s_sel_w = 138.0 if compact else 170.0
-        s_ren_w = 96.0 if compact else 124.0
+        s_sel_w = 122.0 if compact else 156.0
+        s_ren_w = 82.0 if compact else 112.0
         s_sel_r = (cx + 6.0, 87.0, s_sel_w, 28.0)
         nb.dropdown("score_ed_sel", "Score", score_opts, value=score.id, rect=s_sel_r)
         sc.hit_region(f"node:{score.id}", *s_sel_r, capture_drag=False)
@@ -106,37 +106,72 @@ class GessoPhraseScoreMixin:
         nb.text_input("score_rename", "", value=_display_name(score), placeholder="Score name...", rect=s_ren_r)
 
         bx = s_ren_r[0] + s_ren_w + 5.0
-        nb.button("btn_new_score", "+ Score", accent=C.from_hex(0x38BDF8), rect=(bx, 87.0, 62.0, 28.0))
-        bx += 67.0
+        new_sc_w = 54.0 if compact else 62.0
+        nb.button("btn_new_score", "+ Sc" if compact else "+ Score", accent=C.from_hex(0x38BDF8), rect=(bx, 87.0, new_sc_w, 28.0))
+        bx += new_sc_w + 5.0
 
         sc_key = str(score.payload.get("key") or "")
         key_opts = list(SCORE_KEY_OPTIONS)
         if sc_key and not any(k == sc_key for k, _ in key_opts):
             key_opts.insert(1, (sc_key, sc_key[:8]))
-        nb.dropdown("score_key_sel", "", key_opts, value=sc_key, rect=(bx, 87.0, 74.0, 28.0))
-        bx += 79.0
+        k_w = 68.0 if compact else 74.0
+        nb.dropdown("score_key_sel", "", key_opts, value=sc_key, rect=(bx, 87.0, k_w, 28.0))
+        bx += k_w + 5.0
 
         sc_ts = self._score_time_sig(score)
         ts_opts = [(t, t) for t in TIME_SIG_PRESETS]
         if sc_ts not in TIME_SIG_PRESETS:
             ts_opts.insert(0, (sc_ts, sc_ts))
-        nb.dropdown("score_meter_sel", "", ts_opts, value=sc_ts, rect=(bx, 87.0, 56.0, 28.0))
-        bx += 61.0
+        m_w = 52.0 if compact else 56.0
+        nb.dropdown("score_meter_sel", "", ts_opts, value=sc_ts, rect=(bx, 87.0, m_w, 28.0))
+        bx += m_w + 5.0
 
         sc_bars = int(round(float(Decimal(str(score.payload.get("length_bars", 4))))))
-        nb.button("btn_sc_bars_dec", "−b", accent=C.from_hex(0x334155), rect=(bx, 87.0, 26.0, 28.0))
-        sc.text(bx + 30.0, 95.0, f"{sc_bars}b", font_size=10.5, mono=True, bold=True, color=C.from_hex(0xE2E8F0))
-        nb.button("btn_sc_bars_inc", "+b", accent=C.from_hex(0x334155), rect=(bx + 54.0, 87.0, 26.0, 28.0))
-        bx += 85.0
+        nb.button("btn_sc_bars_dec", "−b", accent=C.from_hex(0x334155), rect=(bx, 87.0, 24.0, 28.0))
+        sc.text(bx + 27.0, 95.0, f"{sc_bars}b", font_size=10.0, mono=True, bold=True, color=C.from_hex(0xE2E8F0))
+        nb.button("btn_sc_bars_inc", "+b", accent=C.from_hex(0x334155), rect=(bx + 50.0, 87.0, 24.0, 28.0))
+        bx += 79.0
 
-        nb.dropdown("score_dur_sel", "", SCORE_DUR_OPTIONS, value=f"{self.score_note_dur}", rect=(bx, 87.0, 56.0, 28.0))
-        bx += 60.0
-        nb.button(
-            "btn_sc_dot",
-            "·",
-            accent=C.from_hex(0x0284C7 if self.score_note_dotted else 0x334155),
-            rect=(bx, 87.0, 24.0, 28.0),
+        mode_tab_w = 104.0 if compact else 112.0
+        nb.segmented_tabs(
+            "score_view_tabs",
+            [("sheet", "Sheet"), ("roll", "Roll")],
+            value=self.score_view_mode,
+            rect=(bx, 87.0, mode_tab_w, 28.0),
         )
+        bx += mode_tab_w + 5.0
+
+        if self.score_view_mode == "roll":
+            snap_v = f"{self.snap_beats:g}"
+            if snap_v == "1":
+                snap_v = "1.0"
+            elif snap_v == "2":
+                snap_v = "2.0"
+            elif snap_v not in ("0.25", "0.5", "1.0", "2.0"):
+                snap_v = "0.5"
+            nb.dropdown(
+                "score_snap_sel", "",
+                [("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4"), ("2.0", "1/2")],
+                value=snap_v,
+                rect=(bx, 87.0, 56.0, 28.0),
+            )
+            bx += 60.0
+            g_w = 72.0 if compact else 82.0
+            nb.button(
+                "btn_sc_ghosts",
+                ("◉ Ghost" if compact else "◉ Ghosts") if self.sc_show_ghosts else ("◌ Ghost" if compact else "◌ Ghosts"),
+                accent=C.from_hex(0x0284C7 if self.sc_show_ghosts else 0x334155),
+                rect=(bx, 87.0, g_w, 28.0),
+            )
+        else:
+            nb.dropdown("score_dur_sel", "", SCORE_DUR_OPTIONS, value=f"{self.score_note_dur}", rect=(bx, 87.0, 52.0, 28.0))
+            bx += 56.0
+            nb.button(
+                "btn_sc_dot",
+                "·",
+                accent=C.from_hex(0x0284C7 if self.score_note_dotted else 0x334155),
+                rect=(bx, 87.0, 24.0, 28.0),
+            )
 
         # Right-aligned playback & Score -> Track buttons (indicate stale existing derived Track!)
         is_sc_play = self.is_playing and self.play_mode == "score"
@@ -218,8 +253,29 @@ class GessoPhraseScoreMixin:
             pid_sel = str(sel_st.get("phrase_id", ""))
             if pid_sel in g and g.get(pid_sel).is_derived:
                 nb.button("btn_sc_thaw_staff", "Thaw ƒ", accent=C.from_hex(0xF59E0B), rect=(ix, iy + 3.0, 62.0, 28.0))
+                ix += 68.0
         else:
             sc.text(ix + 6.0, iy + 10.0, "No staves yet — click + Staff to add a Phrase + Voice", font_size=11.0, color=C.from_hex(0x94A3B8))
+
+        # Bar-Scoped Key Modulation control (`Mod B<n>`) right before Zoom controls (`SPEC-060`)
+        sc_bars_max = max(1, int(round(float(Decimal(str(score.payload.get("length_bars", 4)))))))
+        self._sc_mod_bar = max(1, min(sc_bars_max, int(getattr(self, "_sc_mod_bar", 1))))
+        mod_w = 162.0
+        mod_x = cx + cw - 124.0 - mod_w
+        if mod_x >= ix + 4.0:
+            kc_map = {int(e["bar"]): str(e["key"]) for e in (score.payload.get("key_changes") or ()) if isinstance(e, Mapping) and e.get("key")}
+            cur_mod_k = kc_map.get(self._sc_mod_bar, "")
+            nb.button("btn_sc_mod_bar_dec", "<", accent=C.from_hex(0x334155), rect=(mod_x, iy + 3.0, 20.0, 28.0))
+            sc.text(
+                mod_x + 23.0, iy + 10.0, f"B{self._sc_mod_bar}",
+                font_size=10.0, mono=True, bold=bool(cur_mod_k),
+                color=C.from_hex(0xC084FC if cur_mod_k else 0x94A3B8),
+            )
+            nb.button("btn_sc_mod_bar_inc", ">", accent=C.from_hex(0x334155), rect=(mod_x + 50.0, iy + 3.0, 20.0, 28.0))
+            mod_opts = [("", "Mod…")] + [(k, lbl) for k, lbl in SCORE_KEY_OPTIONS if k]
+            if cur_mod_k and not any(k == cur_mod_k for k, _ in mod_opts):
+                mod_opts.insert(1, (cur_mod_k, cur_mod_k[:8]))
+            nb.dropdown("sc_mod_key_sel", "", mod_opts, value=cur_mod_k, rect=(mod_x + 74.0, iy + 3.0, 86.0, 28.0))
 
         # Zoom controls on right edge of Inspector bar
         sc.text(cx + cw - 118.0, iy + 10.0, f"{self.sc_px_per_beat:.0f}px", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
@@ -239,6 +295,23 @@ class GessoPhraseScoreMixin:
         total_beats = self._score_total_beats(score)
         bpb = beats_per_bar(sc_ts)
         total_bars = max(1, int(math.ceil(total_beats / max(0.25, bpb))))
+        if self.score_view_mode == "roll":
+            self._render_score_piano_roll_body(
+                ctx,
+                score,
+                staves,
+                sel_st,
+                cx=cx,
+                cw=cw,
+                sy=sy,
+                sh=sh,
+                eff_key=eff_key,
+                sc_ts=sc_ts,
+                total_beats=total_beats,
+                bpb=bpb,
+                total_bars=total_bars,
+            )
+            return
         line_gap = 8.5
 
         # Pre-engrave every staff so we know shared header width & total vertical height
@@ -263,6 +336,7 @@ class GessoPhraseScoreMixin:
                 voice_payload=(vnode.payload if vnode else None),
                 syllables=syls,
                 rhythm_grid=(pnode.metadata.get("rhythm_grid") if pnode is not None else None),
+                key_changes=score.payload.get("key_changes"),
             )
             shared_header_w = max(shared_header_w, compute_staff_header_width(eng, line_gap))
             has_lyr = bool(syls)
@@ -513,6 +587,7 @@ class GessoPhraseScoreMixin:
             voice_payload=(voice.payload if voice else None),
             syllables=syls,
             rhythm_grid=(phrase.metadata.get("rhythm_grid") if phrase is not None else None),
+            key_changes=(phrase.payload.get("key_changes") if phrase is not None else None),
         )
         self._phrase_score_engraved = eng
 
@@ -783,6 +858,10 @@ class GessoPhraseScoreMixin:
         core_beats = self._pr_core_beats()
         tail_beats = self._phrase_tail_beats(phrase)
         ruler_end_b = (core_beats - 1e-4) if tail_beats > 1e-6 else (total_beats + 0.01)
+        pr_kcs = list(phrase.payload.get("key_changes") or []) if phrase is not None else []
+        pr_kc_by_bar = {int(e["bar"]): str(e["key"]) for e in pr_kcs if isinstance(e, Mapping) and e.get("key")}
+        pr_total_bars = max(1, int(math.ceil(core_beats / max(0.25, bpb))))
+        pr_key_regions = compute_key_change_regions(pr_total_bars, self._get_key(), pr_kcs)
         self._draw_pr_tail_ruler(
             sc, C, phrase, grid_x=grid_x, ruler_y=ruler_y, px=px, pw=pw,
         )
@@ -794,10 +873,25 @@ class GessoPhraseScoreMixin:
             bx_bar = grid_x + (b_start - self.pr_left_beat) * self.pr_px_per_beat
             if bx_bar > px + pw:
                 break
+            kc_k = pr_kc_by_bar.get(bar_idx + 1)
             if bx_bar >= grid_x - 2.0:
-                sc.rounded_rect(bx_bar, ruler_y, 1.5, PR_RULER_H, fill=C.from_hex(0x475569))
-                b_lbl = f"B1 {ts}" if bar_idx == 0 else f"B{bar_idx + 1}"
-                sc.text(bx_bar + 3.0, ruler_y + 4.0, b_lbl, font_size=8.5, mono=True, color=C.from_hex(0x94A3B8))
+                sc.rounded_rect(bx_bar, ruler_y, 1.5, PR_RULER_H, fill=C.from_hex(0xC084FC if kc_k else 0x475569))
+                if kc_k:
+                    short_k = kc_k.replace(" major", " maj").replace(" minor", " min")
+                    b_lbl = f"B{bar_idx + 1} · {short_k}"
+                    pill_w = min(max(44.0, len(b_lbl) * 5.5 + 8.0), max(36.0, bpb * self.pr_px_per_beat - 4.0))
+                    sc.rounded_rect(
+                        bx_bar + 2.0, ruler_y + 2.0, pill_w, PR_RULER_H - 4.0, corner_radius=3.0,
+                        fill=C(168, 85, 247, 78), border_width=0.9, border_color=C.from_hex(0xC084FC),
+                    )
+                    sc.text(
+                        bx_bar + 5.0, ruler_y + 3.5,
+                        self._trunc(b_lbl, pill_w - 6.0, 8.5, mono=True),
+                        font_size=8.5, mono=True, bold=True, color=C.from_hex(0xF3E8FF),
+                    )
+                else:
+                    b_lbl = f"B1 {ts}" if bar_idx == 0 else f"B{bar_idx + 1}"
+                    sc.text(bx_bar + 3.0, ruler_y + 4.0, b_lbl, font_size=8.5, mono=True, color=C.from_hex(0x94A3B8))
             b_i = 1.0
             while b_i < bpb - 1e-4:
                 bx_b = grid_x + (b_start + b_i - self.pr_left_beat) * self.pr_px_per_beat
@@ -834,6 +928,21 @@ class GessoPhraseScoreMixin:
                             sc.rounded_rect(dx - 2.0, ruler_y + 2.0, 4.0, PR_RULER_H - 4.0, corner_radius=1.5, fill=C.from_hex(0xFBBF24))
         sc.pop_clip()
         sc.hit_region("pr_grid_ruler", grid_x, ruler_y, grid_w, PR_RULER_H, capture_drag=True, cursor="ew-resize")
+
+        # Precompute horizontal per-bar key regions for Piano Roll scale shading (`SPEC-060`)
+        pr_key_segs: list[tuple[float, float, set[int]]] = []
+        if pr_kcs:
+            for r_b0, r_b1, r_ki in pr_key_regions:
+                sx0 = max(grid_x, grid_x + (r_b0 * bpb - self.pr_left_beat) * self.pr_px_per_beat)
+                sx1 = min(grid_x + grid_w, grid_x + (r_b1 * bpb - self.pr_left_beat) * self.pr_px_per_beat)
+                if sx1 > sx0 + 0.5:
+                    pr_key_segs.append((sx0, sx1, parse_scale_pcs(r_ki.key)))
+            if pr_key_segs and pr_key_segs[0][0] > grid_x + 0.5:
+                pr_key_segs.insert(0, (grid_x, pr_key_segs[0][0], parse_scale_pcs(pr_key_regions[0][2].key)))
+            if pr_key_segs and pr_key_segs[-1][1] < grid_x + grid_w - 0.5:
+                pr_key_segs.append((pr_key_segs[-1][1], grid_x + grid_w, parse_scale_pcs(pr_key_regions[-1][2].key)))
+        if not pr_key_segs:
+            pr_key_segs = [(grid_x, grid_x + grid_w, in_scale)]
 
         sc.push_clip(px + 1, grid_y0, pw - 2, grid_h)
         for r in range(VISIBLE_PITCH_ROWS):
@@ -894,20 +1003,19 @@ class GessoPhraseScoreMixin:
                     color=C.from_hex(key_txt_col),
                 )
             if is_oor:
-                row_col = C.from_hex(0x160A10 if is_black else 0x1D0D15)
+                sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=C.from_hex(0x160A10 if is_black else 0x1D0D15))
             elif mask_node is not None:
-                row_col = C.from_hex(0x060A14 if is_black else 0x080D1A)
+                sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=C.from_hex(0x060A14 if is_black else 0x080D1A))
             elif drum_lbl:
-                row_col = C.from_hex(0x18132B)
-            elif is_ext:
-                row_col = C.from_hex(0x17141F if in_key else 0x110F18)
+                sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=C.from_hex(0x18132B))
             else:
-                row_col = (
-                    C.from_hex(0x132036)
-                    if in_key and not is_black
-                    else (C.from_hex(0x0E1728) if in_key else C.from_hex(0x090F1C))
-                )
-            sc.rounded_rect(grid_x, ry, grid_w, row_h - 1, fill=row_col)
+                for sx0, sx1, seg_pcs in pr_key_segs:
+                    seg_in_k = pc in seg_pcs
+                    if is_ext:
+                        rc = C.from_hex(0x17141F if seg_in_k else 0x110F18)
+                    else:
+                        rc = C.from_hex(0x132036 if (seg_in_k and not is_black) else (0x0E1728 if seg_in_k else 0x090F1C))
+                    sc.rounded_rect(sx0, ry, max(1.0, sx1 - sx0), row_h - 1, fill=rc)
 
         # Non-blocking register boundary hairlines (physical floor/ceiling in rose, comfort ceiling in amber)
         if inst_spec is not None and not drum_map:
@@ -1020,6 +1128,11 @@ class GessoPhraseScoreMixin:
                 bar_idx += 1
 
         # Front & Back Tail zones + Bar-1 / Core-End anchor lines (`SPEC-052`)
+        for kc_bar in pr_kc_by_bar:
+            if kc_bar > 1:
+                kx_b = grid_x + ((kc_bar - 1) * bpb - self.pr_left_beat) * self.pr_px_per_beat
+                if grid_x <= kx_b <= px + pw:
+                    sc.rounded_rect(kx_b - 0.5, grid_y0, 2.2, grid_h, fill=C.from_hex(0xC084FC))
         self._draw_pr_tail_grid(
             sc, C, phrase, grid_x=grid_x, grid_y0=grid_y0, grid_h=grid_h, px=px, pw=pw,
         )
@@ -1174,7 +1287,7 @@ class GessoPhraseScoreMixin:
                         )
         # Live MIDI recording preview notes (`SPEC-049` / `BUG-061`)
         if self._midi_session is not None and phrase is not None and self._midi_session.phrase_id == phrase.id:
-            cur_mb = self._current_midi_beat()
+            _in_ci, _clk, cur_mb = self._midi_rec_turnaround_state()
             for mn in self._midi_session.preview_notes(cur_mb):
                 mp = int(mn["pitch"])
                 mrow = self.pr_top_pitch - mp

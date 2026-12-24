@@ -340,3 +340,89 @@ def test_pos05_command_bus_and_gesso_cartridge_browser_synth_fx_and_2d_map(tmp_p
         assert app.show_cartridge_browser is False
 
     app.close()
+
+
+def test_cartridge_browser_live_midi_play_button_auto_connect_and_audition(tmp_path: Path) -> None:
+    """Clicking `▦ MIDI` in the Synth Browser auto-connects the real MIDI port (skipping Midi Through),
+    routes live MIDI notes directly to whichever synth is selected, and renders clean audio + UI.
+    """
+    from engine.midi_input import LiveMidiController, MidiEvent, MidiPortInfo, MockMidiBackend
+    from ui.gesso_app import GessoStudioApp
+
+    app = GessoStudioApp(tmp_path / "proj_cb_midi", enable_audio=True, start_audio_device=False)
+    app.controller._cartridge_library_store = CartridgeLibraryStore(tmp_path / "library.json")
+    # Install deterministic MockMidiBackend with ALSA-style `Midi Through` first + real hardware second
+    mock_backend = MockMidiBackend(
+        ports=[
+            MidiPortInfo(port_id="14:0", client_id=14, port_num=0, name="Midi Through: Midi Through Port-0"),
+            MidiPortInfo(port_id="20:0", client_id=20, port_num=0, name="AKAI MPK mini 3"),
+        ]
+    )
+    app.midi.close()
+    app.midi = LiveMidiController(backend=mock_backend, on_event=app._on_midi_event)
+
+    r_v = app.run_command('voice.create "Lead" role=instrument engine=wasm_synth model=gestate_rhodes_v1', toast=False)
+    assert r_v.ok
+    vid = r_v.data["node"]["id"]
+    app.run_command(f"view.focus {vid} open_editor=true", toast=False)
+
+    gesso = app.gesso
+    with gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+        app.open_cartridge_browser("synth")
+        msgs = app.notebook.build_update_messages()
+        ui.apply(msgs)
+        wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+        assert "btn_cb_midi_play" in wmap
+        assert int(wmap["btn_cb_midi_play"].get("layer", 0)) == 10
+        assert app._cb_midi_play is False
+        assert app.midi.connected_port is None
+
+        # Select Acid 303 in the browser (different from active Revolver voice Rhodes!)
+        app._cb_selected_id = "gestate_acid_303_v1"
+        ui.apply(app.notebook.build_update_messages())
+
+        # Real screen-coordinate click on `▦ MIDI` button!
+        r_midi = wmap["btn_cb_midi_play"]["rect"]
+        ui.click(r_midi[0] + r_midi[2] * 0.5, r_midi[1] + r_midi[3] * 0.5)
+        ui.apply(app.notebook.build_update_messages())
+
+        assert app._cb_midi_play is True
+        assert app.midi.connected_port is not None
+        # Auto-connect MUST prefer real controller over `Midi Through`!
+        assert app.midi.connected_port.name == "AKAI MPK mini 3"
+
+        # Inject a MIDI note-on (C4 = 60) -> plays Acid 303 synchronously even if cold!
+        app.midi.inject_event(MidiEvent(kind="note_on", pitch=60, velocity=110, channel=0))
+        buf_acid = app.audio.fill(4096)
+        peak_acid = float(np.max(np.abs(buf_acid)))
+        assert peak_acid > 0.01, f"Expected audible WASM MIDI preview for Acid 303, got peak={peak_acid}"
+        assert "C4 (60)" in app._cb_last_midi_note
+        app.midi.inject_event(MidiEvent(kind="note_off", pitch=60, velocity=0, channel=0))
+        app.audio.fill(4096)  # let release fade cleanly
+
+        # Render screenshot with `▦ MIDI ON` active + live note readout for visual inspection!
+        ui.apply(app.notebook.build_update_messages())
+        Path("/tmp/cb_midi_play_on.png").write_bytes(ui.render_png())
+
+        # Switch selection in the browser to Monolith Bell & hit low C2 (36) -> immediately plays Monolith Bell!
+        app._cb_selected_id = "gestate_monolith_bell_v1"
+        app._cb_prewarm_selected_for_midi(prioritize=True)
+        app.midi.inject_event(MidiEvent(kind="note_on", pitch=36, velocity=115, channel=0))
+        buf_bell = app.audio.fill(4096)
+        peak_bell = float(np.max(np.abs(buf_bell)))
+        assert peak_bell > 0.01, f"Expected audible WASM MIDI preview for Monolith Bell, got peak={peak_bell}"
+        assert "C2 (36)" in app._cb_last_midi_note
+        app.midi.inject_event(MidiEvent(kind="note_off", pitch=36, velocity=0, channel=0))
+
+        # Closing browser via Escape immediately stops browser MIDI override (returns to Revolver voice)
+        assert app._handle_cartridge_browser_key("Escape", {}, app.notebook.ctx) is True
+        assert app.show_cartridge_browser is False
+        assert app._cb_midi_voice_payload() is None
+
+        # Re-open FX browser -> `btn_cb_midi_play` is synth-only so does not clutter FX header
+        app.open_cartridge_browser("fx")
+        msgs_fx = app.notebook.build_update_messages()
+        wmap_fx = {w["id"]: w for w in msgs_fx[-1]["doc"]["widgets"]}
+        assert "btn_cb_midi_play" not in wmap_fx
+
+    app.close()

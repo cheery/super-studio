@@ -444,6 +444,46 @@ class GessoEditorHandlersMixin:
         def _on_sc_dot(_ctx: Any) -> None:
             self.score_note_dotted = not self.score_note_dotted
 
+        @nb.on_change("score_view_tabs")
+        def _on_score_view_tabs(ctx: Any) -> None:
+            mode = str(ctx.value("score_view_tabs")).strip().lower()
+            if mode in ("sheet", "roll") and mode != self.score_view_mode:
+                self.run_command(format_command("view.score_mode", mode), ctx=ctx, toast=False)
+
+        @nb.on_change("score_snap_sel")
+        def _on_score_snap_sel(ctx: Any) -> None:
+            try:
+                val = float(ctx.value("score_snap_sel"))
+                self.run_command(format_command("view.snap", val), ctx=ctx, toast=False)
+            except (TypeError, ValueError):
+                pass
+
+        @nb.on_click("btn_sc_ghosts")
+        def _on_btn_sc_ghosts(ctx: Any) -> None:
+            self.run_command(format_command("view.score_mode", self.score_view_mode, ghosts="toggle"), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_sc_mod_bar_dec")
+        def _on_sc_mod_bar_dec(_ctx: Any) -> None:
+            self._sc_mod_bar = max(1, int(getattr(self, "_sc_mod_bar", 1)) - 1)
+
+        @nb.on_click("btn_sc_mod_bar_inc")
+        def _on_sc_mod_bar_inc(_ctx: Any) -> None:
+            sc_node = self._active_score()
+            max_b = max(1, int(round(float(Decimal(str(sc_node.payload.get("length_bars", 4))))))) if sc_node else 64
+            self._sc_mod_bar = min(max_b, int(getattr(self, "_sc_mod_bar", 1)) + 1)
+
+        @nb.on_change("sc_mod_key_sel")
+        def _on_sc_mod_key_sel(ctx: Any) -> None:
+            sc_node = self._active_score()
+            if sc_node is None or not sc_node.is_editable:
+                return
+            bar_n = max(1, int(getattr(self, "_sc_mod_bar", 1)))
+            k_val = str(ctx.value("sc_mod_key_sel") or "").strip()
+            if k_val:
+                self.run_command(format_command("score.set_key_change", sc_node.id, bar=bar_n, key=k_val), ctx=ctx)
+            else:
+                self.run_command(format_command("score.set_key_change", sc_node.id, bar=bar_n, clear=True), ctx=ctx, toast=False)
+
         @nb.on_click("btn_sc_zoom_out")
         def _on_sc_zoom_out(_ctx: Any) -> None:
             self.sc_px_per_beat = max(SC_ZOOM_MIN, round(self.sc_px_per_beat * 0.85, 1))

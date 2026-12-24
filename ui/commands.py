@@ -206,6 +206,21 @@ class CommandBus(CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, C
             is_on = bool(self._call_hook("view_zen", act))
             return f"Zen Focus {'ON' if is_on else 'OFF'}", {"zen_mode": is_on}, False, format_command("view.zen", "on" if is_on else "off")
 
+        if v == "view.score_mode":
+            act = str(args[0]).strip().lower() if args else "toggle"
+            if act not in ("sheet", "roll", "toggle"):
+                raise ValueError(f"Usage: view.score_mode [sheet|roll|toggle] [ghosts=on|off|toggle], got `{act}`")
+            ghosts_kw = kw.get("ghosts")
+            if ghosts_kw is not None and str(ghosts_kw).strip().lower() not in ("on", "off", "toggle", "true", "false", "1", "0"):
+                raise ValueError(f"Invalid ghosts value `{ghosts_kw}`; expected on|off|toggle")
+            st = self._call_hook("view_score_mode", act, ghosts_kw)
+            if not isinstance(st, dict):
+                st = {"score_view_mode": act if act != "toggle" else "roll", "ghosts": True}
+            m_out = str(st.get("score_view_mode", "sheet"))
+            g_out = bool(st.get("ghosts", True))
+            canon = format_command("view.score_mode", m_out, ghosts=("on" if g_out else "off") if ghosts_kw is not None else None)
+            return f"Score view: {m_out} (ghosts {'ON' if g_out else 'OFF'})", st, False, canon
+
         if v == "view.pin_track":
             raw_t = str(args[0]).strip() if args else "auto"
             if raw_t.lower() in ("auto", "off", "none", "clear"):

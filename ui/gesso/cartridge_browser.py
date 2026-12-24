@@ -47,6 +47,10 @@ class GessoCartridgeBrowserMixin:
         self._cb_visible_ids: list[str] = []
         self._cb_map_dots: list[tuple[str, float, float, float]] = []
         self._cb_audition_cache: dict[tuple[Any, ...], np.ndarray] = {}
+        self._cb_midi_play: bool = False
+        self._cb_last_midi_note: str = ""
+        self._cb_last_prewarm_sig: tuple[Any, ...] | None = None
+        self._cb_last_warm_pair: tuple[int, int] = (0, 0)
         self._cb_status: str = ""
 
     def _cb_store(self) -> CartridgeLibraryStore:
@@ -115,8 +119,80 @@ class GessoCartridgeBrowserMixin:
         self.show_song_info = False
         self.show_help = False
         self.show_cartridge_browser = True
+        self._cb_last_midi_note = ""
+        self._cb_last_prewarm_sig = None
+        if self._cb_kind == "synth" and self._cb_midi_play:
+            self._cb_prewarm_selected_for_midi(prioritize=True)
         if ctx is not None:
             self._render_studio(ctx)
+
+    def _cb_close_browser(self) -> None:
+        self.show_cartridge_browser = False
+        self._cb_last_midi_note = ""
+        self._cb_last_prewarm_sig = None
+        if self._cb_midi_play and self.audio is not None:
+            self.audio.audition_sample_off(-1)
+
+    def _cb_midi_voice_payload(self) -> dict[str, Any] | None:
+        """Return a synthetic WASM voice payload for the currently selected synth when MIDI audition is active."""
+        if not (self.show_cartridge_browser and self._cb_midi_play and self._cb_kind == "synth"):
+            return None
+        vis = self._cb_filtered_entries()
+        ent = self._cb_selected_entry(vis)
+        if ent is None:
+            return None
+        return {
+            "engine_id": "wasm_synth",
+            "model_ref": str(ent.cartridge_dir),
+            "default_params": {},
+            "_cb_entry_id": ent.id,
+            "_cb_entry_name": ent.name,
+        }
+
+    def _cb_prewarm_selected_for_midi(self, *, prioritize: bool = False) -> None:
+        payload = self._cb_midi_voice_payload()
+        if payload is None:
+            return
+        fx_spec = self._build_preview_fx_spec(include_pan_in_sig=True)
+        fx_sig = fx_spec["sig"] if fx_spec is not None else ()
+        sig = (payload["_cb_entry_id"], payload["model_ref"], fx_sig)
+        if not prioritize and sig == self._cb_last_prewarm_sig:
+            return
+        self._cb_last_prewarm_sig = sig
+        self._wasm_audition.prewarm_voice(payload, fx_spec=fx_spec, prioritize=prioritize)
+
+    def _cb_toggle_midi_play(self, *, enabled: bool | None = None, ctx: Any | None = None) -> bool:
+        """Toggle live MIDI keyboard auditioning for the Cartridge Browser (`btn_cb_midi_play`)."""
+        if self._cb_kind != "synth":
+            return False
+        new_val = (not self._cb_midi_play) if enabled is None else bool(enabled)
+        self._cb_midi_play = new_val
+        self._cb_last_midi_note = ""
+        self._cb_last_prewarm_sig = None
+        if new_val:
+            if self.midi.connected_port is None:
+                self._midi_ports_cache = self.midi.list_ports()
+                if self._midi_ports_cache:
+                    try:
+                        self.midi.connect("auto")
+                    except Exception:
+                        pass
+            self._cb_prewarm_selected_for_midi(prioritize=True)
+            vis = self._cb_filtered_entries()
+            sel = self._cb_selected_entry(vis)
+            sel_nm = sel.name if sel is not None else "synth"
+            conn = self.midi.connected_port
+            if conn is not None:
+                self._cb_status = f"▦ MIDI ON ({conn.name}) — play keys to test {sel_nm}"
+            else:
+                self._cb_status = "▦ MIDI ON — no MIDI controller detected (plug in USB MIDI & click ▦ MIDI)"
+        else:
+            if self.audio is not None:
+                self.audio.audition_sample_off(-1)
+            self._cb_status = "▦ MIDI audition off"
+        if ctx is not None:
+            self._render_studio(ctx)
+        return new_val
 
     def _cb_apply_entry(self, entry: CartridgeIndexEntry, *, ctx: Any | None = None) -> bool:
         store = self._cb_store()
@@ -138,7 +214,8 @@ class GessoCartridgeBrowserMixin:
             if res.ok:
                 store.record_recent(entry.id, "synth")
                 self._wasm_cart_cache = None
-                self.show_cartridge_browser = False
+                self._cb_close_browser()
+                self._maybe_prewarm_midi_voice()
                 return True
             self._cb_status = res.error or "Failed to apply synth cartridge"
             return False
@@ -173,7 +250,7 @@ class GessoCartridgeBrowserMixin:
         if res.ok:
             store.record_recent(entry.id, "fx")
             self._wasm_fx_cart_cache = None
-            self.show_cartridge_browser = False
+            self._cb_close_browser()
             return True
         self._cb_status = res.error or "Failed to apply FX cartridge"
         return False
@@ -332,6 +409,8 @@ class GessoCartridgeBrowserMixin:
             self._cb_scroll = nxt_idx
         elif nxt_idx >= self._cb_scroll + _CB_VISIBLE_ROWS:
             self._cb_scroll = max(0, nxt_idx - _CB_VISIBLE_ROWS + 1)
+        if self._cb_midi_play and self._cb_kind == "synth":
+            self._cb_prewarm_selected_for_midi(prioritize=True)
         if ctx is not None:
             self._render_studio(ctx)
 
@@ -340,7 +419,7 @@ class GessoCartridgeBrowserMixin:
         if not self.show_cartridge_browser:
             return False
         if key == "Escape":
-            self.show_cartridge_browser = False
+            self._cb_close_browser()
             self._render_studio(ctx)
             return True
         if key in ("ArrowDown", "Down"):
@@ -367,7 +446,7 @@ class GessoCartridgeBrowserMixin:
 
     def _handle_cartridge_browser_pointer(self, rid: str, sx: float, sy: float, clicks: int, ctx: Any) -> bool:
         if rid == "cb_backdrop":
-            self.show_cartridge_browser = False
+            self._cb_close_browser()
             return True
         if rid == "cb_body":
             return True
@@ -379,6 +458,8 @@ class GessoCartridgeBrowserMixin:
                 ent = next((e for e in vis if e.id == cid), None)
                 if ent is not None:
                     self._cb_apply_entry(ent, ctx=ctx)
+            elif self._cb_midi_play and self._cb_kind == "synth":
+                self._cb_prewarm_selected_for_midi(prioritize=True)
             self._render_studio(ctx)
             return True
         if rid.startswith("cb_fav:"):
@@ -418,6 +499,8 @@ class GessoCartridgeBrowserMixin:
                     if clicks >= 2:
                         self._cb_apply_entry(ent, ctx=ctx)
                     else:
+                        if self._cb_midi_play and self._cb_kind == "synth":
+                            self._cb_prewarm_selected_for_midi(prioritize=True)
                         self._cb_audition_entry(ent, ctx=ctx)
                 self._render_studio(ctx)
             return True
@@ -439,11 +522,13 @@ class GessoCartridgeBrowserMixin:
         mx = (vw - mw) * 0.5
         my = (vh - mh) * 0.5
 
+        midi_live = self._cb_kind == "synth" and self._cb_midi_play
+        border_hex = 0xA855F7 if self._cb_kind == "fx" else (0x10B981 if midi_live else 0x38BDF8)
         ov.rounded_rect(
             mx, my, mw, mh, corner_radius=12,
             fill=C(11, 18, 34, 253),
-            border_width=1.6,
-            border_color=C.from_hex(0xA855F7 if self._cb_kind == "fx" else 0x38BDF8),
+            border_width=1.8 if midi_live else 1.6,
+            border_color=C.from_hex(border_hex),
         )
         # IMPORTANT (`BUG-064`): ALL modal hit regions & widgets MUST share `layer=10`!
         # Rust Gesso's `active_modal_layer()` takes max(widgets.layer, hit_regions.layer), so any
@@ -459,34 +544,49 @@ class GessoCartridgeBrowserMixin:
         # Header row
         kind_lbl = "WASM FX" if self._cb_kind == "fx" else "WASM Synths"
         title_col = 0xC084FC if self._cb_kind == "fx" else 0x38BDF8
+        title_max_w = max(160.0, mw - (412.0 if self._cb_kind == "synth" else 232.0))
         ov.text(
             mx + 16.0, my + 14.0,
-            f"◈ Cartridge Browser · {kind_lbl} ({len(visible)}/{len(all_entries)})",
+            self._trunc(f"◈ Cartridge Browser · {kind_lbl} ({len(visible)}/{len(all_entries)})", title_max_w, 14.0),
             font_size=14.0, bold=True, color=C.from_hex(title_col),
         )
+        if self._cb_kind == "synth":
+            conn = self.midi.connected_port
+            midi_lbl = "▦ MIDI ON" if self._cb_midi_play else "▦ MIDI"
+            midi_col = (
+                (0x10B981 if conn is not None else 0xD97706)
+                if self._cb_midi_play
+                else 0x334155
+            )
+            nb.button(
+                "btn_cb_midi_play",
+                midi_lbl,
+                accent=C.from_hex(midi_col),
+                rect=(mx + mw - 384.0, my + 10.0, 96.0, 26.0),
+                layer=10,
+            )
+            src_lbl = "♪ Phrase" if self._cb_audition_source == "phrase" else "♪ Test"
+            nb.button(
+                "btn_cb_aud_src",
+                src_lbl,
+                accent=C.from_hex(0x0F766E if self._cb_audition_source == "phrase" else 0x334155),
+                rect=(mx + mw - 282.0, my + 10.0, 74.0, 26.0),
+                layer=10,
+            )
         nb.button(
             "btn_cb_view_list",
             "≡ List",
             accent=C.from_hex(0x0284C7 if self._cb_view_mode == "list" else 0x334155),
-            rect=(mx + mw - 238.0, my + 10.0, 66.0, 26.0),
+            rect=(mx + mw - 202.0, my + 10.0, 66.0, 26.0),
             layer=10,
         )
         nb.button(
             "btn_cb_view_map",
             "◌ 2D Map",
             accent=C.from_hex(0x7C3AED if self._cb_view_mode == "map" else 0x334155),
-            rect=(mx + mw - 166.0, my + 10.0, 82.0, 26.0),
+            rect=(mx + mw - 130.0, my + 10.0, 82.0, 26.0),
             layer=10,
         )
-        if self._cb_kind == "synth":
-            src_lbl = "♪ Phrase" if self._cb_audition_source == "phrase" else "♪ Test"
-            nb.button(
-                "btn_cb_aud_src",
-                src_lbl,
-                accent=C.from_hex(0x0F766E if self._cb_audition_source == "phrase" else 0x334155),
-                rect=(mx + mw - 318.0, my + 10.0, 74.0, 26.0),
-                layer=10,
-            )
         nb.button("btn_cb_close", "✕", accent=C.from_hex(0x475569), rect=(mx + mw - 42.0, my + 10.0, 28.0, 26.0), layer=10)
 
         # Search input + Origin selector
@@ -582,8 +682,28 @@ class GessoCartridgeBrowserMixin:
             nb.button("btn_cb_similar", "≈ Similar", accent=C.from_hex(0x4F46E5), rect=(bx + 74.0, fy + 10.0, 78.0, 26.0), layer=10)
             nb.button("btn_cb_index_fp", "⚙ Index", accent=C.from_hex(0x334155), rect=(bx + 158.0, fy + 10.0, 64.0, 26.0), layer=10)
             nb.button("btn_cb_apply", "✓ Use", accent=C.from_hex(0x16A34A), rect=(bx + 228.0, fy + 10.0, 68.0, 26.0), layer=10)
-            hint = self._cb_status or "↑/↓ select · Enter use · Ctrl+Space play · Double-click row"
-            ov.text(bx, fy + 45.0, self._trunc(hint, 296.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0x7DD3FC))
+            hint_col = 0x7DD3FC
+            if midi_live:
+                conn = self.midi.connected_port
+                pv_spec = self._build_preview_fx_spec(include_pan_in_sig=True)
+                _, w_c, w_t = self._wasm_audition.status_for_voice(
+                    {"engine_id": "wasm_synth", "model_ref": str(sel.cartridge_dir), "default_params": {}},
+                    fx_spec=pv_spec,
+                )
+                self._cb_last_warm_pair = (w_c, w_t)
+                rdy_s = "ready" if (w_t > 0 and w_c >= w_t) else f"warming {w_c}/{w_t}"
+                if self._cb_last_midi_note:
+                    hint = f"▦ MIDI {self._cb_last_midi_note} · {rdy_s}"
+                    hint_col = 0x34D399
+                elif conn is not None:
+                    hint = f"▦ MIDI: {conn.name} · {rdy_s}"
+                    hint_col = 0x34D399 if (w_t > 0 and w_c >= w_t) else 0x38BDF8
+                else:
+                    hint = f"▦ MIDI ON · no port · {rdy_s}"
+                    hint_col = 0xFBBF24
+            else:
+                hint = self._cb_status or "↑/↓ select · Enter use · Ctrl+Space play · Double-click row"
+            ov.text(bx, fy + 45.0, self._trunc(hint, 296.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(hint_col))
         else:
             ov.text(mx + 26.0, fy + 26.0, "No cartridges match the current filters.", font_size=11.0, color=C.from_hex(0x94A3B8))
 
@@ -750,7 +870,11 @@ class GessoCartridgeBrowserMixin:
 
         @nb.on_click("btn_cb_close")
         def _on_cb_close(ctx: Any) -> None:
-            self.show_cartridge_browser = False
+            self._cb_close_browser()
+
+        @nb.on_click("btn_cb_midi_play")
+        def _on_cb_midi_play(ctx: Any) -> None:
+            self._cb_toggle_midi_play(ctx=ctx)
 
         @nb.on_click("btn_cb_view_list")
         def _on_cb_list(ctx: Any) -> None:

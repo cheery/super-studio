@@ -990,7 +990,7 @@ class CmdPhraseVoiceScoreMixin:
                 clef = str(kw.get("clef", "auto")).strip().lower()
                 if clef not in VALID_CLEFS:
                     raise ValueError(f"Invalid clef `{clef}` (expected one of {', '.join(VALID_CLEFS)})")
-                st_lbl = str(kw.get("label", "")).strip() or (g.get(vid).name if vid else pnode.name) or "Staff 1"
+                st_lbl = str(kw.get("label", "")).strip()
                 staves.append(
                     {
                         "staff_id": "staff_1",
@@ -1055,9 +1055,8 @@ class CmdPhraseVoiceScoreMixin:
             while f"staff_{n_idx}" in used_ids:
                 n_idx += 1
             staff_id = kw.get("staff_id") or f"staff_{n_idx}"
-            lbl = str(kw.get("label", "")).strip() or (
-                (g.get(vid).name or g.get(vid).label) if vid else (pnode.name or pnode.label or f"Staff {n_idx}")
-            )
+            lbl = str(kw.get("label", "")).strip()
+            disp_lbl = lbl or ((g.get(vid).name or g.get(vid).label) if vid else (pnode.name or pnode.label or f"Staff {n_idx}"))
             staves.append(
                 {
                     "staff_id": staff_id,
@@ -1078,10 +1077,10 @@ class CmdPhraseVoiceScoreMixin:
             c.update_node(sid, {"payload": payload})
             self._call_hook("on_graph_changed")
             canon = format_command(
-                "score.add_staff", sid, phrase=pid, voice=(vid or None), clef=clef, label=lbl,
+                "score.add_staff", sid, phrase=pid, voice=(vid or None), clef=clef, label=(lbl or None),
                 channel=(kw.get("channel") or None),
             )
-            return f"Added staff `{lbl}` ({staff_id})", {"score_id": sid, "staff_id": staff_id}, True, canon
+            return f"Added staff `{disp_lbl}` ({staff_id})", {"score_id": sid, "staff_id": staff_id}, True, canon
 
         if v == "score.update_staff":
             if len(args) < 2:
@@ -1096,6 +1095,24 @@ class CmdPhraseVoiceScoreMixin:
             target = next((s for s in staves if str(s.get("staff_id")) == staff_id), None)
             if target is None:
                 raise LookupError(f"Staff `{staff_id}` not found on score `{sid}`")
+            old_pid = str(target.get("phrase_id") or "")
+            old_vid = str(target.get("voice_id") or "")
+            old_lbl = str(target.get("label") or "").strip()
+            auto_label_pool: set[str] = {""}
+            for cand_id in (old_pid, old_vid):
+                if cand_id and cand_id in g:
+                    cn = g.get(cand_id)
+                    for nm in (cn.name, cn.label, str((cn.payload or {}).get("name") or "")):
+                        if nm and nm.strip():
+                            auto_label_pool.add(nm.strip())
+            for vn_all in g.nodes(kind="voice"):
+                for nm in (vn_all.name, vn_all.label, str((vn_all.payload or {}).get("name") or "")):
+                    if nm and nm.strip():
+                        auto_label_pool.add(nm.strip())
+            for pn_all in g.nodes(kind="phrase"):
+                for nm in (pn_all.name, pn_all.label, str((pn_all.payload or {}).get("name") or "")):
+                    if nm and nm.strip():
+                        auto_label_pool.add(nm.strip())
             if "phrase" in kw:
                 pid = self._resolve_node_ref(kw["phrase"])
                 pnode = g.get(pid)
@@ -1121,7 +1138,12 @@ class CmdPhraseVoiceScoreMixin:
                     raise ValueError(f"Invalid clef `{cl}`")
                 target["clef"] = cl
             if "label" in kw:
-                target["label"] = str(kw["label"])
+                target["label"] = str(kw["label"]).strip()
+            elif ("voice" in kw or "phrase" in kw) and (
+                old_lbl in auto_label_pool or old_lbl.startswith("Staff ")
+            ):
+                # Clear stale auto-derived label so the staff dynamically tracks its Voice/Phrase name (`BUG-067`)
+                target["label"] = ""
             if "channel" in kw:
                 target["channel"] = str(kw["channel"]).strip()
             if "mute" in kw:
@@ -1230,6 +1252,54 @@ class CmdPhraseVoiceScoreMixin:
             canon = format_command("score.set_key", sid, raw_key)
             lbl_k = raw_key or "#project.key"
             return f"Set score key to {lbl_k}", {"score_id": sid, "key": raw_key}, True, canon
+
+        if v in ("score.set_key_change", "phrase.set_key_change"):
+            expected_kind = "score" if v == "score.set_key_change" else "phrase"
+            if len(args) < 1:
+                raise ValueError(f"Usage: {v} <{expected_kind}_id> bar=<1..N> [key=\"<Key>\" | clear=true | clear_all=true]")
+            nid = self._resolve_node_ref(args[0])
+            node = g.get(nid)
+            if node.kind != expected_kind:
+                raise TypeError(f"Expected `{expected_kind}` node, got `{node.kind}` ({nid})")
+            payload = node.payload_copy()
+            kcs = [dict(e) for e in (payload.get("key_changes") or ())]
+            clear_all = _as_bool(kw.get("clear_all"), False)
+            if clear_all:
+                payload.pop("key_changes", None)
+                c.update_node(nid, {"payload": payload})
+                self._call_hook("on_graph_changed")
+                canon = format_command(v, nid, clear_all=True)
+                return f"Cleared all key modulations on {nid}", {"node_id": nid, "key_changes": []}, True, canon
+            raw_bar = kw.get("bar") if "bar" in kw else (args[1] if len(args) > 1 else None)
+            if raw_bar is None:
+                raise ValueError(f"{v} requires `bar=<1..N>` (or `clear_all=true`)")
+            try:
+                bar_num = int(raw_bar)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid bar `{raw_bar}`; expected integer >= 1") from exc
+            if bar_num < 1:
+                raise ValueError(f"bar must be >= 1, got {bar_num}")
+            clear_one = _as_bool(kw.get("clear"), False)
+            raw_k = str(kw.get("key") if "key" in kw else (args[2] if len(args) > 2 else "")).strip()
+            if clear_one or not raw_k:
+                new_kcs = [e for e in kcs if int(e.get("bar", 0)) != bar_num]
+                if new_kcs:
+                    payload["key_changes"] = new_kcs
+                else:
+                    payload.pop("key_changes", None)
+                c.update_node(nid, {"payload": payload})
+                self._call_hook("on_graph_changed")
+                canon = format_command(v, nid, bar=bar_num, clear=True)
+                return f"Cleared key change at Bar {bar_num}", {"node_id": nid, "bar": bar_num, "key_changes": new_kcs}, True, canon
+            parse_key_signature(raw_k)
+            new_kcs = [e for e in kcs if int(e.get("bar", 0)) != bar_num]
+            new_kcs.append({"bar": bar_num, "key": raw_k})
+            new_kcs.sort(key=lambda e: int(e["bar"]))
+            payload["key_changes"] = new_kcs
+            c.update_node(nid, {"payload": payload})
+            self._call_hook("on_graph_changed")
+            canon = format_command(v, nid, bar=bar_num, key=raw_k)
+            return f"Modulation Bar {bar_num} → {raw_k}", {"node_id": nid, "bar": bar_num, "key": raw_k, "key_changes": new_kcs}, True, canon
 
         if v == "score.to_track":
             if len(args) < 1:

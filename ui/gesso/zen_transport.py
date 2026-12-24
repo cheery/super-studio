@@ -336,6 +336,260 @@ class GessoZenTransportMixin:
             if tr is not None:
                 self.run_command(format_command("track.resync", tr.id, **{"async": True}), ctx=ctx, toast=True)
 
+    # --- Live Playhead Auto-Scroll & Transport Overlay ---
+
+    def _follow_playhead_scroll(self, meters: Mapping[str, Any] | None = None) -> bool:
+        """Auto-scroll Piano Roll / Step / Track / Score smoothly after the playhead (80% -> 15% page turn).
+
+        During the MIDI Record 4-beat metronome count-in turnaround, proactively scrolls back to Bar 1
+        so the musician sees Beat 1 ready before the next sweep starts. Never fights active mouse drags.
+        Returns `True` when scroll state changed and a UI frame redraw should be pushed.
+        """
+        if not self.is_playing or self.view_mode != "editor":
+            return False
+        focal = self._focal_node()
+        if focal is None:
+            return False
+        m = dict(meters) if meters is not None else (self.audio.poll_meters() if self.audio else {})
+        pos_sec = float(m.get("position_sec", 0.0))
+        bpm = max(30.0, float(self._get_bpm()))
+        tm_live = getattr(self, "_live_track_tempo_map", None) if self.play_mode == "track" else None
+        beat = tm_live.sec_to_beat(pos_sec) if (tm_live is not None and not tm_live.is_constant) else (pos_sec * bpm / 60.0)
+
+        if focal.kind == "phrase" and self.play_mode in ("melody", "realization"):
+            in_ci, _clk, _phr_b = self._midi_rec_turnaround_state(beat)
+            if self.phrase_view_mode == "steps":
+                ts = self._phrase_time_sig(focal)
+                bpb = max(0.25, beats_per_bar(ts))
+                max_bars = max(1, int(math.ceil(float(focal.payload.get("length_bars", 4.0)))))
+                target_bar = 0 if in_ci else max(0, min(max_bars - 1, int(beat // bpb)))
+                if target_bar != self.step_bar_idx:
+                    self.step_bar_idx = target_bar
+                    return True
+                return False
+            if self.phrase_view_mode == "piano":
+                if self._pr_hscroll_drag or self._pr_drag is not None or self._pr_marquee is not None:
+                    return False
+                min_b = self._pr_min_beat()
+                max_b = self._pr_max_left_beat()
+                if max_b <= min_b + 1e-4:
+                    return False
+                vis_b = self._pr_visible_beats()
+                if vis_b <= 1.0:
+                    return False
+                old_l = self.pr_left_beat
+                if in_ci:
+                    self._set_pr_left_beat(min_b)
+                else:
+                    pr_beat = beat - (self._phrase_lead_beats(focal) if self.play_mode == "melody" else 0.0)
+                    if pr_beat > self.pr_left_beat + vis_b * 0.80 or pr_beat < self.pr_left_beat:
+                        self._set_pr_left_beat(pr_beat - vis_b * 0.15)
+                return abs(self.pr_left_beat - old_l) > 1e-3
+        elif focal.kind == "track" and self.play_mode == "track":
+            if self._tr_hscroll_drag or self._tr_drag is not None:
+                return False
+            vis_b = self._tr_visible_beats(focal)
+            max_l = max(0.0, self._tr_total_beats(focal) - vis_b)
+            if max_l <= 1e-4 or vis_b <= 1.0:
+                return False
+            old_l = self.tr_left_beat
+            if beat > self.tr_left_beat + vis_b * 0.80 or beat < self.tr_left_beat:
+                self._set_tr_left_beat(beat - vis_b * 0.15, focal)
+            return abs(self.tr_left_beat - old_l) > 1e-3
+        elif focal.kind == "score" and self.play_mode == "score":
+            vis_b = max(40.0, float(self._sc_shared_measure_w)) / max(10.0, float(self.sc_px_per_beat))
+            max_l = max(0.0, self._score_total_beats(focal) - vis_b) if hasattr(self, "_score_total_beats") else 0.0
+            if max_l <= 1e-4 or vis_b <= 1.0:
+                return False
+            old_l = self.sc_left_beat
+            if beat > self.sc_left_beat + vis_b * 0.80 or beat < self.sc_left_beat:
+                self._set_sc_left_beat(beat - vis_b * 0.15)
+            return abs(self.sc_left_beat - old_l) > 1e-3
+        return False
+
+    def _build_transport_overlay(self, meters: Mapping[str, Any] | None = None) -> Any:
+        ov = self.gesso.ScreenCanvas()
+        m = dict(meters) if meters is not None else (self.audio.poll_meters() if self.audio else {})
+        peak = max(0.0, min(1.0, float(m.get("master_peak", 0.0))))
+        aud_pair = m.get("audition_peak") or (0.0, 0.0)
+        aud_lv = max(float(aud_pair[0]), float(aud_pair[1])) if isinstance(aud_pair, (list, tuple)) and len(aud_pair) >= 2 else 0.0
+        if not self.is_playing and peak <= 0.005 and aud_lv <= 0.005:
+            return ov
+        pos_sec = float(m.get("position_sec", 0.0))
+        bpm = self._get_bpm()
+        tm_live = getattr(self, "_live_track_tempo_map", None) if self.play_mode == "track" else None
+        beat = tm_live.sec_to_beat(pos_sec) if (tm_live is not None and not tm_live.is_constant) else (pos_sec * bpm / 60.0)
+
+        # BUG-026 + BUG-057 fix: scope vertical cyan playhead strictly to the active editor AND matching `play_mode`!
+        focal = self._focal_node()
+        if self.is_playing and self.view_mode == "lab" and self.play_mode in ("melody", "realization") and self._lab_board_out is not None:
+            bout = self._lab_board_out
+            hx = bout.grid_x + (beat - bout.left_beat) * bout.px_per_beat
+            if bout.grid_x <= hx <= bout.grid_x + bout.grid_w:
+                ov.rounded_rect(
+                    hx - 1.5,
+                    bout.grid_y,
+                    3.0,
+                    bout.grid_h,
+                    fill=self.gesso.Color.from_hex(0x22D3EE),
+                )
+        elif self.view_mode == "editor" and focal is not None:
+            if self.is_playing and focal.kind == "phrase" and self.play_mode in ("melody", "realization"):
+                if self.phrase_view_mode == "steps":
+                    gx, gy, gw, gh = self._step_grid_rect
+                    ts = self._phrase_time_sig(focal)
+                    bpb = beats_per_bar(ts)
+                    n_steps = steps_per_bar(ts)
+                    cur_bar = int(beat // max(0.25, bpb))
+                    if cur_bar == self.step_bar_idx and gw > 16.0:
+                        step_idx = int((beat - cur_bar * bpb) / 0.25)
+                        if 0 <= step_idx < n_steps:
+                            cw_step = gw / float(n_steps)
+                            ov.rounded_rect(
+                                gx + step_idx * cw_step + 1.0,
+                                gy,
+                                max(4.0, cw_step - 2.0),
+                                gh,
+                                corner_radius=4.0,
+                                fill=self.gesso.Color(34, 211, 238, 42),
+                                border_width=1.5,
+                                border_color=self.gesso.Color.from_hex(0x22D3EE),
+                            )
+                elif self.phrase_view_mode == "score" and self._phrase_score_out is not None:
+                    px, py, pw, ph = self._pr_rect
+                    sout = self._phrase_score_out
+                    hx = sout.beat_to_x(beat)
+                    if sout.measure_x0 <= hx <= sout.measure_x0 + sout.measure_w:
+                        ov.rounded_rect(
+                            hx - 1.5,
+                            py + PR_HEADER_H,
+                            3.0,
+                            max(40.0, ph - PR_HEADER_H - PR_HSCROLL_H - 18.0),
+                            fill=self.gesso.Color.from_hex(0x22D3EE),
+                        )
+                else:
+                    px, py, pw, ph = self._pr_rect
+                    grid_x = px + KEY_RAIL_W
+                    grid_w = max(40.0, pw - KEY_RAIL_W)
+                    is_rec_this = self._midi_session is not None and self._midi_session.phrase_id == focal.id
+                    in_ci, ci_click, _phr_b = self._midi_rec_turnaround_state(beat) if is_rec_this else (False, 0, beat)
+                    if in_ci:
+                        # Subtle amber Beat-1 ready line + prominent 1-2-3-4 Metronome Count-In Banner!
+                        ready_x = grid_x + (0.0 - self.pr_left_beat) * self.pr_px_per_beat
+                        if grid_x <= ready_x <= grid_x + grid_w:
+                            ov.rounded_rect(
+                                ready_x - 1.5,
+                                py + PR_HEADER_H + PR_RULER_H,
+                                3.0,
+                                self._pr_grid_h(),
+                                fill=self.gesso.Color.from_hex(0xF59E0B),
+                            )
+                        n_ci = max(1, int(getattr(self, "_midi_rec_count_in_beats", 4)))
+                        bw = 236.0
+                        bh = 34.0
+                        bx = grid_x + max(10.0, (grid_w - bw) * 0.5)
+                        by = py + PR_HEADER_H + PR_RULER_H + 10.0
+                        ov.rounded_rect(
+                            bx, by, bw, bh, corner_radius=8.0,
+                            fill=self.gesso.Color(15, 23, 42, 238),
+                            border_width=1.6,
+                            border_color=self.gesso.Color.from_hex(0xF43F5E if ci_click == 1 else 0xF59E0B),
+                        )
+                        ov.text(
+                            bx + 12.0, by + 10.0, "● COUNT-IN",
+                            font_size=11.0, bold=True, mono=True,
+                            color=self.gesso.Color.from_hex(0xFDE68A),
+                        )
+                        for k in range(1, n_ci + 1):
+                            cx = bx + 104.0 + (k - 1) * 30.0
+                            active = k == ci_click
+                            pill_col = 0xF43F5E if (active and k == 1) else (0xF59E0B if active else 0x1E293B)
+                            txt_col = 0x0F172A if active else 0x64748B
+                            ov.rounded_rect(cx, by + 6.0, 24.0, 22.0, corner_radius=5.0, fill=self.gesso.Color.from_hex(pill_col))
+                            ov.text(cx + 8.0, by + 10.0, str(k), font_size=11.5, bold=True, mono=True, color=self.gesso.Color.from_hex(txt_col))
+                    else:
+                        pr_beat = beat - (self._phrase_lead_beats(focal) if self.play_mode == "melody" else 0.0)
+                        hx = grid_x + (pr_beat - self.pr_left_beat) * self.pr_px_per_beat
+                        if grid_x <= hx <= grid_x + grid_w:
+                            ov.rounded_rect(
+                                hx - 1.5,
+                                py + PR_HEADER_H + PR_RULER_H,
+                                3.0,
+                                self._pr_grid_h(),
+                                fill=self.gesso.Color.from_hex(0xF43F5E if is_rec_this else 0x22D3EE),
+                            )
+            elif self.is_playing and focal.kind == "score" and self.play_mode == "score":
+                sx, sy, sw, sh = self._sc_rect
+                mx0 = self._sc_shared_measure_x0
+                mw = self._sc_shared_measure_w
+                hx = mx0 + (beat - self.sc_left_beat) * self.sc_px_per_beat
+                if mx0 <= hx <= mx0 + mw:
+                    ov.rounded_rect(
+                        hx - 1.5,
+                        sy + 2.0,
+                        3.0,
+                        max(40.0, sh - SC_HSCROLL_H - 4.0),
+                        fill=self.gesso.Color.from_hex(0x22D3EE),
+                    )
+            elif self.is_playing and focal.kind == "track" and self.play_mode == "track":
+                tx, ty, tw, th = self._tr_rect
+                grid_x = tx + TR_LANE_W
+                grid_w = max(40.0, tw - TR_LANE_W)
+                hx = grid_x + (beat - self.tr_left_beat) * self.tr_px_per_beat
+                if grid_x <= hx <= grid_x + grid_w:
+                    ov.rounded_rect(
+                        hx - 1.5,
+                        ty + TR_HEADER_H,
+                        3.0,
+                        max(40.0, th - TR_HEADER_H - TR_HSCROLL_H),
+                        fill=self.gesso.Color.from_hex(0x22D3EE),
+                    )
+            elif focal.kind in ("mix_board", "mix_channel", "fx_chain"):
+                ch_peaks = m.get("channel_peaks") or {}
+                for ch_key, (mx, my, mw, mh) in self._mixer_meter_rects.items():
+                    if ch_key == "__master__":
+                        lv = max(peak, aud_lv)
+                    elif ch_key.strip().lower() == "preview":
+                        pair = ch_peaks.get(ch_key) or ch_peaks.get("preview")
+                        ch_lv = max(float(pair[0]), float(pair[1])) if isinstance(pair, (list, tuple)) and len(pair) >= 2 else 0.0
+                        lv = max(ch_lv, aud_lv)
+                    else:
+                        pair = ch_peaks.get(ch_key)
+                        lv = max(float(pair[0]), float(pair[1])) if isinstance(pair, (list, tuple)) and len(pair) >= 2 else 0.0
+                    lv = max(0.0, min(1.0, lv))
+                    if lv > 0.005:
+                        fh = max(2.0, (mh - 2.0) * lv)
+                        bar_col = 0xEF4444 if lv > 0.92 else (0x2DD4BF if ch_key.strip().lower() == "preview" else 0x22C55E)
+                        ov.rounded_rect(
+                            mx + 1.0, my + mh - 1.0 - fh, max(2.0, mw - 2.0), fh, corner_radius=2.0,
+                            fill=self.gesso.Color.from_hex(bar_col),
+                        )
+
+        # Zen Mode Pinned Track Scrubber playhead (`SPEC-046`)
+        if self.is_playing and self.zen_mode and self.play_mode == "track" and self._zen_scrub_rect[2] > 10.0:
+            zx, zy, zw, zh = self._zen_scrub_rect
+            ptr = self._pinned_track()
+            tot_b = max(4.0, self._tr_total_beats(ptr)) if ptr is not None else 16.0
+            frac = max(0.0, min(1.0, beat / tot_b))
+            hx = zx + frac * zw
+            ov.rounded_rect(hx - 1.5, zy + 2.0, 3.0, zh - 4.0, fill=self.gesso.Color.from_hex(0x22D3EE))
+
+        vw, _vh = self._logical_viewport()
+        meter_x = min(vw - 296.0, 816.0)
+        ov.rounded_rect(
+            meter_x, 15.0, 74.0, 14.0, corner_radius=4.0,
+            fill=self.gesso.Color.from_hex(0x0F172A),
+            border_width=1.0,
+            border_color=self.gesso.Color.from_hex(0x334155),
+        )
+        top_lv = max(peak, aud_lv)
+        fill_w = max(2.0, 70.0 * top_lv)
+        ov.rounded_rect(
+            meter_x + 2.0, 17.0, fill_w, 10.0, corner_radius=3.0,
+            fill=self.gesso.Color.from_hex(0xEF4444 if top_lv > 0.92 else 0x22C55E),
+        )
+        return ov
+
     # --- 30 Hz Live Meter, Debounce & External-Sync Background Loop ---
 
     def _meter_push_loop(self) -> None:
@@ -346,6 +600,8 @@ class GessoZenTransportMixin:
             if self.audio is not None:
                 if self.is_playing:
                     meters = self.audio.poll_meters()
+                    if self._follow_playhead_scroll(meters):
+                        self._push_notebook_update()
                     self.notebook.push_overlay("live_transport", self._build_transport_overlay(meters))
                     idle_meter_active = False
                 else:

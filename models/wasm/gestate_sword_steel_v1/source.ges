@@ -84,11 +84,22 @@ nL = white 101
 nR : Sig Float
 nR = white 202
 
-# ── 1. Steel-on-Steel Edge Collision + Crossguard Thud + Edge-Skid Chatter ──
-# Instant hardened-steel crack (1-4 ms) + steel crossguard mass thud (520-950 Hz)
+# ── 1. Steel-on-Steel Edge Collision + Crossguard / Anvil Hammer Mass ────
+# `anvilWeight` rises smoothly when `alloy` is low + `scrape` is near 0 + `clash` is high:
+# transforms sword-edge rebound into a solid, weighty blacksmith hammer-on-anvil blow!
+anvilWeight : Sig Float
+anvilWeight = (1.0 - al) * (1.0 - al) * (1.0 - sc) * cl
+
+skidAmt : Sig Float
+skidAmt = 1.0 - 0.85 * anvilWeight
+
+# Instant hardened-steel crack (1-4 ms) + steel crossguard / oak-stump anvil mass thud
 hiltThud : Sig Gate -> Sig Float
 hiltThud g = cl * (0.42 * bandpassSvf (540.0 + 360.0 * al) 0.24 nL * perc 125.0 g
                  + 0.28 * sine (420.0 + 320.0 * al * perc 160.0 g) * perc 110.0 g)
+           + anvilWeight * (0.95 * sine (112.0 + 145.0 * perc 95.0 g) * perc 26.0 g
+                          + 0.58 * sine (258.0 + 90.0 * perc 140.0 g) * perc 48.0 g
+                          + 0.52 * bandpassSvf 720.0 0.20 nL * perc 180.0 g)
 
 sparkCoreL : Sig Gate -> Sig Float
 sparkCoreL g = (0.35 + 0.85 * cl) * (0.85 * highpassSvf 3200.0 0.20 nL * perc 290.0 g
@@ -100,16 +111,16 @@ sparkCoreR g = (0.35 + 0.85 * cl) * (0.85 * highpassSvf 3450.0 0.20 nR * perc 28
                + 0.62 * bandpassSvf (4950.0 + 3500.0 * al) 0.14 nR * perc 125.0 g
                + 0.40 * bandpassSvf (8750.0 + 3100.0 * al) 0.16 nR * perc 175.0 g)
 
-# Asymmetric 3-tap blade-edge rebound skid (6.7 ms & 15.9 ms L vs 9.8 ms & 21.7 ms R)
+# Asymmetric 3-tap blade-edge rebound skid (faded out on solid blacksmith hammer strikes!)
 sparkL : Sig Gate -> Sig Float
 sparkL g = 0.68 * sparkCoreL g
-         + (0.24 + 0.30 * cl) * echo 0.0067 0.22 (sparkCoreL g)
-         + (0.14 + 0.20 * cl) * echo 0.0159 0.18 (sparkCoreL g)
+         + skidAmt * (0.24 + 0.30 * cl) * echo 0.0067 0.22 (sparkCoreL g)
+         + skidAmt * (0.14 + 0.20 * cl) * echo 0.0159 0.18 (sparkCoreL g)
 
 sparkR : Sig Gate -> Sig Float
 sparkR g = 0.68 * sparkCoreR g
-         + (0.24 + 0.30 * cl) * echo 0.0098 0.22 (sparkCoreR g)
-         + (0.14 + 0.20 * cl) * echo 0.0217 0.18 (sparkCoreR g)
+         + skidAmt * (0.24 + 0.30 * cl) * echo 0.0098 0.22 (sparkCoreR g)
+         + skidAmt * (0.14 + 0.20 * cl) * echo 0.0217 0.18 (sparkCoreR g)
 
 # ── 2. "SHING!" Blade Scrape / Scabbard Draw Sweeping Resonant Friction ───
 # Fast attack into lingering steel-on-steel slide sweep (peaks ~38 ms, sings ~280 ms)

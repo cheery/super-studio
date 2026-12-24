@@ -34,6 +34,7 @@ from .gesso import (
     GessoMixHandlersMixin,
     GessoPhraseScoreMixin,
     GessoProjectsModalMixin,
+    GessoScoreRollMixin,
     GessoTrackMixerMixin,
     GessoVariationsMixin,
     GessoZenTransportMixin,
@@ -54,6 +55,7 @@ class GessoStudioApp(
     GessoExtraEditorsMixin,
     GessoTrackMixerMixin,
     GessoPhraseScoreMixin,
+    GessoScoreRollMixin,
     GessoLabMixin,
     GessoMidiMicMixin,
 ):
@@ -164,6 +166,7 @@ class GessoStudioApp(
         self._init_projects_modal_state()
         self._init_cartridge_browser_state()
         self._init_zen_state()
+        self._init_score_roll_state()
         self.show_compose: bool = False
         self.show_voice_designer: bool = False
         self._vd_mode: str = "synth"
@@ -374,6 +377,7 @@ class GessoStudioApp(
                 "view_toggle_hidden": self._set_show_hidden,
                 "view_toggle_outliner": self._set_show_outliner,
                 "view_zen": self._set_zen_mode,
+                "view_score_mode": self._set_score_view_mode,
                 "view_pin_track": self._set_pinned_track,
                 "track_resync": self._resync_pinned_track,
                 "studio_rec_start": self.start_video_recording,

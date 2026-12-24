@@ -583,7 +583,8 @@ class LiveMidiController:
             raise RuntimeError("No MIDI input ports detected (connect a USB MIDI keyboard or virtual port)")
         chosen: MidiPortInfo | None = None
         if spec.lower() == "auto":
-            chosen = ports[0]
+            # Prefer real hardware/virtual controllers over ALSA's default `Midi Through` loopback port.
+            chosen = next((p for p in ports if "midi through" not in p.name.lower()), ports[0])
         else:
             for p in ports:
                 if p.port_id == spec or p.name.lower() == spec.lower() or spec.lower() in p.name.lower():

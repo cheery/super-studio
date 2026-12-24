@@ -484,3 +484,200 @@ def test_gesso_phrase_score_view_and_multi_stave_partituuri_ui(tmp_path: Path) -
             studio.stop_playback()
     finally:
         studio.close()
+
+
+def test_wrk066_score_piano_roll_ghost_notes_and_bug066_playback(tmp_path: Path) -> None:
+    """SPEC-059 (`WRK-066`) + BUG-066: Score Piano Roll with multi-instrument ghost notes & Score playback."""
+    gesso = _import_gesso()
+    from ui.gesso_app import GessoStudioApp
+
+    studio = GessoStudioApp(tmp_path / "proj_score_roll", enable_audio=True)
+    try:
+        g = studio.controller.graph
+        # Create 3 distinct phrases: Melody (high), Chords (mid), Bass (low), plus a derived phrase (`NEG-01`)
+        r_mel = studio.run_command('phrase.create name="Lead Melody" bars=4')
+        r_chd = studio.run_command('phrase.create name="Pad Chords" bars=4')
+        r_bas = studio.run_command('phrase.create name="Acid Bass" bars=4')
+        assert r_mel.ok and r_chd.ok and r_bas.ok
+        p_mel = str(r_mel.data["node"]["id"])
+        p_chd = str(r_chd.data["node"]["id"])
+        p_bas = str(r_bas.data["node"]["id"])
+
+        for b, p in ((0.0, 72), (1.0, 74), (2.0, 76), (3.0, 79)):
+            assert studio.run_command(f"note.add {p_mel} beat={b} dur=1.0 pitch={p} vel=100").ok
+        for p in (60, 64, 67):
+            assert studio.run_command(f"note.add {p_chd} beat=0 dur=4.0 pitch={p} vel=86").ok
+        for b, p in ((0.0, 48), (2.0, 43)):
+            assert studio.run_command(f"note.add {p_bas} beat={b} dur=2.0 pitch={p} vel=104").ok
+
+        r_der = studio.run_command(f"phrase.transpose {p_mel} semitones=12")
+        assert r_der.ok
+        p_der = _nid(r_der)
+        assert g.get(p_der).is_derived
+
+        # Build a 4-staff Score
+        r_sc = studio.run_command(f'score.create name="Ghost Roll Score" phrase={p_mel} clef=treble')
+        assert r_sc.ok
+        sc_id = _nid(r_sc)
+        r_s2 = studio.run_command(f"score.add_staff {sc_id} phrase={p_chd} clef=treble")
+        r_s3 = studio.run_command(f"score.add_staff {sc_id} phrase={p_bas} clef=bass")
+        r_s4 = studio.run_command(f"score.add_staff {sc_id} phrase={p_der} clef=treble")
+        assert r_s2.ok and r_s3.ok and r_s4.ok
+        s1_id = str(g.get(sc_id).payload["staves"][0]["staff_id"])
+        s2_id = str(r_s2.data["staff_id"])
+        s3_id = str(r_s3.data["staff_id"])
+        s4_id = str(r_s4.data["staff_id"])
+
+        assert studio.run_command(f"view.focus {sc_id} open_editor=true").ok
+        sc_hash_before = g.get(sc_id).content_hash
+
+        # BUG-066: `_sync_audio_for_score` works with default args & `start_frame_override` and auto-scrolls cleanly
+        assert studio._sync_audio_for_score() is True
+        assert studio._sync_audio_for_score(preserve_position=True, start_frame_override=4800) is True
+        studio.toggle_playback(mode="score")
+        assert studio.is_playing and studio.play_mode == "score"
+        pcm = studio.audio.fill(4096)
+        assert float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2))) > 1e-3
+        studio._follow_playhead_scroll({"position_sec": 6.0})  # Must not fail or silently ignore `_score_total_beats`
+        studio.stop_playback()
+
+        # NEG-02: Invalid `view.score_mode` fails closed
+        r_bad = studio.run_command("view.score_mode bogus")
+        assert not r_bad.ok
+        assert studio.score_view_mode == "sheet"
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            ui.apply(studio.notebook.build_update_messages())
+            assert "score_view_tabs" in ui.inspect().get("widgets", {})
+
+            # POS-01: Switch to `roll` view via CommandBus & verify ghosts + wheel-enabled regions
+            r_roll = studio.run_command("view.score_mode roll")
+            assert r_roll.ok
+            assert studio.score_view_mode == "roll"
+            studio._sc_selected_staff_id = s3_id  # Select Bass (43..48)
+            studio._sc_roll_framed_score_staff = None
+            ui.apply(studio.notebook.build_update_messages())
+
+            # Zero canonical graph mutation from switching view mode!
+            assert g.get(sc_id).content_hash == sc_hash_before
+
+            wids = set(ui.inspect().get("widgets", {}).keys())
+            assert "score_snap_sel" in wids
+            assert "btn_sc_ghosts" in wids
+
+            hmap = {hr.id: hr for hr in studio.notebook.ctx.screen.hit_regions}
+            assert "score_roll_canvas" in hmap and hmap["score_roll_canvas"].capture_wheel is True
+            assert "score_roll_vscroll" in hmap and hmap["score_roll_vscroll"].capture_wheel is True
+            assert "score_hscroll" in hmap and hmap["score_hscroll"].capture_wheel is True
+
+            # Smart ghost-aware auto-framing keeps Bass (43..48) visible AND shows Pad Chords (60..67) ghosts above!
+            ghost_sids = {b[4] for b in studio._sc_roll_ghost_boxes}
+            assert s2_id in ghost_sids, f"Expected Chords ghost ({s2_id}) visible above Bass, got {ghost_sids}"
+            assert s3_id not in ghost_sids  # Active staff is editable, never duplicated as ghost!
+
+            # Playhead overlay renders cleanly inside Roll mode
+            studio.toggle_playback(mode="score")
+            ov_roll = studio._build_transport_overlay()
+            assert len(ov_roll.commands) > 0
+            studio.stop_playback()
+
+            # POS-02: Click empty cell in Roll mode to add note to active Bass phrase (leaving ghosts untouched!)
+            mel_before = len(g.get(p_mel).payload["notes"])
+            chd_before = len(g.get(p_chd).payload["notes"])
+            bas_before = len(g.get(p_bas).payload["notes"])
+            gx, gy, gw, gh = studio._sc_roll_grid_rect
+            click_x = gx + 4.0 * studio.sc_px_per_beat + 4.0
+            row_45 = studio.sc_roll_top_pitch - 45
+            click_y = gy + (row_45 + 0.5) * studio._sc_roll_row_h
+            ui.click(click_x, click_y)
+            ui.apply(studio.notebook.build_update_messages())
+            assert len(g.get(p_bas).payload["notes"]) == bas_before + 1
+            assert len(g.get(p_mel).payload["notes"]) == mel_before
+            assert len(g.get(p_chd).payload["notes"]) == chd_before
+            # Undo restores Bass cleanly
+            assert studio.run_command("history.undo").ok
+            assert len(g.get(p_bas).payload["notes"]) == bas_before
+            assert studio.run_command("history.redo").ok
+            assert len(g.get(p_bas).payload["notes"]) == bas_before + 1
+
+            # Alt+Click on a Chords ghost note jumps straight to editing `s2_id`!
+            ui.apply(studio.notebook.build_update_messages())
+            chd_box = next(b for b in studio._sc_roll_ghost_boxes if b[4] == s2_id)
+            rc_rect = hmap["score_roll_canvas"].rect
+            alt_sx = chd_box[0] + chd_box[2] * 0.5
+            alt_sy = chd_box[1] + chd_box[3] * 0.5
+            ui.apply(
+                studio.notebook.handle_event(
+                    {
+                        "type": "pointer_down",
+                        "region_id": "score_roll_canvas",
+                        "button": "left",
+                        "screen": [alt_sx, alt_sy],
+                        "local": [alt_sx - rc_rect[0], alt_sy - rc_rect[1]],
+                        "modifiers": {"alt": True},
+                    }
+                )
+            )
+            assert studio._sc_selected_staff_id == s2_id
+            ui.apply(studio.notebook.build_update_messages())
+
+            # POS-03: Per-staff ghost toggle hides `s3_id` while keeping `s1_id` visible; global toggle hides all
+            hmap2 = {hr.id: hr for hr in studio.notebook.ctx.screen.hit_regions}
+            assert f"sc_staff_ghost:{s3_id}" in hmap2
+            gr = hmap2[f"sc_staff_ghost:{s3_id}"].rect
+            ui.click(gr[0] + gr[2] * 0.5, gr[1] + gr[3] * 0.5)
+            ui.apply(studio.notebook.build_update_messages())
+            assert s3_id in studio._sc_hidden_ghost_staff_ids
+            assert s3_id not in {b[4] for b in studio._sc_roll_ghost_boxes}
+
+            assert studio.run_command("view.score_mode roll ghosts=off").ok
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio.sc_show_ghosts is False
+            assert studio._sc_roll_ghost_boxes == []
+
+            assert studio.run_command("view.score_mode roll ghosts=on").ok
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio.sc_show_ghosts is True
+
+            # NEG-01: Selecting derived staff (`s4_id`) and clicking Roll grid does NOT mutate derived phrase!
+            der_hash = g.get(p_der).content_hash
+            der_cnt = len(g.get(p_der).payload["notes"])
+            studio._sc_selected_staff_id = s4_id
+            studio._sc_roll_framed_score_staff = None
+            ui.apply(studio.notebook.build_update_messages())
+            gx2, gy2, _gw2, _gh2 = studio._sc_roll_grid_rect
+            ui.click(gx2 + 16.0, gy2 + 24.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert g.get(p_der).content_hash == der_hash
+            assert len(g.get(p_der).payload["notes"]) == der_cnt
+
+            # BUG-067: Swapping Voice/Phrase on staves never leaves stale swapped auto-labels behind!
+            r_vp = studio.run_command('voice.create name="Grand Piano" engine=guide_synth')
+            r_vb = studio.run_command('voice.create name="Acid Bass Voice" engine=guide_synth')
+            assert r_vp.ok and r_vb.ok
+            vp_id, vb_id = _nid(r_vp), _nid(r_vb)
+            # Create score with Bass voice first, add Piano second, then swap them (repro of `luonnos`!)
+            r_sw = studio.run_command(f'score.create name="Swap Test" phrase={p_bas} voice={vb_id}')
+            assert r_sw.ok
+            sw_id = _nid(r_sw)
+            r_sw2 = studio.run_command(f"score.add_staff {sw_id} phrase={p_mel} voice={vp_id}")
+            assert r_sw2.ok
+            sw_s1 = str(g.get(sw_id).payload["staves"][0]["staff_id"])
+            sw_s2 = str(r_sw2.data["staff_id"])
+            # Simulate legacy frozen auto-labels too
+            pl_sw = g.get(sw_id).payload_copy()
+            pl_sw["staves"][0]["label"] = "Acid Bass Voice"
+            pl_sw["staves"][1]["label"] = "Grand Piano"
+            studio.controller.update_node(sw_id, {"payload": pl_sw})
+            # Now swap Voices/Phrases via `score.update_staff`
+            assert studio.run_command(f"score.update_staff {sw_id} {sw_s1} phrase={p_mel} voice={vp_id}").ok
+            assert studio.run_command(f"score.update_staff {sw_id} {sw_s2} phrase={p_bas} voice={vb_id}").ok
+            st_after = g.get(sw_id).payload["staves"]
+            assert st_after[0]["label"] == ""  # Dynamically resolves to Grand Piano!
+            assert st_after[1]["label"] == ""  # Dynamically resolves to Acid Bass Voice!
+            # Explicit custom label is preserved even when voice changes
+            assert studio.run_command(f'score.update_staff {sw_id} {sw_s1} label="Custom Lead"').ok
+            assert studio.run_command(f"score.update_staff {sw_id} {sw_s1} voice={vb_id}").ok
+            assert g.get(sw_id).payload["staves"][0]["label"] == "Custom Lead"
+    finally:
+        studio.close()

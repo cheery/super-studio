@@ -68,6 +68,7 @@ class StaffExportSpec:
     voice_payload: Mapping[str, Any] | None = None
     rhythm_grid: Mapping[str, Any] | None = None
     channel: int = 0
+    key_changes: Sequence[Mapping[str, Any]] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +490,7 @@ def _engrave_specs(
             clef=sp.clef or "auto",
             voice_payload=sp.voice_payload,
             rhythm_grid=sp.rhythm_grid,
+            key_changes=sp.key_changes,
         )
         out.append((sp, eng))
     return out
@@ -563,6 +565,13 @@ def export_musicxml(
                     ET.SubElement(met, "beat-unit").text = "quarter"
                     ET.SubElement(met, "per-minute").text = f"{float(bpm):g}"
                     ET.SubElement(d_el, "sound", {"tempo": f"{float(bpm):g}"})
+            elif meas.key_change_from is not None and meas.key_info is not None:
+                bl = ET.SubElement(m_el, "barline", {"location": "left"})
+                ET.SubElement(bl, "bar-style").text = "light-light"
+                attr_kc = ET.SubElement(m_el, "attributes")
+                k_el = ET.SubElement(attr_kc, "key")
+                ET.SubElement(k_el, "fifths").text = str(int(meas.key_info.fifths))
+                ET.SubElement(k_el, "mode").text = meas.key_info.mode
 
             # Chronological merge of chords & rests for sub-staff 0 (and sub-staff 1 if grand)
             sub_staves = (0, 1) if eng.clef == "grand" else (0,)
@@ -605,7 +614,8 @@ def export_musicxml(
                                 ET.SubElement(unp, "display-step").text = step
                                 ET.SubElement(unp, "display-octave").text = str(octv)
                             else:
-                                step, alter, octv = _diatonic_pitch_to_xml(note, eng.key_info.fifths)
+                                m_fifths = meas.key_info.fifths if meas.key_info is not None else eng.key_info.fifths
+                                step, alter, octv = _diatonic_pitch_to_xml(note, m_fifths)
                                 p_el = ET.SubElement(n_el, "pitch")
                                 ET.SubElement(p_el, "step").text = step
                                 if alter != 0:
@@ -844,7 +854,10 @@ def export_sheet_pdf(
             y_cursor = _PDF_PAGE_H - 82.0
 
         sys_bars = min(bars_per_sys, total_bars - sys_start)
-        max_fifths = max(abs(eng.key_info.fifths) for _sp, eng in engraved)
+        max_fifths = max(
+            abs((eng.measures[sys_start].key_info.fifths if sys_start < len(eng.measures) and eng.measures[sys_start].key_info is not None else eng.key_info.fifths))
+            for _sp, eng in engraved
+        )
         header_w = (30.0 + max_fifths * 5.0 + 20.0) if sys_start == 0 else (26.0 + max_fifths * 5.0 + 8.0)
         meas_w = (content_w - header_w) / float(bars_per_sys)
 
@@ -881,8 +894,13 @@ def export_sheet_pdf(
             _draw_pdf_clef(cur_page, clef_s, content_x0 + 3.0, y_bot)
 
             ks_x = content_x0 + 21.0
-            ks_sym = "#" if eng.key_info.fifths > 0 else "b"
-            for stp in eng.key_info.signature_steps(clef_s):
+            sys_ki = (
+                eng.measures[sys_start].key_info
+                if (sys_start < len(eng.measures) and eng.measures[sys_start].key_info is not None)
+                else eng.key_info
+            )
+            ks_sym = "#" if sys_ki.fifths > 0 else "b"
+            for stp in sys_ki.signature_steps(clef_s):
                 cur_page.fill_rgb(0.12, 0.14, 0.18)
                 cur_page.text(ks_x, y_bot + stp * _PDF_STEP_H - 3.0, ks_sym, size=8.0, bold=True)
                 ks_x += 4.5
@@ -920,6 +938,31 @@ def export_sheet_pdf(
                     continue
                 meas: EngravedMeasure = eng.measures[m_idx]
                 pad_l = 10.0
+                if meas.key_change_from is not None and meas.key_info is not None:
+                    if bi > 0:
+                        cur_page.stroke_rgb(0.12, 0.14, 0.18)
+                        cur_page.line_width(0.75)
+                        cur_page.line(mx0 - 2.6, y_bot, mx0 - 2.6, y_bot + 4.0 * _PDF_LINE_GAP)
+                        cur_page.line(mx0, y_bot, mx0, y_bot + 4.0 * _PDF_LINE_GAP)
+                        if clef_s != "percussion":
+                            ix_k = mx0 + 3.0
+                            old_ki = meas.key_change_from
+                            new_ki = meas.key_info
+                            need_c = (new_ki.fifths == 0 and old_ki.fifths != 0) or (old_ki.fifths * new_ki.fifths < 0)
+                            if need_c:
+                                for stp in old_ki.signature_steps(clef_s):
+                                    cur_page.fill_rgb(0.32, 0.35, 0.40)
+                                    cur_page.text(ix_k, y_bot + stp * _PDF_STEP_H - 3.0, "n", size=7.5, bold=True)
+                                    ix_k += 4.0
+                            nsym = "#" if new_ki.fifths > 0 else "b"
+                            for stp in new_ki.signature_steps(clef_s):
+                                cur_page.fill_rgb(0.10, 0.12, 0.16)
+                                cur_page.text(ix_k, y_bot + stp * _PDF_STEP_H - 3.0, nsym, size=8.0, bold=True)
+                                ix_k += 4.2
+                            pad_l = max(pad_l, (ix_k - mx0) + 4.0)
+                    if r_idx == 0:
+                        cur_page.fill_rgb(0.28, 0.22, 0.45)
+                        cur_page.text(mx0 + 2.0, y_bot + 29.0, meas.key_info.key, size=7.5, bold=True)
                 pad_r = 10.0
                 usable_w = max(20.0, meas_w - pad_l - pad_r)
                 m_dur = max(0.5, float(meas.dur_beats))

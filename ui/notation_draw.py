@@ -113,7 +113,13 @@ class StaffRenderOutput:
             return None
         beat = max(0.0, self.x_to_beat(sx))
         step = max(-6, min(14, ss.y_to_step(sy)))
-        midi = staff_step_to_midi(step, ss.clef, staff.key_info)
+        bar_i = int(beat // max(0.25, float(staff.beats_per_bar)))
+        bar_ki = (
+            staff.measures[bar_i].key_info
+            if (0 <= bar_i < len(staff.measures) and staff.measures[bar_i].key_info is not None)
+            else staff.key_info
+        )
+        midi = staff_step_to_midi(step, ss.clef, bar_ki)
         return beat, midi, step
 
 
@@ -453,17 +459,29 @@ def draw_engraved_staff(
         if m.bar_idx % 2 == 1:
             sc.rounded_rect(mx1, y, max(1.0, mx2 - mx1), h, fill=bg_alt)
 
-        # Bar number above top staff line
+        # Bar number (and modulation key tag if key changes at this bar!) above top staff line
         if show_bar_numbers and mx1 >= measure_x0 - 8.0:
-            sc.text(
-                mx1 + 4.0,
-                max(y + 1.0, top_line_all - line_gap * 1.85),
-                str(m.bar_idx + 1),
-                font_size=9.5,
-                mono=True,
-                bold=True,
-                color=C.from_hex(0x64748B),
-            )
+            if m.key_change_from is not None and m.key_info is not None:
+                short_k = m.key_info.key.replace(" major", " maj").replace(" minor", " min")
+                sc.text(
+                    mx1 + 4.0,
+                    max(y + 1.0, top_line_all - line_gap * 1.90),
+                    f"{m.bar_idx + 1} · {short_k}",
+                    font_size=9.5,
+                    mono=True,
+                    bold=True,
+                    color=C.from_hex(0xC084FC),
+                )
+            else:
+                sc.text(
+                    mx1 + 4.0,
+                    max(y + 1.0, top_line_all - line_gap * 1.85),
+                    str(m.bar_idx + 1),
+                    font_size=9.5,
+                    mono=True,
+                    bold=True,
+                    color=C.from_hex(0x64748B),
+                )
 
     # Continuous horizontal staff lines across the measure zone
     for ss in sub_staves:
@@ -471,14 +489,42 @@ def draw_engraved_staff(
             ly = ss.step_to_y(ln * 2)
             sc.rounded_rect(measure_x0, ly - 0.5, measure_w, 1.1, fill=line_col)
 
-    # Vertical measure barlines (and end double-barline)
+    # Vertical measure barlines (end double-barline & inline modulation double-barlines + new key signatures)
     bar_y0 = connect_barlines_top_y if connect_barlines_top_y is not None else top_line_all
     bar_y1 = connect_barlines_bot_y if connect_barlines_bot_y is not None else bot_line_all
     bar_h = max(1.0, bar_y1 - bar_y0)
+    kc_pad_by_bar: dict[int, float] = {}
     for m in staff.measures:
         m_end = m.start_beat + m.dur_beats
         if m_end < vis_start_beat or m.start_beat > vis_end_beat:
             continue
+        # Mid-score Key Change double barline + cautionary naturals + new key signature (`SPEC-060`)
+        if m.key_change_from is not None and m.key_info is not None:
+            mx_kc = out.beat_to_x(m.start_beat)
+            if measure_x0 - 4.0 <= mx_kc <= measure_x0 + measure_w + 4.0:
+                sc.rounded_rect(mx_kc - 3.6, bar_y0, 1.2, bar_h, fill=C.from_hex(0xC084FC))
+                sc.rounded_rect(mx_kc - 0.6, bar_y0, 1.4, bar_h, fill=C.from_hex(0xC084FC))
+            old_ki = m.key_change_from
+            new_ki = m.key_info
+            need_cancel = (new_ki.fifths == 0 and old_ki.fifths != 0) or (old_ki.fifths * new_ki.fifths < 0)
+            max_glyphs = (abs(old_ki.fifths) if need_cancel else 0) + abs(new_ki.fifths)
+            for ss in sub_staves:
+                if ss.clef == "percussion":
+                    continue
+                kx_in = mx_kc + 3.5
+                if need_cancel:
+                    for stp in old_ki.signature_steps(ss.clef):
+                        if measure_x0 <= kx_in <= measure_x0 + measure_w:
+                            sc.text(kx_in, ss.step_to_y(stp) - line_gap * 0.72, "♮", font_size=max(10.5, line_gap * 1.28), bold=True, color=C.from_hex(0x94A3B8))
+                        kx_in += line_gap * 0.78
+                n_glyph = new_ki.accidental_glyph
+                if n_glyph:
+                    for stp in new_ki.signature_steps(ss.clef):
+                        if measure_x0 <= kx_in <= measure_x0 + measure_w:
+                            sc.text(kx_in, ss.step_to_y(stp) - line_gap * 0.72, n_glyph, font_size=max(10.5, line_gap * 1.32), bold=True, color=C.from_hex(0xE9D5FF))
+                        kx_in += line_gap * 0.84
+            if max_glyphs > 0:
+                kc_pad_by_bar[m.bar_idx] = min(px_per_beat * 0.65, 5.0 + max_glyphs * line_gap * 0.84)
         bx_end = out.beat_to_x(m_end)
         if measure_x0 - 4.0 <= bx_end <= measure_x0 + measure_w + 4.0:
             if m.bar_idx == staff.total_bars - 1:
@@ -502,12 +548,14 @@ def draw_engraved_staff(
             continue
 
         # Rests
+        bar_kc_pad = kc_pad_by_bar.get(m.bar_idx, 0.0)
         for r in m.rests:
             ss = ss_by_idx.get(r.sub_staff)
             if ss is None:
                 continue
+            r_extra = bar_kc_pad if (r.beat_in_bar <= 0.01 and r.figure != "whole") else 0.0
             rx_pos = out.beat_to_x(r.abs_beat + (r.dur_beats * 0.5 if r.figure == "whole" else 0.0)) + (
-                0.0 if r.figure == "whole" else onset_pad_x
+                0.0 if r.figure == "whole" else (onset_pad_x + r_extra)
             )
             if rx_pos < measure_x0 - 20.0 or rx_pos > measure_x0 + measure_w + 20.0:
                 continue
@@ -672,7 +720,8 @@ def draw_engraved_staff(
             ss = ss_by_idx.get(ch.sub_staff)
             if ss is None or not ch.notes:
                 continue
-            cx = out.beat_to_x(ch.abs_beat) + onset_pad_x
+            ch_extra = bar_kc_pad if ch.beat_in_bar <= 0.01 else 0.0
+            cx = out.beat_to_x(ch.abs_beat) + onset_pad_x + ch_extra
             if cx < measure_x0 - 24.0 or cx > measure_x0 + measure_w + 24.0:
                 continue
 

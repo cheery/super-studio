@@ -261,6 +261,8 @@ class EngravedMeasure:
     rests: tuple[EngravedRest, ...]
     beams: tuple[EngravedBeam, ...]
     tuplets: tuple[EngravedTuplet, ...] = ()
+    key_info: KeySignatureInfo | None = None
+    key_change_from: KeySignatureInfo | None = None
 
 
 @dataclass(frozen=True)
@@ -319,6 +321,62 @@ def key_signature_info(key: str = "C major") -> KeySignatureInfo:
         accidental_type=acc_type,
         key_accidentals=key_acc,
     )
+
+
+def resolve_key_at_bar(
+    bar_idx_0: int,
+    base_key: str = "C major",
+    key_changes: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
+    """Resolve the active musical key string at 0-indexed bar `bar_idx_0` (`SPEC-060`)."""
+    eff = (base_key or "C major").strip() or "C major"
+    if not key_changes:
+        return eff
+    target_bar = max(1, int(bar_idx_0) + 1)
+    best_bar = 0
+    for item in key_changes:
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            b = int(item.get("bar", 0))
+        except (TypeError, ValueError):
+            continue
+        k = str(item.get("key") or "").strip()
+        if k and 1 <= b <= target_bar and b >= best_bar:
+            best_bar = b
+            eff = k
+    return eff
+
+
+def resolve_key_info_at_bar(
+    bar_idx_0: int,
+    base_key: str = "C major",
+    key_changes: Sequence[Mapping[str, Any]] | None = None,
+) -> KeySignatureInfo:
+    """Resolve parsed `KeySignatureInfo` at 0-indexed bar `bar_idx_0` (`SPEC-060`)."""
+    return key_signature_info(resolve_key_at_bar(bar_idx_0, base_key, key_changes))
+
+
+def compute_key_change_regions(
+    total_bars: int,
+    base_key: str = "C major",
+    key_changes: Sequence[Mapping[str, Any]] | None = None,
+) -> list[tuple[int, int, KeySignatureInfo]]:
+    """Partition `[0, total_bars)` into contiguous `(bar_start, bar_end, KeySignatureInfo)` regions."""
+    n_bars = max(1, int(total_bars))
+    if not key_changes:
+        return [(0, n_bars, key_signature_info(base_key))]
+    regions: list[tuple[int, int, KeySignatureInfo]] = []
+    cur_start = 0
+    cur_ki = resolve_key_info_at_bar(0, base_key, key_changes)
+    for b_idx in range(1, n_bars):
+        ki = resolve_key_info_at_bar(b_idx, base_key, key_changes)
+        if ki.root_pc != cur_ki.root_pc or ki.mode != cur_ki.mode or ki.fifths != cur_ki.fifths:
+            regions.append((cur_start, b_idx, cur_ki))
+            cur_start = b_idx
+            cur_ki = ki
+    regions.append((cur_start, n_bars, cur_ki))
+    return regions
 
 
 def clef_bottom_diatonic(clef: str) -> int:
@@ -575,13 +633,14 @@ def engrave_phrase_to_measures(
     voice_payload: Mapping[str, Any] | None = None,
     syllables: Sequence[str] | None = None,
     rhythm_grid: Mapping[str, Any] | None = None,
+    key_changes: Sequence[Mapping[str, Any]] | None = None,
 ) -> EngravedStaff:
-    """Engrave canonical `phrase` notes into structured bar-aligned sheet music (`SPEC-032` + `SPEC-041`)."""
+    """Engrave canonical `phrase` notes into structured bar-aligned sheet music (`SPEC-032` + `SPEC-041` + `SPEC-060`)."""
     ts = canonical_time_sig(time_sig or "4/4")
     bpb = beats_per_bar(ts)
     total_bars = max(1, int(math.ceil(float(length_bars))))
     total_beats = round(total_bars * bpb, 4)
-    key_info = key_signature_info(key)
+    key_info = resolve_key_info_at_bar(0, key, key_changes)
     resolved_clef = resolve_clef(clef, notes, voice_payload=voice_payload)
     sub_staves = (0, 1) if resolved_clef == "grand" else (0,)
     beam_unit = _beam_group_unit(ts)
@@ -762,10 +821,25 @@ def engrave_phrase_to_measures(
                 )
             )
 
-    # Step 2: Build each EngravedMeasure (spelling, chords, rests, beams)
+    # Step 2: Build each EngravedMeasure (spelling, chords, rests, beams, per-bar key modulations)
     measures: list[EngravedMeasure] = []
+    prev_bar_key: KeySignatureInfo | None = None
     for b_idx in range(total_bars):
         b_start = round(b_idx * bpb, 4)
+        m_key = resolve_key_info_at_bar(b_idx, key, key_changes)
+        kc_from = (
+            prev_bar_key
+            if (
+                prev_bar_key is not None
+                and (
+                    m_key.fifths != prev_bar_key.fifths
+                    or m_key.root_pc != prev_bar_key.root_pc
+                    or m_key.mode != prev_bar_key.mode
+                )
+            )
+            else None
+        )
+        prev_bar_key = m_key
         raw_segs = segs_by_bar[b_idx]
         # Bar-scoped active accidental states (separate per sub-staff)
         bar_states: dict[int, dict[tuple[int, int], int]] = {ss: {} for ss in sub_staves}
@@ -799,7 +873,7 @@ def engrave_phrase_to_measures(
                         extra_artics = (*extra_artics, p_extra)
                     head_style = "x" if p_style == "x" else ("whole" if fig == "whole" else ("hollow" if fig == "half" else "filled"))
                 else:
-                    dia_step, acc = midi_to_diatonic(seg.pitch, key_info, bar_states[ss])
+                    dia_step, acc = midi_to_diatonic(seg.pitch, m_key, bar_states[ss])
                     p_step = dia_step - bot_dia
                     head_style = "whole" if fig == "whole" else ("hollow" if fig == "half" else "filled")
                 spelled.append((seg, p_step, dia_step, acc, head_style, extra_artics))
@@ -1004,6 +1078,8 @@ def engrave_phrase_to_measures(
                 rests=tuple(rests_list),
                 beams=tuple(beams_list),
                 tuplets=tuple(tuplets_list),
+                key_info=m_key,
+                key_change_from=kc_from,
             )
         )
 

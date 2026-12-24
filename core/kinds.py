@@ -329,6 +329,9 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
         if autos:
             autos.sort(key=lambda a: (Decimal(a["start_beat"]), a["param"], a["auto_id"]))
             out["automations"] = autos
+    key_changes = _normalize_key_changes("phrase", d.get("key_changes"))
+    if key_changes:
+        out["key_changes"] = key_changes
     return out
 
 
@@ -515,6 +518,41 @@ def _normalize_curve(payload: Any) -> dict[str, Any]:
     }
 
 
+def _normalize_key_changes(kind_name: str, raw: Any) -> list[dict[str, Any]]:
+    """Normalize optional bar-scoped key signature modulations (`[{bar, key}]`, `SPEC-060`)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise PayloadValidationError(f"`{kind_name}.key_changes` must be a list")
+    out: list[dict[str, Any]] = []
+    seen_bars: set[int] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise PayloadValidationError(f"`{kind_name}.key_changes[{idx}]` must be a dict")
+        bar_val = item.get("bar")
+        if isinstance(bar_val, bool) or not isinstance(bar_val, int) or bar_val < 1:
+            raise PayloadValidationError(
+                f"`{kind_name}.key_changes[{idx}].bar` must be int >= 1, got {bar_val!r}"
+            )
+        if bar_val in seen_bars:
+            raise PayloadValidationError(
+                f"Duplicate `{kind_name}.key_changes` entry at bar {bar_val}"
+            )
+        seen_bars.add(bar_val)
+        k_str = _require_str(
+            kind_name, f"key_changes[{idx}].key", item.get("key", ""), allow_empty=False
+        ).strip()
+        try:
+            parse_key_signature(k_str)
+        except ValueError as exc:
+            raise PayloadValidationError(
+                f"`{kind_name}.key_changes[{idx}].key` invalid key signature: {exc}"
+            ) from exc
+        out.append({"bar": bar_val, "key": k_str})
+    out.sort(key=lambda e: int(e["bar"]))
+    return out
+
+
 _VALID_SCORE_CLEFS = frozenset({"auto", "treble", "bass", "grand", "percussion"})
 
 
@@ -586,6 +624,9 @@ def _normalize_score(payload: Any) -> dict[str, Any]:
         ts = canonical_time_sig(d["time_sig"])
         if ts != "4/4":
             out["time_sig"] = ts
+    key_changes = _normalize_key_changes("score", d.get("key_changes"))
+    if key_changes:
+        out["key_changes"] = key_changes
     return out
 
 

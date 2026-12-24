@@ -8,16 +8,16 @@
   "default_gesture_style": "keyboard_synth",
   "default_tail_sec": 2.2,
   "family": "percussion",
-  "tags": ["sword", "steel", "clash", "metal", "miekka", "parry", "blade", "cinematic", "percussion", "stereo"],
-  "description": "Physical-modeling forged steel sword clashes, scabbard blade draws ('shing!'), heavy claymore parries, and melodic singing steel (6-voice stereo).",
-  "playing_tips": "Korkea clash+scrape = miekankilkutus & 'Shing!'-veto; matala clash+pitkä ring = melodinen Laulava Teräs.",
+  "tags": ["sword", "steel", "clash", "hammer", "anvil", "vasara", "alasin", "metal", "miekka", "parry", "blade", "cinematic", "percussion", "stereo"],
+  "description": "Physical-modeling forged steel sword clashes, scabbard blade draws ('shing!'), blacksmith hammer-on-anvil strikes, heavy claymore parries, and melodic singing steel (6-voice stereo).",
+  "playing_tips": "Korkea clash+scrape = miekankilkutus & 'Shing!'-veto; matala alloy + scrape 0 = sepän vasaranisku (alasin); matala clash + pitkä ring = Laulava Teräs.",
   "wasm": {
     "file": "synth.wasm",
-    "sha256": "78eedab6b82b850f658fc97757dd25d17236cfa05279b74f92faf3df109ae3f4",
+    "sha256": "3a3f3d6b32f63d5a1c05b05afe52063ce9da398d79e27ade2ffaf1e545b626ef",
     "abi": "gestate-render-block-v1",
     "sample_rate": 48000,
     "channels": 2,
-    "state_bytes": 530656,
+    "state_bytes": 531808,
     "slot_count": 29,
     "slot_types": [
       "Int",
@@ -117,22 +117,27 @@
   "presets": [
     {
       "id": "steel_clash",
-      "name": "Steel Clash (Miekankilkutus)",
+      "label": "Steel Clash (Miekankilkutus)",
       "knobs": {"clash": 0.88, "scrape": 0.56, "alloy": 0.62, "ring": 0.44, "hall": 0.24}
     },
     {
+      "id": "blacksmith_hammer",
+      "label": "Blacksmith Hammer (Sepän Vasara)",
+      "knobs": {"clash": 0.96, "scrape": 0.0, "alloy": 0.04, "ring": 0.50, "hall": 0.22}
+    },
+    {
       "id": "sword_draw",
-      "name": "Sword Draw (Shing!)",
+      "label": "Sword Draw (Shing!)",
       "knobs": {"clash": 0.18, "scrape": 0.98, "alloy": 0.76, "ring": 0.64, "hall": 0.30}
     },
     {
       "id": "claymore_parry",
-      "name": "Claymore Heavy Parry",
+      "label": "Claymore Heavy Parry",
       "knobs": {"clash": 0.96, "scrape": 0.38, "alloy": 0.16, "ring": 0.56, "hall": 0.32}
     },
     {
       "id": "singing_steel",
-      "name": "Singing Steel (Laulava Teräs)",
+      "label": "Singing Steel (Laulava Teräs)",
       "knobs": {"clash": 0.22, "scrape": 0.32, "alloy": 0.62, "ring": 0.86, "hall": 0.38}
     }
   ],

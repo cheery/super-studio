@@ -6,6 +6,54 @@ from engine.wasm_audition import apply_preview_fx_pipeline
 from .shared import *  # noqa: F401,F403
 
 
+def _synthesize_metronome_turnaround_pcm(
+    phrase_frames: int,
+    count_in_beats: int,
+    bpm: float,
+    sample_rate: int,
+) -> np.ndarray:
+    """Render a stereo dry woodblock metronome turnaround buffer (`phrase_frames + count_in_frames`).
+
+    Silent during the phrase (`[0 .. phrase_frames)`), then plays `count_in_beats` crisp sample-accurate
+    clicks (`Beat 1` accented `1568 Hz` woodblock, `Beats 2..N` warm `1046.5 Hz` clicks) right before wrap.
+    """
+    sr = max(8000, int(sample_rate))
+    spb = 60.0 / max(30.0, float(bpm))
+    n_clicks = max(1, int(count_in_beats))
+    ci_frames = max(1, int(round(n_clicks * spb * sr)))
+    total_frames = max(1, int(phrase_frames)) + ci_frames
+    out = np.zeros((total_frames, 2), dtype=np.float32)
+
+    click_len = max(64, int(round(0.045 * sr)))
+    t = np.arange(click_len, dtype=np.float64) / float(sr)
+    atk_n = max(1, int(round(0.0012 * sr)))
+    atk = np.ones(click_len, dtype=np.float64)
+    atk[:atk_n] = np.linspace(0.0, 1.0, atk_n, dtype=np.float64)
+
+    env_hi = atk * np.exp(-t / 0.011)
+    env_lo = atk * np.exp(-t / 0.009)
+    sig_hi = (
+        0.54
+        * env_hi
+        * (0.68 * np.sin(2.0 * math.pi * 1568.0 * t) + 0.32 * np.sin(2.0 * math.pi * 3136.0 * t))
+    ).astype(np.float32)
+    sig_lo = (
+        0.40
+        * env_lo
+        * (0.72 * np.sin(2.0 * math.pi * 1046.5 * t) + 0.28 * np.sin(2.0 * math.pi * 2093.0 * t))
+    ).astype(np.float32)
+
+    for k in range(n_clicks):
+        pos = int(phrase_frames) + int(round(k * spb * sr))
+        end = min(total_frames, pos + click_len)
+        if end > pos:
+            sig = sig_hi if k == 0 else sig_lo
+            n_copy = end - pos
+            out[pos:end, 0] += sig[:n_copy]
+            out[pos:end, 1] += sig[:n_copy]
+    return out
+
+
 class GessoAudioMixin:
     # --- Preview Mixer Channel Routing (`Key: preview`) ---
 
@@ -124,6 +172,7 @@ class GessoAudioMixin:
         start_frame: int | None = None,
         loop_frames: int | None = None,
         apply_loop_taper: bool = False,
+        extra_channels: Sequence[dict[str, Any]] | None = None,
     ) -> int:
         """Publish preview PCM through the `preview` Mixer channel (when present) or `fallback_key`.
 
@@ -167,8 +216,11 @@ class GessoAudioMixin:
                 out_buf[:fade_in] *= ramp_in[:, None]
             ch_cfg["audio"] = out_buf
 
-        self.audio.publish_scene(channels=[ch_cfg], start_frame=start_frame)
-        return int(len(ch_cfg["audio"]))
+        channels: list[dict[str, Any]] = [ch_cfg]
+        if extra_channels:
+            channels.extend(extra_channels)
+        self.audio.publish_scene(channels=channels, start_frame=start_frame)
+        return int(max(len(ch_cfg["audio"]), *(len(c["audio"]) for c in channels)))
 
     # --- Audio Playback & Live Overlay ---
 
@@ -624,7 +676,12 @@ class GessoAudioMixin:
         threading.Thread(target=_worker, name="super-studio-live-sync", daemon=True).start()
         return True
 
-    def _sync_audio_for_melody(self, *, preserve_position: bool = False) -> None:
+    def _sync_audio_for_melody(
+        self,
+        *,
+        preserve_position: bool = False,
+        start_frame_override: int | None = None,
+    ) -> None:
         if self.audio is None:
             return
         phrase = self._active_phrase()
@@ -645,12 +702,33 @@ class GessoAudioMixin:
             ]
         else:
             shifted_notes = raw_notes
-        loop_sec = span_beats * 60.0 / max(30.0, bpm)
-        loop_frames = max(1, int(round(loop_sec * self.audio.sample_rate)))
+        phrase_sec = span_beats * 60.0 / max(30.0, bpm)
+        phrase_frames = max(1, int(round(phrase_sec * self.audio.sample_rate)))
+        # During live MIDI recording into this phrase, append 4 dry studio metronome click beats at
+        # the end of the phrase before the cursor wraps back to Beat 1!
+        rec_ci_beats = (
+            max(0, int(getattr(self, "_midi_rec_count_in_beats", 4)))
+            if (self._midi_session is not None and self._midi_session.phrase_id == phrase.id)
+            else 0
+        )
+        metro_extra: list[dict[str, Any]] = []
+        if rec_ci_beats > 0:
+            self._midi_rec_phrase_beats = float(span_beats)
+            metro_pcm = _synthesize_metronome_turnaround_pcm(
+                phrase_frames, rec_ci_beats, bpm, self.audio.sample_rate
+            )
+            loop_frames = len(metro_pcm)
+            metro_extra = [{"key": "midi_metronome", "audio": metro_pcm, "gain_db": 0.0, "pan": 0.0}]
+        else:
+            loop_frames = phrase_frames
+        loop_sec = phrase_sec
 
         target_frame = 0
         need_seek = not preserve_position
-        if preserve_position:
+        if start_frame_override is not None:
+            target_frame = max(0, min(loop_frames - 1, int(start_frame_override)))
+            need_seek = True
+        elif preserve_position:
             cur_pos = max(0, int(self.audio.position))
             # Scale frame proportionally when BPM changes so the playhead stays on the exact musical beat
             if self._live_melody_sig is not None and self._live_melody_sig[0] == phrase.id:
@@ -684,13 +762,16 @@ class GessoAudioMixin:
                 knob_curves_sig=p_ksig,
             )
             if pcm is not None and len(pcm) > 0:
+                if rec_ci_beats > 0 and len(pcm) > phrase_frames:
+                    pcm = pcm[:phrase_frames].copy()
                 self._publish_preview_audio(
                     pcm,
                     fallback_key="melody_wasm",
                     trim_db=-6.0,
                     start_frame=target_frame if need_seek else None,
-                    loop_frames=loop_frames,
+                    loop_frames=phrase_frames,
                     apply_loop_taper=True,
+                    extra_channels=metro_extra or None,
                 )
                 self.audio.set_loop(0, loop_frames)
                 if need_seek:
@@ -704,6 +785,7 @@ class GessoAudioMixin:
                     cart.wasm_sha256,
                     pv_sig,
                     p_ksig,
+                    rec_ci_beats,
                 )
                 return
 
@@ -718,17 +800,20 @@ class GessoAudioMixin:
             pcm = render_notes_to_guide(
                 g_notes, dur, sample_rate=self.audio.sample_rate, sec_per_beat=60.0 / max(30.0, bpm)
             )
+            if rec_ci_beats > 0 and len(pcm) > phrase_frames:
+                pcm = pcm[:phrase_frames].copy()
             self._publish_preview_audio(
                 pcm,
                 fallback_key="melody_shells",
                 start_frame=target_frame if need_seek else None,
-                loop_frames=loop_frames,
-                apply_loop_taper=(pv_spec is not None and pv_spec["has_fx"]),
+                loop_frames=phrase_frames,
+                apply_loop_taper=(pv_spec is not None and pv_spec["has_fx"]) or (rec_ci_beats > 0),
+                extra_channels=metro_extra or None,
             )
             self.audio.set_loop(0, loop_frames)
             if need_seek:
                 self.audio.seek(target_frame)
-            self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4), pv_sig)
+            self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4), pv_sig, rec_ci_beats)
             return
         norm_notes = [
             {
@@ -740,6 +825,7 @@ class GessoAudioMixin:
             for nt in shifted_notes
         ]
         self.audio.publish_scene(
+            channels=metro_extra,
             notes=norm_notes,
             bpm=bpm,
             start_frame=target_frame if need_seek else None,
@@ -747,7 +833,7 @@ class GessoAudioMixin:
         self.audio.set_loop(0, loop_frames)
         if need_seek:
             self.audio.seek(target_frame)
-        self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4), pv_sig)
+        self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4), pv_sig, rec_ci_beats)
 
     def _active_score_live_sig(self) -> tuple[Any, ...] | None:
         sc = self._active_score()
@@ -764,7 +850,12 @@ class GessoAudioMixin:
             st_sigs.append((st.get("staff_id"), pid, ph, vid, vh, bool(st.get("mute")), bool(st.get("solo"))))
         return (sc.id, sc.content_hash, bpm, tuple(st_sigs))
 
-    def _sync_audio_for_score(self, *, preserve_position: bool = False) -> bool:
+    def _sync_audio_for_score(
+        self,
+        *,
+        preserve_position: bool = False,
+        start_frame_override: int | None = None,
+    ) -> bool:
         """Render & publish all active staves of the active `score` node simultaneously (`SPEC-032`)."""
         if self.audio is None:
             return False
@@ -785,7 +876,10 @@ class GessoAudioMixin:
 
         target_frame = 0
         need_seek = not preserve_position
-        if preserve_position:
+        if start_frame_override is not None:
+            target_frame = max(0, min(loop_frames - 1, int(start_frame_override)))
+            need_seek = True
+        elif preserve_position:
             cur_pos = max(0, int(self.audio.position))
             if self._live_score_sig is not None and self._live_score_sig[0] == sc_node.id:
                 old_bpm = float(self._live_score_sig[2])
@@ -1302,7 +1396,7 @@ class GessoAudioMixin:
                     self.notebook.push_toast(f"Playback failed: {exc}")
                     self.notebook.push_update()
 
-    def _start_playback(self, *, mode: str = "melody") -> None:
+    def _start_playback(self, *, mode: str = "melody", start_frame: int = 0) -> None:
         self._play_req_seq += 1
         req_seq = self._play_req_seq
         self._play_loading = False
@@ -1311,6 +1405,7 @@ class GessoAudioMixin:
         self._live_track_sig = None
         self._live_score_sig = None
         self._live_realization_sig = None
+        sf = max(0, int(start_frame))
         if self.audio is not None:
             if mode == "track":
                 tsig = self._active_track_live_sig()
@@ -1373,10 +1468,30 @@ class GessoAudioMixin:
                     self._sync_audio_for_melody()
             else:
                 self._warm_track_sig = None
+                if sf > 0:
+                    # Starting on a MIDI Record count-in: freeze advancing briefly while the C slot
+                    # crossfade completes silently so Click 1 fires at 100% full volume!
+                    self.audio.advancing = False
+                    self.audio.set_transport_gates(mix_enabled=False, notes_enabled=False)
+                    self._sync_audio_for_melody(start_frame_override=sf)
+                    self.audio.seek(sf)
+                    self.audio.playing = True
+                    if getattr(self.audio, "_thread", None) is not None:
+                        deadline = time.monotonic() + 0.060
+                        while self.audio.fading and time.monotonic() < deadline:
+                            time.sleep(0.004)
+                    self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
+                    self.audio.advancing = True
+                    # `gestate_host_advancing(1)` must precede `seek(sf)` so the pending seek is never cleared!
+                    self.audio.seek(sf)
+                    self.is_playing = True
+                    self._sync_shell_policy()
+                    self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+                    return
                 self._sync_audio_for_melody()
             self.audio.set_transport_gates(mix_enabled=True, notes_enabled=(mode == "melody"))
-            self.audio.seek(0)
             self.audio.advancing = True
+            self.audio.seek(sf)
             self.audio.playing = True
         self.is_playing = True
         self._sync_shell_policy()
@@ -1471,152 +1586,6 @@ class GessoAudioMixin:
             return {"position_sec": 0.0, "master_peak": 0.0}
         _ = self.audio.fill(frames)
         return self.audio.poll_meters()
-
-    def _build_transport_overlay(self, meters: Mapping[str, Any] | None = None) -> Any:
-        ov = self.gesso.ScreenCanvas()
-        m = dict(meters) if meters is not None else (self.audio.poll_meters() if self.audio else {})
-        peak = max(0.0, min(1.0, float(m.get("master_peak", 0.0))))
-        aud_pair = m.get("audition_peak") or (0.0, 0.0)
-        aud_lv = max(float(aud_pair[0]), float(aud_pair[1])) if isinstance(aud_pair, (list, tuple)) and len(aud_pair) >= 2 else 0.0
-        if not self.is_playing and peak <= 0.005 and aud_lv <= 0.005:
-            return ov
-        pos_sec = float(m.get("position_sec", 0.0))
-        bpm = self._get_bpm()
-        tm_live = getattr(self, "_live_track_tempo_map", None) if self.play_mode == "track" else None
-        beat = tm_live.sec_to_beat(pos_sec) if (tm_live is not None and not tm_live.is_constant) else (pos_sec * bpm / 60.0)
-
-        # BUG-026 + BUG-057 fix: scope vertical cyan playhead strictly to the active editor AND matching `play_mode`!
-        focal = self._focal_node()
-        if self.is_playing and self.view_mode == "lab" and self.play_mode in ("melody", "realization") and self._lab_board_out is not None:
-            bout = self._lab_board_out
-            hx = bout.grid_x + (beat - bout.left_beat) * bout.px_per_beat
-            if bout.grid_x <= hx <= bout.grid_x + bout.grid_w:
-                ov.rounded_rect(
-                    hx - 1.5,
-                    bout.grid_y,
-                    3.0,
-                    bout.grid_h,
-                    fill=self.gesso.Color.from_hex(0x22D3EE),
-                )
-        elif self.view_mode == "editor" and focal is not None:
-            if self.is_playing and focal.kind == "phrase" and self.play_mode in ("melody", "realization"):
-                if self.phrase_view_mode == "steps":
-                    gx, gy, gw, gh = self._step_grid_rect
-                    ts = self._phrase_time_sig(focal)
-                    bpb = beats_per_bar(ts)
-                    n_steps = steps_per_bar(ts)
-                    cur_bar = int(beat // max(0.25, bpb))
-                    if cur_bar == self.step_bar_idx and gw > 16.0:
-                        step_idx = int((beat - cur_bar * bpb) / 0.25)
-                        if 0 <= step_idx < n_steps:
-                            cw_step = gw / float(n_steps)
-                            ov.rounded_rect(
-                                gx + step_idx * cw_step + 1.0,
-                                gy,
-                                max(4.0, cw_step - 2.0),
-                                gh,
-                                corner_radius=4.0,
-                                fill=self.gesso.Color(34, 211, 238, 42),
-                                border_width=1.5,
-                                border_color=self.gesso.Color.from_hex(0x22D3EE),
-                            )
-                elif self.phrase_view_mode == "score" and self._phrase_score_out is not None:
-                    px, py, pw, ph = self._pr_rect
-                    sout = self._phrase_score_out
-                    hx = sout.beat_to_x(beat)
-                    if sout.measure_x0 <= hx <= sout.measure_x0 + sout.measure_w:
-                        ov.rounded_rect(
-                            hx - 1.5,
-                            py + PR_HEADER_H,
-                            3.0,
-                            max(40.0, ph - PR_HEADER_H - PR_HSCROLL_H - 18.0),
-                            fill=self.gesso.Color.from_hex(0x22D3EE),
-                        )
-                else:
-                    px, py, pw, ph = self._pr_rect
-                    grid_x = px + KEY_RAIL_W
-                    grid_w = max(40.0, pw - KEY_RAIL_W)
-                    pr_beat = beat - (self._phrase_lead_beats(focal) if self.play_mode == "melody" else 0.0)
-                    hx = grid_x + (pr_beat - self.pr_left_beat) * self.pr_px_per_beat
-                    if grid_x <= hx <= grid_x + grid_w:
-                        ov.rounded_rect(
-                            hx - 1.5,
-                            py + PR_HEADER_H + PR_RULER_H,
-                            3.0,
-                            self._pr_grid_h(),
-                            fill=self.gesso.Color.from_hex(0x22D3EE),
-                        )
-            elif self.is_playing and focal.kind == "score" and self.play_mode == "score":
-                sx, sy, sw, sh = self._sc_rect
-                mx0 = self._sc_shared_measure_x0
-                mw = self._sc_shared_measure_w
-                hx = mx0 + (beat - self.sc_left_beat) * self.sc_px_per_beat
-                if mx0 <= hx <= mx0 + mw:
-                    ov.rounded_rect(
-                        hx - 1.5,
-                        sy + 2.0,
-                        3.0,
-                        max(40.0, sh - SC_HSCROLL_H - 4.0),
-                        fill=self.gesso.Color.from_hex(0x22D3EE),
-                    )
-            elif self.is_playing and focal.kind == "track" and self.play_mode == "track":
-                tx, ty, tw, th = self._tr_rect
-                grid_x = tx + TR_LANE_W
-                grid_w = max(40.0, tw - TR_LANE_W)
-                hx = grid_x + (beat - self.tr_left_beat) * self.tr_px_per_beat
-                if grid_x <= hx <= grid_x + grid_w:
-                    ov.rounded_rect(
-                        hx - 1.5,
-                        ty + TR_HEADER_H,
-                        3.0,
-                        max(40.0, th - TR_HEADER_H - TR_HSCROLL_H),
-                        fill=self.gesso.Color.from_hex(0x22D3EE),
-                    )
-            elif focal.kind in ("mix_board", "mix_channel", "fx_chain"):
-                ch_peaks = m.get("channel_peaks") or {}
-                for ch_key, (mx, my, mw, mh) in self._mixer_meter_rects.items():
-                    if ch_key == "__master__":
-                        lv = max(peak, aud_lv)
-                    elif ch_key.strip().lower() == "preview":
-                        pair = ch_peaks.get(ch_key) or ch_peaks.get("preview")
-                        ch_lv = max(float(pair[0]), float(pair[1])) if isinstance(pair, (list, tuple)) and len(pair) >= 2 else 0.0
-                        lv = max(ch_lv, aud_lv)
-                    else:
-                        pair = ch_peaks.get(ch_key)
-                        lv = max(float(pair[0]), float(pair[1])) if isinstance(pair, (list, tuple)) and len(pair) >= 2 else 0.0
-                    lv = max(0.0, min(1.0, lv))
-                    if lv > 0.005:
-                        fh = max(2.0, (mh - 2.0) * lv)
-                        bar_col = 0xEF4444 if lv > 0.92 else (0x2DD4BF if ch_key.strip().lower() == "preview" else 0x22C55E)
-                        ov.rounded_rect(
-                            mx + 1.0, my + mh - 1.0 - fh, max(2.0, mw - 2.0), fh, corner_radius=2.0,
-                            fill=self.gesso.Color.from_hex(bar_col),
-                        )
-
-        # Zen Mode Pinned Track Scrubber playhead (`SPEC-046`)
-        if self.is_playing and self.zen_mode and self.play_mode == "track" and self._zen_scrub_rect[2] > 10.0:
-            zx, zy, zw, zh = self._zen_scrub_rect
-            ptr = self._pinned_track()
-            tot_b = max(4.0, self._tr_total_beats(ptr)) if ptr is not None else 16.0
-            frac = max(0.0, min(1.0, beat / tot_b))
-            hx = zx + frac * zw
-            ov.rounded_rect(hx - 1.5, zy + 2.0, 3.0, zh - 4.0, fill=self.gesso.Color.from_hex(0x22D3EE))
-
-        vw, _vh = self._logical_viewport()
-        meter_x = min(vw - 296.0, 816.0)
-        ov.rounded_rect(
-            meter_x, 15.0, 74.0, 14.0, corner_radius=4.0,
-            fill=self.gesso.Color.from_hex(0x0F172A),
-            border_width=1.0,
-            border_color=self.gesso.Color.from_hex(0x334155),
-        )
-        top_lv = max(peak, aud_lv)
-        fill_w = max(2.0, 70.0 * top_lv)
-        ov.rounded_rect(
-            meter_x + 2.0, 17.0, fill_w, 10.0, corner_radius=3.0,
-            fill=self.gesso.Color.from_hex(0xEF4444 if top_lv > 0.92 else 0x22C55E),
-        )
-        return ov
 
     def _build_render_overlay(self, now: float | None = None) -> Any:
         """Animated live progress bar & elapsed timer shown while an async render is running."""

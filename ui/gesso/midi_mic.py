@@ -1,6 +1,7 @@
 """Live MIDI Controller Input (`SPEC-049` / `WRK-029`) and Live Mic Capture (`WRK-054`) Gesso mixin."""
 from __future__ import annotations
 
+from core.instrument_ranges import pitch_label
 from core.midi_cc import (
     MidiCCBinding,
     format_midi_source,
@@ -20,7 +21,11 @@ from engine.midi_input import (
     MidiPortInfo,
     MidiRecordingSession,
 )
-from engine.wasm_audition import BUILTIN_SYNTH_CARTRIDGE_ID, WasmLiveAuditionCache
+from engine.wasm_audition import (
+    BUILTIN_SYNTH_CARTRIDGE_ID,
+    WasmLiveAuditionCache,
+    _pitch_shift_resample,
+)
 
 from .shared import *  # noqa: F401,F403
 
@@ -40,6 +45,9 @@ class GessoMidiMicMixin:
         self._midi_started_playback: bool = False
         self._midi_rec_start_mono: float = 0.0
         self._midi_rec_start_beat: float = 0.0
+        self._midi_rec_phrase_beats: float = 0.0
+        self._midi_rec_count_in_beats: int = 4
+        self._midi_in_turnaround: bool = False
         self._midi_ports_cache: list[MidiPortInfo] = []
         self._midi_dirty_ui: bool = False
         self._midi_beat_override: float | None = None
@@ -209,14 +217,50 @@ class GessoMidiMicMixin:
         elapsed = max(0.0, time.monotonic() - self._midi_rec_start_mono)
         return self._midi_rec_start_beat + elapsed * bpm / 60.0
 
+    def _midi_rec_turnaround_state(self, raw_beat: float | None = None) -> tuple[bool, int, float]:
+        """Return `(in_count_in, click_1_to_N, clamped_phrase_beat)` for the 4-beat metronome loop turnaround."""
+        rb = self._current_midi_beat() if raw_beat is None else max(0.0, float(raw_beat))
+        if (
+            self._midi_session is None
+            or self._midi_rec_phrase_beats <= 0.0
+            or self._midi_rec_count_in_beats <= 0
+            or self._midi_beat_override is not None
+        ):
+            return False, 0, rb
+        if rb >= self._midi_rec_phrase_beats:
+            ci_off = rb - self._midi_rec_phrase_beats
+            click_num = min(self._midi_rec_count_in_beats, max(1, int(ci_off) + 1))
+            return True, click_num, self._midi_rec_phrase_beats
+        return False, 0, rb
+
+    def _midi_close_pass_notes_at_end(self, end_beat: float) -> None:
+        """Close any MIDI notes still held when crossing into the 4-beat turnaround so they never wrap/corrupt."""
+        sess = self._midi_session
+        if sess is None:
+            return
+        eb = max(0.0, float(end_beat))
+        for p, (st_b, vel) in list(sess.active_notes.items()):
+            sess._finalize_note(p, st_b, vel, max(eb, st_b + 0.125))
+        sess.active_notes.clear()
+        for p, (st_b, vel) in list(sess.sustained_notes.items()):
+            sess._finalize_note(p, st_b, vel, max(eb, st_b + 0.125))
+        sess.sustained_notes.clear()
+
     def _hook_midi_rec_start(self, phrase_id: str, raw_q: str, mode: str) -> dict[str, Any]:
         phr = self.controller.graph.get(phrase_id)
         q_beats = self._resolve_midi_quant_beats(raw_q)
         ts = self._phrase_time_sig(phr)
+        bpb = self._phrase_bpb(phr)
+        lead_b = self._phrase_lead_beats(phr)
+        tail_b = self._phrase_tail_beats(phr)
+        p_bars = float(phr.payload.get("length_bars", 4.0))
         self._midi_quantize = raw_q
         self._midi_rec_mode = mode
         self._midi_rec_start_mono = time.monotonic()
         self._midi_rec_start_beat = 0.0
+        self._midi_rec_phrase_beats = max(bpb, lead_b + p_bars * bpb + tail_b)
+        self._midi_rec_count_in_beats = 4
+        self._midi_in_turnaround = False
         self._midi_started_playback = False
         self._midi_session = MidiRecordingSession(
             phrase_id=phrase_id,
@@ -226,34 +270,60 @@ class GessoMidiMicMixin:
         )
         # Companion phrase CC recorder (`SPEC-057` / `WRK-064`): captures Mod Wheel & learned WASM knobs in the same pass!
         self._midi_phrase_cc_session = MidiCCRecordingSession(track_id=phrase_id)
-        # Start live playback (if audio device active and stopped) so musician plays in time
-        if not self.is_playing and self.audio is not None and self.audio.backend != "headless":
-            try:
-                self._start_playback(mode="melody")
-                self._midi_started_playback = True
-            except Exception:
-                pass
+        # Start live playback (if audio device active and stopped) beginning on the 4-beat metronome count-in!
+        if self.audio is not None and self.audio.backend != "headless":
+            if not self.is_playing:
+                try:
+                    bpm = max(30.0, float(self._get_bpm()))
+                    ci_start_frame = int(round(self._midi_rec_phrase_beats * 60.0 / bpm * self.audio.sample_rate))
+                    self._midi_in_turnaround = True
+                    self._set_pr_left_beat(self._pr_min_beat())
+                    self._start_playback(mode="melody", start_frame=ci_start_frame)
+                    self._midi_started_playback = True
+                except Exception:
+                    pass
+            elif self.play_mode == "melody":
+                try:
+                    self._live_melody_sig = None
+                    self._sync_audio_for_melody(preserve_position=True)
+                except Exception:
+                    pass
         return {
             "recording": True,
             "phrase_id": phrase_id,
             "quantize": raw_q,
             "quantize_beats": q_beats,
             "mode": mode,
+            "turnaround_beats": self._midi_rec_count_in_beats,
         }
 
     def _hook_midi_rec_stop(self) -> dict[str, Any]:
         sess = self._midi_session
         cc_sess = self._midi_phrase_cc_session
         started_pb = self._midi_started_playback
+        phr_b_limit = self._midi_rec_phrase_beats
+        raw_end = self._current_midi_beat()
+        end_beat = (
+            min(raw_end, phr_b_limit)
+            if (self._midi_beat_override is None and phr_b_limit > 0.0 and raw_end > phr_b_limit)
+            else raw_end
+        )
         self._midi_session = None
         self._midi_phrase_cc_session = None
         self._midi_started_playback = False
+        self._midi_rec_phrase_beats = 0.0
+        self._midi_in_turnaround = False
+        self._live_melody_sig = None
         if sess is None:
             return {"recording": False, "phrase_id": "", "recorded_count": 0, "curves_created": 0, "curve_ids": []}
-        end_beat = self._current_midi_beat()
         if started_pb and self.is_playing:
             try:
                 self.stop_playback()
+            except Exception:
+                pass
+        elif self.is_playing and self.play_mode == "melody" and self.audio is not None:
+            try:
+                self._sync_audio_for_melody(preserve_position=True)
             except Exception:
                 pass
         g = self.controller.graph
@@ -900,7 +970,26 @@ class GessoMidiMicMixin:
                     )
                     eff_gain = max(0.01, min(2.5, vel_f * gain_mult))
                     played_sample = False
-                    if self._midi_preview_source == "revolver" and abs(bend_semi) < 0.05:
+                    cb_voice = self._cb_midi_voice_payload()
+                    if cb_voice is not None:
+                        hit = self._wasm_audition.get_note_sample(
+                            cb_voice,
+                            ev.pitch,
+                            fx_spec=fx_spec,
+                            sync_if_cold=True,
+                        )
+                        if hit is not None:
+                            pcm, is_perc = hit
+                            if abs(bend_semi) >= 0.05:
+                                pcm = _pitch_shift_resample(pcm, bend_semi)
+                            self.audio.audition_sample(pcm, gain=eff_gain, pitch=ev.pitch)
+                            if is_perc:
+                                self._midi_perc_pitches.add(int(ev.pitch))
+                            else:
+                                self._midi_perc_pitches.discard(int(ev.pitch))
+                            self._cb_last_midi_note = f"{pitch_label(ev.pitch)} ({ev.pitch})"
+                            played_sample = True
+                    if not played_sample and self._midi_preview_source == "revolver" and abs(bend_semi) < 0.05:
                         v = self._active_voice()
                         if v is not None:
                             hit = self._wasm_audition.get_note_sample(v.payload, ev.pitch, fx_spec=fx_spec)
@@ -941,13 +1030,43 @@ class GessoMidiMicMixin:
         # 2. Capture into active recording session if armed
         sess = self._midi_session
         if sess is not None:
-            sess.on_event(ev, self._current_midi_beat())
+            raw_b = self._current_midi_beat()
+            in_ci, _clk, phr_b = self._midi_rec_turnaround_state(raw_b)
+            if not in_ci:
+                sess.on_event(ev, raw_b)
+            else:
+                # During the 4-beat metronome count-in turnaround:
+                # - Note-Off / Sustain release closes any held end-of-bar notes cleanly at `phr_b`
+                # - Early human anticipation right before Beat 1 (last 1/4 beat) snaps cleanly to Beat 0!
+                is_note_on = ev.kind == "note_on" and ev.velocity > 0
+                if not is_note_on:
+                    sess.on_event(ev, phr_b)
+                elif raw_b >= phr_b + max(1, int(self._midi_rec_count_in_beats)) - 0.25:
+                    sess.on_event(ev, 0.0)
         self._midi_dirty_ui = True
 
     def _poll_live_io_ui(self) -> None:
         self._ensure_midi_bindings_loaded()
         self._flush_midi_mixer_edits()
-        if self.midi.connected_port is not None or self.show_midi_modal:
+        if self._midi_session is not None:
+            in_ci, _clk, phr_b = self._midi_rec_turnaround_state()
+            if in_ci and not self._midi_in_turnaround:
+                self._midi_close_pass_notes_at_end(phr_b)
+                self._midi_in_turnaround = True
+                self._midi_dirty_ui = True
+            elif not in_ci and self._midi_in_turnaround:
+                self._midi_in_turnaround = False
+                self._midi_dirty_ui = True
+        if self.show_cartridge_browser and self._cb_midi_play and self._cb_kind == "synth":
+            self._cb_prewarm_selected_for_midi(prioritize=False)
+            cb_v = self._cb_midi_voice_payload()
+            if cb_v is not None:
+                fx_spec = self._build_preview_fx_spec(include_pan_in_sig=True)
+                _, w_c, w_t = self._wasm_audition.status_for_voice(cb_v, fx_spec=fx_spec)
+                if (w_c, w_t) != self._cb_last_warm_pair:
+                    self._cb_last_warm_pair = (w_c, w_t)
+                    self._midi_dirty_ui = True
+        elif self.midi.connected_port is not None or self.show_midi_modal:
             self._maybe_prewarm_midi_voice()
         if self._midi_dirty_ui:
             self._midi_dirty_ui = False

@@ -32,6 +32,7 @@ def _collect_staves_for_node(g: Any, node: Any, *, default_key: str) -> tuple[st
             key=default_key,
             clef="auto",
             rhythm_grid=rgrid,
+            key_changes=pl.get("key_changes"),
         )
         return name, [spec]
 
@@ -50,11 +51,18 @@ def _collect_staves_for_node(g: Any, node: Any, *, default_key: str) -> tuple[st
             if pn.kind != "phrase":
                 continue
             vid = str(st.get("voice_id") or "")
-            v_pl = g.get(vid).payload if (vid and vid in g and g.get(vid).kind == "voice") else None
+            vnode = g.get(vid) if (vid and vid in g and g.get(vid).kind == "voice") else None
+            v_pl = vnode.payload if vnode is not None else None
             rgrid = pn.metadata.get("rhythm_grid") if isinstance(pn.metadata, dict) else None
+            st_disp = (
+                str(st.get("label") or "").strip()
+                or (vnode.name or vnode.label if vnode is not None else "")
+                or (pn.name or str(pn.payload.get("name") or ""))
+                or f"Staff {idx + 1}"
+            )
             staves_out.append(
                 StaffExportSpec(
-                    name=str(st.get("label") or pn.name or pn.payload.get("name") or f"Staff {idx + 1}"),
+                    name=st_disp,
                     notes=list(pn.payload.get("notes") or ()),
                     length_bars=max(sc_bars, float(Decimal(str(pn.payload.get("length_bars", 4))))),
                     time_sig=sc_ts,
@@ -63,6 +71,7 @@ def _collect_staves_for_node(g: Any, node: Any, *, default_key: str) -> tuple[st
                     voice_payload=v_pl,
                     rhythm_grid=rgrid,
                     channel=idx % 15 if (idx % 15) != 9 else 10,
+                    key_changes=pl.get("key_changes"),
                 )
             )
         if not staves_out:

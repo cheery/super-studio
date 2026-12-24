@@ -294,3 +294,132 @@ def test_bug061_desktop_mode_midi_and_mic_use_audio_position_sec(tmp_path: Path)
         studio.run_command("mic.rec_stop")
     finally:
         studio.close()
+
+
+def test_midi_record_4beat_metronome_turnaround_and_playhead_autoscroll(tmp_path: Path) -> None:
+    """When MIDI record sweeps to the end of a phrase, it plays 4 crisp metronome click beats before
+    wrapping back to Beat 1, and auto-scrolls the Piano Roll smoothly after the playhead (snapping
+    back to Bar 1 during count-in).
+    """
+    from ui.gesso_app import GessoStudioApp
+
+    gesso = _import_gesso()
+    studio = GessoStudioApp(tmp_path / "midi_turnaround_scroll", enable_audio=True, start_audio_device=False)
+    try:
+        assert studio.audio is not None
+        # Create an 8-bar (32-beat) phrase at 120 BPM so it exceeds one Piano Roll screen width
+        r_p = studio.run_command('phrase.create name="Long MIDI Loop" bars=8')
+        assert r_p.ok
+        pid = str(r_p.data["node"]["id"])
+        studio._focus_node(pid, open_editor=True)
+        studio.pr_px_per_beat = 56.0  # ~12-14 beats visible on 1280px screen -> 32-beat phrase scrolls!
+
+        # Simulate active desktop audio device (`backend != "headless"`) so midi.rec_start launches melody loop
+        studio.audio._backend = "alsa"
+        with gesso.HeadlessSession(studio.notebook, 1280, 760, software=True) as ui:
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio.pr_left_beat == 0.0
+
+            r_rec = studio.run_command(f"midi.rec_start {pid} quantize=0.25 mode=overdub")
+            assert r_rec.ok and int(r_rec.data.get("turnaround_beats", 0)) == 4
+            assert studio.is_playing is True
+            assert studio.play_mode == "melody"
+
+            sr = studio.audio.sample_rate
+            spb = 0.5  # 120 BPM -> 0.5 s / beat = 24000 frames / beat
+
+            # 0) Pressing Record from stopped IMMEDIATELY starts on the 4-beat metronome count-in (`1-2-3-4`)!
+            studio.audio.fill(64)
+            in_ci0, clk0, phr_b0 = studio._midi_rec_turnaround_state()
+            assert in_ci0 is True and clk0 == 1 and phr_b0 == 32.0
+            # Complete the initial 4-beat count-in -> wraps directly into Beat 0.0 to start sweeping!
+            init_clicks: list[float] = []
+            for k in range(4):
+                # First beat already advanced 64 frames above; fill remaining frames of each beat
+                n_f = int(round(spb * sr)) - (64 if k == 0 else 0)
+                b_ci = studio.audio.fill(n_f)
+                init_clicks.append(float(np.max(np.abs(b_ci[: int(0.08 * sr)]))))
+            assert init_clicks[1] > 0.25 and init_clicks[2] > 0.25 and init_clicks[3] > 0.25
+            studio.audio.fill(64)
+            assert studio.audio.position_sec < 0.05  # wrapped cleanly to Beat 1 (0.0) right after Click 4!
+            assert studio._midi_rec_turnaround_state()[0] is False
+
+            # 1) Playhead auto-scrolls smoothly as cursor sweeps across the 8-bar phrase!
+
+            # Advance to Beat 14.0 (> 80% of visible ~12-beat viewport) -> auto-scrolls forward!
+            studio.audio.seek(int(round(14.0 * spb * sr)))
+            studio.audio.fill(64)
+            scrolled_mid = studio._follow_playhead_scroll()
+            assert scrolled_mid is True
+            assert studio.pr_left_beat > 8.0
+
+            # Advance to Beat 28.0 -> scrolls further right!
+            left_after_14 = studio.pr_left_beat
+            studio.audio.seek(int(round(28.0 * spb * sr)))
+            studio.audio.fill(64)
+            scrolled_far = studio._follow_playhead_scroll()
+            assert scrolled_far is True
+            assert studio.pr_left_beat > left_after_14
+
+            # 2) Sweep into the 4-beat metronome turnaround (beats 32, 33, 34, 35)!
+            studio.audio.fill(int(0.25 * sr))  # let C host startup fade-in complete
+            studio.audio.seek(int(round(32.0 * spb * sr)))
+            # Verify all 4 dry woodblock metronome clicks exist with Beat 1 accented!
+            click_peaks: list[float] = []
+            for k in range(4):
+                beat_buf = studio.audio.fill(int(round(spb * sr)))
+                # First 80 ms of each turnaround beat contains the crisp click; tail is clean silence
+                head_pk = float(np.max(np.abs(beat_buf[: int(0.08 * sr)])))
+                tail_pk = float(np.max(np.abs(beat_buf[int(0.15 * sr) :])))
+                click_peaks.append(head_pk)
+                assert head_pk > 0.25, f"Missing metronome click #{k + 1}: peak={head_pk}"
+                assert tail_pk < 0.01, f"Metronome click #{k + 1} did not decay cleanly: tail={tail_pk}"
+            assert click_peaks[0] > click_peaks[1] * 1.15, f"Expected Beat 1 accent, got {click_peaks}"
+
+            # Right after 4 beats (at 36.0 beats), next block wraps cleanly back to Beat 0!
+            studio.audio.fill(64)
+            assert studio.audio.position_sec < 0.05
+
+            # 3) During Count-In (Beat 33.2 = Click 2):
+            #    - Auto-scroll snaps proactively back to Bar 1 (`pr_left_beat == 0.0`)
+            #    - Stray warm-up note during Click 2 is ignored (does NOT expand phrase to Bar 9!)
+            #    - Early downbeat anticipation at Beat 35.85 snaps cleanly to Beat 0.0!
+            #    - Live transport overlay renders the `● COUNT-IN` banner cleanly for visual check!
+            studio.pr_left_beat = 16.0
+            studio.audio.seek(int(round(33.2 * spb * sr)))
+            studio.audio.fill(64)
+            in_ci, clk, phr_b = studio._midi_rec_turnaround_state()
+            assert in_ci is True and clk == 2 and phr_b == 32.0
+            assert studio._follow_playhead_scroll() is True
+            assert studio.pr_left_beat == 0.0
+
+            # Render visual PNG with Count-In overlay active!
+            ui.apply(studio.notebook.build_update_messages())
+            ov = studio._build_transport_overlay()
+            assert "COUNT-IN" in str(ov.commands)
+            studio.notebook.ctx.patch_overlay("live_transport", ov)
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/midi_rec_count_in_overlay.png").write_bytes(ui.render_png())
+
+            # Stray click-2 warm-up note ignored for recording
+            assert studio.run_command("midi.note_on 62 vel=90").ok
+            assert studio.run_command("midi.note_off 62").ok
+            assert len(studio._midi_session.completed_notes) == 0
+
+            # Early anticipation right before Beat 1 (Beat 35.85) -> starts at Beat 0.0!
+            studio.audio.seek(int(round(35.85 * spb * sr)))
+            studio.audio.fill(64)
+            assert studio.run_command("midi.note_on 60 vel=105").ok
+            studio.audio.seek(int(round(1.0 * spb * sr)))
+            studio.audio.fill(64)
+            assert studio.run_command("midi.note_off 60").ok
+
+            r_stop = studio.run_command("midi.rec_stop")
+            assert r_stop.ok and r_stop.data["recorded_count"] == 1
+            phr_after = studio.controller.graph.get(pid)
+            assert float(phr_after.payload["length_bars"]) == 8.0
+            assert len(phr_after.payload["notes"]) == 1
+            assert float(phr_after.payload["notes"][0]["start_beat"]) == 0.0
+            assert float(phr_after.payload["notes"][0]["dur_beats"]) == 1.0
+    finally:
+        studio.close()

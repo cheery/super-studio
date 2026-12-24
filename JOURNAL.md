@@ -2,6 +2,16 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
+## 2026-12-24 — Session 042: Fix `BUG-066`/`067` & Ship `WRK-066` Score Piano-Roll Ghost Notes (`SPEC-059`) + `WRK-067` Bar-Scoped Key Modulations (`SPEC-060`)
+
+- **Decisions:** `DEC-086`, `DEC-087` (see [DECISIONS.md](DECISIONS.md)).
+
+### Kaizen
+
+- **Learned:** (1) Sharing `_sc_shared_measure_x0` / `_sc_shared_measure_w` between Score Sheet engraving and Score Piano Roll (`ui/gesso/score_roll.py`) gave instant horizontal scrollbar, live cyan playhead, and `_follow_playhead_scroll` parity with zero duplicated transport logic; (2) biasing auto-framing slightly toward visible ghost instruments (plus colored 88-key register-radar ticks inside `score_roll_vscroll`) makes multi-octave counterpoint effortless; (3) computing `compute_key_change_regions()` once in pure `core/notation.py` let Sheet engraving, MusicXML/PDF export, Phrase Piano Roll, and Score Roll all follow bar-scoped modulations cleanly with zero `v1` hash drift (`key_changes` omitted when empty); (4) leaving default Score staff `label == ""` instead of freezing initial Voice names eliminated stale swapped staff labels (`BUG-067`) permanently.
+- **Mistakes & mechanism:** (1) A multi-occurrence `edit_file` target (`if rid == "score_canvas":`) in `ui/gesso/handlers_input.py` matched both `_on_pointer_down` and `_on_wheel` (mirroring `BUG-066` itself!) -> caught immediately by `test_gesso_phrase_score_view_and_multi_stave_partituuri_ui`; always include enough surrounding context when branch names recur; (2) initially called nonexistent `resolve_instrument_spec` instead of `core.instrument_ranges.resolve_instrument_range` -> caught immediately by the headless PNG render on `luonnos_2026-12-24_01`; (3) one `score.update_staff` edit briefly dropped `if "clef" in kw:` -> caught immediately by reading back the edited block and restored before running tests.
+- **Next:** Queue open (`WORK.md` `## Now` empty, 0 open bugs, `tools/gate.py` 7/7 + 0 lamps). Ready for Henri to compose with `Sheet | Roll` ghosts & bar-scoped key modulations on `luonnos_2026-12-24_01`, or pull `WRK-058` (Sampler & Transient Slicer).
+
 ## 2026-12-24 — Session 041: Fix `BUG-064`/`065`, Ship `WRK-057` MIDI CC-Learn, `WRK-062` WASM Knob Automation, `WRK-063` Track Tempo Map, `WRK-064` Phrase-Local Automations, `WRK-065` Quick Sketch & Rename, `playing_tips`, `gestate_sword_steel_v1` & Album 5 (*Titaanien Muisti*)
 
 - **Decisions:** `DEC-082`, `DEC-083`, `DEC-084`, `DEC-085` (see [DECISIONS.md](DECISIONS.md)).
@@ -91,13 +101,3 @@
 - **Learned:** Applying `~/lean/LEAN.md` Session 002's 5S hygiene audit directly to `super-studio` caught four silent governance drifts (`G04` checking `0/55` dated bugs, `225 KB` cold-start ledgers, untracked `670 MB` `albums/`, stale Day-1 docs) and surfaced five vertical monoliths led by `ui/gesso_app.py` (`14,924 L`). Mixin + shared-export decomposition split all five below `2,000 L` with zero API churn.
 - **Mistakes & mechanism:** `check_bugs_schema()` matched bare `status == "fixed"` and failed open on unrecognized statuses (`BUG-056`) -> upgraded `tools/gate.py` to fail closed via `BUG_STATUS_RE` + 10-mutation `--self-test`, split `DECISIONS.md` (`G05` validated), archived old `Done`/`Fixed` history under `docs/archive/`, added non-blocking `L01`/`L02` advisory lamps, added `albums/` to `.gitignore`, modularized `ui/gesso/`, `ui/cmd/`, `engine/runner_*`, `ui/http_server.py`, and `core/arrange.py`, moved song scripts into `tools/songs/`, and standardized `specs/` status headers.
 - **Next:** Factory floor spotless (`0` `L01`/`L02` lamps, `7/7` gates, `242` tests); ready to pull the next roadmap feature card from `WORK.md` (`WRK-029`, `WRK-050`, or `WRK-051`).
-
-## 2026-12-22 — Session 032: Ship `WRK-038` Notation Editor & Partituuri (`SPEC-032`) + `WRK-037` Portable Gestate WASM Audio FX Cartridges (`SPEC-033`)
-
-- **Decisions:** `DEC-050`–`DEC-067` (archived in [DECISIONS.md](DECISIONS.md)).
-
-### Kaizen
-
-- **Learned:** (1) Benchmarking real full-length 10-channel WASM FX projects (`kokeilu3_kaleidoskooppi`, 150 s) caught an x86 IEEE-754 subnormal trap (`27.6 s -> 0.19 s`, `146×` speedup) and a 4,021-hit C `soft_limit` cliff (`0.98 -> 0.753`) that short 2 s test clips never reached; (2) live playback and offline bounce must share identical clip-edge micro-fades (`8 ms` / `25–250 ms`), otherwise offline WAVs sound clean while live editor playback pops on non-zero takes; (3) ear-checking on both full-range monitors and laptop speakers reveals upper-bass masking (`200–400 Hz`) and `2–6 kHz` vocal/shimmer harshness immediately.
-- **Mistakes & mechanism:** (1) `soft_limit(x)` used `if (|x| > 0.98) return tanhf(x)` without checking continuity at the threshold (`tanhf(0.98) = 0.753 != 0.98`) -> now pinned by monotonic/max-step ramp test `test_bug055_smooth_soft_limit_zero_cliff_and_live_clip_edge_declick`; (2) `lab_board` omitted `capture_wheel=True` when first drawn -> now asserted across all 4 board hit regions in `test_bug052_lab_board_wheel_and_scrollbar_vertical_horizontal_scroll`.
-- **Next:** Working tree clean on `main`; next roadmap candidates in `WORK.md` are `WRK-034` (project format compatibility & self-contained project bundle), `WRK-029` (live MIDI controller input), and `WRK-050` (Finnish SVS word-boundary & quantity clarity).
