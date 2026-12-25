@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Queue open — pick top card from `Next` or user request.)*
+*(Empty — ready for next card)*
 
 ## Next (Ordered Roadmap)
 
@@ -15,10 +15,6 @@
 ### WRK-012: [Modal — Month 3] Streaming MIDI-to-Score Partituuri Transcriber (Inverse of `WRK-011`)
 - **Because:** Standard DAW grid quantization destroys rubato, triplets, and voice separation unless you play to a rigid click; the natural inverse of `WRK-011` (`Score → Human Performance`) is a lightweight streaming neural model (`~5–10M`) that listens continuously to free-time MIDI input, tracks tempo/beat phase without a metronome, segments phrases into musical groups, separates voices/hands, and outputs clean quantized Super Studio `phrase` nodes (and Gestate `.notes`) while preserving original expressive timing offsets.
 - **Postcondition:** Trained on aligned score↔performance MIDI (e.g. ASAP + Slakh2100 with synthetic rubato, `~$0.50` on Modal `L4`), verified streaming rolling-window MIDI listener outputting clean beat-aligned score phrases + voice separation into Super Studio & Gestate.
-
-### WRK-072: [Local] Elektron-Style Step Sequencer (Per-Step WASM P-Locks, Hit Probability & Polymetric Lanes)
-- **Because:** Super Studio already has a Step Sequencer and sample-accurate per-block WASM `knob_curves` (`WRK-062`), yet step patterns remain static across loops — missing per-step parameter locks (e.g. Acid 303 cutoff or Choir vowel spikes on single steps), probabilistic ghost hits, and independent polymetric lane lengths (`5/16` over `4/4`).
-- **Postcondition:** Optional backward-compatible step `p_locks`, `prob`, and lane loop-length metadata (`core/kinds.py`, omitted when default for zero `v1` hash drift), deterministic seeded evaluation into WASM synth knob curves & MIDI notes, and tactile Step Sequencer UI controls verified by unit tests & ear-check.
 
 ### WRK-074: [Local] Microtonal Tuning Support (`.scl` Scala Files & Just Intonation for WASM Synths)
 - **Because:** Piano Roll, MIDI audition, and all 25 Gestate WASM synths currently assume fixed 12-TET (`440 * 2^((p-69)/12)`), preventing composers from exploring pure *Just Intonation*, Bohlen-Pierce, or historical/experimental `.scl` Scala tunings on ambient and physical-modeling instruments.
@@ -35,7 +31,12 @@
 
 ## Done
 
-> Showing the 18 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-055`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 19 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-055`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-072: [Local] Elektron-Style Step Sequencer (Per-Step WASM P-Locks, Hit Probability & Polymetric Lanes) (`SPEC-068`)
+- **Because:** Super Studio already has a Step Sequencer and sample-accurate per-block WASM `knob_curves` (`WRK-062`), yet step patterns remain static across loops — missing per-step parameter locks (e.g. Acid 303 cutoff or Choir vowel spikes on single steps), probabilistic ghost hits, and independent polymetric lane lengths (`5/16` over `4/4`).
+- **Spec:** `specs/068-elektron-step-sequencer-plocks-prob-polymeter.md`
+- **Postcondition:** Shipped optional canonical `note.prob` (`(0, 1]`, omitted at `1.0`), `note.p_locks` (`{knob_id: val}`, omitted when empty), and `phrase.lane_lengths` (`{pitch: 1..64}`, omitted when empty) in `core/kinds.py` with zero `v1` golden-fixture hash drift; pure-stdlib `core/step_seq.py` (`G06` clean) implementing polymetric lane tiling (`expand_polymetric_notes`), deterministic SHA-256 seeded hit probability, and step-interpolated per-step WASM P-Lock `knob_curves` (`build_plock_knob_curves`, `merge_knob_curves`, `evaluate_step_sequencer_phrase`); unified offline rendering (`engine/runner.py`, `engine/runner_mix.py`) and live Step Sequencer `Space` preview (`ui/gesso/audio.py`, `ui/gesso/step_elektron.py`); fail-closed 1-step-Undo `step.{set_plock,set_prob,set_lane_len}` verbs (`ui/cmd/step_elektron.py`); and upgraded Step Sequencer UI (`ui/gesso/step_elektron.py`) with per-row polymetric pills (`5s`/`7s`/`16`) + cyan wrapped ghost dots, amber `P` & `%` pad badges, cyan selected-step highlight, and bottom Elektron Step Lock Bar (`Prob`, WASM knob dropdown/slider, `× Lock`); verified by `tests/test_wrk072_elektron_step_sequencer.py` + step/automation/compat/headless suites (`20 passed in 8.17s`), ear-checked `/tmp/wrk072_acid303_plock_earcheck.wav` (distinct dark vs. screaming resonant TB-303 squelch per step, zero clicks), visually inspected `/tmp/wrk072_step_elektron_ui.png` (zero overlap/tofu), and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
 
 ### WRK-071: [Local] Audio-to-MIDI Pitch & Onset Tracker (Hum / Whistle / Mic → Editable `phrase` Notes) (`SPEC-067`)
 - **Because:** Singing, humming, or whistling a melody idea is often faster than clicking notes or playing a keyboard, yet `WRK-054` mic takes currently stay locked as raw audio realizations with no local way to extract a clean quantized `phrase` ready for Piano, Cello, Choir, or Finnish SVS.

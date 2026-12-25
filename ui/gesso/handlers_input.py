@@ -459,15 +459,25 @@ class GessoInputHandlersMixin:
                 if btn == "right":
                     self.run_command(format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, cycle=False), ctx=ctx, toast=False)
                 elif btn == "left":
+                    mods_st = ev.get("modifiers") or {}
+                    if bool(mods_st.get("shift")):
+                        self._step_selected_cell = (pitch, beat)
+                        self._render_studio(ctx)
+                        return
                     def_vel = 114 if (step_idx % sub_steps == 0) else 104
                     res = self.run_command(
                         format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, dur=0.25, vel=def_vel, cycle=True),
                         ctx=ctx,
                         toast=False,
                     )
-                    if res.ok and res.data.get("action") != "off" and self.audio is not None:
-                        v_aud = max(0.25, min(1.0, float(res.data.get("velocity", 104)) / 127.0))
-                        self.audio.audition_note(pitch, velocity=v_aud, duration_sec=0.22)
+                    if res.ok and res.data.get("action") != "off":
+                        self._step_selected_cell = (pitch, beat)
+                        if self.audio is not None:
+                            v_aud = max(0.25, min(1.0, float(res.data.get("velocity", 104)) / 127.0))
+                            self.audio.audition_note(pitch, velocity=v_aud, duration_sec=0.22)
+                return
+
+            if rid.startswith("step_len:") and self._handle_step_elektron_pointer(rid, btn, ctx):
                 return
 
             if rid.startswith("step_row:"):

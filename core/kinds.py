@@ -264,6 +264,23 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
             norm_shells = normalize_note_shells(note["shells"], field_name=f"phrase.notes[{idx}].shells")
             if norm_shells:
                 entry["shells"] = norm_shells
+        if "prob" in note and note["prob"] is not None:
+            prob_s = canonical_decimal_str(note["prob"])
+            prob_d = Decimal(prob_s)
+            if prob_d <= 0 or prob_d > Decimal("1"):
+                raise PayloadValidationError(f"`phrase.notes[{idx}].prob` must be in (0, 1], got {prob_s}")
+            if prob_d < Decimal("1"):
+                entry["prob"] = prob_s
+        if "p_locks" in note and note["p_locks"] is not None:
+            raw_pl = note["p_locks"]
+            if not isinstance(raw_pl, dict):
+                raise PayloadValidationError(f"`phrase.notes[{idx}].p_locks` must be a dict")
+            pl_clean: dict[str, str] = {}
+            for pk, pv in sorted(raw_pl.items()):
+                k_str = _require_str("phrase", f"notes[{idx}].p_locks key", pk, allow_empty=False).strip()
+                pl_clean[k_str] = canonical_decimal_str(pv)
+            if pl_clean:
+                entry["p_locks"] = pl_clean
         notes.append(entry)
     lyrics_text = _require_str("phrase", "lyrics_text", d.get("lyrics_text", ""), allow_empty=True)
     language = _require_str("phrase", "language", d.get("language", "fi"), allow_empty=True)
@@ -332,6 +349,23 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
     key_changes = _normalize_key_changes("phrase", d.get("key_changes"))
     if key_changes:
         out["key_changes"] = key_changes
+    raw_ll = d.get("lane_lengths")
+    if raw_ll is not None:
+        if not isinstance(raw_ll, dict):
+            raise PayloadValidationError("`phrase.lane_lengths` must be a dict of {pitch: steps}")
+        ll_clean: dict[str, int] = {}
+        for rk, rv in sorted(raw_ll.items(), key=lambda kv: int(str(kv[0]))):
+            try:
+                p_int = int(str(rk).strip())
+            except ValueError as exc:
+                raise PayloadValidationError(f"`phrase.lane_lengths` pitch key must be int in 0..127, got {rk!r}") from exc
+            if not (0 <= p_int <= 127):
+                raise PayloadValidationError(f"`phrase.lane_lengths` pitch key out of 0..127: {p_int}")
+            if isinstance(rv, bool) or not isinstance(rv, int) or not (1 <= rv <= 64):
+                raise PayloadValidationError(f"`phrase.lane_lengths[{p_int}]` must be int in 1..64, got {rv!r}")
+            ll_clean[str(p_int)] = rv
+        if ll_clean:
+            out["lane_lengths"] = ll_clean
     return out
 
 

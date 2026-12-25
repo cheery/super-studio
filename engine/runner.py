@@ -30,15 +30,49 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         return self._engines[engine_id]
 
     @staticmethod
+    def _resolve_wasm_base_knobs(voice: Node, params: Mapping[str, Any] | None = None) -> dict[str, float]:
+        """Resolve baseline WASM knob values (cartridge defaults overlaid with voice/render knobs) for P-Lock restore."""
+        out: dict[str, float] = {}
+        if str(voice.payload.get("engine_id") or "").strip().lower() == "wasm_synth":
+            cid = str(voice.payload.get("model_ref") or (voice.payload.get("default_params") or {}).get("cartridge_id") or "").strip()
+            if cid:
+                try:
+                    from .wasm_cartridge import resolve_cartridge
+
+                    out.update(resolve_cartridge(cid).default_knob_values())
+                except Exception:
+                    pass
+        for src in ((voice.payload.get("default_params") or {}).get("knobs"), (params or {}).get("knobs")):
+            if isinstance(src, Mapping):
+                for k, v in src.items():
+                    try:
+                        out[str(k)] = float(v)
+                    except (TypeError, ValueError):
+                        continue
+        return out
+
+    @staticmethod
     def _prepare_phrase_render_spec(
-        phrase: Node, *, bpm: float
+        phrase: Node,
+        *,
+        bpm: float,
+        seed: int = 42,
+        base_knobs: Mapping[str, float] | None = None,
     ) -> tuple[tuple[dict[str, Any], ...], float, float, float, float | None]:
-        """Prepare `(render_notes, req_length_bars, bpb, phrase_lead_sec, phrase_core_sec)` honoring Front/Back tails (`SPEC-052`)."""
+        """Prepare `(render_notes, req_length_bars, bpb, phrase_lead_sec, phrase_core_sec)` honoring Front/Back tails (`SPEC-052`) & Elektron steps (`SPEC-068`)."""
+        from core.step_seq import evaluate_step_sequencer_phrase, has_elektron_features
+
         bpb = beats_per_bar(phrase.payload.get("time_sig", "4/4"))
         core_bars = float(Decimal(phrase.payload["length_bars"]))
         lead_b = float(Decimal(str(phrase.payload.get("lead_in_beats", "0"))))
         tail_b = float(Decimal(str(phrase.payload.get("tail_out_beats", "0"))))
-        raw_notes = tuple(phrase.payload["notes"])
+        if has_elektron_features(phrase.payload):
+            eval_notes, _pl = evaluate_step_sequencer_phrase(
+                phrase.payload, seed=seed, base_knobs=base_knobs, lead_in_beats=lead_b
+            )
+            raw_notes = tuple(eval_notes)
+        else:
+            raw_notes = tuple(phrase.payload["notes"])
         if lead_b <= 1e-6 and tail_b <= 1e-6:
             return raw_notes, core_bars, bpb, 0.0, None
         spb = 60.0 / max(20.0, float(bpm))
@@ -51,6 +85,29 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             shifted.append(nc)
         req_bars = (lead_b + core_beats + tail_b) / max(0.25, bpb)
         return tuple(shifted), req_bars, bpb, round(lead_b * spb, 4), round(core_beats * spb, 4)
+
+    @classmethod
+    def collect_effective_phrase_knob_curves(
+        cls,
+        graph: ProvenanceGraph,
+        phrase: Node,
+        voice: Node,
+        *,
+        seed: int = 42,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, list[tuple[float, float, list[dict[str, Any]]]]]:
+        """Merge `phrase.automations` and Elektron per-step `p_locks` into WASM `knob_curves` (`SPEC-068`)."""
+        from core.step_seq import evaluate_step_sequencer_phrase, has_elektron_features, merge_knob_curves
+
+        lead_b = float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
+        phr_kcurves, _cids, _sig = cls.collect_phrase_knob_curves(graph, phrase, lead_in_beats=lead_b)
+        plock_curves: dict[str, list[tuple[float, float, list[dict[str, Any]]]]] = {}
+        if has_elektron_features(phrase.payload):
+            bk = cls._resolve_wasm_base_knobs(voice, params)
+            _en, plock_curves = evaluate_step_sequencer_phrase(
+                phrase.payload, seed=seed, base_knobs=bk, lead_in_beats=lead_b
+            )
+        return merge_knob_curves(phr_kcurves, plock_curves)
 
     @staticmethod
     def collect_phrase_knob_curves(
@@ -503,10 +560,16 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         ref_path = self._resolve_timbre_ref_path(graph, voice)
         caption = self._resolve_voice_caption(graph, voice)
 
-        ren_notes, ren_bars, ren_bpb, phr_lead_s, phr_core_s = self._prepare_phrase_render_spec(phrase, bpm=bpm)
+        ren_notes, ren_bars, ren_bpb, phr_lead_s, phr_core_s = self._prepare_phrase_render_spec(
+            phrase, bpm=bpm, seed=resolved_seed
+        )
         req_params = dict(merged_params)
-        if phr_kcurves and target_engine_id == "wasm_synth" and "knob_curves" not in req_params:
-            req_params["knob_curves"] = phr_kcurves
+        if target_engine_id == "wasm_synth" and "knob_curves" not in req_params:
+            eff_kc = self.collect_effective_phrase_knob_curves(
+                graph, phrase, voice, seed=resolved_seed, params=req_params
+            )
+            if eff_kc:
+                req_params["knob_curves"] = eff_kc
         req = RenderRequest(
             phrase_notes=ren_notes,
             length_bars=ren_bars,
@@ -787,12 +850,12 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             section_name = str(orig.params.get("section_name", ""))
             sample_rate = int(orig.params.get("sample_rate", 48000))
 
-            ren_notes, ren_bars, ren_bpb, phr_lead_s, phr_core_s = self._prepare_phrase_render_spec(phrase, bpm=bpm)
+            ren_notes, ren_bars, ren_bpb, phr_lead_s, phr_core_s = self._prepare_phrase_render_spec(
+                phrase, bpm=bpm, seed=seed
+            )
             rec_params = dict(render_params)
             if engine.engine_id == "wasm_synth" and "knob_curves" not in rec_params:
-                pkc, _pcids, _psig = self.collect_phrase_knob_curves(
-                    graph, phrase, lead_in_beats=float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
-                )
+                pkc = self.collect_effective_phrase_knob_curves(graph, phrase, voice, seed=seed, params=rec_params)
                 if pkc:
                     rec_params["knob_curves"] = pkc
             req = RenderRequest(
@@ -1264,12 +1327,12 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             section_name = str(orig.params.get("section_name", ""))
             sample_rate = int(orig.params.get("sample_rate", 48000))
 
-            ren_notes, ren_bars, ren_bpb, phr_lead_s, phr_core_s = self._prepare_phrase_render_spec(phrase, bpm=bpm)
+            ren_notes, ren_bars, ren_bpb, phr_lead_s, phr_core_s = self._prepare_phrase_render_spec(
+                phrase, bpm=bpm, seed=seed
+            )
             rec_params = dict(render_params)
             if engine.engine_id == "wasm_synth" and "knob_curves" not in rec_params:
-                pkc, _pcids, _psig = self.collect_phrase_knob_curves(
-                    graph, phrase, lead_in_beats=float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
-                )
+                pkc = self.collect_effective_phrase_knob_curves(graph, phrase, voice, seed=seed, params=rec_params)
                 if pkc:
                     rec_params["knob_curves"] = pkc
             req = RenderRequest(

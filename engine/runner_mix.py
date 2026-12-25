@@ -479,8 +479,14 @@ class RunnerMixMixin:
 
         if phrase_id not in graph:
             return np.zeros((max(1, int(0.1 * sample_rate)), 2), dtype=np.float32), 0.0, 0.0
+        from core.step_seq import evaluate_step_sequencer_phrase, has_elektron_features
+
         phrase = graph.get(phrase_id)
-        notes = list(phrase.payload.get("notes") or [])
+        notes = (
+            evaluate_step_sequencer_phrase(phrase.payload, seed=42)[0]
+            if has_elektron_features(phrase.payload)
+            else list(phrase.payload.get("notes") or [])
+        )
         ts = str(phrase.payload.get("time_sig") or "4/4")
         bpb = max(0.25, beats_per_bar(ts))
         bars = float(Decimal(str(phrase.payload.get("length_bars", "4"))))

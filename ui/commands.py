@@ -9,6 +9,7 @@ from .cmd import (
     CmdPhraseVoiceScoreMixin,
     CmdProceduralLabMixin,
     CmdSamplerMixin,
+    CmdStepElektronMixin,
     CmdTrackMixerMixin,
     CmdVariationsMixin,
 )
@@ -53,7 +54,7 @@ class ScriptRunResult:
         }
 
 
-class CommandBus(CmdBulkAuthoringMixin, CmdSamplerMixin, CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, CmdInterchangeMixin, CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerMixin):
+class CommandBus(CmdStepElektronMixin, CmdBulkAuthoringMixin, CmdSamplerMixin, CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, CmdInterchangeMixin, CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerMixin):
     """Single command execution & transcript recording bus for Super Studio (`SPEC-015`)."""
 
     def __init__(
@@ -147,6 +148,7 @@ class CommandBus(CmdBulkAuthoringMixin, CmdSamplerMixin, CmdCartridgeLibraryMixi
         g = c.graph
 
         for handler in (
+            self._dispatch_step_elektron,
             self._dispatch_bulk_authoring,
             self._dispatch_sampler,
             self._dispatch_cartridge_library,

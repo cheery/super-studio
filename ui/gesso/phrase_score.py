@@ -8,9 +8,10 @@ from core.instrument_ranges import (
     resolve_instrument_range,
 )
 from .shared import *  # noqa: F401,F403
+from .step_elektron import GessoStepElektronMixin
 
 
-class GessoPhraseScoreMixin:
+class GessoPhraseScoreMixin(GessoStepElektronMixin):
     def _active_playability_report(
         self,
         voice: Node | None,
@@ -665,157 +666,6 @@ class GessoPhraseScoreMixin:
                 f"Score ({eng.clef} · {key_str} · {ts})  ·  Click: Add/Select  ·  Drag: Move  ·  R-Click: Delete",
                 pw - 20.0, 9.5, mono=True,
             ),
-            font_size=9.5, mono=True, color=C.from_hex(0x64748B),
-        )
-
-    def _render_step_sequencer_body(
-        self,
-        ctx: Any,
-        px: float,
-        py: float,
-        pw: float,
-        ph: float,
-        phrase: Node | None,
-        voice: Node | None,
-        notes: list[dict[str, Any]],
-        length_bars: float,
-    ) -> None:
-        """Render the 16-step pad matrix over canonical `phrase` notes (`SPEC-022` / `WRK-015`)."""
-        nb = self.notebook
-        sc = ctx.screen
-        C = self.gesso.Color
-
-        max_bars = max(1, int(math.ceil(length_bars)))
-        self.step_bar_idx = max(0, min(max_bars - 1, self.step_bar_idx))
-        eff_mode = self._resolve_step_lane_mode(phrase, voice)
-        lanes = self._step_sequencer_lanes(phrase, voice)
-
-        # Header controls for Steps view
-        nb.segmented_tabs(
-            "step_lane_tabs",
-            [("kit", "Kit"), ("scale", "Scale")],
-            value=eff_mode,
-            rect=(px + pw - 318.0, py + 3.0, 96.0, 22.0),
-        )
-        if eff_mode == "scale":
-            nb.button("btn_step_oct_down", "-8", accent=C.from_hex(0x475569), rect=(px + pw - 216.0, py + 3.0, 26.0, 22.0))
-            nb.button("btn_step_oct_up", "+8", accent=C.from_hex(0x475569), rect=(px + pw - 186.0, py + 3.0, 26.0, 22.0))
-        nb.button("btn_step_bar_prev", "<", accent=C.from_hex(0x334155), rect=(px + pw - 152.0, py + 3.0, 22.0, 22.0))
-        sc.text(
-            px + pw - 126.0, py + 8.0,
-            f"B{self.step_bar_idx + 1}/{max_bars}",
-            font_size=10.5, mono=True, bold=True, color=C.from_hex(0x38BDF8),
-        )
-        nb.button("btn_step_bar_next", ">", accent=C.from_hex(0x334155), rect=(px + pw - 86.0, py + 3.0, 22.0, 22.0))
-        nb.button("btn_pr_bars_dec", "−b", accent=C.from_hex(0x334155), rect=(px + pw - 58.0, py + 3.0, 25.0, 22.0))
-        nb.button("btn_pr_bars_inc", "+b", accent=C.from_hex(0x334155), rect=(px + pw - 30.0, py + 3.0, 25.0, 22.0))
-
-        # Grid geometry (adaptive steps/bar from Phrase `time_sig` — `WRK-027`)
-        ts = self._phrase_time_sig(phrase)
-        bpb = beats_per_bar(ts)
-        n_steps = steps_per_bar(ts)
-        sub_steps = max(1, int(round(beat_subdivision(ts) / 0.25)))
-        rail_w = 118.0
-        col_hdr_h = 20.0
-        footer_h = 20.0
-        gx = px + rail_w
-        gy = py + PR_HEADER_H + col_hdr_h
-        gw = max(160.0, pw - rail_w - 8.0)
-        gh = max(140.0, ph - PR_HEADER_H - col_hdr_h - footer_h - 4.0)
-        n_rows = max(1, len(lanes))
-        col_w = gw / float(n_steps)
-        row_h = gh / n_rows
-        self._step_grid_rect = (gx, gy, gw, gh)
-        self._step_col_w = col_w
-        self._step_row_h = row_h
-
-        # Index active notes in the current bar by `(pitch, step_idx)` -> velocity
-        bar_start = self.step_bar_idx * bpb
-        active_cells: dict[tuple[int, int], int] = {}
-        for nt in notes:
-            st = float(nt.get("start_beat", 0.0))
-            if bar_start - 0.04 <= st < bar_start + bpb - 0.04:
-                s_idx = int(round((st - bar_start) / 0.25))
-                if 0 <= s_idx < n_steps:
-                    p_int = int(nt.get("pitch", 60))
-                    v_int = int(nt.get("velocity", 104))
-                    active_cells[(p_int, s_idx)] = max(active_cells.get((p_int, s_idx), 0), v_int)
-
-        # Column header numbers (`1 · · · 2 · · · ...`)
-        sc.rounded_rect(px + 1, py + PR_HEADER_H, pw - 2, col_hdr_h, fill=C.from_hex(0x0D1526))
-        sc.text(px + 10, py + PR_HEADER_H + 4, "KIT PIECE" if eff_mode == "kit" else f"SCALE ({self._get_key()})", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
-        for s_i in range(n_steps):
-            cx_s = gx + s_i * col_w
-            is_beat = (s_i % sub_steps == 0)
-            lbl_s = str(s_i // sub_steps + 1) if is_beat else "·"
-            sc.text(
-                cx_s + col_w * 0.34, py + PR_HEADER_H + 4,
-                lbl_s, font_size=10.0, mono=True, bold=is_beat,
-                color=C.from_hex(0xE2E8F0 if is_beat else 0x475569),
-            )
-
-        # Rows & adaptive Step Pads
-        for r_idx, (pitch, label, accent_hex) in enumerate(lanes):
-            ry = gy + r_idx * row_h
-            sc.rounded_rect(
-                px + 4.0, ry + 2.0, rail_w - 8.0, max(12.0, row_h - 4.0), corner_radius=4.0,
-                fill=C.from_hex(0x111B2E), border_width=1.0, border_color=C.from_hex(0x1E293B),
-            )
-            sc.rounded_rect(px + 6.0, ry + 5.0, 4.0, max(6.0, row_h - 10.0), corner_radius=2.0, fill=C.from_hex(accent_hex))
-            sc.text(
-                px + 14.0, ry + max(4.0, (row_h - 12.0) * 0.5),
-                self._trunc(label, rail_w - 40.0, 10.5),
-                font_size=10.5, bold=True, color=C.from_hex(0xE2E8F0),
-            )
-            sc.hit_region(f"step_row:{r_idx}", px + 4.0, ry + 2.0, rail_w - 28.0, max(12.0, row_h - 4.0), cursor="pointer")
-            clr_x = px + rail_w - 22.0
-            sc.text(clr_x + 4.0, ry + max(4.0, (row_h - 12.0) * 0.5), "×", font_size=10.5, mono=True, color=C.from_hex(0x64748B))
-            sc.hit_region(f"step_clear:{r_idx}", clr_x, ry + 2.0, 18.0, max(12.0, row_h - 4.0), cursor="pointer")
-
-            for s_i in range(n_steps):
-                sx = gx + s_i * col_w
-                grp_alt = ((s_i // sub_steps) % 2 == 0)
-                pad_x = sx + 2.0
-                pad_y = ry + 3.0
-                pad_w = max(8.0, col_w - 4.0)
-                pad_h = max(10.0, row_h - 6.0)
-                vel = active_cells.get((pitch, s_i), 0)
-                if vel > 0:
-                    if vel > 115:
-                        sc.rounded_rect(
-                            pad_x, pad_y, pad_w, pad_h, corner_radius=4.0,
-                            fill=C.from_hex(accent_hex), border_width=1.6, border_color=C.from_hex(0xF8FAFC),
-                        )
-                        sc.text(pad_x + pad_w * 0.34, pad_y + max(2.0, pad_h * 0.22), "▲", font_size=9.0, color=C.from_hex(0x0B1220))
-                    elif vel >= 80:
-                        sc.rounded_rect(
-                            pad_x, pad_y, pad_w, pad_h, corner_radius=4.0,
-                            fill=C.from_hex(accent_hex), border_width=1.0, border_color=C.from_hex(0x0F172A),
-                        )
-                    else:
-                        sc.rounded_rect(
-                            pad_x, pad_y, pad_w, pad_h, corner_radius=4.0,
-                            fill=C.from_hex(0x162238 if grp_alt else 0x0F172A),
-                            border_width=1.0, border_color=C.from_hex(accent_hex),
-                        )
-                        gh_fill = max(4.0, pad_h * 0.45)
-                        sc.rounded_rect(
-                            pad_x + 2.0, pad_y + pad_h - gh_fill - 1.0, max(4.0, pad_w - 4.0), gh_fill, corner_radius=2.5,
-                            fill=C.from_hex(accent_hex),
-                        )
-                else:
-                    sc.rounded_rect(
-                        pad_x, pad_y, pad_w, pad_h, corner_radius=4.0,
-                        fill=C.from_hex(0x131E33 if grp_alt else 0x0E1627),
-                        border_width=1.0, border_color=C.from_hex(0x1E293B),
-                    )
-
-        sc.hit_region("step_grid", gx, gy, gw, gh, capture_drag=False, capture_wheel=True, cursor="pointer")
-
-        fy = gy + gh + 3.0
-        sc.text(
-            px + 10.0, fy,
-            "Click: Normal -> Accent ▲ -> Ghost -> Off  ·  Right-click: Erase  ·  Row: Audition  ·  Canonical Phrase notes",
             font_size=9.5, mono=True, color=C.from_hex(0x64748B),
         )
 

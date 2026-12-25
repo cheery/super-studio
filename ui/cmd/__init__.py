@@ -6,6 +6,7 @@ from .live_io import CmdLiveIOMixin
 from .phrase_voice_score import CmdPhraseVoiceScoreMixin
 from .procedural_lab import CmdProceduralLabMixin
 from .sampler import CmdSamplerMixin
+from .step_elektron import CmdStepElektronMixin
 from .track_mixer import CmdTrackMixerMixin
 from .variations import CmdVariationsMixin
 
@@ -17,6 +18,7 @@ __all__ = [
     "CmdPhraseVoiceScoreMixin",
     "CmdProceduralLabMixin",
     "CmdSamplerMixin",
+    "CmdStepElektronMixin",
     "CmdTrackMixerMixin",
     "CmdVariationsMixin",
 ]

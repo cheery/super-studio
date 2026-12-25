@@ -734,12 +734,14 @@ class GessoAudioMixin:
         phrase = self._active_phrase()
         if phrase is None:
             return
-        raw_notes = list(phrase.payload.get("notes") or [])
+        from core.step_seq import merge_knob_curves
+
         bpm = float(self._get_bpm())
         length_bars = float(phrase.payload.get("length_bars", 4.0))
         bpb = self._phrase_bpb(phrase)
         lead_b = self._phrase_lead_beats(phrase)
         tail_b = self._phrase_tail_beats(phrase)
+        raw_notes, plock_curves_live = self._eval_melody_elektron(phrase, lead_b)
         span_beats = lead_b + length_bars * bpb + tail_b
         span_bars = span_beats / max(0.25, bpb)
         if lead_b > 1e-6:
@@ -799,6 +801,8 @@ class GessoAudioMixin:
         if wv_pair is not None and shifted_notes:
             wv, cart = wv_pair
             p_kc, _pcids, p_ksig = self.controller.runner.collect_phrase_knob_curves(self.controller.graph, phrase, lead_in_beats=lead_b)
+            eff_kc = merge_knob_curves(p_kc, plock_curves_live) if plock_curves_live else p_kc
+            eff_ksig = (p_ksig, json.dumps(plock_curves_live, sort_keys=True)) if plock_curves_live else p_ksig
             pcm = self._render_wasm_preview_pcm(
                 wv,
                 cart,
@@ -807,8 +811,8 @@ class GessoAudioMixin:
                 bpm=bpm,
                 bpb=bpb,
                 sample_rate=self.audio.sample_rate,
-                knob_curves=p_kc or None,
-                knob_curves_sig=p_ksig,
+                knob_curves=eff_kc or None,
+                knob_curves_sig=eff_ksig,
             )
             if pcm is not None and len(pcm) > 0:
                 if rec_ci_beats > 0 and len(pcm) > phrase_frames:
@@ -833,8 +837,9 @@ class GessoAudioMixin:
                     wv.content_hash,
                     cart.wasm_sha256,
                     pv_sig,
-                    p_ksig,
+                    eff_ksig,
                     rec_ci_beats,
+                    int(self.seed_value),
                 )
                 return
 

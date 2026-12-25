@@ -166,6 +166,14 @@ from .shells import (
     slide_pitch_offset_st,
     toggle_note_shell,
 )
+from .step_seq import (
+    STEP_BEATS,
+    build_plock_knob_curves,
+    evaluate_step_sequencer_phrase,
+    expand_polymetric_notes,
+    has_elektron_features,
+    merge_knob_curves,
+)
 
 __all__ = [
     "ChordPlayabilityResult",
@@ -236,6 +244,12 @@ __all__ = [
     "SchemaVersionError",
     "MigrationStep",
     "migrate_graph_dict",
+    "STEP_BEATS",
+    "build_plock_knob_curves",
+    "evaluate_step_sequencer_phrase",
+    "expand_polymetric_notes",
+    "has_elektron_features",
+    "merge_knob_curves",
     "TIME_SIG_PRESETS",
     "ThawOrigin",
     "UnknownNodeKindError",

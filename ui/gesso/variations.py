@@ -33,6 +33,8 @@ class GessoVariationsMixin:
             self._sync_render_anchor()
 
     def _wire_variation_handlers(self, nb: Any) -> None:
+        self._wire_step_elektron_handlers(nb)
+
         @nb.on_click("btn_tr_fork_var")
         def _on_tr_fork_var(ctx: Any) -> None:
             self._track_fork_selected(ctx, place="replace")
