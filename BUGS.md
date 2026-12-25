@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-080: `Stem Synth v2` Band Context Ignores Specific `target_realization_id`, `draft_phrase` Clip Placement, and Nested Sub-Track Siblings
+- **Status:** fixed (2026-12-25)
+- **Symptom:** Placing two separate takes of the same phrase (e.g. `seed=42` at Bar 1 Verse and `seed=43` at Bar 5 Chorus) on a Track caused both takes to receive Bar 1's band context during `recompute_node` / `render_realization`; draft `(phrase_id, voice_id)` placements (`source_node_id`) and sibling clips inside nested sub-tracks were also ignored.
+- **Root cause:** `engine/runner.py::_collect_sibling_context_clips()` scanned only direct `chosen.payload["clips"]` `realization_id` entries, stopped at the first `(phrase.id, voice.id)` match without accepting `target_realization_id` or `seed`, and did not recurse into nested sub-tracks or inspect draft `source_node_id -> phrase` clips. Upgraded `_collect_sibling_context_clips()` & `_build_sibling_context_wav()` to recursively flatten nested sub-tracks (honoring clip/lane mute, solo, and cumulative beat/gain offsets), read canonical `source_node_id` (realizations, draft phrases, and sub-tracks), and resolve `target_beat` by priority: (1) exact `target_realization_id`, (2) matching `(phrase, voice, seed)` realization, (3) draft `(phrase_id, voice_id)` clip, (4) first `(phrase, voice)` realization; wired `seed=resolved_seed` in `render_realization()` and `target_realization_id=node.id, seed=seed` in `recompute_node()`.
+- **Verification:** Added `test_bug080_band_context_per_take_draft_and_subtrack_resolution` in `tests/test_wrk007_stem_synth_v2.py` verifying two takes of the same phrase at Beat 0 (220 Hz Verse) vs Beat 16 (880 Hz Chorus inside a nested sub-track) each build the exact section's context WAV (`880 Hz` verified via FFT), plus Beat 16 draft-clip resolution before any realization exists; ran `pytest` (`11 passed`) and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
+
 ### BUG-079: `Stem Synth v2` MPE Acoustic Renders (e.g. Violin) Emit `-30 dB` Sub-120 Hz Room/HVAC Rumble Inherited From URMP Recordings
 - **Status:** fixed (2026-12-25)
 - **Symptom:** Solo `violin` MPE renders from `models/stem_synth_v2.pt` (e.g. `/tmp/eval_stem_v2/02_mpe_violin_slide_vibrato.wav`) contained audible low-frequency background hum/rumble (`-30.1 dB` RMS during rests/tails, with `99.7%` of tail energy below `120 Hz` and `92.4%` below `50 Hz`, while `> 120 Hz` was `-66.5`…`-80.2 dB`).

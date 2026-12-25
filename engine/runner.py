@@ -152,64 +152,184 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         graph: ProvenanceGraph,
         phrase: Node,
         voice: Node,
+        *,
+        target_realization_id: str | None = None,
+        seed: int | None = None,
     ) -> tuple[float, list[tuple[Mapping[str, Any], Node]]]:
-        """Find overlapping sibling rendered clips on the active Track for `WRK-007-full` context conditioning."""
+        """Find overlapping sibling rendered clips on the active Track for `WRK-007-full` context conditioning.
+
+        Recursively flattens nested sub-tracks and resolves `target_beat` with strict priority:
+          1. Exact `target_realization_id` placement (so distinct takes of the SAME phrase at Bar 5 vs Bar 21
+             each get their own section's band context — `BUG-080`).
+          2. Matching `(phrase.id, voice.id, seed)` realization placement.
+          3. Matching `draft` `(phrase_id, voice_id)` placement (so even the first render gets its bar's context).
+          4. First matching `(phrase.id, voice.id)` realization placement (else `0.0`).
+        """
         tracks = [t for t in graph.nodes(kind="track") if t.payload.get("clips")]
         if not tracks:
             return 0.0, []
 
-        def _clip_matches_self(cl: Mapping[str, Any]) -> bool:
-            rid = str(cl.get("realization_id") or "")
-            if not rid or rid not in graph:
-                return False
-            rn = graph.get(rid)
-            if isinstance(rn.origin, Derivation):
-                v_in = rn.origin.inputs.get("voice", ())
-                p_in = rn.origin.inputs.get("phrase", ())
-                if voice.id in v_in:
+        def _flatten_track_entries(
+            tr: Node,
+            *,
+            offset_beat: float = 0.0,
+            offset_gain_db: float = 0.0,
+            visited: set[str] | None = None,
+        ) -> list[dict[str, Any]]:
+            vis = set() if visited is None else set(visited)
+            if tr.id in vis:
+                return []
+            vis.add(tr.id)
+            lanes = {str(l.get("lane_id") or ""): l for l in (tr.payload.get("lanes") or ()) if isinstance(l, Mapping)}
+            any_solo = any(bool(l.get("solo")) for l in lanes.values())
+            out_entries: list[dict[str, Any]] = []
+            for cl in tr.payload.get("clips") or ():
+                if not isinstance(cl, Mapping):
+                    continue
+                lid = str(cl.get("lane_id") or "")
+                lane = lanes.get(lid) or {}
+                if bool(cl.get("muted")) or bool(lane.get("muted")) or (any_solo and not bool(lane.get("solo"))):
+                    continue
+                abs_b = offset_beat + float(Decimal(str(cl.get("start_beat", 0) or 0)))
+                eff_gain = offset_gain_db + float(Decimal(str(cl.get("gain_db", 0) or 0)))
+                rid = str(cl.get("source_node_id") or cl.get("realization_id") or cl.get("source_id") or "").strip()
+                pid_cl = str(cl.get("phrase_id") or "").strip()
+                vid_cl = str(cl.get("voice_id") or lane.get("voice_id") or "").strip()
+                if rid and rid in graph:
+                    src = graph.get(rid)
+                    if src.kind == "track":
+                        out_entries.extend(
+                            _flatten_track_entries(src, offset_beat=abs_b, offset_gain_db=eff_gain, visited=vis)
+                        )
+                        continue
+                    if src.kind == "phrase":
+                        out_entries.append({
+                            "abs_beat": abs_b,
+                            "gain_db": eff_gain,
+                            "trim_start_sec": float(Decimal(str(cl.get("trim_start_sec", 0) or 0))),
+                            "trim_end_sec": float(Decimal(str(cl.get("trim_end_sec", 0) or 0))),
+                            "realization_id": "",
+                            "realization": None,
+                            "phrase_id": src.id,
+                            "voice_id": vid_cl,
+                        })
+                        continue
+                    if src.kind == "realization":
+                        out_entries.append({
+                            "abs_beat": abs_b,
+                            "gain_db": eff_gain,
+                            "trim_start_sec": float(Decimal(str(cl.get("trim_start_sec", 0) or 0))),
+                            "trim_end_sec": float(Decimal(str(cl.get("trim_end_sec", 0) or 0))),
+                            "realization_id": src.id,
+                            "realization": src,
+                            "phrase_id": pid_cl,
+                            "voice_id": vid_cl,
+                        })
+                        continue
+                if pid_cl and pid_cl in graph and graph.get(pid_cl).kind == "phrase":
+                    out_entries.append({
+                        "abs_beat": abs_b,
+                        "gain_db": eff_gain,
+                        "trim_start_sec": 0.0,
+                        "trim_end_sec": 0.0,
+                        "realization_id": "",
+                        "realization": None,
+                        "phrase_id": pid_cl,
+                        "voice_id": vid_cl,
+                    })
+            return out_entries
+
+        def _entry_matches_self(ent: Mapping[str, Any]) -> bool:
+            rn = ent.get("realization")
+            if rn is not None:
+                if target_realization_id and rn.id == target_realization_id:
                     return True
-                if phrase.id in p_in and voice.id in v_in:
-                    return True
+                if isinstance(rn.origin, Derivation):
+                    v_in = rn.origin.inputs.get("voice", ())
+                    if voice.id in v_in:
+                        return True
+            if ent.get("voice_id") == voice.id:
+                return True
             return False
 
-        # Prefer active track tag, then track containing a placement of this voice/phrase, else largest track
-        chosen = graph.get_tag_node("project.active_track")
-        if chosen is None or chosen.kind != "track" or not chosen.payload.get("clips"):
-            chosen = None
+        def _resolve_target_beat_in(entries: Sequence[Mapping[str, Any]]) -> float | None:
+            # Priority 1: exact target_realization_id placement
+            if target_realization_id:
+                for ent in entries:
+                    if ent.get("realization_id") == target_realization_id:
+                        return float(ent["abs_beat"])
+            # Priority 2: matching (phrase, voice, seed) realization placement
+            if seed is not None:
+                for ent in entries:
+                    rn = ent.get("realization")
+                    if rn is not None and isinstance(rn.origin, Derivation):
+                        if (
+                            phrase.id in rn.origin.inputs.get("phrase", ())
+                            and voice.id in rn.origin.inputs.get("voice", ())
+                        ):
+                            try:
+                                if int(rn.origin.params.get("seed", -999999)) == int(seed):
+                                    return float(ent["abs_beat"])
+                            except (TypeError, ValueError):
+                                pass
+            # Priority 3: draft (phrase_id, voice_id) clip placement
+            for ent in entries:
+                if ent.get("realization") is None and ent.get("phrase_id") == phrase.id:
+                    ev_vid = str(ent.get("voice_id") or "")
+                    if ev_vid == voice.id or not ev_vid:
+                        return float(ent["abs_beat"])
+            # Priority 4: first matching (phrase, voice) realization placement
+            for ent in entries:
+                rn = ent.get("realization")
+                if rn is not None and isinstance(rn.origin, Derivation):
+                    if (
+                        phrase.id in rn.origin.inputs.get("phrase", ())
+                        and voice.id in rn.origin.inputs.get("voice", ())
+                    ):
+                        return float(ent["abs_beat"])
+            return None
+
+        # Choose track: prefer `project.active_track` when it contains target (or no other track holds target_realization_id)
+        flat_by_track: dict[str, list[dict[str, Any]]] = {t.id: _flatten_track_entries(t) for t in tracks}
+        chosen: Node | None = None
+        if target_realization_id:
             for t in tracks:
-                if any(_clip_matches_self(cl) for cl in (t.payload.get("clips") or ())):
+                if any(e.get("realization_id") == target_realization_id for e in flat_by_track[t.id]):
                     chosen = t
                     break
-            if chosen is None:
-                chosen = max(tracks, key=lambda t: len(t.payload.get("clips") or ()))
+        if chosen is None:
+            active_tr = graph.get_tag_node("project.active_track")
+            if active_tr is not None and active_tr.id in flat_by_track and flat_by_track[active_tr.id]:
+                chosen = active_tr
+        if chosen is None:
+            for t in tracks:
+                if _resolve_target_beat_in(flat_by_track[t.id]) is not None:
+                    chosen = t
+                    break
+        if chosen is None:
+            chosen = max(tracks, key=lambda t: len(flat_by_track[t.id]))
 
-        clips = list(chosen.payload.get("clips") or ())
-        target_beat = 0.0
-        for cl in clips:
-            rid = str(cl.get("realization_id") or "")
-            if rid and rid in graph:
-                rn = graph.get(rid)
-                if isinstance(rn.origin, Derivation):
-                    if phrase.id in rn.origin.inputs.get("phrase", ()) and voice.id in rn.origin.inputs.get("voice", ()):
-                        target_beat = float(Decimal(str(cl.get("start_beat", 0))))
-                        break
+        entries = flat_by_track[chosen.id]
+        tb = _resolve_target_beat_in(entries)
+        target_beat = 0.0 if tb is None else tb
 
         siblings: list[tuple[Mapping[str, Any], Node]] = []
-        for cl in clips:
-            if cl.get("muted"):
+        for ent in entries:
+            if _entry_matches_self(ent):
                 continue
-            if _clip_matches_self(cl):
-                continue
-            rid = str(cl.get("realization_id") or "")
-            if not rid or rid not in graph:
-                continue
-            rn = graph.get(rid)
-            if rn.kind != "realization":
+            rn = ent.get("realization")
+            if rn is None or rn.kind != "realization":
                 continue
             sha = str(rn.payload.get("audio_sha256") or "")
             if not sha or not self.blob_store.has(sha):
                 continue
-            siblings.append((cl, rn))
+            cl_synth = {
+                "start_beat": ent["abs_beat"],
+                "gain_db": ent["gain_db"],
+                "trim_start_sec": ent["trim_start_sec"],
+                "trim_end_sec": ent["trim_end_sec"],
+            }
+            siblings.append((cl_synth, rn))
         return target_beat, siblings
 
     def _build_sibling_context_wav(
@@ -223,11 +343,19 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         lead_in_sec: float,
         sample_rate: int,
         out_path: Path,
+        target_realization_id: str | None = None,
+        seed: int | None = None,
     ) -> Path | None:
         """Mix time-aligned sibling band clips into a mono context WAV for Stem Synth v2 (`SPEC-072`)."""
         from .audio_io import write_audio_file
 
-        target_beat, siblings = self._collect_sibling_context_clips(graph, phrase, voice)
+        target_beat, siblings = self._collect_sibling_context_clips(
+            graph,
+            phrase,
+            voice,
+            target_realization_id=target_realization_id,
+            seed=seed,
+        )
         if not siblings or total_dur_sec <= 0.05:
             return None
         spb = 60.0 / max(1.0, float(bpm))
@@ -761,6 +889,7 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                 lead_in_sec=phr_lead_s,
                 sample_rate=int(sample_rate),
                 out_path=Path(tmp_ctx_dir.name) / "sibling_context.wav",
+                seed=resolved_seed,
             )
             if ctx_p is not None:
                 req_params["context_audio_path"] = str(ctx_p)
@@ -1086,6 +1215,8 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                     lead_in_sec=phr_lead_s,
                     sample_rate=sample_rate,
                     out_path=Path(tmp_ctx_r.name) / "sibling_context.wav",
+                    target_realization_id=node.id,
+                    seed=seed,
                 )
                 if ctx_pr is not None:
                     rec_params["context_audio_path"] = str(ctx_pr)

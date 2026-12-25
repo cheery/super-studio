@@ -280,3 +280,88 @@ def test_bug079_stem_rumble_hpf_removes_sub_register_hum_preserves_fundamentals(
     assert abs(att_kick_db) < 0.5, f"Expected flat sub-kick at 45 Hz, got {att_kick_db:+.2f} dB"
     assert att_dc_db < -40.0, f"Expected >40 dB subsonic rejection at 5 Hz, got {att_dc_db:.1f} dB"
 
+
+def test_bug080_band_context_per_take_draft_and_subtrack_resolution(tmp_path: Path) -> None:
+    """Separate takes of the SAME phrase at Bar 1 vs Bar 5, draft clips, and nested sub-tracks resolve exact context beats."""
+    from ui.commands import CommandBus
+    from ui.server import StudioApp
+
+    app = StudioApp(tmp_path / "proj_bug080")
+    bus = CommandBus(app)
+    g = app.graph
+    runner = app.runner
+
+    # Two distinct pitched sibling takes: low A3 (220 Hz) for Verse (beat 0), high A5 (880 Hz) for Chorus (beat 16, inside a sub-track!)
+    vp = str(bus.execute('voice.create name="Pad" role=instrument engine=guide_synth').data["node"]["id"])
+    vb = str(bus.execute('voice.create name="BassCtx" role=instrument engine=stem_synth model=stem_synth_v2 instrument=bass stem_context=true').data["node"]["id"])
+
+    phr_lo = g.create_node("phrase", {"name": "VersePad", "notes": [{"pitch": 57, "start_beat": 0.0, "dur_beats": 4.0, "velocity": 100}], "length_bars": 1, "time_sig": "4/4"}, name="VersePad")
+    phr_hi = g.create_node("phrase", {"name": "ChorusPad", "notes": [{"pitch": 81, "start_beat": 0.0, "dur_beats": 4.0, "velocity": 100}], "length_bars": 1, "time_sig": "4/4"}, name="ChorusPad")
+    phr_bass = g.create_node("phrase", {"name": "SharedBass", "notes": [{"pitch": 45, "start_beat": 0.0, "dur_beats": 4.0, "velocity": 100}], "length_bars": 1, "time_sig": "4/4"}, name="SharedBass")
+
+    rn_lo = runner.render_realization(g, phr_lo.id, vp, engine_id="guide_synth", seed=1).node
+    rn_hi = runner.render_realization(g, phr_hi.id, vp, engine_id="guide_synth", seed=2).node
+    # Render two distinct takes of the SAME bass phrase (fast guide_synth realizations tagged with seeds 42 and 43)
+    bass_t1 = runner.render_realization(g, phr_bass.id, vb, engine_id="guide_synth", seed=42).node
+    bass_t2 = runner.render_realization(g, phr_bass.id, vb, engine_id="guide_synth", seed=43).node
+
+    # Put ChorusPad inside a nested sub-track shifted to beat 16!
+    sub_tr = g.create_node(
+        "track",
+        {
+            "name": "Chorus SubTrack",
+            "clips": [{"clip_id": "c_hi", "realization_id": rn_hi.id, "start_beat": "0", "gain_db": "0"}],
+        },
+        name="Chorus SubTrack",
+    )
+    main_tr = g.create_node(
+        "track",
+        {
+            "name": "Main",
+            "clips": [
+                {"clip_id": "c_lo", "realization_id": rn_lo.id, "start_beat": "0", "gain_db": "0"},
+                {"clip_id": "c_sub", "realization_id": sub_tr.id, "start_beat": "16", "gain_db": "0"},
+                {"clip_id": "c_b1", "realization_id": bass_t1.id, "start_beat": "0", "gain_db": "0"},
+                {"clip_id": "c_b2", "realization_id": bass_t2.id, "start_beat": "16", "gain_db": "0"},
+            ],
+        },
+        name="Main",
+    )
+    g.bind_tag("project.active_track", main_tr.id)
+
+    vb_node = g.get(vb)
+    # 1. Take 1 (`bass_t1`) resolves beat 0.0; Take 2 (`bass_t2`) resolves beat 16.0 (NOT beat 0.0!)
+    tb1, sibs1 = runner._collect_sibling_context_clips(g, phr_bass, vb_node, target_realization_id=bass_t1.id, seed=42)
+    tb2, sibs2 = runner._collect_sibling_context_clips(g, phr_bass, vb_node, target_realization_id=bass_t2.id, seed=43)
+    assert tb1 == pytest.approx(0.0)
+    assert tb2 == pytest.approx(16.0)
+    # Nested sub-track sibling (`rn_hi`) MUST appear at absolute beat 16.0!
+    sib_beats = {rn.id: float(cl["start_beat"]) for cl, rn in sibs2}
+    assert sib_beats[rn_lo.id] == pytest.approx(0.0)
+    assert sib_beats[rn_hi.id] == pytest.approx(16.0)
+
+    # Verify built context WAV for Take 2 actually contains the 880 Hz ChorusPad (and NOT 220 Hz VersePad)!
+    from engine.audio_io import read_audio_file
+
+    w2 = runner._build_sibling_context_wav(
+        g, phr_bass, vb_node, bpm=120.0, total_dur_sec=2.0, lead_in_sec=0.0,
+        sample_rate=44100, out_path=tmp_path / "ctx_t2.wav",
+        target_realization_id=bass_t2.id, seed=43,
+    )
+    assert w2 is not None
+    arr2, sr2 = read_audio_file(w2)
+    spec = np.abs(np.fft.rfft(arr2[:, 0] * np.hanning(len(arr2))))
+    dom_hz = float(np.fft.rfftfreq(len(arr2), 1.0 / sr2)[np.argmax(spec)])
+    assert 850.0 <= dom_hz <= 910.0, f"Expected 880 Hz Chorus sub-track context for Take 2, got {dom_hz:.1f} Hz"
+
+    # 2. Draft `(phrase_id, voice_id)` clip placed at beat 16 before any realization exists -> resolves beat 16.0!
+    phr_draft = g.create_node("phrase", {"name": "DraftBass", "notes": [{"pitch": 45, "start_beat": 0.0, "dur_beats": 4.0, "velocity": 100}], "length_bars": 1, "time_sig": "4/4"}, name="DraftBass")
+    mp = g.get(main_tr.id).payload_copy()
+    mp["clips"] = list(mp["clips"]) + [
+        {"clip_id": "c_draft", "source_node_id": phr_draft.id, "voice_id": vb, "start_beat": "16", "gain_db": "0"}
+    ]
+    g.update_node(main_tr.id, payload=mp)
+    tb_draft, _ = runner._collect_sibling_context_clips(g, phr_draft, vb_node, seed=99)
+    assert tb_draft == pytest.approx(16.0)
+
+

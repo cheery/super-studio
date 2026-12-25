@@ -2,7 +2,7 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
-## 2026-12-25 — Session 045: Ship Local Cards (`WRK-058`–`WRK-076`), All 3 Modal Models (`WRK-013` SVS v3, `WRK-012` MIDI-to-Score, `WRK-007-full` Stem Synth v2), `BUG-075`–`BUG-079`, & Curve/Step/PianoRoll/Discoverability UX
+## 2026-12-25 — Session 045: Ship Local Cards (`WRK-058`–`WRK-076`), All 3 Modal Models (`WRK-013` SVS v3, `WRK-012` MIDI-to-Score, `WRK-007-full` Stem Synth v2), `BUG-075`–`BUG-080`, & Curve/Step/PianoRoll/Discoverability UX
 
 - **Decisions:** `DEC-091`–`DEC-100` (see [DECISIONS.md](DECISIONS.md)).
 
