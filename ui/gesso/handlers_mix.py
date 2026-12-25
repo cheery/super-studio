@@ -979,6 +979,12 @@ class GessoMixHandlersMixin:
             if nid and nid in self.controller.graph:
                 self.run_command(format_command("node.detach", nid), ctx=ctx)
 
+        @nb.on_click("btn_take_to_phrase")
+        def _on_take_to_phrase(ctx: Any) -> None:
+            nid = self.focal_node_id or self.selected_realization_id
+            if nid and nid in self.controller.graph and self.controller.graph.get(nid).kind == "realization":
+                self.run_command(format_command("audio.to_phrase", nid, open=True), ctx=ctx)
+
         @nb.on_click("btn_insp_recompute")
         def _on_insp_recompute(ctx: Any) -> None:
             nid = self.selected_entity_id

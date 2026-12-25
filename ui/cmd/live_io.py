@@ -277,4 +277,128 @@ class CmdLiveIOMixin:
             tr_note = f" -> placed on {res['track_id']} @{res.get('start_beat', 0):g}b" if res.get("placed") else ""
             return f"Recorded mic take {rid} ({dur_s:.2f}s){tr_note}", res, True, "mic.rec_stop"
 
+        if v == "audio.to_phrase":
+            if len(args) < 1:
+                raise ValueError(
+                    "Usage: audio.to_phrase <take_id|wav_path> [name=...] [bpm=...] [key=...] "
+                    "[snap_key=true|false] [quantize=0.25] [min_ms=75] [fmin=75] [fmax=1200] [trim_leading=false] [open=true|false]"
+                )
+            from engine.audio_io import read_audio_file
+            from engine.audio_to_midi import transcribe_audio_to_notes
+
+            raw_target = args[0].strip()
+            src_take_id: str | None = None
+            wav_path: Path | None = None
+            default_label = "Transcribed Melody"
+
+            # Resolve either a canonical `realization` DAG node OR an external WAV/FLAC file
+            resolved_ref = None
+            try:
+                cand_id = self._resolve_node_ref(raw_target)
+                if cand_id in g:
+                    resolved_ref = g.get(cand_id)
+            except KeyError:
+                resolved_ref = None
+
+            if resolved_ref is not None:
+                if resolved_ref.kind != "realization":
+                    raise TypeError(f"Expected `realization` node or audio file path, got `{resolved_ref.kind}` ({resolved_ref.id})")
+                sha = str(resolved_ref.payload.get("audio_sha256") or "").strip()
+                if not sha or not c.blob_store.has(sha):
+                    raise ValueError(f"Realization `{resolved_ref.id}` has no audio blob in AudioBlobStore")
+                wav_path = c.blob_store.path_for(sha)
+                src_take_id = resolved_ref.id
+                default_label = f"{(resolved_ref.name or resolved_ref.label or resolved_ref.id).strip()} MIDI"
+            else:
+                p_cand = Path(raw_target).expanduser()
+                if not p_cand.is_file():
+                    raise ValueError(f"Target `{raw_target}` is neither a `realization` node nor an existing audio file")
+                wav_path = p_cand
+                default_label = f"{p_cand.stem} MIDI"
+
+            pcm, sr = read_audio_file(wav_path)
+            bpm_n = g.get_tag_node("project.bpm")
+            def_bpm = float(bpm_n.as_decimal()) if (bpm_n is not None and bpm_n.kind == "decimal") else 120.0
+            key_n = g.get_tag_node("project.key")
+            def_key = key_n.as_text() if (key_n is not None and key_n.kind == "text") else "C major"
+
+            bpm_v = float(kw.get("bpm", def_bpm))
+            key_v = str(kw.get("key", def_key)).strip() or def_key
+            ts_v = str(kw.get("time_sig", "4/4")).strip() or "4/4"
+            snap_key = _as_bool(kw.get("snap_key"), True)
+            quant_b = float(kw.get("quantize", "0.25"))
+            min_ms = float(kw.get("min_ms", kw.get("min_note_ms", "75")))
+            fmin = float(kw.get("fmin", "75"))
+            fmax = float(kw.get("fmax", "1200"))
+            trim_lead = _as_bool(kw.get("trim_leading"), False)
+            open_ed = _as_bool(kw.get("open"), False)
+
+            tr_res = transcribe_audio_to_notes(
+                pcm,
+                sr,
+                bpm=bpm_v,
+                key=key_v,
+                time_sig=ts_v,
+                snap_key=snap_key,
+                quantize_beats=quant_b,
+                min_note_ms=min_ms,
+                fmin_hz=fmin,
+                fmax_hz=fmax,
+                trim_leading=trim_lead,
+            )
+
+            pname = (kw.get("name") or default_label).strip()
+            meta = {"source_realization_id": src_take_id} if src_take_id else {}
+            res = c.create_node(
+                {
+                    "kind": "phrase",
+                    "node_id": kw.get("node_id"),
+                    "name": pname,
+                    "label": pname,
+                    "metadata": meta,
+                    "payload": {
+                        "name": pname,
+                        "length_bars": tr_res.length_bars,
+                        "notes": tr_res.notes,
+                        "lyrics_text": "",
+                        "language": "fi",
+                        "time_sig": ts_v,
+                    },
+                }
+            )
+            pid = str(res["node"]["id"])
+            res.update(
+                {
+                    "phrase_id": pid,
+                    "note_count": len(tr_res.notes),
+                    "length_bars": tr_res.length_bars,
+                    "elapsed_ms": tr_res.elapsed_ms,
+                    "voiced_ratio": tr_res.voiced_ratio,
+                    "pitch_range": [tr_res.pitch_min, tr_res.pitch_max],
+                    "snap_key": snap_key,
+                    "key": key_v,
+                }
+            )
+            self._call_hook("on_node_selected", pid)
+            if open_ed:
+                self._call_hook("on_audio_transcribed", res)
+            canon = format_command(
+                "audio.to_phrase",
+                src_take_id or str(wav_path),
+                name=pname,
+                bpm=bpm_v if "bpm" in kw else None,
+                key=key_v if "key" in kw else None,
+                snap_key=snap_key if "snap_key" in kw else None,
+                quantize=quant_b,
+                min_ms=min_ms if ("min_ms" in kw or "min_note_ms" in kw) else None,
+                trim_leading=trim_lead if trim_lead else None,
+                node_id=pid,
+            )
+            return (
+                f"Transcribed {len(tr_res.notes)} note(s) -> {pname} ({tr_res.elapsed_ms:.0f} ms)",
+                res,
+                True,
+                canon,
+            )
+
         return None

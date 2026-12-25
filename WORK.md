@@ -16,10 +16,6 @@
 - **Because:** Standard DAW grid quantization destroys rubato, triplets, and voice separation unless you play to a rigid click; the natural inverse of `WRK-011` (`Score → Human Performance`) is a lightweight streaming neural model (`~5–10M`) that listens continuously to free-time MIDI input, tracks tempo/beat phase without a metronome, segments phrases into musical groups, separates voices/hands, and outputs clean quantized Super Studio `phrase` nodes (and Gestate `.notes`) while preserving original expressive timing offsets.
 - **Postcondition:** Trained on aligned score↔performance MIDI (e.g. ASAP + Slakh2100 with synthetic rubato, `~$0.50` on Modal `L4`), verified streaming rolling-window MIDI listener outputting clean beat-aligned score phrases + voice separation into Super Studio & Gestate.
 
-### WRK-071: [Local] Audio-to-MIDI Pitch & Onset Tracker (Hum / Whistle / Mic → Editable `phrase` Notes)
-- **Because:** Singing, humming, or whistling a melody idea is often faster than clicking notes or playing a keyboard, yet `WRK-054` mic takes currently stay locked as raw audio realizations with no local way to extract a clean quantized `phrase` ready for Piano, Cello, Choir, or Finnish SVS.
-- **Postcondition:** Pure-NumPy YIN/pYIN F0 pitch tracker + onset/note segmentation (`< 1 s` CPU, zero GPU) exposed via CommandBus (`audio.to_phrase <take_id>`) and right-click context menu on mic/audio takes, creating an editable canonical `phrase` with key-aware snapping and Undo/Redo, verified on synthetic & real voice recordings.
-
 ### WRK-072: [Local] Elektron-Style Step Sequencer (Per-Step WASM P-Locks, Hit Probability & Polymetric Lanes)
 - **Because:** Super Studio already has a Step Sequencer and sample-accurate per-block WASM `knob_curves` (`WRK-062`), yet step patterns remain static across loops — missing per-step parameter locks (e.g. Acid 303 cutoff or Choir vowel spikes on single steps), probabilistic ghost hits, and independent polymetric lane lengths (`5/16` over `4/4`).
 - **Postcondition:** Optional backward-compatible step `p_locks`, `prob`, and lane loop-length metadata (`core/kinds.py`, omitted when default for zero `v1` hash drift), deterministic seeded evaluation into WASM synth knob curves & MIDI notes, and tactile Step Sequencer UI controls verified by unit tests & ear-check.
@@ -39,7 +35,12 @@
 
 ## Done
 
-> Showing the 17 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-055`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 18 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-055`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-071: [Local] Audio-to-MIDI Pitch & Onset Tracker (Hum / Whistle / Mic → Editable `phrase` Notes) (`SPEC-067`)
+- **Because:** Singing, humming, or whistling a melody idea is often faster than clicking notes or playing a keyboard, yet `WRK-054` mic takes currently stay locked as raw audio realizations with no local way to extract a clean quantized `phrase` ready for Piano, Cello, Choir, or Finnish SVS.
+- **Spec:** `specs/067-audio-to-midi-pitch-and-onset-tracker.md`
+- **Postcondition:** Shipped zero-GPU pure-NumPy exact FFT-YIN CMND pitch tracker (`estimate_f0_yin`, `< 100 ms` CPU on 10 s audio) + median octave-jump smoothing + pitch-step & repeated-note amplitude re-attack segmentation + key-aware scale snapping (`SCALE_INTERVALS` via `parse_key_signature`) & beat quantization (`transcribe_audio_to_notes`) in `engine/audio_to_midi.py`; wired fail-closed 1-step-Undo `audio.to_phrase <take_id|wav_path>` in `ui/cmd/live_io.py`; and added right-click `"♪ Audio → Phrase (MIDI)"` on all audio takes (`ui/gesso_app.py`) + Take Inspector `♪ → Phrase` button (`ui/gesso/{editors_extra,handlers_mix}.py`); verified by `tests/test_wrk071_audio_to_midi.py` + mic/compat suites (`13 passed in 2.22s`, exact synthetic vibrato/repeated-note/whistle recovery & real Finnish human voice `models/voices/henri_vocal.wav` + `human_soprano_de.wav` `< 1 s` CPU), ear-checked `/tmp/wrk071_transcribed_earcheck.wav`, visually inspected `/tmp/wrk071_take_to_phrase_ui.png`, and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
 
 ### WRK-073: [Local] Non-Destructive Audio Clip Trim, Split & Micro-Crossfades on Track Timeline (`SPEC-066`)
 - **Because:** Now that live mic recordings (`WRK-054`) and rendered takes sit directly on Track lanes, musicians cannot trim leading breaths/silence, slice an audio clip cleanly at a beat marker, or apply non-destructive clip fade-in/out ramps without re-recording or editing external WAV files.

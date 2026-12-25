@@ -362,6 +362,7 @@ class GessoStudioApp(
                 "on_graph_changed": self._ensure_selections,
                 "on_rendered": self._hook_rendered,
                 "on_variation_ready": self._hook_variation_ready,
+                "on_audio_transcribed": lambda d: self._focus_node(str(d.get("phrase_id") or ""), open_editor=True),
                 "on_mixer_live_update": self._hook_mixer_live_update,
                 "mixer_monitor": self._hook_mixer_monitor,
                 "enqueue_render": self._hook_enqueue_render,
@@ -1609,6 +1610,7 @@ class GessoStudioApp(
             items.extend(self._build_track_clip_context_items(node))
             items.append(("◉ Open Take Inspector", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
             items.append(("◈ Slice to Sampler", format_command("sampler.from_take", nid), 0x06B6D4))
+            items.append(("♪ Audio → Phrase (MIDI)", format_command("audio.to_phrase", nid, open=True), 0xA855F7))
             if node.is_derived and hasattr(node.origin, "inputs") and "voice" in node.origin.inputs:
                 cur_vid = str((node.origin.inputs.get("voice") or ("",))[0])
                 other_vs = [vn for vn in self._voices() if vn.id != cur_vid][:4]
