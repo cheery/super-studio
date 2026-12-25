@@ -1,0 +1,236 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_war_brass_v1",
+  "name": "Gestate War Brass Braaam (6-Voice Stereo)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "brass",
+  "default_tail_sec": 2.8,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "45f21d5b9e5f1f87928144764c5fff7b84e9adb5bfff2f1eb1fe6b9f0c985d4c",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 2,
+    "state_bytes": 377960,
+    "slot_count": 29,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 6,
+      "id": "blare",
+      "label": "Blare",
+      "default": 0.68,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 8,
+      "id": "sub_amt",
+      "label": "Sub Amt",
+      "default": 0.62,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "growl",
+      "label": "Growl",
+      "default": 0.42,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "swell",
+      "label": "Swell",
+      "default": 0.48,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "hall",
+      "label": "Hall",
+      "default": 0.44,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "brass": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          9,
+          10,
+          11,
+          12
+        ],
+        [
+          13,
+          14,
+          15,
+          16
+        ],
+        [
+          17,
+          18,
+          19,
+          20
+        ],
+        [
+          21,
+          22,
+          23,
+          24
+        ],
+        [
+          25,
+          26,
+          27,
+          28
+        ]
+      ]
+    }
+  },
+  "family": "brass",
+  "tags": [
+    "brass",
+    "braaam",
+    "horn",
+    "war",
+    "cinematic",
+    "action",
+    "trailer",
+    "dune",
+    "tenet",
+    "sub",
+    "epic",
+    "stereo",
+    "chords"
+  ],
+  "description": "Colossal 6-voice stereo action brass & Dune/Tenet/Mad Max war-horn section with lip-scoop onset, sub-octave weight, harmonic blare fold, growl rasp & canyon hall.",
+  "playing_tips": "Play low D1-A1 octaves or open fifths for earth-shaking Dune BRAAAMs; lower Swell (< 0.15) for razor-punchy Tenet brass stabs over 7/8 and 15/16 action drums.",
+  "presets": [
+    {
+      "id": "dune_braaam",
+      "label": "Dune Braaam",
+      "description": "Colossal sub-heavy trailer horn blast with blooming brass flare and canyon decay",
+      "knobs": {
+        "blare": 0.78,
+        "sub_amt": 0.76,
+        "growl": 0.44,
+        "swell": 0.56,
+        "hall": 0.54
+      }
+    },
+    {
+      "id": "tenet_horn_stab",
+      "label": "Tenet Horn Stab",
+      "description": "Razor-fast scorching action brass stabs that cut through dense chase percussion",
+      "knobs": {
+        "blare": 0.86,
+        "sub_amt": 0.5,
+        "growl": 0.58,
+        "swell": 0.06,
+        "hall": 0.34
+      }
+    },
+    {
+      "id": "mad_max_war_horn",
+      "label": "Mad Max War Horn",
+      "description": "Ferocious growling wasteland war-rig horn with flutter-tongue rasp",
+      "knobs": {
+        "blare": 0.9,
+        "sub_amt": 0.68,
+        "growl": 0.88,
+        "swell": 0.72,
+        "hall": 0.48
+      }
+    },
+    {
+      "id": "dark_sub_brass",
+      "label": "Dark Sub Brass",
+      "description": "Deep menacing low-brass stealth drone with restrained flare and huge chest weight",
+      "knobs": {
+        "blare": 0.34,
+        "sub_amt": 0.9,
+        "growl": 0.22,
+        "swell": 0.84,
+        "hall": 0.58
+      }
+    },
+    {
+      "id": "epic_brass_fanfare",
+      "label": "Epic Brass Fanfare",
+      "description": "Heroic wide stereo orchestral brass section for climactic boss-fight themes",
+      "knobs": {
+        "blare": 0.68,
+        "sub_amt": 0.36,
+        "growl": 0.26,
+        "swell": 0.24,
+        "hall": 0.5
+      }
+    }
+  ]
+}

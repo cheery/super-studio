@@ -1,0 +1,215 @@
+# @id: gestate_war_brass_v1
+# @name: Gestate War Brass Braaam (6-Voice Stereo)
+# @style: brass
+# @tail_sec: 2.8
+# Colossal cinematic action brass & Dune/Tenet/Mad Max war-horn synthesizer (6-voice stereo):
+#   1. Three-player-per-note detuned low-brass horn section with authentic initial brass-lip pitch
+#      scoop (`-28 cents -> 0`) and velocity-driven flare bloom (`blare`)
+#   2. Seismic sub-octave (`-1 oct`) foundation (`sub_amt`) anchoring colossal single-note BRAAAMs & 5ths
+#   3. Organic brass lip-rasp, contrabass bite & high-setting flutter-tongue roar (`growl`)
+#   4. Morphable attack envelope (`swell`): punchy Tenet horn stab (0.0) <-> Dune trailer BRAAAM (0.5)
+#      <-> titanic slow war horn swell (1.0)
+#   5. Shared-bus stereo brass-bell formant resonances (185 / 440 / 1020 / 2150 Hz), C-inf harmonic
+#      brass flare saturation, and cavernous scoring canyon hall (`hall`) — strict 0.0 idle silence.
+
+Key := Key Int Int
+
+voices brass 6 brassVoice : Sig Stereo
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+blareChan : Chan Float
+blareChan = chan
+blare : Sig Float
+blare = 0.68 ::: mkSig (wait blareChan)
+
+subChan : Chan Float
+subChan = chan
+subAmt : Sig Float
+subAmt = 0.62 ::: mkSig (wait subChan)
+
+growlChan : Chan Float
+growlChan = chan
+growl : Sig Float
+growl = 0.42 ::: mkSig (wait growlChan)
+
+swellChan : Chan Float
+swellChan = chan
+swell : Sig Float
+swell = 0.48 ::: mkSig (wait swellChan)
+
+hallChan : Chan Float
+hallChan = chan
+hall : Sig Float
+hall = 0.44 ::: mkSig (wait hallChan)
+
+# ── Helpers & Smoothed Controls ──────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 24.0 1800.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.14 1.0 (toFloat v / 127.0)
+
+panOfKey : Key -> Float
+panOfKey q = case q of
+    Key k v -> clamp (negate 0.56) 0.56 (toFloat (k - 48) / 28.0)
+
+bl : Sig Float
+bl = slew 0.015 (!unit blare)
+
+sb : Sig Float
+sb = slew 0.015 (!unit subAmt)
+
+gr : Sig Float
+gr = slew 0.015 (!unit growl)
+
+sw : Sig Float
+sw = slew 0.015 (!unit swell)
+
+hl : Sig Float
+hl = slew 0.015 (!unit hall)
+
+# ── 3-Stage Morphable Brass Envelope: Stab (0.0) -> Braaam (0.5) -> Horn Swell (1.0)
+stabSpec : Adsr
+stabSpec = Adsr 0.014 0.34 0.74 0.28
+
+braaamSpec : Adsr
+braaamSpec = Adsr 0.15 0.55 0.88 0.58
+
+hornSpec : Adsr
+hornSpec = Adsr 0.52 0.65 0.92 0.92
+
+wStab : Sig Float
+wStab = map (x => clamp 0.0 1.0 (1.0 - 2.0 * x)) sw
+
+wBraaam : Sig Float
+wBraaam = map (x => clamp 0.0 1.0 (1.0 - abs (2.0 * x - 1.0))) sw
+
+wHorn : Sig Float
+wHorn = map (x => clamp 0.0 1.0 (2.0 * x - 1.0)) sw
+
+ampEnv : Sig Gate -> Sig Float
+ampEnv g = wStab * adsr stabSpec g + wBraaam * adsr braaamSpec g + wHorn * adsr hornSpec g
+
+# Brass flare envelope lags slightly behind amp attack so horns bloom into ferocious blare!
+flareFast : Adsr
+flareFast = Adsr 0.028 0.38 0.70 0.24
+
+flareSlow : Adsr
+flareSlow = Adsr 0.34 0.60 0.88 0.62
+
+flareEnv : Sig Gate -> Sig Float
+flareEnv g = (1.0 - sw) * adsr flareFast g + sw * adsr flareSlow g
+
+# Subtle quadratic flutter-tongue (clean brass roar at low/mid growl, ferocious flutter at high growl!)
+flutterMod : Sig Float
+flutterMod = 1.0 - (0.22 * gr * gr) * (0.50 + 0.32 * sine 24.5 + 0.18 * sine 37.8)
+
+raspNoise : Sig Float
+raspNoise = bandpassSvf 1650.0 0.44 (white 41)
+
+# ── Per-Voice 3-Player Detuned War-Horn Core ─────────────────────────────
+# Authentic brass lip-scoop into pitch on onset (-28 cents -> 0 over ~45ms)
+scoopHz : Sig Gate -> Sig Key -> Sig Float
+scoopHz g s = map (x => clamp 24.0 3600.0 x)
+    (!hzOf s * (1.0 - (0.015 + 0.008 * gr) * perc 22.0 g))
+
+subHzOf : Sig Float -> Sig Float
+subHzOf f = map (x => clamp 20.0 900.0 (x * 0.5)) f
+
+# Brassy asymmetric pulse-saw timbre (rich odd+even horn harmonics)
+hornOsc : Sig Float -> Sig Float
+hornOsc f = 0.70 * saw f - 0.32 * saw (map (x => clamp 24.0 4200.0 (x * 1.0022)) f) + 0.20 * triangle f
+
+detNeg : Sig Float -> Sig Float
+detNeg f = zip (h g => centsHz (negate (7.0 + 13.0 * g)) h) f gr
+
+detPos : Sig Float -> Sig Float
+detPos f = zip (h g => centsHz (7.0 + 13.0 * g) h) f gr
+
+# Velocity + flare-swept brass filter cutoff (opens wider for scorching Hollywood brass blare!)
+hornCut : Sig Gate -> Sig Key -> Sig Float
+hornCut g s = map (x => clamp 130.0 11000.0 x)
+    (140.0 + 1.35 * !hzOf s + (650.0 + 6200.0 * bl * bl) * (0.18 + 0.82 * flareEnv g) * (0.48 + 0.52 * !velOf s))
+
+voiceLeft : Sig Gate -> Sig Key -> Sig Float -> Sig Float
+voiceLeft g s f =
+    lowpassSvf (hornCut g s) (0.20 + 0.28 * bl)
+        ((0.46 * hornOsc f + 0.54 * hornOsc (detNeg f)) * flutterMod
+        + (0.055 * gr * flareEnv g) * raspNoise)
+    + (0.58 * sb) * (0.70 * sine (subHzOf f) + 0.30 * lowpassOnePole 210.0 (saw (subHzOf f)))
+
+voiceRight : Sig Gate -> Sig Key -> Sig Float -> Sig Float
+voiceRight g s f =
+    lowpassSvf (hornCut g s) (0.20 + 0.28 * bl)
+        ((0.46 * hornOsc f + 0.54 * hornOsc (detPos f)) * flutterMod
+        + (0.055 * gr * flareEnv g) * raspNoise)
+    + (0.58 * sb) * (0.70 * sine (subHzOf f) + 0.30 * lowpassOnePole 210.0 (saw (subHzOf f)))
+
+placeLR : Sig Float -> Sig Float -> Sig Float -> Sig Stereo
+placeLR l r p =
+    zip (v c => panOf (clamp (negate 0.88) 0.88 (c - 0.34)) v) l p
+  + zip (v c => panOf (clamp (negate 0.88) 0.88 (c + 0.34)) v) r p
+
+brassVoice : Sig Gate -> Sig Key -> Sig Stereo
+brassVoice g s =
+    placeLR
+        (voiceLeft g s (scoopHz g s) * ampEnv g * (0.52 * !velOf s))
+        (voiceRight g s (scoopHz g s) * ampEnv g * (0.52 * !velOf s))
+        (!panOfKey s)
+
+# ── Shared-Bus Stereo Brass Bell Formants, Blare Fold & Scoring Canyon ───
+rawL : Sig Float
+rawL = dcBlock (1.35 * map (st => case st of Stereo l r -> l) brass)
+
+rawR : Sig Float
+rawR = dcBlock (1.35 * map (st => case st of Stereo l r -> r) brass)
+
+# Brass bell resonances + bounded C-inf harmonic blare wavefold (massive scorching horn bite!)
+blareDrive : Sig Float
+blareDrive = 1.45 + 3.10 * bl + 1.15 * gr
+
+brassShape : Sig Float -> Sig Float
+brassShape x =
+    0.62 * x
+  + (0.30 + 0.28 * bl) * bandpassSvf 440.0 0.45 x
+  + (0.28 + 0.40 * bl) * bandpassSvf 1020.0 0.50 x
+  + (0.20 + 0.42 * bl) * bandpassSvf 2150.0 0.46 x
+  + (0.30 * sb) * lowpassOnePole 165.0 x
+
+brassBlare : Sig Float -> Sig Float
+brassBlare x =
+    0.72 * !softClip (x * blareDrive)
+  + (0.28 * bl) * highpassSvf 220.0 0.16 (map (v => sin (1.55 * softClip v)) (x * (1.4 + 2.2 * bl)))
+
+dryL : Sig Float
+dryL = dcBlock (1.08 * compress (Comp 0.56 2.8 0.006 0.20) (brassBlare (brassShape rawL)))
+
+dryR : Sig Float
+dryR = dcBlock (1.08 * compress (Comp 0.56 2.8 0.006 0.20) (brassBlare (brassShape rawR)))
+
+# Massive concrete / canyon scoring hall (high-passed above 115 Hz so sub stays laser-tight!)
+revInL : Sig Float
+revInL = highpassOnePole 115.0 (0.82 * dryL + 0.18 * dryR)
+
+revInR : Sig Float
+revInR = highpassOnePole 115.0 (0.82 * dryR + 0.18 * dryL)
+
+wetL : Sig Float
+wetL = reverb 2.9 0.36 revInL
+
+wetR : Sig Float
+wetR = reverb 3.2 0.38 revInR
+
+outL : Sig Float
+outL = brickwall 0.92 (dcBlock ((1.0 - 0.14 * hl) * dryL + (0.64 * hl) * wetL))
+
+outR : Sig Float
+outR = brickwall 0.92 (dcBlock ((1.0 - 0.14 * hl) * dryR + (0.64 * hl) * wetR))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

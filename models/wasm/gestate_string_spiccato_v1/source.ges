@@ -1,0 +1,198 @@
+# @id: gestate_string_spiccato_v1
+# @name: Gestate Spiccato Action Strings (8-Voice Stereo)
+# @style: bowed_strings
+# @tail_sec: 2.2
+# Razor-sharp Dark Knight / Bourne / Zimmer cinematic action string section (8-voice stereo):
+#   1. Three-player-per-note bowed string ensemble (`section_amt`) with key-mapped orchestral seating
+#      (cellos/basses left-center, violas center, violins right-center)
+#   2. Authentic 14ms bowed spiccato horsehair catch (`bite`) — crisp rosined bow dig into the
+#      string (NEVER a 0ms synth pluck blip!) cutting cleanly through heavy action drums
+#   3. Articulation morph (`tight`): sustained tension strings & heavy marcato (0.0) <-> crisp
+#      urgent 16th-note staccato ostinato (0.55) <-> razor short spiccato bounce (1.0)
+#   4. Shared-bus wooden string-body formant bank (235 / 510 / 1260 / 2680 Hz tilted by `tone`)
+#      and tight Hollywood scoring-stage stereo hall (`hall`) — strict 0.0 idle silence.
+
+Key := Key Int Int
+
+voices str 8 strVoice : Sig Stereo
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+biteChan : Chan Float
+biteChan = chan
+bite : Sig Float
+bite = 0.62 ::: mkSig (wait biteChan)
+
+tightChan : Chan Float
+tightChan = chan
+tight : Sig Float
+tight = 0.64 ::: mkSig (wait tightChan)
+
+sectionChan : Chan Float
+sectionChan = chan
+sectionAmt : Sig Float
+sectionAmt = 0.58 ::: mkSig (wait sectionChan)
+
+toneChan : Chan Float
+toneChan = chan
+tone : Sig Float
+tone = 0.50 ::: mkSig (wait toneChan)
+
+hallChan : Chan Float
+hallChan = chan
+hall : Sig Float
+hall = 0.38 ::: mkSig (wait hallChan)
+
+# ── Helpers & Smoothed Controls ──────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 36.0 3400.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.14 1.0 (toFloat v / 127.0)
+
+# Orchestral seating: cellos/basses slightly left, violins slightly right
+panOfKey : Key -> Float
+panOfKey q = case q of
+    Key k v -> clamp (negate 0.62) 0.62 (toFloat (k - 58) / 26.0)
+
+bt : Sig Float
+bt = slew 0.015 (!unit bite)
+
+tg : Sig Float
+tg = slew 0.015 (!unit tight)
+
+sc : Sig Float
+sc = slew 0.015 (!unit sectionAmt)
+
+tn : Sig Float
+tn = slew 0.015 (!unit tone)
+
+hl : Sig Float
+hl = slew 0.015 (!unit hall)
+
+# ── 3-Stage Bowed Articulation Envelope: Marcato (0.0) -> Staccato (0.5) -> Spiccato (1.0)
+# Notice: ALL 3 stages have real bowed-hair attack times (13..45ms) so spiccato sounds BOWED, not plucked!
+marcSpec : Adsr
+marcSpec = Adsr 0.045 0.28 0.84 0.36
+
+staccSpec : Adsr
+staccSpec = Adsr 0.018 0.165 0.26 0.14
+
+spiccSpec : Adsr
+spiccSpec = Adsr 0.013 0.095 0.06 0.095
+
+wMarc : Sig Float
+wMarc = map (x => clamp 0.0 1.0 (1.0 - 2.0 * x)) tg
+
+wStacc : Sig Float
+wStacc = map (x => clamp 0.0 1.0 (1.0 - abs (2.0 * x - 1.0))) tg
+
+wSpicc : Sig Float
+wSpicc = map (x => clamp 0.0 1.0 (2.0 * x - 1.0)) tg
+
+bowEnv : Sig Gate -> Sig Float
+bowEnv g = wMarc * adsr marcSpec g
+         + wStacc * adsr staccSpec g
+         + wSpicc * adsr spiccSpec g
+
+# Bowed rosined-hair dig envelope (rises rapidly in 10ms as hair grabs the string, then settles)
+digSpec : Adsr
+digSpec = Adsr 0.010 0.075 0.18 0.08
+
+digEnv : Sig Gate -> Sig Float
+digEnv g = (0.38 + 0.62 * bt) * adsr digSpec g
+
+# Rosin horsehair scratch noise (strictly gated by digEnv/bowEnv -> 0.0 idle silence!)
+rosinNoise : Sig Float
+rosinNoise = 0.60 * bandpassSvf (2100.0 + 1600.0 * tn) 0.42 (white 29)
+           + 0.40 * bandpassSvf (3600.0 + 1400.0 * tn) 0.38 (white 59)
+
+# ── Per-Voice 3-Player Bowed String Triplet ──────────────────────────────
+# Classic Helmholtz bowed-string slip-stick sawtooth + subtle upper-bow harmonic sheen
+bowCore : Sig Float -> Sig Float
+bowCore f = 0.80 * saw f + 0.20 * triangle f
+
+detL : Sig Float -> Sig Float
+detL f = zip (h s => centsHz (negate (4.0 + 12.0 * s)) h) f sc
+
+detR : Sig Float -> Sig Float
+detR f = zip (h s => centsHz (4.0 + 12.0 * s) h) f sc
+
+# Velocity + bow-dig dynamic cutoff per voice (keeps woody bowed midrange rich on fast 16ths!)
+bowCut : Sig Gate -> Sig Key -> Sig Float
+bowCut g s = map (x => clamp 380.0 11000.0 x)
+    (460.0 + 1.65 * !hzOf s + (1400.0 + 4400.0 * tn) * (0.34 + 0.66 * digEnv g + 0.32 * bowEnv g) * (0.48 + 0.52 * !velOf s))
+
+# Rosin attack burst: tactile horsehair catch synced to the 10ms bow dig!
+rosinCatch : Sig Gate -> Sig Key -> Sig Float
+rosinCatch g s = (0.05 + 0.18 * bt) * digEnv g * !velOf s * rosinNoise
+
+playerL : Sig Gate -> Sig Key -> Sig Float -> Sig Float
+playerL g s f =
+    lowpassSvf (bowCut g s) (0.14 + 0.12 * bt) (0.40 * bowCore f + 0.60 * bowCore (detL f)) * bowEnv g
+  + rosinCatch g s
+
+playerR : Sig Gate -> Sig Key -> Sig Float -> Sig Float
+playerR g s f =
+    lowpassSvf (bowCut g s) (0.14 + 0.12 * bt) (0.40 * bowCore f + 0.60 * bowCore (detR f)) * bowEnv g
+  + rosinCatch g s
+
+placeLR : Sig Float -> Sig Float -> Sig Float -> Sig Stereo
+placeLR vL vR cPan =
+    zip (vp sp => case vp of Both v c -> panOf (clamp (negate 0.90) 0.90 (c - (0.14 + 0.38 * sp))) v) (zip Both vL cPan) sc
+  + zip (vp sp => case vp of Both v c -> panOf (clamp (negate 0.90) 0.90 (c + (0.14 + 0.38 * sp))) v) (zip Both vR cPan) sc
+
+strVoice : Sig Gate -> Sig Key -> Sig Stereo
+strVoice g s =
+    placeLR
+        (playerL g s (!hzOf s) * (0.64 * !velOf s))
+        (playerR g s (!hzOf s) * (0.64 * !velOf s))
+        (!panOfKey s)
+
+# ── Shared-Bus Stereo Wooden String-Body Formants & Scoring Stage Hall ───
+rawL : Sig Float
+rawL = dcBlock (1.65 * map (st => case st of Stereo l r -> l) str)
+
+rawR : Sig Float
+rawR = dcBlock (1.65 * map (st => case st of Stereo l r -> r) str)
+
+# Authentic cello/viola/violin wooden cavity resonances tilted by `tone`
+woodBody : Sig Float -> Sig Float
+woodBody x =
+    (0.36 + 0.22 * tn) * x
+  + (0.64 - 0.26 * tn) * bandpassSvf 235.0 0.56 x
+  + (0.58 - 0.12 * tn) * bandpassSvf 510.0 0.52 x
+  + (0.38 + 0.28 * tn) * bandpassSvf 1260.0 0.48 x
+  + (0.22 + 0.38 * tn) * bandpassSvf 2680.0 0.44 x
+
+dryL : Sig Float
+dryL = dcBlock (1.18 * compress (Comp 0.58 2.4 0.006 0.18) (woodBody rawL))
+
+dryR : Sig Float
+dryR = dcBlock (1.18 * compress (Comp 0.58 2.4 0.006 0.18) (woodBody rawR))
+
+# Crisp Hollywood scoring-stage stereo reverb (high-passed above 140 Hz for sharp 16ths!)
+revInL : Sig Float
+revInL = highpassOnePole 140.0 (0.84 * dryL + 0.16 * dryR)
+
+revInR : Sig Float
+revInR = highpassOnePole 140.0 (0.84 * dryR + 0.16 * dryL)
+
+wetL : Sig Float
+wetL = reverb 1.9 0.34 revInL
+
+wetR : Sig Float
+wetR = reverb 2.15 0.36 revInR
+
+outL : Sig Float
+outL = brickwall 0.92 (dcBlock ((1.0 - 0.14 * hl) * dryL + (0.58 * hl) * wetL))
+
+outR : Sig Float
+outR = brickwall 0.92 (dcBlock ((1.0 - 0.14 * hl) * dryR + (0.58 * hl) * wetR))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

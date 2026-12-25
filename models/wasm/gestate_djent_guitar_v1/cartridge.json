@@ -1,0 +1,236 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_djent_guitar_v1",
+  "name": "Gestate Djent & Action Metal Guitar (6-Voice Stereo)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "plucked_guitar",
+  "default_tail_sec": 2.0,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "3887e83095d6efe3b86292275c38caf22d3e3bd5dae5f6ea8d9052e88d87fc2d",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 2,
+    "state_bytes": 399832,
+    "slot_count": 29,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 7,
+      "id": "palm_mute",
+      "label": "Palm Mute",
+      "default": 0.52,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 2,
+      "id": "amp_gain",
+      "label": "Amp Gain",
+      "default": 0.72,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 8,
+      "id": "pick_amt",
+      "label": "Pick Amt",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 1,
+      "id": "cab_tone",
+      "label": "Cab Tone",
+      "default": 0.56,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "room_amt",
+      "label": "Room Amt",
+      "default": 0.24,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "gtr": [
+        [
+          3,
+          4,
+          5,
+          6
+        ],
+        [
+          9,
+          10,
+          11,
+          12
+        ],
+        [
+          13,
+          14,
+          15,
+          16
+        ],
+        [
+          17,
+          18,
+          19,
+          20
+        ],
+        [
+          21,
+          22,
+          23,
+          24
+        ],
+        [
+          25,
+          26,
+          27,
+          28
+        ]
+      ]
+    }
+  },
+  "family": "strings",
+  "tags": [
+    "guitar",
+    "djent",
+    "metal",
+    "chug",
+    "palm-mute",
+    "rock",
+    "doom",
+    "industrial",
+    "action",
+    "distorted",
+    "8-string",
+    "power-chord",
+    "stereo"
+  ],
+  "description": "High-gain 6-voice stereo 8-string Djent & action metal guitar with dynamic palm-mute chug engine, Tube Screamer boost, intermodulated tube preamp & 4x12 V30 cabinet.",
+  "playing_tips": "Raise Palm Mute (0.72-0.88) for tight Meshuggah/DOOM syncopated chugs on D1-G1; drop Palm Mute (< 0.15) and stack root + 5th + octave notes for roaring intermodulated power chords!",
+  "presets": [
+    {
+      "id": "djent_8string_chug",
+      "label": "Djent 8-String Chug",
+      "description": "Tight percussive 8-string palm-muted djent chug with crisp pick attack & V30 bite",
+      "knobs": {
+        "palm_mute": 0.78,
+        "amp_gain": 0.82,
+        "pick_amt": 0.74,
+        "cab_tone": 0.64,
+        "room_amt": 0.22
+      }
+    },
+    {
+      "id": "cyber_metal_riff",
+      "label": "Cyber Metal Riff",
+      "description": "Balanced half-muted Mick Gordon action-metal rhythm tone for hybrid chugs & riffs",
+      "knobs": {
+        "palm_mute": 0.46,
+        "amp_gain": 0.78,
+        "pick_amt": 0.62,
+        "cab_tone": 0.6,
+        "room_amt": 0.26
+      }
+    },
+    {
+      "id": "industrial_power_chord",
+      "label": "Industrial Power Chord",
+      "description": "Wide-open roaring tube-amp power chords with thick intermodulated 5th crunch",
+      "knobs": {
+        "palm_mute": 0.1,
+        "amp_gain": 0.8,
+        "pick_amt": 0.56,
+        "cab_tone": 0.58,
+        "room_amt": 0.32
+      }
+    },
+    {
+      "id": "machine_gun_mute",
+      "label": "Machine-Gun Mute",
+      "description": "Ultra-tight razor-damped palm mute built for 15/16 and 11/8 rapid-fire grooves",
+      "knobs": {
+        "palm_mute": 0.92,
+        "amp_gain": 0.86,
+        "pick_amt": 0.84,
+        "cab_tone": 0.72,
+        "room_amt": 0.16
+      }
+    },
+    {
+      "id": "lead_shred_stack",
+      "label": "Lead Shred Stack",
+      "description": "Singing sustained high-gain lead guitar with bright cabinet presence and studio room",
+      "knobs": {
+        "palm_mute": 0.04,
+        "amp_gain": 0.74,
+        "pick_amt": 0.66,
+        "cab_tone": 0.76,
+        "room_amt": 0.42
+      }
+    }
+  ]
+}

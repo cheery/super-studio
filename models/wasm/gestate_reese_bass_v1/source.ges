@@ -1,0 +1,216 @@
+# @id: gestate_reese_bass_v1
+# @name: Gestate Cyber-Reese & Chainsaw Bass (4-Voice Stereo)
+# @style: keyboard_synth
+# @tail_sec: 1.6
+# Snarling DOOM / Cyberpunk 2077 / Noisia neuro-Reese & chainsaw bass synthesizer (4-voice stereo):
+#   1. Split-band architecture: rock-solid phase-locked MONO sub (`< 138 Hz`) + wide stereo
+#      3-oscillator phase-tearing Reese saw/square top (`detune`)
+#   2. Dual-formant moving neuro-bass snarl (`snarl`) sweeping resonant vocal-bite bands across L/R
+#   3. Asymmetric split-band chainsaw distortion (`grit`) tearing mids/highs (`> 150 Hz`) without
+#      ever muddying the chest-shaking sub foundation (`sub_amt`)
+#   4. Adjustable chainsaw pitch-rev & filter inertia (`glide`): razor-tight mechanical stab (0.0)
+#      <-> snarling revving cyber-slide (0.5..1.0) — strict 0.0 idle silence.
+
+Key := Key Int Int
+
+voices reese 4 reeseVoice : Sig Stereo
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+detuneChan : Chan Float
+detuneChan = chan
+detune : Sig Float
+detune = 0.58 ::: mkSig (wait detuneChan)
+
+snarlChan : Chan Float
+snarlChan = chan
+snarl : Sig Float
+snarl = 0.64 ::: mkSig (wait snarlChan)
+
+gritChan : Chan Float
+gritChan = chan
+grit : Sig Float
+grit = 0.66 ::: mkSig (wait gritChan)
+
+subChan : Chan Float
+subChan = chan
+subAmt : Sig Float
+subAmt = 0.60 ::: mkSig (wait subChan)
+
+glideChan : Chan Float
+glideChan = chan
+glide : Sig Float
+glide = 0.34 ::: mkSig (wait glideChan)
+
+# ── Helpers & Smoothed Controls ──────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 24.0 1600.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.16 1.0 (toFloat v / 127.0)
+
+dt : Sig Float
+dt = slew 0.015 (!unit detune)
+
+sn : Sig Float
+sn = slew 0.015 (!unit snarl)
+
+gr : Sig Float
+gr = slew 0.015 (!unit grit)
+
+sb : Sig Float
+sb = slew 0.015 (!unit subAmt)
+
+gl : Sig Float
+gl = slew 0.015 (!unit glide)
+
+# ── Envelopes & Pitch-Rev (`glide`) ──────────────────────────────────────
+tightEnv : Adsr
+tightEnv = Adsr 0.004 0.22 0.86 0.14
+
+slideEnv : Adsr
+slideEnv = Adsr 0.095 0.36 0.90 0.26
+
+ampEnv : Sig Gate -> Sig Float
+ampEnv g = (1.0 - gl) * adsr tightEnv g + gl * adsr slideEnv g
+
+snarlEnvSpec : Adsr
+snarlEnvSpec = Adsr 0.010 0.42 0.42 0.20
+
+snarlEnv : Sig Gate -> Sig Float
+snarlEnv g = adsr snarlEnvSpec g
+
+# Chainsaw rev-up pitch dive into target note (0 when glide=0, fierce upward rev as glide rises)
+revEnv : Sig Gate -> Sig Float
+revEnv g = (1.0 - gl) * perc 18.0 g + gl * perc 6.5 g
+
+pitchHz : Sig Gate -> Sig Key -> Sig Float
+pitchHz g s = map (x => clamp 24.0 2400.0 x)
+    (!hzOf s * (1.0 - (0.14 * gl) * revEnv g))
+
+# ── Per-Voice Stereo Phase-Tearing Reese Core + Mono Sub ─────────────────
+detCents : Sig Float
+detCents = 4.0 + 34.0 * dt
+
+oscMid : Sig Float -> Sig Float
+oscMid f = 0.68 * saw f + 0.32 * square f
+
+oscL : Sig Float -> Sig Float
+oscL f = 0.56 * saw (zip (h c => centsHz (negate c) h) f detCents)
+       + 0.44 * saw (zip (h c => centsHz (0.42 * c) h) f detCents)
+
+oscR : Sig Float -> Sig Float
+oscR f = 0.56 * saw (zip (h c => centsHz c h) f detCents)
+       + 0.44 * saw (zip (h c => centsHz (negate (0.42 * c)) h) f detCents)
+
+# Clean phase-locked mono sub core (pure sine + subtle 2nd harmonic warmth)
+subCore : Sig Float -> Sig Float
+subCore f = (0.78 * sine f + 0.22 * triangle f) * (0.48 + 0.58 * sb)
+
+# Voice-level dynamic lowpass so soft notes stay menacing & hot notes rip wide open
+voiceCut : Sig Gate -> Sig Key -> Sig Float
+voiceCut g s = map (x => clamp 160.0 9600.0 x)
+    (200.0 + (720.0 + 4800.0 * sn) * (0.26 + 0.74 * snarlEnv g) * (0.52 + 0.48 * !velOf s))
+
+topL : Sig Gate -> Sig Key -> Sig Float -> Sig Float
+topL g s f = highpassSvf 130.0 0.16 (lowpassSvf (voiceCut g s) (0.22 + 0.34 * sn) (0.36 * oscMid f + 0.64 * oscL f))
+
+topR : Sig Gate -> Sig Key -> Sig Float -> Sig Float
+topR g s f = highpassSvf 130.0 0.16 (lowpassSvf (voiceCut g s) (0.22 + 0.34 * sn) (0.36 * oscMid f + 0.64 * oscR f))
+
+vL : Sig Gate -> Sig Key -> Sig Float -> Sig Float
+vL g s f = (0.68 * subCore f + 0.92 * topL g s f) * ampEnv g * (0.72 * !velOf s)
+
+vR : Sig Gate -> Sig Key -> Sig Float -> Sig Float
+vR g s f = (0.68 * subCore f + 0.92 * topR g s f) * ampEnv g * (0.72 * !velOf s)
+
+reeseVoice : Sig Gate -> Sig Key -> Sig Stereo
+reeseVoice g s = zip Stereo (vL g s (pitchHz g s)) (vR g s (pitchHz g s))
+
+# ── Shared-Bus Split-Band Neuro Snarl & Asymmetric Chainsaw Grit ─────────
+rawL : Sig Float
+rawL = dcBlock (1.65 * map (st => case st of Stereo l r -> l) reese)
+
+rawR : Sig Float
+rawR = dcBlock (1.65 * map (st => case st of Stereo l r -> r) reese)
+
+# Split into rock-solid MONO sub (< 142 Hz) and stereo mid/high chainsaw band (> 142 Hz)
+monoSum : Sig Float
+monoSum = 0.5 * (rawL + rawR)
+
+cleanSub : Sig Float
+cleanSub = lowpassOnePole 148.0 (lowpassOnePole 170.0 monoSum)
+
+midRawL : Sig Float
+midRawL = highpassSvf 135.0 0.18 rawL
+
+midRawR : Sig Float
+midRawR = highpassSvf 135.0 0.18 rawR
+
+# Moving dual-formant neuro-Reese snarl (opposite phase L/R modulation for huge stereo chew!)
+lfoA : Sig Float
+lfoA = 0.5 + 0.5 * sine (0.65 + 1.85 * dt)
+
+lfoB : Sig Float
+lfoB = 0.5 + 0.5 * sine (0.65 + 1.85 * dt + 0.17)
+
+fSnarl1L : Sig Float
+fSnarl1L = map (x => clamp 220.0 1400.0 x) (260.0 + (480.0 + 460.0 * sn) * lfoA)
+
+fSnarl1R : Sig Float
+fSnarl1R = map (x => clamp 220.0 1400.0 x) (280.0 + (480.0 + 460.0 * sn) * lfoB)
+
+fSnarl2L : Sig Float
+fSnarl2L = map (x => clamp 820.0 3400.0 x) (960.0 + (1250.0 + 780.0 * sn) * (1.0 - lfoA))
+
+fSnarl2R : Sig Float
+fSnarl2R = map (x => clamp 820.0 3400.0 x) (920.0 + (1250.0 + 780.0 * sn) * (1.0 - lfoB))
+
+# Neuro vocal-chew: notch-like dip between two resonant peaking formants
+neuroL : Sig Float
+neuroL = 0.56 * midRawL
+       + (0.64 * sn) * bandpassSvf fSnarl1L (0.64 + 0.18 * sn) midRawL
+       + (0.52 * sn) * bandpassSvf fSnarl2L (0.66 + 0.16 * sn) midRawL
+       - (0.30 * sn) * bandpassSvf 620.0 0.52 midRawL
+
+neuroR : Sig Float
+neuroR = 0.56 * midRawR
+       + (0.64 * sn) * bandpassSvf fSnarl1R (0.64 + 0.18 * sn) midRawR
+       + (0.52 * sn) * bandpassSvf fSnarl2R (0.66 + 0.16 * sn) midRawR
+       - (0.30 * sn) * bandpassSvf 620.0 0.52 midRawR
+
+# Asymmetric chainsaw overdrive + bounded octave-bite harmonic (only on mid/high band!)
+driveK : Sig Float
+driveK = 1.8 + 5.6 * gr
+
+chainsaw : Sig Float -> Sig Float
+chainsaw x =
+    lowpassSvf (3600.0 + 3800.0 * gr) 0.16
+        (dcBlock (0.72 * !softClip (x * driveK + 0.24 * gr * x * x)
+                + (0.28 * gr) * map (v => sin (1.68 * softClip v)) (x * (1.5 + 2.6 * gr))))
+
+topOutL : Sig Float
+topOutL = chainsaw neuroL
+
+topOutR : Sig Float
+topOutR = chainsaw neuroR
+
+# Recombine massive chest-shaking mono sub + fierce stereo chainsaw top!
+mixL : Sig Float
+mixL = (0.95 + 0.68 * sb) * !softClip (1.42 * cleanSub) + 1.05 * topOutL
+
+mixR : Sig Float
+mixR = (0.95 + 0.68 * sb) * !softClip (1.42 * cleanSub) + 1.05 * topOutR
+
+outL : Sig Float
+outL = brickwall 0.92 (dcBlock (1.28 * compress (Comp 0.58 3.0 0.003 0.14) mixL))
+
+outR : Sig Float
+outR = brickwall 0.92 (dcBlock (1.28 * compress (Comp 0.58 3.0 0.003 0.14) mixR))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

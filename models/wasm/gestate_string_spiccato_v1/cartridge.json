@@ -1,0 +1,256 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_string_spiccato_v1",
+  "name": "Gestate Spiccato Action Strings (8-Voice Stereo)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "bowed_strings",
+  "default_tail_sec": 2.2,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "30a1ebe0f971aa83c1ab25cd6eeffd2a4a48e97289dde059a527e7545817f75a",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 2,
+    "state_bytes": 378976,
+    "slot_count": 37,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 6,
+      "id": "bite",
+      "label": "Bite",
+      "default": 0.62,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "tight",
+      "label": "Tight",
+      "default": 0.64,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 8,
+      "id": "section_amt",
+      "label": "Section Amt",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "tone",
+      "label": "Tone",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "hall",
+      "label": "Hall",
+      "default": 0.38,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "str": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          9,
+          10,
+          11,
+          12
+        ],
+        [
+          13,
+          14,
+          15,
+          16
+        ],
+        [
+          17,
+          18,
+          19,
+          20
+        ],
+        [
+          21,
+          22,
+          23,
+          24
+        ],
+        [
+          25,
+          26,
+          27,
+          28
+        ],
+        [
+          29,
+          30,
+          31,
+          32
+        ],
+        [
+          33,
+          34,
+          35,
+          36
+        ]
+      ]
+    }
+  },
+  "family": "strings",
+  "tags": [
+    "strings",
+    "spiccato",
+    "staccato",
+    "ostinato",
+    "cello",
+    "violin",
+    "orchestral",
+    "cinematic",
+    "action",
+    "chase",
+    "marcato",
+    "zimmer",
+    "stereo"
+  ],
+  "description": "Razor-sharp 8-voice stereo Dark Knight / Bourne action string section with bowed horsehair rosin bite, Spiccato-to-Marcato articulation morph, wooden body formants & scoring stage.",
+  "playing_tips": "Use Tight >= 0.70 with 16th-note ostinatos in D3-A4 (plus cello octaves in D2-A2) for relentless chase momentum; drop Tight (< 0.15) for sweeping dramatic marcato tension chords.",
+  "presets": [
+    {
+      "id": "dark_knight_ostinato",
+      "label": "Dark Knight Ostinato",
+      "description": "Urgent rosined 16th-note cello/viola chase ostinato on a tight Hollywood stage",
+      "knobs": {
+        "bite": 0.72,
+        "tight": 0.76,
+        "section_amt": 0.64,
+        "tone": 0.56,
+        "hall": 0.38
+      }
+    },
+    {
+      "id": "bourne_16th_chase",
+      "label": "Bourne 16th Chase",
+      "description": "Ultra-tight dry razor spiccato built for hyper-fast 15/16 and 7/8 stealth chases",
+      "knobs": {
+        "bite": 0.84,
+        "tight": 0.94,
+        "section_amt": 0.52,
+        "tone": 0.64,
+        "hall": 0.24
+      }
+    },
+    {
+      "id": "heavy_cello_marcato",
+      "label": "Heavy Cello Marcato",
+      "description": "Dark woody low-string marcato punches with massive chest resonance",
+      "knobs": {
+        "bite": 0.68,
+        "tight": 0.38,
+        "section_amt": 0.72,
+        "tone": 0.24,
+        "hall": 0.46
+      }
+    },
+    {
+      "id": "icy_tension_strings",
+      "label": "Icy Tension Strings",
+      "description": "Bright high-register violin suspense swells for stealth intros and cliffhangers",
+      "knobs": {
+        "bite": 0.42,
+        "tight": 0.08,
+        "section_amt": 0.78,
+        "tone": 0.84,
+        "hall": 0.64
+      }
+    },
+    {
+      "id": "epic_action_sustain",
+      "label": "Epic Action Sustain",
+      "description": "Full lush scoring-stage string ensemble for soaring boss-fight melodies & chords",
+      "knobs": {
+        "bite": 0.48,
+        "tight": 0.06,
+        "section_amt": 0.8,
+        "tone": 0.48,
+        "hall": 0.56
+      }
+    }
+  ]
+}

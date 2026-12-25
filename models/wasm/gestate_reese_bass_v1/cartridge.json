@@ -1,0 +1,216 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_reese_bass_v1",
+  "name": "Gestate Cyber-Reese & Chainsaw Bass (4-Voice Stereo)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 1.6,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "ce138f7407b18c0d1125e8f9e37efb597eaff075ac504ed60c1893f0c3a6e2fb",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 2,
+    "state_bytes": 10616,
+    "slot_count": 21,
+    "slot_types": [
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 7,
+      "id": "detune",
+      "label": "Detune",
+      "default": 0.58,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "snarl",
+      "label": "Snarl",
+      "default": 0.64,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 20,
+      "id": "grit",
+      "label": "Grit",
+      "default": 0.66,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "sub_amt",
+      "label": "Sub Amt",
+      "default": 0.6,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "glide",
+      "label": "Glide",
+      "default": 0.34,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "reese": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          8,
+          9,
+          10,
+          11
+        ],
+        [
+          12,
+          13,
+          14,
+          15
+        ],
+        [
+          16,
+          17,
+          18,
+          19
+        ]
+      ]
+    }
+  },
+  "family": "keys",
+  "tags": [
+    "reese",
+    "bass",
+    "chainsaw",
+    "cyberpunk",
+    "doom",
+    "neuro",
+    "dnb",
+    "action",
+    "synth",
+    "aggressive",
+    "sub",
+    "distortion",
+    "stereo"
+  ],
+  "description": "Snarling 4-voice stereo DOOM/Cyberpunk neuro-Reese & chainsaw bass with rock-solid mono sub (<140 Hz), phase-tearing stereo top, moving dual-formant snarl & pitch-rev glide.",
+  "playing_tips": "Keep Glide low (< 0.2) for tight mechanical 7/8 & 15/16 industrial riffs, or raise Glide (> 0.55) with long held bass notes for liquid phase-chewing Cyberpunk/DnB Reese sweeps.",
+  "presets": [
+    {
+      "id": "cyber_chainsaw",
+      "label": "Cyber Chainsaw",
+      "description": "Aggressive Cyberpunk 2077 mid-snarl chainsaw bass over a tight mono sub",
+      "knobs": {
+        "detune": 0.58,
+        "snarl": 0.72,
+        "grit": 0.76,
+        "sub_amt": 0.64,
+        "glide": 0.3
+      }
+    },
+    {
+      "id": "doom_ripper",
+      "label": "DOOM Ripper",
+      "description": "Maximum asymmetric chainsaw distortion & tight mechanical attack for combat riffs",
+      "knobs": {
+        "detune": 0.48,
+        "snarl": 0.84,
+        "grit": 0.94,
+        "sub_amt": 0.62,
+        "glide": 0.12
+      }
+    },
+    {
+      "id": "neuro_reese",
+      "label": "Neuro Reese",
+      "description": "Wide liquid phase-tearing DnB/neurofunk Reese with revving pitch-slide",
+      "knobs": {
+        "detune": 0.76,
+        "snarl": 0.8,
+        "grit": 0.6,
+        "sub_amt": 0.7,
+        "glide": 0.68
+      }
+    },
+    {
+      "id": "sub_stalker",
+      "label": "Sub Stalker",
+      "description": "Dark stealth-mission sub-heavy Reese with brooding low-mid movement",
+      "knobs": {
+        "detune": 0.5,
+        "snarl": 0.32,
+        "grit": 0.28,
+        "sub_amt": 0.92,
+        "glide": 0.48
+      }
+    },
+    {
+      "id": "cyber_stab_bass",
+      "label": "Cyber Stab Bass",
+      "description": "Zero-glide razor-tight industrial bass stab for syncopated polymetric grooves",
+      "knobs": {
+        "detune": 0.38,
+        "snarl": 0.68,
+        "grit": 0.82,
+        "sub_amt": 0.54,
+        "glide": 0.04
+      }
+    }
+  ]
+}

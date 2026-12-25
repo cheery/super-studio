@@ -1,0 +1,197 @@
+# @id: gestate_djent_guitar_v1
+# @name: Gestate Djent & Action Metal Guitar (6-Voice Stereo)
+# @style: plucked_guitar
+# @tail_sec: 2.0
+# High-gain 8-string Djent / Mick Gordon / industrial metal rhythm & lead guitar (6-voice stereo):
+#   1. Phase-accurate plucked steel-string core with bridge-pickup harmonic spectrum, crisp pick
+#      attack transient (`pick_amt`), and authentic heavy-string damping (`palm_mute`)
+#   2. Dynamic palm-mute chug engine: low `palm_mute` = roaring open sustain riffs & power chords;
+#      high `palm_mute` = razor-tight machine-gun chugs with organic damped low-mid cab chunk!
+#   3. Shared-bus Tube Screamer mid-boost -> cascaded asymmetric dual-stage high-gain tube amp (`amp_gain`):
+#      simultaneous power-chord notes naturally intermodulate inside the amp like real metal guitars!
+#   4. 4x12 Celestion V30 guitar cabinet resonance morph (`cab_tone`) with steep 5 kHz speaker rolloff
+#      (zero synth fizz!) + double-tracked stereo studio width & tight room ambience (`room_amt`).
+
+Key := Key Int Int
+
+voices gtr 6 gtrVoice : Sig Float
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+palmMuteChan : Chan Float
+palmMuteChan = chan
+palmMute : Sig Float
+palmMute = 0.52 ::: mkSig (wait palmMuteChan)
+
+gainChan : Chan Float
+gainChan = chan
+ampGain : Sig Float
+ampGain = 0.72 ::: mkSig (wait gainChan)
+
+pickChan : Chan Float
+pickChan = chan
+pickAmt : Sig Float
+pickAmt = 0.58 ::: mkSig (wait pickChan)
+
+cabChan : Chan Float
+cabChan = chan
+cabTone : Sig Float
+cabTone = 0.56 ::: mkSig (wait cabChan)
+
+roomChan : Chan Float
+roomChan = chan
+roomAmt : Sig Float
+roomAmt = 0.24 ::: mkSig (wait roomChan)
+
+# ── Helpers & Smoothed Controls ──────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 36.0 1900.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.14 1.0 (toFloat v / 127.0)
+
+pm : Sig Float
+pm = slew 0.012 (!unit palmMute)
+
+gn : Sig Float
+gn = slew 0.015 (!unit ampGain)
+
+pk : Sig Float
+pk = slew 0.012 (!unit pickAmt)
+
+cb : Sig Float
+cb = slew 0.015 (!unit cabTone)
+
+rm : Sig Float
+rm = slew 0.015 (!unit roomAmt)
+
+# ── Per-Voice Plucked Electric Steel String + Dynamic Palm-Mute ──────────
+# Open sustain string envelope vs chunky heavy-palm-muted chug envelope (zero laser-blip!)
+openEnvSpec : Adsr
+openEnvSpec = Adsr 0.002 0.85 0.46 0.16
+
+muteEnvSpec : Adsr
+muteEnvSpec = Adsr 0.002 0.135 0.05 0.065
+
+# Blend smoothly from roaring open riff (`pm=0`) to meaty tight djent chug (`pm=1`)
+bodyEnv : Sig Gate -> Sig Float
+bodyEnv g = (1.0 - pm) * adsr openEnvSpec g + pm * (0.48 * perc 7.8 g + 0.52 * adsr muteEnvSpec g)
+
+# Upper steel harmonics decay faster than fundamental — heavily damped under palm mute!
+brightEnv : Sig Gate -> Sig Float
+brightEnv g = (1.0 - pm) * perc 2.4 g + pm * perc 16.5 g
+
+# Realistic tiny heavy-gauge steel pick twang (+7..+14 cents, NOT a synth laser chirp!)
+strHz : Sig Gate -> Sig Key -> Sig Float
+strHz g s = map (x => clamp 36.0 3800.0 x)
+    (!hzOf s * (1.0 + (0.0035 + 0.0045 * pk) * perc 65.0 g))
+
+# Bridge-pickup steel string spectrum (rich steel saw + narrow metallic pulse + 2nd harmonic)
+stringOsc : Sig Float -> Sig Float -> Sig Float
+stringOsc f bEnv =
+    0.54 * saw f
+  + 0.34 * square (map (x => clamp 36.0 4200.0 (x * 1.0010)) f)
+  + 0.24 * saw (map (x => clamp 36.0 4800.0 (x * 2.0018)) f) * (0.30 + 0.70 * bEnv)
+
+# Crisp broadband plectrum scrape on wound steel string (strictly gated by perc -> 0.0 idle!)
+pickNoise : Sig Float
+pickNoise = 0.58 * bandpassSvf 3100.0 0.42 (white 67)
+          + 0.42 * bandpassSvf 1450.0 0.36 (white 101)
+
+pickTransient : Sig Gate -> Sig Key -> Sig Float
+pickTransient g s = (0.16 + 0.48 * pk) * perc 72.0 g * !velOf s * pickNoise
+
+# Damped bridge palm-chunk: filtered broadband wood/string mute thud (NOT a pitched sine boop!)
+palmChunkNoise : Sig Float
+palmChunkNoise = lowpassSvf 240.0 0.38 (highpassSvf 65.0 0.20 (white 131))
+
+palmThud : Sig Gate -> Sig Key -> Sig Float
+palmThud g s = (0.38 * pm) * perc 24.0 g * !velOf s * palmChunkNoise
+
+# Per-string magnetic pickup + palm-damping lowpass (palm mute strongly damps >1.1 kHz!)
+strCut : Sig Gate -> Sig Key -> Sig Float
+strCut g s = map (x => clamp 280.0 7400.0 x)
+    (380.0 + (1.0 - 0.74 * pm) * (1650.0 + 3500.0 * brightEnv g) + (900.0 + 1300.0 * pk) * perc 28.0 g)
+
+gtrVoice : Sig Gate -> Sig Key -> Sig Float
+gtrVoice g s =
+    (lowpassSvf (strCut g s) (0.18 + 0.14 * pk) (stringOsc (strHz g s) (brightEnv g)) * bodyEnv g
+    + pickTransient g s
+    + palmThud g s) * (0.56 * !velOf s)
+
+# ── Shared-Bus Tube Screamer Boost -> High-Gain Tube Amp -> 4x12 Cabinet ─
+# (Running summed strings into one amp gives authentic power-chord intermodulation!)
+pickupBus : Sig Float
+pickupBus = dcBlock gtr
+
+# Classic metal secret: Tube Screamer pre-EQ tightens sub-mud & pushes 1.05 kHz grind + palm chunk!
+tsTight : Sig Float
+tsTight = highpassSvf (105.0 + 60.0 * gn) 0.18 pickupBus
+        + (0.48 + 0.54 * gn) * bandpassSvf 1050.0 0.46 pickupBus
+        + (0.46 * pm) * bandpassSvf 155.0 0.50 pickupBus
+
+# Cascaded 2-stage asymmetric high-gain tube preamp (Stage 1 -> interstage scoop -> Stage 2)
+preDrive1 : Sig Float
+preDrive1 = 1.9 + 6.8 * gn
+
+stage1 : Sig Float
+stage1 = dcBlock (!softClip (tsTight * preDrive1 + 0.18 * gn * tsTight * tsTight))
+
+interStage : Sig Float
+interStage = highpassSvf 92.0 0.16 (lowpassSvf 4800.0 0.18 (stage1 - 0.24 * bandpassSvf 430.0 0.45 stage1))
+
+preDrive2 : Sig Float
+preDrive2 = 1.45 + 3.9 * gn
+
+stage2 : Sig Float
+stage2 = dcBlock (!softClip (interStage * preDrive2 - 0.16 * gn * interStage * interStage))
+
+# 4x12 Celestion V30 Guitar Cabinet Resonance + Steep Multi-Pole Speaker Rolloff (ZERO FIZZ!)
+cabLow : Sig Float
+cabLow = (0.44 + 0.26 * pm) * bandpassSvf (122.0 + 24.0 * cb) 0.54 stage2
+
+cabBody : Sig Float
+cabBody = 0.46 * bandpassSvf (360.0 + 180.0 * cb) 0.40 stage2
+
+cabBite : Sig Float
+cabBite = (0.38 + 0.56 * cb) * bandpassSvf (1650.0 + 1150.0 * cb) 0.52 stage2
+
+cabRaw : Sig Float
+cabRaw = 0.54 * stage2 + cabLow + cabBody + cabBite - 0.30 * bandpassSvf 540.0 0.50 stage2
+
+# Steep 24 dB-like dual lowpass speaker rolloff at 3.2..5.4 kHz kills harsh digital buzz completely!
+cabCut : Sig Float
+cabCut = 3150.0 + 2300.0 * cb
+
+cabOut : Sig Float
+cabOut = dcBlock (lowpassSvf cabCut 0.20 (lowpassSvf (cabCut * 1.12) 0.18 cabRaw))
+
+# Double-tracked stereo studio width (tight 8.3ms/12.7ms micro-spread + subtle cab tone tilt L vs R)
+ampDry : Sig Float
+ampDry = 1.05 * compress (Comp 0.52 3.0 0.004 0.15) cabOut
+
+dblL : Sig Float
+dblL = 0.78 * ampDry + 0.22 * lowpassOnePole 3600.0 (allpass 0.0083 0.58 ampDry)
+
+dblR : Sig Float
+dblR = 0.74 * ampDry + 0.26 * highpassOnePole 140.0 (allpass 0.0127 0.62 ampDry)
+
+# Tight live studio/amp room ambience (high-passed so chugs stay razor-focused!)
+roomL : Sig Float
+roomL = reverb 0.85 0.48 (highpassOnePole 180.0 (0.80 * dblL + 0.20 * dblR))
+
+roomR : Sig Float
+roomR = reverb 0.96 0.50 (highpassOnePole 180.0 (0.80 * dblR + 0.20 * dblL))
+
+outL : Sig Float
+outL = brickwall 0.92 (dcBlock ((1.0 - 0.14 * rm) * dblL + (0.56 * rm) * roomL))
+
+outR : Sig Float
+outR = brickwall 0.92 (dcBlock ((1.0 - 0.14 * rm) * dblR + (0.56 * rm) * roomR))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR
