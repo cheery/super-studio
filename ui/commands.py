@@ -2,18 +2,58 @@
 from __future__ import annotations
 
 from .cmd import (
+    CmdBulkAuthoringMixin,
     CmdCartridgeLibraryMixin,
     CmdInterchangeMixin,
     CmdLiveIOMixin,
     CmdPhraseVoiceScoreMixin,
     CmdProceduralLabMixin,
+    CmdSamplerMixin,
     CmdTrackMixerMixin,
     CmdVariationsMixin,
 )
 from .cmd.shared import *  # noqa: F401,F403
 
 
-class CommandBus(CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, CmdInterchangeMixin, CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerMixin):
+@dataclass
+class ScriptRunResult:
+    """Structured result from `CommandBus.execute_script(...)` (`SPEC-065`)."""
+
+    ok: bool
+    results: list[CommandResult] = field(default_factory=list)
+    line_numbers: list[int] = field(default_factory=list)
+    variables: dict[str, str] = field(default_factory=dict)
+    rolled_back: bool = False
+    dry_run: bool = False
+    failed_line: int | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "executed": len(self.results),
+            "succeeded": sum(1 for r in self.results if r.ok),
+            "failed": sum(1 for r in self.results if not r.ok),
+            "rolled_back": self.rolled_back,
+            "dry_run": self.dry_run,
+            "failed_line": self.failed_line,
+            "error": self.error,
+            "variables": dict(self.variables),
+            "results": [
+                {
+                    "line_no": ln,
+                    "ok": r.ok,
+                    "verb": r.verb,
+                    "line": r.line,
+                    "summary": r.summary,
+                    "error": r.error,
+                }
+                for ln, r in zip(self.line_numbers, self.results)
+            ],
+        }
+
+
+class CommandBus(CmdBulkAuthoringMixin, CmdSamplerMixin, CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, CmdInterchangeMixin, CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerMixin):
     """Single command execution & transcript recording bus for Super Studio (`SPEC-015`)."""
 
     def __init__(
@@ -28,6 +68,7 @@ class CommandBus(CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, C
         self._undo_labels: list[str] = []
         self._redo_labels: list[str] = []
         self._seq: int = 0
+        self._tx_state: dict[str, Any] | None = None
 
     def register_view_hook(self, name: str, fn: Callable[..., Any]) -> None:
         self.view_hooks[name] = fn
@@ -80,8 +121,11 @@ class CommandBus(CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, C
         try:
             summary, data, mutating, canonical = self._dispatch(cmd)
             if mutating and cmd.verb not in ("history.undo", "history.redo"):
-                self._undo_labels.append(summary)
-                self._redo_labels.clear()
+                if self._tx_state is not None:
+                    self._tx_state["mutating_cmds"] = int(self._tx_state["mutating_cmds"]) + 1
+                else:
+                    self._undo_labels.append(summary)
+                    self._redo_labels.clear()
             self._record(canonical, cmd.verb, True, summary, mutating=mutating)
             return CommandResult(ok=True, line=canonical, verb=cmd.verb, summary=summary, data=data)
         except Exception as exc:
@@ -103,6 +147,8 @@ class CommandBus(CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, C
         g = c.graph
 
         for handler in (
+            self._dispatch_bulk_authoring,
+            self._dispatch_sampler,
             self._dispatch_cartridge_library,
             self._dispatch_variations,
             self._dispatch_live_io,
@@ -716,10 +762,130 @@ class CommandBus(CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, C
 
     def replay(self, script: str) -> list[CommandResult]:
         """Deterministically replay a `.ss` transcript string line-by-line."""
-        results: list[CommandResult] = []
-        for raw in script.splitlines():
-            stripped = raw.strip()
-            if not stripped or stripped.startswith("#"):
+        return self.execute_script(script, atomic=False, stop_on_error=False, dry_run=False).results
+
+    @staticmethod
+    def _join_script_lines(script: str) -> list[tuple[int, str]]:
+        """Parse a `.ss` script into `(start_line_no, logical_command)` pairs supporting `\\` continuations."""
+        logical: list[tuple[int, str]] = []
+        buf: list[str] = []
+        start_ln = 0
+        for ln_no, raw in enumerate(script.splitlines(), start=1):
+            s = raw.strip()
+            if not buf:
+                if not s or s.startswith("#"):
+                    continue
+                start_ln = ln_no
+            if s.endswith("\\"):
+                buf.append(s[:-1].rstrip())
                 continue
-            results.append(self.execute(stripped))
-        return results
+            buf.append(s)
+            joined = " ".join(part for part in buf if part).strip()
+            if joined and not joined.startswith("#"):
+                logical.append((start_ln, joined))
+            buf.clear()
+        if buf:
+            joined = " ".join(part for part in buf if part).strip()
+            if joined and not joined.startswith("#"):
+                logical.append((start_ln, joined))
+        return logical
+
+    @staticmethod
+    def _expand_script_vars(line: str, variables: Mapping[str, str]) -> str:
+        if "$" not in line or not variables:
+            return line
+
+        def _sub(m: re.Match[str]) -> str:
+            name = m.group(1) or m.group(2)
+            if name in variables:
+                return variables[name]
+            return m.group(0)
+
+        return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _sub, line)
+
+    @staticmethod
+    def _extract_captured_id(res: CommandResult) -> str:
+        d = res.data or {}
+        if isinstance(d.get("node"), Mapping) and d["node"].get("id"):
+            return str(d["node"]["id"])
+        for key in ("node_id", "phrase_id", "voice_id", "curve_id", "track_id", "clip_id", "auto_id", "channel_id"):
+            if d.get(key):
+                return str(d[key])
+        return ""
+
+    def execute_script(
+        self,
+        script: str,
+        *,
+        atomic: bool = False,
+        stop_on_error: bool = True,
+        dry_run: bool = False,
+        label: str = "Script Batch",
+    ) -> ScriptRunResult:
+        """Execute a multi-line `.ss` script with optional `let <var>`, atomic rollback, and dry-run (`SPEC-065`)."""
+        entries = self._join_script_lines(script)
+        run = ScriptRunResult(ok=True, dry_run=bool(dry_run))
+        implicit_tx = bool(atomic or dry_run)
+        started_implicit_tx = False
+        if implicit_tx and self._tx_state is None:
+            self._begin_transaction(label=label)
+            started_implicit_tx = True
+
+        try:
+            for ln_no, raw_line in entries:
+                expanded = self._expand_script_vars(raw_line, run.variables)
+                let_var: str | None = None
+                m_let = re.match(r"^let\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$", expanded)
+                if m_let:
+                    let_var = m_let.group(1)
+                    cmd_str = m_let.group(2).strip()
+                else:
+                    cmd_str = expanded
+
+                res = self.execute(cmd_str)
+                run.results.append(res)
+                run.line_numbers.append(ln_no)
+                if res.ok:
+                    cap_id = self._extract_captured_id(res)
+                    if cap_id:
+                        run.variables["last_id"] = cap_id
+                    if let_var is not None:
+                        if not cap_id:
+                            res_err = CommandResult(
+                                ok=False,
+                                line=cmd_str,
+                                verb=res.verb,
+                                summary=f"`let {let_var}` captured no node/item ID",
+                                error=f"`let {let_var}` captured no node/item ID from `{res.verb}`",
+                            )
+                            run.results[-1] = res_err
+                            run.ok = False
+                            run.failed_line = ln_no
+                            run.error = res_err.error
+                            if stop_on_error or implicit_tx:
+                                break
+                        else:
+                            run.variables[let_var] = cap_id
+                else:
+                    run.ok = False
+                    if run.failed_line is None:
+                        run.failed_line = ln_no
+                        run.error = res.error or res.summary
+                    if stop_on_error or implicit_tx:
+                        break
+        finally:
+            if dry_run:
+                if self._tx_state is not None:
+                    self._rollback_transaction(persist=False)
+                    run.rolled_back = True
+            elif started_implicit_tx and self._tx_state is not None:
+                if run.ok:
+                    self._commit_transaction(persist=True)
+                else:
+                    self._rollback_transaction(persist=False)
+                    run.rolled_back = True
+            elif not run.ok and self._tx_state is not None:
+                # Script opened an explicit `tx.begin` and failed before `tx.commit` -> fail-closed rollback!
+                self._rollback_transaction(persist=False)
+                run.rolled_back = True
+        return run

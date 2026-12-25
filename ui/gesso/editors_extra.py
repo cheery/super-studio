@@ -112,6 +112,7 @@ class GessoExtraEditorsMixin:
                 ("stem_synth", "Stem Synth v1 (58.5M · 12 Inst)"),
                 ("finnish_svs", "Finnish SVS 2.0 (78.9M · Vocal)"),
                 ("wasm_synth", "WASM Synth Cartridge (Gestate)"),
+                ("sampler", "Sampler & Transient Slicer (sampler_v1)"),
                 ("guide_synth", "Guide Synth (Instant)"),
                 ("acestep", "ACE-Step 1.5 Dual-LoRA (Legacy 4B)"),
             ],
@@ -159,6 +160,8 @@ class GessoExtraEditorsMixin:
             sc.text(lx + 14, ly + 86, "Model", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
             if eng == "finnish_svs":
                 model_opts = [("finnish_svs_v2", "finnish_svs_v2 (Human Singing)"), ("finnish_svs_v1", "finnish_svs_v1")]
+            elif eng == "sampler":
+                model_opts = [("sampler_v1", "sampler_v1 (Transient Slicer)")]
             elif eng == "guide_synth":
                 model_opts = [("guide_synth", "guide_synth (Dry Sine/Saw)")]
             else:
@@ -233,6 +236,8 @@ class GessoExtraEditorsMixin:
                 )
             else:
                 sc.text(lx + 24, ref_y + 14, "No WASM cartridges found — drop a .sswasm.zip archive anywhere", font_size=11.0, color=C.from_hex(0x94A3B8))
+        elif eng == "sampler":
+            self._render_sampler_left_panel(sc, nb, voice, lx, ref_y, lw)
         else:
             sc.rounded_rect(
                 lx + 14, ref_y, lw - 28, 114.0, corner_radius=7,
@@ -396,6 +401,8 @@ class GessoExtraEditorsMixin:
                 sc.text(rx + 22.0, ky + 5.0, "◆ Playing Tip", font_size=9.8, bold=True, color=C.from_hex(0xFBBF24))
                 for li, tln in enumerate(tip_lines):
                     sc.text(rx + 22.0, ky + 19.0 + li * 14.0, tln, font_size=9.6, mono=True, color=C.from_hex(0xFEF3C7))
+        elif eng == "sampler":
+            self._render_sampler_right_panel(sc, nb, voice, rx, ly, rw, lh)
         else:
             cap_nid = voice.payload.get("caption_node_id")
             cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id

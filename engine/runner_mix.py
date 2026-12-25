@@ -491,9 +491,10 @@ class RunnerMixMixin:
         tail_s = tail_b * spb
 
         voice = graph.get(voice_id) if (voice_id and voice_id in graph and graph.get(voice_id).kind == "voice") else None
-        if voice is not None and str(voice.payload.get("engine_id", "")) == "wasm_synth" and "wasm_synth" in self._engines:
+        v_eng = str(voice.payload.get("engine_id", "")) if voice is not None else ""
+        if voice is not None and v_eng in ("wasm_synth", "sampler") and v_eng in self._engines:
             try:
-                ex = self.render_realization(graph, phrase_id=phrase.id, voice_id=voice.id, seed=42, engine_id="wasm_synth")
+                ex = self.render_realization(graph, phrase_id=phrase.id, voice_id=voice.id, seed=42, engine_id=v_eng)
                 arr, _ = self.blob_store.get_audio(str(ex.node.payload["audio_sha256"]), target_sr=sample_rate)
                 return (
                     ensure_stereo_f32(arr),

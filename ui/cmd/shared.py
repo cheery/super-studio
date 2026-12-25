@@ -112,7 +112,7 @@ def forced_role_for_engine(engine_id: str, model_ref: str = "") -> str | None:
     eng = engine_id.strip().lower()
     if eng == "finnish_svs":
         return "vocal"
-    if eng in ("stem_synth", "wasm_synth"):
+    if eng in ("stem_synth", "wasm_synth", "sampler"):
         return "instrument"
     if eng == "acestep":
         m = model_ref.strip().lower()
@@ -233,6 +233,24 @@ def _scan_json_string(text: str, start: int) -> int:
     raise ValueError(f"Unterminated quoted string in command: {text!r}")
 
 
+def _scan_single_string(text: str, start: int) -> tuple[int, str]:
+    """Scan a single-quoted `'...'` string literal supporting `\\'` and `\\\\` escapes (`SPEC-065`)."""
+    i = start + 1
+    n = len(text)
+    buf: list[str] = []
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("'", "\\"):
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            return i + 1, "".join(buf)
+        buf.append(ch)
+        i += 1
+    raise ValueError(f"Unterminated single-quoted string in command: {text!r}")
+
+
 def _tokenize_raw_kv(line: str) -> list[tuple[str | None, str]]:
     """Parse tokens distinguishing `key=value` kwargs from positional args cleanly."""
     out: list[tuple[str | None, str]] = []
@@ -250,10 +268,15 @@ def _tokenize_raw_kv(line: str) -> list[tuple[str | None, str]]:
             out.append((None, str(json.loads(line[i:end]))))
             i = end
             continue
+        if line[i] == "'":
+            end, val_s = _scan_single_string(line, i)
+            out.append((None, val_s))
+            i = end
+            continue
         # Scan until whitespace or quote; check if `ident=` prefix
         tok_start = i
         eq_pos = -1
-        while i < n and not line[i].isspace() and line[i] != '"':
+        while i < n and not line[i].isspace() and line[i] not in ('"', "'"):
             if line[i] == "=" and eq_pos == -1 and i > tok_start:
                 eq_pos = i
             i += 1
@@ -265,6 +288,10 @@ def _tokenize_raw_kv(line: str) -> list[tuple[str | None, str]]:
                     end = _scan_json_string(line, i)
                     val_parts.append(str(json.loads(line[i:end])))
                     i = end
+                elif line[i] == "'":
+                    end, val_s = _scan_single_string(line, i)
+                    val_parts.append(val_s)
+                    i = end
                 else:
                     val_parts.append(line[i])
                     i += 1
@@ -275,6 +302,10 @@ def _tokenize_raw_kv(line: str) -> list[tuple[str | None, str]]:
                 if line[i] == '"':
                     end = _scan_json_string(line, i)
                     val_parts.append(str(json.loads(line[i:end])))
+                    i = end
+                elif line[i] == "'":
+                    end, val_s = _scan_single_string(line, i)
+                    val_parts.append(val_s)
                     i = end
                 else:
                     val_parts.append(line[i])

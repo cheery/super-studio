@@ -20,7 +20,6 @@ Native Gesso Protocol v3 + Gestate Zero-GIL Audio Studio (`python3 -m ui --gesso
 100% display-free testable via `gesso.HeadlessSession(studio.notebook, 1280, 720, software=True)`.
 """
 from __future__ import annotations
-from __future__ import annotations
 
 from .gesso import (
     GessoAudioMixin,
@@ -34,6 +33,7 @@ from .gesso import (
     GessoMixHandlersMixin,
     GessoPhraseScoreMixin,
     GessoProjectsModalMixin,
+    GessoSamplerEditorMixin,
     GessoScoreRollMixin,
     GessoTrackComposeMixin,
     GessoTrackMixerMixin,
@@ -52,6 +52,7 @@ class GessoStudioApp(
     GessoInputHandlersMixin,
     GessoChromeMixin,
     GessoProjectsModalMixin,
+    GessoSamplerEditorMixin,
     GessoZenTransportMixin,
     GessoExtraEditorsMixin,
     GessoTrackMixerMixin,
@@ -1607,6 +1608,7 @@ class GessoStudioApp(
         elif node.kind == "realization":
             items.extend(self._build_track_clip_context_items(node))
             items.append(("◉ Open Take Inspector", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
+            items.append(("◈ Slice to Sampler", format_command("sampler.from_take", nid), 0x06B6D4))
             if node.is_derived and hasattr(node.origin, "inputs") and "voice" in node.origin.inputs:
                 cur_vid = str((node.origin.inputs.get("voice") or ("",))[0])
                 other_vs = [vn for vn in self._voices() if vn.id != cur_vid][:4]
@@ -1698,6 +1700,7 @@ class GessoStudioApp(
     def _wire_notebook_handlers(self) -> None:
         nb = self.notebook
         self._wire_editor_handlers(nb)
+        self._wire_sampler_handlers(nb)
         self._wire_mix_handlers(nb)
         self._wire_input_handlers(nb)
         self._wire_projects_modal_handlers(nb)

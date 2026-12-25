@@ -161,6 +161,8 @@ class GessoMidiMicMixin:
         fx_spec = self._build_preview_fx_spec(include_pan_in_sig=True)
         fx_sig = fx_spec["sig"] if fx_spec is not None else ()
         if self._midi_preview_source == "revolver":
+            if self._prewarm_sampler_midi(fx_spec):
+                return
             v = self._active_voice()
             if v is not None:
                 is_w, _c, _t = self._wasm_audition.status_for_voice(v.payload, fx_spec=fx_spec)
@@ -992,6 +994,9 @@ class GessoMidiMicMixin:
                             else:
                                 self._midi_perc_pitches.discard(int(ev.pitch))
                             self._cb_last_midi_note = f"{pitch_label(ev.pitch)} ({ev.pitch})"
+                            played_sample = True
+                    if not played_sample and self._midi_preview_source == "revolver":
+                        if self._try_play_sampler_midi_note(ev.pitch, eff_gain, bend_semi, fx_spec):
                             played_sample = True
                     if not played_sample and self._midi_preview_source == "revolver" and abs(bend_semi) < 0.05:
                         v = self._active_voice()

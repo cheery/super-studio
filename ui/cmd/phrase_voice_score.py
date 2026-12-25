@@ -698,7 +698,11 @@ class CmdPhraseVoiceScoreMixin:
                     else (
                         wasm_default_ref
                         if engine_id == "wasm_synth"
-                        else ("guide_synth" if engine_id == "guide_synth" else ("stage5_fi_vocal_xl" if role == "vocal" else "stage2_xl_super"))
+                        else (
+                            "sampler_v1"
+                            if engine_id == "sampler"
+                            else ("guide_synth" if engine_id == "guide_synth" else ("stage5_fi_vocal_xl" if role == "vocal" else "stage2_xl_super"))
+                        )
                     )
                 )
             )
@@ -900,6 +904,12 @@ class CmdPhraseVoiceScoreMixin:
                         dp["wasm_sha256"] = resolved_c.wasm_sha256
                     except Exception:
                         dp.pop("wasm_sha256", None)
+            elif str(vp.get("engine_id", "")).strip() == "sampler":
+                if not str(vp.get("model_ref", "")).strip():
+                    vp["model_ref"] = "sampler_v1"
+                if "sampler" not in dp:
+                    from core.sampler import default_sampler_config
+                    dp["sampler"] = default_sampler_config(duration_sec=1.0)
             vp["default_params"] = dp
             forced = forced_role_for_engine(str(vp.get("engine_id", "")), str(vp.get("model_ref", "")))
             if forced is not None:

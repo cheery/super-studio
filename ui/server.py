@@ -52,17 +52,12 @@ from engine.project_io import (
     resolve_rename_project_dir,
 )
 from engine.runner import StudioRunner
+from engine.sampler_engine import SamplerEngine
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF, StemSynthEngine
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
 from engine.store import AudioBlobStore
 from engine.svs_engine import FinnishSVSEngine, default_svs_search_roots
-from engine.wasm_cartridge import (
-    default_wasm_search_roots,
-    discover_cartridges,
-    import_sswasm_archive,
-    resolve_cartridge,
-    set_project_wasm_search_root,
-)
+from engine.wasm_cartridge import default_wasm_search_roots, discover_cartridges, import_sswasm_archive, resolve_cartridge, set_project_wasm_search_root
 from engine.wasm_fx import set_project_wasm_fx_search_dir
 from engine.wasm_synth_engine import WasmSynthEngine
 
@@ -410,6 +405,7 @@ class StudioApp:
             "finnish_svs": FinnishSVSEngine(),
             "stem_synth": StemSynthEngine(),
             "wasm_synth": WasmSynthEngine(search_roots=default_wasm_search_roots()),
+            "sampler": SamplerEngine(),
         }
         if engines:
             eng_map.update(engines)
@@ -447,6 +443,8 @@ class StudioApp:
         self._last_disk_sha = sha
 
     def _save(self) -> None:
+        if getattr(self, "_suspend_save", False):
+            return
         self.graph.save_json(self.graph_path)
         self._save_gen += 1
         self._record_disk_signature()

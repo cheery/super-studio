@@ -10,6 +10,7 @@ from .lab import GessoLabMixin
 from .midi_mic import GessoMidiMicMixin
 from .phrase_score import GessoPhraseScoreMixin
 from .projects_modal import GessoProjectsModalMixin
+from .sampler_editor import GessoSamplerEditorMixin
 from .score_roll import GessoScoreRollMixin
 from .track_compose import GessoTrackComposeMixin
 from .track_mixer import GessoTrackMixerMixin
@@ -28,6 +29,7 @@ __all__ = [
     "GessoMixHandlersMixin",
     "GessoPhraseScoreMixin",
     "GessoProjectsModalMixin",
+    "GessoSamplerEditorMixin",
     "GessoScoreRollMixin",
     "GessoTrackComposeMixin",
     "GessoTrackMixerMixin",

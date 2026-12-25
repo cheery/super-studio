@@ -1055,6 +1055,8 @@ class GessoEditorHandlersMixin:
                     cur_m = str(v.payload.get("model_ref", "")).strip()
                     cart_id = cur_m if any(c.id == cur_m for c in carts) else (carts[0].id if carts else "")
                     self.run_command(format_command("voice.update", v.id, engine=eng, model=cart_id), ctx=ctx)
+                elif eng == "sampler":
+                    self.run_command(format_command("voice.update", v.id, engine=eng, model="sampler_v1"), ctx=ctx)
                 elif eng == "guide_synth":
                     self.run_command(format_command("voice.update", v.id, engine=eng, model="guide_synth"), ctx=ctx)
                 else:

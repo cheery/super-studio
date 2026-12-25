@@ -520,6 +520,9 @@ class GessoAudioMixin:
             wv, cart = wv_pair
             _pkc, _pcids, p_ksig = self.controller.runner.collect_phrase_knob_curves(self.controller.graph, phrase, lead_in_beats=self._phrase_lead_beats(phrase))
             return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), wv.id, wv.content_hash, cart.wasm_sha256, pv_sig, p_ksig)
+        sv_pair = self._active_sampler_voice()
+        if sv_pair is not None:
+            return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), sv_pair[0].id, sv_pair[0].content_hash, str(sv_pair[1]), pv_sig)
         return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), pv_sig)
 
     def _active_track_live_sig(self) -> tuple[Any, ...] | None:
@@ -784,6 +787,8 @@ class GessoAudioMixin:
         pv_spec = self._build_preview_fx_spec()
         pv_sig = pv_spec["sig"] if pv_spec is not None else ()
 
+        if self._sync_melody_for_sampler(phrase, shifted_notes, span_bars=span_bars, bpm=bpm, bpb=bpb, phrase_frames=phrase_frames, loop_frames=loop_frames, target_frame=target_frame, need_seek=need_seek, pv_sig=pv_sig, rec_ci_beats=rec_ci_beats, metro_extra=metro_extra):
+            return
         # If the chambered Voice is a Gestate WASM cartridge (`SPEC-031`), render live straight through
         # that cartridge (~40-200 ms, cached) so Piano Roll & Step Sequencer play the real instrument!
         wv_pair = self._active_wasm_voice()

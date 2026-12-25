@@ -159,6 +159,11 @@ def audit_project(project_dir: Path | str, graph: ProvenanceGraph) -> ProjectAud
     rep.audio_blobs_referenced = len(seen_shas)
 
     for vn in graph.nodes(kind="voice"):
+        t_sha = str(vn.payload.get("timbre_ref_sha") or "").strip()
+        if t_sha and t_sha not in seen_shas:
+            seen_shas.add(t_sha)
+            if not (audio_dir / f"{t_sha}.wav").is_file():
+                rep.missing_audio_blobs.append(f"{vn.id}:{t_sha[:12]}")
         refs: list[tuple[str, str]] = []
         r0 = str(vn.payload.get("reference_audio_path") or "").strip()
         if r0:
@@ -175,6 +180,7 @@ def audit_project(project_dir: Path | str, graph: ProvenanceGraph) -> ProjectAud
                 rep.warnings.append(f"Voice `{vn.id}` references missing file `{raw_ref}`")
             elif Path(raw_ref).is_absolute() or not _is_relative_under(resolved, pdir):
                 rep.external_reference_paths.append({"voice_id": vn.id, "field": field_name, "path": raw_ref})
+    rep.audio_blobs_referenced = len(seen_shas)
 
     wasm_synths, wasm_fxs = _collect_used_wasm_ids(graph)
     local_wasm = pdir / "wasm"

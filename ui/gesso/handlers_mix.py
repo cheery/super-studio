@@ -932,9 +932,12 @@ class GessoMixHandlersMixin:
                 self.run_command(format_command("wasm.import", first_path, voice=v_arg), ctx=ctx)
                 return
             if target_voice is not None and target_voice.is_editable:
-                self._voice_ref_buf = first_path
-                self._voice_ref_node_id = target_voice.id
-                self.run_command(format_command("voice.update", target_voice.id, ref=first_path), ctx=ctx)
+                if str(target_voice.payload.get("engine_id", "")).strip().lower() == "sampler":
+                    self.run_command(format_command("sampler.bind_file", target_voice.id, first_path, reslice=True), ctx=ctx)
+                else:
+                    self._voice_ref_buf = first_path
+                    self._voice_ref_node_id = target_voice.id
+                    self.run_command(format_command("voice.update", target_voice.id, ref=first_path), ctx=ctx)
 
         # --- Canvas Actions & Inspector ---
 
