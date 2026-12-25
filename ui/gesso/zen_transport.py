@@ -157,6 +157,7 @@ class GessoZenTransportMixin:
         self._live_track_sig = None
         self._warm_track_sig = None
         self._warm_score_sig = None
+        self._warm_melody_sig = None
         self._anchor_cache_key = None
         self._hygiene_cache_ver = -1
         hot_swapped = False
@@ -667,6 +668,80 @@ class GessoZenTransportMixin:
             fill=self.gesso.Color.from_hex(0xEF4444 if top_lv > 0.92 else 0x22C55E),
         )
         return ov
+
+    def _start_melody_playback_worker(self, req_seq: int) -> None:
+        """Prepare WASM/Sampler/Preview-FX Phrase playback off the UI thread so Play shows `⏳ Loading` and never freezes (`BUG-082`)."""
+        try:
+            if req_seq != self._play_req_seq:
+                return
+            self._sync_audio_for_melody()
+            with self.controller._lock:
+                if req_seq != self._play_req_seq:
+                    return
+                if self.audio is not None:
+                    self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
+                    self.audio.seek(0)
+                    self.audio.advancing = True
+                    self.audio.playing = True
+                self._play_loading = False
+                self.is_playing = True
+                self.status_message = "Playing"
+                self.notebook.shell_policy = self._policy_for_view(self.view_mode)
+                self.notebook.push_overlay("live_transport", self._build_transport_overlay().commands)
+                self.notebook.push_update()
+        except Exception as exc:
+            print(f"[super-studio] Melody playback failed: {exc}", file=sys.stderr, flush=True)
+            with self.controller._lock:
+                if req_seq == self._play_req_seq:
+                    self._play_loading = False
+                    self.is_playing = False
+                    self.status_message = f"Play error: {str(exc)[:32]}"
+                    self.notebook.push_toast(f"Playback failed: {exc}")
+                    self.notebook.push_update()
+
+    def _begin_melody_playback(self, req_seq: int, sf: int) -> bool:
+        """Fast-path `< 1 ms` warm Phrase replay, async desktop worker (`BUG-082`), or sync headless/count-in fallback."""
+        self._warm_track_sig = None
+        self._warm_score_sig = None
+        if sf != 0 or self.audio is None:
+            self._warm_melody_sig = None
+            return False
+        msig = self._active_melody_live_sig()
+        if msig is not None and getattr(self, "_warm_melody_sig", None) == msig:
+            pv = self._preview_mixer_channel()
+            if pv is not None:
+                self.audio.set_channel_gain_db("preview", float(self._channel_gain_db(pv)))
+                self.audio.set_channel_pan("preview", float(self._channel_pan(pv)))
+                self.audio.set_channel_mute("preview", bool(pv.payload.get("mute", False)))
+                bd = self._active_mix_board()
+                if bd is not None:
+                    self.audio.set_master_gain_db(float(self._channel_gain_db(bd)))
+            self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
+            self.audio.seek(0)
+            self.audio.advancing = True
+            self.audio.playing = True
+            self._live_melody_sig = msig
+            self.is_playing = True
+            self._sync_shell_policy()
+            self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
+            return True
+        if self._meter_thread is not None and (
+            self._active_wasm_voice() is not None
+            or self._active_sampler_voice() is not None
+            or self._preview_mixer_channel() is not None
+        ):
+            self._play_loading = True
+            self.is_playing = False
+            self.status_message = "Loading..."
+            self._sync_shell_policy()
+            threading.Thread(
+                target=self._start_melody_playback_worker,
+                args=(req_seq,),
+                name="super-studio-melody-play-prep",
+                daemon=True,
+            ).start()
+            return True
+        return False
 
     # --- 30 Hz Live Meter, Debounce & External-Sync Background Loop ---
 

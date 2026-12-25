@@ -7,6 +7,7 @@ a persistent warm Node.js V8 WebAssembly worker (`engine/wasm_worker.mjs`).
 from __future__ import annotations
 
 import atexit
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -544,58 +545,111 @@ class WasmSynthEngine:
                 base_job["output_pcm_path"] = str(out_pcm)
 
             if cart.polyphony_mode == "voice_bank" and tuning_obj is not None and not tuning_obj.is_12tet and score_notes:
-                buckets: dict[int, tuple[float, list[ScoreNote]]] = {}
+                # Group notes by microtonal detune bucket, split each bucket into active time islands
+                # (skipping silent spans instead of rendering full clip length per bucket), and dispatch
+                # islands in parallel across the warm Node.js WASM worker pool (`BUG-082`).
+                raw_buckets: dict[int, tuple[float, list[tuple[float, float, int, float]]]] = {}
                 for nt in score_notes:
                     near_m, ratio, res_c = tuning_obj.nearest_12tet_and_ratio(int(nt.pitch))
                     bkey = 0 if abs(res_c) < 0.25 else int(round(res_c * 10.0))
                     eff_ratio = 1.0 if bkey == 0 else float(ratio)
-                    scaled_nt = ScoreNote(
-                        start_sec=float(nt.start_sec) * eff_ratio,
-                        end_sec=float(nt.end_sec) * eff_ratio,
-                        pitch=int(near_m),
-                        velocity=float(nt.velocity),
-                    )
-                    if bkey not in buckets:
-                        buckets[bkey] = (eff_ratio, [scaled_nt])
+                    item = (float(nt.start_sec), float(nt.end_sec), int(near_m), float(nt.velocity))
+                    if bkey not in raw_buckets:
+                        raw_buckets[bkey] = (eff_ratio, [item])
                     else:
-                        buckets[bkey][1].append(scaled_nt)
+                        raw_buckets[bkey][1].append(item)
+
+                native_sr = int(cart.sample_rate)
+                base_island_tail = max(float(tail_sec), float(cart.default_tail_sec), 2.0)
+                island_jobs: list[tuple[float, int, int, dict[str, Any], Path, Path]] = []
+                job_idx = 0
+                for _bk, (eff_ratio, b_raw_notes) in raw_buckets.items():
+                    b_raw_notes.sort(key=lambda x: (x[0], x[1]))
+                    island_tail_eff = base_island_tail / min(1.0, eff_ratio) + 0.15
+                    islands: list[tuple[float, float, list[tuple[float, float, int, float]]]] = []
+                    cur_t0, cur_t1, cur_list = b_raw_notes[0][0], b_raw_notes[0][1], [b_raw_notes[0]]
+                    for item in b_raw_notes[1:]:
+                        if item[0] <= cur_t1 + island_tail_eff + 0.5:
+                            cur_t1 = max(cur_t1, item[1])
+                            cur_list.append(item)
+                        else:
+                            islands.append((cur_t0, cur_t1, cur_list))
+                            cur_t0, cur_t1, cur_list = item[0], item[1], [item]
+                    islands.append((cur_t0, cur_t1, cur_list))
+
+                    for orig_t0, orig_t1, i_notes in islands:
+                        out_start_frame = max(0, min(total_frames - 1, int(math.floor(orig_t0 * native_sr))))
+                        t_base = float(out_start_frame) / float(native_sr)
+                        orig_end = min(total_dur, orig_t1 + island_tail_eff)
+                        out_len_frames = max(
+                            1,
+                            min(total_frames - out_start_frame, int(math.ceil((orig_end - t_base) * native_sr))),
+                        )
+                        b_notes = [
+                            ScoreNote(
+                                start_sec=max(0.0, (ns - t_base) * eff_ratio),
+                                end_sec=max(0.02, (ne - t_base) * eff_ratio),
+                                pitch=nm,
+                                velocity=vel,
+                            )
+                            for (ns, ne, nm, vel) in i_notes
+                        ]
+                        b_frames = max(block_frames, int(math.ceil(out_len_frames * eff_ratio)) + 4)
+                        b_blocks = max(1, int(math.ceil(b_frames / float(block_frames))))
+                        b_kcurves: dict[str, np.ndarray] | None = None
+                        if knob_block_curves:
+                            f0 = float(out_start_frame) / float(max(1, total_frames))
+                            f1 = float(out_start_frame + out_len_frames) / float(max(1, total_frames))
+                            b_kcurves = {}
+                            for kid, karr in knob_block_curves.items():
+                                sx = np.linspace(0.0, 1.0, len(karr), dtype=np.float64)
+                                tx = np.linspace(f0, f1, b_blocks, dtype=np.float64)
+                                b_kcurves[kid] = np.interp(tx, sx, karr)
+                        init_slots, slot_changes = schedule_voice_bank_events(
+                            cart,
+                            b_notes,
+                            knobs=knob_overrides,
+                            knob_curves=b_kcurves,
+                            block_frames=block_frames,
+                        )
+                        b_wav = tmp_dir / f"render_b{job_idx}.wav"
+                        b_pcm = tmp_dir / f"render_b{job_idx}.f32"
+                        job_idx += 1
+                        b_job = dict(base_job)
+                        b_job["output_path"] = str(b_wav)
+                        if use_raw_pcm:
+                            b_job["output_pcm_path"] = str(b_pcm)
+                        b_job["total_frames"] = b_frames
+                        b_job["init_slots"] = init_slots
+                        b_job["slot_changes"] = slot_changes
+                        island_jobs.append((eff_ratio, out_start_frame, out_len_frames, b_job, b_pcm, b_wav))
+
+                def _run_island(spec: tuple[float, int, int, dict[str, Any], Path, Path]) -> tuple[float, int, int, np.ndarray, int, dict[str, Any]]:
+                    er, osf, olf, bj, bp, bw = spec
+                    arr_i, sr_i, wres_i = _exec_worker_job(bj, bp, bw, tmp_dir)
+                    return er, osf, olf, arr_i, sr_i, wres_i
+
+                if self._executor is None and self._persistent and len(island_jobs) > 1:
+                    if self._pool is None:
+                        self._pool = _WasmSynthWorkerPool(self.node_executable, self.worker_script)
+                    max_w = min(len(island_jobs), max(2, int(self._pool._max_workers)))
+                    with ThreadPoolExecutor(max_workers=max_w) as pool_ex:
+                        island_results = list(pool_ex.map(_run_island, island_jobs))
+                else:
+                    island_results = [_run_island(spec) for spec in island_jobs]
 
                 mix_acc = np.zeros((total_frames, 2), dtype=np.float32)
                 worker_res: dict[str, Any] = {"wasm_nonfinite_samples": 0}
-                native_sr = int(cart.sample_rate)
-                for b_idx_k, (_bk, (eff_ratio, b_notes)) in enumerate(buckets.items()):
-                    b_frames = max(block_frames, int(math.ceil(total_frames * eff_ratio)))
-                    b_blocks = max(1, int(math.ceil(b_frames / float(block_frames))))
-                    b_kcurves: dict[str, np.ndarray] | None = None
-                    if knob_block_curves:
-                        b_kcurves = {}
-                        for kid, karr in knob_block_curves.items():
-                            if len(karr) == b_blocks:
-                                b_kcurves[kid] = karr
-                            else:
-                                sx = np.linspace(0.0, 1.0, len(karr), dtype=np.float64)
-                                b_kcurves[kid] = np.interp(np.linspace(0.0, 1.0, b_blocks, dtype=np.float64), sx, karr)
-                    init_slots, slot_changes = schedule_voice_bank_events(
-                        cart,
-                        b_notes,
-                        knobs=knob_overrides,
-                        knob_curves=b_kcurves,
-                        block_frames=block_frames,
-                    )
-                    b_wav = tmp_dir / f"render_b{b_idx_k}.wav"
-                    b_pcm = tmp_dir / f"render_b{b_idx_k}.f32"
-                    b_job = dict(base_job)
-                    b_job["output_path"] = str(b_wav)
-                    if use_raw_pcm:
-                        b_job["output_pcm_path"] = str(b_pcm)
-                    b_job["total_frames"] = b_frames
-                    b_job["init_slots"] = init_slots
-                    b_job["slot_changes"] = slot_changes
-                    b_arr, b_sr, b_wres = _exec_worker_job(b_job, b_pcm, b_wav, tmp_dir)
+                for eff_ratio, out_start_frame, out_len_frames, b_arr, b_sr, b_wres in island_results:
                     native_sr = b_sr
                     worker_res["wasm_nonfinite_samples"] += int(b_wres.get("wasm_nonfinite_samples", 0))
-                    aligned = _resample_catmull_rom_ratio(b_arr, eff_ratio, total_frames)
-                    mix_acc += aligned
+                    aligned = _resample_catmull_rom_ratio(b_arr, eff_ratio, out_len_frames)
+                    if out_start_frame + out_len_frames < total_frames and aligned.shape[0] > 256:
+                        fn = min(240, aligned.shape[0] // 8)
+                        ramp = (0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))).reshape(-1, 1)
+                        aligned = aligned.copy()
+                        aligned[aligned.shape[0] - fn :] *= ramp
+                    mix_acc[out_start_frame : out_start_frame + out_len_frames] += aligned
                 audio = mix_acc
                 if native_sr != int(request.sample_rate):
                     audio = resample_linear(audio, native_sr, int(request.sample_rate))

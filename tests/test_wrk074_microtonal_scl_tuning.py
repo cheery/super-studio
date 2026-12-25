@@ -297,3 +297,96 @@ def test_neg01_fail_closed_scl_parser_and_command_validation(tmp_path: Path) -> 
         assert app.controller.graph.get(v_id).content_hash == orig_h
     finally:
         app.close()
+
+
+def test_bug082_microtonal_voice_bank_parallel_islands_and_nonblocking_melody_play(tmp_path: Path) -> None:
+    """BUG-082: Multi-bucket 19-EDO voice_bank renders use active-window parallel islands, non-blocking desktop Play, 1:1 live sig parity, and <25 ms warm replay."""
+    import threading
+    import time
+    from engine.protocol import RenderRequest
+    from engine.wasm_synth_engine import WasmSynthEngine
+
+    # 1. Sparse 12-bar 19-EDO phrase across many detune buckets must render fast & match exact 19-EDO frequencies
+    eng = WasmSynthEngine(persistent=True)
+    try:
+        notes = [
+            {"start_beat": 0.0, "dur_beats": 4.0, "pitch": 60, "velocity": 90},
+            {"start_beat": 0.0, "dur_beats": 4.0, "pitch": 64, "velocity": 88},
+            {"start_beat": 12.0, "dur_beats": 3.0, "pitch": 53, "velocity": 86},
+            {"start_beat": 18.0, "dur_beats": 4.0, "pitch": 58, "velocity": 84},
+            {"start_beat": 26.0, "dur_beats": 4.0, "pitch": 63, "velocity": 88},
+            {"start_beat": 33.0, "dur_beats": 4.0, "pitch": 65, "velocity": 92},
+            {"start_beat": 40.0, "dur_beats": 4.0, "pitch": 71, "velocity": 90},
+        ]
+        t_spec = tuning_from_spec({"preset": "edo19", "root_midi": 60, "a4_hz": 440.0}).to_spec()
+        req = RenderRequest(
+            phrase_notes=notes,
+            length_bars=12.0,
+            beats_per_bar=4.0,
+            bpm=65.0,
+            key="C major",
+            voice_name="EPiano19",
+            voice_role="instrument",
+            caption="",
+            model_ref="gestate_epiano_v1",
+            seed=42,
+            sample_rate=48000,
+            params={"tuning": t_spec, "skip_eval": True},
+        )
+        t0 = time.monotonic()
+        res = eng.render(req)
+        dt = time.monotonic() - t0
+        assert dt < 10.0, f"19-EDO 12-bar parallel island render took too long: {dt:.2f}s"
+        assert float(np.max(np.abs(res.audio))) > 0.05
+        # Verify final chord island at beat 40 (~36.92 s) is present and audible
+        s_late = int(round(40.0 * (60.0 / 65.0) * 48000))
+        assert float(np.max(np.abs(res.audio[s_late : s_late + 48000]))) > 0.02
+    finally:
+        eng.close()
+
+    # 2. Desktop non-blocking Play (`_play_loading=True`), exact live sig parity, and `< 25 ms` warm replay
+    app = GessoStudioApp(tmp_path / "proj_bug082", start_audio_device=False)
+    try:
+        v_id = str(
+            app.run_command(
+                'voice.create name="EP19" role=instrument engine=wasm_synth cartridge=gestate_epiano_v1',
+                toast=False,
+            ).data["node"]["id"]
+        )
+        assert app.run_command(f"tuning.set {v_id} preset=edo19 root=C4", toast=False).ok
+        p_id = str(app.run_command('phrase.create name="Kbd19" bars=4', toast=False).data["node"]["id"])
+        assert app.run_command(f"note.add {p_id} pitch=60 beat=0 dur=2 vel=96", toast=False).ok
+        assert app.run_command(f"note.add {p_id} pitch=64 beat=4 dur=2 vel=96", toast=False).ok
+        assert app.run_command(f"note.add {p_id} pitch=67 beat=8 dur=2 vel=96", toast=False).ok
+        app.run_command(f"view.focus {p_id} open_editor=true", toast=False)
+        app.selection_by_kind["voice"] = v_id
+
+        # Simulate desktop mode (`_meter_thread` active)
+        app._meter_thread = threading.current_thread()
+        t_ui = time.monotonic()
+        app.toggle_playback(mode="melody")
+        ui_ms = (time.monotonic() - t_ui) * 1000.0
+        assert ui_ms < 250.0, f"Desktop Play blocked UI thread for {ui_ms:.1f} ms"
+        assert app._play_loading is True
+
+        deadline = time.monotonic() + 15.0
+        while app._play_loading and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert app.is_playing is True and app._play_loading is False
+
+        # Exact 1:1 live & warm signature parity (no spurious re-sync loops!)
+        asig = app._active_melody_live_sig()
+        assert asig is not None
+        assert app._live_melody_sig == asig
+        assert app._warm_melody_sig == asig
+
+        # Stop preserves warm melody scene; second Play is instant `< 25 ms`
+        app.stop_playback()
+        assert app._warm_melody_sig == asig
+        t_w = time.monotonic()
+        app.toggle_playback(mode="melody")
+        warm_ms = (time.monotonic() - t_w) * 1000.0
+        assert warm_ms < 25.0 and app.is_playing is True and app._play_loading is False
+    finally:
+        app._meter_thread = None
+        app.close()

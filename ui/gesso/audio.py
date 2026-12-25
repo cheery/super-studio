@@ -364,6 +364,7 @@ class GessoAudioMixin:
             return False
         self._warm_track_sig = None
         self._warm_score_sig = None
+        self._warm_melody_sig = None
         pub_len = self._publish_preview_audio(pcm, fallback_key="wasm_audition", trim_db=-6.0, start_frame=0)
         self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
         self.audio.set_loop(0, max(1, pub_len))
@@ -511,17 +512,25 @@ class GessoAudioMixin:
         phrase = self._active_phrase()
         if phrase is None:
             return None
+        bpm_r = round(float(self._get_bpm()), 4)
         pv_spec = self._build_preview_fx_spec()
         pv_sig = pv_spec["sig"] if pv_spec is not None else ()
+        t_tbl = self._active_tuning_table()
+        t_sig = t_tbl.signature() if t_tbl is not None else ()
+        rec_ci_beats = (
+            max(0, int(getattr(self, "_midi_rec_count_in_beats", 4)))
+            if (self._midi_session is not None and self._midi_session.phrase_id == phrase.id)
+            else 0
+        )
+        sv_pair = self._active_sampler_voice()
+        if sv_pair is not None:
+            return (phrase.id, phrase.content_hash, bpm_r, "sampler", sv_pair[0].id, sv_pair[0].content_hash, str(sv_pair[1]), pv_sig, rec_ci_beats)
         wv_pair = self._active_wasm_voice()
         if wv_pair is not None:
             wv, cart = wv_pair
             _pkc, _pcids, p_ksig = self.controller.runner.collect_phrase_knob_curves(self.controller.graph, phrase, lead_in_beats=self._phrase_lead_beats(phrase))
-            return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), wv.id, wv.content_hash, cart.wasm_sha256, pv_sig, p_ksig)
-        sv_pair = self._active_sampler_voice()
-        if sv_pair is not None:
-            return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), sv_pair[0].id, sv_pair[0].content_hash, str(sv_pair[1]), pv_sig)
-        return (phrase.id, phrase.content_hash, round(float(self._get_bpm()), 4), pv_sig)
+            return (phrase.id, phrase.content_hash, bpm_r, "wasm", wv.id, wv.content_hash, cart.wasm_sha256, t_sig, pv_sig, p_ksig, rec_ci_beats, int(self.seed_value))
+        return (phrase.id, phrase.content_hash, bpm_r, "guide", t_sig, pv_sig, rec_ci_beats)
 
     def _active_track_live_sig(self) -> tuple[Any, ...] | None:
         track = self._playback_track()
@@ -829,18 +838,9 @@ class GessoAudioMixin:
                 self.audio.set_loop(0, loop_frames)
                 if need_seek:
                     self.audio.seek(target_frame)
-                self._live_melody_sig = (
-                    phrase.id,
-                    phrase.content_hash,
-                    round(bpm, 4),
-                    wv.id,
-                    wv.content_hash,
-                    cart.wasm_sha256,
-                    pv_sig,
-                    eff_ksig,
-                    rec_ci_beats,
-                    int(self.seed_value),
-                )
+                msig = self._active_melody_live_sig()
+                self._live_melody_sig = msig
+                self._warm_melody_sig = msig if rec_ci_beats == 0 else None
                 return
 
         # If any note wears composable Note Shells OR a `preview` Mixer channel exists,
@@ -867,7 +867,9 @@ class GessoAudioMixin:
             self.audio.set_loop(0, loop_frames)
             if need_seek:
                 self.audio.seek(target_frame)
-            self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4), pv_sig, rec_ci_beats)
+            msig = self._active_melody_live_sig()
+            self._live_melody_sig = msig
+            self._warm_melody_sig = msig if rec_ci_beats == 0 else None
             return
         norm_notes = [
             {
@@ -887,7 +889,9 @@ class GessoAudioMixin:
         self.audio.set_loop(0, loop_frames)
         if need_seek:
             self.audio.seek(target_frame)
-        self._live_melody_sig = (phrase.id, phrase.content_hash, round(bpm, 4), pv_sig, rec_ci_beats)
+        msig = self._active_melody_live_sig()
+        self._live_melody_sig = msig
+        self._warm_melody_sig = msig if rec_ci_beats == 0 else None
 
     def _sync_audio_for_track(
         self,
@@ -1343,6 +1347,7 @@ class GessoAudioMixin:
         sig = self._active_track_live_sig()
         self._live_track_sig = sig
         self._warm_track_sig = sig
+        self._warm_melody_sig = None
         return True
 
     def _start_track_playback_worker(self, req_seq: int, start_frame: int = 0) -> None:
@@ -1483,8 +1488,8 @@ class GessoAudioMixin:
                 else:
                     self._sync_audio_for_melody()
             else:
-                self._warm_track_sig = None
-                self._warm_score_sig = None
+                if self._begin_melody_playback(req_seq, sf):
+                    return
                 if sf > 0:
                     # Starting on a MIDI Record count-in: freeze advancing briefly while the C slot
                     # crossfade completes silently so Click 1 fires at 100% full volume!
@@ -1522,6 +1527,7 @@ class GessoAudioMixin:
             return False
         if self.audio is not None:
             self._warm_track_sig = None
+            self._warm_melody_sig = None
             pcm, _sr = read_audio_file(p)
             self.audio.publish_scene(channels=[{"key": "voice_ref", "audio": pcm}], start_frame=0)
             self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
@@ -1581,6 +1587,7 @@ class GessoAudioMixin:
         self._play_loading = False
         was_track = self.play_mode == "track" and self._live_track_sig is not None
         was_score = self.play_mode == "score" and self._live_score_sig is not None
+        was_melody = self.play_mode == "melody" and self._live_melody_sig is not None and getattr(self, "_warm_melody_sig", None) is not None
         self.is_playing = False
         self._live_melody_sig = None
         self._live_track_sig = None
@@ -1589,11 +1596,12 @@ class GessoAudioMixin:
         if self.audio is not None:
             self.audio.advancing = False
             self.audio.seek(0)
-            if was_track or was_score:
+            if was_track or was_score or was_melody:
                 self.audio.set_transport_gates(mix_enabled=False, notes_enabled=False)
             else:
                 self._warm_track_sig = None
                 self._warm_score_sig = None
+                self._warm_melody_sig = None
                 self.audio.publish_scene(channels=[], notes=[], start_frame=0)
         self._sync_shell_policy()
         self.notebook.ctx.patch_overlay("live_transport", [])

@@ -297,6 +297,7 @@ class GessoMidiMicMixin:
             elif self.play_mode == "melody":
                 try:
                     self._live_melody_sig = None
+                    self._warm_melody_sig = None
                     self._sync_audio_for_melody(preserve_position=True)
                 except Exception:
                     pass
@@ -327,6 +328,7 @@ class GessoMidiMicMixin:
         self._midi_rec_phrase_beats = 0.0
         self._midi_in_turnaround = False
         self._live_melody_sig = None
+        self._warm_melody_sig = None
         if sess is None:
             return {"recording": False, "phrase_id": "", "recorded_count": 0, "curves_created": 0, "curve_ids": []}
         if started_pb and self.is_playing:

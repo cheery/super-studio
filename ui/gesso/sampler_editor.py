@@ -170,16 +170,8 @@ class GessoSamplerEditorMixin:
         self.audio.set_loop(0, loop_frames)
         if need_seek:
             self.audio.seek(target_frame)
-        self._live_melody_sig = (
-            phrase.id,
-            phrase.content_hash,
-            round(bpm, 4),
-            sv.id,
-            sv.content_hash,
-            str(src_p),
-            pv_sig,
-            rec_ci_beats,
-        )
+        self._live_melody_sig = self._active_melody_live_sig()
+        self._warm_melody_sig = self._live_melody_sig if rec_ci_beats == 0 else None
         return True
 
     def _prewarm_sampler_midi(self, fx_spec: Mapping[str, Any] | None) -> bool:
@@ -291,6 +283,7 @@ class GessoSamplerEditorMixin:
             return False
         self._warm_track_sig = None
         self._warm_score_sig = None
+        self._warm_melody_sig = None
         pub_len = self._publish_preview_audio(pcm, fallback_key="sampler_audition", trim_db=-3.0, start_frame=0)
         self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
         self.audio.set_loop(0, max(1, pub_len))

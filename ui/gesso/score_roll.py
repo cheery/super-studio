@@ -471,6 +471,7 @@ class GessoScoreRollMixin:
         self._live_score_sig = ssig
         self._warm_score_sig = ssig
         self._warm_track_sig = None
+        self._warm_melody_sig = None
         return True
 
     def _start_score_playback_worker(self, req_seq: int) -> None:
@@ -509,6 +510,7 @@ class GessoScoreRollMixin:
     def _begin_score_playback(self, req_seq: int, sf: int) -> bool:
         """Fast-path warm Score replay (`< 1 ms`), async desktop worker (`BUG-069`), or sync headless render."""
         self._warm_track_sig = None
+        self._warm_melody_sig = None
         ssig = self._active_score_live_sig()
         if ssig is not None and self._warm_score_sig == ssig and sf == 0 and self.audio is not None:
             self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)

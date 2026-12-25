@@ -499,6 +499,7 @@ async function main() {
         const job = JSON.parse(trimmed);
         if (job && job.cmd === "quit") {
           process.stdout.write(JSON.stringify({ ok: true, quit: true }) + "\n");
+          rl.close();
           break;
         }
         const res = executeJob(job);

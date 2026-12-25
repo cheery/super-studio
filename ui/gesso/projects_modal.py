@@ -51,6 +51,7 @@ class GessoProjectsModalMixin:
         self._live_track_sig = None
         self._warm_track_sig = None
         self._warm_score_sig = None
+        self._warm_melody_sig = None
         self._live_realization_sig = None
         self._live_score_sig = None
         self._live_pcm_cache.clear()
