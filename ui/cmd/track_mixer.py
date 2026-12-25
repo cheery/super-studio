@@ -597,6 +597,7 @@ class CmdTrackMixerMixin:
             dur = max(0.5, float(kw.get("dur", "4")))
             v0 = float(kw.get("from", "-12" if param == "gain_db" else "-0.5"))
             v1 = float(kw.get("to", "0" if param == "gain_db" else "0.5"))
+            lbl = str(kw.get("label") or f"{channel}.{param} ({v0:g}→{v1:g})").strip()
             body: dict[str, Any] = {
                 "track_id": tid,
                 "channel": channel,
@@ -604,13 +605,79 @@ class CmdTrackMixerMixin:
                 "start_beat": beat,
                 "duration_beats": dur,
                 "points": [{"beat": 0, "value": v0}, {"beat": dur, "value": v1}],
-                "label": f"{channel}.{param} ({v0:g}→{v1:g})",
+                "label": lbl,
             }
             if kw.get("lane"):
                 body["lane_id"] = kw["lane"]
             res = c.command_add_automation(body)
+            autos_now = res.get("track", {}).get("payload", {}).get("automations") or []
+            auto_id_out = str(autos_now[-1]["auto_id"]) if autos_now else ""
+            curve_id_out = str(res.get("curve", {}).get("id", ""))
             canon = format_command("track.add_auto", tid, channel=channel, param=param, beat=beat, dur=dur, **{"from": v0, "to": v1})
-            return f"Added {channel}.{param} automation @ beat {beat:g}", res, True, canon
+            return f"Added {channel}.{param} automation @ beat {beat:g}", {"auto_id": auto_id_out, "curve_id": curve_id_out, **res}, True, canon
+
+        if v == "track.update_auto":
+            if len(args) < 1 or "auto_id" not in kw:
+                raise ValueError("Usage: track.update_auto <track_id> auto_id=<id> [channel=...] [param=...] [beat=...] [dur=...] [from=...] [to=...] [flip=true] [label=...]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            aid = str(kw["auto_id"]).strip()
+            tp = tr.payload_copy()
+            autos = [dict(a) for a in (tp.get("automations") or [])]
+            target = next((a for a in autos if str(a.get("auto_id")) == aid), None)
+            if target is None:
+                raise LookupError(f"Automation `{aid}` not found on track `{tid}`")
+            old_dur = max(0.25, float(Decimal(str(target.get("duration_beats", 4)))))
+            new_ch = str(kw.get("channel", target.get("channel", "master"))).strip() or "master"
+            new_param = str(kw.get("param", target.get("param", "gain_db"))).strip() or "gain_db"
+            new_beat = max(0.0, round(float(kw["beat"]), 4)) if "beat" in kw else float(Decimal(str(target.get("start_beat", 0))))
+            new_dur = max(0.5, round(float(kw["dur"]), 4)) if "dur" in kw else old_dur
+            new_lbl = str(kw["label"]).strip() if "label" in kw else str(target.get("label") or f"{new_ch}.{new_param}")
+            if "label" not in kw and ("channel" in kw or "param" in kw):
+                new_lbl = f"{new_ch} · {new_param}"
+            target["channel"] = new_ch
+            target["param"] = new_param
+            target["start_beat"] = new_beat
+            target["duration_beats"] = new_dur
+            target["label"] = new_lbl
+
+            cnid = str(target.get("curve_node_id") or "")
+            do_flip = str(kw.get("flip", "")).strip().lower() in ("1", "true", "yes")
+            if cnid and cnid in g and g.get(cnid).kind == "curve":
+                cn = g.get(cnid)
+                cp = cn.payload_copy()
+                pts = [dict(pt) for pt in (cp.get("points") or [])]
+                if not pts:
+                    pts = [{"beat": 0.0, "value": 0.0, "interp": "linear"}, {"beat": new_dur, "value": 1.0, "interp": "linear"}]
+                if "from" in kw or "to" in kw:
+                    v0 = float(kw["from"]) if "from" in kw else float(Decimal(str(pts[0].get("value", 0.0))))
+                    v1 = float(kw["to"]) if "to" in kw else float(Decimal(str(pts[-1].get("value", 1.0))))
+                    pts = [
+                        {"beat": 0.0, "value": round(v0, 4), "interp": "linear"},
+                        {"beat": new_dur, "value": round(v1, 4), "interp": "linear"},
+                    ]
+                else:
+                    if abs(new_dur - old_dur) > 1e-4:
+                        scale_d = new_dur / old_dur
+                        for pt in pts:
+                            pt["beat"] = round(max(0.0, float(Decimal(str(pt.get("beat", 0.0)))) * scale_d), 4)
+                    if do_flip and len(pts) >= 2:
+                        vals = [float(Decimal(str(pt.get("value", 0.0)))) for pt in pts]
+                        for pt, rv in zip(pts, reversed(vals)):
+                            pt["value"] = round(rv, 4)
+                cp["points"] = pts
+                cp["target_param"] = new_param
+                cp["unit"] = "dB" if new_param == "gain_db" else ("pan" if new_param == "pan" else ("bpm" if new_param == "bpm" else ""))
+                c.update_node(cnid, {"payload": cp, "label": new_lbl}, include_state=False)
+
+            tp["automations"] = autos
+            res = c.update_node(tid, {"payload": tp}, include_state=False)
+            canon = format_command(
+                "track.update_auto", tid, auto_id=aid, channel=new_ch, param=new_param, beat=new_beat, dur=new_dur
+            )
+            return f"Updated automation {new_ch} · {new_param} @ {new_beat:g}b ({new_dur:g}b)", {"auto_id": aid, **res}, True, canon
 
         if v == "track.add_auto_preset":
             if len(args) < 1 or "preset" not in kw:

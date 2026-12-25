@@ -237,7 +237,7 @@ class GessoInputHandlersMixin:
                 if not isinstance(loc, list) or len(loc) < 2:
                     return
                 shift_h = bool((ev.get("modifiers") or {}).get("shift"))
-                self._handle_track_pointer_down(ctx, float(loc[0]), float(loc[1]), btn, sx, sy, shift_held=shift_h)
+                self._handle_track_pointer_down(ctx, float(loc[0]), float(loc[1]), btn, sx, sy, shift_held=shift_h, clicks=clicks)
                 return
 
             if rid.startswith("mix_sel:"):

@@ -182,8 +182,8 @@ class GessoMixHandlersMixin:
 
         @nb.on_change("tr_auto_preset_sel")
         def _on_tr_auto_preset_sel(ctx: Any) -> None:
-            val = str(ctx.value("tr_auto_preset_sel")).strip().lower()
-            if val in AUTOMATION_PRESETS:
+            val = str(ctx.value("tr_auto_preset_sel") or "").strip()
+            if val:
                 self._tr_auto_preset = val
 
         @nb.on_click("btn_tr_add_auto")
@@ -197,20 +197,14 @@ class GessoMixHandlersMixin:
                 lane_obj = lanes[-1]
             ch = str(lane_obj.get("default_channel", "master")) if lane_obj else "master"
             lid = str(lane_obj.get("lane_id", "lane_auto")) if lane_obj else "lane_auto"
-            pkey = self._tr_auto_preset if self._tr_auto_preset in AUTOMATION_PRESETS else "fade_in"
-            param = str(AUTOMATION_PRESETS[pkey]["param"])
-            # Find first non-overlapping 4-beat slot for `(ch, param)`
-            next_b = 0.0
-            for au in tr.payload.get("automations") or ():
-                if au.get("channel") == ch and au.get("param") == param:
-                    next_b = max(next_b, float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)))
-            res = self.run_command(
-                format_command("track.add_auto_preset", tr.id, preset=pkey, lane=lid, beat=next_b, dur=4, channel=ch),
-                ctx=ctx,
-            )
-            if res.ok and res.data.get("auto_id"):
-                self._tr_selected_auto_id = str(res.data["auto_id"])
-                self._tr_selected_clip_id = None
+            targets = self._collect_track_auto_targets(tr, ch)
+            sel_k = str(self._tr_auto_preset or "preset:fade_in")
+            if sel_k in AUTOMATION_PRESETS:
+                sel_k = f"preset:{sel_k}"
+            tgt = next((t for t in targets if t["key"] == sel_k), targets[0])
+            self._add_track_auto_from_target(tr, tgt, lane_id=lid, dur=4.0, ctx=ctx)
+
+        self._wire_auto_tool_handlers(nb)
 
         @nb.on_click("btn_tr_edit_curve")
         def _on_tr_edit_curve(ctx: Any) -> None:

@@ -1,10 +1,11 @@
 """Track Arrangement Timeline editor, Mixer Console + FX Rack editor, and multi-select/paste helpers."""
 from __future__ import annotations
 
+from .auto_tools import GessoAutomationToolsMixin
 from .shared import *  # noqa: F401,F403
 
 
-class GessoTrackMixerMixin:
+class GessoTrackMixerMixin(GessoAutomationToolsMixin):
     # --- Phrase Multi-Select & Track Arrangement Helpers (`SPEC-017` + `SPEC-018`) ---
 
     def _transpose_active_phrase_notes(self, ctx: Any, semitones: int) -> None:
@@ -387,7 +388,7 @@ class GessoTrackMixerMixin:
             self._render_studio(ctx)
 
     def _handle_track_pointer_down(
-        self, ctx: Any, lx: float, ly: float, btn: str, sx: float, sy: float, *, shift_held: bool = False
+        self, ctx: Any, lx: float, ly: float, btn: str, sx: float, sy: float, *, shift_held: bool = False, clicks: int = 1
     ) -> None:
         self._tr_selected_marker_beat = None
         tr = self._active_track()
@@ -527,14 +528,7 @@ class GessoTrackMixerMixin:
                             "applied_dl": 0,
                         }
                     else:
-                        self._tr_drag = {
-                            "kind": "auto",
-                            "auto_id": aid,
-                            "orig_beat": sb,
-                            "start_beat": beat,
-                            "last_beat": sb,
-                            "last_lane": lane_id,
-                        }
+                        self._start_auto_block_interaction(ctx, tr, au, beat=beat, lane_id=lane_id, clicks=clicks)
                 return
 
         # Shift+Drag on empty grid starts Track marquee multi-selection box!
@@ -570,7 +564,7 @@ class GessoTrackMixerMixin:
                 )
             return
         beat = max(0.0, self.tr_left_beat + (lx - TR_LANE_W) / max(10.0, self.tr_px_per_beat))
-        if self._handle_track_clip_trim_drag_move(ctx, tr, beat):
+        if self._handle_track_clip_trim_drag_move(ctx, tr, beat) or self._handle_auto_resize_drag_move(ctx, tr, beat):
             return
         if kind == "move_group":
             raw_db = round((beat - float(self._tr_drag["start_beat"])) * 2.0) / 2.0
@@ -746,7 +740,7 @@ class GessoTrackMixerMixin:
 
             # Right side: Automation Preset + Auto + Play Track + Render Mix (Clips & nested Tracks added via green `+` in DAG!)
             auto_r = (play_tr_r[0] - 60.0, 87.0, 54.0, 28.0)
-            pre_w = 94.0 if compact else 108.0
+            pre_w = 112.0 if compact else 142.0
             pre_r = (auto_r[0] - pre_w - 4.0, 87.0, pre_w, 28.0)
             # Track View Switcher (`Timeline | Roll | Sheet`) + `✦ Freeze (N)` (`SPEC-063`)
             bx = self._render_track_view_controls(ctx, track, bx=bx, limit_x=pre_r[0] - 4.0, compact=compact)
@@ -757,8 +751,8 @@ class GessoTrackMixerMixin:
             if bx + 78.0 <= pre_r[0] - 4.0:
                 nb.button("btn_tr_ins_cur", "+4b @Cur", accent=C.from_hex(0x0369A1), rect=(bx, 87.0, 74.0, 28.0))
                 bx += 78.0
-            pre_opts = [(k, str(v["label"])) for k, v in AUTOMATION_PRESETS.items()]
-            nb.dropdown("tr_auto_preset_sel", "", pre_opts, value=self._tr_auto_preset, rect=pre_r)
+            pre_opts, cur_auto_k = self._tr_auto_dropdown_options(track)
+            nb.dropdown("tr_auto_preset_sel", "", pre_opts, value=cur_auto_k, rect=pre_r)
             q_cnt_tr2 = self.render_queue_count()
             for wid, lbl, acc, rect in [
                 ("btn_tr_add_auto", "+ Auto", 0x818CF8, auto_r),
@@ -1344,6 +1338,8 @@ class GessoTrackMixerMixin:
             lx_b += 64.0
             sc.text(lx_b, bar_y + 9.0, "Enter = save · Drag ruler to loop", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
             return
+        if self._render_selected_auto_inspector_bar(ctx, track, tx=tx, tw=tw, bar_y=bar_y, compact=compact):
+            return
         if sel_lane_obj is not None and track.is_editable:
             sc.text(lx_b, bar_y + 9.0, "Lane", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
             lx_b += 34.0
@@ -1847,6 +1843,7 @@ class GessoTrackMixerMixin:
                     bar_w = max(72.0, card_w - 56.0)
                     bar_h = 17.0
                     if is_wasm_fx and wc_obj is not None:
+                        w_bar_w = max(56.0, card_w - 76.0)
                         knobs_d = m.get("knobs") if isinstance(m.get("knobs"), Mapping) else {}
                         for pi, k_spec in enumerate(wc_obj.knobs[:4]):
                             staged_k = (fx_node.id, mi, f"knob.{k_spec.id}")
@@ -1854,28 +1851,27 @@ class GessoTrackMixerMixin:
                             lo_v, hi_v = float(k_spec.min_val), float(k_spec.max_val)
                             frac = max(0.0, min(1.0, (val - lo_v) / max(1e-6, hi_v - lo_v)))
                             sc.rounded_rect(
-                                bar_x, row_y, bar_w, bar_h, corner_radius=4.0,
+                                bar_x, row_y, w_bar_w, bar_h, corner_radius=4.0,
                                 fill=C.from_hex(0x0B1020),
                                 border_width=1.0,
                                 border_color=C.from_hex(0x4C1D95 if enabled else 0x1E293B),
                             )
                             if frac > 0.01:
                                 sc.rounded_rect(
-                                    bar_x + 1.0, row_y + 1.0, max(3.0, (bar_w - 2.0) * frac), bar_h - 2.0,
+                                    bar_x + 1.0, row_y + 1.0, max(3.0, (w_bar_w - 2.0) * frac), bar_h - 2.0,
                                     corner_radius=3.0,
                                     fill=C(147, 51, 234, 150 if enabled else 50),
                                 )
                             sc.text(
                                 bar_x + 5.0, row_y + 3.0,
-                                self._trunc(f"{k_spec.label} {val:g}", bar_w - 10.0, 9.5, mono=True),
+                                self._trunc(f"{k_spec.label} {val:g}", w_bar_w - 10.0, 9.5, mono=True),
                                 font_size=9.5, mono=True, color=C.from_hex(0xF5F3FF if enabled else 0x64748B),
                             )
-                            self._fx_bar_meta[(mi, pi)] = (fx_node.id, f"knob.{k_spec.id}", lo_v, hi_v, float(k_spec.step), bar_w)
-                            sc.hit_region(f"fx_bar:{mi}:{pi}", bar_x, row_y, bar_w, bar_h, capture_drag=True, cursor="ew-resize")
-                            dec_r = (mx_c + card_w - 42.0, row_y, 17.0, bar_h)
-                            inc_r = (mx_c + card_w - 23.0, row_y, 17.0, bar_h)
-                            nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x3B2A54), rect=dec_r)
-                            nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x3B2A54), rect=inc_r)
+                            self._fx_bar_meta[(mi, pi)] = (fx_node.id, f"knob.{k_spec.id}", lo_v, hi_v, float(k_spec.step), w_bar_w)
+                            sc.hit_region(f"fx_bar:{mi}:{pi}", bar_x, row_y, w_bar_w, bar_h, capture_drag=True, cursor="ew-resize")
+                            nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x3B2A54), rect=(mx_c + card_w - 62.0, row_y, 17.0, bar_h))
+                            nb.button(f"btn_fx_inc_{mi}_{pi}", "+", accent=C.from_hex(0x3B2A54), rect=(mx_c + card_w - 43.0, row_y, 17.0, bar_h))
+                            nb.button(f"btn_fx_auto_{mi}_{pi}", "∿", accent=C.from_hex(0x7C3AED), rect=(mx_c + card_w - 24.0, row_y, 18.0, bar_h))
                             row_y += 20.0
                         if wasm_fx_carts and row_y + 20.0 <= card_y + card_h - 2.0:
                             sw_opts = [(c.id, c.name[:14]) for c in wasm_fx_carts]

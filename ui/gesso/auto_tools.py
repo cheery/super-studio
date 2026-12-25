@@ -1,0 +1,478 @@
+"""Interactive Track & Mixer FX Automation Tools Mixin (`ui/gesso/auto_tools.py`).
+
+Provides tactile mouse-driven UI controls for creating and editing Track automations without CLI commands:
+  1. Dynamic Track `+ Auto` target picker discovering presets, channel WASM FX knobs (`<idx>:knob.<id>`),
+     Voice WASM synth knobs (`knob.<id>`), and Master Tempo (`bpm`).
+  2. Selected Automation Block Inspector strip on the Track bottom bar (switch target param, channel,
+     start beat, duration, `⇄ Flip`, `✎ Curve`, `× Del`) + direct right-edge drag resize & double-click edit.
+  3. 1-click `∿` Automate button on every WASM FX knob row inside the Mixer FX Rack.
+"""
+from __future__ import annotations
+
+from .shared import *  # noqa: F401,F403
+
+
+class GessoAutomationToolsMixin:
+    def _find_mixer_channel_by_key(self, channel_key: str) -> Node | None:
+        ck = str(channel_key or "").strip().lower()
+        if not ck:
+            return None
+        g = self.controller.graph
+        board = self._active_mix_board()
+        if board is not None:
+            if ck == "master":
+                return board
+            for cid in board.payload.get("channel_ids") or ():
+                if str(cid) in g:
+                    cn = g.get(str(cid))
+                    if cn.kind == "mix_channel" and str(cn.payload.get("channel_key") or cn.id).strip().lower() == ck:
+                        return cn
+        for cn in g.nodes(kind="mix_channel"):
+            if str(cn.payload.get("channel_key") or cn.id).strip().lower() == ck:
+                return cn
+        return None
+
+    def _collect_track_auto_targets(self, track: Node | None, channel_key: str) -> list[dict[str, Any]]:
+        """Collect all automatable targets for the active Track lane's channel (presets + FX knobs + synth knobs + BPM)."""
+        g = self.controller.graph
+        ch_clean = str(channel_key or "master").strip() or "master"
+        targets: list[dict[str, Any]] = []
+
+        # 1. Classic presets (Fade In/Out, Boost, Duck, Pan L->R / R->L)
+        for pkey, pspec in AUTOMATION_PRESETS.items():
+            targets.append({
+                "key": f"preset:{pkey}",
+                "label": str(pspec["label"]),
+                "kind": "preset",
+                "preset": pkey,
+                "channel": ch_clean,
+                "param": str(pspec["param"]),
+                "lo": -12.0 if pspec["param"] == "gain_db" else -0.8,
+                "hi": 0.0 if pspec["param"] == "gain_db" else 0.8,
+            })
+
+        # 2. All enabled WASM FX knobs on this lane's Mixer channel (and Master bus if master)
+        ch_node = self._find_mixer_channel_by_key(ch_clean)
+        if ch_node is not None:
+            fx_id = str(ch_node.payload.get("fx_chain_node_id") or "")
+            if fx_id and fx_id in g:
+                fx_node = g.get(fx_id)
+                wasm_fx_by_id = {c.id: c for c in self._get_wasm_fx_cartridges()}
+                for mi, mod in enumerate(fx_node.payload.get("modules") or ()):
+                    if str(mod.get("type") or "").lower() != "wasm_fx":
+                        continue
+                    wc = wasm_fx_by_id.get(str(mod.get("cartridge_id") or ""))
+                    if wc is None:
+                        continue
+                    short_fx = wc.name.split("(")[0].strip()[:12]
+                    for kspec in wc.knobs:
+                        p_str = f"{mi}:knob.{kspec.id}"
+                        targets.append({
+                            "key": f"param:{p_str}",
+                            "label": f"⚡ {short_fx} · {kspec.label}",
+                            "kind": "custom",
+                            "channel": ch_clean,
+                            "param": p_str,
+                            "lo": float(kspec.min_val),
+                            "hi": float(kspec.max_val),
+                        })
+
+        # 3. Chambered WASM Synth Voice knobs (for per-block synth knob automation!)
+        wv_pair = self._active_wasm_voice()
+        if wv_pair is not None:
+            _wv, cart = wv_pair
+            short_v = _display_name(_wv)[:10]
+            for kspec in cart.knobs:
+                p_str = f"knob.{kspec.id}"
+                targets.append({
+                    "key": f"param:{p_str}",
+                    "label": f"♪ {short_v} · {kspec.label}",
+                    "kind": "custom",
+                    "channel": ch_clean,
+                    "param": p_str,
+                    "lo": float(kspec.min_val),
+                    "hi": float(kspec.max_val),
+                })
+
+        # 4. Master Tempo Map (`master · bpm`)
+        cur_bpm = round(float(self._get_bpm()), 1)
+        targets.append({
+            "key": "bpm:master",
+            "label": "BPM · Tempo Ramp",
+            "kind": "custom",
+            "channel": "master",
+            "param": "bpm",
+            "lo": cur_bpm,
+            "hi": min(240.0, cur_bpm + 12.0),
+        })
+        return targets
+
+    def _next_free_auto_beat(self, track: Node, channel: str, param: str, dur: float = 4.0) -> float:
+        next_b = 0.0
+        for au in track.payload.get("automations") or ():
+            if str(au.get("channel", "")).lower() == channel.lower() and str(au.get("param", "")).lower() == param.lower():
+                next_b = max(next_b, float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)))
+        return round(next_b, 4)
+
+    def _add_track_auto_from_target(
+        self,
+        track: Node,
+        target: Mapping[str, Any],
+        *,
+        lane_id: str,
+        dur: float = 4.0,
+        ctx: Any | None = None,
+    ) -> Any:
+        ch = str(target.get("channel") or "master")
+        param = str(target.get("param") or "gain_db")
+        beat = self._next_free_auto_beat(track, ch, param, dur=dur)
+        if target.get("kind") == "preset":
+            pkey = str(target.get("preset") or "fade_in")
+            res = self.run_command(
+                format_command("track.add_auto_preset", track.id, preset=pkey, lane=lane_id, beat=beat, dur=dur, channel=ch),
+                ctx=ctx,
+            )
+        else:
+            lo = round(float(target.get("lo", 0.0)), 4)
+            hi = round(float(target.get("hi", 1.0)), 4)
+            lbl = str(target.get("label") or f"{ch} · {param}")
+            res = self.run_command(
+                format_command(
+                    "track.add_auto",
+                    track.id,
+                    channel=ch,
+                    param=param,
+                    lane=lane_id,
+                    beat=beat,
+                    dur=dur,
+                    label=lbl,
+                    **{"from": lo, "to": hi},
+                ),
+                ctx=ctx,
+            )
+        if res.ok and res.data.get("auto_id"):
+            aid = str(res.data["auto_id"])
+            self._tr_selected_auto_ids = {aid}
+            self._tr_selected_clip_ids.clear()
+        return res
+
+    def _automate_fx_knob_on_track(self, fx_id: str, mod_idx: int, knob_id: str, lo: float, hi: float, label: str, ctx: Any) -> None:
+        """1-click `∿` from Mixer FX Rack: create a Track automation block for this WASM FX knob and focus Track!"""
+        g = self.controller.graph
+        tr = self._active_track()
+        if tr is None or not tr.is_editable:
+            if ctx is not None:
+                ctx.toast("No editable Track found for automation")
+            return
+        # Resolve which mixer channel owns this `fx_chain`
+        ch_key = "master"
+        board = self._active_mix_board()
+        if board is not None and str(board.payload.get("fx_chain_node_id") or "") == fx_id:
+            ch_key = "master"
+        else:
+            for cn in g.nodes(kind="mix_channel"):
+                if str(cn.payload.get("fx_chain_node_id") or "") == fx_id:
+                    ch_key = str(cn.payload.get("channel_key") or cn.id).strip() or "master"
+                    break
+        lanes = list(tr.payload.get("lanes") or [])
+        match_lane = next((ln for ln in lanes if str(ln.get("default_channel", "")).strip().lower() == ch_key.lower()), None)
+        lane_id = str(match_lane["lane_id"]) if match_lane is not None else (str(lanes[-1]["lane_id"]) if lanes else "lane_1")
+        bpb = max(1.0, beats_per_bar(str(tr.payload.get("time_sig") or "4/4")))
+        dur = round(bpb * 2.0, 4)
+        p_str = f"{int(mod_idx)}:knob.{knob_id}"
+        res = self._add_track_auto_from_target(
+            tr,
+            {"kind": "custom", "channel": ch_key, "param": p_str, "lo": lo, "hi": hi, "label": f"⚡ {ch_key} · {label}"},
+            lane_id=lane_id,
+            dur=dur,
+            ctx=ctx,
+        )
+        if res.ok:
+            self._tr_selected_lane_id = lane_id
+            self.run_command(format_command("view.focus", tr.id), ctx=ctx, toast=False)
+
+    def _render_selected_auto_inspector_bar(
+        self,
+        ctx: Any,
+        track: Node,
+        *,
+        tx: float,
+        tw: float,
+        bar_y: float,
+        compact: bool,
+    ) -> bool:
+        """Render tactile Inspector controls on the Track bottom bar when an automation block is selected."""
+        aid = self._tr_selected_auto_id
+        if not aid or not track.is_editable:
+            return False
+        au = next((a for a in (track.payload.get("automations") or ()) if str(a.get("auto_id")) == aid), None)
+        if au is None:
+            return False
+
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        lx = tx + 8.0
+        max_x = tx + tw - 8.0
+
+        sc.rounded_rect(lx, bar_y + 4.0, 46.0, 24.0, corner_radius=4.0, fill=C(109, 40, 217, 210))
+        sc.text(lx + 6.0, bar_y + 9.0, "∿ AUTO", font_size=8.8, mono=True, bold=True, color=C.from_hex(0xF5F3FF))
+        lx += 52.0
+
+        cur_ch = str(au.get("channel") or "master")
+        cur_param = str(au.get("param") or "gain_db")
+        cur_sb = float(Decimal(str(au.get("start_beat", 0.0))))
+        cur_dur = float(Decimal(str(au.get("duration_beats", 4.0))))
+
+        # 1. Target Parameter dropdown (includes Gain dB, Pan, channel WASM FX knobs, Voice knobs, BPM + current param)
+        raw_tgts = self._collect_track_auto_targets(track, cur_ch)
+        p_opts: list[tuple[str, str]] = [("gain_db", "Gain (dB)"), ("pan", "Pan (L/R)")]
+        seen_p = {"gain_db", "pan"}
+        for tg in raw_tgts:
+            pv = str(tg["param"])
+            if pv not in seen_p:
+                seen_p.add(pv)
+                p_opts.append((pv, str(tg["label"])[:24]))
+        if cur_param not in seen_p:
+            p_opts.insert(0, (cur_param, cur_param[:24]))
+
+        p_w = 192.0 if not compact else 140.0
+        nb.dropdown("tr_auto_param_sel", "", p_opts, value=cur_param, rect=(lx, bar_y + 3.0, p_w, 26.0))
+        lx += p_w + 6.0
+
+        # 2. Target Channel input
+        sc.text(lx, bar_y + 9.0, "Ch", font_size=9.2, mono=True, color=C.from_hex(0x94A3B8))
+        lx += 18.0
+        ch_w = 78.0 if not compact else 64.0
+        nb.text_input("tr_auto_ch_in", "", value=cur_ch, rect=(lx, bar_y + 3.0, ch_w, 26.0))
+        lx += ch_w + 6.0
+
+        # 3. Start Beat & Duration inputs + quick -/+ duration buttons
+        sc.text(lx, bar_y + 9.0, "@", font_size=9.2, mono=True, color=C.from_hex(0x94A3B8))
+        lx += 12.0
+        nb.text_input("tr_auto_start_in", "", value=f"{cur_sb:g}", rect=(lx, bar_y + 3.0, 44.0, 26.0))
+        lx += 48.0
+        sc.text(lx, bar_y + 9.0, "Dur", font_size=9.2, mono=True, color=C.from_hex(0x94A3B8))
+        lx += 24.0
+        nb.text_input("tr_auto_dur_in", "", value=f"{cur_dur:g}", rect=(lx, bar_y + 3.0, 44.0, 26.0))
+        lx += 48.0
+        if lx + 56.0 < max_x - 196.0:
+            nb.button("btn_tr_auto_dur_dec", "−b", accent=C.from_hex(0x334155), rect=(lx, bar_y + 3.0, 26.0, 26.0))
+            nb.button("btn_tr_auto_dur_inc", "+b", accent=C.from_hex(0x334155), rect=(lx + 28.0, bar_y + 3.0, 26.0, 26.0))
+            lx += 60.0
+
+        # 4. Right-aligned action buttons: `⇄ Flip`, `✎ Curve`, `× Del`
+        rx = max_x
+        for wid, lbl, acc, bw in [
+            ("btn_tr_auto_del", "× Del", 0xDC2626, 52.0),
+            ("btn_tr_edit_curve", "✎ Curve", 0x7C3AED, 74.0),
+            ("btn_tr_auto_flip", "⇄ Flip", 0x0284C7, 56.0),
+        ]:
+            rx -= bw
+            if rx >= lx + 2.0:
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=(rx, bar_y + 3.0, bw, 26.0))
+            rx -= 4.0
+        return True
+
+    def _wire_auto_tool_handlers(self, nb: Any) -> None:
+        @nb.on_change("tr_auto_param_sel")
+        def _on_tr_auto_param_sel(ctx: Any) -> None:
+            tr = self._active_track()
+            aid = self._tr_selected_auto_id
+            if tr is None or not tr.is_editable or not aid:
+                return
+            new_p = str(ctx.value("tr_auto_param_sel") or "").strip()
+            if not new_p:
+                return
+            au = next((a for a in (tr.payload.get("automations") or ()) if str(a.get("auto_id")) == aid), None)
+            if au is None or str(au.get("param")) == new_p:
+                return
+            ch = "master" if new_p == "bpm" else str(au.get("channel") or "master")
+            # Pick sensible default endpoints when switching parameter type (e.g. gain_db -> knob.wet)
+            kw_extra: dict[str, Any] = {}
+            if new_p == "gain_db":
+                kw_extra = {"from": -12.0, "to": 0.0}
+            elif new_p == "pan":
+                kw_extra = {"from": -0.75, "to": 0.75}
+            elif new_p == "bpm":
+                b = round(float(self._get_bpm()), 1)
+                kw_extra = {"from": b, "to": min(240.0, b + 12.0)}
+            elif ":knob." in new_p or new_p.startswith("knob."):
+                tgts = self._collect_track_auto_targets(tr, ch)
+                mt = next((t for t in tgts if t["param"] == new_p), None)
+                kw_extra = {"from": mt["lo"] if mt else 0.0, "to": mt["hi"] if mt else 1.0}
+            self.run_command(
+                format_command("track.update_auto", tr.id, auto_id=aid, channel=ch, param=new_p, **kw_extra),
+                ctx=ctx,
+            )
+
+        @nb.on_change("tr_auto_ch_in")
+        def _on_tr_auto_ch_in(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            aid = self._tr_selected_auto_id
+            val = str(ev.get("value", "")).strip()
+            if tr is not None and tr.is_editable and aid and val:
+                self.run_command(format_command("track.update_auto", tr.id, auto_id=aid, channel=val), ctx=ctx)
+
+        @nb.on_change("tr_auto_start_in")
+        def _on_tr_auto_start_in(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            aid = self._tr_selected_auto_id
+            if tr is None or not tr.is_editable or not aid:
+                return
+            try:
+                sb = max(0.0, float(str(ev.get("value", "0")).strip()))
+            except ValueError:
+                return
+            self.run_command(format_command("track.update_auto", tr.id, auto_id=aid, beat=sb), ctx=ctx)
+
+        @nb.on_change("tr_auto_dur_in")
+        def _on_tr_auto_dur_in(ctx: Any, ev: dict[str, Any]) -> None:
+            if not ev.get("submitted"):
+                return
+            tr = self._active_track()
+            aid = self._tr_selected_auto_id
+            if tr is None or not tr.is_editable or not aid:
+                return
+            try:
+                db = max(0.5, float(str(ev.get("value", "4")).strip()))
+            except ValueError:
+                return
+            self.run_command(format_command("track.update_auto", tr.id, auto_id=aid, dur=db), ctx=ctx)
+
+        @nb.on_click("btn_tr_auto_dur_dec")
+        def _on_tr_auto_dur_dec(ctx: Any) -> None:
+            tr = self._active_track()
+            aid = self._tr_selected_auto_id
+            au = next((a for a in ((tr.payload.get("automations") or ()) if tr else ()) if str(a.get("auto_id")) == aid), None)
+            if tr is not None and tr.is_editable and au is not None:
+                nxt = max(0.5, round(float(Decimal(str(au.get("duration_beats", 4)))) - 1.0, 4))
+                self.run_command(format_command("track.update_auto", tr.id, auto_id=aid, dur=nxt), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_auto_dur_inc")
+        def _on_tr_auto_dur_inc(ctx: Any) -> None:
+            tr = self._active_track()
+            aid = self._tr_selected_auto_id
+            au = next((a for a in ((tr.payload.get("automations") or ()) if tr else ()) if str(a.get("auto_id")) == aid), None)
+            if tr is not None and tr.is_editable and au is not None:
+                nxt = round(float(Decimal(str(au.get("duration_beats", 4)))) + 1.0, 4)
+                self.run_command(format_command("track.update_auto", tr.id, auto_id=aid, dur=nxt), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_tr_auto_flip")
+        def _on_tr_auto_flip(ctx: Any) -> None:
+            tr = self._active_track()
+            aid = self._tr_selected_auto_id
+            if tr is not None and tr.is_editable and aid:
+                self.run_command(format_command("track.update_auto", tr.id, auto_id=aid, flip="true"), ctx=ctx)
+
+        @nb.on_click("btn_tr_auto_del")
+        def _on_tr_auto_del(ctx: Any) -> None:
+            tr = self._active_track()
+            aid = self._tr_selected_auto_id
+            if tr is not None and tr.is_editable and aid:
+                res = self.run_command(format_command("track.delete_auto", tr.id, auto_id=aid), ctx=ctx)
+                if res.ok:
+                    self._tr_selected_auto_ids.discard(aid)
+
+        # 1-click `∿` Automate buttons inside the Mixer's bottom Horizontal FX Rack (`mi=0..15, pi=0..3`)
+        def _make_fx_auto_handler(mod_i: int, param_i: int) -> Any:
+            def _h(ctx: Any) -> None:
+                meta = self._fx_bar_meta.get((mod_i, param_i))
+                if meta is None:
+                    return
+                fid, pkey, lo, hi, _step, _bw = meta
+                if not pkey.startswith("knob."):
+                    return
+                kid = pkey[len("knob.") :]
+                lbl = kid.replace("_", " ").title()
+                if fid in self.controller.graph:
+                    mods = list(self.controller.graph.get(fid).payload.get("modules") or ())
+                    if 0 <= mod_i < len(mods):
+                        cid = str(mods[mod_i].get("cartridge_id") or "")
+                        wc = next((c for c in self._get_wasm_fx_cartridges() if c.id == cid), None)
+                        if wc is not None:
+                            ks = next((k for k in wc.knobs if k.id == kid), None)
+                            if ks is not None:
+                                lbl = f"{wc.name.split('(')[0].strip()[:12]} {ks.label}"
+                self._automate_fx_knob_on_track(fid, mod_i, kid, float(lo), float(hi), lbl, ctx)
+            return _h
+
+        for _mi in range(16):
+            for _pi in range(4):
+                nb.on_click(f"btn_fx_auto_{_mi}_{_pi}")(_make_fx_auto_handler(_mi, _pi))
+
+    def _start_auto_block_interaction(
+        self,
+        ctx: Any,
+        tr: Node,
+        au: Mapping[str, Any],
+        *,
+        beat: float,
+        lane_id: str,
+        clicks: int,
+    ) -> None:
+        """Handle single/double-click & right-edge resize start on a Track automation block."""
+        aid = str(au.get("auto_id"))
+        sb = float(au.get("start_beat", 0.0))
+        db = float(au.get("duration_beats", 4.0))
+        cnid = str(au.get("curve_node_id") or "")
+        if clicks >= 2 and cnid and cnid in self.controller.graph:
+            self._curve_selected_pt = 0
+            self.run_command(format_command("view.focus", cnid, open_editor=True), ctx=ctx, toast=False)
+            return
+        px_per_b = max(10.0, float(self.tr_px_per_beat))
+        edge_b = 10.0 / px_per_b
+        if db * px_per_b >= 24.0 and (sb + db - beat) <= edge_b:
+            self._tr_drag = {
+                "kind": "auto_resize",
+                "auto_id": aid,
+                "orig_start": sb,
+                "orig_dur": db,
+                "start_beat": beat,
+                "last_dur": db,
+            }
+        else:
+            self._tr_drag = {
+                "kind": "auto",
+                "auto_id": aid,
+                "orig_beat": sb,
+                "start_beat": beat,
+                "last_beat": sb,
+                "last_lane": lane_id,
+            }
+
+    def _handle_auto_resize_drag_move(self, ctx: Any, tr: Node, beat: float) -> bool:
+        if not self._tr_drag or str(self._tr_drag.get("kind") or "") != "auto_resize":
+            return False
+        delta_b = beat - float(self._tr_drag["start_beat"])
+        new_dur = max(0.5, round((float(self._tr_drag["orig_dur"]) + delta_b) * 2.0) / 2.0)
+        if abs(new_dur - float(self._tr_drag["last_dur"])) > 1e-6:
+            res = self.run_command(
+                format_command("track.update_auto", tr.id, auto_id=str(self._tr_drag["auto_id"]), dur=new_dur),
+                ctx=ctx,
+                toast=False,
+            )
+            if res.ok:
+                self._tr_drag["last_dur"] = new_dur
+        return True
+
+    def _tr_auto_dropdown_options(self, track: Node) -> tuple[list[tuple[str, str]], str]:
+        """Build dynamic `(key, label)` options for Track toolbar `+ Auto` picker and normalize current value."""
+        lanes = list(track.payload.get("lanes") or [])
+        lane_obj = next((ln for ln in lanes if ln.get("lane_id") == self._tr_selected_lane_id), None)
+        if lane_obj is None and lanes:
+            lane_obj = lanes[-1]
+        ch = str(lane_obj.get("default_channel", "master")) if lane_obj else "master"
+        targets = self._collect_track_auto_targets(track, ch)
+        opts = [(str(t["key"]), str(t["label"])[:18]) for t in targets]
+        cur = str(self._tr_auto_preset or "preset:fade_in")
+        if cur in AUTOMATION_PRESETS:
+            cur = f"preset:{cur}"
+        if not any(k == cur for k, _ in opts) and opts:
+            cur = opts[0][0]
+            self._tr_auto_preset = cur
+        return opts, cur
