@@ -741,10 +741,46 @@ class GessoAutomationToolsMixin:
         out.append(("+ Add Lane", format_command("track.add_lane", node.id), 0x64748B))
         return out
 
+    def _track_beat_to_sec(self, track: Node, beat: float) -> float:
+        """Convert a Track beat position to wall-clock seconds, honoring BPM automation curves (`TempoMap`)."""
+        bpm = max(20.0, float(self._get_bpm()))
+        b = max(0.0, float(beat))
+        g = self.controller.graph
+        bpm_segs: list[tuple[float, float, list[dict[str, Any]]]] = []
+        for au in track.payload.get("automations") or ():
+            if str(au.get("param") or "") == "bpm" and str(au.get("channel") or "master").lower() == "master":
+                cnid = str(au.get("curve_node_id") or "")
+                pts = list(g.get(cnid).payload.get("points") or ()) if (cnid in g and g.get(cnid).kind == "curve") else []
+                if pts:
+                    bpm_segs.append((float(au.get("start_beat", 0.0)), max(0.01, float(au.get("duration_beats", 4.0))), pts))
+        if bpm_segs:
+            return float(TempoMap.from_automation_segments(bpm, bpm_segs).beat_to_sec(b))
+        return b * (60.0 / bpm)
+
+    def _track_duration_sec(self, track: Node) -> float:
+        """Return actual musical duration of `track` in seconds (from latest non-muted clip end, or total grid beats if empty)."""
+        lanes_muted = {str(ln.get("lane_id")) for ln in (track.payload.get("lanes") or ()) if ln.get("mute")}
+        max_end_b = 0.0
+        for cl in track.payload.get("clips") or ():
+            if cl.get("mute") or str(cl.get("lane_id") or "") in lanes_muted:
+                continue
+            sb = float(cl.get("start_beat", 0.0))
+            _lead_b, core_b, tail_b = self._clip_timing_beats(cl)
+            max_end_b = max(max_end_b, sb + core_b + tail_b)
+        end_b = max_end_b if max_end_b > 1e-4 else self._tr_total_beats(track)
+        return self._track_beat_to_sec(track, end_b)
+
+    def _format_track_duration(self, track: Node) -> str:
+        """Format Track duration compactly as `M:SS (Xs)` for the Arrangement header."""
+        sec = max(0.0, float(self._track_duration_sec(track)))
+        total_s = int(round(sec))
+        mins, rem = divmod(total_s, 60)
+        return f"{mins}:{rem:02d} ({total_s}s)"
+
     def _draw_track_insert_cursor(
         self, sc: Any, C: Any, grid_x: float, grid_right: float, view_top: float, grid_h: float
     ) -> None:
-        """Draw crisp amber insert/split cursor vertical line at `_tr_cursor_beat` (`BUG-085`)."""
+        """Draw crisp amber insert/split cursor vertical line with beat + seconds badge at `_tr_cursor_beat` (`BUG-085`)."""
         cur_b = getattr(self, "_tr_cursor_beat", None)
         if cur_b is None or self.is_playing:
             return
@@ -752,8 +788,10 @@ class GessoAutomationToolsMixin:
         if not (grid_x <= cx <= grid_right):
             return
         sc.rounded_rect(cx - 0.75, view_top, 1.5, grid_h, fill=C(251, 191, 36, 200))
-        lbl = f"@{float(cur_b):g}b"
-        bw = max(28.0, len(lbl) * 6.0 + 8.0)
+        tr = self._active_track()
+        sec_s = self._track_beat_to_sec(tr, float(cur_b)) if tr is not None else (float(cur_b) * 60.0 / max(20.0, float(self._get_bpm())))
+        lbl = f"@{float(cur_b):g}b · {sec_s:.1f}s"
+        bw = max(44.0, len(lbl) * 5.6 + 8.0)
         bx = min(grid_right - bw - 2.0, max(grid_x + 2.0, cx - bw * 0.5))
         sc.rounded_rect(bx, view_top + 2.0, bw, 13.0, corner_radius=3.0, fill=C(217, 119, 6, 230))
         sc.text(bx + 4.0, view_top + 3.0, lbl, font_size=8.5, mono=True, bold=True, color=C.from_hex(0xFFFBEB))

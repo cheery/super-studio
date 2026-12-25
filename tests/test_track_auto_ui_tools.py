@@ -198,3 +198,10 @@ def test_bug085_exact_beat_split_cut_tool_and_mid_song_cursor_insert(tmp_path: P
         labels = [it[0] for it in empty_items]
         assert any("+ Place Phrase:" in lbl and "@ 24b" in lbl for lbl in labels), labels
         assert any("+ Insert 4 Bars Here (Bar 7)" in lbl for lbl in labels), labels
+
+        # 6. Track duration in seconds (`_track_duration_sec` / `_format_track_duration`) tracks clip end & BPM cleanly!
+        assert app.run_command("bpm 120").ok
+        tr = app._active_track()
+        # Latest clip starts at beat 48 and is 16 beats long -> ends at beat 64 = 32.0s @ 120 BPM!
+        assert abs(app._track_duration_sec(tr) - 32.0) < 0.1
+        assert app._format_track_duration(tr) == "0:32 (32s)"

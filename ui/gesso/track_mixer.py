@@ -823,7 +823,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         mc_note = f" +{len(meter_changes)}Δ" if meter_changes else ""
         der_note = (" · ƒ SCORE (STALE!)" if is_tr_stale else " · ƒ DERIVED (Score)") if is_tr_derived else ""
         hdr_title = self._trunc(
-            f"Arrangement · {len(lanes)}L · {len(clips)}c · {length_bars_tr}b{mc_note}{der_note}",
+            f"Arrangement · {len(lanes)}L · {len(clips)}c · {length_bars_tr}b · {self._format_track_duration(track)}{mc_note}{der_note}",
             max(80.0, tw - 616.0), 11.0, bold=True,
         )
         sc.text(tx + 10, ty + 7, hdr_title, font_size=11.0, bold=True, color=C.from_hex(0xEF4444 if (is_tr_derived and is_tr_stale) else (0xFBBF24 if is_tr_derived else 0xE2E8F0)))
