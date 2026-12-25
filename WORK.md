@@ -4,13 +4,9 @@
 
 ## Now (WIP Limit: 1)
 
-*(Empty — ready for next card)*
+*(Empty — ready to pull next card from `## Next`.)*
 
 ## Next (Ordered Roadmap)
-
-### WRK-013: [Modal — Month 3] SVS v3 Continuous Emotional Timbre Control (`Loudness + Effort/Brightness + Breathiness`)
-- **Because:** `finnish_svs_v2` conditions frame-by-frame only on phonemes + F0 (guessing uniform loudness and vocal-fold effort across a phrase) and excluded GTSinger's `Pharyngeal`/`Breathy` expressive subsets; adding the exact 3 continuous physical control curves already produced by `WRK-011` (`amplitude`, `brightness`, `noisiness`, trained with 20% conditioning dropout so consonants stay crisp) unlocks continuous whisper → intimate → belting/gritty emotional transitions within a single phrase via a macro slider or Super Studio `curve` automation.
-- **Postcondition:** Fine-tuned `finnish_svs_v3.pt` (~30 min on `L40S`, `~$1.00`) from `v2` incorporating GTSinger `Breathy` + `Pharyngeal` + frame-level loudness/effort/breathiness conditioning driven directly by `GestureController v1` (`style="vocal"`) or UI `curve` nodes, verified by Finnish CER + ear-check across intimate-to-climax phrases.
 
 ### WRK-012: [Modal — Month 3] Streaming MIDI-to-Score Partituuri Transcriber (Inverse of `WRK-011`)
 - **Because:** Standard DAW grid quantization destroys rubato, triplets, and voice separation unless you play to a rigid click; the natural inverse of `WRK-011` (`Score → Human Performance`) is a lightweight streaming neural model (`~5–10M`) that listens continuously to free-time MIDI input, tracks tempo/beat phase without a metronome, segments phrases into musical groups, separates voices/hands, and outputs clean quantized Super Studio `phrase` nodes (and Gestate `.notes`) while preserving original expressive timing offsets.
@@ -28,6 +24,11 @@
 ## Done
 
 > Showing the 20 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-055`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-013: [Modal — Month 3] SVS v3 Continuous Emotional Timbre Control (`Loudness + Effort/Brightness + Breathiness`) (`SPEC-070`)
+- **Because:** `finnish_svs_v2` conditioned frame-by-frame only on phonemes + F0 and excluded GTSinger's `Pharyngeal` subset, preventing continuous whisper → intimate → full-power belt timbre transitions within a single phrase.
+- **Spec:** `specs/070-svs-v3-continuous-timbre-control.md`
+- **Postcondition:** Shipped 100% backward-compatible `FinnishSVSConfig.use_timbre_controls` with exact Slaney 128-mel `extract_mel_timbre_controls()` (`loudness`, `effort`, `breathiness` gated by `uv_mask`) and zero-initialized `timbre_ctrl_proj = nn.Linear(4, d)` (`0.00e+00` identity vs `v2` at step 0, 20% independent + 15% joint conditioning dropout) in `engine/svs_model.py`; enabled GTSinger `Pharyngeal` (`65/65` clips cached, 0 errors) in `engine/training/gtsinger_prep.py` and trained `finnish_svs_v3.pt` on Modal `L40S` (`engine/training/modal_svs_v3.py`, 10,000 steps in `22.8 min`, `~$0.75`, `best fi_val_loss=0.1816`, monotonic timbre shift: `whisper -25.1 dB / effort 0.60 / breathy 0.37` → `belt -17.3 dB / effort 0.68 / breathy 0.25`); wired `vocal.{loudness,effort,brightness,breathiness}` phrase curve nodes (`engine/runner.py`), `GestureController v1` (`style="vocal"`), `svs_worker.py` / `svs_engine.py` auto-v3 preference, fail-closed `voice.update vocal_{loudness,effort,breathiness,gesture}` (`ui/cmd/phrase_voice_score.py`, omitted when unset for zero `v1` hash drift), and Voice Editor **`✦ Vocal Expression · SVS v3`** card (`ui/gesso/{editors_extra,handlers_editors}.py`); verified by `tests/test_wrk013_svs_v3_timbre_control.py` + SVS/compat suites (`10 passed`), ear-checked all 4 Modal `eval_v3` WAVs (`01_whisper` → `04_whisper_to_belt_ramp`) AND full song `~/super-studio-projects/dj_kielto` (`v2` vs `v3` A/B with automated Whisper→Belt Breakdown), visually inspected `/tmp/wrk013_svs_v3_voice_ui.png` (zero overlap/tofu), and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
 
 ### WRK-074: [Local] Microtonal Tuning Support (`.scl` Scala Files & Just Intonation for WASM Synths) (`SPEC-069`)
 - **Because:** Piano Roll, MIDI audition, and all 25 Gestate WASM synths currently assume fixed 12-TET (`440 * 2^((p-69)/12)`), preventing composers from exploring pure *Just Intonation*, Bohlen-Pierce, or historical/experimental `.scl` Scala tunings on ambient and physical-modeling instruments.

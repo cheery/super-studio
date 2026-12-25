@@ -52,6 +52,7 @@ class FinnishSVSConfig:
     dropout: float = 0.05
     mel_mean: float = -5.5
     mel_std: float = 2.5
+    use_timbre_controls: bool = False
 
     @classmethod
     def default_80m(cls) -> "FinnishSVSConfig":
@@ -166,6 +167,57 @@ def extract_bigvgan_mel(
     mel = torch.matmul(fb, mag)  # [B, n_mels, T]
     log_mel = torch.log(torch.clamp(mel, min=1e-5))
     return log_mel.transpose(1, 2).contiguous()  # [B, T, n_mels]
+
+
+def extract_mel_timbre_controls(
+    mel: torch.Tensor,
+    uv_mask: torch.Tensor | None = None,
+    *,
+    smooth_frames: int = 5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Extract physical `[0, 1]` `(loudness, effort, breathiness)` from BigVGAN-v2 128-mel `[B, T, 128]` (`SPEC-070`).
+
+    Uses exact Slaney 44.1 kHz / 128-mel frequency bands:
+      - `loudness`: vocal core bins `2..80` (`93–4,700 Hz`), absolute log-mel energy `[-9.5, -2.5] -> [0, 1]`
+      - `effort`: gain-invariant Singer's Formant tilt `bins 46..84 (1.6–5.4 kHz) - bins 2..32 (93–1,020 Hz)`
+      - `breathiness`: gain-invariant HF aspiration `bins 88..116 (6.1–15 kHz) - bins 28..68 (0.9–3.2 kHz)`,
+        gated by `uv_mask` so unvoiced stops/fricatives (`s, h, t, k, p`) stay sharp.
+    """
+    m = mel.float()
+    squeeze_b = False
+    if m.ndim == 2:
+        m = m.unsqueeze(0)
+        squeeze_b = True
+
+    core_db = m[..., 2:80].mean(dim=-1)
+    loudness = ((core_db + 9.5) / 7.0).clamp(0.0, 1.0)
+
+    low_body = m[..., 2:32].mean(dim=-1)
+    singers_f = m[..., 46:84].mean(dim=-1)
+    effort = (((singers_f - low_body) + 3.2) / 3.4).clamp(0.0, 1.0)
+
+    mid_harm = m[..., 28:68].mean(dim=-1)
+    hf_asp = m[..., 88:116].mean(dim=-1)
+    breathiness = (((hf_asp - mid_harm) + 4.2) / 3.7).clamp(0.0, 1.0)
+
+    if smooth_frames > 1 and m.shape[1] >= smooth_frames:
+        k = int(smooth_frames) | 1
+        pad = k // 2
+        def _sm(x: torch.Tensor) -> torch.Tensor:
+            return F.avg_pool1d(F.pad(x.unsqueeze(1), (pad, pad), mode="replicate"), kernel_size=k, stride=1).squeeze(1)
+        loudness = _sm(loudness)
+        effort = _sm(effort)
+        breathiness = _sm(breathiness)
+
+    if uv_mask is not None:
+        uv = uv_mask.float()
+        if uv.ndim == 1:
+            uv = uv.unsqueeze(0)
+        breathiness = breathiness * uv
+
+    if squeeze_b:
+        return loudness[0], effort[0], breathiness[0]
+    return loudness, effort, breathiness
 
 
 # ---------------------------------------------------------------------------
@@ -408,6 +460,12 @@ class FinnishSVSModel(nn.Module):
         # Frame-level linguistic + pitch + dynamics conditioning encoder
         self.ph_emb = nn.Embedding(self.cfg.vocab_size, d)
         self.cont_proj = nn.Linear(6, d)  # [rel_pos, log_dur, log2_f0_norm, uv_mask, energy, has_energy]
+        self.timbre_ctrl_proj: nn.Linear | None = None
+        if self.cfg.use_timbre_controls:
+            # Zero-initialized residual `[effort*has_e, has_e, breath*has_b, has_b]` -> bit-exact v2 at step 0!
+            self.timbre_ctrl_proj = nn.Linear(4, d)
+            nn.init.zeros_(self.timbre_ctrl_proj.weight)
+            nn.init.zeros_(self.timbre_ctrl_proj.bias)
         self.cond_convs = nn.ModuleList([ConvNeXt1DBlock(d, kernel_size=5, mult=2) for _ in range(3)])
         self.cond_norm = nn.LayerNorm(d, eps=1e-6)
 
@@ -451,12 +509,24 @@ class FinnishSVSModel(nn.Module):
         energy: torch.Tensor,
         has_energy: torch.Tensor,
         frame_mask: torch.Tensor | None = None,
+        effort: torch.Tensor | None = None,
+        has_effort: torch.Tensor | None = None,
+        breathiness: torch.Tensor | None = None,
+        has_breathiness: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        w_dtype = self.ph_emb.weight.dtype
         cont = torch.stack(
             [ph_rel_pos, ph_log_dur, log2_f0_norm, uv_mask, energy * has_energy, has_energy],
             dim=-1,
-        ).to(self.ph_emb.weight.dtype)
+        ).to(w_dtype)
         h = self.ph_emb(ph_ids) + self.cont_proj(cont)
+        if self.timbre_ctrl_proj is not None:
+            ef = effort if effort is not None else torch.zeros_like(energy)
+            hef = has_effort if has_effort is not None else torch.zeros_like(has_energy)
+            br = breathiness if breathiness is not None else torch.zeros_like(energy)
+            hbr = has_breathiness if has_breathiness is not None else torch.zeros_like(has_energy)
+            ctrl = torch.stack([ef * hef, hef, br * hbr, hbr], dim=-1).to(w_dtype)
+            h = h + self.timbre_ctrl_proj(ctrl)
         for blk in self.cond_convs:
             h = blk(h, mask=frame_mask)
         return self.cond_norm(h)
@@ -513,8 +583,11 @@ class FinnishSVSModel(nn.Module):
         loss_mask: torch.Tensor | None = None,  # [B, T] optional mask (0 on foreign <unk> frames)
         ref_mel: torch.Tensor | None = None,
         ref_mask: torch.Tensor | None = None,
+        effort: torch.Tensor | None = None,
+        breathiness: torch.Tensor | None = None,
         cfg_drop_prob: float = 0.15,
         energy_drop_prob: float = 0.30,
+        timbre_ctrl_drop_prob: float = 0.20,
         voiced_weight: float = 1.4,
     ) -> dict[str, torch.Tensor]:
         """Compute OT-CFM masked hybrid L1+MSE velocity loss with logit-normal timesteps and CFG dropout."""
@@ -529,15 +602,48 @@ class FinnishSVSModel(nn.Module):
         x_t = (1.0 - t_view) * x0 + t_view * x1
         target_v = x1 - x0
 
-        # Random energy dropout so inference works with or without explicit dynamics curves
+        # Random independent conditioning dropout so inference works with any subset (or none!)
         if self.training and energy_drop_prob > 0.0:
             keep_e = (torch.rand((B, 1), device=device) >= energy_drop_prob).to(dtype)
         else:
             keep_e = torch.ones((B, 1), device=device, dtype=dtype)
         has_energy = keep_e.expand(B, T)
 
+        eff_t, heff_t, br_t, hbr_t = None, None, None, None
+        if self.timbre_ctrl_proj is not None:
+            if effort is None or breathiness is None:
+                mel_l, mel_e, mel_b = extract_mel_timbre_controls(target_mel, uv_mask)
+                if effort is None:
+                    effort = mel_e.to(dtype)
+                if breathiness is None:
+                    breathiness = mel_b.to(dtype)
+                _ = mel_l
+            eff_t = effort.to(dtype)
+            br_t = breathiness.to(dtype)
+            if self.training and timbre_ctrl_drop_prob > 0.0:
+                joint_keep = (torch.rand((B, 1), device=device) >= 0.15).to(dtype)
+                keep_ef = (torch.rand((B, 1), device=device) >= timbre_ctrl_drop_prob).to(dtype) * joint_keep
+                keep_br = (torch.rand((B, 1), device=device) >= timbre_ctrl_drop_prob).to(dtype) * joint_keep
+                has_energy = has_energy * joint_keep.expand(B, T)
+            else:
+                keep_ef = torch.ones((B, 1), device=device, dtype=dtype)
+                keep_br = torch.ones((B, 1), device=device, dtype=dtype)
+            heff_t = keep_ef.expand(B, T)
+            hbr_t = keep_br.expand(B, T)
+
         cond_h = self.encode_frame_cond(
-            ph_ids, ph_rel_pos, ph_log_dur, log2_f0_norm, uv_mask, energy, has_energy, frame_mask=frame_mask
+            ph_ids,
+            ph_rel_pos,
+            ph_log_dur,
+            log2_f0_norm,
+            uv_mask,
+            energy,
+            has_energy,
+            frame_mask=frame_mask,
+            effort=eff_t,
+            has_effort=heff_t,
+            breathiness=br_t,
+            has_breathiness=hbr_t,
         )
 
         ref_norm = self.normalize_mel(ref_mel) if ref_mel is not None else None
@@ -578,6 +684,8 @@ class FinnishSVSModel(nn.Module):
         log2_f0_norm: torch.Tensor,
         uv_mask: torch.Tensor,
         energy: torch.Tensor | None = None,
+        effort: torch.Tensor | None = None,
+        breathiness: torch.Tensor | None = None,
         mode_id: torch.Tensor | None = None,
         ref_mel: torch.Tensor | None = None,
         ref_mask: torch.Tensor | None = None,
@@ -592,16 +700,34 @@ class FinnishSVSModel(nn.Module):
         device = ph_ids.device
         dtype = self.out_proj.weight.dtype
 
+        uv_f = uv_mask.to(dtype)
         if mode_id is None:
             mode_id = torch.ones((B,), device=device, dtype=torch.long)  # default: singing
         if energy is None:
             energy = torch.zeros((B, T), device=device, dtype=dtype)
             has_energy = torch.zeros((B, T), device=device, dtype=dtype)
         else:
+            energy = energy.to(dtype)
             has_energy = torch.ones((B, T), device=device, dtype=dtype)
 
+        eff_t = effort.to(dtype) if effort is not None else torch.zeros((B, T), device=device, dtype=dtype)
+        heff_t = torch.ones((B, T), device=device, dtype=dtype) if effort is not None else torch.zeros((B, T), device=device, dtype=dtype)
+        br_t = (breathiness.to(dtype) * uv_f) if breathiness is not None else torch.zeros((B, T), device=device, dtype=dtype)
+        hbr_t = torch.ones((B, T), device=device, dtype=dtype) if breathiness is not None else torch.zeros((B, T), device=device, dtype=dtype)
+
         cond_h = self.encode_frame_cond(
-            ph_ids, ph_rel_pos, ph_log_dur, log2_f0_norm, uv_mask, energy.to(dtype), has_energy, frame_mask=frame_mask
+            ph_ids,
+            ph_rel_pos,
+            ph_log_dur,
+            log2_f0_norm,
+            uv_mask,
+            energy.to(dtype),
+            has_energy,
+            frame_mask=frame_mask,
+            effort=eff_t,
+            has_effort=heff_t,
+            breathiness=br_t,
+            has_breathiness=hbr_t,
         )
 
         ref_norm = self.normalize_mel(ref_mel) if ref_mel is not None else None

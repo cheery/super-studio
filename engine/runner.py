@@ -111,6 +111,43 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         return merge_knob_curves(phr_kcurves, plock_curves)
 
     @staticmethod
+    def collect_phrase_vocal_curves(
+        graph: ProvenanceGraph,
+        phrase: Node,
+        *,
+        lead_in_beats: float = 0.0,
+    ) -> tuple[dict[str, list[tuple[float, float, list[dict[str, Any]]]]], list[str]]:
+        """Resolve `phrase.automations` targeting `vocal.{loudness,effort,brightness,breathiness}` (`SPEC-070`)."""
+        raw_autos = phrase.payload.get("automations") or ()
+        if not raw_autos:
+            return {}, []
+        out: dict[str, list[tuple[float, float, list[dict[str, Any]]]]] = {}
+        cids: list[str] = []
+        lb = float(lead_in_beats)
+        for au in raw_autos:
+            if not isinstance(au, Mapping):
+                continue
+            cid = str(au.get("curve_node_id") or "").strip()
+            param = str(au.get("param") or "").strip().lower()
+            if not cid or cid not in graph or not param.startswith("vocal."):
+                continue
+            cn = graph.get(cid)
+            if cn.kind != "curve":
+                continue
+            pts = list(cn.payload.get("points") or ())
+            if not pts:
+                continue
+            vk = param[6:].strip()
+            if vk not in ("loudness", "effort", "brightness", "breathiness"):
+                continue
+            if cid not in cids:
+                cids.append(cid)
+            sb = float(Decimal(str(au.get("start_beat", 0)))) + lb
+            dur = float(Decimal(str(au.get("duration_beats", 4))))
+            out.setdefault(vk, []).append((sb, dur, [dict(pt) for pt in pts]))
+        return out, cids
+
+    @staticmethod
     def collect_phrase_knob_curves(
         graph: ProvenanceGraph,
         phrase: Node,
@@ -484,8 +521,10 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             inputs["tuning"] = tuning_node_id
         phr_lead_b = float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
         phr_kcurves, phr_cids, _phr_ksig = self.collect_phrase_knob_curves(graph, phrase, lead_in_beats=phr_lead_b)
-        if phr_cids:
-            inputs["auto_curves"] = tuple(phr_cids)
+        phr_vcurves, phr_vcids = self.collect_phrase_vocal_curves(graph, phrase, lead_in_beats=phr_lead_b)
+        all_auto_cids = list(dict.fromkeys([*phr_cids, *phr_vcids]))
+        if all_auto_cids:
+            inputs["auto_curves"] = tuple(all_auto_cids)
         if lyrics_node_id is not None:
             inputs["lyrics"] = graph.get(lyrics_node_id).id
         resolved_seed = int(seed)
@@ -576,6 +615,8 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             )
             if eff_kc:
                 req_params["knob_curves"] = eff_kc
+        if target_engine_id == "finnish_svs" and phr_vcurves and "vocal_curves" not in req_params:
+            req_params["vocal_curves"] = phr_vcurves
         req = RenderRequest(
             phrase_notes=ren_notes,
             length_bars=ren_bars,
@@ -869,6 +910,12 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                 pkc = self.collect_effective_phrase_knob_curves(graph, phrase, voice, seed=seed, params=rec_params)
                 if pkc:
                     rec_params["knob_curves"] = pkc
+            if engine.engine_id == "finnish_svs" and "vocal_curves" not in rec_params:
+                pvc, _ = self.collect_phrase_vocal_curves(
+                    graph, phrase, lead_in_beats=float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
+                )
+                if pvc:
+                    rec_params["vocal_curves"] = pvc
             req = RenderRequest(
                 phrase_notes=ren_notes,
                 length_bars=ren_bars,
@@ -1356,6 +1403,12 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                 pkc = self.collect_effective_phrase_knob_curves(graph, phrase, voice, seed=seed, params=rec_params)
                 if pkc:
                     rec_params["knob_curves"] = pkc
+            if engine.engine_id == "finnish_svs" and "vocal_curves" not in rec_params:
+                pvc, _ = self.collect_phrase_vocal_curves(
+                    graph, phrase, lead_in_beats=float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
+                )
+                if pvc:
+                    rec_params["vocal_curves"] = pvc
             req = RenderRequest(
                 phrase_notes=ren_notes,
                 length_bars=ren_bars,

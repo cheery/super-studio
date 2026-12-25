@@ -1093,6 +1093,41 @@ class GessoEditorHandlersMixin:
                 sp = round(float(ctx.value("voice_svs_spread_sl")), 2)
                 self.run_command(format_command("voice.update", v.id, choir_spread=sp), ctx=ctx, toast=False)
 
+        @nb.on_change("voice_svs_loud_sl")
+        def _on_voice_svs_loud(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self.run_command(format_command("voice.update", v.id, vocal_loudness=round(float(ctx.value("voice_svs_loud_sl")), 2)), ctx=ctx, toast=False)
+
+        @nb.on_change("voice_svs_eff_sl")
+        def _on_voice_svs_eff(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self.run_command(format_command("voice.update", v.id, vocal_effort=round(float(ctx.value("voice_svs_eff_sl")), 2)), ctx=ctx, toast=False)
+
+        @nb.on_change("voice_svs_br_sl")
+        def _on_voice_svs_br(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self.run_command(format_command("voice.update", v.id, vocal_breathiness=round(float(ctx.value("voice_svs_br_sl")), 2)), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_svs_v3_gesture")
+        def _on_voice_svs_gesture(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                cur_g = bool((v.payload.get("default_params") or {}).get("vocal_gesture", False))
+                self.run_command(format_command("voice.update", v.id, vocal_gesture=("false" if cur_g else "true")), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_svs_v3_reset")
+        def _on_voice_svs_v3_reset(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self.run_command(
+                    format_command("voice.update", v.id, vocal_loudness="off", vocal_effort="off", vocal_breathiness="off", vocal_gesture="false"),
+                    ctx=ctx,
+                    toast=False,
+                )
+
         @nb.on_change("voice_stem_inst_sel")
         def _on_voice_stem_inst(ctx: Any) -> None:
             v = self._active_voice()

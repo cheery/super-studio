@@ -50,6 +50,47 @@ def _pick_device(requested: str) -> str:
     return "cpu"
 
 
+def calibrate_svs_v3_controls(
+    ph_ids: Any,
+    uv_mask: Any,
+    loud_u: Any | None,
+    eff_u: Any | None,
+    br_u: Any | None,
+) -> tuple[Any | None, Any | None, Any | None]:
+    """Map user-space `[0, 1]` perceptual SVS v3 controls onto the model's clean timbre manifold (`BUG-075`).
+
+    Ablation on `finnish_svs_v3.pt` proved:
+      - Passing frame-blind `energy` (`has_energy=1`) fights phoneme micro-dynamics (causing hiss on
+        unvoiced stops `p,t,k,s,h` or silence gating when `< 0.50`), and flipping `has_*` per-frame
+        causes choppy consonant edges.
+      - Leaving neural `energy=None` lets the model synthesize 100% smooth, razor-sharp Finnish
+        phoneme envelopes while gain-invariant neural `effort ∈ [0.35, 0.92]` and `uv`-masked
+        `breathiness ∈ [0.08, 0.56]` shape authentic whisper -> intimate -> belt vocal timbre, and
+        the returned `loud_gain` (`[0.36, 1.0]` = `-8.9 dB .. 0 dB`) drives click-free post-vocoder
+        dynamic swell!
+    """
+    import numpy as np
+
+    _ = ph_ids
+    uv = np.asarray(uv_mask, dtype=np.float32)
+    loud_gain = (
+        (10.0 ** ((-8.5 * (1.0 - np.clip(np.asarray(loud_u, dtype=np.float32), 0.0, 1.0))) / 20.0)).astype(np.float32)
+        if loud_u is not None
+        else None
+    )
+    eff_np = (
+        (0.35 + 0.57 * np.clip(np.asarray(eff_u, dtype=np.float32), 0.0, 1.0)).astype(np.float32)
+        if eff_u is not None
+        else None
+    )
+    br_np = (
+        (0.08 + 0.48 * np.clip(np.asarray(br_u, dtype=np.float32), 0.0, 1.0)).astype(np.float32) * uv
+        if br_u is not None
+        else None
+    )
+    return loud_gain, eff_np, br_np
+
+
 class _WarmSVSWorker:
     """Maintains warm ~78.9M `FinnishSVSModel` + frozen `BigVGAN-v2` across render requests."""
 
@@ -384,6 +425,109 @@ class _WarmSVSWorker:
                 with torch.inference_mode():
                     ref_mel_t = extract_bigvgan_mel(ref_t, mel_basis=self.mel_basis, hann_window=self.hann_win)
 
+            # Optional SVS v3 Continuous Emotional Timbre Controls (`SPEC-070` / `WRK-013`, `BUG-075`):
+            # Map user-space `[0, 1]` perceptual controls & zero-mean `GestureController` contours
+            # onto the model's active-singing manifold (`loudness ∈ [0.62, 0.96]` on phonemes, `0.15` on SIL)
+            # so soft/whisper singing stays 100% continuous without dipping into the `< 0.50` silence gate.
+            T_mel = int(plan.n_frames)
+            mel_sr_hz = float(SVS_SAMPLE_RATE) / float(512)
+            active_ph = (plan.ph_ids > 0).astype(np.float32)
+            voiced_f = (uv > 0.5)
+            loud_u: np.ndarray | None = None
+            eff_u: np.ndarray | None = None
+            br_u: np.ndarray | None = None
+
+            g_loud_delta: np.ndarray | None = None
+            g_eff_delta: np.ndarray | None = None
+            g_br_delta: np.ndarray | None = None
+            if bool(job.get("vocal_gesture", False)) and notes:
+                try:
+                    from engine.gesture_engine import GestureController
+                    from engine.gesture_schema import ScoreNote
+
+                    s_notes = [
+                        ScoreNote(
+                            start_sec=float(n.get("start_sec", 0.0)),
+                            end_sec=float(n.get("end_sec", 0.25)),
+                            pitch=int(n.get("pitch", 60)),
+                            velocity=float(n.get("velocity", 0.8)),
+                        )
+                        for n in notes
+                    ]
+                    gc_ctl = GestureController(device=str(self.device))
+                    g_stream = gc_ctl.generate(
+                        s_notes,
+                        duration_sec=duration_sec,
+                        style="vocal",
+                        intensity=float(job.get("vocal_effort", 0.65) if job.get("vocal_effort") is not None else 0.65),
+                        expression_strength=float(job.get("expression_strength", 0.8)),
+                        seed=seed,
+                    )
+                    src_x = np.linspace(0.0, 1.0, max(1, g_stream.curves.shape[0]), dtype=np.float64)
+                    dst_x = np.linspace(0.0, 1.0, T_mel, dtype=np.float64)
+
+                    def _zero_mean_contour(col: np.ndarray, span: float) -> np.ndarray:
+                        arr = np.interp(dst_x, src_x, col).astype(np.float32)
+                        ref = arr[voiced_f] if voiced_f.any() else arr
+                        mu = float(np.mean(ref)) if ref.size else 0.5
+                        sd = float(np.std(ref)) if ref.size else 1.0
+                        if sd < 1e-4:
+                            return np.zeros((T_mel,), dtype=np.float32)
+                        return np.clip((arr - mu) / (2.0 * sd), -1.0, 1.0).astype(np.float32) * float(span)
+
+                    g_loud_delta = _zero_mean_contour(g_stream.curves[:, 1], 0.14)
+                    g_eff_delta = _zero_mean_contour(g_stream.curves[:, 2], 0.16)
+                    g_br_delta = _zero_mean_contour(g_stream.curves[:, 3], 0.14)
+                    loud_u = np.clip(0.55 + g_loud_delta, 0.0, 1.0).astype(np.float32)
+                    eff_u = np.clip(0.50 + g_eff_delta, 0.0, 1.0).astype(np.float32)
+                    br_u = np.clip(0.30 + g_br_delta, 0.0, 1.0).astype(np.float32)
+                except Exception:
+                    pass
+
+            for key_j, name_c in (("vocal_loudness", "loud"), ("vocal_effort", "eff"), ("vocal_breathiness", "br")):
+                raw_v = job.get(key_j)
+                if raw_v is None:
+                    continue
+                fv = max(0.0, min(1.0, float(raw_v)))
+                if name_c == "loud":
+                    base = np.full((T_mel,), fv, dtype=np.float32)
+                    loud_u = np.clip(base + g_loud_delta, 0.0, 1.0).astype(np.float32) if g_loud_delta is not None else base
+                elif name_c == "eff":
+                    base = np.full((T_mel,), fv, dtype=np.float32)
+                    eff_u = np.clip(base + g_eff_delta, 0.0, 1.0).astype(np.float32) if g_eff_delta is not None else base
+                else:
+                    base = np.full((T_mel,), fv, dtype=np.float32)
+                    br_u = np.clip(base + g_br_delta, 0.0, 1.0).astype(np.float32) if g_br_delta is not None else base
+
+            v_curves = job.get("vocal_curves")
+            if isinstance(v_curves, dict) and v_curves:
+                from engine.mixer_dsp import evaluate_automation_samples
+
+                for c_key, target_arr_name in (("loudness", "loud"), ("effort", "eff"), ("brightness", "eff"), ("breathiness", "br")):
+                    segs = v_curves.get(c_key)
+                    if not segs:
+                        continue
+                    ev_arr = evaluate_automation_samples(
+                        segs,
+                        num_samples=T_mel,
+                        sample_rate=max(1, int(round(mel_sr_hz))),
+                        bpm=bpm,
+                        lead_in_sec=0.0,
+                        default_value=0.5,
+                    )
+                    clamped = np.clip(ev_arr, 0.0, 1.0).astype(np.float32)
+                    if target_arr_name == "loud":
+                        loud_u = clamped
+                    elif target_arr_name == "eff":
+                        eff_u = clamped
+                    else:
+                        br_u = clamped
+
+            loud_gain_np, eff_np, br_np = calibrate_svs_v3_controls(plan.ph_ids, uv, loud_u, eff_u, br_u)
+
+            eff_t = torch.from_numpy(eff_np).unsqueeze(0).to(self.device) if eff_np is not None else None
+            br_t = torch.from_numpy(br_np).unsqueeze(0).to(self.device) if br_np is not None else None
+
             amp_dtype = torch.bfloat16 if self.device in ("cuda", "xpu") else torch.float32
             use_amp = self.device in ("cuda", "xpu")
             ctx = (
@@ -400,6 +544,8 @@ class _WarmSVSWorker:
                         log2_f0_norm=log2_f0_t,
                         uv_mask=uv_t,
                         energy=None,
+                        effort=eff_t,
+                        breathiness=br_t,
                         mode_id=torch.tensor([mode_val], device=self.device, dtype=torch.long),
                         ref_mel=ref_mel_t,
                         steps=steps,
@@ -410,6 +556,10 @@ class _WarmSVSWorker:
                 wav_44k = self.vocoder(mel_pred.transpose(1, 2).float()).squeeze(0).squeeze(0).float()
 
             wav_np = wav_44k.detach().cpu().numpy().astype(np.float32)
+            if loud_gain_np is not None and len(wav_np) > 0:
+                gx = np.linspace(0.0, 1.0, len(loud_gain_np), dtype=np.float64)
+                wx = np.linspace(0.0, 1.0, len(wav_np), dtype=np.float64)
+                wav_np = (wav_np * np.interp(wx, gx, loud_gain_np).astype(np.float32)).astype(np.float32)
             pk = float(np.max(np.abs(wav_np))) + 1e-9
             if pk > 0.95:
                 wav_np = wav_np * (0.92 / pk)

@@ -857,6 +857,27 @@ class CmdPhraseVoiceScoreMixin:
                     raise ValueError(f"`choir_spread` must be in 0.0..1.0, got {sp_f}")
                 if int(dp.get("choir_voices", 1) or 1) > 1 or "choir_voices" not in kw:
                     dp["choir_spread"] = round(sp_f, 3)
+            for _vk in ("vocal_loudness", "vocal_effort", "vocal_breathiness"):
+                if _vk in kw:
+                    raw_s = str(kw[_vk]).strip().lower()
+                    if raw_s in ("off", "none", "clear", "default", ""):
+                        dp.pop(_vk, None)
+                    else:
+                        try:
+                            fv = float(raw_s)
+                        except ValueError as exc:
+                            raise ValueError(f"`{_vk}` must be in 0..1 or `off`, got {kw[_vk]!r}") from exc
+                        if not math.isfinite(fv) or not (0.0 <= fv <= 1.0):
+                            raise ValueError(f"`{_vk}` must be in 0.0..1.0, got {fv}")
+                        dp[_vk] = round(fv, 3)
+            if "vocal_gesture" in kw:
+                vg_s = str(kw["vocal_gesture"]).strip().lower()
+                if vg_s in ("1", "true", "yes", "on"):
+                    dp["vocal_gesture"] = True
+                elif vg_s in ("0", "false", "no", "off", "clear"):
+                    dp.pop("vocal_gesture", None)
+                else:
+                    raise ValueError(f"`vocal_gesture` must be true|false, got {kw['vocal_gesture']!r}")
             if kw.get("reset_knobs", "").strip().lower() in ("1", "true", "yes"):
                 dp.pop("knobs", None)
             if "preset" in kw and str(kw["preset"]).strip():
@@ -926,6 +947,10 @@ class CmdPhraseVoiceScoreMixin:
                 "choir_voices": (dp.get("choir_voices", 1) if "choir_voices" in kw else None),
                 "choir_section": (dp.get("choir_section") if "choir_section" in kw else None),
                 "choir_spread": (dp.get("choir_spread") if "choir_spread" in kw else None),
+                "vocal_loudness": (dp.get("vocal_loudness", "off") if "vocal_loudness" in kw else None),
+                "vocal_effort": (dp.get("vocal_effort", "off") if "vocal_effort" in kw else None),
+                "vocal_breathiness": (dp.get("vocal_breathiness", "off") if "vocal_breathiness" in kw else None),
+                "vocal_gesture": (str(bool(dp.get("vocal_gesture", False))).lower() if "vocal_gesture" in kw else None),
                 "ref": kw.get("ref"),
             }
             for kid, kval in knob_updates.items():

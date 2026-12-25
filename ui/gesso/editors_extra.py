@@ -198,7 +198,11 @@ class GessoExtraEditorsMixin:
         else:
             sc.text(lx + 14, ly + 86, "Model", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
             if eng == "finnish_svs":
-                model_opts = [("finnish_svs_v2", "finnish_svs_v2 (Human Singing)"), ("finnish_svs_v1", "finnish_svs_v1")]
+                model_opts = [
+                    ("finnish_svs_v3", "finnish_svs_v3 (Emotional Timbre)"),
+                    ("finnish_svs_v2", "finnish_svs_v2 (Human Singing)"),
+                    ("finnish_svs_v1", "finnish_svs_v1"),
+                ]
             elif eng == "sampler":
                 model_opts = [("sampler_v1", "sampler_v1 (Transient Slicer)")]
             elif eng == "guide_synth":
@@ -489,8 +493,10 @@ class GessoExtraEditorsMixin:
             cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id
             sc.text(rx + 14, ly + 12, "Timbre / Performance Caption", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
             is_svs = eng == "finnish_svs"
+            timbre_card_h = 114.0 if is_svs else 0.0
             choir_card_h = 148.0 if is_svs else 0.0
-            cap_region_h = (lh - choir_card_h - 14.0) if is_svs else lh
+            svs_stack_h = (timbre_card_h + choir_card_h + 22.0) if is_svs else 0.0
+            cap_region_h = (lh - svs_stack_h) if is_svs else lh
             # BUG-022 fix: cover BOTH header AND caption TextArea so right-click works anywhere inside the box!
             sc.hit_region(f"node:{cap_target}", rx, ly, rw, cap_region_h, capture_drag=False)
             sc.text(
@@ -508,6 +514,48 @@ class GessoExtraEditorsMixin:
                 rect=cap_r,
             )
             if is_svs:
+                # SVS v3 Continuous Emotional Timbre Control Card (`SPEC-070` / `WRK-013`)
+                ty_v3 = ly + lh - choir_card_h - timbre_card_h - 18.0
+                v_loud = dp.get("vocal_loudness")
+                v_eff = dp.get("vocal_effort")
+                v_br = dp.get("vocal_breathiness")
+                v_gest = bool(dp.get("vocal_gesture", False))
+                has_v3 = (v_loud is not None) or (v_eff is not None) or (v_br is not None) or v_gest
+                sc.rounded_rect(
+                    rx + 12.0, ty_v3, rw - 24.0, timbre_card_h, corner_radius=7,
+                    fill=C.from_hex(0x0B1220),
+                    border_width=1.2,
+                    border_color=C.from_hex(0xA855F7 if has_v3 else 0x334155),
+                )
+                sc.text(
+                    rx + 22.0, ty_v3 + 9.0,
+                    "✦ Vocal Expression · SVS v3",
+                    font_size=10.8, bold=True, color=C.from_hex(0xC084FC if has_v3 else 0xE2E8F0),
+                )
+                nb.button(
+                    "btn_svs_v3_gesture",
+                    "✦ Gesture" if v_gest else "○ Gesture",
+                    accent=C.from_hex(0x7C3AED if v_gest else 0x334155),
+                    rect=(rx + rw - 156.0, ty_v3 + 5.0, 76.0, 22.0),
+                )
+                nb.button(
+                    "btn_svs_v3_reset",
+                    "Reset",
+                    accent=C.from_hex(0x475569),
+                    rect=(rx + rw - 74.0, ty_v3 + 5.0, 52.0, 22.0),
+                )
+                sl3_w = max(84.0, (rw - 60.0) / 3.0)
+                sl3_y = ty_v3 + 34.0
+                nb.slider("voice_svs_loud_sl", "Loudness", 0.0, 1.0, value=float(v_loud if v_loud is not None else 0.55), rect=(rx + 22.0, sl3_y, sl3_w, 34.0))
+                nb.slider("voice_svs_eff_sl", "Effort/Belt", 0.0, 1.0, value=float(v_eff if v_eff is not None else 0.50), rect=(rx + 30.0 + sl3_w, sl3_y, sl3_w, 34.0))
+                nb.slider("voice_svs_br_sl", "Breathiness", 0.0, 1.0, value=float(v_br if v_br is not None else 0.25), rect=(rx + 38.0 + 2.0 * sl3_w, sl3_y, sl3_w, 34.0))
+                v3_hint = (
+                    f"Active: L={float(v_loud):.2f} E={float(v_eff):.2f} B={float(v_br):.2f}"
+                    if (v_loud is not None and v_eff is not None and v_br is not None)
+                    else ("GestureController v1 vocal curves ON" if v_gest else "Drag sliders or automate vocal.{loudness,effort,breathiness}")
+                )
+                sc.text(rx + 22.0, ty_v3 + 88.0, self._trunc(v3_hint, rw - 44.0, 9.4, mono=True), font_size=9.4, mono=True, color=C.from_hex(0x94A3B8))
+
                 cy_ch = ly + lh - choir_card_h - 10.0
                 cur_cv = max(1, min(6, int(dp.get("choir_voices", 1) or 1)))
                 cur_sec = str(dp.get("choir_section", "mixed") or "mixed").strip().lower()

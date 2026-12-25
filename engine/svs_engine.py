@@ -185,7 +185,15 @@ def resolve_svs_checkpoint(
     search_roots: list[Path] | None = None,
 ) -> tuple[Path, str]:
     """Resolve a model ref or path to `(checkpoint_path, canonical_name)`, raising `FileNotFoundError` if missing."""
-    cleaned = ref.strip() or DEFAULT_SVS_MODEL_REF
+    cleaned = ref.strip()
+    if not cleaned:
+        # Prefer `finnish_svs_v3` automatically when downloaded, falling back seamlessly to `finnish_svs_v2`!
+        roots_pre = search_roots if search_roots is not None else default_svs_search_roots()
+        for r0 in roots_pre:
+            for rel0 in ("finnish_svs_v3.pt", "finnish_svs_v3/model.pt", "finnish_svs_v3/best/model.pt"):
+                if (r0 / rel0).is_file():
+                    return (r0 / rel0).resolve(), "finnish_svs_v3"
+        cleaned = DEFAULT_SVS_MODEL_REF
     explicit = Path(cleaned).expanduser()
     if explicit.is_file():
         return explicit.resolve(), explicit.stem
@@ -320,6 +328,11 @@ class FinnishSVSEngine:
             "portamento_sec": float(p.get("portamento_sec", 0.045)),
             "source_vocal_path": str(Path(str(src_vocal)).expanduser().resolve()) if src_vocal else None,
             "pitch_shift_semitones": float(p.get("pitch_shift_semitones", 0.0)),
+            "vocal_loudness": (float(p["vocal_loudness"]) if p.get("vocal_loudness") is not None else None),
+            "vocal_effort": (float(p["vocal_effort"]) if p.get("vocal_effort") is not None else None),
+            "vocal_breathiness": (float(p["vocal_breathiness"]) if p.get("vocal_breathiness") is not None else None),
+            "vocal_gesture": bool(p.get("vocal_gesture", False)),
+            "vocal_curves": (dict(p["vocal_curves"]) if isinstance(p.get("vocal_curves"), dict) and p.get("vocal_curves") else None),
             "seed": int(request.seed),
             "reference_audio_path": str(request.reference_audio_path) if request.reference_audio_path else None,
             "notes": [

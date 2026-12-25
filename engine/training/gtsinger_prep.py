@@ -37,13 +37,18 @@ BREATH_TOKEN = SP_TOKEN
 SUPPORTED_GTSINGER_LANGS = ("English", "German", "Italian", "Spanish")
 
 
-def classify_gtsinger_clip(rel_path: str, meta: Sequence[Mapping[str, Any]] | None = None) -> tuple[bool, str, str]:
+def classify_gtsinger_clip(
+    rel_path: str,
+    meta: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    allow_pharyngeal: bool = False,
+) -> tuple[bool, str, str]:
     """Return `(accepted, reason_or_lang, singing_method)` for a GTSinger clip path + JSON metadata."""
     norm = rel_path.replace("\\", "/")
     low = norm.lower()
     if "paired_speech" in low:
         return False, "paired_speech", ""
-    if "pharyngeal" in low:
+    if "pharyngeal" in low and not allow_pharyngeal:
         return False, "pharyngeal", ""
 
     lang = ""
