@@ -248,3 +248,41 @@ def test_spec074_track_clip_micro_offset_grid_locked_live_and_offline(tmp_path: 
         tr = app._active_track()
         cl3 = next(c for c in tr.payload["clips"] if c["clip_id"] == cid)
         assert "offset_beats" not in cl3
+
+
+def test_track_new_phrase_at_cursor_inherits_meter_and_lane_voice(tmp_path: Path) -> None:
+    """Verify clicking `+ Phrase` on Track creates a new phrase at `_tr_cursor_beat` on the clicked lane, inherits Track meter & lane voice, and opens Phrase Editor."""
+    with GessoStudioApp(tmp_path / "proj_new_phr_cur", enable_audio=False) as app:
+        tr = app._active_track()
+        assert tr is not None
+        assert app.run_command(f"track.set_meter {tr.id} 11/8").ok
+        assert app.run_command("voice.create name='Djent-Kitara' engine=wasm_synth model_ref=gestate_djent_guitar_v1 node_id=voice_djent_guitar").ok
+        assert app.run_command(f"track.add_lane {tr.id} label='Djent-Kitara' channel=djent_guitar").ok
+        tr = app._active_track()
+        dj_lane = next(ln["lane_id"] for ln in tr.payload["lanes"] if ln.get("default_channel") == "djent_guitar")
+
+        app.run_command(f"view.focus {tr.id}")
+        app.notebook.handle_event({"type": "ready", "viewport": [1440, 840]})
+        # Simulate user clicking empty spot on Djent lane at beat 187.0
+        app._tr_selected_lane_id = dj_lane
+        app._tr_cursor_beat = 187.0
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_new_phrase_at_cur"})
+
+        # New phrase is created in 11/8, opened in Phrase Editor, Djent voice auto-chambered, and placed at beat 187!
+        p_new = app._focal_node()
+        assert p_new is not None and p_new.kind == "phrase"
+        assert p_new.payload.get("time_sig") == "11/8"
+        assert app.selected_voice_id == "voice_djent_guitar"
+        tr_after = app._active_track()
+        cl = next((c for c in tr_after.payload["clips"] if c.get("source_node_id") == p_new.id), None)
+        assert cl is not None
+        assert cl["lane_id"] == dj_lane
+        assert float(cl["start_beat"]) == 187.0
+        assert cl.get("voice_node_id") == "voice_djent_guitar"
+
+        # Empty-space right-click context menu also leads with `+ New Phrase Here (@ Xb)`!
+        app.run_command(f"view.focus {tr_after.id}")
+        app._tr_ctx_click_beat = 198.0
+        app._tr_ctx_click_lane_id = dj_lane
+        items = app._build_context_menu_items(tr_after)
+        assert items and "+ New Phrase Here (@ 198b)" in items[0][0]

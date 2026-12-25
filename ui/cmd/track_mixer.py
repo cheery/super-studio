@@ -573,6 +573,116 @@ class CmdTrackMixerMixin:
             canon = format_command("track.paste_items", tid, items_json=kw["items_json"], offset_beat=offset_b)
             return f"Pasted {len(new_cids)} clip(s) & {len(new_aids)} auto(s)", {"clip_ids": new_cids, "auto_ids": new_aids, **res}, True, canon
 
+        if v == "track.new_phrase":
+            if len(args) < 1:
+                raise ValueError("Usage: track.new_phrase <track_id> [lane=<lid>] [beat=<f>] [bars=4] [voice=<vid>] [name=<str>] [open=true]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ImmutableNodeError(f"Derived track `{tid}` is immutable; Thaw a copy first")
+            tp = tr.payload_copy()
+            lanes = list(tp.get("lanes") or [])
+            default_lane = str(lanes[0]["lane_id"]) if lanes else "lane_1"
+            lid = str(kw.get("lane") or default_lane).strip() or default_lane
+            lane_obj = next((ln for ln in lanes if str(ln.get("lane_id")) == lid), None)
+            if lane_obj is None and lanes:
+                lane_obj = lanes[0]
+                lid = str(lane_obj["lane_id"])
+            ch = str(kw.get("channel") or (lane_obj.get("default_channel") if lane_obj else "") or "piano").strip() or "piano"
+            lane_lbl = str((lane_obj.get("label") if lane_obj else "") or ch).strip()
+            tr_ts = str(tp.get("time_sig") or "4/4")
+            bpb = max(0.25, beats_per_bar(tr_ts))
+            beat_val = max(0.0, round(float(kw.get("beat", "0")), 4))
+            bars_val = max(1.0, float(kw.get("bars", "4")))
+            open_ed = _as_bool(kw.get("open"), True)
+
+            # Infer best matching Voice for this lane: explicit > existing clips on lane > channel/label match > first voice
+            vid = str(kw.get("voice") or "").strip()
+            if vid and vid in g and g.get(vid).kind != "voice":
+                vid = ""
+            if not vid:
+                for cl in reversed(list(tp.get("clips") or [])):
+                    if str(cl.get("lane_id") or "") != lid:
+                        continue
+                    cv = str(cl.get("voice_node_id") or "")
+                    if cv and cv in g and g.get(cv).kind == "voice":
+                        vid = cv
+                        break
+                    sid = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+                    if sid in g and g.get(sid).kind == "realization" and hasattr(g.get(sid).origin, "inputs"):
+                        inp_v = (g.get(sid).origin.inputs or {}).get("voice")
+                        v_cand = str(inp_v[0] if isinstance(inp_v, tuple) and inp_v else (inp_v or ""))
+                        if v_cand and v_cand in g and g.get(v_cand).kind == "voice":
+                            vid = v_cand
+                            break
+            if not vid:
+                voices = list(g.nodes(kind="voice"))
+                ch_low = ch.lower().replace("_", " ")
+                lbl_low = lane_lbl.lower()
+                for vn in voices:
+                    vn_id = vn.id.lower()
+                    vn_name = vn.name.lower()
+                    if vn_id == f"voice_{ch.lower()}" or ch.lower() in vn_id or (ch_low and ch_low in vn_name) or (lbl_low and (lbl_low in vn_name or vn_name in lbl_low)):
+                        vid = vn.id
+                        break
+                if not vid and voices:
+                    vid = voices[0].id
+
+            at_bar = max(1, int(beat_val // bpb) + 1)
+            base_name = str(kw.get("name") or f"{lane_lbl.split('(')[0].strip() or 'Phrase'} (B{at_bar})").strip()
+            existing_names = {str(n.name) for n in g.nodes(kind="phrase")}
+            phr_name = base_name
+            sfx = 2
+            while phr_name in existing_names:
+                phr_name = f"{base_name} #{sfx}"
+                sfx += 1
+
+            pl_phr: dict[str, Any] = {
+                "name": phr_name,
+                "length_bars": bars_val,
+                "notes": [],
+                "lyrics_text": "",
+                "language": kw.get("language", "fi"),
+            }
+            if tr_ts != "4/4":
+                pl_phr["time_sig"] = tr_ts
+            phr_res = c.create_node({"kind": "phrase", "name": phr_name, "label": phr_name, "payload": pl_phr})
+            pid = str(phr_res["node"]["id"])
+
+            clips = list(tp.get("clips") or [])
+            cid_new = f"clip_{len(clips) + 1}_{pid[-4:]}"
+            while any(str(x.get("clip_id")) == cid_new for x in clips):
+                cid_new += "x"
+            new_cl: dict[str, Any] = {
+                "clip_id": cid_new,
+                "source_node_id": pid,
+                "lane_id": lid,
+                "start_beat": beat_val,
+                "channel": ch,
+                "gain_db": 0,
+                "trim_start_sec": 0,
+                "label": phr_name,
+            }
+            if vid:
+                new_cl["voice_node_id"] = vid
+            clips.append(new_cl)
+            tp["clips"] = clips
+            need_bars = int(math.ceil((beat_val + bars_val * bpb) / bpb))
+            if need_bars > int(round(float(Decimal(str(tp.get("length_bars", "8")))))):
+                tp["length_bars"] = need_bars
+            tr_res = c.update_node(tid, {"payload": tp})
+            data = {"phrase_id": pid, "clip_id": cid_new, "voice_id": vid, "beat": beat_val, "lane_id": lid, **tr_res}
+            if open_ed:
+                self._call_hook("on_variation_ready", data)
+            canon = format_command(
+                "track.new_phrase", tid, lane=lid, beat=beat_val,
+                bars=int(bars_val) if bars_val.is_integer() else bars_val,
+                voice=vid or None, name=phr_name, open=open_ed,
+            )
+            return f"Created & placed `{phr_name}` @ beat {beat_val:g}", data, True, canon
+
         if v == "track.delete_clip":
             if len(args) < 1 or "clip_id" not in kw:
                 raise ValueError("Usage: track.delete_clip <track_id> clip_id=<id>")

@@ -825,14 +825,13 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         der_note = (" · ƒ SCORE (STALE!)" if is_tr_stale else " · ƒ DERIVED (Score)") if is_tr_derived else ""
         hdr_title = self._trunc(
             f"Arrangement · {len(lanes)}L · {len(clips)}c · {length_bars_tr}b · {self._format_track_duration(track)}{mc_note}{der_note}",
-            max(80.0, tw - 616.0), 11.0, bold=True,
+            max(80.0, tw - 694.0), 11.0, bold=True,
         )
         sc.text(tx + 10, ty + 7, hdr_title, font_size=11.0, bold=True, color=C.from_hex(0xEF4444 if (is_tr_derived and is_tr_stale) else (0xFBBF24 if is_tr_derived else 0xE2E8F0)))
 
-        # Track `✂ Cut` tool toggle + Live Mic button + Meter controls (`BUG-085` / `WRK-027`)
+        # Track `+ Phrase` (at cursor/lane) + `✂ Cut` tool toggle + Live Mic button + Meter controls
         mx_ctrl = tx + tw - 468.0
-        cut_on = bool(getattr(self, "_tr_cut_mode", False))
-        nb.button("btn_tr_cut_mode", "✂ Cut" if cut_on else "✂", accent=C.from_hex(0xD97706 if cut_on else 0x334155), rect=(mx_ctrl - 126.0, ty + 3.0, 54.0, 22.0))
+        self._render_track_header_tools(nb, C, mx_ctrl, ty)
         mic_rec_now = self.mic.is_recording
         nb.button("btn_mic_modal", "● Mic" if mic_rec_now else "◉ Mic", accent=C.from_hex(0xDC2626 if mic_rec_now else (0x0F766E if self.mic.is_monitoring else 0x334155)), rect=(mx_ctrl - 68.0, ty + 3.0, 62.0, 22.0))
         if tw >= 720.0:

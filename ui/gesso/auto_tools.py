@@ -690,6 +690,25 @@ class GessoAutomationToolsMixin:
         def _on_tr_offset_reset(ctx: Any) -> None:
             _nudge_selected_clip_offset(None, ctx)
 
+        @nb.on_click("btn_tr_new_phrase_at_cur")
+        def _on_tr_new_phrase_at_cur(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not tr.is_editable:
+                return
+            lanes = list(tr.payload.get("lanes") or [])
+            lid = str(self._tr_selected_lane_id or (lanes[0]["lane_id"] if lanes else "lane_1"))
+            b_ins = self._resolve_track_insert_beat(tr, lid)
+            bpb = max(0.25, beats_per_bar(str(tr.payload.get("time_sig") or "4/4")))
+            bars_n = 4
+            if self._tr_loop_range is not None:
+                lb0, lb1 = sorted(self._tr_loop_range)
+                if lb1 - lb0 >= bpb - 1e-4:
+                    bars_n = max(1, min(32, int(round((lb1 - lb0) / bpb))))
+            self.run_command(
+                format_command("track.new_phrase", tr.id, lane=lid, beat=b_ins, bars=bars_n, open=True),
+                ctx=ctx,
+            )
+
     def _try_track_cut_clip_at(self, ctx: Any, tr: Node, cl: Mapping[str, Any], beat: float, *, fine: bool = False) -> bool:
         """When Track `✂ Cut` tool is active, left-clicking a clip slices it cleanly at the exact snapped beat (`BUG-085`)."""
         if not bool(getattr(self, "_tr_cut_mode", False)) or not tr.is_editable:
@@ -738,7 +757,13 @@ class GessoAutomationToolsMixin:
         lid = str(getattr(self, "_tr_ctx_click_lane_id", "") or self._tr_selected_lane_id or (lanes[0]["lane_id"] if lanes else "lane_1"))
         bpb = max(1.0, beats_per_bar(str(node.payload.get("time_sig") or "4/4")))
         at_bar = max(1, int(b_ins // bpb) + 1)
-        out: list[tuple[str, str, int]] = []
+        out: list[tuple[str, str, int]] = [
+            (
+                f"+ New Phrase Here (@ {b_ins:g}b)",
+                format_command("track.new_phrase", node.id, lane=lid, beat=b_ins, bars=4, open=True),
+                0x10B981,
+            )
+        ]
         v_act = self._active_voice()
         p_act = self._active_phrase()
         r_id = self.selected_realization_id
@@ -817,6 +842,12 @@ class GessoAutomationToolsMixin:
         bx = min(grid_right - bw - 2.0, max(grid_x + 2.0, cx - bw * 0.5))
         sc.rounded_rect(bx, view_top + 2.0, bw, 13.0, corner_radius=3.0, fill=C(217, 119, 6, 230))
         sc.text(bx + 4.0, view_top + 3.0, lbl, font_size=8.5, mono=True, bold=True, color=C.from_hex(0xFFFBEB))
+
+    def _render_track_header_tools(self, nb: Any, C: Any, mx_ctrl: float, ty: float) -> None:
+        """Render Track header `+ Phrase` (new phrase at cursor/lane) + `✂ Cut` tool toggle (`BUG-085`)."""
+        nb.button("btn_tr_new_phrase_at_cur", "+ Phrase", accent=C.from_hex(0x059669), rect=(mx_ctrl - 204.0, ty + 3.0, 74.0, 22.0))
+        cut_on = bool(getattr(self, "_tr_cut_mode", False))
+        nb.button("btn_tr_cut_mode", "✂ Cut" if cut_on else "✂", accent=C.from_hex(0xD97706 if cut_on else 0x334155), rect=(mx_ctrl - 126.0, ty + 3.0, 54.0, 22.0))
 
     def _render_track_meter_widget(self, nb: Any, base_ts: str, meter_opts: list[tuple[str, str]], rect: tuple[float, float, float, float]) -> None:
         """Render Track meter dropdown with `Custom…` inline text input fallback for arbitrary `<num>/<den>`."""
