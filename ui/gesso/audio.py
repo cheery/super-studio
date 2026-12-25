@@ -256,10 +256,12 @@ class GessoAudioMixin:
         if eng is None or not raw_notes:
             return None
         notes_list = [dict(nt) for nt in raw_notes]
+        dp, t_sig = self._prepare_wasm_preview_params(voice, knob_curves)
         cache_key = (
             voice.id,
             voice.content_hash,
             cart.wasm_sha256,
+            t_sig,
             json.dumps(notes_list, sort_keys=True),
             round(float(length_bars), 4),
             round(float(bpm), 4),
@@ -270,10 +272,6 @@ class GessoAudioMixin:
         cached = self._wasm_preview_cache.get(cache_key)
         if cached is not None:
             return cached
-        dp = dict(voice.payload.get("default_params") or {})
-        dp["skip_eval"] = True
-        if knob_curves:
-            dp["knob_curves"] = knob_curves
         # BUG-069: Trim trailing silence on sparse slow-BPM WASM previews & zero-pad in NumPy.
         full_bars, eff_bars = float(length_bars), float(length_bars)
         sec_per_beat = 60.0 / max(30.0, float(bpm))
@@ -736,6 +734,8 @@ class GessoAudioMixin:
             return
         from core.step_seq import merge_knob_curves
 
+        self.audio.set_tuning(self._active_tuning_table())
+
         bpm = float(self._get_bpm())
         length_bars = float(phrase.payload.get("length_bars", 4.0))
         bpb = self._phrase_bpb(phrase)
@@ -852,7 +852,7 @@ class GessoAudioMixin:
             )
             dur = max(loop_sec, core_dur)
             pcm = render_notes_to_guide(
-                g_notes, dur, sample_rate=self.audio.sample_rate, sec_per_beat=60.0 / max(30.0, bpm)
+                g_notes, dur, sample_rate=self.audio.sample_rate, sec_per_beat=60.0 / max(30.0, bpm), tuning=self._active_tuning_table()
             )
             if rec_ci_beats > 0 and len(pcm) > phrase_frames:
                 pcm = pcm[:phrase_frames].copy()

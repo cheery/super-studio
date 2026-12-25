@@ -920,6 +920,15 @@ class GessoMixHandlersMixin:
             if first_path.lower().endswith((".mid", ".midi")):
                 self.run_command(format_command("import.midi", first_path), ctx=ctx)
                 return
+            if first_path.lower().endswith(".scl"):
+                focal_t = self._focal_node()
+                tv = focal_t if (focal_t is not None and focal_t.kind == "voice" and focal_t.is_editable) else self._active_voice()
+                tgt = tv.id if (tv is not None and tv.is_editable) else "project"
+                self.run_command(format_command("tuning.load", tgt, path=first_path), ctx=ctx)
+                if self.audio is not None:
+                    self.audio.set_tuning(self._active_tuning_table())
+                self._maybe_prewarm_midi_voice()
+                return
             if first_path.lower().endswith(".sswasmfx.zip"):
                 self._wasm_fx_cart_cache = None
                 self.run_command(format_command("wasm_fx.import", first_path), ctx=ctx)

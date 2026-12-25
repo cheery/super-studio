@@ -249,6 +249,7 @@ def render_notes_to_guide(
     release_ms: float = 10.0,
     base_gain: float = 0.42,
     sec_per_beat: float = 0.5,
+    tuning: Any | None = None,
 ) -> np.ndarray:
     """Render GuideNotes into a deterministic, neutral, reverb-free 48 kHz stereo float32 guide signal.
 
@@ -275,7 +276,7 @@ def render_notes_to_guide(
         if seg_len <= 1:
             continue
 
-        f0 = midi_pitch_to_hz(note.pitch)
+        f0 = float(tuning.midi_to_hz(note.pitch)) if (tuning is not None and not getattr(tuning, "is_12tet", True)) else midi_pitch_to_hz(note.pitch)
         if f0 >= nyquist:
             continue
 
@@ -298,7 +299,7 @@ def render_notes_to_guide(
                 a_ctrl[ci] = a_m
             p_samp = np.interp(t, t_ctrl, p_ctrl)
             shell_amp = np.interp(t, t_ctrl, a_ctrl)
-            f_inst = 440.0 * np.power(2.0, (float(note.pitch) + p_samp - 69.0) / 12.0)
+            f_inst = f0 * np.power(2.0, p_samp / 12.0)
             f_inst = np.clip(f_inst, 20.0, nyquist * 0.95)
             phase = (2.0 * math.pi / float(sample_rate)) * np.cumsum(f_inst)
             for mult, weight in _HARMONICS:

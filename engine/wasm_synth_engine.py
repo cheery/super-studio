@@ -27,6 +27,7 @@ from core.shells import (
     find_note_shell,
     slide_pitch_offset_st,
 )
+from core.tuning import tuning_from_spec
 from .eval import measure_chroma_fidelity, measure_pitch_fidelity
 from .gesture_engine import GestureController, _deterministic_physics_fallback
 from .gesture_schema import (
@@ -463,6 +464,59 @@ class WasmSynthEngine:
         missing_optional: list[str] = []
         gesture_model = "none"
         gesture_style = str(p.get("gesture_style") or cart.default_gesture_style)
+        tuning_obj = None
+        if not cart.drum_map and p.get("tuning"):
+            try:
+                tuning_obj = tuning_from_spec(p.get("tuning"))
+            except Exception:
+                tuning_obj = None
+
+        def _resample_catmull_rom_ratio(stereo: np.ndarray, ratio: float, target_frames: int) -> np.ndarray:
+            n_in = stereo.shape[0]
+            if n_in < 4 or target_frames <= 0 or abs(ratio - 1.0) < 1e-6:
+                if stereo.shape[0] >= target_frames:
+                    return np.ascontiguousarray(stereo[:target_frames], dtype=np.float32)
+                pad = np.zeros((target_frames, 2), dtype=np.float32)
+                pad[: stereo.shape[0]] = stereo
+                return pad
+            pos = np.arange(target_frames, dtype=np.float64) * float(ratio)
+            valid = pos < float(n_in - 1)
+            pos_c = np.clip(pos, 0.0, float(n_in - 1))
+            i1 = np.floor(pos_c).astype(np.int64)
+            t_f = (pos_c - i1).astype(np.float32).reshape(-1, 1)
+            i0 = np.maximum(0, i1 - 1)
+            i2 = np.minimum(n_in - 1, i1 + 1)
+            i3 = np.minimum(n_in - 1, i1 + 2)
+            p0, p1, p2, p3 = stereo[i0], stereo[i1], stereo[i2], stereo[i3]
+            t2 = t_f * t_f
+            t3 = t2 * t_f
+            out = 0.5 * (
+                (2.0 * p1)
+                + (-p0 + p2) * t_f
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+            )
+            if not np.all(valid):
+                out[~valid] = 0.0
+            return np.ascontiguousarray(out, dtype=np.float32)
+
+        def _exec_worker_job(job_dict: dict[str, Any], out_pcm_p: Path, out_wav_p: Path, tmp_d: Path) -> tuple[np.ndarray, int, dict[str, Any]]:
+            if self._executor is not None:
+                with _WASM_RENDER_LOCK:
+                    wres = self._executor(job_dict)
+            elif self._persistent:
+                wres = self._run_persistent_job(job_dict)
+            else:
+                wres = self._run_single_shot_job(job_dict, tmp_d)
+            if use_raw_pcm and out_pcm_p.is_file():
+                rf32 = np.fromfile(out_pcm_p, dtype=np.float32)
+                nf = len(rf32) // 2
+                arr = rf32[: nf * 2].reshape(nf, 2).copy()
+                nsr = int(cart.sample_rate)
+            else:
+                arr, nsr = read_audio_file(out_wav_p)
+                arr = ensure_stereo_f32(arr)
+            return arr, nsr, wres
 
         ipc_root = "/dev/shm" if (self._executor is None and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)) else None
         use_raw_pcm = self._executor is None
@@ -471,7 +525,7 @@ class WasmSynthEngine:
             out_wav = tmp_dir / "render.wav"
             out_pcm = tmp_dir / "render.f32"
 
-            job: dict[str, Any] = {
+            base_job: dict[str, Any] = {
                 "wasm_path": str(cart.wasm_path),
                 "output_path": str(out_wav),
                 "sample_rate": int(cart.sample_rate),
@@ -484,68 +538,112 @@ class WasmSynthEngine:
                 "mode": cart.polyphony_mode,
             }
             if use_raw_pcm:
-                job["output_pcm_path"] = str(out_pcm)
+                base_job["output_pcm_path"] = str(out_pcm)
 
-            if cart.polyphony_mode == "voice_bank":
-                init_slots, slot_changes = schedule_voice_bank_events(
-                    cart,
-                    score_notes,
-                    knobs=knob_overrides,
-                    knob_curves=knob_block_curves or None,
-                    block_frames=block_frames,
-                )
-                job["init_slots"] = init_slots
-                job["slot_changes"] = slot_changes
-            else:
-                intensity = float(p.get("intensity", 0.72))
-                expr_str = float(p.get("expression_strength", 1.0))
-                use_phys = bool(p.get("use_physics_fallback", False) or p.get("skip_eval", False))
-                device = str(p.get("device", "auto"))
-                stream = self._generate_gesture_stream(
-                    score_notes,
-                    duration_sec=total_dur,
-                    style=gesture_style,
-                    intensity=intensity,
-                    expression_strength=expr_str,
-                    seed=int(request.seed),
-                    use_physics_fallback=use_phys,
-                    device=device,
-                )
-                stream = apply_shells_to_gesture_stream(stream, shell_notes if use_tm else guide_notes, bpm=float(request.bpm))
-                gesture_model = stream.source_model
-                extra_ch = p.get("extra_gesture_channels") if isinstance(p.get("extra_gesture_channels"), Mapping) else None
-                slot_frames, missing_optional = bind_gesture_slots(
-                    cart,
-                    stream,
-                    knobs=knob_overrides,
-                    knob_curves=knob_block_curves or None,
-                    bpm=float(request.bpm),
-                    duration_sec=total_dur,
-                    block_frames=block_frames,
-                    extra_channels=extra_ch,
-                )
-                slots_bin = tmp_dir / "slots.f64"
-                np.ascontiguousarray(slot_frames, dtype="<f8").tofile(slots_bin)
-                job["slot_frames_path"] = str(slots_bin)
+            if cart.polyphony_mode == "voice_bank" and tuning_obj is not None and not tuning_obj.is_12tet and score_notes:
+                buckets: dict[int, tuple[float, list[ScoreNote]]] = {}
+                for nt in score_notes:
+                    near_m, ratio, res_c = tuning_obj.nearest_12tet_and_ratio(int(nt.pitch))
+                    bkey = 0 if abs(res_c) < 0.25 else int(round(res_c * 10.0))
+                    eff_ratio = 1.0 if bkey == 0 else float(ratio)
+                    scaled_nt = ScoreNote(
+                        start_sec=float(nt.start_sec) * eff_ratio,
+                        end_sec=float(nt.end_sec) * eff_ratio,
+                        pitch=int(near_m),
+                        velocity=float(nt.velocity),
+                    )
+                    if bkey not in buckets:
+                        buckets[bkey] = (eff_ratio, [scaled_nt])
+                    else:
+                        buckets[bkey][1].append(scaled_nt)
 
-            if self._executor is not None:
-                with _WASM_RENDER_LOCK:
-                    worker_res = self._executor(job)
-            elif self._persistent:
-                worker_res = self._run_persistent_job(job)
-            else:
-                worker_res = self._run_single_shot_job(job, tmp_dir)
-
-            if use_raw_pcm and out_pcm.is_file():
-                raw_f32 = np.fromfile(out_pcm, dtype=np.float32)
-                n_fr = len(raw_f32) // 2
-                audio = raw_f32[: n_fr * 2].reshape(n_fr, 2).copy()
+                mix_acc = np.zeros((total_frames, 2), dtype=np.float32)
+                worker_res: dict[str, Any] = {"wasm_nonfinite_samples": 0}
                 native_sr = int(cart.sample_rate)
+                for b_idx_k, (_bk, (eff_ratio, b_notes)) in enumerate(buckets.items()):
+                    b_frames = max(block_frames, int(math.ceil(total_frames * eff_ratio)))
+                    b_blocks = max(1, int(math.ceil(b_frames / float(block_frames))))
+                    b_kcurves: dict[str, np.ndarray] | None = None
+                    if knob_block_curves:
+                        b_kcurves = {}
+                        for kid, karr in knob_block_curves.items():
+                            if len(karr) == b_blocks:
+                                b_kcurves[kid] = karr
+                            else:
+                                sx = np.linspace(0.0, 1.0, len(karr), dtype=np.float64)
+                                b_kcurves[kid] = np.interp(np.linspace(0.0, 1.0, b_blocks, dtype=np.float64), sx, karr)
+                    init_slots, slot_changes = schedule_voice_bank_events(
+                        cart,
+                        b_notes,
+                        knobs=knob_overrides,
+                        knob_curves=b_kcurves,
+                        block_frames=block_frames,
+                    )
+                    b_wav = tmp_dir / f"render_b{b_idx_k}.wav"
+                    b_pcm = tmp_dir / f"render_b{b_idx_k}.f32"
+                    b_job = dict(base_job)
+                    b_job["output_path"] = str(b_wav)
+                    if use_raw_pcm:
+                        b_job["output_pcm_path"] = str(b_pcm)
+                    b_job["total_frames"] = b_frames
+                    b_job["init_slots"] = init_slots
+                    b_job["slot_changes"] = slot_changes
+                    b_arr, b_sr, b_wres = _exec_worker_job(b_job, b_pcm, b_wav, tmp_dir)
+                    native_sr = b_sr
+                    worker_res["wasm_nonfinite_samples"] += int(b_wres.get("wasm_nonfinite_samples", 0))
+                    aligned = _resample_catmull_rom_ratio(b_arr, eff_ratio, total_frames)
+                    mix_acc += aligned
+                audio = mix_acc
+                if native_sr != int(request.sample_rate):
+                    audio = resample_linear(audio, native_sr, int(request.sample_rate))
             else:
-                audio, native_sr = read_audio_file(out_wav)
-                audio = ensure_stereo_f32(audio)
-            if native_sr != int(request.sample_rate):
-                audio = resample_linear(audio, native_sr, int(request.sample_rate))
+                job = dict(base_job)
+                if cart.polyphony_mode == "voice_bank":
+                    init_slots, slot_changes = schedule_voice_bank_events(
+                        cart,
+                        score_notes,
+                        knobs=knob_overrides,
+                        knob_curves=knob_block_curves or None,
+                        block_frames=block_frames,
+                    )
+                    job["init_slots"] = init_slots
+                    job["slot_changes"] = slot_changes
+                else:
+                    intensity = float(p.get("intensity", 0.72))
+                    expr_str = float(p.get("expression_strength", 1.0))
+                    use_phys = bool(p.get("use_physics_fallback", False) or p.get("skip_eval", False))
+                    device = str(p.get("device", "auto"))
+                    stream = self._generate_gesture_stream(
+                        score_notes,
+                        duration_sec=total_dur,
+                        style=gesture_style,
+                        intensity=intensity,
+                        expression_strength=expr_str,
+                        seed=int(request.seed),
+                        use_physics_fallback=use_phys,
+                        device=device,
+                    )
+                    stream = apply_shells_to_gesture_stream(stream, shell_notes if use_tm else guide_notes, bpm=float(request.bpm))
+                    gesture_model = stream.source_model
+                    extra_ch = p.get("extra_gesture_channels") if isinstance(p.get("extra_gesture_channels"), Mapping) else None
+                    slot_frames, missing_optional = bind_gesture_slots(
+                        cart,
+                        stream,
+                        knobs=knob_overrides,
+                        knob_curves=knob_block_curves or None,
+                        bpm=float(request.bpm),
+                        duration_sec=total_dur,
+                        block_frames=block_frames,
+                        extra_channels=extra_ch,
+                        tuning=tuning_obj,
+                    )
+                    slots_bin = tmp_dir / "slots.f64"
+                    np.ascontiguousarray(slot_frames, dtype="<f8").tofile(slots_bin)
+                    job["slot_frames_path"] = str(slots_bin)
+
+                audio, native_sr, worker_res = _exec_worker_job(job, out_pcm, out_wav, tmp_dir)
+                if native_sr != int(request.sample_rate):
+                    audio = resample_linear(audio, native_sr, int(request.sample_rate))
 
         nonfinite = int(worker_res.get("wasm_nonfinite_samples", 0))
         if nonfinite > 0:

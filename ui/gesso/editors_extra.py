@@ -1,10 +1,49 @@
 """Kind editors for Voice, Realization (Take), Value (Decimal/Text/FX), and Curve Automation nodes."""
 from __future__ import annotations
 
+from core.tuning import (
+    TUNING_PRESET_CHOICES,
+    TuningTable,
+    midi_to_note_name,
+    resolve_effective_tuning_spec,
+    tuning_from_spec,
+)
 from .shared import *  # noqa: F401,F403
 
 
 class GessoExtraEditorsMixin:
+    def _active_tuning_table(self, voice: Node | None = None) -> TuningTable | None:
+        v = voice if voice is not None else self._active_voice()
+        spec, _ = resolve_effective_tuning_spec(self.controller.graph, v.payload if v is not None else None)
+        return tuning_from_spec(spec) if spec else None
+
+    def _effective_voice_payload_with_tuning(self, voice: Node | None) -> dict[str, Any] | None:
+        if voice is None:
+            return None
+        vp = dict(voice.payload)
+        spec, _ = resolve_effective_tuning_spec(self.controller.graph, vp)
+        if spec is not None:
+            dp = dict(vp.get("default_params") or {})
+            dp["tuning"] = spec
+            vp["default_params"] = dp
+        return vp
+
+    def _prepare_wasm_preview_params(
+        self, voice: Node, knob_curves: Mapping[str, Any] | None
+    ) -> tuple[dict[str, Any], str]:
+        dp = dict(voice.payload.get("default_params") or {})
+        dp["skip_eval"] = True
+        if knob_curves:
+            dp["knob_curves"] = knob_curves
+        spec, _ = resolve_effective_tuning_spec(self.controller.graph, voice.payload)
+        t_sig = "12tet"
+        if spec is not None:
+            dp["tuning"] = spec
+            tbl = tuning_from_spec(spec)
+            if tbl is not None:
+                t_sig = tbl.signature()
+        return dp, t_sig
+
     def _render_voice_editor(self, ctx: Any, vw: float, vh: float, voice: Node) -> None:
         """Kind Editor for `voice` nodes (`SPEC-016` §2): Engine, Model, Caption, Timbre Ref (`file_drop`), & Test Render."""
         nb = self.notebook
@@ -286,6 +325,48 @@ class GessoExtraEditorsMixin:
             )
         ep_r = (lx + lw - 110.0, tp_y + 32.0, 86.0, 28.0)
         nb.button("btn_voice_edit_phrase", "♪ Phrase", accent=C.from_hex(0x475569), rect=ep_r)
+
+        # Microtonal Tuning Card (`.scl` Scala & Just Intonation, `SPEC-069` / `WRK-074`)
+        tun_y = tp_y + 84.0
+        if tun_y + 78.0 <= ly + lh - 8.0:
+            eff_spec, proj_tun_nid = resolve_effective_tuning_spec(self.controller.graph, voice.payload)
+            eff_tbl = tuning_from_spec(eff_spec) if eff_spec else None
+            is_micro = eff_tbl is not None and not eff_tbl.is_12tet
+            sc.rounded_rect(
+                lx + 14, tun_y, lw - 28, 76.0, corner_radius=7,
+                fill=C.from_hex(0x0B1220),
+                border_width=1.2,
+                border_color=C.from_hex(0xF59E0B if is_micro else 0x1E293B),
+            )
+            hdr_lbl = "Microtonal Tuning (Scala .scl)" + (" · Project" if proj_tun_nid else "")
+            sc.text(lx + 24, tun_y + 9, hdr_lbl, font_size=10.8, bold=True, color=C.from_hex(0xF59E0B if is_micro else 0x94A3B8))
+            sum_lbl = eff_tbl.summary_label() if eff_tbl is not None else "12-TET · A4=440 Hz (Drop .scl)"
+            sc.text(
+                lx + 216, tun_y + 10,
+                self._trunc(sum_lbl, max(80.0, lw - 240.0), 9.6, mono=True),
+                font_size=9.6, mono=True, color=C.from_hex(0xFDE68A if is_micro else 0x64748B),
+            )
+            cur_preset = eff_tbl.preset if eff_tbl is not None else "12tet"
+            t_opts = list(TUNING_PRESET_CHOICES)
+            if cur_preset == "custom" and eff_tbl is not None:
+                t_opts.append(("custom", f"★ {eff_tbl.name[:22]}"))
+            cur_root_m = eff_tbl.root_midi if eff_tbl is not None else 60
+            cur_a4 = eff_tbl.a4_hz if eff_tbl is not None else 440.0
+            root_opts = [(str(60 + pc), midi_to_note_name(60 + pc)) for pc in range(12)]
+            if not any(int(k) == cur_root_m for k, _ in root_opts):
+                root_opts.insert(0, (str(cur_root_m), midi_to_note_name(cur_root_m)))
+            row_y = tun_y + 36.0
+            clr_w = 54.0 if (is_micro and proj_tun_nid is None) else 0.0
+            a4_w = 68.0
+            rt_w = 62.0
+            pre_w = max(130.0, lw - 48.0 - rt_w - a4_w - clr_w - (18.0 if clr_w else 12.0))
+            nb.dropdown("voice_tuning_preset_sel", "", t_opts, value=cur_preset, rect=(lx + 24.0, row_y, pre_w, 26.0))
+            rx_r = lx + 24.0 + pre_w + 6.0
+            nb.dropdown("voice_tuning_root_sel", "", root_opts, value=str(cur_root_m), rect=(rx_r, row_y, rt_w, 26.0))
+            ax_r = rx_r + rt_w + 6.0
+            nb.button("btn_voice_tuning_a4", f"A4 {cur_a4:g}", accent=C.from_hex(0xB45309 if abs(cur_a4 - 440.0) > 1e-2 else 0x334155), rect=(ax_r, row_y, a4_w, 26.0))
+            if clr_w > 0.0:
+                nb.button("btn_voice_tuning_clear", "Reset", accent=C.from_hex(0x475569), rect=(ax_r + a4_w + 6.0, row_y, clr_w, 26.0))
 
         # Right Panel: Dynamic WASM Cartridge Knobs (when `wasm_synth`) OR Live Caption Editor
         rx = lx + lw + 12.0

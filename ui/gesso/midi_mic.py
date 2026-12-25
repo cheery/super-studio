@@ -164,13 +164,15 @@ class GessoMidiMicMixin:
             if self._prewarm_sampler_midi(fx_spec):
                 return
             v = self._active_voice()
-            if v is not None:
-                is_w, _c, _t = self._wasm_audition.status_for_voice(v.payload, fx_spec=fx_spec)
+            vp_eff = self._effective_voice_payload_with_tuning(v)
+            if v is not None and vp_eff is not None:
+                is_w, _c, _t = self._wasm_audition.status_for_voice(vp_eff, fx_spec=fx_spec)
                 if is_w:
-                    sig = ("wasm", v.id, v.content_hash, fx_sig)
+                    t_tbl = self._active_tuning_table(v)
+                    sig = ("wasm", v.id, v.content_hash, t_tbl.signature() if t_tbl else "12tet", fx_sig)
                     if sig != self._midi_last_prewarmed_voice_sig:
                         self._midi_last_prewarmed_voice_sig = sig
-                        self._wasm_audition.prewarm_voice(v.payload, fx_spec=fx_spec)
+                        self._wasm_audition.prewarm_voice(vp_eff, fx_spec=fx_spec)
                     return
         # Built-in synth (or non-WASM voice) routed through `preview` Mixer FX chain (or Ring mode)
         if (fx_spec is not None and fx_spec["has_fx"]) or self._midi_preview_ring:
@@ -1000,8 +1002,9 @@ class GessoMidiMicMixin:
                             played_sample = True
                     if not played_sample and self._midi_preview_source == "revolver" and abs(bend_semi) < 0.05:
                         v = self._active_voice()
-                        if v is not None:
-                            hit = self._wasm_audition.get_note_sample(v.payload, ev.pitch, fx_spec=fx_spec)
+                        vp_eff = self._effective_voice_payload_with_tuning(v)
+                        if vp_eff is not None:
+                            hit = self._wasm_audition.get_note_sample(vp_eff, ev.pitch, fx_spec=fx_spec)
                             if hit is not None:
                                 pcm, is_perc = hit
                                 self.audio.audition_sample(pcm, gain=eff_gain, pitch=ev.pitch)
@@ -1011,8 +1014,12 @@ class GessoMidiMicMixin:
                                     self._midi_perc_pitches.discard(int(ev.pitch))
                                 played_sample = True
                     if not played_sample and abs(bend_semi) < 0.05 and ((fx_spec is not None and fx_spec["has_fx"]) or self._midi_preview_ring):
+                        t_tbl = self._active_tuning_table()
+                        bi_payload: dict[str, Any] = {"engine_id": BUILTIN_SYNTH_CARTRIDGE_ID}
+                        if t_tbl is not None:
+                            bi_payload["default_params"] = {"tuning": t_tbl.to_spec()}
                         hit = self._wasm_audition.get_note_sample(
-                            {"engine_id": BUILTIN_SYNTH_CARTRIDGE_ID}, ev.pitch, fx_spec=fx_spec
+                            bi_payload, ev.pitch, fx_spec=fx_spec
                         )
                         if hit is not None:
                             pcm, _is_perc = hit
@@ -1021,6 +1028,7 @@ class GessoMidiMicMixin:
                             played_sample = True
                     if not played_sample:
                         self._midi_perc_pitches.discard(int(ev.pitch))
+                        self.audio.set_tuning(self._active_tuning_table())
                         self.audio.audition_note_on(aud_pitch, velocity=min(1.5, eff_gain))
             elif ev.kind == "note_off" or (ev.kind == "note_on" and ev.velocity == 0):
                 p_int = int(ev.pitch)

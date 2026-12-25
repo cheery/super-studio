@@ -515,9 +515,12 @@ class RunnerMixMixin:
             if lead_b > 1e-6
             else notes
         )
+        from core.tuning import resolve_effective_tuning_spec, tuning_from_spec
+        eff_t_spec, _ = resolve_effective_tuning_spec(graph, voice.payload if voice is not None else None)
+        eff_t_obj = tuning_from_spec(eff_t_spec) if eff_t_spec else None
         span_bars = (lead_b + bars * bpb + tail_b) / bpb
         g_notes, core_dur = phrase_notes_to_guide_notes(shifted, bpm=bpm, length_bars=span_bars, beats_per_bar=bpb)
-        pcm = render_notes_to_guide(g_notes, max(0.25, core_dur), sample_rate=sample_rate, sec_per_beat=spb)
+        pcm = render_notes_to_guide(g_notes, max(0.25, core_dur), sample_rate=sample_rate, sec_per_beat=spb, tuning=eff_t_obj)
         return ensure_stereo_f32(pcm), round(lead_s, 4), round(tail_s, 4)
 
     def _sum_clip_events(

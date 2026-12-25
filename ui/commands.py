@@ -11,6 +11,7 @@ from .cmd import (
     CmdSamplerMixin,
     CmdStepElektronMixin,
     CmdTrackMixerMixin,
+    CmdTuningMixin,
     CmdVariationsMixin,
 )
 from .cmd.shared import *  # noqa: F401,F403
@@ -54,7 +55,7 @@ class ScriptRunResult:
         }
 
 
-class CommandBus(CmdStepElektronMixin, CmdBulkAuthoringMixin, CmdSamplerMixin, CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, CmdInterchangeMixin, CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerMixin):
+class CommandBus(CmdTuningMixin, CmdStepElektronMixin, CmdBulkAuthoringMixin, CmdSamplerMixin, CmdCartridgeLibraryMixin, CmdVariationsMixin, CmdLiveIOMixin, CmdInterchangeMixin, CmdProceduralLabMixin, CmdPhraseVoiceScoreMixin, CmdTrackMixerMixin):
     """Single command execution & transcript recording bus for Super Studio (`SPEC-015`)."""
 
     def __init__(
@@ -148,6 +149,7 @@ class CommandBus(CmdStepElektronMixin, CmdBulkAuthoringMixin, CmdSamplerMixin, C
         g = c.graph
 
         for handler in (
+            self._dispatch_tuning,
             self._dispatch_step_elektron,
             self._dispatch_bulk_authoring,
             self._dispatch_sampler,

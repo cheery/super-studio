@@ -99,8 +99,15 @@ class GuideSynthEngine:
         tail_sec = max(0.0, float((request.params or {}).get("tail_sec", 0.0)))
         total_dur = core_dur + tail_sec
         sec_per_beat = 60.0 / max(1.0, float(request.bpm))
+        t_obj = None
+        if (request.params or {}).get("tuning"):
+            try:
+                from core.tuning import tuning_from_spec
+                t_obj = tuning_from_spec((request.params or {}).get("tuning"))
+            except Exception:
+                t_obj = None
         audio = render_notes_to_guide(
-            guide_notes, total_dur, sample_rate=request.sample_rate, sec_per_beat=sec_per_beat
+            guide_notes, total_dur, sample_rate=request.sample_rate, sec_per_beat=sec_per_beat, tuning=t_obj
         )
         actual_dur = float(len(audio)) / float(request.sample_rate)
         actual_tail = round(max(0.0, actual_dur - core_dur), 4)

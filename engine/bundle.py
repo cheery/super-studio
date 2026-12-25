@@ -173,6 +173,11 @@ def audit_project(project_dir: Path | str, graph: ProvenanceGraph) -> ProjectAud
             r1 = str(dp.get("reference_audio_path") or "").strip()
             if r1:
                 refs.append(("default_params.reference_audio_path", r1))
+            t_dict = dp.get("tuning")
+            if isinstance(t_dict, Mapping):
+                scl_p = str(t_dict.get("scl_path") or "").strip()
+                if scl_p:
+                    refs.append(("default_params.tuning.scl_path", scl_p))
         for field_name, raw_ref in refs:
             resolved = _resolve_ref_file(pdir, raw_ref)
             if resolved is None:
@@ -181,6 +186,25 @@ def audit_project(project_dir: Path | str, graph: ProvenanceGraph) -> ProjectAud
             elif Path(raw_ref).is_absolute() or not _is_relative_under(resolved, pdir):
                 rep.external_reference_paths.append({"voice_id": vn.id, "field": field_name, "path": raw_ref})
     rep.audio_blobs_referenced = len(seen_shas)
+
+    for tn in graph.nodes(kind="text"):
+        if str(tn.payload.get("role") or "").strip().lower() != "tuning":
+            continue
+        raw_t = str(tn.payload.get("value") or "").strip()
+        if not raw_t:
+            continue
+        try:
+            t_obj = json.loads(raw_t)
+        except Exception:
+            continue
+        if isinstance(t_obj, Mapping) and str(t_obj.get("scl_path") or "").strip():
+            raw_sp = str(t_obj["scl_path"]).strip()
+            resolved_sp = _resolve_ref_file(pdir, raw_sp)
+            if resolved_sp is None:
+                rep.missing_reference_paths.append({"voice_id": tn.id, "field": "project.tuning.scl_path", "path": raw_sp})
+                rep.warnings.append(f"Project tuning `{tn.id}` references missing Scala file `{raw_sp}`")
+            elif Path(raw_sp).is_absolute() or not _is_relative_under(resolved_sp, pdir):
+                rep.external_reference_paths.append({"voice_id": tn.id, "field": "project.tuning.scl_path", "path": raw_sp})
 
     wasm_synths, wasm_fxs = _collect_used_wasm_ids(graph)
     local_wasm = pdir / "wasm"
@@ -340,9 +364,49 @@ def bundle_project(
             r1 = str(dp.get("reference_audio_path") or "").strip()
             if r1:
                 dp["reference_audio_path"] = _process_ref(r1)
+            t_dict = dp.get("tuning")
+            if isinstance(t_dict, dict):
+                scl_p = str(t_dict.get("scl_path") or "").strip()
+                if scl_p:
+                    t_dict["scl_path"] = _process_ref(scl_p)
 
         if changed:
             graph.update_node(vn.id, vp)
+
+    # 1b. Bundle & relativize optional project-level `#tuning` `scl_path` (`SPEC-069`)
+    for tn in list(graph.nodes(kind="text")):
+        if str(tn.payload.get("role") or "").strip().lower() != "tuning":
+            continue
+        raw_t = str(tn.payload.get("value") or "").strip()
+        if not raw_t:
+            continue
+        try:
+            t_obj = json.loads(raw_t)
+        except Exception:
+            continue
+        if isinstance(t_obj, dict) and str(t_obj.get("scl_path") or "").strip():
+            raw_sp = str(t_obj["scl_path"]).strip()
+            resolved_sp = _resolve_ref_file(pdir, raw_sp)
+            if resolved_sp is not None:
+                sha_sp = _sha256_file(resolved_sp)
+                if _is_relative_under(resolved_sp, pdir):
+                    rel_sp = resolved_sp.relative_to(pdir).as_posix()
+                else:
+                    dst_sp = assets_dir / f"{sha_sp[:12]}_{_safe_basename(resolved_sp.name)}"
+                    if not dst_sp.is_file() or _sha256_file(dst_sp) != sha_sp:
+                        assets_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(resolved_sp, dst_sp)
+                        res.assets_copied += 1
+                    rel_sp = f"assets/{dst_sp.name}"
+                if rel_sp not in seen_manifest_assets:
+                    seen_manifest_assets.add(rel_sp)
+                    manifest_assets.append({"path": rel_sp, "sha256": sha_sp})
+                if rel_sp != raw_sp:
+                    t_obj["scl_path"] = rel_sp
+                    tp = tn.payload_copy()
+                    tp["value"] = json.dumps(t_obj, sort_keys=True, separators=(",", ":"))
+                    graph.update_node(tn.id, tp)
+                    res.paths_relativized += 1
 
     # 2. Bundle used WASM synth cartridges into `project/wasm/<id>/`
     wasm_synths, wasm_fxs = _collect_used_wasm_ids(graph)

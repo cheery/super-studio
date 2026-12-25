@@ -1165,6 +1165,51 @@ class GessoEditorHandlersMixin:
             self.run_command(format_command("voice.update", v.id, preset=pid), ctx=ctx)
             self._schedule_wasm_live_recompute(v.id)
 
+        @nb.on_change("voice_tuning_preset_sel")
+        def _on_voice_tuning_preset(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is None or not v.is_editable:
+                return
+            pre = str(ctx.value("voice_tuning_preset_sel") or "12tet").strip()
+            self.run_command(format_command("tuning.set", v.id, preset=pre), ctx=ctx)
+            if self.audio is not None:
+                self.audio.set_tuning(self._active_tuning_table(self._active_voice()))
+            self._maybe_prewarm_midi_voice()
+
+        @nb.on_change("voice_tuning_root_sel")
+        def _on_voice_tuning_root(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is None or not v.is_editable:
+                return
+            root_s = str(ctx.value("voice_tuning_root_sel") or "60").strip()
+            self.run_command(format_command("tuning.set", v.id, root=root_s), ctx=ctx)
+            if self.audio is not None:
+                self.audio.set_tuning(self._active_tuning_table(self._active_voice()))
+            self._maybe_prewarm_midi_voice()
+
+        @nb.on_click("btn_voice_tuning_a4")
+        def _on_voice_tuning_a4(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is None or not v.is_editable:
+                return
+            tbl = self._active_tuning_table(v)
+            cur_a4 = tbl.a4_hz if tbl is not None else 440.0
+            nxt_a4 = 432.0 if abs(cur_a4 - 440.0) < 1.0 else (415.0 if abs(cur_a4 - 432.0) < 1.0 else 440.0)
+            self.run_command(format_command("tuning.set", v.id, a4=nxt_a4), ctx=ctx)
+            if self.audio is not None:
+                self.audio.set_tuning(self._active_tuning_table(self._active_voice()))
+            self._maybe_prewarm_midi_voice()
+
+        @nb.on_click("btn_voice_tuning_clear")
+        def _on_voice_tuning_clear(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is None or not v.is_editable:
+                return
+            self.run_command(format_command("tuning.clear", v.id), ctx=ctx)
+            if self.audio is not None:
+                self.audio.set_tuning(self._active_tuning_table(self._active_voice()))
+            self._maybe_prewarm_midi_voice()
+
         for _ki in range(8):
             def _make_wasm_knob_handler(idx: int) -> Any:
                 def _h(ctx: Any) -> None:

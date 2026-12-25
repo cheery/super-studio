@@ -760,6 +760,7 @@ def bind_gesture_slots(
     duration_sec: float | None = None,
     block_frames: int = 64,
     extra_channels: Mapping[str, np.ndarray] | None = None,
+    tuning: Any | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Map a 100 Hz `GestureStream` + user `knobs` into `[num_blocks, slot_count]` `f64` control frames.
 
@@ -785,7 +786,11 @@ def bind_gesture_slots(
     # Derived continuous channels at 100 Hz (and exact block times for time/beat)
     nom_midi = stream.nominal_midi.astype(np.float64)
     pitch_dev = ch_map.get("pitch_dev_cents", np.zeros_like(nom_midi))
-    f0_100hz = np.asarray(midi_to_hz(nom_midi + pitch_dev / 100.0), dtype=np.float64)
+    if tuning is not None and not getattr(tuning, "is_12tet", True):
+        base_hz = np.array([float(tuning.midi_to_hz(float(m))) for m in nom_midi], dtype=np.float64)
+        f0_100hz = base_hz * np.power(2.0, pitch_dev / 1200.0)
+    else:
+        f0_100hz = np.asarray(midi_to_hz(nom_midi + pitch_dev / 100.0), dtype=np.float64)
     voicing_100hz = ch_map.get("voicing", np.zeros_like(nom_midi))
     gate_100hz = (voicing_100hz >= 0.25).astype(np.float64)
 

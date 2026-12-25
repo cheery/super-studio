@@ -17,6 +17,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from core.tuning import tuning_from_spec
 from .audio_io import ensure_stereo_f32
 from .mixer_dsp import process_fx_chain
 from .protocol import RenderRequest
@@ -48,18 +49,24 @@ _PERCUSSIVE_CARTRIDGE_HINTS = (
 _ANCHOR_PITCHES: tuple[int, ...] = (60, 48, 72, 36, 54, 66)
 
 
-def _knobs_signature(params: Mapping[str, Any] | None) -> tuple[tuple[str, float], ...]:
+def _knobs_signature(params: Mapping[str, Any] | None) -> tuple[tuple[str, Any], ...]:
     if not isinstance(params, Mapping):
         return ()
+    items: list[tuple[str, Any]] = []
     raw = params.get("knobs")
-    if not isinstance(raw, Mapping):
-        return ()
-    items: list[tuple[str, float]] = []
-    for k, v in raw.items():
+    if isinstance(raw, Mapping):
+        for k, v in raw.items():
+            try:
+                items.append((str(k), round(float(v), 4)))
+            except (TypeError, ValueError):
+                continue
+    if params.get("tuning"):
         try:
-            items.append((str(k), round(float(v), 4)))
-        except (TypeError, ValueError):
-            continue
+            t_obj = tuning_from_spec(params.get("tuning"))
+            if t_obj is not None and not t_obj.is_12tet:
+                items.append(("__tuning__", t_obj.signature()))
+        except Exception:
+            pass
     items.sort()
     return tuple(items)
 
@@ -156,7 +163,7 @@ def apply_preview_fx_pipeline(
     return np.ascontiguousarray(mix_out, dtype=np.float32)
 
 
-def _render_builtin_synth_note(pitch: int, sample_rate: int) -> np.ndarray:
+def _render_builtin_synth_note(pitch: int, sample_rate: int, tuning: Any | None = None) -> np.ndarray:
     """Fast (< 2 ms) warm 3-harmonic stereo note matching the native C audition synth."""
     sr = max(8000, int(sample_rate))
     hold_s = 1.5
@@ -165,7 +172,10 @@ def _render_builtin_synth_note(pitch: int, sample_rate: int) -> np.ndarray:
     n_rel = int(round(rel_s * sr))
     n_tot = n_hold + n_rel
     t = np.arange(n_tot, dtype=np.float64) / float(sr)
-    freq = 440.0 * (2.0 ** ((float(pitch) - 69.0) / 12.0))
+    if tuning is not None and not getattr(tuning, "is_12tet", True):
+        freq = float(tuning.midi_to_hz(float(pitch)))
+    else:
+        freq = 440.0 * (2.0 ** ((float(pitch) - 69.0) / 12.0))
     ph = 2.0 * math.pi * freq * t
     sig = 0.62 * np.sin(ph) + 0.25 * np.sin(2.0 * ph) + 0.13 * np.sin(3.0 * ph)
     env = np.ones(n_tot, dtype=np.float64)
@@ -252,7 +262,8 @@ class WasmLiveAuditionCache:
             return None
         eng_id = str(voice_payload.get("engine_id") or "")
         if eng_id == BUILTIN_SYNTH_CARTRIDGE_ID:
-            return BUILTIN_SYNTH_CARTRIDGE_ID, {}, None
+            params = dict(voice_payload.get("default_params") or voice_payload.get("params") or {})
+            return BUILTIN_SYNTH_CARTRIDGE_ID, params, None
         if eng_id != "wasm_synth":
             return None
         ref = str(voice_payload.get("model_ref") or "").strip()
@@ -407,7 +418,17 @@ class WasmLiveAuditionCache:
             if cart is not None and cart.drum_map:
                 return nearest_pcm, perc
             if best_dist <= 24:
-                return _pitch_shift_resample(nearest_pcm, float(p_int - best_p)), perc
+                shift_st = float(p_int - best_p)
+                if params.get("tuning"):
+                    try:
+                        t_obj = tuning_from_spec(params.get("tuning"))
+                        if t_obj is not None and not t_obj.is_12tet:
+                            shift_st = 12.0 * math.log2(
+                                max(1e-6, t_obj.midi_to_hz(p_int)) / max(1e-6, t_obj.midi_to_hz(best_p))
+                            )
+                    except Exception:
+                        pass
+                return _pitch_shift_resample(nearest_pcm, shift_st), perc
         return None
 
     def _store(self, key: tuple[str, tuple[tuple[str, float], ...], Any, int], pcm: np.ndarray) -> None:
@@ -429,7 +450,8 @@ class WasmLiveAuditionCache:
     ) -> np.ndarray | None:
         try:
             if cartridge_id == BUILTIN_SYNTH_CARTRIDGE_ID:
-                arr = _render_builtin_synth_note(int(pitch), self.sample_rate)
+                t_obj = tuning_from_spec(params.get("tuning")) if params.get("tuning") else None
+                arr = _render_builtin_synth_note(int(pitch), self.sample_rate, tuning=t_obj)
             else:
                 ref = render_ref or cartridge_id
                 cart = resolve_cartridge(ref)

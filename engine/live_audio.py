@@ -425,6 +425,7 @@ class LiveAudioEngine:
         self._pipe_proc: subprocess.Popen[bytes] | None = None
         self._thread: threading.Thread | None = None
         self._closed: bool = False
+        self._tuning: Any | None = None
 
         # Lock-free C stereo PCM capture ring state (`SPEC-038`)
         self._rec_lock = threading.Lock()
@@ -626,7 +627,7 @@ class LiveAudioEngine:
                 ev_arr[i] = StudioNoteEvent(
                     start_frame=st_f,
                     end_frame=st_f + dur_f,
-                    freq_hz=midi_to_hz(float(nt.get("pitch", 60.0))),
+                    freq_hz=self._pitch_to_hz(float(nt.get("pitch", 60.0))),
                     velocity=max(0.05, min(1.0, vel)),
                 )
             slot.pin(ev_arr)
@@ -705,6 +706,15 @@ class LiveAudioEngine:
             return key_or_idx if 0 <= key_or_idx < STUDIO_MAX_CHANNELS else None
         return self._channel_index.get(str(key_or_idx))
 
+    def set_tuning(self, tuning: Any | None) -> None:
+        """Set optional active `TuningTable` for live built-in synth & MIDI audition (`SPEC-069`)."""
+        self._tuning = tuning if (tuning is not None and not getattr(tuning, "is_12tet", True)) else None
+
+    def _pitch_to_hz(self, midi_pitch: float) -> float:
+        if self._tuning is not None:
+            return float(self._tuning.midi_to_hz(float(midi_pitch)))
+        return midi_to_hz(midi_pitch)
+
     def audition_note(
         self,
         midi_pitch: float,
@@ -720,7 +730,7 @@ class LiveAudioEngine:
             vel = min(1.0, vel / 127.0)
         self.lib.studio_control_push_audition(
             ctypes.byref(self.control),
-            midi_to_hz(midi_pitch),
+            self._pitch_to_hz(midi_pitch),
             max(0.05, min(1.0, vel)),
             max(0.03, float(duration_sec)),
         )
@@ -734,7 +744,7 @@ class LiveAudioEngine:
             vel = min(1.0, vel / 127.0)
         self.lib.studio_control_push_audition(
             ctypes.byref(self.control),
-            midi_to_hz(midi_pitch),
+            self._pitch_to_hz(midi_pitch),
             max(0.05, min(1.0, vel)),
             -1.0,
         )
@@ -745,7 +755,7 @@ class LiveAudioEngine:
             return
         self.lib.studio_control_push_audition(
             ctypes.byref(self.control),
-            midi_to_hz(midi_pitch),
+            self._pitch_to_hz(midi_pitch),
             0.0,
             0.0,
         )

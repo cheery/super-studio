@@ -1,6 +1,7 @@
 """DAG-driven studio command orchestrator (`engine/runner.py`)."""
 from __future__ import annotations
 
+from core.tuning import resolve_effective_tuning_spec
 from .runner_mix import RunnerMixMixin
 from .runner_procedural import RunnerProceduralMixin
 from .runner_shared import *  # noqa: F401,F403
@@ -478,6 +479,9 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
 
         # Build canonical derivation inputs
         inputs: dict[str, str | tuple[str, ...]] = {"phrase": phrase.id, "voice": voice.id, **ctx_inputs}
+        eff_tuning_spec, tuning_node_id = resolve_effective_tuning_spec(graph, voice.payload)
+        if tuning_node_id is not None:
+            inputs["tuning"] = tuning_node_id
         phr_lead_b = float(Decimal(str(phrase.payload.get("lead_in_beats", 0) or 0)))
         phr_kcurves, phr_cids, _phr_ksig = self.collect_phrase_knob_curves(graph, phrase, lead_in_beats=phr_lead_b)
         if phr_cids:
@@ -512,6 +516,8 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         engine = self.get_engine(target_engine_id)
         command = f"audio.render.{engine.engine_id}"
         merged_params = dict(voice.payload.get("default_params") or {})
+        if eff_tuning_spec is not None and "tuning" not in merged_params:
+            merged_params["tuning"] = eff_tuning_spec
         if params:
             merged_params.update(params)
         recipe_params: dict[str, Any] = {
@@ -854,6 +860,11 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                 phrase, bpm=bpm, seed=seed
             )
             rec_params = dict(render_params)
+            eff_ts_r, _tnid_r = resolve_effective_tuning_spec(graph, voice.payload)
+            if eff_ts_r is not None:
+                rec_params["tuning"] = eff_ts_r
+            else:
+                rec_params.pop("tuning", None)
             if engine.engine_id == "wasm_synth" and "knob_curves" not in rec_params:
                 pkc = self.collect_effective_phrase_knob_curves(graph, phrase, voice, seed=seed, params=rec_params)
                 if pkc:
@@ -1059,6 +1070,9 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             graph, bpm_node_id=bpm_node_id, key_node_id=key_node_id, song_map_id=song_map_id
         )
         inputs: dict[str, str] = {"phrase": phrase.id, "voice": voice.id, **ctx_inputs}
+        eff_tuning_ph, tuning_nid_ph = resolve_effective_tuning_spec(graph, voice.payload)
+        if tuning_nid_ph is not None:
+            inputs["tuning"] = tuning_nid_ph
         if lyrics_node_id is not None:
             inputs["lyrics"] = graph.get(lyrics_node_id).id
         resolved_seed = int(seed)
@@ -1086,6 +1100,8 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         engine = self.get_engine(target_engine_id)
         command = f"audio.render.{engine.engine_id}"
         merged_params = dict(voice.payload.get("default_params") or {})
+        if eff_tuning_ph is not None and "tuning" not in merged_params:
+            merged_params["tuning"] = eff_tuning_ph
         if params:
             merged_params.update(params)
         recipe_params: dict[str, Any] = {
@@ -1331,6 +1347,11 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                 phrase, bpm=bpm, seed=seed
             )
             rec_params = dict(render_params)
+            eff_ts_a, _tnid_a = resolve_effective_tuning_spec(graph, voice.payload)
+            if eff_ts_a is not None:
+                rec_params["tuning"] = eff_ts_a
+            else:
+                rec_params.pop("tuning", None)
             if engine.engine_id == "wasm_synth" and "knob_curves" not in rec_params:
                 pkc = self.collect_effective_phrase_knob_curves(graph, phrase, voice, seed=seed, params=rec_params)
                 if pkc:
