@@ -1630,6 +1630,7 @@ class GessoStudioApp(
                 items.append(("× Delete Take", format_command("node.delete", nid), 0xEF4444))
         else:
             if node.kind == "track":
+                items.extend(self._build_track_empty_context_items(node))
                 items.append(("⬇ Export MIDI (.mid)", format_command("export.midi", nid), 0x16A34A))
                 items.append(("⬇ Export MusicXML", format_command("export.musicxml", nid), 0x0284C7))
                 items.append(("⬇ Export Sheet PDF", format_command("export.pdf", nid), 0x7C3AED))

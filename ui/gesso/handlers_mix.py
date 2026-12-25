@@ -161,7 +161,8 @@ class GessoMixHandlersMixin:
             tr = self._active_track()
             if tr is not None and tr.is_editable:
                 bpb = max(1.0, beats_per_bar(str(tr.payload.get("time_sig") or "4/4")))
-                cur_bar = max(1, int(self.playhead_beat // bpb) + 1)
+                cur_b = float(getattr(self, "_tr_cursor_beat", None) if getattr(self, "_tr_cursor_beat", None) is not None else self.playhead_beat)
+                cur_bar = max(1, int(cur_b // bpb) + 1)
                 self.run_command(format_command("track.insert_bars", tr.id, 4, at_bar=cur_bar), ctx=ctx)
 
         @nb.on_click("btn_tr_lane_down")

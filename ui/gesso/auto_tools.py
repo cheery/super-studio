@@ -660,3 +660,100 @@ class GessoAutomationToolsMixin:
         def _on_sel_clear(_ctx: Any) -> None:
             self._tr_selected_clip_ids.clear()
             self._tr_selected_auto_ids.clear()
+
+        @nb.on_click("btn_tr_cut_mode")
+        def _on_tr_cut_mode(ctx: Any) -> None:
+            nxt = not bool(getattr(self, "_tr_cut_mode", False))
+            self._tr_cut_mode = nxt
+            if ctx is not None:
+                ctx.toast("✂ Cut Tool ON — click any clip to slice at exact beat" if nxt else "↖ Select Tool ON")
+
+    def _try_track_cut_clip_at(self, ctx: Any, tr: Node, cl: Mapping[str, Any], beat: float, *, fine: bool = False) -> bool:
+        """When Track `✂ Cut` tool is active, left-clicking a clip slices it cleanly at the exact snapped beat (`BUG-085`)."""
+        if not bool(getattr(self, "_tr_cut_mode", False)) or not tr.is_editable:
+            return False
+        cid = str(cl.get("clip_id"))
+        sb = float(cl.get("start_beat", 0.0))
+        _lead_b, core_b, _tail_b = self._clip_timing_beats(cl)
+        step = 0.25 if fine else 0.5
+        cut_b = round(float(beat) / step) * step
+        if not (sb + 0.25 <= cut_b <= sb + core_b - 0.25):
+            cut_b = round(float(beat) * 4.0) / 4.0
+        if not (sb + 0.25 <= cut_b <= sb + core_b - 0.25):
+            if ctx is not None:
+                ctx.toast("Click further inside the clip to split")
+            return True
+        res = self.run_command(format_command("track.split_clip", tr.id, cid, beat=cut_b), ctx=ctx)
+        if res.ok and res.data.get("right_clip_id"):
+            self._tr_selected_clip_ids = {str(res.data["right_clip_id"])}
+            self._tr_selected_auto_ids.clear()
+        return True
+
+    def _resolve_track_insert_beat(self, track: Node, lane_id: str) -> float:
+        """Pick smart placement beat for Outliner `+`/`◉`: Loop Range start > Track cursor > end of lane (`BUG-085`)."""
+        if self._tr_loop_range is not None:
+            return round(max(0.0, float(min(self._tr_loop_range))) * 4.0) / 4.0
+        cur_c = getattr(self, "_tr_cursor_beat", None)
+        if cur_c is not None:
+            return round(max(0.0, float(cur_c)) * 4.0) / 4.0
+        next_beat = 0.0
+        for cl in track.payload.get("clips") or ():
+            if cl.get("lane_id") == lane_id:
+                end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
+                next_beat = max(next_beat, math.ceil(end_b))
+        return float(next_beat)
+
+    def _build_track_empty_context_items(self, node: Node) -> list[tuple[str, str, int]]:
+        """Context items when right-clicking empty space on an editable Track (`Place Here` / `Insert 4 Bars Here`)."""
+        focal = self._focal_node()
+        if self.view_mode != "editor" or focal is None or focal.id != node.id or not node.is_editable:
+            return []
+        click_b = getattr(self, "_tr_ctx_click_beat", None)
+        if click_b is None:
+            return []
+        b_ins = round(max(0.0, float(click_b)) * 2.0) / 2.0
+        lanes = list(node.payload.get("lanes") or [])
+        lid = str(getattr(self, "_tr_ctx_click_lane_id", "") or self._tr_selected_lane_id or (lanes[0]["lane_id"] if lanes else "lane_1"))
+        bpb = max(1.0, beats_per_bar(str(node.payload.get("time_sig") or "4/4")))
+        at_bar = max(1, int(b_ins // bpb) + 1)
+        out: list[tuple[str, str, int]] = []
+        v_act = self._active_voice()
+        p_act = self._active_phrase()
+        r_id = self.selected_realization_id
+        if r_id and r_id in self.controller.graph and self.controller.graph.get(r_id).kind == "realization":
+            rn = self.controller.graph.get(r_id)
+            out.append((
+                f"+ Place Take: {_display_name(rn)[:14]} (@ {b_ins:g}b)",
+                format_command("track.add_clip", node.id, rn.id, lane=lid, beat=b_ins),
+                0x22C55E,
+            ))
+        if p_act is not None:
+            out.append((
+                f"+ Place Phrase: {_display_name(p_act)[:12]} (@ {b_ins:g}b)",
+                format_command("track.add_clip", node.id, p_act.id, lane=lid, beat=b_ins, voice=v_act.id if v_act else None),
+                0x38BDF8,
+            ))
+        out.append((
+            f"+ Insert 4 Bars Here (Bar {at_bar})",
+            format_command("track.insert_bars", node.id, 4, at_bar=at_bar),
+            0x0F766E,
+        ))
+        out.append(("+ Add Lane", format_command("track.add_lane", node.id), 0x64748B))
+        return out
+
+    def _draw_track_insert_cursor(
+        self, sc: Any, C: Any, grid_x: float, grid_right: float, view_top: float, grid_h: float
+    ) -> None:
+        """Draw crisp amber insert/split cursor vertical line at `_tr_cursor_beat` (`BUG-085`)."""
+        cur_b = getattr(self, "_tr_cursor_beat", None)
+        if cur_b is None or self.is_playing:
+            return
+        cx = grid_x + (float(cur_b) - self.tr_left_beat) * self.tr_px_per_beat
+        if not (grid_x <= cx <= grid_right):
+            return
+        sc.rounded_rect(cx - 0.75, view_top, 1.5, grid_h, fill=C(251, 191, 36, 200))
+        lbl = f"@{float(cur_b):g}b"
+        bw = max(28.0, len(lbl) * 6.0 + 8.0)
+        bx = min(grid_right - bw - 2.0, max(grid_x + 2.0, cx - bw * 0.5))
+        sc.rounded_rect(bx, view_top + 2.0, bw, 13.0, corner_radius=3.0, fill=C(217, 119, 6, 230))
+        sc.text(bx + 4.0, view_top + 3.0, lbl, font_size=8.5, mono=True, bold=True, color=C.from_hex(0xFFFBEB))

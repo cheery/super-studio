@@ -465,9 +465,13 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                     self._tr_selected_clip_ids = {cid}
                     self._tr_selected_auto_ids.clear()
                 if btn == "right":
+                    self._tr_ctx_click_beat = round(beat * 4.0) / 4.0
+                    self._tr_ctx_click_lane_id = lane_id
                     src_id = str(cl.get("source_node_id", ""))
                     self.open_context_menu(src_id if src_id in self.controller.graph else tr.id, sx, sy)
                 elif btn == "left" and tr.is_editable:
+                    if self._try_track_cut_clip_at(ctx, tr, cl, beat, fine=shift_held):
+                        return
                     total_sel = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)
                     if total_sel > 1:
                         self._tr_drag = {
@@ -531,9 +535,10 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                         self._start_auto_block_interaction(ctx, tr, au, beat=beat, lane_id=lane_id, clicks=clicks)
                 return
 
-        # Left-Drag on empty Track grid draws a marquee multi-selection box (plain drag replaces, Shift+Drag adds!)
+        # Left-Drag on empty Track grid draws a marquee multi-selection box & sets insert cursor (`BUG-085`)!
         if btn == "left":
             self._tr_selected_lane_id = lane_id
+            self._tr_cursor_beat = round(beat * 2.0) / 2.0
             base_c = set(self._tr_selected_clip_ids) if shift_held else set()
             base_a = set(self._tr_selected_auto_ids) if shift_held else set()
             self._tr_marquee = {"x0": lx, "y0": ly, "x1": lx, "y1": ly, "additive": bool(shift_held), "base_clips": base_c, "base_autos": base_a}
@@ -546,6 +551,9 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         self._tr_selected_clip_ids.clear()
         self._tr_selected_auto_ids.clear()
         if btn == "right":
+            self._tr_ctx_click_beat = round(beat * 2.0) / 2.0
+            self._tr_ctx_click_lane_id = lane_id
+            self._tr_cursor_beat = round(beat * 2.0) / 2.0
             self.open_context_menu(tr.id, sx, sy)
 
     def _handle_track_pointer_move(self, ctx: Any, lx: float, ly: float) -> None:
@@ -750,13 +758,15 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
             pre_r = (auto_r[0] - pre_w - 4.0, 87.0, pre_w, 28.0)
             # Track View Switcher (`Timeline | Roll | Sheet`) + `✦ Freeze (N)` (`SPEC-063`)
             bx = self._render_track_view_controls(ctx, track, bx=bx, limit_x=pre_r[0] - 4.0, compact=compact)
-            # Track Bar Shift / Insert buttons (`SPEC-043`) whenever space exists
-            if bx + 78.0 <= pre_r[0] - 4.0:
-                nb.button("btn_tr_ins_intro", "+4b Intro", accent=C.from_hex(0x0F766E), rect=(bx, 87.0, 74.0, 28.0))
-                bx += 78.0
-            if bx + 78.0 <= pre_r[0] - 4.0:
-                nb.button("btn_tr_ins_cur", "+4b @Cur", accent=C.from_hex(0x0369A1), rect=(bx, 87.0, 74.0, 28.0))
-                bx += 78.0
+            # Track Bar Shift / Insert buttons (`SPEC-043` / `BUG-085`): promote `+4b @B<N>` when mid-song cursor is set!
+            cur_ins_b = getattr(self, "_tr_cursor_beat", None)
+            ins_btns = [("btn_tr_ins_intro", "+4b Intro", 0x0F766E), ("btn_tr_ins_cur", "+4b @Cur", 0x0369A1)]
+            if cur_ins_b is not None and float(cur_ins_b) > 0.25:
+                ins_btns = [("btn_tr_ins_cur", f"+4b @B{int(float(cur_ins_b) // bpb_tb) + 1}", 0xD97706), ins_btns[0]]
+            for wid, lbl, acc in ins_btns:
+                if bx + 78.0 <= pre_r[0] - 4.0:
+                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=(bx, 87.0, 74.0, 28.0))
+                    bx += 78.0
             pre_opts, cur_auto_k = self._tr_auto_dropdown_options(track)
             nb.dropdown("tr_auto_preset_sel", "", pre_opts, value=cur_auto_k, rect=pre_r)
             q_cnt_tr2 = self.render_queue_count()
@@ -814,12 +824,14 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         der_note = (" · ƒ SCORE (STALE!)" if is_tr_stale else " · ƒ DERIVED (Score)") if is_tr_derived else ""
         hdr_title = self._trunc(
             f"Arrangement · {len(lanes)}L · {len(clips)}c · {length_bars_tr}b{mc_note}{der_note}",
-            max(100.0, tw - 556.0), 11.0, bold=True,
+            max(80.0, tw - 616.0), 11.0, bold=True,
         )
         sc.text(tx + 10, ty + 7, hdr_title, font_size=11.0, bold=True, color=C.from_hex(0xEF4444 if (is_tr_derived and is_tr_stale) else (0xFBBF24 if is_tr_derived else 0xE2E8F0)))
 
-        # Unobtrusive Live Microphone Recorder button (`SPEC-050` / `WRK-054`) + Meter controls (`WRK-027`)
+        # Track `✂ Cut` tool toggle + Live Mic button + Meter controls (`BUG-085` / `WRK-027`)
         mx_ctrl = tx + tw - 468.0
+        cut_on = bool(getattr(self, "_tr_cut_mode", False))
+        nb.button("btn_tr_cut_mode", "✂ Cut" if cut_on else "✂", accent=C.from_hex(0xD97706 if cut_on else 0x334155), rect=(mx_ctrl - 126.0, ty + 3.0, 54.0, 22.0))
         mic_rec_now = self.mic.is_recording
         nb.button("btn_mic_modal", "● Mic" if mic_rec_now else "◉ Mic", accent=C.from_hex(0xDC2626 if mic_rec_now else (0x0F766E if self.mic.is_monitoring else 0x334155)), rect=(mx_ctrl - 68.0, ty + 3.0, 62.0, 22.0))
         if tw >= 720.0:
@@ -1284,6 +1296,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 if grid_x <= lx1 <= grid_right:
                     sc.rounded_rect(lx1 - 1.5, view_top, 1.5, grid_h, fill=C(34, 211, 238, 170))
                 sc.pop_clip()
+        self._draw_track_insert_cursor(sc, C, grid_x, grid_right, view_top, grid_h)
         # Subtle vertical section marker guide lines down the Track lanes (`WRK-047`)
         if tr_markers:
             sc.push_clip(grid_x, view_top, grid_w - 1, grid_h)

@@ -128,3 +128,73 @@ def test_track_bulk_marquee_range_from_here_nudge_and_delete(tmp_path: Path) -> 
         app._handle_track_pointer_down(app.notebook.ctx, 300.0, 30.0, "left", 500.0, 200.0, shift_held=False)
         assert app._tr_marquee is not None
         assert app._tr_marquee["additive"] is False
+
+
+def test_bug085_exact_beat_split_cut_tool_and_mid_song_cursor_insert(tmp_path: Path) -> None:
+    """Regression for BUG-085: exact-beat right-click Split Here, `✂ Cut` tool, `_tr_cursor_beat` mid-song Outliner `+`, `+4b @Cur`, and empty-space context menu."""
+    with GessoStudioApp(tmp_path / "proj_bug085", enable_audio=False) as app:
+        tr = app._active_track()
+        ph = app._active_phrase()
+        assert tr is not None and ph is not None
+        # Make a 16-beat (4-bar) phrase clip at beat 0 so non-midpoint splits (e.g. beat 10.0) are distinct from midpoint (8.0)
+        assert app.run_command(f"phrase.set_notes {ph.id} bars=4 notes='[{{\"pitch\":60,\"start_beat\":0,\"duration_beats\":16,\"velocity\":100}}]'").ok
+        add_r = app.run_command(f"track.add_clip {tr.id} {ph.id} lane=lane_1 beat=0")
+        assert add_r.ok, add_r.error
+        cid = str(add_r.data["clip_id"])
+        app.run_command(f"view.focus {tr.id}")
+        app.notebook.handle_event({"type": "ready", "viewport": [1440, 840]})
+
+        # 1. Right-click context menu on clip at beat 10.0 offers `✂ Split Here (@ 10b)` with `beat=10`, NOT midpoint 8!
+        tr = app._active_track()
+        app._tr_selected_clip_ids = {cid}
+        app._tr_ctx_click_beat = 10.0
+        items = app._build_track_clip_context_items(ph)
+        split_item = next((it for it in items if "Split Here" in it[0]), None)
+        assert split_item is not None, items
+        assert "@ 10b" in split_item[0]
+        assert "beat=10" in split_item[1]
+        sp_r = app.run_command(split_item[1])
+        assert sp_r.ok, sp_r.error
+        tr = app._active_track()
+        clips = sorted(tr.payload["clips"], key=lambda c: float(c["start_beat"]))
+        assert [float(c["start_beat"]) for c in clips] == [0.0, 10.0]
+
+        # 2. Enabling `✂ Cut` tool (`btn_tr_cut_mode`) slices left clip immediately at exact clicked beat 3.5!
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_cut_mode"})
+        assert app._tr_cut_mode is True
+        left_cl = clips[0]
+        assert app._try_track_cut_clip_at(app.notebook.ctx, tr, left_cl, 3.5) is True
+        tr = app._active_track()
+        starts_cut = sorted(float(c["start_beat"]) for c in tr.payload["clips"])
+        assert starts_cut == [0.0, 3.5, 10.0]
+        # Turn Cut tool back off
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_cut_mode"})
+        assert app._tr_cut_mode is False
+
+        # 3. Clicking empty Track space sets `_tr_cursor_beat`; Outliner `+` places phrase at `_tr_cursor_beat` (32.0)!
+        app._tr_cursor_beat = 32.0
+        app._tr_selected_lane_id = "lane_1"
+        app.notebook.handle_event({
+            "type": "pointer_down",
+            "region_id": f"outliner_add:{ph.id}",
+            "button": "left",
+            "screen": [100.0, 200.0],
+        })
+        tr = app._active_track()
+        starts_ins = sorted(float(c["start_beat"]) for c in tr.payload["clips"])
+        assert 32.0 in starts_ins
+
+        # 4. `+4b @Cur` (`btn_tr_ins_cur`) inserts 4 bars (16 beats) at `_tr_cursor_beat` (Bar 9 = beat 32), pushing clip 32 -> 48!
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_ins_cur"})
+        tr = app._active_track()
+        starts_shifted = sorted(float(c["start_beat"]) for c in tr.payload["clips"])
+        assert 48.0 in starts_shifted
+        assert 32.0 not in starts_shifted
+
+        # 5. Right-clicking empty Track space at beat 24.0 offers Place Phrase (@ 24b) and Insert 4 Bars Here (Bar 7)
+        app._tr_ctx_click_beat = 24.0
+        app._tr_ctx_click_lane_id = "lane_1"
+        empty_items = app._build_context_menu_items(tr)
+        labels = [it[0] for it in empty_items]
+        assert any("+ Place Phrase:" in lbl and "@ 24b" in lbl for lbl in labels), labels
+        assert any("+ Insert 4 Bars Here (Bar 7)" in lbl for lbl in labels), labels

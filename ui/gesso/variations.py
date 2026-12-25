@@ -245,13 +245,19 @@ class GessoVariationsMixin:
             return
         sb = float(cl.get("start_beat", 0.0))
         _lead_b, core_b, _tail_b = self._clip_timing_beats(cl)
-        # Prefer active playhead beat if it lies cleanly inside the selected clip; else split at midpoint
+        # Prefer active playhead beat, else Track insert cursor beat, if it lies cleanly inside the selected clip; else midpoint
         split_b: float | None = None
-        if self.audio is not None and self.play_mode == "track":
+        if self.audio is not None and self.play_mode == "track" and self.is_playing:
             cur_b = float(self.audio.position_sec) * float(self._get_bpm()) / 60.0
             cur_snap = round(cur_b * 2.0) / 2.0
             if sb + 0.25 <= cur_snap <= sb + core_b - 0.25:
                 split_b = cur_snap
+        if split_b is None:
+            cur_c = getattr(self, "_tr_cursor_beat", None)
+            if cur_c is not None:
+                c_snap = round(float(cur_c) * 4.0) / 4.0
+                if sb + 0.25 <= c_snap <= sb + core_b - 0.25:
+                    split_b = c_snap
         if split_b is not None:
             res = self.run_command(format_command("track.split_clip", tr.id, cid, beat=split_b), ctx=ctx)
         else:
@@ -284,7 +290,14 @@ class GessoVariationsMixin:
             out.append(("ƒ Quick Var: +1 Oct", format_command("track.quick_var_clip", focal.id, cid, mode="oct_up", **{"async": True}), 0x8B5CF6))
             out.append(("ƒ Quick Var: −1 Oct", format_command("track.quick_var_clip", focal.id, cid, mode="oct_down", **{"async": True}), 0x7C3AED))
             out.append(("ƒ Quick Var: Thin 50% (B-osa)", format_command("track.quick_var_clip", focal.id, cid, mode="thin", **{"async": True}), 0xF59E0B))
-        out.append(("✂ Split Clip Here (S)", format_command("track.split_clip", focal.id, cid), 0x38BDF8))
+        sb = float(cl.get("start_beat", 0.0))
+        _lead_b, core_b, _tail_b = self._clip_timing_beats(cl)
+        click_b = getattr(self, "_tr_ctx_click_beat", None)
+        if click_b is not None and sb + 0.25 <= float(click_b) <= sb + core_b - 0.25:
+            sb_cut = round(float(click_b) * 4.0) / 4.0
+            out.append((f"✂ Split Here (@ {sb_cut:g}b)", format_command("track.split_clip", focal.id, cid, beat=sb_cut), 0x38BDF8))
+        else:
+            out.append(("✂ Split Clip Midpoint (S)", format_command("track.split_clip", focal.id, cid), 0x38BDF8))
         return out
 
     def _draw_clip_repeat_badge(

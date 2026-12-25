@@ -88,11 +88,7 @@ class GessoInputHandlersMixin:
                     return
                 lanes = list(tr.payload.get("lanes") or [])
                 lane_id = self._tr_selected_lane_id if any(ln.get("lane_id") == self._tr_selected_lane_id for ln in lanes) else (lanes[0]["lane_id"] if lanes else "lane_1")
-                next_beat = 0.0
-                for cl in tr.payload.get("clips") or ():
-                    if cl.get("lane_id") == lane_id:
-                        end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
-                        next_beat = max(next_beat, math.ceil(end_b))
+                next_beat = self._resolve_track_insert_beat(tr, lane_id)
                 src_n_add = self.controller.graph.get(src_id)
                 add_voice = self._active_voice().id if (src_n_add.kind == "phrase" and self._active_voice() is not None) else None
                 cmd_kw: dict[str, Any] = {"lane": lane_id, "beat": next_beat, "voice": add_voice}
@@ -1345,6 +1341,7 @@ class GessoInputHandlersMixin:
                     self._apply_track_loop_to_audio(seek_if_outside=True)
                 else:
                     self._tr_selected_marker_beat = None
+                    self._tr_cursor_beat = round(max(0.0, float(ruler_drag.get("anchor_beat", 0.0))) * 2.0) / 2.0
                     if self.audio is not None:
                         bpm_s = max(20.0, float(self._get_bpm()))
                         target_f = max(0, int(round(float(ruler_drag.get("anchor_beat", 0.0)) * (60.0 / bpm_s) * self.audio.sample_rate)))
