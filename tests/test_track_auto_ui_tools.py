@@ -87,3 +87,44 @@ def test_track_and_mixer_fx_automation_ui_tools(tmp_path: Path) -> None:
         app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_auto_del"})
         tr = app._active_track()
         assert list(tr.payload.get("automations") or []) == []
+
+
+def test_track_bulk_marquee_range_from_here_nudge_and_delete(tmp_path: Path) -> None:
+    """Verify plain-drag marquee, Ruler Range `Sel`, `Sel ->` (to end), `4b->` nudge, and `x Del (N)` across lanes."""
+    with GessoStudioApp(tmp_path / "proj_bulk_ui", enable_audio=False) as app:
+        tr = app._active_track()
+        assert tr is not None
+        # Add 3 automation blocks at beats 0, 8, and 16 so we have multi-item bulk targets!
+        assert app.run_command(f"track.add_auto {tr.id} channel=master param=gain_db beat=0 dur=4 from=-6 to=0").ok
+        assert app.run_command(f"track.add_auto {tr.id} channel=master param=gain_db beat=8 dur=4 from=-6 to=0").ok
+        assert app.run_command(f"track.add_auto {tr.id} channel=master param=gain_db beat=16 dur=4 from=-6 to=0").ok
+        app.run_command(f"view.focus {tr.id}")
+        app.notebook.handle_event({"type": "ready", "viewport": [1440, 840]})
+
+        # 1. Ruler Loop Range `Sel` selects only items overlapping `[6, 14]` (beat 8 item!)
+        app._tr_loop_range = (6.0, 14.0)
+        app._tr_loop_enabled = True
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_sel_range"})
+        assert len(app._tr_selected_auto_ids) == 1
+
+        # 2. `Sel ->` extends selection from beat 8 to end of track (beats 8 & 16 -> 2 items!)
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_sel_from_here"})
+        assert len(app._tr_selected_auto_ids) == 2
+
+        # 3. `4b->` bulk nudge shifts BOTH selected items right by +4 beats (8->12, 16->20) in one Undoable step!
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_nudge_p4"})
+        tr = app._active_track()
+        starts = sorted(float(a["start_beat"]) for a in tr.payload["automations"])
+        assert starts == [0.0, 12.0, 20.0]
+
+        # 4. `x Del (2)` deletes BOTH selected items cleanly, leaving only the beat 0 item!
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_bulk_del"})
+        tr = app._active_track()
+        starts_after = [float(a["start_beat"]) for a in tr.payload["automations"]]
+        assert starts_after == [0.0]
+        assert len(app._tr_selected_auto_ids) == 0
+
+        # 5. Plain Left-Drag on empty Track background starts marquee without Shift!
+        app._handle_track_pointer_down(app.notebook.ctx, 300.0, 30.0, "left", 500.0, 200.0, shift_held=False)
+        assert app._tr_marquee is not None
+        assert app._tr_marquee["additive"] is False

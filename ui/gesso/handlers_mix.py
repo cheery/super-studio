@@ -205,6 +205,7 @@ class GessoMixHandlersMixin:
             self._add_track_auto_from_target(tr, tgt, lane_id=lid, dur=4.0, ctx=ctx)
 
         self._wire_auto_tool_handlers(nb)
+        self._wire_track_bulk_handlers(nb)
 
         @nb.on_click("btn_tr_edit_curve")
         def _on_tr_edit_curve(ctx: Any) -> None:

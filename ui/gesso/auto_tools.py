@@ -476,3 +476,187 @@ class GessoAutomationToolsMixin:
             cur = opts[0][0]
             self._tr_auto_preset = cur
         return opts, cur
+
+    # --- Track Bulk Selection & Mass-Edit Tools (Marquee / Range / From-Here / Nudge / Delete) ---
+
+    def _select_track_items_in_range(self, b0: float, b1: float | None = None, *, ctx: Any | None = None) -> int:
+        """Select all clips & automations across ALL lanes overlapping `[b0, b1]` (or `[b0, inf)` when `b1 is None`)."""
+        tr = self._active_track()
+        if tr is None:
+            return 0
+        sel_c: set[str] = set()
+        sel_a: set[str] = set()
+        for cl in tr.payload.get("clips") or ():
+            sb = float(cl.get("start_beat", 0.0))
+            lead_b, core_b, tail_b = self._clip_timing_beats(cl)
+            end_b = sb + core_b + tail_b
+            if b1 is None:
+                if sb >= b0 - 1e-4:
+                    sel_c.add(str(cl["clip_id"]))
+            else:
+                if end_b > b0 + 1e-4 and (sb - lead_b) < b1 - 1e-4:
+                    sel_c.add(str(cl["clip_id"]))
+        for au in tr.payload.get("automations") or ():
+            sb = float(au.get("start_beat", 0.0))
+            db = float(au.get("duration_beats", 4.0))
+            if b1 is None:
+                if sb >= b0 - 1e-4:
+                    sel_a.add(str(au["auto_id"]))
+            else:
+                if (sb + db) > b0 + 1e-4 and sb < b1 - 1e-4:
+                    sel_a.add(str(au["auto_id"]))
+        self._tr_selected_clip_ids = sel_c
+        self._tr_selected_auto_ids = sel_a
+        total = len(sel_c) + len(sel_a)
+        if ctx is not None:
+            span_txt = f"beat {b0:g} → end" if b1 is None else f"beats {b0:g}–{b1:g}"
+            ctx.toast(f"Selected {total} item(s) ({span_txt})" if total else f"No items in {span_txt}")
+        return total
+
+    def _bulk_nudge_selected(self, dbeat: float, ctx: Any) -> None:
+        tr = self._active_track()
+        if tr is None or not tr.is_editable:
+            return
+        cids = sorted(self._tr_selected_clip_ids)
+        aids = sorted(self._tr_selected_auto_ids)
+        if not cids and not aids:
+            return
+        self.run_command(
+            format_command(
+                "track.move_many",
+                tr.id,
+                clips=",".join(cids) if cids else None,
+                autos=",".join(aids) if aids else None,
+                dbeat=round(float(dbeat), 4),
+                dlane=0,
+            ),
+            ctx=ctx,
+            toast=False,
+        )
+
+    def _bulk_delete_selected(self, ctx: Any) -> None:
+        tr = self._active_track()
+        if tr is None or not tr.is_editable:
+            return
+        cids = sorted(self._tr_selected_clip_ids)
+        aids = sorted(self._tr_selected_auto_ids)
+        if not cids and not aids:
+            return
+        res = self.run_command(
+            format_command(
+                "track.delete_many",
+                tr.id,
+                clips=",".join(cids) if cids else None,
+                autos=",".join(aids) if aids else None,
+            ),
+            ctx=ctx,
+        )
+        if res.ok:
+            self._tr_selected_clip_ids.clear()
+            self._tr_selected_auto_ids.clear()
+
+    def _render_track_bulk_selection_bar(
+        self,
+        ctx: Any,
+        track: Node,
+        *,
+        tx: float,
+        tw: float,
+        bar_y: float,
+        compact: bool,
+    ) -> bool:
+        """Render full Bulk Edit Strip on Track bottom bar whenever >= 2 items are selected across lanes."""
+        sel_c = len(self._tr_selected_clip_ids)
+        sel_a = len(self._tr_selected_auto_ids)
+        total = sel_c + sel_a
+        if total < 2 or not track.is_editable:
+            return False
+
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        lx = tx + 8.0
+        max_x = tx + tw - 8.0
+
+        pill_txt = f"{total} SEL"
+        pill_w = max(56.0, len(pill_txt) * 7.0 + 14.0)
+        sc.rounded_rect(lx, bar_y + 4.0, pill_w, 24.0, corner_radius=4.0, fill=C(8, 145, 178, 220))
+        sc.text(lx + 7.0, bar_y + 9.0, pill_txt, font_size=9.2, mono=True, bold=True, color=C.from_hex(0xF0F9FF))
+        lx += pill_w + 6.0
+
+        # Nudge buttons (`←4b`, `←1b`, `1b→`, `4b→`) + `Sel →` (extend to end of track) + Copy/Paste/Dup
+        for wid, lbl, acc, bw in [
+            ("btn_tr_nudge_m4", "←4b", 0x334155, 38.0),
+            ("btn_tr_nudge_m1", "←1b", 0x334155, 38.0),
+            ("btn_tr_nudge_p1", "1b→", 0x334155, 38.0),
+            ("btn_tr_nudge_p4", "4b→", 0x334155, 38.0),
+            ("btn_tr_sel_from_here", "Sel →", 0x0369A1, 50.0),
+            ("btn_tr_copy", "Copy", 0x334155, 44.0),
+            ("btn_tr_dup", "Dup", 0x4F46E5, 38.0),
+        ]:
+            if lx + bw < max_x - 140.0:
+                nb.button(wid, lbl, accent=C.from_hex(acc), rect=(lx, bar_y + 3.0, bw, 26.0))
+                lx += bw + 4.0
+        if self._tr_clipboard is not None and lx + 48.0 < max_x - 140.0:
+            nb.button("btn_tr_paste", "Paste", accent=C.from_hex(0x0284C7), rect=(lx, bar_y + 3.0, 46.0, 26.0))
+            lx += 50.0
+
+        # Right-aligned `Clear` & prominent red `× Del (N)`
+        del_lbl = f"× Del ({total})"
+        del_w = max(72.0, len(del_lbl) * 6.5 + 16.0)
+        nb.button("btn_tr_bulk_del", del_lbl, accent=C.from_hex(0xDC2626), rect=(max_x - del_w, bar_y + 3.0, del_w, 26.0))
+        nb.button("btn_tr_sel_clear", "Esc", accent=C.from_hex(0x334155), rect=(max_x - del_w - 42.0, bar_y + 3.0, 38.0, 26.0))
+        return True
+
+    def _wire_track_bulk_handlers(self, nb: Any) -> None:
+        @nb.on_click("btn_tr_sel_range")
+        def _on_tr_sel_range(ctx: Any) -> None:
+            if self._tr_loop_range is not None:
+                b0, b1 = self._tr_loop_range
+                self._select_track_items_in_range(min(b0, b1), max(b0, b1), ctx=ctx)
+
+        @nb.on_click("btn_tr_sel_from_here")
+        def _on_tr_sel_from_here(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None:
+                return
+            anchor_b: float | None = None
+            for cl in tr.payload.get("clips") or ():
+                if str(cl.get("clip_id")) in self._tr_selected_clip_ids:
+                    sb = float(cl.get("start_beat", 0.0))
+                    anchor_b = sb if anchor_b is None else min(anchor_b, sb)
+            for au in tr.payload.get("automations") or ():
+                if str(au.get("auto_id")) in self._tr_selected_auto_ids:
+                    sb = float(au.get("start_beat", 0.0))
+                    anchor_b = sb if anchor_b is None else min(anchor_b, sb)
+            if anchor_b is None:
+                if self._tr_loop_range is not None:
+                    anchor_b = min(self._tr_loop_range)
+                else:
+                    anchor_b = max(0.0, float(self.tr_left_beat))
+            self._select_track_items_in_range(anchor_b, None, ctx=ctx)
+
+        @nb.on_click("btn_tr_nudge_m4")
+        def _on_nudge_m4(ctx: Any) -> None:
+            self._bulk_nudge_selected(-4.0, ctx)
+
+        @nb.on_click("btn_tr_nudge_m1")
+        def _on_nudge_m1(ctx: Any) -> None:
+            self._bulk_nudge_selected(-1.0, ctx)
+
+        @nb.on_click("btn_tr_nudge_p1")
+        def _on_nudge_p1(ctx: Any) -> None:
+            self._bulk_nudge_selected(1.0, ctx)
+
+        @nb.on_click("btn_tr_nudge_p4")
+        def _on_nudge_p4(ctx: Any) -> None:
+            self._bulk_nudge_selected(4.0, ctx)
+
+        @nb.on_click("btn_tr_bulk_del")
+        def _on_bulk_del(ctx: Any) -> None:
+            self._bulk_delete_selected(ctx)
+
+        @nb.on_click("btn_tr_sel_clear")
+        def _on_sel_clear(_ctx: Any) -> None:
+            self._tr_selected_clip_ids.clear()
+            self._tr_selected_auto_ids.clear()

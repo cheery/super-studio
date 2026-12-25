@@ -278,8 +278,8 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         b0 = self.tr_left_beat + (x0 - TR_LANE_W) / max(10.0, self.tr_px_per_beat)
         b1 = self.tr_left_beat + (x1 - TR_LANE_W) / max(10.0, self.tr_px_per_beat)
         lane_idx_map = {str(ln["lane_id"]): i for i, ln in enumerate(lanes)}
-        sel_c: set[str] = set()
-        sel_a: set[str] = set()
+        sel_c: set[str] = set(m.get("base_clips") or ()) if m.get("additive") else set()
+        sel_a: set[str] = set(m.get("base_autos") or ()) if m.get("additive") else set()
         for cl in tr.payload.get("clips") or ():
             li = lane_idx_map.get(str(cl.get("lane_id")), -1)
             if li < 0:
@@ -531,11 +531,15 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                         self._start_auto_block_interaction(ctx, tr, au, beat=beat, lane_id=lane_id, clicks=clicks)
                 return
 
-        # Shift+Drag on empty grid starts Track marquee multi-selection box!
-        if btn == "left" and shift_held:
-            self._tr_marquee = {"x0": lx, "y0": ly, "x1": lx, "y1": ly}
-            self._tr_selected_clip_ids.clear()
-            self._tr_selected_auto_ids.clear()
+        # Left-Drag on empty Track grid draws a marquee multi-selection box (plain drag replaces, Shift+Drag adds!)
+        if btn == "left":
+            self._tr_selected_lane_id = lane_id
+            base_c = set(self._tr_selected_clip_ids) if shift_held else set()
+            base_a = set(self._tr_selected_auto_ids) if shift_held else set()
+            self._tr_marquee = {"x0": lx, "y0": ly, "x1": lx, "y1": ly, "additive": bool(shift_held), "base_clips": base_c, "base_autos": base_a}
+            if not shift_held:
+                self._tr_selected_clip_ids.clear()
+                self._tr_selected_auto_ids.clear()
             return
 
         self._tr_selected_lane_id = lane_id
@@ -732,6 +736,8 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 lp_acc = 0x0891B2 if self._tr_loop_enabled else 0x475569
                 nb.button("btn_tr_loop_toggle", lp_lbl, accent=C.from_hex(lp_acc), rect=(bx, 87.0, lp_w, 28.0))
                 bx += lp_w + 3.0
+                nb.button("btn_tr_sel_range", "Sel", accent=C.from_hex(0x0369A1), rect=(bx, 87.0, 36.0, 28.0))
+                bx += 39.0
                 nb.button("btn_tr_loop_clear", "×", accent=C.from_hex(0x334155), rect=(bx, 87.0, 24.0, 28.0))
                 bx += 29.0
             else:
@@ -1338,6 +1344,8 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
             lx_b += 64.0
             sc.text(lx_b, bar_y + 9.0, "Enter = save · Drag ruler to loop", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
             return
+        if self._render_track_bulk_selection_bar(ctx, track, tx=tx, tw=tw, bar_y=bar_y, compact=compact):
+            return
         if self._render_selected_auto_inspector_bar(ctx, track, tx=tx, tw=tw, bar_y=bar_y, compact=compact):
             return
         if sel_lane_obj is not None and track.is_editable:
@@ -1364,11 +1372,13 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         sel_count = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)
         if track.is_editable and (sel_count > 0 or self._tr_clipboard):
             for wid, lbl, acc, bw_c, enabled_c in [
+                ("btn_tr_sel_from_here", "Sel→", 0x0369A1, 44.0, sel_count > 0),
                 ("btn_tr_copy", "Copy", 0x334155, 44.0, sel_count > 0),
                 ("btn_tr_paste", "Paste", 0x0284C7, 46.0, self._tr_clipboard is not None),
                 ("btn_tr_dup", "Dup", 0x4F46E5, 38.0, sel_count > 0),
+                ("btn_tr_bulk_del", "× Del", 0xDC2626, 48.0, sel_count > 0),
             ]:
-                if enabled_c and lx_b + bw_c < tx + tw - 190.0:
+                if enabled_c and lx_b + bw_c < tx + tw - 110.0:
                     nb.button(wid, lbl, accent=C.from_hex(acc), rect=(lx_b, bar_y + 3.0, bw_c, 26.0))
                     lx_b += bw_c + 4.0
             lx_b = self._render_track_variation_buttons(nb, C, track, bar_y, lx_b, tx + tw - 110.0)
