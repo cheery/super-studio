@@ -383,3 +383,38 @@ def test_bug032_svs_engine_forwards_note_shells_in_worker_job(tmp_path: Path) ->
     # Tail of note 2 (pitch 72 = C5 = 523 Hz, sliding +3 st -> D#5 = 622 Hz) rises cleanly above 580 Hz!
     assert float(np.max(plan.f0_hz[voiced[-10:]])) > 580.0
 
+
+def test_bug078_voice_bank_wasm_volume_shells_apply_exact_db() -> None:
+    """BUG-078: `volume` Note Shells apply exact dB attenuation/boost on `voice_bank` WASM synths (Acid 303)."""
+    import math
+    from engine.wasm_synth_engine import WasmSynthEngine
+
+    eng = WasmSynthEngine(persistent=False)
+    notes = (
+        {"pitch": 36, "start_beat": 0.0, "dur_beats": 1.5, "velocity": 96, "shells": [{"type": "volume", "gain_db": -12.0}]},
+        {"pitch": 36, "start_beat": 2.0, "dur_beats": 1.5, "velocity": 96},
+        {"pitch": 36, "start_beat": 4.0, "dur_beats": 1.5, "velocity": 96, "shells": [{"type": "volume", "gain_db": 6.0}]},
+    )
+    res = eng.render(
+        RenderRequest(
+            phrase_notes=notes,
+            length_bars=2.0,
+            bpm=120.0,
+            key="C minor",
+            voice_name="Acid303",
+            voice_role="instrument",
+            caption="acid",
+            model_ref="gestate_acid_303_v1",
+            params={"skip_eval": True},
+        )
+    )
+    sr = res.sample_rate
+
+    def _rms_db(t0: float, t1: float) -> float:
+        seg = res.audio[int(t0 * sr) : int(t1 * sr)]
+        return 20.0 * math.log10(float(np.sqrt(np.mean(seg**2))) + 1e-9)
+
+    r_quiet, r_mid, r_loud = _rms_db(0.05, 0.70), _rms_db(1.05, 1.70), _rms_db(2.05, 2.70)
+    assert r_mid - r_quiet >= 9.0
+    assert r_loud - r_mid >= 3.0
+

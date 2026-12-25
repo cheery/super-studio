@@ -225,6 +225,49 @@ def _biquad_highpass(audio: np.ndarray, sr: int, freq_hz: float, q: float = 0.70
     return _apply_biquad_cascade(audio, (_biquad_coeffs_highpass(sr, freq_hz, q=q),))
 
 
+# Instrument-physical sub-register high-pass cutoffs (`BUG-079`): removes subsonic/DC drift and
+# URMP room/HVAC rumble (`0–120 Hz`) via maximally-flat 4th-order Butterworth (`24 dB/oct`) without
+# attenuating any playable fundamental (e.g. violin G3 = 196 Hz is -0.12 dB at fc=125 Hz).
+STEM_RUMBLE_HPF_HZ: dict[str, float] = {
+    "violin": 125.0,
+    "woodwind": 125.0,
+    "acoustic_guitar": 60.0,
+    "electric_guitar": 60.0,
+    "cello": 48.0,
+    "strings": 45.0,
+    "brass": 45.0,
+    "piano": 24.0,
+    "electric_piano": 24.0,
+    "organ": 24.0,
+    "synth_pad": 24.0,
+    "bass": 24.0,
+    "drums": 24.0,
+}
+
+
+def apply_stem_rumble_hpf(
+    audio: np.ndarray,
+    sr: int,
+    instrument: str = "piano",
+) -> np.ndarray:
+    """Apply maximally-flat 4th-order Butterworth HPF tuned to `instrument`'s physical register (`BUG-079`)."""
+    arr = np.asarray(audio, dtype=np.float64)
+    if arr.size == 0:
+        return np.asarray(audio, dtype=np.float32)
+    fc = float(STEM_RUMBLE_HPF_HZ.get(str(instrument or "").strip().lower(), 24.0))
+    # True 4th-order Butterworth pole Qs: maximally flat passband, zero pre-ringing, 24 dB/oct rolloff
+    sections = (
+        _biquad_coeffs_highpass(int(sr), fc, q=0.5411961),
+        _biquad_coeffs_highpass(int(sr), fc, q=1.3065630),
+    )
+    if arr.ndim == 1:
+        st = np.column_stack([arr, arr])
+        out = _apply_biquad_cascade(st, sections, in_place=True)
+        return out[:, 0].astype(np.float32)
+    out = _apply_biquad_cascade(arr, sections, in_place=False)
+    return out.astype(np.float32)
+
+
 def _biquad_shelf(audio: np.ndarray, sr: int, freq_hz: float, gain_db: float, *, high: bool) -> np.ndarray:
     c = _biquad_coeffs_shelf(sr, freq_hz, gain_db, high=high)
     return audio if c is None else _apply_biquad_cascade(audio, (c,))
@@ -942,8 +985,9 @@ def apply_note_shells_to_audio(
     *,
     bpm: float = 120.0,
     apply_tremolo: bool = True,
+    apply_gain: bool = False,
 ) -> np.ndarray:
-    """Apply continuous `slide`, `vibrato`, and optional `tremolo` Note Shells to rendered audio (`SPEC-026`)."""
+    """Apply continuous `slide`, `vibrato`, `tremolo`, and optional `volume`/`swell`/`accent` Note Shells (`SPEC-026`)."""
     from core.shells import effective_note_duration, evaluate_note_shells, find_note_shell
 
     arr = ensure_stereo_f32(audio)
@@ -957,21 +1001,32 @@ def apply_note_shells_to_audio(
     has_pitch_mod = False
     has_trem = False
 
+    # Pre-sort note start times so `volume`/`swell` gain tails extend cleanly into decay without overlapping next hit
+    parsed_notes: list[tuple[float, float, tuple[dict[str, Any], ...]]] = []
     for nt in notes:
         shells = tuple(getattr(nt, "shells", ()) or (nt.get("shells") if isinstance(nt, Mapping) else ()) or ())
-        if not shells:
-            continue
-        p_shells = [s for s in shells if str(s.get("type", "")).lower() in ("slide", "vibrato", "grace", "fall")]
-        t_sh = find_note_shell(shells, "tremolo") if apply_tremolo else None
-        if not p_shells and t_sh is None:
-            continue
-
         if isinstance(nt, Mapping):
             s0_sec = float(nt.get("start_sec", float(nt.get("start_beat", 0.0)) * sec_per_beat))
             s1_sec = float(nt.get("end_sec", (float(nt.get("start_beat", 0.0)) + float(nt.get("dur_beats", 1.0))) * sec_per_beat))
         else:
             s0_sec = float(getattr(nt, "start_sec"))
             s1_sec = float(getattr(nt, "end_sec"))
+        parsed_notes.append((s0_sec, s1_sec, shells))
+    parsed_notes.sort(key=lambda item: item[0])
+
+    for ni, (s0_sec, s1_sec, shells) in enumerate(parsed_notes):
+        if not shells:
+            continue
+        p_shells = [s for s in shells if str(s.get("type", "")).lower() in ("slide", "vibrato", "grace", "fall")]
+        t_sh = find_note_shell(shells, "tremolo") if apply_tremolo else None
+        g_shells = (
+            [s for s in shells if str(s.get("type", "")).lower() in ("volume", "swell", "accent")]
+            if apply_gain
+            else []
+        )
+        if not p_shells and t_sh is None and not g_shells:
+            continue
+
         raw_dur = max(0.02, s1_sec - s0_sec)
         eff_dur = effective_note_duration(shells, raw_dur, sec_per_beat=sec_per_beat)
         i0 = max(0, int(round(s0_sec * sample_rate)))
@@ -999,11 +1054,35 @@ def apply_note_shells_to_audio(
             trem_env[i0:i1] *= (1.0 - depth) + depth * lfo
             has_trem = True
 
+        if g_shells:
+            # Extend gain window gently across release decay up to next note onset (click-free 5 ms ramp!)
+            next_s0 = next((ns0 for ns0, _ns1, _nsh in parsed_notes[ni + 1 :] if ns0 > s0_sec + 0.015), s0_sec + eff_dur + 0.18)
+            g_end_sec = min(s0_sec + eff_dur + 0.18, max(s0_sec + eff_dur, next_s0 - 0.004))
+            gi1 = min(n, int(round(g_end_sec * sample_rate)))
+            g_len = max(1, gi1 - i0)
+            g_ctrl = np.empty(n_ctrl, dtype=np.float64)
+            for ci in range(n_ctrl):
+                _pst, am, _bm, _ob = evaluate_note_shells(g_shells, float(t_ctrl[ci]), raw_dur, sec_per_beat=sec_per_beat)
+                g_ctrl[ci] = max(0.05, min(3.0, float(am)))
+            g_win = np.interp(np.linspace(0.0, eff_dur, g_len, dtype=np.float64), t_ctrl, g_ctrl)
+            ramp_n = min(g_len // 3, max(1, int(round(0.005 * sample_rate))))
+            if ramp_n > 1:
+                w_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, ramp_n, dtype=np.float64)))
+                g_win[:ramp_n] = 1.0 + (g_win[:ramp_n] - 1.0) * w_in
+                w_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, ramp_n, dtype=np.float64)))
+                g_win[-ramp_n:] = 1.0 + (g_win[-ramp_n:] - 1.0) * w_out
+            trem_env[i0:gi1] *= g_win
+            has_trem = True
+
     out = arr
     if has_pitch_mod:
         out = apply_pitch_contour_dsp(out, sample_rate, pitch_st)
     if has_trem:
-        out = (out.astype(np.float64) * trem_env[:, None]).astype(np.float32)
+        scaled = out.astype(np.float64) * trem_env[:, None]
+        pk = float(np.max(np.abs(scaled))) if len(scaled) else 0.0
+        if pk > 0.98:
+            scaled *= 0.98 / pk
+        out = scaled.astype(np.float32)
     return out
 
 

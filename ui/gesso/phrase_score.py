@@ -1782,6 +1782,17 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         sh_y = py + ph - 38.0 - sh_h
         phr_autos = list(phrase.payload.get("automations") or ()) if phrase is not None else []
         au_y = sh_y - 30.0
+        self._render_lyrics_melody_bar(
+            ctx,
+            phrase,
+            notes,
+            rx,
+            rw,
+            info_y=info_y,
+            au_y=au_y,
+            has_syls=bool(syls),
+            has_warn=bool(active_warn and (not is_inst_voice or syls)),
+        )
         _act_v = self._active_voice()
         _is_svs_v = (_act_v is not None and str(_act_v.payload.get("engine_id") or "") == "finnish_svs")
         _can_add_auto = (

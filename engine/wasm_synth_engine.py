@@ -406,8 +406,11 @@ class WasmSynthEngine:
             eff_dur = effective_note_duration(shells, raw_dur, sec_per_beat=sec_per_beat_req) if (shells and cart.polyphony_mode == "voice_bank") else raw_dur
             vel = float(n.velocity)
             if shells and cart.polyphony_mode == "voice_bank":
-                _p, a_m, _b, _o = evaluate_note_shells(shells, 0.01, raw_dur, sec_per_beat=sec_per_beat_req)
-                vel = max(0.05, min(1.0, vel * a_m))
+                # Keep `accent` driving native synth filter bite; `volume`/`swell`/`tremolo`/`slide`/`vibrato`
+                # are applied post-render with exact dB precision via `apply_note_shells_to_audio(..., apply_gain=True)`!
+                acc_sh = find_note_shell(shells, "accent")
+                if acc_sh is not None:
+                    vel = max(0.05, min(1.0, vel * float(acc_sh.get("boost", 1.35))))
             score_notes.append(
                 ScoreNote(start_sec=n_start_s, end_sec=n_start_s + eff_dur, pitch=int(n.pitch), velocity=vel)
             )
@@ -644,6 +647,18 @@ class WasmSynthEngine:
                 audio, native_sr, worker_res = _exec_worker_job(job, out_pcm, out_wav, tmp_dir)
                 if native_sr != int(request.sample_rate):
                     audio = resample_linear(audio, native_sr, int(request.sample_rate))
+
+            if cart.polyphony_mode == "voice_bank" and shell_notes:
+                from .mixer_dsp import apply_note_shells_to_audio
+
+                audio = apply_note_shells_to_audio(
+                    audio,
+                    int(request.sample_rate),
+                    shell_notes,
+                    bpm=float(request.bpm),
+                    apply_tremolo=True,
+                    apply_gain=True,
+                )
 
         nonfinite = int(worker_res.get("wasm_nonfinite_samples", 0))
         if nonfinite > 0:

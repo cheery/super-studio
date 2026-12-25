@@ -252,3 +252,31 @@ def test_runner_sibling_context_wav_and_commandbus_fail_closed(tmp_path: Path) -
     assert captured_ctx[0]["instrument"] == "drums"
     assert captured_ctx[0]["ctx_path"] is not None
     assert captured_ctx[0]["ctx_peak"] > 0.5
+
+
+def test_bug079_stem_rumble_hpf_removes_sub_register_hum_preserves_fundamentals() -> None:
+    """`apply_stem_rumble_hpf` crushes URMP 20-50 Hz room rumble while preserving instrument fundamentals."""
+    from engine.mixer_dsp import apply_stem_rumble_hpf
+
+    sr = 44100
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    # Violin: 30 Hz HVAC rumble + lowest physical note G3 (196 Hz)
+    rumble = 0.5 * np.sin(2.0 * np.pi * 30.0 * t)
+    g3 = 0.5 * np.sin(2.0 * np.pi * 196.0 * t)
+    out_rumble = apply_stem_rumble_hpf(rumble, sr, "violin")[sr // 2 :]
+    out_g3 = apply_stem_rumble_hpf(g3, sr, "violin")[sr // 2 :]
+    att_rumble_db = 20.0 * np.log10(float(np.sqrt(np.mean(out_rumble ** 2)) + 1e-12) / float(np.sqrt(np.mean(rumble[sr // 2 :] ** 2))))
+    att_g3_db = 20.0 * np.log10(float(np.sqrt(np.mean(out_g3 ** 2)) + 1e-12) / float(np.sqrt(np.mean(g3[sr // 2 :] ** 2))))
+    assert att_rumble_db < -40.0, f"Expected >40 dB rejection at 30 Hz for violin, got {att_rumble_db:.1f} dB"
+    assert abs(att_g3_db) < 0.5, f"Expected flat passband at G3 (196 Hz), got {att_g3_db:+.2f} dB"
+
+    # Drums / Bass: 45 Hz sub-kick preserved flat, 5 Hz subsonic drift crushed
+    sub_kick = 0.5 * np.sin(2.0 * np.pi * 45.0 * t)
+    dc_drift = 0.5 * np.sin(2.0 * np.pi * 5.0 * t)
+    out_kick = apply_stem_rumble_hpf(sub_kick, sr, "drums")[sr // 2 :]
+    out_dc = apply_stem_rumble_hpf(dc_drift, sr, "bass")[sr // 2 :]
+    att_kick_db = 20.0 * np.log10(float(np.sqrt(np.mean(out_kick ** 2)) + 1e-12) / float(np.sqrt(np.mean(sub_kick[sr // 2 :] ** 2))))
+    att_dc_db = 20.0 * np.log10(float(np.sqrt(np.mean(out_dc ** 2)) + 1e-12) / float(np.sqrt(np.mean(dc_drift[sr // 2 :] ** 2))))
+    assert abs(att_kick_db) < 0.5, f"Expected flat sub-kick at 45 Hz, got {att_kick_db:+.2f} dB"
+    assert att_dc_db < -40.0, f"Expected >40 dB subsonic rejection at 5 Hz, got {att_dc_db:.1f} dB"
+

@@ -1011,6 +1011,31 @@ class GessoEditorHandlersMixin:
             else:
                 self.run_command(format_command("lyrics.attach", phrase.id, "new"), ctx=ctx)
 
+        @nb.on_change("lyr_mel_contour_sel")
+        def _on_lyr_mel_contour(ctx: Any) -> None:
+            sel = str(ctx.value("lyr_mel_contour_sel") or "arch").strip().lower()
+            if sel:
+                self._lyr_mel_contour = sel
+
+        @nb.on_click("btn_lyr_to_melody")
+        def _on_lyr_to_melody(ctx: Any) -> None:
+            self._run_lyrics_to_melody_action(ctx, bump_seed=False)
+
+        @nb.on_click("btn_lyr_reintonate")
+        def _on_lyr_reintonate(ctx: Any) -> None:
+            self._run_lyrics_reintonate_action(ctx, bump_seed=False)
+
+        @nb.on_click("btn_lyr_mel_rnd")
+        def _on_lyr_mel_rnd(ctx: Any) -> None:
+            phrase = self._active_phrase()
+            if phrase is None:
+                return
+            notes = list(phrase.payload.get("notes") or ())
+            if notes:
+                self._run_lyrics_reintonate_action(ctx, bump_seed=True)
+            else:
+                self._run_lyrics_to_melody_action(ctx, bump_seed=True)
+
         # --- Voice Editor Handlers (`SPEC-016`) ---
 
         @nb.on_change("voice_ed_sel")
@@ -1442,4 +1467,156 @@ class GessoEditorHandlersMixin:
             f = self._focal_node()
             if f is not None and f.kind == "decimal":
                 self.run_command(format_command("decimal.derive", f.id, op="offset", delta="-10", replace_id=f.id), ctx=ctx)
+
+    # --- WRK-076: Finnish Lyrics -> Prosody Melody & Intonation Bar (`SPEC-073`) ---
+
+    def _lyrics_melody_selection_scope(
+        self, notes: list[dict[str, Any]]
+    ) -> tuple[str, float | None, float | None, list[int] | None, str]:
+        """Return `(scope_kind, start_beat, end_beat, note_indices, badge_label)`."""
+        gsel = getattr(self, "_pr_grid_sel", None)
+        if gsel is not None and len(gsel) == 2 and float(gsel[1]) > float(gsel[0]) + 1e-4:
+            b0, b1 = round(float(gsel[0]), 4), round(float(gsel[1]), 4)
+            return ("grid", b0, b1, None, f"Grid {b0:g}–{b1:g}b")
+        sel_idxs = sorted(i for i in getattr(self, "selected_note_indices", set()) if 0 <= i < len(notes))
+        if sel_idxs:
+            b0 = min(float(Decimal(str(notes[i].get("start_beat", 0)))) for i in sel_idxs)
+            b1 = max(
+                float(Decimal(str(notes[i].get("start_beat", 0))))
+                + max(0.25, float(Decimal(str(notes[i].get("dur_beats", 0.5)))))
+                for i in sel_idxs
+            )
+            return ("notes", round(b0, 4), round(b1, 4), sel_idxs, f"Sel {len(sel_idxs)}n ({b0:g}–{b1:g}b)")
+        return ("full", None, None, None, "Full phrase")
+
+    def _render_lyrics_melody_bar(
+        self,
+        ctx: Any,
+        phrase: Any,
+        notes: list[dict[str, Any]],
+        rx: float,
+        rw: float,
+        *,
+        info_y: float,
+        au_y: float,
+        has_syls: bool,
+        has_warn: bool,
+    ) -> None:
+        if phrase is None:
+            return
+        min_y = info_y + (62.0 if has_warn else 40.0)
+        avail_h = au_y - min_y - 4.0
+        if avail_h < 28.0:
+            return
+        sc = ctx.screen
+        nb = self.notebook
+        Color = self.gesso.Color
+        scope_kind, _b0, _b1, _idxs, scope_lbl = self._lyrics_melody_selection_scope(notes)
+        is_scoped = scope_kind != "full"
+        if avail_h >= 46.0:
+            sc.text(
+                rx + 12.0, min_y + 1.0,
+                "✦ Lyrics → Melody",
+                font_size=9.5, bold=True, color=Color.from_hex(0xCBD5E1),
+            )
+            sc.text(
+                rx + rw - 12.0 - min(130.0, len(scope_lbl) * 5.8 + 4.0), min_y + 1.0,
+                self._trunc(scope_lbl, 130.0, 9.2, mono=True),
+                font_size=9.2, mono=True,
+                color=Color.from_hex(0x38BDF8 if is_scoped else 0x64748B),
+            )
+            bar_y = min_y + 16.0
+        else:
+            bar_y = min_y
+
+        card_x = rx + 10.0
+        card_w = rw - 20.0
+        sc.rounded_rect(
+            card_x, bar_y, card_w, 28.0, corner_radius=5,
+            fill=Color.from_hex(0x0D1526),
+            border_width=1.0,
+            border_color=Color.from_hex(0x38BDF8 if is_scoped else 0x1E293B),
+        )
+        contour_val = str(getattr(self, "_lyr_mel_contour", "arch"))
+        contour_opts = [
+            ("arch", "Arch"),
+            ("anthem", "Anthem"),
+            ("conversational", "Speech"),
+            ("fall", "Fall"),
+            ("syncopated", "Syncop"),
+        ]
+        gap = 4.0
+        inner_w = max(200.0, card_w - 8.0)
+        dd_w = min(84.0, inner_w * 0.30)
+        rnd_w = 36.0
+        rem_w = max(90.0, inner_w - dd_w - rnd_w - 3.0 * gap)
+        mel_w = round(rem_w * 0.46, 1)
+        int_w = round(rem_w - mel_w, 1)
+
+        bx = card_x + 4.0
+        by = bar_y + 3.0
+        nb.dropdown("lyr_mel_contour_sel", "", contour_opts, value=contour_val, rect=(bx, by, dd_w, 22.0))
+        bx += dd_w + gap
+        can_mel = phrase.is_editable and has_syls
+        nb.button(
+            "btn_lyr_to_melody",
+            "✦ Mel",
+            accent=Color.from_hex(0x7C3AED if can_mel else 0x334155),
+            rect=(bx, by, mel_w, 22.0),
+        )
+        bx += mel_w + gap
+        can_int = phrase.is_editable and bool(notes)
+        nb.button(
+            "btn_lyr_reintonate",
+            "♪ Intonoi",
+            accent=Color.from_hex(0x0F766E if can_int else 0x334155),
+            rect=(bx, by, int_w, 22.0),
+        )
+        bx += int_w + gap
+        nb.button(
+            "btn_lyr_mel_rnd",
+            "Rnd",
+            accent=Color.from_hex(0x4F46E5 if (can_mel or can_int) else 0x334155),
+            rect=(bx, by, rnd_w, 22.0),
+        )
+
+    def _run_lyrics_to_melody_action(self, ctx: Any, *, bump_seed: bool = False) -> None:
+        phrase = self._active_phrase()
+        if phrase is None:
+            return
+        if bump_seed:
+            self._lyr_mel_seed = int(getattr(self, "_lyr_mel_seed", 42)) + 1
+        seed = int(getattr(self, "_lyr_mel_seed", 42))
+        contour = str(getattr(self, "_lyr_mel_contour", "arch"))
+        notes = list(phrase.payload.get("notes") or ())
+        scope_kind, b0, b1, _idxs, _lbl = self._lyrics_melody_selection_scope(notes)
+        kw_cmd: dict[str, Any] = {"contour": contour, "seed": seed}
+        if scope_kind in ("grid", "notes") and b0 is not None and b1 is not None:
+            kw_cmd["start"] = b0
+            kw_cmd["end"] = b1
+        v = self._active_voice()
+        if v is not None:
+            kw_cmd["voice"] = v.id
+        self.run_command(format_command("lyrics.to_melody", phrase.id, **kw_cmd), ctx=ctx)
+
+    def _run_lyrics_reintonate_action(self, ctx: Any, *, bump_seed: bool = False) -> None:
+        phrase = self._active_phrase()
+        if phrase is None:
+            return
+        if bump_seed:
+            self._lyr_mel_seed = int(getattr(self, "_lyr_mel_seed", 42)) + 1
+        seed = int(getattr(self, "_lyr_mel_seed", 42))
+        contour = str(getattr(self, "_lyr_mel_contour", "arch"))
+        notes = list(phrase.payload.get("notes") or ())
+        scope_kind, b0, b1, sel_idxs, _lbl = self._lyrics_melody_selection_scope(notes)
+        kw_cmd: dict[str, Any] = {"contour": contour, "seed": seed}
+        if sel_idxs:
+            kw_cmd["indices"] = ",".join(str(i) for i in sel_idxs)
+        elif scope_kind == "grid" and b0 is not None and b1 is not None:
+            kw_cmd["start"] = b0
+            kw_cmd["end"] = b1
+        v = self._active_voice()
+        if v is not None:
+            kw_cmd["voice"] = v.id
+        self.run_command(format_command("lyrics.reintonate", phrase.id, **kw_cmd), ctx=ctx)
 

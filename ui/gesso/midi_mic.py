@@ -41,6 +41,7 @@ class GessoMidiMicMixin:
         self._midi_perc_pitches: set[int] = set()
         self._midi_quantize: str = "snap"  # "off" | "snap" | "0.25" | "0.5" | "1.0"
         self._midi_rec_mode: str = "overdub"  # "overdub" | "replace"
+        self._midi_vel_to_vol: bool = False  # True -> convert recorded MIDI velocities into explicit `volume` Note Shells!
         self._midi_session: MidiRecordingSession | None = None
         self._midi_started_playback: bool = False
         self._midi_rec_start_mono: float = 0.0
@@ -371,6 +372,14 @@ class GessoMidiMicMixin:
         if rec_n > 0 or cc_streams:
             undo_before = len(g._undo_stack)
             payload = phr.payload_copy()
+            if rec_n > 0 and getattr(self, "_midi_vel_to_vol", False):
+                from core.shells import apply_note_shell
+
+                for nt_m in merged:
+                    vel_i = max(1, min(127, int(nt_m.get("velocity", 96))))
+                    gdb = round(max(-18.0, min(6.0, 20.0 * math.log10(vel_i / 96.0))), 1)
+                    if abs(gdb) >= 0.8:
+                        nt_m["shells"] = apply_note_shell(nt_m.get("shells"), "volume", gain_db=gdb)
             if rec_n > 0:
                 payload["notes"] = merged
                 payload["length_bars"] = Decimal(f"{new_bars:g}")
@@ -1411,6 +1420,12 @@ class GessoMidiMicMixin:
             self._midi_rec_mode = str(ctx.value("midi_mode_sel")).strip() or "overdub"
             self._render_studio(ctx)
 
+        @nb.on_click("btn_midi_vel_to_vol")
+        def _on_midi_vel_to_vol(ctx: Any) -> None:
+            self._midi_vel_to_vol = not getattr(self, "_midi_vel_to_vol", False)
+            ctx.toast("MIDI Vel → Volume Shells ON" if self._midi_vel_to_vol else "MIDI Vel → Volume Shells OFF")
+            self._render_studio(ctx)
+
         @nb.on_change("midi_preview_sel")
         def _on_midi_preview_sel(ctx: Any) -> None:
             val = str(ctx.value("midi_preview_sel")).strip() or "revolver"
@@ -1693,7 +1708,15 @@ class GessoMidiMicMixin:
             "midi_mode_sel", "",
             [("overdub", "Overdub"), ("replace", "Replace")],
             value=self._midi_rec_mode,
-            rect=(mx + 302.0, my + 146.0, mw - 316.0, 26.0),
+            rect=(mx + 298.0, my + 146.0, max(92.0, mw - 418.0), 26.0),
+            layer=10,
+        )
+        v2v_on = bool(getattr(self, "_midi_vel_to_vol", False))
+        nb.button(
+            "btn_midi_vel_to_vol",
+            "✦ Vel→Vol" if v2v_on else "○ Vel→Vol",
+            accent=C.from_hex(0x7C3AED if v2v_on else 0x334155),
+            rect=(mx + mw - 112.0, my + 146.0, 98.0, 26.0),
             layer=10,
         )
 

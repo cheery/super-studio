@@ -4,13 +4,9 @@
 
 ## Now (WIP Limit: 1)
 
-*(Empty — ready to pull next card from `## Next`)*
+*(Empty — ready to pull next card from `## Next`.)*
 
 ## Next (Ordered Roadmap)
-
-### WRK-076: [Local] Finnish Lyrics → Prosody Rhythm & Chord-Aware Melody Generator (`✦ Lyrics → Melody` & Re-Intonate)
-- **Because:** Manually clicking 1:1 syllable-aligned vocal rhythms in the Piano Roll and then intonating them to fit the song's chords/key is tedious, even though `engine/finnish.py` already knows exact Finnish syllabification, word-initial primary stress, long vowels/diphthongs, and geminates, and Super Studio knows the project's key signature and sibling Track chords.
-- **Postcondition:** Pure-stdlib Finnish prosody rhythm & chord-aware melody generator (`core/lyrics_melody.py`, `G06` clean) supporting (1) `lyrics.to_melody` (`✦ Lyrics → Melody`) generating exact 1:1 syllable-aligned rhythm + chord/key-aware melody contours (`arch`, `anthem`, `conversational`, `fall`, `syncopated`) with instant `Seed / Rnd` audition, voice-range awareness (`core/instrument_ranges.py`), and **selection/beat-range placement (`start=<b0> end=<b1>` or active Piano Roll selection/loop range)** splicing cleanly into the chosen span without disturbing surrounding notes; and (2) `lyrics.reintonate` ("Rytmi lukossa → Intonoi uudelleen") preserving existing note timings while generating fresh chord/key-fitting pitch contours for either the full phrase or **only the selected notes** — exposed via fail-closed 1-step-Undo CommandBus verbs and Phrase Editor Lyrics panel buttons (`✦ Lyrics → Melody`, `♪ Intonoi`, contour picker, `Rnd`, plus live selection span badge).
 
 ### WRK-048: [Optional / Future] Out-of-Process CLAP / LV2 / VST3 Plugin Worker Bridge (`SPEC-040`)
 - **Because:** External musicians/collaborators occasionally want existing CLAP, LV2, or VST3/VSTi synths and effects, yet loading binary plugins in-process or embedding native plugin GUIs inside Gesso would compromise Super Studio's crash isolation, zero-GIL C audio engine, clean GPU UI, and provenance-first portability.
@@ -20,6 +16,11 @@
 ## Done
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-063`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-076: [Local] Finnish Lyrics → Prosody Rhythm & Chord-Aware Melody Generator (`✦ Lyrics → Melody` & Re-Intonate) (`SPEC-073`)
+- **Because:** Manually clicking 1:1 syllable-aligned vocal rhythms in the Piano Roll and then intonating them to fit the song's chords/key is tedious, even though Super Studio already knows exact Finnish syllabification, word-initial primary stress, long vowels/diphthongs, key signatures, Phrase Masks, and sibling Track chords.
+- **Spec:** `specs/073-finnish-lyrics-prosody-melody.md`
+- **Postcondition:** Shipped pure-stdlib `core/lyrics_melody.py` (`G06` clean) with exact 1:1 Finnish syllabification parity against `engine/finnish.py::syllabify_text`, 100%-legato ("yhteen pötköön") breath-group rhythm allocation with punctuation/newline breaths, word-initial primary stress & heavy-syllable weighting, 5 deterministic chord- & key-aware contours (`arch`, `anthem`, `conversational`, `fall`, `syncopated`), voice-range awareness (`core/instrument_ranges.py`), beat-range splicing (`start`/`end`), and rhythm-locked re-intonation (`reintonate_phrase_notes` preserving `start_beat`, `dur_beats`, `velocity`, `syllable`, and `shells`); wired fail-closed 1-step-Undo `lyrics.to_melody` & `lyrics.reintonate` (`ui/cmd/phrase_voice_score.py`, automatically reading Phrase Masks or overlapping non-drum Track siblings); and added the Phrase Editor **`✦ Lyrics → Melody`** bar (`ui/gesso/{phrase_score,handlers_editors,chrome}.py`: contour picker, `✦ Mel`, `♪ Intonoi`, `Rnd`, live cyan `Grid`/`Sel` scope badge); verified by `tests/test_wrk076_finnish_lyrics_melody.py` + shells/compat/headless suites (`21 passed`), visually inspected PNGs (`/tmp/wrk076_lyrics_melody_ui.png`, `/tmp/wrk076_lyrics_melody_selection.png`), ear-checked real `finnish_svs_v3.pt` vocal render over `Am | F | C | G` (`/tmp/wrk076_lyrics_melody_earcheck.wav`), and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
 
 ### WRK-007-full: [Modal — Month 3] Expressive Neural Drums & Percussion + Polyphonic MPE Pitch-Bend (`pitch_frac` / `f0_hz`) + Cross-Element Context-Conditioned Stem Synth (`SPEC-072`)
 - **Because:** `WRK-007-light` covered 12 pitched instruments on a discrete 88-key MIDI grid with zero drums/percussion and no native continuous per-note pitch bend or sibling-band acoustic context conditioning.

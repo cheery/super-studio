@@ -692,6 +692,245 @@ class CmdPhraseVoiceScoreMixin:
             canon = format_command("lyrics.attach", pid, tid)
             return f"Attached lyrics `{tid}` to {pid}", res, True, canon
 
+        if v in ("lyrics.to_melody", "lyrics.reintonate"):
+            from core.instrument_ranges import resolve_instrument_range
+            from core.lyrics_melody import (
+                MELODY_CONTOURS,
+                generate_lyrics_melody,
+                reintonate_phrase_notes,
+            )
+            from core.procedural import compute_phrase_mask_spans
+            from core.track_context import find_phrase_contexts_in_track
+
+            if len(args) < 1:
+                if v == "lyrics.to_melody":
+                    raise ValueError(
+                        "Usage: lyrics.to_melody <phrase_id> [contour=arch|anthem|conversational|fall|syncopated] "
+                        "[seed=42] [start=<b0>] [end=<b1>] [range=55-76] [voice=<vid>] [text=\"...\"]"
+                    )
+                raise ValueError(
+                    "Usage: lyrics.reintonate <phrase_id> [contour=arch|anthem|conversational|fall|syncopated] "
+                    "[seed=42] [indices=0,1,...] [start=<b0>] [end=<b1>] [range=55-76] [voice=<vid>]"
+                )
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"`{v}` expects a `phrase` node, got `{phrase.kind}` ({pid})")
+            if not phrase.is_editable:
+                raise ValueError(f"Phrase `{pid}` is derived/immutable — Thaw a copy before editing melody")
+
+            contour = str(kw.get("contour", "arch")).strip().lower()
+            if contour not in MELODY_CONTOURS:
+                raise ValueError(f"Unknown contour `{contour}` (valid: {', '.join(MELODY_CONTOURS)})")
+            try:
+                seed = int(str(kw.get("seed", "42")).strip())
+            except ValueError as exc:
+                raise ValueError(f"`seed` must be an integer, got {kw.get('seed')!r}") from exc
+
+            start_b: float | None = None
+            end_b: float | None = None
+            if "start" in kw and str(kw["start"]).strip() != "":
+                start_b = float(kw["start"])
+            if "end" in kw and str(kw["end"]).strip() != "":
+                end_b = float(kw["end"])
+            if end_b is not None and start_b is None:
+                start_b = 0.0
+            if start_b is not None and end_b is not None and end_b <= start_b + 1e-4:
+                raise ValueError(f"`end` ({end_b}) must be greater than `start` ({start_b})")
+
+            # Resolve comfort pitch range (explicit `range=lo-hi` > `voice=` > vocal default G3..E5)
+            low_m, high_m = 55, 76
+            if "range" in kw and str(kw["range"]).strip():
+                rm = re.match(r"^\s*(\d+)\s*[-:]\s*(\d+)\s*$", str(kw["range"]))
+                if not rm:
+                    raise ValueError(f"`range` must be `<lo>-<hi>` MIDI (e.g. 55-76), got {kw['range']!r}")
+                low_m, high_m = int(rm.group(1)), int(rm.group(2))
+                if not (24 <= low_m < high_m <= 108):
+                    raise ValueError(f"`range` MIDI bounds invalid: {low_m}-{high_m}")
+            elif kw.get("voice"):
+                vid_r = self._resolve_node_ref(kw["voice"])
+                vnode = g.get(vid_r)
+                if vnode.kind == "voice":
+                    spec = resolve_instrument_range(vnode.payload, voice_label=vnode.name or vnode.label)
+                    if spec is not None:
+                        low_m, high_m = int(spec.comfort_min), int(spec.comfort_max)
+
+            # Resolve key + bar-scoped key_changes
+            projs = g.nodes(kind="project")
+            proj_key = str(projs[0].payload.get("key") or "C major").strip() if projs else "C major"
+            eff_key = str(phrase.payload.get("key") or "").strip() or proj_key
+            key_changes = list(phrase.payload.get("key_changes") or ())
+            ts = str(phrase.payload.get("time_sig") or "4/4")
+            cur_bars = float(Decimal(str(phrase.payload.get("length_bars", 4))))
+
+            # Resolve harmonic chord spans: (1) Phrase Mask -> (2) overlapping non-drum Track siblings -> (3) key tonic triad
+            chord_spans: list[tuple[float, float, set[int]]] | None = None
+            mask_pid = str(phrase.metadata.get("mask_phrase_id") or "").strip()
+            if mask_pid and mask_pid in g and g.get(mask_pid).kind == "phrase":
+                m_spans, _ = compute_phrase_mask_spans(g.get(mask_pid).payload)
+                if m_spans:
+                    chord_spans = [
+                        (float(s["start_beat"]), float(s["end_beat"]), {int(pc) % 12 for pc in s["pcs"]})
+                        for s in m_spans
+                    ]
+            if not chord_spans:
+                bpb_p = beats_per_bar(ts)
+                total_p_beats = max(bpb_p, cur_bars * bpb_p)
+                shifted_sib_notes: list[dict[str, Any]] = []
+                for tr in g.nodes(kind="track"):
+                    ctxs = find_phrase_contexts_in_track(g, tr.id, pid)
+                    if not ctxs:
+                        continue
+                    for sib in ctxs[0].siblings:
+                        if not sib.event.phrase_id or sib.event.phrase_id not in g:
+                            continue
+                        if sib.event.voice_id and sib.event.voice_id in g:
+                            sv = g.get(sib.event.voice_id)
+                            sdp = sv.payload.get("default_params") or {}
+                            if str(sdp.get("instrument", "")).lower() == "drums" or str(sv.payload.get("role", "")).lower() == "vocal":
+                                continue
+                        sp_node = g.get(sib.event.phrase_id)
+                        if sp_node.kind != "phrase" or sp_node.payload.get("drum_map"):
+                            continue
+                        for snt in sp_node.payload.get("notes") or ():
+                            if not isinstance(snt, Mapping):
+                                continue
+                            ns = float(Decimal(str(snt.get("start_beat", 0)))) + float(sib.rel_start_beat)
+                            nd = max(0.0625, float(Decimal(str(snt.get("dur_beats", snt.get("duration_beats", 0.5))))))
+                            if ns + nd <= 0.0 or ns >= total_p_beats:
+                                continue
+                            shifted_sib_notes.append({
+                                "start_beat": max(0.0, ns),
+                                "dur_beats": min(total_p_beats - max(0.0, ns), ns + nd - max(0.0, ns)),
+                                "pitch": int(snt.get("pitch", 60)),
+                            })
+                    if shifted_sib_notes:
+                        break
+                if shifted_sib_notes:
+                    s_spans, _ = compute_phrase_mask_spans({
+                        "time_sig": ts,
+                        "length_bars": cur_bars,
+                        "notes": shifted_sib_notes,
+                    })
+                    if s_spans:
+                        chord_spans = [
+                            (float(s["start_beat"]), float(s["end_beat"]), {int(pc) % 12 for pc in s["pcs"]})
+                            for s in s_spans
+                        ]
+
+            p = phrase.payload_copy()
+            existing_notes = [dict(n) for n in (p.get("notes") or ())]
+
+            if v == "lyrics.to_melody":
+                raw_text_override = kw.get("text")
+                if raw_text_override is None and len(args) >= 2:
+                    raw_text_override = args[1]
+                if raw_text_override is not None:
+                    lyr_txt = str(raw_text_override)
+                else:
+                    lnid = str(p.get("lyrics_node_id") or "").strip()
+                    if lnid and lnid in g:
+                        lyr_txt = g.get(lnid).as_text()
+                    else:
+                        lyr_txt = str(p.get("lyrics_text") or "")
+
+                new_notes, new_bars, gen_cnt, used_span = generate_lyrics_melody(
+                    lyr_txt,
+                    existing_notes=existing_notes,
+                    start_beat=start_b,
+                    end_beat=end_b,
+                    length_bars=cur_bars,
+                    time_sig=ts,
+                    key=eff_key,
+                    key_changes=key_changes,
+                    chord_spans=chord_spans,
+                    contour=contour,
+                    seed=seed,
+                    low_midi=low_m,
+                    high_midi=high_m,
+                )
+                p["notes"] = new_notes
+                p["length_bars"] = int(new_bars) if float(new_bars).is_integer() else round(float(new_bars), 4)
+                if raw_text_override is not None and start_b is None and not str(p.get("lyrics_node_id") or "").strip():
+                    p["lyrics_text"] = lyr_txt
+                res = c.update_node(pid, {"payload": p})
+                with c._lock:
+                    casc = c.runner.cascade_stale_procedural_phrases(c.graph, pid)
+                    if casc:
+                        c._save()
+                        res = {**res, "cascaded_ids": list(casc), "state": c.get_state()}
+                self._call_hook("on_graph_changed")
+                canon = format_command(
+                    "lyrics.to_melody",
+                    pid,
+                    contour=contour,
+                    seed=seed,
+                    start=start_b,
+                    end=end_b,
+                    range=kw.get("range"),
+                    voice=kw.get("voice"),
+                    text=raw_text_override,
+                )
+                span_lbl = f" [{used_span[0]:g}–{used_span[1]:g}b]" if start_b is not None else ""
+                return (
+                    f"Generated {gen_cnt} legato note(s) ({contour}, seed={seed}){span_lbl}",
+                    {"generated": gen_cnt, "span": list(used_span), "contour": contour, "seed": seed, **res},
+                    True,
+                    canon,
+                )
+
+            # `lyrics.reintonate`
+            target_indices: list[int] | None = None
+            if "indices" in kw and str(kw["indices"]).strip():
+                raw_idxs = [tok.strip() for tok in str(kw["indices"]).split(",") if tok.strip()]
+                try:
+                    target_indices = [int(tok) for tok in raw_idxs]
+                except ValueError as exc:
+                    raise ValueError(f"`indices` must be comma-separated integers, got {kw['indices']!r}") from exc
+                oob = [i for i in target_indices if not (0 <= i < len(existing_notes))]
+                if oob:
+                    raise IndexError(f"`indices` out of range (0..{len(existing_notes) - 1}): {oob}")
+
+            new_notes, mod_cnt = reintonate_phrase_notes(
+                existing_notes,
+                target_indices=target_indices,
+                start_beat=start_b,
+                end_beat=end_b,
+                time_sig=ts,
+                key=eff_key,
+                key_changes=key_changes,
+                chord_spans=chord_spans,
+                contour=contour,
+                seed=seed,
+                low_midi=low_m,
+                high_midi=high_m,
+            )
+            p["notes"] = new_notes
+            res = c.update_node(pid, {"payload": p})
+            with c._lock:
+                casc = c.runner.cascade_stale_procedural_phrases(c.graph, pid)
+                if casc:
+                    c._save()
+                    res = {**res, "cascaded_ids": list(casc), "state": c.get_state()}
+            self._call_hook("on_graph_changed")
+            canon = format_command(
+                "lyrics.reintonate",
+                pid,
+                contour=contour,
+                seed=seed,
+                indices=kw.get("indices"),
+                start=start_b,
+                end=end_b,
+                range=kw.get("range"),
+                voice=kw.get("voice"),
+            )
+            return (
+                f"Re-intonated {mod_cnt} note(s) ({contour}, seed={seed})",
+                {"reintonated": mod_cnt, "contour": contour, "seed": seed, **res},
+                True,
+                canon,
+            )
+
         # ---- Voice & Instrument Commands (`SPEC-016`) ----
         if v == "voice.create":
             name = kw.get("name") or (args[0] if args else f"Voice {len(g.nodes(kind='voice')) + 1}")

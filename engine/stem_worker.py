@@ -228,6 +228,7 @@ class StemWorkerState:
             import torch
 
             from engine.audio_io import ensure_stereo_f32, prepare_reference_mono, resample_linear, write_audio_file
+            from engine.mixer_dsp import apply_stem_rumble_hpf
             from engine.stem_planner import STEM_INST_TO_ID
             from engine.svs_model import extract_bigvgan_mel
             from engine.svs_planner import SVS_SAMPLE_RATE
@@ -315,6 +316,9 @@ class StemWorkerState:
                     cur += stride
                     win_idx += 1
                 wav_np = np.where(wsum > 1e-6, acc / np.maximum(wsum, 1e-6), 0.0).astype(np.float32)
+
+            # Strip subsonic DC & URMP room/HVAC rumble below the instrument's physical register (`BUG-079`)
+            wav_np = apply_stem_rumble_hpf(wav_np, SVS_SAMPLE_RATE, inst_class)
 
             # Peak safety + smooth tail fade-out
             pk = float(np.max(np.abs(wav_np))) + 1e-9

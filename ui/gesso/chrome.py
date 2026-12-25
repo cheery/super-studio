@@ -55,6 +55,7 @@ class GessoChromeMixin:
                     ("Click / Drag", "Add note · move · edge drag resize · Right-Click delete"),
                     ("Shift+Drag / Ctrl", "Marquee select · Ctrl+A/C/V/D · Shift/Alt+↑/↓ transpose"),
                     ("Grid & Tails", "Click Grid pill for tuplets/subdivisions (incl. lead-in/tail)"),
+                    ("✦ Mel / ♪ Intonoi", "Lyrics -> legato Finnish melody (or selected span) & re-intonate"),
                     ("∿ Auto (+∿)", "Add/remove SVS v3 (vocal.*) or WASM (knob.*) curves"),
                     ("Note Shells", "Select note(s) -> Slide / Vibrato / Tremolo / Accent"),
                     ("▦ MIDI · ✦ Smart", "Live MIDI rec + Smart Rubato/Triplet Score transcriber"),

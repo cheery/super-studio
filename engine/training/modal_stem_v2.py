@@ -101,6 +101,7 @@ def preprocess_v2_shard(
     import torchaudio
     from torchfcpe import spawn_bundled_infer_model
 
+    from engine.mixer_dsp import apply_stem_rumble_hpf
     from engine.stem_planner import STEM_INST_TO_ID, parse_smf_notes, parse_urmp_notes_txt
     from engine.svs_model import build_slaney_mel_basis, extract_bigvgan_mel
     from engine.svs_planner import SVS_HOP_LENGTH, SVS_HOP_SEC, SVS_SAMPLE_RATE, SVS_WIN_SIZE
@@ -189,6 +190,10 @@ def preprocess_v2_shard(
 
                 ctx_wav = full_mix[: len(w_target)] - w_target
                 has_ctx = float(np.sqrt(np.mean(ctx_wav ** 2))) > 1e-3
+
+                # Strip room/HVAC sub-register rumble from live-mic URMP stems before mel extraction (`BUG-079`)
+                if source == "urmp":
+                    w_target = apply_stem_rumble_hpf(w_target, SVS_SAMPLE_RATE, cls)
 
                 # Normalize target stem globally to preserve natural internal dynamics
                 t_pk = float(np.max(np.abs(w_target))) + 1e-9
