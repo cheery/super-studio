@@ -456,6 +456,48 @@ def build_project(project_dir: Path, *, render: bool = False, bounce: bool = Fal
     _wasm_v("voice_djent_guitar", "Djent-Kitara", "gestate_djent_guitar_v1", {"palm_mute": 0.56, "amp_gain": 0.80, "pick_amt": 0.68, "cab_tone": 0.62, "room_amt": 0.24})
     _wasm_v("voice_spiccato_strings", "Spiccato-Jouset", "gestate_string_spiccato_v1", {"bite": 0.72, "tight": 0.76, "section_amt": 0.64, "tone": 0.56, "hall": 0.38})
 
+    # ── 4 Murtunut Sekunti Album-Signature Voices (Kello, Acid 303, Vartija, Sooloviulu) ──
+    _wasm_v("voice_kello", "Kello (Marimba)", "gestate_marimba_v1", {"decay_knob": 0.05, "mallet_hard": 0.08, "material": 0.07, "room_mix": 0.0})
+    _wasm_v("voice_acid303", "Acid 303", "gestate_acid_303_v1", {})
+    cap_var = g.create_node("text", {"value": "aggressive finnish action vocal shout", "language": "en", "role": "caption"}, label="Vartija Caption")
+    g.create_node(
+        "voice",
+        {
+            "name": "Vartija (Laulu)",
+            "role": "vocal",
+            "caption": "",
+            "caption_node_id": cap_var.id,
+            "engine_id": "finnish_svs",
+            "model_ref": "finnish_svs_v2",
+            "default_params": {
+                "choir_section": "mixed",
+                "choir_spread": 0.65,
+                "choir_voices": 2,
+                "vocal_effort": 1.0,
+                "vocal_loudness": 1.0,
+            },
+        },
+        name="Vartija (Laulu)",
+        label="Vartija (Laulu)",
+        node_id="voice_vartija",
+    )
+    cap_vln = g.create_node("text", {"value": "solo thriller violin", "language": "en", "role": "caption"}, label="Sooloviulu Caption")
+    g.create_node(
+        "voice",
+        {
+            "name": "Sooloviulu (Neural)",
+            "role": "instrument",
+            "caption": "",
+            "caption_node_id": cap_vln.id,
+            "engine_id": "stem_synth",
+            "model_ref": "stem_synth_v2",
+            "default_params": {"instrument": "violin"},
+        },
+        name="Sooloviulu (Neural)",
+        label="Sooloviulu (Neural)",
+        node_id="voice_viulu",
+    )
+
     # ── 10 Unusual Rhythm Seed Phrases ────────────────────────────────────
     def _phr(
         nid: str,
@@ -550,6 +592,18 @@ def build_project(project_dir: Path, *, render: bool = False, bounce: bool = Fal
         ],
         [],
     )
+    ch_kello = _ch(
+        "ch_kello",
+        "Kello",
+        "kello",
+        "0.0",
+        "0.0",
+        [
+            {"type": "delay", "enabled": True, "time_ms": 375.0, "feedback": 0.35, "wet": 0.35},
+            {"type": "wasm_fx", "enabled": True, "cartridge_id": "gestate_bitcrush_8bit_v1", "knobs": {"bits": 0.58, "crush": 0.58, "tone": 0.64, "wet": 0.15}},
+        ],
+        [("s_room", ch_room.id, "0.14")],
+    )
     ch_kit = _ch(
         "ch_kit",
         "Konepaja-Kit",
@@ -558,11 +612,42 @@ def build_project(project_dir: Path, *, render: bool = False, bounce: bool = Fal
         "0.0",
         [
             {"type": "hpf", "enabled": True, "freq_hz": 34},
-            {"type": "eq3", "enabled": True, "low_db": 1.5, "mid_db": 0.5, "high_db": 1.5},
+            {"type": "eq3", "enabled": True, "low_db": 1.5, "mid_db": 0.5, "high_db": 1.8},
             {"type": "comp", "enabled": True, "threshold_db": -14.0, "ratio": 3.0, "attack_ms": 8.0, "release_ms": 95.0},
             {"type": "drive", "enabled": True, "amount": 0.16},
+            {"type": "wasm_fx", "enabled": True, "cartridge_id": "gestate_beat_repeat_v1", "knobs": {"grid": 56.0, "interval": 0.896, "pitch_drop": 0.42, "stutter": 0.52, "wet": 0.0}},
         ],
         [("s_room", ch_room.id, "0.18")],
+    )
+    ch_acid = _ch(
+        "ch_acid303",
+        "Acid 303",
+        "acid303",
+        "-2.0",
+        "-0.08",
+        [
+            {"type": "hpf", "enabled": True, "freq_hz": 85},
+            {"type": "eq3", "enabled": True, "low_db": 0.0, "mid_db": 1.5, "high_db": 1.2},
+            {"type": "comp", "enabled": True, "threshold_db": -18.0, "ratio": 3.2, "attack_ms": 6.0, "release_ms": 90.0, "sidechain_node_id": "ch_kit"},
+            {"type": "wasm_fx", "enabled": True, "cartridge_id": "gestate_jet_flanger_v1", "knobs": {"depth": 0.84, "feedback": 0.74, "mode": 0.14, "rate": 0.42, "wet": 0.0}},
+        ],
+        [("s_room", ch_room.id, "0.16")],
+    )
+    ch_vartija = _ch(
+        "ch_vartija",
+        "Vartija (Laulu)",
+        "vartija",
+        "1.5",
+        "0.0",
+        [
+            {"type": "hpf", "enabled": True, "freq_hz": 120},
+            {"type": "eq3", "enabled": True, "low_db": -1.5, "mid_db": 2.8, "high_db": 2.5},
+            {"type": "comp", "enabled": True, "threshold_db": -16.0, "ratio": 3.6, "attack_ms": 6.0, "release_ms": 95.0},
+            {"type": "drive", "enabled": True, "amount": 0.18},
+            {"type": "delay", "enabled": True, "time_ms": 112.0, "feedback": 0.26, "wet": 0.18},
+            {"type": "wasm_fx", "enabled": True, "cartridge_id": "gestate_jet_flanger_v1", "knobs": {"depth": 0.55, "feedback": -0.48, "mode": 0.45, "rate": 0.65, "wet": 0.20}},
+        ],
+        [("s_room", ch_room.id, "0.22")],
     )
     ch_neural = _ch(
         "ch_neural_drums",
@@ -617,12 +702,13 @@ def build_project(project_dir: Path, *, render: bool = False, bounce: bool = Fal
         "ch_war_brass",
         "Sotatorvi · Braaam",
         "war_brass",
-        "-2.5",
+        "-4.0",
         "0.0",
         [
             {"type": "hpf", "enabled": True, "freq_hz": 32},
-            {"type": "eq3", "enabled": True, "low_db": 1.0, "mid_db": 0.5, "high_db": 1.0},
+            {"type": "eq3", "enabled": True, "low_db": 1.0, "mid_db": 0.5, "high_db": 1.2},
             {"type": "comp", "enabled": True, "threshold_db": -15.0, "ratio": 2.4, "attack_ms": 14.0, "release_ms": 160.0},
+            {"type": "wasm_fx", "enabled": True, "cartridge_id": "gestate_jet_flanger_v1", "knobs": {"depth": 0.60, "feedback": 0.44, "mode": 0.30, "rate": 0.20, "wet": 0.22}},
         ],
         [("s_room", ch_room.id, "0.22")],
     )
@@ -630,12 +716,12 @@ def build_project(project_dir: Path, *, render: bool = False, bounce: bool = Fal
         "ch_reese_bass",
         "Cyber-Reese Basso",
         "reese_bass",
-        "-2.0",
+        "-3.5",
         "0.0",
         [
             {"type": "hpf", "enabled": True, "freq_hz": 30},
             {"type": "eq3", "enabled": True, "low_db": 1.5, "mid_db": 0.5, "high_db": 0.5},
-            {"type": "comp", "enabled": True, "threshold_db": -14.0, "ratio": 3.0, "attack_ms": 8.0, "release_ms": 100.0},
+            {"type": "comp", "enabled": True, "threshold_db": -17.0, "ratio": 3.5, "attack_ms": 5.0, "release_ms": 95.0, "sidechain_node_id": "ch_kit"},
         ],
         [("s_room", ch_room.id, "0.08")],
     )
@@ -643,12 +729,13 @@ def build_project(project_dir: Path, *, render: bool = False, bounce: bool = Fal
         "ch_djent_guitar",
         "Djent-Kitara",
         "djent_guitar",
-        "-2.5",
+        "-3.5",
         "0.0",
         [
-            {"type": "hpf", "enabled": True, "freq_hz": 85},
-            {"type": "eq3", "enabled": True, "low_db": 0.5, "mid_db": 1.0, "high_db": 0.5},
+            {"type": "hpf", "enabled": True, "freq_hz": 90},
+            {"type": "eq3", "enabled": True, "low_db": 0.0, "mid_db": 1.5, "high_db": 1.0},
             {"type": "comp", "enabled": True, "threshold_db": -14.0, "ratio": 2.8, "attack_ms": 6.0, "release_ms": 95.0},
+            {"type": "drive", "enabled": True, "amount": 0.14},
         ],
         [("s_room", ch_room.id, "0.14")],
     )
@@ -656,14 +743,30 @@ def build_project(project_dir: Path, *, render: bool = False, bounce: bool = Fal
         "ch_spiccato_strings",
         "Spiccato-Jouset",
         "spiccato_strings",
-        "-2.0",
+        "-4.5",
         "0.0",
         [
-            {"type": "hpf", "enabled": True, "freq_hz": 90},
-            {"type": "eq3", "enabled": True, "low_db": 0.0, "mid_db": 1.0, "high_db": 1.5},
+            {"type": "hpf", "enabled": True, "freq_hz": 105},
+            {"type": "eq3", "enabled": True, "low_db": -0.5, "mid_db": 1.0, "high_db": 1.8},
             {"type": "comp", "enabled": True, "threshold_db": -16.0, "ratio": 2.2, "attack_ms": 10.0, "release_ms": 120.0},
+            {"type": "chorus", "enabled": True, "rate_hz": 0.6, "depth_ms": 2.5, "wet": 0.16},
         ],
         [("s_room", ch_room.id, "0.24")],
+    )
+    ch_viulu = _ch(
+        "ch_viulu",
+        "Sooloviulu",
+        "viulu",
+        "-6.0",
+        "0.20",
+        [
+            {"type": "hpf", "enabled": True, "freq_hz": 220},
+            {"type": "eq3", "enabled": True, "low_db": -2.0, "mid_db": -1.5, "high_db": -1.0},
+            {"type": "comp", "enabled": True, "threshold_db": -18.0, "ratio": 2.8, "attack_ms": 12.0, "release_ms": 120.0},
+            {"type": "delay", "enabled": True, "time_ms": 224.0, "feedback": 0.30, "wet": 0.22},
+            {"type": "wasm_fx", "enabled": True, "cartridge_id": "gestate_bitcrush_8bit_v1", "knobs": {"bits": 0.64, "crush": 0.42, "tone": 0.58, "wet": 0.10}},
+        ],
+        [("s_room", ch_room.id, "0.38")],
     )
 
     m_gn = _dec("0", "dB")
@@ -682,8 +785,9 @@ def build_project(project_dir: Path, *, render: bool = False, bounce: bool = Fal
         {
             "name": "Master Mix",
             "channel_ids": [
-                ch_kit.id, ch_neural.id, ch_taiko.id, ch_metal.id, ch_shaker.id,
-                ch_brass.id, ch_reese.id, ch_djent.id, ch_strings.id, ch_room.id,
+                ch_kello.id, ch_kit.id, ch_neural.id, ch_acid.id, ch_vartija.id,
+                ch_brass.id, ch_reese.id, ch_djent.id, ch_strings.id, ch_viulu.id,
+                ch_taiko.id, ch_metal.id, ch_shaker.id, ch_room.id,
             ],
             "gain_db": Decimal("0"),
             "pan": Decimal("0"),
@@ -703,15 +807,19 @@ def build_project(project_dir: Path, *, render: bool = False, bounce: bool = Fal
 
     # ── Showcase Track with Timeline Markers (all 10 grooves back-to-back!) ──
     lanes = [
-        {"lane_id": "lane_kit",     "label": "Konepaja-Kit (WASM)",    "default_channel": "kit"},
-        {"lane_id": "lane_neural",  "label": "Taistelurummut (Neural)","default_channel": "neural_drums"},
-        {"lane_id": "lane_taiko",   "label": "Sotatimpani & Taiko",    "default_channel": "taiko"},
-        {"lane_id": "lane_metal",   "label": "Teräs, Alasin & Pellit", "default_channel": "metal"},
-        {"lane_id": "lane_shaker",  "label": "Kulkus-Shaker",          "default_channel": "shaker"},
-        {"lane_id": "lane_brass",   "label": "Sotatorvi · Braaam",     "default_channel": "war_brass"},
-        {"lane_id": "lane_reese",   "label": "Cyber-Reese Basso",      "default_channel": "reese_bass"},
-        {"lane_id": "lane_djent",   "label": "Djent-Kitara",           "default_channel": "djent_guitar"},
-        {"lane_id": "lane_strings", "label": "Spiccato-Jouset",        "default_channel": "spiccato_strings"},
+        {"lane_id": "lane_kello",   "label": "Kello (Murtunut Sekunti)", "default_channel": "kello"},
+        {"lane_id": "lane_kit",     "label": "Konepaja-Kit (WASM)",      "default_channel": "kit"},
+        {"lane_id": "lane_neural",  "label": "Taistelurummut (Neural)",  "default_channel": "neural_drums"},
+        {"lane_id": "lane_acid",    "label": "Acid 303",                 "default_channel": "acid303"},
+        {"lane_id": "lane_vartija", "label": "Vartija (Laulu)",          "default_channel": "vartija"},
+        {"lane_id": "lane_brass",   "label": "Sotatorvi · Braaam",       "default_channel": "war_brass"},
+        {"lane_id": "lane_reese",   "label": "Cyber-Reese Basso",        "default_channel": "reese_bass"},
+        {"lane_id": "lane_djent",   "label": "Djent-Kitara",             "default_channel": "djent_guitar"},
+        {"lane_id": "lane_strings", "label": "Spiccato-Jouset",          "default_channel": "spiccato_strings"},
+        {"lane_id": "lane_viulu",   "label": "Sooloviulu (Neural)",      "default_channel": "viulu"},
+        {"lane_id": "lane_taiko",   "label": "Sotatimpani & Taiko",      "default_channel": "taiko"},
+        {"lane_id": "lane_metal",   "label": "Teräs, Alasin & Pellit",   "default_channel": "metal"},
+        {"lane_id": "lane_shaker",  "label": "Kulkus-Shaker",            "default_channel": "shaker"},
     ]
 
     # Each groove gets a clean slot on the showcase Track (spaced by its exact beat length + 2-beat breath!)
