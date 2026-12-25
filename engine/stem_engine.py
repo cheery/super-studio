@@ -29,6 +29,7 @@ from .stem_planner import STEM_INST_TO_ID, resolve_stem_instrument
 from .svs_engine import default_svs_search_roots, resolve_svs_checkpoint, resolve_svs_python
 
 DEFAULT_STEM_MODEL_REF = "stem_synth_v1"
+STEM_V2_MODEL_REF = "stem_synth_v2"
 _LEGACY_INST_MODEL_ALIASES = frozenset(STEM_INST_TO_ID) | frozenset({"piano_ballad", "upright_bass", "strings_ensemble"})
 
 StemExecutorFn = Callable[[dict[str, Any]], dict[str, Any]]
@@ -43,16 +44,28 @@ def resolve_stem_checkpoint(
 ) -> tuple[Path, str]:
     """Resolve a stem synth checkpoint ref/path to `(checkpoint_path, canonical_name)`.
 
-    Legacy or misconfigured voices that stored an instrument class (e.g. ``"cello"``)
-    in ``model_ref`` automatically fall back to ``stem_synth_v1`` (`BUG-025`).
+    - Empty or ``"default"`` ref prefers ``stem_synth_v2`` when installed, falling back to ``stem_synth_v1``.
+    - Legacy or misconfigured voices that stored an instrument class (e.g. ``"cello"``)
+      in ``model_ref`` automatically fall back to ``stem_synth_v1`` (`BUG-025`) or ``stem_synth_v2``.
     """
-    cleaned = ref.strip() or DEFAULT_STEM_MODEL_REF
+    raw = ref.strip()
     roots = search_roots if search_roots is not None else default_svs_search_roots()
+    if not raw or raw.lower() == "default":
+        for cand in (STEM_V2_MODEL_REF, DEFAULT_STEM_MODEL_REF):
+            try:
+                return resolve_svs_checkpoint(cand, search_roots=roots)
+            except FileNotFoundError:
+                continue
+        return resolve_svs_checkpoint(DEFAULT_STEM_MODEL_REF, search_roots=roots)
     try:
-        return resolve_svs_checkpoint(cleaned, search_roots=roots)
+        return resolve_svs_checkpoint(raw, search_roots=roots)
     except FileNotFoundError:
-        if cleaned.lower() in _LEGACY_INST_MODEL_ALIASES:
-            return resolve_svs_checkpoint(DEFAULT_STEM_MODEL_REF, search_roots=roots)
+        if raw.lower() in _LEGACY_INST_MODEL_ALIASES:
+            for cand in (DEFAULT_STEM_MODEL_REF, STEM_V2_MODEL_REF):
+                try:
+                    return resolve_svs_checkpoint(cand, search_roots=roots)
+                except FileNotFoundError:
+                    continue
         raise
 
 
@@ -126,6 +139,7 @@ class StemSynthEngine:
             "guidance_scale": float(p.get("guidance_scale", 2.0)),
             "seed": int(request.seed),
             "reference_audio_path": str(request.reference_audio_path) if request.reference_audio_path else None,
+            "context_audio_path": str(p["context_audio_path"]) if p.get("context_audio_path") else None,
             "notes": job_notes,
         }
         return job, model_name
@@ -192,28 +206,44 @@ class StemSynthEngine:
         return ensure_stereo_f32(audio), sr, job, resp, model_name
 
     @staticmethod
-    def _has_pitch_or_trem_shell(note: Mapping[str, Any] | Any) -> bool:
+    def _has_pitch_or_trem_shell(note: Mapping[str, Any] | Any, *, native_mpe: bool = False) -> bool:
+        shells = note.get("shells") if isinstance(note, Mapping) else getattr(note, "shells", ())
+        if not shells:
+            return False
+        if native_mpe:
+            return find_note_shell(shells, "tremolo") is not None
+        return bool(
+            find_note_shell(shells, "slide") is not None
+            or find_note_shell(shells, "vibrato") is not None
+            or find_note_shell(shells, "tremolo") is not None
+        )
+
+    @staticmethod
+    def _has_pitch_shell(note: Mapping[str, Any] | Any) -> bool:
         shells = note.get("shells") if isinstance(note, Mapping) else getattr(note, "shells", ())
         return bool(
             shells
             and (
                 find_note_shell(shells, "slide") is not None
                 or find_note_shell(shells, "vibrato") is not None
-                or find_note_shell(shells, "tremolo") is not None
+                or find_note_shell(shells, "fall") is not None
             )
         )
 
     def render(self, request: RenderRequest) -> RenderResult:
+        _ckpt_p, pre_model_name = resolve_stem_checkpoint(request.model_ref, search_roots=self.search_roots)
+        native_mpe = "v2" in pre_model_name.lower()
         guide_notes, core_dur = phrase_notes_to_guide_notes(
             request.phrase_notes,
             bpm=request.bpm,
             length_bars=request.length_bars,
             beats_per_bar=request.beats_per_bar,
         )
-        mod_indices = [i for i, n in enumerate(guide_notes) if self._has_pitch_or_trem_shell(n)]
+        has_pitch_shells = any(self._has_pitch_shell(n) for n in guide_notes)
+        mod_indices = [i for i, n in enumerate(guide_notes) if self._has_pitch_or_trem_shell(n, native_mpe=native_mpe)]
         plain_indices = [i for i in range(len(guide_notes)) if i not in set(mod_indices)]
 
-        # Detect whether any pitch/trem-shelled note overlaps a non-shelled chord note
+        # Detect whether any DSP-warped note overlaps a non-shelled chord note
         split_poly = False
         if mod_indices and plain_indices:
             for mi in mod_indices:
@@ -238,6 +268,11 @@ class StemSynthEngine:
                     req_mod, out_wav=tmp_p / "stem_mod.wav", core_dur=core_dur
                 )
                 mod_gnotes = [guide_notes[i] for i in mod_indices]
+                if native_mpe:
+                    mod_gnotes = [
+                        replace(gn, shells=tuple(s for s in gn.shells if str(s.get("type", "")).lower() == "tremolo"))
+                        for gn in mod_gnotes
+                    ]
                 aud_mod = apply_note_shells_to_audio(aud_mod, sr_m, mod_gnotes, bpm=float(request.bpm))
                 max_n = max(len(aud_plain), len(aud_mod))
                 mix = np.zeros((max_n, 2), dtype=np.float64)
@@ -252,28 +287,51 @@ class StemSynthEngine:
                     request, out_wav=tmp_p / "stem_out.wav", core_dur=core_dur
                 )
                 if mod_indices:
-                    audio = apply_note_shells_to_audio(audio, sr, guide_notes, bpm=float(request.bpm))
+                    eff_gnotes = (
+                        [
+                            replace(gn, shells=tuple(s for s in gn.shells if str(s.get("type", "")).lower() == "tremolo"))
+                            for gn in guide_notes
+                        ]
+                        if native_mpe
+                        else guide_notes
+                    )
+                    audio = apply_note_shells_to_audio(audio, sr, eff_gnotes, bpm=float(request.bpm))
 
-        guide = render_notes_to_guide(
-            guide_notes, core_dur, sample_rate=sr, sec_per_beat=60.0 / max(1.0, float(request.bpm))
-        )
-        eval_n = min(len(guide), len(audio))
-        chroma = measure_chroma_fidelity(guide[:eval_n], audio[:eval_n], sample_rate=sr)
-        pitch = measure_pitch_fidelity(guide[:eval_n], audio[:eval_n], sample_rate=sr)
         actual_dur = round(float(len(audio)) / float(sr), 4)
         actual_tail = round(max(0.0, actual_dur - core_dur), 4)
+        is_drum = str(job["instrument"]).lower() == "drums"
 
         metrics: dict[str, Any] = {
-            "chroma_cosine": chroma["chroma_cosine"],
-            "oct_fold": pitch["within_1_semitone_octave_folded"],
-            "within_1_semitone": pitch["within_1_semitone"],
             "instrument": job["instrument"],
+            "is_drum": is_drum,
+            "native_mpe": bool(native_mpe and has_pitch_shells),
+            "used_context": bool(resp.get("used_context", False)),
             "shell_pitch_dsp": bool(mod_indices),
             "shell_split_poly": bool(split_poly),
         }
+        if not is_drum:
+            guide = render_notes_to_guide(
+                guide_notes, core_dur, sample_rate=sr, sec_per_beat=60.0 / max(1.0, float(request.bpm))
+            )
+            eval_n = min(len(guide), len(audio))
+            chroma = measure_chroma_fidelity(guide[:eval_n], audio[:eval_n], sample_rate=sr)
+            pitch = measure_pitch_fidelity(guide[:eval_n], audio[:eval_n], sample_rate=sr)
+            metrics["chroma_cosine"] = chroma["chroma_cosine"]
+            metrics["oct_fold"] = pitch["within_1_semitone_octave_folded"]
+            metrics["within_1_semitone"] = pitch["within_1_semitone"]
+
         for key in ("warm_hit", "load_sec", "gen_sec", "total_sec", "device"):
             if key in resp:
                 metrics[key] = resp[key]
+
+        resolved_p: dict[str, Any] = {
+            "instrument": job["instrument"],
+            "steps": job["steps"],
+            "guidance_scale": job["guidance_scale"],
+            "tail_sec": actual_tail,
+        }
+        if request.params.get("stem_context"):
+            resolved_p["stem_context"] = True
 
         return RenderResult(
             audio=audio,
@@ -282,12 +340,7 @@ class StemSynthEngine:
             engine_id=self.engine_id,
             model_ref=model_name,
             tail_sec=actual_tail,
-            resolved_params={
-                "instrument": job["instrument"],
-                "steps": job["steps"],
-                "guidance_scale": job["guidance_scale"],
-                "tail_sec": actual_tail,
-            },
+            resolved_params=resolved_p,
             metrics=metrics,
             warnings=(),
         )

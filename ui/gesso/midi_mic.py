@@ -1439,6 +1439,10 @@ class GessoMidiMicMixin:
             ctx.toast(r.message if r.ok else f"Smart Score failed: {r.message}")
             self._render_studio(ctx)
 
+        @nb.on_click("btn_pr_smart_score")
+        def _on_pr_smart_score(ctx) -> None:
+            _on_midi_smart_score(ctx)
+
         @nb.on_click("btn_midi_rec_toggle")
         def _on_midi_rec_toggle(ctx: Any) -> None:
             if self._midi_session is not None:

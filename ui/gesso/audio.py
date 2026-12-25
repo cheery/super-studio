@@ -1882,29 +1882,20 @@ class GessoAudioMixin:
             return None
 
     def _active_drum_map(self) -> dict[int, str]:
-        """Return short drum labels `{midi: name}` when the active Voice uses a drum WASM cartridge (`SPEC-041`)."""
+        """Return short drum labels `{midi: name}` for drum WASM cartridges, Stem Synth v2 drums, or Kit phrases."""
         wv = self._active_wasm_voice()
-        if wv is None:
-            return {}
-        _v, cart = wv
-        raw_dm = getattr(cart, "drum_map", None)
-        if not isinstance(raw_dm, Mapping) or not raw_dm:
-            return {}
-        short_aliases = {
-            "Closed Hat": "ClHat",
-            "Open Hat": "OpHat",
-            "Mid Tom": "Tom",
-            "Tambourine": "Tamb",
-        }
-        out: dict[int, str] = {}
-        for k, val in raw_dm.items():
-            try:
-                mp = int(k)
-            except (TypeError, ValueError):
-                continue
-            lbl = str(val).strip()
-            out[mp] = short_aliases.get(lbl, lbl[:6])
-        return out
+        if wv is not None:
+            raw_dm = getattr(wv[1], "drum_map", None)
+            if isinstance(raw_dm, Mapping) and raw_dm:
+                return {int(k): _STEP_DRUM_ALIASES.get(str(v).strip(), str(v).strip()[:6]) for k, v in raw_dm.items() if str(k).lstrip("-").isdigit()}
+        v = self._active_voice()
+        if v is not None and str(v.payload.get("engine_id") or "") == "stem_synth":
+            if str((v.payload.get("default_params") or {}).get("instrument") or "").strip().lower() == "drums":
+                return dict(GM_DRUM_MAP)
+        p = self._active_phrase()
+        if p is not None and str(p.payload.get("view_mode") or "") == "steps" and self._resolve_step_lane_mode(p, v) == "kit":
+            return dict(GM_DRUM_MAP)
+        return {}
 
     def _snap(self, beat: float, phrase: Node | None = None) -> float:
         p = phrase if phrase is not None else self._active_phrase()

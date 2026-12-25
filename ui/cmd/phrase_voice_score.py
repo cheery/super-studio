@@ -206,6 +206,28 @@ class CmdPhraseVoiceScoreMixin:
             res = c.update_node(pid, {"payload": p})
             return f"Phrase length = {p['length_bars']} bars", res, True, format_command("phrase.set_bars", pid, p["length_bars"])
 
+        if v == "phrase.set_view_mode":
+            if len(args) < 2:
+                raise ValueError("Usage: phrase.set_view_mode <phrase_id> <piano|steps|score>")
+            pid = self._resolve_node_ref(args[0])
+            vm = str(args[1]).strip().lower()
+            if vm == "sheet":
+                vm = "score"
+            if vm not in ("piano", "steps", "score"):
+                raise ValueError(f"`view_mode` must be piano|steps|score, got {args[1]!r}")
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            if not phrase.is_editable:
+                raise ValueError(f"Phrase `{pid}` is derived/immutable — thaw it first")
+            p = phrase.payload_copy()
+            if vm == "piano":
+                p.pop("view_mode", None)
+            else:
+                p["view_mode"] = vm
+            res = c.update_node(pid, {"payload": p})
+            return f"Phrase view = {vm}", res, True, format_command("phrase.set_view_mode", pid, vm)
+
         if v == "phrase.set_meter":
             if len(args) < 2:
                 raise ValueError("Usage: phrase.set_meter <phrase_id> <num/den>")
@@ -715,7 +737,16 @@ class CmdPhraseVoiceScoreMixin:
                 if model_ref.lower() in _LEGACY_STEM_INST_ALIASES:
                     raw_inst = raw_inst or model_ref
                     model_ref = DEFAULT_STEM_MODEL_REF
-                default_params["instrument"] = resolve_stem_instrument(raw_inst or "piano")
+                eff_inst = resolve_stem_instrument(raw_inst or "piano")
+                default_params["instrument"] = eff_inst
+                if "stem_context" in kw:
+                    sc_s = str(kw["stem_context"]).strip().lower()
+                    if sc_s in ("1", "true", "yes", "on"):
+                        default_params["stem_context"] = True
+                    elif sc_s not in ("0", "false", "no", "off", "clear"):
+                        raise ValueError(f"`stem_context` must be true|false, got {kw['stem_context']!r}")
+                if not kw.get("model") and (eff_inst == "drums" or default_params.get("stem_context")):
+                    model_ref = "stem_synth_v2"
             forced = forced_role_for_engine(engine_id, model_ref)
             if forced is not None:
                 role = forced
@@ -878,6 +909,14 @@ class CmdPhraseVoiceScoreMixin:
                     dp.pop("vocal_gesture", None)
                 else:
                     raise ValueError(f"`vocal_gesture` must be true|false, got {kw['vocal_gesture']!r}")
+            if "stem_context" in kw:
+                sc_s = str(kw["stem_context"]).strip().lower()
+                if sc_s in ("1", "true", "yes", "on"):
+                    dp["stem_context"] = True
+                elif sc_s in ("0", "false", "no", "off", "clear"):
+                    dp.pop("stem_context", None)
+                else:
+                    raise ValueError(f"`stem_context` must be true|false, got {kw['stem_context']!r}")
             if kw.get("reset_knobs", "").strip().lower() in ("1", "true", "yes"):
                 dp.pop("knobs", None)
             if "preset" in kw and str(kw["preset"]).strip():
@@ -951,6 +990,7 @@ class CmdPhraseVoiceScoreMixin:
                 "vocal_effort": (dp.get("vocal_effort", "off") if "vocal_effort" in kw else None),
                 "vocal_breathiness": (dp.get("vocal_breathiness", "off") if "vocal_breathiness" in kw else None),
                 "vocal_gesture": (str(bool(dp.get("vocal_gesture", False))).lower() if "vocal_gesture" in kw else None),
+                "stem_context": (str(bool(dp.get("stem_context", False))).lower() if "stem_context" in kw else None),
                 "ref": kw.get("ref"),
             }
             for kid, kval in knob_updates.items():

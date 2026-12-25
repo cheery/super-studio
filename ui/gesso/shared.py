@@ -146,6 +146,13 @@ def _import_gesso() -> Any:
 
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+GM_DRUM_MAP: dict[int, str] = {
+    35: "Kick2", 36: "Kick", 37: "Rim", 38: "Snare", 39: "Clap", 40: "Snr2",
+    41: "LoTom", 42: "ClHat", 43: "FlTom", 44: "PdHat", 45: "MidTm", 46: "OpHat",
+    47: "HiMid", 48: "HiTom", 49: "Crash", 50: "TomHi", 51: "Ride", 53: "Bell",
+}
+_STEP_DRUM_ALIASES = {"Closed Hat": "ClHat", "Open Hat": "OpHat", "Mid Tom": "Tom", "Tambourine": "Tamb"}
+
 BLACK_PCS = {1, 3, 6, 8, 10}
 MAJOR_INTERVALS = {0, 2, 4, 5, 7, 9, 11}
 MINOR_INTERVALS = {0, 2, 3, 5, 7, 8, 10}
@@ -322,6 +329,8 @@ __all__ = [
     "AUTOMATION_PRESETS",
     "Any",
     "AudioEngine",
+    "GM_DRUM_MAP",
+    "_STEP_DRUM_ALIASES",
     "BLACK_PCS",
     "CommandBus",
     "CommandResult",

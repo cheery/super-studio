@@ -23,7 +23,7 @@ from engine.svs_planner import SVS_HOP_SEC, SVS_SAMPLE_RATE, sec_to_svs_frames
 # 1. Canonical 12-Class Instrument Taxonomy
 # ---------------------------------------------------------------------------
 
-STEM_INSTRUMENTS: tuple[str, ...] = (
+STEM_INSTRUMENTS_V1: tuple[str, ...] = (
     "piano",
     "electric_piano",
     "acoustic_guitar",
@@ -37,18 +37,25 @@ STEM_INSTRUMENTS: tuple[str, ...] = (
     "organ",
     "synth_pad",
 )
+STEM_INSTRUMENTS: tuple[str, ...] = STEM_INSTRUMENTS_V1 + ("drums",)
 STEM_INST_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(STEM_INSTRUMENTS)}
 
 STEM_MIDI_MIN = 21  # A0
 STEM_MIDI_MAX = 108  # C8
 STEM_N_KEYS = STEM_MIDI_MAX - STEM_MIDI_MIN + 1  # 88
 STEM_COND_DIM = STEM_N_KEYS * 3 + 4  # 268
+STEM_MPE_DIM = STEM_N_KEYS + 2  # 90 = [pitch_frac(88), global_dev(1), has_mpe(1)]
 
 
-def map_gm_program_to_stem_class(program_num: int, *, is_drum: bool = False) -> str | None:
-    """Map General MIDI program `0..127` to one of the 12 canonical stem classes, or `None` for drums/SFX (`NEG-01`)."""
+def map_gm_program_to_stem_class(
+    program_num: int,
+    *,
+    is_drum: bool = False,
+    allow_drums: bool = False,
+) -> str | None:
+    """Map General MIDI program `0..127` to canonical stem class (`allow_drums=True` enables `drums` for `WRK-007-full`)."""
     if is_drum:
-        return None
+        return "drums" if allow_drums else None
     p = int(program_num)
     if p < 0 or p > 127:
         return None
@@ -134,6 +141,8 @@ def resolve_stem_instrument(text: str) -> str:
         return "brass"
     if any(k in low for k in ("flute", "clarinet", "oboe", "sax", "bassoon", "woodwind")):
         return "woodwind"
+    if any(k in low for k in ("drum", "kit", "percussion", "snare", "kick", "cymbal", "hihat", "hi-hat", "triangle", "timpani")):
+        return "drums"
     if any(k in low for k in ("pad", "synth", "bell", "vibe", "marimba")):
         return "synth_pad"
     return "piano"
@@ -350,12 +359,13 @@ def fold_midi_to_88_key(pitch: int) -> int:
 
 @dataclass(frozen=True)
 class StemRollFeatures:
-    """Exact 86.13 Hz polyphonic MIDI piano-roll conditioning for `StemFlowModel`."""
+    """Exact 86.13 Hz polyphonic MIDI piano-roll + optional MPE pitch-bend conditioning for `StemFlowModel`."""
 
     n_frames: int
     duration_sec: float
     roll_cond: np.ndarray  # [T, 268] float32 = [active_vel(88), onset_imp(88), note_age(88), global(4)]
     active_mask: np.ndarray  # [T] float32 (1.0 when any note or onset is active, 0.0 during rests/tails)
+    mpe_cond: np.ndarray | None = None  # [T, 90] float32 = [pitch_frac(88), global_dev(1), has_mpe(1)]
 
 
 def rasterize_midi_roll(
@@ -366,11 +376,14 @@ def rasterize_midi_roll(
     hop_sec: float = SVS_HOP_SEC,
     target_frames: int | None = None,
     allow_empty: bool = False,
+    is_drum: bool = False,
+    f0_hz_curve: np.ndarray | None = None,
 ) -> StemRollFeatures:
-    """Rasterize polyphonic MIDI notes into `[T, 268]` conditioning (`POS-01`, `NEG-02`).
+    """Rasterize polyphonic MIDI notes into `[T, 268]` conditioning + optional `[T, 90]` MPE pitch-bend (`SPEC-072`).
 
     Supports both time-domain notes (`start_sec`, `end_sec`) and beat-domain notes
-    (`start_beat`, `dur_beats` with `bpm`).
+    (`start_beat`, `dur_beats` with `bpm`), GM drums (`is_drum=True`), `SPEC-026` pitch Note Shells
+    (`slide`/`vibrato`/`fall`/`grace`), and continuous solo `f0_hz_curve` (`WRK-007-full`).
     """
     if not notes and not allow_empty:
         raise ValueError("Cannot rasterize an empty MIDI note sequence")
@@ -382,6 +395,9 @@ def rasterize_midi_roll(
     active_vel = np.zeros((n_frames, STEM_N_KEYS), dtype=np.float32)
     onset_imp = np.zeros((n_frames, STEM_N_KEYS), dtype=np.float32)
     note_age = np.zeros((n_frames, STEM_N_KEYS), dtype=np.float32)
+    mpe_pitch = np.zeros((n_frames, STEM_N_KEYS), dtype=np.float32)
+    mpe_glob = np.zeros((n_frames,), dtype=np.float32)
+    has_shell_mpe = False
 
     for ev in notes:
         if "start_sec" in ev and "end_sec" in ev:
@@ -395,26 +411,38 @@ def rasterize_midi_roll(
         if s1 <= s0 + 1e-4 or s1 <= 0.0 or s0 >= n_frames * hop_sec:
             continue
 
-        key_idx = fold_midi_to_88_key(int(round(float(ev["pitch"]))))
+        raw_midi_p = int(round(float(ev["pitch"])))
+        key_idx = fold_midi_to_88_key(raw_midi_p)
         raw_vel = float(ev.get("velocity", 0.8))
         vel = raw_vel / 127.0 if raw_vel > 1.5 else raw_vel
         vel = max(0.05, min(1.0, vel))
         shells = tuple(ev.get("shells") or ())
         raw_dur = max(0.02, s1 - s0)
-        eff_dur = effective_note_duration(shells, raw_dur, sec_per_beat=sec_per_beat) if shells else raw_dur
+        if is_drum:
+            # Crisp percussive windows: cymbals/rides/triangles ring longer than kick/snare/closed hat
+            max_drum_dur = 1.20 if raw_midi_p in (46, 49, 51, 52, 53, 55, 57, 59, 80, 81) else 0.35
+            eff_dur = min(raw_dur, max_drum_dur)
+        else:
+            eff_dur = effective_note_duration(shells, raw_dur, sec_per_beat=sec_per_beat) if shells else raw_dur
         eff_s1 = s0 + eff_dur
 
         f0 = max(0, int(math.floor(s0 / hop_sec)))
         f1 = min(n_frames, max(f0 + 1, int(math.ceil(eff_s1 / hop_sec))))
 
-        # Active velocity & note age (honoring dynamic/level/gate Note Shells)
+        # Active velocity, note age & native MPE pitch-bend from Note Shells (`SPEC-026` / `SPEC-072`)
         onset_extra = 0.0
         for t in range(f0, f1):
             elapsed = max(0.0, (t + 0.5) * hop_sec - s0)
             frame_vel = vel
-            if shells:
-                _p, amp_m, _br, on_b = evaluate_note_shells(shells, elapsed, raw_dur, sec_per_beat=sec_per_beat)
+            p_off_st = 0.0
+            if shells and not is_drum:
+                p_off_st, amp_m, _br, on_b = evaluate_note_shells(shells, elapsed, raw_dur, sec_per_beat=sec_per_beat)
                 frame_vel = max(0.05, min(1.0, vel * amp_m))
+                if abs(p_off_st) > 1e-3:
+                    has_shell_mpe = True
+                    mpe_v = max(-1.0, min(1.0, float(p_off_st) / 2.0))
+                    mpe_pitch[t, key_idx] = mpe_v
+                    mpe_glob[t] = mpe_v
                 if t == f0:
                     onset_extra = max(onset_extra, on_b)
             if frame_vel > active_vel[t, key_idx]:
@@ -431,6 +459,36 @@ def rasterize_midi_roll(
             onset_imp[f0 + 1, key_idx] = max(onset_imp[f0 + 1, key_idx], 0.55)
         if 0 <= f0 + 2 < n_frames:
             onset_imp[f0 + 2, key_idx] = max(onset_imp[f0 + 2, key_idx], 0.25)
+
+    # Optional ground-truth continuous F0 curve (e.g. solo URMP strings/winds/brass via torchfcpe)
+    has_f0_mpe = False
+    if f0_hz_curve is not None and not is_drum and len(f0_hz_curve) > 0:
+        f0_arr = np.asarray(f0_hz_curve, dtype=np.float32)
+        if len(f0_arr) != n_frames:
+            src_x = np.linspace(0.0, 1.0, len(f0_arr), dtype=np.float64)
+            dst_x = np.linspace(0.0, 1.0, n_frames, dtype=np.float64)
+            f0_arr = np.interp(dst_x, src_x, f0_arr).astype(np.float32)
+        for t in range(n_frames):
+            f_hz = float(f0_arr[t])
+            if f_hz <= 25.0:
+                continue
+            row = active_vel[t]
+            if float(row.max()) <= 0.0:
+                continue
+            dom_key = int(np.argmax(row))
+            note_midi = float(dom_key + STEM_MIDI_MIN)
+            meas_midi = 69.0 + 12.0 * math.log2(f_hz / 440.0)
+            diff_st = meas_midi - note_midi
+            if abs(diff_st) <= 2.5:
+                mpe_v = max(-1.0, min(1.0, diff_st / 2.0))
+                mpe_pitch[t, dom_key] = mpe_v
+                mpe_glob[t] = mpe_v
+                has_f0_mpe = True
+
+    mpe_cond: np.ndarray | None = None
+    if has_shell_mpe or has_f0_mpe:
+        has_flag = np.ones((n_frames, 1), dtype=np.float32)
+        mpe_cond = np.concatenate([mpe_pitch, mpe_glob[:, None], has_flag], axis=-1)
 
     # 4 global summary channels: [polyphony_norm, mean_pitch_norm, active_flag, phrase_pos_frac]
     glob = np.zeros((n_frames, 4), dtype=np.float32)
@@ -452,4 +510,5 @@ def rasterize_midi_roll(
         duration_sec=float(duration_sec),
         roll_cond=roll_cond,
         active_mask=active_mask,
+        mpe_cond=mpe_cond,
     )

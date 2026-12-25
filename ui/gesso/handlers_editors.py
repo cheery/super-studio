@@ -355,6 +355,13 @@ class GessoEditorHandlersMixin:
             if mode in ("piano", "steps", "score"):
                 self.phrase_view_mode = mode
                 self._context_menu = None
+                phr = self._active_phrase()
+                if phr is not None and phr.is_editable:
+                    cur_vm = str(phr.payload.get("view_mode") or "piano").strip().lower()
+                    if cur_vm != mode:
+                        self._pr_synced_view_pid = phr.id
+                        self._pr_synced_view_saved = mode
+                        self.run_command(format_command("phrase.set_view_mode", phr.id, mode), ctx=ctx, toast=False)
 
         @nb.on_change("phrase_score_clef_sel")
         def _on_phrase_score_clef(ctx: Any) -> None:
@@ -1046,8 +1053,10 @@ class GessoEditorHandlersMixin:
                 elif eng == "stem_synth":
                     dp = dict(v.payload.get("default_params") or {})
                     inst = resolve_stem_instrument(str(dp.get("instrument") or v.name or "piano"))
+                    has_v2 = (Path(__file__).resolve().parents[2] / "models" / "stem_synth_v2.pt").is_file()
+                    pref_mod = "stem_synth_v2" if (has_v2 or inst == "drums" or dp.get("stem_context")) else DEFAULT_STEM_MODEL_REF
                     self.run_command(
-                        format_command("voice.update", v.id, engine=eng, model=DEFAULT_STEM_MODEL_REF, instrument=inst),
+                        format_command("voice.update", v.id, engine=eng, model=pref_mod, instrument=inst),
                         ctx=ctx,
                     )
                 elif eng == "wasm_synth":
@@ -1158,10 +1167,30 @@ class GessoEditorHandlersMixin:
             v = self._active_voice()
             if v is not None and v.is_editable:
                 inst = str(ctx.value("voice_stem_inst_sel"))
+                cur_m = str(v.payload.get("model_ref", "")).strip()
+                tgt_m = "stem_synth_v2" if inst == "drums" else (cur_m if cur_m in ("stem_synth_v2", "stem_synth_v1") else DEFAULT_STEM_MODEL_REF)
                 self.run_command(
-                    format_command("voice.update", v.id, model=DEFAULT_STEM_MODEL_REF, instrument=inst),
+                    format_command("voice.update", v.id, model=tgt_m, instrument=inst),
                     ctx=ctx,
                 )
+
+        @nb.on_change("voice_stem_model_sel")
+        def _on_voice_stem_model(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                mod = str(ctx.value("voice_stem_model_sel")).strip()
+                if mod:
+                    self.run_command(format_command("voice.update", v.id, model=mod), ctx=ctx)
+
+        @nb.on_click("btn_stem_context_toggle")
+        def _on_stem_context_toggle(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                cur_c = bool((v.payload.get("default_params") or {}).get("stem_context", False))
+                kw_c: dict[str, Any] = {"stem_context": ("false" if cur_c else "true")}
+                if not cur_c and (Path(__file__).resolve().parents[2] / "models" / "stem_synth_v2.pt").is_file():
+                    kw_c["model"] = "stem_synth_v2"
+                self.run_command(format_command("voice.update", v.id, **kw_c), ctx=ctx, toast=False)
 
         @nb.on_change("voice_wasm_cart_sel")
         def _on_voice_wasm_cart(ctx: Any) -> None:

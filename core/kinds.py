@@ -366,6 +366,15 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
             ll_clean[str(p_int)] = rv
         if ll_clean:
             out["lane_lengths"] = ll_clean
+    raw_vm = d.get("view_mode")
+    if raw_vm is not None and str(raw_vm).strip():
+        vm_s = str(raw_vm).strip().lower()
+        if vm_s == "sheet":
+            vm_s = "score"
+        if vm_s not in ("piano", "steps", "score"):
+            raise PayloadValidationError(f"`phrase.view_mode` must be piano|steps|score, got {raw_vm!r}")
+        if vm_s != "piano":
+            out["view_mode"] = vm_s
     return out
 
 

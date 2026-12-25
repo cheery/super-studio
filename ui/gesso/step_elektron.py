@@ -147,11 +147,12 @@ class GessoStepElektronMixin:
         sub_steps = max(1, int(round(beat_subdivision(ts) / 0.25)))
         rail_w = 146.0
         col_hdr_h = 20.0
+        hscroll_h = 16.0
         lock_bar_h = 34.0
         gx = px + rail_w
         gy = py + PR_HEADER_H + col_hdr_h
         gw = max(160.0, pw - rail_w - 8.0)
-        gh = max(120.0, ph - PR_HEADER_H - col_hdr_h - lock_bar_h - 6.0)
+        gh = max(120.0, ph - PR_HEADER_H - col_hdr_h - hscroll_h - lock_bar_h - 8.0)
         n_rows = max(1, len(lanes))
         col_w = gw / float(n_steps)
         row_h = gh / n_rows
@@ -214,7 +215,7 @@ class GessoStepElektronMixin:
                 self._trunc(label, rail_w - 68.0, 10.2),
                 font_size=10.2, bold=True, color=C.from_hex(0xE2E8F0),
             )
-            sc.hit_region(f"step_row:{r_idx}", px + 4.0, ry + 2.0, rail_w - 58.0, max(12.0, row_h - 4.0), cursor="pointer")
+            sc.hit_region(f"step_row:{r_idx}", px + 4.0, ry + 2.0, rail_w - 58.0, max(12.0, row_h - 4.0), capture_wheel=True, cursor="pointer")
 
             # Polymetric length pill (`5s`, `7s`, or subtle `16`)
             poly_len = int(lane_lengths[str(pitch)]) if str(pitch) in lane_lengths else None
@@ -232,11 +233,11 @@ class GessoStepElektronMixin:
                 font_size=8.8, mono=True, bold=(poly_len is not None),
                 color=C.from_hex(0xFEF3C7 if poly_len is not None else 0x64748B),
             )
-            sc.hit_region(f"step_len:{r_idx}", len_x, ry + 2.0, len_w, max(12.0, row_h - 4.0), cursor="pointer")
+            sc.hit_region(f"step_len:{r_idx}", len_x, ry + 2.0, len_w, max(12.0, row_h - 4.0), capture_wheel=True, cursor="pointer")
 
             clr_x = px + rail_w - 22.0
             sc.text(clr_x + 4.0, ry + max(4.0, (row_h - 12.0) * 0.5), "×", font_size=10.5, mono=True, color=C.from_hex(0x64748B))
-            sc.hit_region(f"step_clear:{r_idx}", clr_x, ry + 2.0, 18.0, max(12.0, row_h - 4.0), cursor="pointer")
+            sc.hit_region(f"step_clear:{r_idx}", clr_x, ry + 2.0, 18.0, max(12.0, row_h - 4.0), capture_wheel=True, cursor="pointer")
 
             for s_i in range(n_steps):
                 sx = gx + s_i * col_w
@@ -290,15 +291,43 @@ class GessoStepElektronMixin:
 
         sc.hit_region("step_grid", gx, gy, gw, gh, capture_drag=False, capture_wheel=True, cursor="pointer")
 
+        # Whole-bar horizontal scrollbar strip (`step_hscroll`) — click, drag, or wheel-scroll locked to whole bars!
+        hs_y = gy + gh + 3.0
+        hs_h = 12.0
+        self._step_hscroll_rect = (gx, hs_y, gw, hs_h)
+        sc.text(px + 10.0, hs_y + 1.0, f"BAR {self.step_bar_idx + 1}/{max_bars}", font_size=8.6, mono=True, bold=True, color=C.from_hex(0x64748B))
+        sc.rounded_rect(gx, hs_y, gw, hs_h, corner_radius=5.0, fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        bar_seg_w = gw / float(max_bars)
+        thumb_w = max(24.0, bar_seg_w)
+        thumb_x = gx + min(max(0.0, gw - thumb_w), self.step_bar_idx * bar_seg_w)
+        sc.rounded_rect(thumb_x + 1.0, hs_y + 1.5, max(8.0, thumb_w - 2.0), hs_h - 3.0, corner_radius=4.0, fill=C.from_hex(0x0284C7))
+        if max_bars <= 32:
+            for bi in range(1, max_bars):
+                sc.rounded_rect(gx + bi * bar_seg_w, hs_y + 1.0, 1.0, hs_h - 2.0, fill=C.from_hex(0x1E293B))
+            if bar_seg_w >= 26.0:
+                for bi in range(max_bars):
+                    is_cur_b = (bi == self.step_bar_idx)
+                    sc.text(
+                        gx + bi * bar_seg_w + 5.0, hs_y + 1.5, f"B{bi + 1}",
+                        font_size=8.2, mono=True, bold=is_cur_b,
+                        color=C.from_hex(0xF8FAFC if is_cur_b else 0x64748B),
+                    )
+        sc.hit_region("step_hscroll", gx, hs_y - 2.0, gw, hs_h + 4.0, capture_drag=True, capture_wheel=True, cursor="pointer")
+
         # Compact bottom Elektron Step Lock Bar (`34 px`)
-        by = gy + gh + 4.0
+        by = hs_y + hs_h + 3.0
         sc.rounded_rect(px + 4.0, by, pw - 8.0, lock_bar_h - 2.0, corner_radius=5.0, fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(0x1E293B))
         p_sel, b_sel, sel_nt = self._selected_step_note(phrase)
         if sel_nt is None:
+            sc.rounded_rect(px + 10.0, by + 6.0, 66.0, 20.0, corner_radius=4.0, fill=C(120, 53, 15, 190), border_width=1.0, border_color=C.from_hex(0xF59E0B))
+            sc.text(px + 15.0, by + 9.5, "ELEKTRON", font_size=8.6, mono=True, bold=True, color=C.from_hex(0xFDE68A))
             sc.text(
-                px + 12.0, by + 9.0,
-                "Click pad: Normal→▲→Ghost→Off · Shift+Click: Select step for P-Lock/Prob · Row pill: Polymetric length",
-                font_size=9.5, mono=True, color=C.from_hex(0x64748B),
+                px + 82.0, by + 9.0,
+                self._trunc(
+                    "Shift+Click pad -> Prob % & WASM P-Locks · Left pill (16) -> Polymetric lane · Click pad -> Vel",
+                    max(120.0, pw - 96.0), 9.4, mono=True,
+                ),
+                font_size=9.4, mono=True, color=C.from_hex(0xCBD5E1),
             )
             return
 
@@ -334,3 +363,16 @@ class GessoStepElektronMixin:
         pl_summary = ", ".join(f"{k}={float(Decimal(str(v))):.2g}" for k, v in (sel_nt.get("p_locks") or {}).items())
         if pl_summary and bx + 48.0 < px + pw - 8.0:
             sc.text(bx, by + 9.0, self._trunc(f"Locks: {pl_summary}", px + pw - bx - 10.0, 9.2, mono=True), font_size=9.2, mono=True, color=C.from_hex(0xFCD34D))
+
+    def _step_hscroll_from_local_x(self, lx: float, phrase: Node | None) -> bool:
+        """Map local X click/drag on `step_hscroll` to a whole bar index (`0 .. max_bars - 1`)."""
+        hs = getattr(self, "_step_hscroll_rect", None)
+        if not hs:
+            return False
+        gw = max(1.0, float(hs[2]))
+        max_bars = max(1, int(math.ceil(float(phrase.payload.get("length_bars", 4.0))))) if phrase else 4
+        new_idx = max(0, min(max_bars - 1, int((max(0.0, min(gw - 1e-4, lx)) / gw) * max_bars)))
+        if new_idx != self.step_bar_idx:
+            self.step_bar_idx = new_idx
+            return True
+        return False

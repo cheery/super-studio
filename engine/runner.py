@@ -147,6 +147,128 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             out.setdefault(vk, []).append((sb, dur, [dict(pt) for pt in pts]))
         return out, cids
 
+    def _collect_sibling_context_clips(
+        self,
+        graph: ProvenanceGraph,
+        phrase: Node,
+        voice: Node,
+    ) -> tuple[float, list[tuple[Mapping[str, Any], Node]]]:
+        """Find overlapping sibling rendered clips on the active Track for `WRK-007-full` context conditioning."""
+        tracks = [t for t in graph.nodes(kind="track") if t.payload.get("clips")]
+        if not tracks:
+            return 0.0, []
+
+        def _clip_matches_self(cl: Mapping[str, Any]) -> bool:
+            rid = str(cl.get("realization_id") or "")
+            if not rid or rid not in graph:
+                return False
+            rn = graph.get(rid)
+            if isinstance(rn.origin, Derivation):
+                v_in = rn.origin.inputs.get("voice", ())
+                p_in = rn.origin.inputs.get("phrase", ())
+                if voice.id in v_in:
+                    return True
+                if phrase.id in p_in and voice.id in v_in:
+                    return True
+            return False
+
+        # Prefer active track tag, then track containing a placement of this voice/phrase, else largest track
+        chosen = graph.get_tag_node("project.active_track")
+        if chosen is None or chosen.kind != "track" or not chosen.payload.get("clips"):
+            chosen = None
+            for t in tracks:
+                if any(_clip_matches_self(cl) for cl in (t.payload.get("clips") or ())):
+                    chosen = t
+                    break
+            if chosen is None:
+                chosen = max(tracks, key=lambda t: len(t.payload.get("clips") or ()))
+
+        clips = list(chosen.payload.get("clips") or ())
+        target_beat = 0.0
+        for cl in clips:
+            rid = str(cl.get("realization_id") or "")
+            if rid and rid in graph:
+                rn = graph.get(rid)
+                if isinstance(rn.origin, Derivation):
+                    if phrase.id in rn.origin.inputs.get("phrase", ()) and voice.id in rn.origin.inputs.get("voice", ()):
+                        target_beat = float(Decimal(str(cl.get("start_beat", 0))))
+                        break
+
+        siblings: list[tuple[Mapping[str, Any], Node]] = []
+        for cl in clips:
+            if cl.get("muted"):
+                continue
+            if _clip_matches_self(cl):
+                continue
+            rid = str(cl.get("realization_id") or "")
+            if not rid or rid not in graph:
+                continue
+            rn = graph.get(rid)
+            if rn.kind != "realization":
+                continue
+            sha = str(rn.payload.get("audio_sha256") or "")
+            if not sha or not self.blob_store.has(sha):
+                continue
+            siblings.append((cl, rn))
+        return target_beat, siblings
+
+    def _build_sibling_context_wav(
+        self,
+        graph: ProvenanceGraph,
+        phrase: Node,
+        voice: Node,
+        *,
+        bpm: float,
+        total_dur_sec: float,
+        lead_in_sec: float,
+        sample_rate: int,
+        out_path: Path,
+    ) -> Path | None:
+        """Mix time-aligned sibling band clips into a mono context WAV for Stem Synth v2 (`SPEC-072`)."""
+        from .audio_io import write_audio_file
+
+        target_beat, siblings = self._collect_sibling_context_clips(graph, phrase, voice)
+        if not siblings or total_dur_sec <= 0.05:
+            return None
+        spb = 60.0 / max(1.0, float(bpm))
+        win_start_sec = target_beat * spb - max(0.0, float(lead_in_sec))
+        n_total = max(1, int(round(total_dur_sec * sample_rate)))
+        acc = np.zeros(n_total, dtype=np.float64)
+        mixed_any = False
+
+        for cl, rn in siblings:
+            sha = str(rn.payload["audio_sha256"])
+            aud, _sr = self.blob_store.get_audio(sha, target_sr=sample_rate)
+            mono = aud.mean(axis=1).astype(np.float64) if aud.ndim == 2 else aud.astype(np.float64)
+            gain_db = float(Decimal(str(cl.get("gain_db", 0) or 0)))
+            if gain_db != 0.0:
+                mono = mono * (10.0 ** (gain_db / 20.0))
+            trim_s = max(0.0, float(Decimal(str(cl.get("trim_start_sec", 0) or 0))))
+            trim_e = max(0.0, float(Decimal(str(cl.get("trim_end_sec", 0) or 0))))
+            i_trim0 = min(len(mono), int(round(trim_s * sample_rate)))
+            i_trim1 = max(i_trim0, len(mono) - int(round(trim_e * sample_rate)))
+            seg = mono[i_trim0:i_trim1]
+            if len(seg) == 0:
+                continue
+            cl_lead = float(Decimal(str(rn.payload.get("lead_in_sec", 0) or 0)))
+            cl_start_sec = float(Decimal(str(cl.get("start_beat", 0)))) * spb - cl_lead + trim_s
+            rel_samps = int(round((cl_start_sec - win_start_sec) * sample_rate))
+            dst0 = max(0, rel_samps)
+            src0 = max(0, -rel_samps)
+            n_copy = min(n_total - dst0, len(seg) - src0)
+            if n_copy > 0:
+                acc[dst0 : dst0 + n_copy] += seg[src0 : src0 + n_copy]
+                mixed_any = True
+
+        if not mixed_any:
+            return None
+        pk = float(np.max(np.abs(acc)))
+        if pk <= 1e-4:
+            return None
+        mono_f32 = (acc * (0.89 / pk)).astype(np.float32)
+        write_audio_file(out_path, mono_f32[:, None], sample_rate, subtype="PCM_24")
+        return out_path
+
     @staticmethod
     def collect_phrase_knob_curves(
         graph: ProvenanceGraph,
@@ -617,26 +739,52 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                 req_params["knob_curves"] = eff_kc
         if target_engine_id == "finnish_svs" and phr_vcurves and "vocal_curves" not in req_params:
             req_params["vocal_curves"] = phr_vcurves
-        req = RenderRequest(
-            phrase_notes=ren_notes,
-            length_bars=ren_bars,
-            bpm=bpm,
-            key=key,
-            voice_name=str(voice.payload["name"]),
-            voice_role=voice_role,
-            caption=caption,
-            model_ref=str(voice.payload.get("model_ref", "")),
-            lyrics_text=lyrics_text,
-            language=str(phrase.payload.get("language", "fi")),
-            section_name=section_name,
-            seed=resolved_seed,
-            sample_rate=int(sample_rate),
-            params=req_params,
-            reference_audio_path=ref_path,
-            prefix_audio_path=prefix_path,
-            beats_per_bar=ren_bpb,
-        )
-        res = engine.render(req)
+        import contextlib
+        import tempfile
+
+        ctx_cm: Any = contextlib.nullcontext()
+        if (
+            target_engine_id == "stem_synth"
+            and bool(req_params.get("stem_context"))
+            and not req_params.get("context_audio_path")
+        ):
+            tmp_ctx_dir = tempfile.TemporaryDirectory(prefix="super-studio-ctx-")
+            ctx_cm = tmp_ctx_dir
+            est_core = phr_core_s if phr_core_s is not None else (ren_bars * ren_bpb * 60.0 / max(1.0, bpm))
+            est_tail = max(0.0, float(req_params.get("tail_sec", 1.5)))
+            ctx_p = self._build_sibling_context_wav(
+                graph,
+                phrase,
+                voice,
+                bpm=bpm,
+                total_dur_sec=phr_lead_s + est_core + est_tail,
+                lead_in_sec=phr_lead_s,
+                sample_rate=int(sample_rate),
+                out_path=Path(tmp_ctx_dir.name) / "sibling_context.wav",
+            )
+            if ctx_p is not None:
+                req_params["context_audio_path"] = str(ctx_p)
+        with ctx_cm:
+            req = RenderRequest(
+                phrase_notes=ren_notes,
+                length_bars=ren_bars,
+                bpm=bpm,
+                key=key,
+                voice_name=str(voice.payload["name"]),
+                voice_role=voice_role,
+                caption=caption,
+                model_ref=str(voice.payload.get("model_ref", "")),
+                lyrics_text=lyrics_text,
+                language=str(phrase.payload.get("language", "fi")),
+                section_name=section_name,
+                seed=resolved_seed,
+                sample_rate=int(sample_rate),
+                params=req_params,
+                reference_audio_path=ref_path,
+                prefix_audio_path=prefix_path,
+                beats_per_bar=ren_bpb,
+            )
+            res = engine.render(req)
         sha, audio_path = self.blob_store.put_audio(res.audio, res.sample_rate)
 
         lead_s, core_s, tail_s = self._finalize_phrase_timing(
@@ -916,26 +1064,52 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                 )
                 if pvc:
                     rec_params["vocal_curves"] = pvc
-            req = RenderRequest(
-                phrase_notes=ren_notes,
-                length_bars=ren_bars,
-                bpm=bpm,
-                key=key,
-                voice_name=self._node_disp(voice),
-                voice_role=voice_role,
-                caption=self._resolve_voice_caption(graph, voice),
-                model_ref=str(voice.payload.get("model_ref", "")),
-                lyrics_text=lyrics_text,
-                language=str(phrase.payload.get("language", "fi")),
-                section_name=section_name,
-                seed=seed,
-                sample_rate=sample_rate,
-                params=rec_params,
-                reference_audio_path=ref_path,
-                prefix_audio_path=prefix_path,
-                beats_per_bar=ren_bpb,
-            )
-            res = engine.render(req)
+            import contextlib
+            import tempfile
+
+            ctx_cm_r: Any = contextlib.nullcontext()
+            if (
+                engine.engine_id == "stem_synth"
+                and bool(rec_params.get("stem_context"))
+                and not rec_params.get("context_audio_path")
+            ):
+                tmp_ctx_r = tempfile.TemporaryDirectory(prefix="super-studio-ctx-")
+                ctx_cm_r = tmp_ctx_r
+                est_core_r = phr_core_s if phr_core_s is not None else (ren_bars * ren_bpb * 60.0 / max(1.0, bpm))
+                est_tail_r = max(0.0, float(rec_params.get("tail_sec", 1.5)))
+                ctx_pr = self._build_sibling_context_wav(
+                    graph,
+                    phrase,
+                    voice,
+                    bpm=bpm,
+                    total_dur_sec=phr_lead_s + est_core_r + est_tail_r,
+                    lead_in_sec=phr_lead_s,
+                    sample_rate=sample_rate,
+                    out_path=Path(tmp_ctx_r.name) / "sibling_context.wav",
+                )
+                if ctx_pr is not None:
+                    rec_params["context_audio_path"] = str(ctx_pr)
+            with ctx_cm_r:
+                req = RenderRequest(
+                    phrase_notes=ren_notes,
+                    length_bars=ren_bars,
+                    bpm=bpm,
+                    key=key,
+                    voice_name=self._node_disp(voice),
+                    voice_role=voice_role,
+                    caption=self._resolve_voice_caption(graph, voice),
+                    model_ref=str(voice.payload.get("model_ref", "")),
+                    lyrics_text=lyrics_text,
+                    language=str(phrase.payload.get("language", "fi")),
+                    section_name=section_name,
+                    seed=seed,
+                    sample_rate=sample_rate,
+                    params=rec_params,
+                    reference_audio_path=ref_path,
+                    prefix_audio_path=prefix_path,
+                    beats_per_bar=ren_bpb,
+                )
+                res = engine.render(req)
             sha, _ = self.blob_store.put_audio(res.audio, res.sample_rate)
             lead_s, core_s, tail_s = self._finalize_phrase_timing(
                 res, phrase_lead_sec=phr_lead_s, phrase_core_sec=phr_core_s

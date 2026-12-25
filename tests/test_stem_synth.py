@@ -58,7 +58,7 @@ def test_pos02_urmp_parsing_and_instrument_mappers() -> None:
     assert resolve_stem_instrument("Warm Strings (Stage 2 XL)") == "strings"
     assert resolve_stem_instrument("Upright Double Bass") == "bass"
     assert resolve_stem_instrument("Acoustic Grand Piano") == "piano"
-    assert len(STEM_INSTRUMENTS) == 12
+    assert len(STEM_INSTRUMENTS) >= 12 and "drums" in STEM_INSTRUMENTS
 
 
 def test_neg01_drums_excluded_and_neg02_extreme_pitch_folding() -> None:

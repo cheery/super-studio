@@ -176,6 +176,14 @@ class GessoInputHandlersMixin:
                     self._tr_vscroll_from_local_y(float(loc[1]))
                 return
 
+            if rid == "curve_hscroll":
+                self._context_menu = None
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 1:
+                    self._curve_hscroll_drag = True
+                    self._curve_hscroll_from_local_x(float(loc[0]))
+                return
+
             if rid == "curve_canvas":
                 self._context_menu = None
                 loc = ev.get("local")
@@ -427,6 +435,15 @@ class GessoInputHandlersMixin:
                             ),
                             ctx=ctx,
                         )
+                        self._render_studio(ctx)
+                return
+
+            if rid == "step_hscroll":
+                self._context_menu = None
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 1:
+                    self._step_hscroll_drag = True
+                    if self._step_hscroll_from_local_x(float(loc[0]), self._active_phrase()):
                         self._render_studio(ctx)
                 return
 
@@ -1123,6 +1140,17 @@ class GessoInputHandlersMixin:
                     self._lab_cut_hover_block_id = None
                     self._render_studio(ctx)
                 return
+            if getattr(self, "_step_hscroll_drag", False) and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 1:
+                    if self._step_hscroll_from_local_x(float(loc[0]), self._active_phrase()):
+                        self._render_studio(ctx)
+                return
+            if getattr(self, "_curve_hscroll_drag", False) and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 1:
+                    self._curve_hscroll_from_local_x(float(loc[0]))
+                return
             if self._curve_drag and ev.get("dragging") and ev.get("region_id") == "curve_canvas":
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 2:
@@ -1309,6 +1337,8 @@ class GessoInputHandlersMixin:
             self._tr_vscroll_drag = False
             self._mixer_drag = None
             self._curve_drag = None
+            self._curve_hscroll_drag = False
+            self._step_hscroll_drag = False
             self._lab_drag = None
             self._lab_vscroll_drag = False
             self._lab_hscroll_drag = False
@@ -1373,12 +1403,22 @@ class GessoInputHandlersMixin:
             if rid == "track_vscroll":
                 self._set_tr_scroll_y(self.tr_scroll_y - dy * 48.0)
                 return
-            if rid == "curve_canvas":
-                self._context_menu = None
-                loc = ev.get("local")
-                if not isinstance(loc, list) or len(loc) < 2:
-                    return
-                self._handle_curve_pointer_down(ctx, float(loc[0]), float(loc[1]), btn)
+            if rid in ("curve_canvas", "curve_hscroll"):
+                focal = self._focal_node()
+                if focal is not None and focal.kind == "curve":
+                    mods = ev.get("modifiers") or {}
+                    _cx, _cy, cw, _ch = self._curve_rect
+                    plot_w = max(40.0, cw - 54.0 - 20.0)
+                    _pp, p_au = self._curve_parent_phrase(focal)
+                    _mb, _vn, _vx, left_b, _ppb, vis_b, _ml = self._curve_view_params(focal, plot_w, parent_au=p_au)
+                    if mods.get("ctrl") and rid == "curve_canvas":
+                        loc = ev.get("local")
+                        a_frac = max(0.0, min(1.0, (float(loc[0]) - 54.0) / plot_w)) if isinstance(loc, list) and len(loc) >= 1 else 0.5
+                        self._curve_zoom(focal, 1.15 if dy > 0 else 0.87, anchor_frac=a_frac)
+                    else:
+                        delta_h = -dx if abs(dx) > 1e-6 else -dy
+                        step_b = max(0.5, vis_b * 0.14)
+                        self._set_curve_left_beat(focal, left_b + delta_h * step_b)
                 return
 
             if rid == "track_roll_grid":
@@ -1440,18 +1480,19 @@ class GessoInputHandlersMixin:
                 else:
                     self._set_sc_left_beat(self.sc_left_beat - dy * 1.5)
                 return
-            if rid == "step_grid":
+            if rid in ("step_grid", "step_hscroll") or rid.startswith(("step_row:", "step_len:", "step_clear:")):
                 mods = ev.get("modifiers") or {}
                 phrase = self._active_phrase()
                 voice = self._active_voice()
-                self._step_wheel_accum += dy
+                w_delta = dx if abs(dx) > 1e-6 else dy
+                self._step_wheel_accum += w_delta
                 steps = 0
-                while self._step_wheel_accum >= 0.95:
+                while self._step_wheel_accum >= 0.45:
                     steps -= 1
-                    self._step_wheel_accum -= 0.95
-                while self._step_wheel_accum <= -0.95:
+                    self._step_wheel_accum -= 0.45
+                while self._step_wheel_accum <= -0.45:
                     steps += 1
-                    self._step_wheel_accum += 0.95
+                    self._step_wheel_accum += 0.45
                 if steps != 0:
                     eff_mode = self._resolve_step_lane_mode(phrase, voice)
                     if mods.get("shift") and eff_mode == "scale":
@@ -1459,6 +1500,7 @@ class GessoInputHandlersMixin:
                     else:
                         max_bars = max(1, int(math.ceil(float(phrase.payload.get("length_bars", 4.0))))) if phrase else 4
                         self.step_bar_idx = max(0, min(max_bars - 1, self.step_bar_idx + steps))
+                    self._render_studio(ctx)
                 return
 
             if rid == "lab_fx_rack":

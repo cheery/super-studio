@@ -130,7 +130,9 @@ class StemWorkerState:
         win_dur_sec: float,
         *,
         inst_id: int,
+        is_drum: bool = False,
         ref_mel_t: Any,
+        context_wav_44k: Any = None,
         steps: int,
         guidance_scale: float,
         seed: int,
@@ -139,23 +141,60 @@ class StemWorkerState:
         import torch
 
         from engine.stem_planner import rasterize_midi_roll
+        from engine.svs_model import extract_bigvgan_mel
+        from engine.svs_planner import SVS_SAMPLE_RATE
 
         rel_notes = []
         for nt in notes:
             s0, s1 = float(nt["start_sec"]), float(nt["end_sec"])
             if s1 <= win_start_sec + 0.005 or s0 >= win_start_sec + win_dur_sec - 0.005:
                 continue
-            rel_notes.append(
-                {
-                    "start_sec": max(0.0, s0 - win_start_sec),
-                    "end_sec": min(win_dur_sec, s1 - win_start_sec),
-                    "pitch": int(nt["pitch"]),
-                    "velocity": float(nt.get("velocity", 0.8)),
-                }
-            )
-        rf = rasterize_midi_roll(rel_notes, win_dur_sec, allow_empty=True)
+            nd: dict[str, Any] = {
+                "start_sec": max(0.0, s0 - win_start_sec),
+                "end_sec": min(win_dur_sec, s1 - win_start_sec),
+                "pitch": int(nt["pitch"]),
+                "velocity": float(nt.get("velocity", 0.8)),
+            }
+            if nt.get("shells"):
+                nd["shells"] = nt["shells"]
+            rel_notes.append(nd)
+        rf = rasterize_midi_roll(rel_notes, win_dur_sec, allow_empty=True, is_drum=is_drum)
         roll_t = torch.from_numpy(rf.roll_cond).unsqueeze(0).to(self.device)
         inst_t = torch.tensor([inst_id], dtype=torch.long, device=self.device)
+        mpe_t = None
+        if (
+            getattr(self.model.cfg, "use_mpe", False)
+            and rf.mpe_cond is not None
+            and float(rf.mpe_cond[:, -1].max()) > 0.0
+        ):
+            mpe_t = torch.from_numpy(rf.mpe_cond).unsqueeze(0).to(self.device)
+
+        ctx_mel_t = None
+        if getattr(self.model.cfg, "use_context", False) and context_wav_44k is not None:
+            i0 = max(0, int(round(win_start_sec * SVS_SAMPLE_RATE)))
+            n_w = max(1, int(round(win_dur_sec * SVS_SAMPLE_RATE)))
+            seg_ctx = np.zeros(n_w, dtype=np.float32)
+            if i0 < len(context_wav_44k):
+                avail = min(n_w, len(context_wav_44k) - i0)
+                if avail > 0:
+                    seg_ctx[:avail] = context_wav_44k[i0 : i0 + avail]
+            pk_c = float(np.max(np.abs(seg_ctx))) if len(seg_ctx) else 0.0
+            if pk_c > 1e-4:
+                seg_ctx = (seg_ctx * (0.89 / pk_c)).astype(np.float32)
+                with torch.inference_mode():
+                    cm = extract_bigvgan_mel(
+                        torch.from_numpy(seg_ctx).unsqueeze(0).to(self.device),
+                        mel_basis=self.mel_basis,
+                        hann_window=self.hann_win,
+                    )
+                t_roll = int(roll_t.shape[1])
+                t_cm = int(cm.shape[1])
+                if t_cm > t_roll:
+                    cm = cm[:, :t_roll, :]
+                elif t_cm < t_roll:
+                    pad_cm = torch.full((1, t_roll - t_cm, cm.shape[2]), -11.5, device=cm.device, dtype=cm.dtype)
+                    cm = torch.cat([cm, pad_cm], dim=1)
+                ctx_mel_t = cm
 
         amp_dtype = torch.bfloat16 if self.device in ("cuda", "xpu") else torch.float32
         ctx = (
@@ -169,6 +208,8 @@ class StemWorkerState:
                     roll_cond=roll_t,
                     inst_id=inst_t,
                     ref_mel=ref_mel_t,
+                    mpe_cond=mpe_t,
+                    context_mel=ctx_mel_t,
                     steps=steps,
                     guidance_scale=guidance_scale,
                     seed=seed,
@@ -199,6 +240,12 @@ class StemWorkerState:
             total_dur = core_dur + tail_sec
             inst_class = str(job.get("instrument", "piano")).strip().lower()
             inst_id = STEM_INST_TO_ID.get(inst_class, 0)
+            if inst_id >= int(self.model.cfg.n_instruments):
+                raise ValueError(
+                    f"Instrument `{inst_class}` (id={inst_id}) requires `stem_synth_v2` "
+                    f"(loaded checkpoint supports only {self.model.cfg.n_instruments} instruments)"
+                )
+            is_drum = inst_class == "drums"
             notes = list(job["notes"])
             steps = int(job.get("steps", 24))
             guidance_scale = float(job.get("guidance_scale", 2.0))
@@ -218,13 +265,24 @@ class StemWorkerState:
                         hann_window=self.hann_win,
                     )
 
+            # Optional time-aligned sibling-band context audio (`WRK-007-full` / `SPEC-072`)
+            ctx_wav_44k = None
+            ctx_audio_path = job.get("context_audio_path")
+            if ctx_audio_path and Path(str(ctx_audio_path)).is_file() and getattr(self.model.cfg, "use_context", False):
+                ctx_arr, ctx_sr = sf.read(str(ctx_audio_path), dtype="float32", always_2d=False)
+                ctx_mono = ctx_arr.mean(axis=1).astype(np.float32) if ctx_arr.ndim == 2 else ctx_arr.astype(np.float32)
+                if int(ctx_sr) != SVS_SAMPLE_RATE and len(ctx_mono) > 1:
+                    ctx_mono = resample_linear(ctx_mono[:, None], int(ctx_sr), SVS_SAMPLE_RATE)[:, 0].astype(np.float32)
+                ctx_wav_44k = ctx_mono
+
             # Seamless long-form overlap-add if clip > 22s, else single unbroken pass!
             max_win = 20.0
             overlap = 2.5
             if total_dur <= 22.0:
                 wav_np = self._render_window(
                     notes, 0.0, total_dur,
-                    inst_id=inst_id, ref_mel_t=ref_mel_t, steps=steps, guidance_scale=guidance_scale, seed=seed,
+                    inst_id=inst_id, is_drum=is_drum, ref_mel_t=ref_mel_t, context_wav_44k=ctx_wav_44k,
+                    steps=steps, guidance_scale=guidance_scale, seed=seed,
                 )
             else:
                 total_samps = int(round(total_dur * SVS_SAMPLE_RATE))
@@ -239,7 +297,8 @@ class StemWorkerState:
                         break
                     seg = self._render_window(
                         notes, cur, wdur,
-                        inst_id=inst_id, ref_mel_t=ref_mel_t, steps=steps, guidance_scale=guidance_scale, seed=seed + win_idx,
+                        inst_id=inst_id, is_drum=is_drum, ref_mel_t=ref_mel_t, context_wav_44k=ctx_wav_44k,
+                        steps=steps, guidance_scale=guidance_scale, seed=seed + win_idx,
                     )
                     i0 = int(round(cur * SVS_SAMPLE_RATE))
                     n_s = min(len(seg), total_samps - i0)
@@ -283,6 +342,8 @@ class StemWorkerState:
                 "tail_sec": round(tail_sec, 4),
                 "instrument": inst_class,
                 "device": self.device,
+                "model_v2": bool(getattr(self.model.cfg, "use_mpe", False) or getattr(self.model.cfg, "use_context", False)),
+                "used_context": bool(ctx_wav_44k is not None),
                 "warm_hit": warm_hit,
                 "load_sec": load_sec,
                 "gen_sec": gen_sec,

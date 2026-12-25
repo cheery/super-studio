@@ -36,59 +36,109 @@ class GessoChromeMixin:
         focal = self._focal_node()
         kind = focal.kind if focal is not None else "phrase"
         if kind == "phrase":
+            if getattr(self, "phrase_view_mode", "piano") == "steps":
+                return (
+                    "Elektron Step Sequencer (WRK-072)",
+                    [
+                        ("Click Pad", "Cycle hit: Normal → Accent (▲) → Ghost → Off"),
+                        ("Shift+Click Pad", "Select step → edit Prob % & WASM P-Locks below"),
+                        ("Row Pill (16)", "Click left pill to set Polymetric lane length (1..64)"),
+                        ("Prob % / Slider", "Set hit probability & per-step WASM knob P-Lock"),
+                        ("< / > / −8 / +8", "Switch bar page · shift drum/melodic octave"),
+                        ("Space / ✦ Render", "Live Elektron preview (Prob+P-Locks) · neural render"),
+                    ],
+                    "step.set_prob <id> idx=0 prob=0.5 · step.set_plock · step.set_lane_len",
+                )
             return (
-                "Piano Roll & Lyrics",
+                "Piano Roll, Lyrics & Automations",
                 [
-                    ("Click / Drag", "Add note · move · edge drag resize"),
-                    ("Right-Click", "Delete note · empty = Phrase menu"),
-                    ("Shift+Click/Drag", "Toggle select · marquee box select"),
-                    ("Ctrl+A/C/V/D", "Select all · copy · paste · duplicate"),
-                    ("Shift/Alt + ↑/↓", "Transpose ±12st / ±1st"),
-                    ("Wheel/Shift/Ctrl", "Pitch (0..127) · pan beats · zoom"),
-                    ("Space / Del", "Play melody · delete selected notes"),
-                    ("Right-Click Text", "Lyrics DAG menu · Ctrl+B Outliner"),
+                    ("Click / Drag", "Add note · move · edge drag resize · Right-Click delete"),
+                    ("Shift+Drag / Ctrl", "Marquee select · Ctrl+A/C/V/D · Shift/Alt+↑/↓ transpose"),
+                    ("Grid & Tails", "Click Grid pill for tuplets/subdivisions (incl. lead-in/tail)"),
+                    ("∿ Auto (+∿)", "Add/remove SVS v3 (vocal.*) or WASM (knob.*) curves"),
+                    ("Note Shells", "Select note(s) -> Slide / Vibrato / Tremolo / Accent"),
+                    ("▦ MIDI · ✦ Smart", "Live MIDI rec + Smart Rubato/Triplet Score transcriber"),
+                    ("Wheel/Shift/Ctrl", "Pitch (0..127) · pan beats · zoom · Space play"),
                 ],
-                "bpm 128 · phrase.chords \"Am | F | C | G\" · phrase.merge",
+                "phrase.add_auto <id> param=vocal.loudness · midi.to_score <id>",
             )
         if kind == "voice":
+            v_eng = str(focal.payload.get("engine_id", "")) if focal is not None else ""
+            if v_eng == "sampler":
+                return (
+                    "Sampler & Transient Slicer (sampler_v1)",
+                    [
+                        ("Drop WAV / Take", "Bind audio or right-click any Take -> ◈ Slice to Sampler"),
+                        ("Click Slice Pad", "Audition slice live (<1 ms) & inspect start/end/pitch"),
+                        ("Split / Merge", "Split at playhead or merge adjacent transient slices"),
+                        ("Rev / Loop / Choke", "Reverse, crossfade-loop, ADSR & hi-hat choke groups"),
+                        ("→ Phrase", "Extract detected slice groove directly into a MIDI Phrase"),
+                        ("MIDI Keyboard", "Play slices on pads (C2+) or chromatically across keys"),
+                    ],
+                    "sampler.from_take <take> · sampler.slice <v> · sampler.to_phrase <v>",
+                )
             return (
-                "Voice & Instrument",
+                "Voice, SVS v3, Stem v2 & Microtonal Tuning",
                 [
-                    ("Engine → Model", "Engine auto-forces Vocal/Inst role"),
-                    ("◉ Designer", "Synthesize / sculpt / morph new SVS voices"),
-                    ("Drop WAV / FLAC", "Zero-shot singer / timbre ref audio"),
-                    ("⚡ Guide / ✦ Render", "Test vs chambered Phrase + Seed"),
-                    ("Right-Click Text", "Open DAG menu on caption node"),
-                    ("Revolver Bar", "Click ♪ Phrase / ◈ Voice / ◉ Take"),
+                    ("SVS v3 Presets", "Kuiskaus / Intiimi / Lujaa + Loudness/Effort/Breathiness"),
+                    ("Stem Synth v2", "13 Inst + Neural Drums · native MPE · ✦ Band Context"),
+                    ("Microtonal (.scl)", "Pick Just Intonation / EDO / Scala or drop a .scl file"),
+                    ("◉ Designer", "Synthesize / sculpt / morph zero-shot timbre WAV refs"),
+                    ("WASM Knobs & CC", "Drag knobs live · click CC to MIDI-learn hardware knobs"),
+                    ("⚡ Guide / ✦ Render", "Audition vs chambered Phrase + Seed"),
                 ],
-                "voice.design voice_vocal mode=synth formant=-2.5 grit=0.3",
+                "voice.update <v> vocal_loudness=0.25 · tuning.set <v> just_5limit",
+            )
+        if kind == "realization":
+            return (
+                "Take Inspector & Audio Conversion",
+                [
+                    ("▶ Play / Waveform", "Audition take & inspect peak/LUFS/pitch metrics"),
+                    ("♪ → Phrase", "Audio-to-MIDI pitch & onset tracker (Hum/Mic -> Notes)"),
+                    ("Right-Click Take", "◈ Slice to Sampler · ♪ Audio -> Phrase · Thaw / Lineage"),
+                    ("⇄ Switch Voice", "Rewire take to another Voice & recompute in 1 Undo"),
+                    ("↻ Sync Stale", "Re-render when upstream Phrase, Voice, or BPM changes"),
+                ],
+                "audio.to_phrase <take> · sampler.from_take <take> · take.set_voice",
+            )
+        if kind == "curve":
+            return (
+                "Curve Automation Editor",
+                [
+                    ("Click / Drag", "Add breakpoint · drag beat & value (snapped to phrase grid)"),
+                    ("Right-Click Pt", "Delete breakpoint · Mode toggles Linear / Step"),
+                    ("Wheel / Ctrl+Wheel", "Scroll horizontally along curve · zoom in/out (−/Fit/+)"),
+                    ("Shadow Notes", "Phrase melody, rhythm & lyrics show behind phrase curves"),
+                    ("▲ MAX / ▼ MIN", "Semantic upper/lower limit rails (hard-clamped on 0..1)"),
+                    ("← Phrase / Track", "Return directly to the parent Phrase or Track"),
+                ],
+                "curve.add_point <c> beat=4 value=0.8 · curve.apply_preset <c> fade_in",
             )
         if kind == "score":
             return (
                 "Multi-Stave Partituuri (Score)",
                 [
-                    ("+ Staff / Phrase", "Stack editable or ƒ derived staves"),
-                    ("Shared Phrase", "Route 1 phrase to 2+ voices at once"),
-                    ("Click / Drag Note", "Edit canonical notes on 5-line staves"),
-                    ("Right-Click Note", "Delete note · Rail right-click: Menu"),
+                    ("Sheet | Roll", "Switch engraved 5-line notation vs ghost-note Piano Roll"),
+                    ("+ Staff / Phrase", "Stack editable or ƒ derived staves · Mod B<n> key change"),
+                    ("Click / Drag Note", "Edit canonical notes · Right-Click delete"),
                     ("M / S / ↑ / ↓", "Mute/Solo & reorder staves live"),
-                    ("Space / ▶ Score", "Live polyphonic multi-voice preview"),
+                    ("Space / ▶ Score", "Live polyphonic preview · ▶ Trk pre-roll draft inject"),
                     ("✦ → Track", "1-click render staves into Track"),
                 ],
-                "score.create · score.add_staff · score.to_track",
+                "score.create · score.set_key_change · score.to_track",
             )
         if kind == "track":
             return (
-                "Track Arrangement",
+                "Track Arrangement (Timeline | Roll | Sheet)",
                 [
-                    ("Click Lane", "Select lane for + Clip / + Fade"),
-                    ("+ Clip / Drag", "Place take · drag beats or lanes"),
-                    ("Ctrl+D / Delete", "Duplicate clip · delete clip/auto"),
-                    ("Right-Click Clip", "DAG menu on source take or curve"),
-                    ("Wheel / Ctrl", "Scroll beats · zoom timeline"),
-                    ("Space / ✦ Render", "Live track + auto · bounce full mix"),
+                    ("Timeline|Roll|Sheet", "Switch audio clips, multi-lane Roll, or unified Sheet"),
+                    ("Edge-Drag Clip", "Non-destructive trim left/right · In:/Out:/↺ Trim fades"),
+                    ("Split / Ctrl+D", "Split clip with 10ms micro-crossfade · duplicate · Del"),
+                    ("Drafts & ✦ Freeze", "Place unrendered (phrase, voice) drafts -> Freeze neural"),
+                    ("Right-Click Clip", "DAG menu (Take, Audio->Phrase, Slice to Sampler, Curve)"),
+                    ("Wheel / Ctrl", "Scroll beats · zoom timeline · Space live mix"),
                 ],
-                "track.add_clip track_song <take> · track.set_bars",
+                "track.trim_clip <tr> <clip> fade_in=0.05 · track.freeze_drafts <tr>",
             )
         if kind in ("mix_board", "mix_channel", "fx_chain"):
             return (
@@ -224,6 +274,8 @@ class GessoChromeMixin:
         ov = self.gesso.ScreenCanvas()
         C = self.gesso.Color
         hx, hy, hw, hh = self._help_card_rect(vw)
+        hw = max(hw, min(512.0, vw - 24.0))
+        hx = max(12.0, vw - hw - 12.0)
         title, rows, cmds = self._context_help_content()
 
         # Modal layer=10 backdrop automatically occludes all lower-layer widgets & hit regions (`SPEC-021`)

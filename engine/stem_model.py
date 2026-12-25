@@ -15,7 +15,7 @@ from typing import Any, Mapping
 import torch
 import torch.nn as nn
 
-from engine.stem_planner import STEM_COND_DIM, STEM_INSTRUMENTS
+from engine.stem_planner import STEM_COND_DIM, STEM_INSTRUMENTS, STEM_INSTRUMENTS_V1, STEM_MPE_DIM
 from engine.svs_model import (
     ConvNeXt1DBlock,
     FinnishSVSConfig,
@@ -29,9 +29,9 @@ from engine.svs_planner import SVS_N_MELS
 
 @dataclass(frozen=True)
 class StemFlowConfig:
-    """Hyperparameters for `StemFlowModel` (`default_60m` ≈ 58.5M parameters)."""
+    """Hyperparameters for `StemFlowModel` (`v1`: 12 classes ~58.5M; `v2`: 13 classes + MPE + Band Context ~59.0M)."""
 
-    n_instruments: int = len(STEM_INSTRUMENTS)
+    n_instruments: int = len(STEM_INSTRUMENTS_V1)
     cond_dim: int = STEM_COND_DIM
     n_mels: int = SVS_N_MELS
     d_model: int = 512
@@ -46,14 +46,22 @@ class StemFlowConfig:
     dropout: float = 0.05
     mel_mean: float = -6.5
     mel_std: float = 3.2
+    use_mpe: bool = False
+    mpe_dim: int = STEM_MPE_DIM
+    use_context: bool = False
 
     @classmethod
     def default_60m(cls) -> "StemFlowConfig":
         return cls()
 
     @classmethod
-    def tiny_test(cls) -> "StemFlowConfig":
+    def default_v2(cls) -> "StemFlowConfig":
+        return cls(n_instruments=len(STEM_INSTRUMENTS), use_mpe=True, use_context=True)
+
+    @classmethod
+    def tiny_test(cls, *, v2: bool = False) -> "StemFlowConfig":
         return cls(
+            n_instruments=len(STEM_INSTRUMENTS) if v2 else len(STEM_INSTRUMENTS_V1),
             d_model=64,
             n_layers=2,
             n_heads=4,
@@ -62,6 +70,8 @@ class StemFlowConfig:
             timbre_layers=2,
             timbre_tokens=4,
             dropout=0.0,
+            use_mpe=v2,
+            use_context=v2,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -85,6 +95,17 @@ class StemFlowModel(nn.Module):
 
         # Frame-level polyphonic piano-roll conditioning encoder
         self.roll_proj = nn.Linear(self.cfg.cond_dim, d)
+        self.mpe_proj: nn.Linear | None = None
+        if self.cfg.use_mpe:
+            self.mpe_proj = nn.Linear(self.cfg.mpe_dim, d)
+            nn.init.zeros_(self.mpe_proj.weight)
+            nn.init.zeros_(self.mpe_proj.bias)
+        self.context_proj: nn.Sequential | None = None
+        if self.cfg.use_context:
+            cp_out = nn.Linear(d, d)
+            nn.init.zeros_(cp_out.weight)
+            nn.init.zeros_(cp_out.bias)
+            self.context_proj = nn.Sequential(nn.Linear(self.cfg.n_mels + 1, d), nn.SiLU(), cp_out)
         self.cond_convs = nn.ModuleList([ConvNeXt1DBlock(d, kernel_size=self.cfg.conv_kernel, mult=2) for _ in range(2)])
         self.cond_norm = nn.LayerNorm(d, eps=1e-6)
 
@@ -130,8 +151,54 @@ class StemFlowModel(nn.Module):
     def denormalize_mel(self, norm_mel: torch.Tensor) -> torch.Tensor:
         return norm_mel * self.mel_std.to(norm_mel.dtype) + self.mel_mean.to(norm_mel.dtype)
 
-    def encode_roll_cond(self, roll_cond: torch.Tensor, frame_mask: torch.Tensor | None = None) -> torch.Tensor:
-        h = self.roll_proj(roll_cond.to(self.roll_proj.weight.dtype))
+    def load_v1_warmstart(self, v1_state: Mapping[str, torch.Tensor]) -> list[str]:
+        """Warm-start a `v2` (`13`-class + MPE + Context) model from a `v1` (`12`-class) state dict with bit-exact step-0 identity."""
+        cur = self.state_dict()
+        loaded_keys: list[str] = []
+        skipped: list[str] = []
+        for k, v in v1_state.items():
+            if k == "inst_emb.weight" and k in cur and v.shape[0] < cur[k].shape[0]:
+                # Copy 12 pitched classes verbatim, initialize new `drums` row(s) from mean, preserve `null_inst` at last row!
+                n_old = v.shape[0] - 1
+                n_new = cur[k].shape[0] - 1
+                with torch.no_grad():
+                    new_w = cur[k].clone()
+                    new_w[:n_old] = v[:n_old].to(new_w.dtype)
+                    mean_emb = v[:n_old].mean(dim=0, keepdim=True).to(new_w.dtype)
+                    new_w[n_old:n_new] = mean_emb
+                    new_w[n_new] = v[n_old].to(new_w.dtype)
+                    cur[k] = new_w
+                loaded_keys.append(k)
+            elif k in cur and cur[k].shape == v.shape:
+                cur[k] = v.to(cur[k].dtype)
+                loaded_keys.append(k)
+            else:
+                skipped.append(k)
+        self.load_state_dict(cur, strict=True)
+        zero_init = [k for k in cur if k not in loaded_keys]
+        return zero_init
+
+    def encode_roll_cond(
+        self,
+        roll_cond: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+        *,
+        mpe_cond: torch.Tensor | None = None,
+        context_mel: torch.Tensor | None = None,
+        has_context: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        w_dtype = self.roll_proj.weight.dtype
+        h = self.roll_proj(roll_cond.to(w_dtype))
+        if self.mpe_proj is not None and mpe_cond is not None:
+            h = h + self.mpe_proj(mpe_cond.to(w_dtype))
+        if self.context_proj is not None and context_mel is not None:
+            B, T, _ = roll_cond.shape
+            ctx_norm = self.normalize_mel(context_mel).to(w_dtype)
+            if has_context is None:
+                hc = torch.ones((B, T, 1), device=roll_cond.device, dtype=w_dtype)
+            else:
+                hc = has_context.to(w_dtype).view(B, -1, 1).expand(B, T, 1)
+            h = h + self.context_proj(torch.cat([ctx_norm * hc, hc], dim=-1))
         for blk in self.cond_convs:
             h = blk(h, mask=frame_mask)
         return self.cond_norm(h)
@@ -181,8 +248,13 @@ class StemFlowModel(nn.Module):
         frame_mask: torch.Tensor,  # [B, T]
         ref_mel: torch.Tensor | None = None,
         ref_mask: torch.Tensor | None = None,
+        mpe_cond: torch.Tensor | None = None,
+        context_mel: torch.Tensor | None = None,
+        has_context: torch.Tensor | None = None,
         timbre_drop_prob: float = 0.25,
         inst_drop_prob: float = 0.10,
+        mpe_drop_prob: float = 0.25,
+        context_drop_prob: float = 0.35,
         active_weight: float = 1.5,
     ) -> dict[str, torch.Tensor]:
         B, T, _ = target_mel.shape
@@ -194,7 +266,26 @@ class StemFlowModel(nn.Module):
         x_t = (1.0 - t.view(B, 1, 1)) * x0 + t.view(B, 1, 1) * x1
         target_v = x1 - x0
 
-        cond_h = self.encode_roll_cond(roll_cond, frame_mask=frame_mask)
+        eff_mpe = mpe_cond
+        if eff_mpe is not None and self.training and mpe_drop_prob > 0.0:
+            keep_m = (torch.rand((B, 1, 1), device=device) >= mpe_drop_prob).to(eff_mpe.dtype)
+            eff_mpe = eff_mpe * keep_m
+
+        eff_hc = has_context
+        if context_mel is not None:
+            if eff_hc is None:
+                eff_hc = torch.ones((B, T), device=device, dtype=dtype)
+            if self.training and context_drop_prob > 0.0:
+                keep_c = (torch.rand((B, 1), device=device) >= context_drop_prob).to(eff_hc.dtype)
+                eff_hc = eff_hc * keep_c
+
+        cond_h = self.encode_roll_cond(
+            roll_cond,
+            frame_mask=frame_mask,
+            mpe_cond=eff_mpe,
+            context_mel=context_mel,
+            has_context=eff_hc,
+        )
         ref_norm = self.normalize_mel(ref_mel) if ref_mel is not None else None
         timbre_vec, timbre_mem = self.encode_timbre(ref_norm, ref_mask, B, device, dtype)
 
@@ -235,6 +326,8 @@ class StemFlowModel(nn.Module):
         inst_id: torch.Tensor,  # [B]
         ref_mel: torch.Tensor | None = None,
         ref_mask: torch.Tensor | None = None,
+        mpe_cond: torch.Tensor | None = None,
+        context_mel: torch.Tensor | None = None,
         frame_mask: torch.Tensor | None = None,
         steps: int = 20,
         guidance_scale: float = 2.0,
@@ -245,7 +338,12 @@ class StemFlowModel(nn.Module):
         device = roll_cond.device
         dtype = self.out_proj.weight.dtype
 
-        cond_h = self.encode_roll_cond(roll_cond, frame_mask=frame_mask)
+        cond_h = self.encode_roll_cond(
+            roll_cond,
+            frame_mask=frame_mask,
+            mpe_cond=mpe_cond,
+            context_mel=context_mel,
+        )
         ref_norm = self.normalize_mel(ref_mel) if ref_mel is not None else None
         t_vec, t_mem = self.encode_timbre(ref_norm, ref_mask, B, device, dtype)
         null_v = self.null_timbre_vec.to(device=device, dtype=dtype).expand(B, -1)

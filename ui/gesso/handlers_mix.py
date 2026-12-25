@@ -274,9 +274,33 @@ class GessoMixHandlersMixin:
 
         @nb.on_click("btn_cv_back_track")
         def _on_cv_back_track(ctx: Any) -> None:
+            focal = self._focal_node()
+            if focal is not None and focal.kind == "curve":
+                parent_phrase, _ = self._curve_parent_phrase(focal)
+                if parent_phrase is not None:
+                    self.run_command(format_command("view.focus", parent_phrase.id, open_editor=True), ctx=ctx, toast=False)
+                    return
             tr = self._active_track()
             if tr is not None:
                 self.run_command(format_command("view.focus", tr.id, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_cv_zoom_out")
+        def _on_cv_zoom_out(_ctx: Any) -> None:
+            focal = self._focal_node()
+            if focal is not None and focal.kind == "curve":
+                self._curve_zoom(focal, 0.78)
+
+        @nb.on_click("btn_cv_zoom_fit")
+        def _on_cv_zoom_fit(_ctx: Any) -> None:
+            focal = self._focal_node()
+            if focal is not None and focal.kind == "curve":
+                self._curve_zoom(focal, None)
+
+        @nb.on_click("btn_cv_zoom_in")
+        def _on_cv_zoom_in(_ctx: Any) -> None:
+            focal = self._focal_node()
+            if focal is not None and focal.kind == "curve":
+                self._curve_zoom(focal, 1.28)
 
         @nb.on_click("btn_tr_render")
         def _on_tr_render(ctx: Any) -> None:

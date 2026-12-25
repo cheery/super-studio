@@ -148,7 +148,7 @@ class GessoExtraEditorsMixin:
             "voice_engine_sel",
             "",
             [
-                ("stem_synth", "Stem Synth v1 (58.5M · 12 Inst)"),
+                ("stem_synth", "Stem Synth v2 (58.9M · 13 Inst + Drums)"),
                 ("finnish_svs", "Finnish SVS 2.0 (78.9M · Vocal)"),
                 ("wasm_synth", "WASM Synth Cartridge (Gestate)"),
                 ("sampler", "Sampler & Transient Slicer (sampler_v1)"),
@@ -165,17 +165,24 @@ class GessoExtraEditorsMixin:
             sc.text(lx + 14, ly + 86, "Instrument", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
             cur_inst = resolve_stem_instrument(
                 str(dp.get("instrument", "")).strip()
-                or (model_ref if model_ref != DEFAULT_STEM_MODEL_REF else "")
+                or (model_ref if model_ref not in (DEFAULT_STEM_MODEL_REF, "stem_synth_v2") else "")
                 or "piano"
             )
-            inst_opts = [(ic, ic.replace("_", " ").title()) for ic in STEM_INSTRUMENTS]
-            inst_r = (lx + 110.0, ly + 80.0, min(220.0, lw - 210.0), 28.0)
+            inst_opts = [
+                (ic, "Drums & Percussion (Neural)" if ic == "drums" else ic.replace("_", " ").title())
+                for ic in STEM_INSTRUMENTS
+            ]
+            inst_w = min(192.0, max(120.0, (lw - 134.0) * 0.52))
+            inst_r = (lx + 110.0, ly + 80.0, inst_w, 28.0)
             nb.dropdown("voice_stem_inst_sel", "", inst_opts, value=cur_inst, rect=inst_r)
-            sc.text(
-                inst_r[0] + inst_r[2] + 10.0, ly + 88,
-                f"{DEFAULT_STEM_MODEL_REF}.pt",
-                font_size=10.0, mono=True, color=C.from_hex(0x64748B),
-            )
+            stem_mod_opts = [
+                ("stem_synth_v2", "v2 (Drums+MPE+Ctx)"),
+                ("stem_synth_v1", "v1 (Legacy 12-Inst)"),
+            ]
+            cur_smod = model_ref if model_ref in ("stem_synth_v2", "stem_synth_v1") else DEFAULT_STEM_MODEL_REF
+            smod_x = inst_r[0] + inst_r[2] + 6.0
+            smod_r = (smod_x, ly + 80.0, max(108.0, (lx + lw - 16.0) - smod_x), 28.0)
+            nb.dropdown("voice_stem_model_sel", "", stem_mod_opts, value=cur_smod, rect=smod_r)
         elif eng == "wasm_synth":
             sc.text(lx + 14, ly + 86, "Cartridge", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))
             carts = self._get_wasm_cartridges()
@@ -493,10 +500,12 @@ class GessoExtraEditorsMixin:
             cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id
             sc.text(rx + 14, ly + 12, "Timbre / Performance Caption", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
             is_svs = eng == "finnish_svs"
+            is_stem = eng == "stem_synth"
             timbre_card_h = 136.0 if is_svs else 0.0
             choir_card_h = 148.0 if is_svs else 0.0
-            svs_stack_h = (timbre_card_h + choir_card_h + 22.0) if is_svs else 0.0
-            cap_region_h = (lh - svs_stack_h) if is_svs else lh
+            stem_v2_card_h = 92.0 if is_stem else 0.0
+            svs_stack_h = (timbre_card_h + choir_card_h + 22.0) if is_svs else ((stem_v2_card_h + 14.0) if is_stem else 0.0)
+            cap_region_h = (lh - svs_stack_h) if (is_svs or is_stem) else lh
             # BUG-022 fix: cover BOTH header AND caption TextArea so right-click works anywhere inside the box!
             sc.hit_region(f"node:{cap_target}", rx, ly, rw, cap_region_h, capture_drag=False)
             sc.text(
@@ -504,7 +513,7 @@ class GessoExtraEditorsMixin:
                 f"Node: {cap_nid} (right-click header for DAG menu)" if cap_nid else "Inline voice caption",
                 font_size=10.0, mono=True, color=C.from_hex(0x64748B),
             )
-            cap_h = max(84.0, cap_region_h - 62.0) if is_svs else max(160.0, lh - 120.0)
+            cap_h = max(84.0, cap_region_h - 62.0) if (is_svs or is_stem) else max(160.0, lh - 120.0)
             cap_r = (rx + 12.0, ly + 52.0, rw - 24.0, cap_h)
             nb.text_area(
                 "voice_caption_area",
@@ -513,6 +522,45 @@ class GessoExtraEditorsMixin:
                 placeholder="Describe timbre, mic placement, and style...",
                 rect=cap_r,
             )
+            if is_stem:
+                sy_v2 = ly + lh - stem_v2_card_h - 10.0
+                use_ctx = bool(dp.get("stem_context", False))
+                is_v2_mod = model_ref == "stem_synth_v2"
+                sc.rounded_rect(
+                    rx + 12.0, sy_v2, rw - 24.0, stem_v2_card_h, corner_radius=7,
+                    fill=C.from_hex(0x0B1220),
+                    border_width=1.2,
+                    border_color=C.from_hex(0x38BDF8 if (use_ctx or is_v2_mod) else 0x334155),
+                )
+                sc.text(
+                    rx + 22.0, sy_v2 + 10.0,
+                    "✦ Stem Synth v2 · Expressive & Context",
+                    font_size=10.8, bold=True, color=C.from_hex(0x7DD3FC if (use_ctx or is_v2_mod) else 0xE2E8F0),
+                )
+                nb.button(
+                    "btn_stem_context_toggle",
+                    "✦ Band Context" if use_ctx else "○ Band Context",
+                    accent=C.from_hex(0x0284C7 if use_ctx else 0x334155),
+                    rect=(rx + rw - 134.0, sy_v2 + 6.0, 112.0, 24.0),
+                )
+                sc.text(
+                    rx + 22.0, sy_v2 + 38.0,
+                    self._trunc(
+                        "Locks groove, tone & phrasing to sibling Track clips."
+                        if use_ctx
+                        else "Enable to condition on sibling band audio during render.",
+                        rw - 44.0, 10.0, mono=True,
+                    ),
+                    font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1 if use_ctx else 0x94A3B8),
+                )
+                sc.text(
+                    rx + 22.0, sy_v2 + 62.0,
+                    self._trunc(
+                        "v2 Native: Neural Drums · MPE Slides/Vib · Band Context",
+                        rw - 44.0, 9.6, mono=True,
+                    ),
+                    font_size=9.6, mono=True, color=C.from_hex(0x38BDF8 if is_v2_mod else 0x64748B),
+                )
             if is_svs:
                 # SVS v3 Continuous Emotional Timbre Control Card (`SPEC-070` / `WRK-013`)
                 ty_v3 = ly + lh - choir_card_h - timbre_card_h - 18.0
@@ -810,6 +858,23 @@ class GessoExtraEditorsMixin:
 
     # --- Interactive GPU `curve` Kind Editor (`SPEC-028`) ---
 
+    def _curve_parent_phrase(self, node: Node) -> tuple[Node | None, dict[str, Any] | None]:
+        """Return `(phrase_node, automation_entry)` if `node` is bound to a Phrase's `automations`."""
+        g = self.controller.graph
+        # Check active phrase first for fast deterministic lookup
+        ordered: list[Node] = []
+        ap = self._active_phrase()
+        if ap is not None and ap.kind == "phrase":
+            ordered.append(ap)
+        for pn in g.nodes(kind="phrase"):
+            if not ordered or pn.id != ordered[0].id:
+                ordered.append(pn)
+        for pn in ordered:
+            for au in (pn.payload.get("automations") or ()):
+                if isinstance(au, Mapping) and str(au.get("curve_node_id") or "") == node.id:
+                    return pn, dict(au)
+        return None, None
+
     @staticmethod
     def _curve_bounds_meta(node: Node) -> tuple[float, float, str, str, bool]:
         """Return `(lim_min, lim_max, min_label, max_label, hard_clamp)` for a `curve` node."""
@@ -835,10 +900,11 @@ class GessoExtraEditorsMixin:
         return lo, hi, f"MIN {lo:g}", f"MAX {hi:g}", False
 
     @classmethod
-    def _curve_domain(cls, node: Node) -> tuple[float, float, float]:
+    def _curve_domain(cls, node: Node, *, parent_au: Mapping[str, Any] | None = None) -> tuple[float, float, float]:
         """Return `(max_beat, v_min, v_max)` for displaying/editing a `curve` node."""
         pts = list(node.payload.get("points") or ())
-        max_b = max(4.0, max((float(pt.get("beat", 0.0)) for pt in pts), default=4.0))
+        au_dur = float(Decimal(str(parent_au.get("duration_beats", 0) or 0))) if parent_au else 0.0
+        max_b = max(4.0, au_dur, max((float(pt.get("beat", 0.0)) for pt in pts), default=4.0))
         v_min, v_max, _, _, hard_clamp = cls._curve_bounds_meta(node)
         if not hard_clamp:
             for pt in pts:
@@ -851,16 +917,99 @@ class GessoExtraEditorsMixin:
             v_max = v_min + 1.0
         return max_b, v_min, v_max
 
+    def _curve_view_params(
+        self,
+        node: Node,
+        plot_w: float,
+        *,
+        parent_au: Mapping[str, Any] | None = None,
+    ) -> tuple[float, float, float, float, float, float, float]:
+        """Return `(max_b, v_min, v_max, left_beat, px_per_beat, vis_beats, max_left)`."""
+        max_b, v_min, v_max = self._curve_domain(node, parent_au=parent_au)
+        if getattr(self, "_curve_view_cid", None) != node.id:
+            self._curve_view_cid = node.id
+            self._curve_left_beat = 0.0
+            self._curve_px_per_beat = 0.0
+        fit_ppb = max(8.0, plot_w / max(1.0, max_b))
+        cur_ppb = float(getattr(self, "_curve_px_per_beat", 0.0) or 0.0)
+        if cur_ppb <= 0.0:
+            # Auto-fit short curves (<= 16 beats); give long phrases a readable scrollable default zoom!
+            eff_ppb = fit_ppb if max_b <= 16.0 else max(fit_ppb, 44.0)
+        else:
+            eff_ppb = max(fit_ppb, min(220.0, cur_ppb))
+        vis_beats = plot_w / max(1.0, eff_ppb)
+        max_left = max(0.0, max_b - vis_beats)
+        left_b = max(0.0, min(max_left, float(getattr(self, "_curve_left_beat", 0.0) or 0.0)))
+        self._curve_left_beat = left_b
+        return max_b, v_min, v_max, left_b, eff_ppb, vis_beats, max_left
+
+    def _set_curve_left_beat(self, node: Node, new_left: float) -> None:
+        _cx, _cy, cw, _ch = self._curve_rect
+        plot_w = max(40.0, cw - 54.0 - 20.0)
+        _pp, p_au = self._curve_parent_phrase(node)
+        _max_b, _vmin, _vmax, _lb, _ppb, _vb, max_left = self._curve_view_params(node, plot_w, parent_au=p_au)
+        self._curve_left_beat = max(0.0, min(max_left, float(new_left)))
+
+    def _curve_zoom(self, node: Node, factor: float | None, *, anchor_frac: float = 0.5) -> None:
+        _cx, _cy, cw, _ch = self._curve_rect
+        plot_w = max(40.0, cw - 54.0 - 20.0)
+        _pp, p_au = self._curve_parent_phrase(node)
+        max_b, _vmin, _vmax, left_b, cur_ppb, vis_b, _max_left = self._curve_view_params(node, plot_w, parent_au=p_au)
+        fit_ppb = max(8.0, plot_w / max(1.0, max_b))
+        if factor is None:
+            self._curve_px_per_beat = fit_ppb
+            self._curve_left_beat = 0.0
+            return
+        anchor_b = left_b + max(0.0, min(1.0, anchor_frac)) * vis_b
+        new_ppb = max(fit_ppb, min(220.0, cur_ppb * float(factor)))
+        self._curve_px_per_beat = new_ppb
+        new_vis = plot_w / max(1.0, new_ppb)
+        new_max_left = max(0.0, max_b - new_vis)
+        self._curve_left_beat = max(0.0, min(new_max_left, anchor_b - max(0.0, min(1.0, anchor_frac)) * new_vis))
+
+    def _curve_hscroll_from_local_x(self, lx: float) -> None:
+        focal = self._focal_node()
+        if focal is None or focal.kind != "curve":
+            return
+        hs_rect = getattr(self, "_curve_hscroll_rect", None)
+        if not hs_rect:
+            return
+        track_w = max(20.0, float(hs_rect[2]))
+        _cx, _cy, cw, _ch = self._curve_rect
+        plot_w = max(40.0, cw - 54.0 - 20.0)
+        _pp, p_au = self._curve_parent_phrase(focal)
+        max_b, _vmin, _vmax, _lb, _ppb, vis_b, max_left = self._curve_view_params(focal, plot_w, parent_au=p_au)
+        if max_left <= 1e-5:
+            self._curve_left_beat = 0.0
+            return
+        thumb_w = max(28.0, track_w * min(1.0, vis_b / max(1e-4, max_b)))
+        avail = max(1.0, track_w - thumb_w)
+        frac = max(0.0, min(1.0, (lx - thumb_w * 0.5) / avail))
+        self._curve_left_beat = frac * max_left
+
     def _curve_local_to_bv(self, node: Node, lx: float, ly: float) -> tuple[float, float]:
         _cx, _cy, cw, ch = self._curve_rect
-        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 26.0
+        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 38.0
         plot_w = max(40.0, cw - pad_l - pad_r)
         plot_h = max(40.0, ch - pad_t - pad_b)
-        max_b, v_min, v_max = self._curve_domain(node)
+        p_phr, p_au = self._curve_parent_phrase(node)
+        max_b, v_min, v_max, left_b, ppb, _vis_b, _max_left = self._curve_view_params(node, plot_w, parent_au=p_au)
         lim_min, lim_max, _, _, hard_clamp = self._curve_bounds_meta(node)
-        fx = max(0.0, min(1.0, (lx - pad_l) / plot_w))
+        raw_beat = max(0.0, min(max_b, left_b + (lx - pad_l) / max(1.0, ppb)))
+        if p_phr is not None:
+            au_start = float(Decimal(str((p_au or {}).get("start_beat", 0) or 0)))
+            bpb = beats_per_bar(str(p_phr.payload.get("time_sig") or "4/4"))
+            lead_b = float(Decimal(str(p_phr.payload.get("lead_in_beats", 0) or 0)))
+            tail_b = float(Decimal(str(p_phr.payload.get("tail_beats", 0) or 0)))
+            tot_pb = float(Decimal(str(p_phr.payload.get("length_bars", 4)))) * bpb + tail_b
+            rg = normalize_rhythm_grid(p_phr.payload.get("rhythm_grid"))
+            snapped_pb = snap_beat_to_grid(
+                rg, au_start + raw_beat, total_beats=max(tot_pb, au_start + max_b), beats_per_bar=bpb, min_beat=-lead_b
+            )
+            beat = max(0.0, min(max_b, round(snapped_pb - au_start, 4)))
+        else:
+            beat = round(raw_beat * 4.0) / 4.0
         fy = max(0.0, min(1.0, 1.0 - (ly - pad_t) / plot_h))
-        beat = round((fx * max_b) * 4.0) / 4.0
         raw_v = v_min + fy * (v_max - v_min)
         step_v = 0.5 if (v_max - v_min) > 4.0 else 0.05
         val = round(raw_v / step_v) * step_v
@@ -870,11 +1019,12 @@ class GessoExtraEditorsMixin:
 
     def _curve_bv_to_local(self, node: Node, beat: float, value: float) -> tuple[float, float]:
         _cx, _cy, cw, ch = self._curve_rect
-        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 26.0
+        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 38.0
         plot_w = max(40.0, cw - pad_l - pad_r)
         plot_h = max(40.0, ch - pad_t - pad_b)
-        max_b, v_min, v_max = self._curve_domain(node)
-        x = pad_l + (max(0.0, min(max_b, beat)) / max(0.01, max_b)) * plot_w
+        _pp, p_au = self._curve_parent_phrase(node)
+        _max_b, v_min, v_max, left_b, ppb, _vis_b, _max_left = self._curve_view_params(node, plot_w, parent_au=p_au)
+        x = pad_l + (beat - left_b) * ppb
         y = pad_t + (1.0 - (value - v_min) / max(1e-4, v_max - v_min)) * plot_h
         return x, y
 
@@ -947,18 +1097,20 @@ class GessoExtraEditorsMixin:
         sc = ctx.screen
         C = self.gesso.Color
         cx, cw = self._content_bounds(vw)
+        parent_phrase, parent_au = self._curve_parent_phrase(node)
 
-        # Toolbar: Name + 6 1-click Presets + Point Interp / Del + Back to Track
+        # Toolbar: Name + 6 1-click Presets + Point Interp / Del + Back to Phrase/Track
         sc.rounded_rect(
             cx, 84, cw, 34, corner_radius=7,
             fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
         )
-        nb.button("btn_cv_back_track", "← Track", accent=C.from_hex(0x334155), rect=(cx + 6.0, 87.0, 66.0, 28.0))
-        nb.text_input("curve_rename", "", value=_display_name(node), placeholder="Curve name...", rect=(cx + 78.0, 87.0, 148.0, 28.0))
-        bx = cx + 232.0
+        back_lbl = "← Phrase" if parent_phrase is not None else "← Track"
+        nb.button("btn_cv_back_track", back_lbl, accent=C.from_hex(0x0284C7 if parent_phrase is not None else 0x334155), rect=(cx + 6.0, 87.0, 76.0, 28.0))
+        nb.text_input("curve_rename", "", value=_display_name(node), placeholder="Curve name...", rect=(cx + 88.0, 87.0, 144.0, 28.0))
+        bx = cx + 238.0
         short_lbls = {"fade_in": "Fade In", "fade_out": "Fade Out", "boost": "Boost", "duck": "Duck", "pan_lr": "Pan L→R", "pan_rl": "Pan R→L"}
         for pkey, pspec in AUTOMATION_PRESETS.items():
-            pw_b = 68.0 if cw >= 980.0 else 58.0
+            pw_b = 66.0 if cw >= 980.0 else 56.0
             if bx + pw_b < vw - 170.0:
                 nb.button(f"btn_cv_pre_{pkey}", short_lbls.get(pkey, str(pspec["label"])), accent=C.from_hex(0x4F46E5), rect=(bx, 87.0, pw_b, 28.0))
                 bx += pw_b + 4.0
@@ -977,29 +1129,130 @@ class GessoExtraEditorsMixin:
         sc.rounded_rect(gx, gy, gw, 28.0, corner_radius=0, fill=C.from_hex(0x111827))
         unit = str(node.payload.get("unit") or "norm")
         sel_txt = (
-            f" · Selected #{self._curve_selected_pt}: beat={float(sel_pt['beat']):g}, val={float(sel_pt['value']):g} {unit} ({cur_interp})"
+            f" · #{self._curve_selected_pt}: {float(sel_pt['beat']):g}b, {float(sel_pt['value']):g} ({cur_interp})"
             if sel_pt is not None
             else ""
         )
+        phr_txt = f" · ♪ {_display_name(parent_phrase)}" if parent_phrase is not None else ""
         sc.text(
             gx + 12.0, gy + 7.0,
-            f"Curve Editor · {_display_name(node)} ({len(pts)} pts · {unit}){sel_txt} · Click=Add · Drag=Move · Right-Click=Delete",
-            font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0), max_width=gw - 24.0,
+            f"Curve · {_display_name(node)}{phr_txt} ({len(pts)} pts){sel_txt} · Wheel=Scroll · Ctrl+Wheel=Zoom",
+            font_size=10.3, mono=True, color=C.from_hex(0xE2E8F0), max_width=max(120.0, gw - 146.0),
         )
+        nb.button("btn_cv_zoom_out", "−", accent=C.from_hex(0x334155), rect=(gx + gw - 122.0, gy + 3.0, 28.0, 22.0))
+        nb.button("btn_cv_zoom_fit", "Fit", accent=C.from_hex(0x334155), rect=(gx + gw - 90.0, gy + 3.0, 48.0, 22.0))
+        nb.button("btn_cv_zoom_in", "+", accent=C.from_hex(0x334155), rect=(gx + gw - 38.0, gy + 3.0, 28.0, 22.0))
 
         # Plot grid & axes
         ccx, ccy, ccw, cch = self._curve_rect
-        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 26.0
+        pad_l, pad_r, pad_t, pad_b = 54.0, 20.0, 18.0, 38.0
         plot_x = ccx + pad_l
         plot_y = ccy + pad_t
         plot_w = max(40.0, ccw - pad_l - pad_r)
         plot_h = max(40.0, cch - pad_t - pad_b)
-        max_b, v_min, v_max = self._curve_domain(node)
+        max_b, v_min, v_max, left_b, ppb, vis_b, max_left = self._curve_view_params(node, plot_w, parent_au=parent_au)
+        right_b = left_b + vis_b
         lim_min, lim_max, min_lbl, max_lbl, _hard = self._curve_bounds_meta(node)
 
         sc.rounded_rect(plot_x, plot_y, plot_w, plot_h, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x1E293B))
 
-        # Horizontal value gridlines
+        # 1. Vertical rhythm & bar gridlines (exact same grid as parent phrase when attached!)
+        au_start_b = float(Decimal(str((parent_au or {}).get("start_beat", 0) or 0)))
+        if parent_phrase is not None:
+            ts_str = str(parent_phrase.payload.get("time_sig") or "4/4")
+            bpb = beats_per_bar(ts_str)
+            lead_b = float(Decimal(str(parent_phrase.payload.get("lead_in_beats", 0) or 0)))
+            tail_b = float(Decimal(str(parent_phrase.payload.get("tail_beats", 0) or 0)))
+            tot_pb = max(float(Decimal(str(parent_phrase.payload.get("length_bars", 4)))) * bpb + tail_b, au_start_b + max_b)
+            rg = normalize_rhythm_grid(parent_phrase.payload.get("rhythm_grid"))
+            glines = resolve_grid_lines(rg, tot_pb, beats_per_bar=bpb, min_beat=-lead_b)
+            last_lbl_x = -1e9
+            for gl in glines:
+                cb = gl.beat - au_start_b
+                if cb < left_b - 1e-4 or cb > right_b + 1e-4 or cb < -1e-4 or cb > max_b + 1e-4:
+                    continue
+                xx = plot_x + (cb - left_b) * ppb
+                if gl.level == "bar":
+                    sc.rounded_rect(xx, plot_y, 1.6, plot_h, fill=C.from_hex(0x3B4C66))
+                    if xx - last_lbl_x >= 34.0:
+                        bar_num = int(math.floor(gl.beat / max(0.5, bpb) + 1e-6)) + 1
+                        sc.text(xx + 2.0, plot_y + plot_h + 4.0, f"B{bar_num}", font_size=9.2, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+                        last_lbl_x = xx
+                elif gl.level == "beat":
+                    sc.rounded_rect(xx, plot_y, 1.0, plot_h, fill=C.from_hex(0x222E44))
+                    if ppb >= 38.0 and xx - last_lbl_x >= 26.0:
+                        sc.text(xx - 4.0, plot_y + plot_h + 4.0, f"{cb:g}b", font_size=8.6, mono=True, color=C.from_hex(0x64748B))
+                        last_lbl_x = xx
+                elif gl.level == "primary":
+                    if ppb >= 24.0:
+                        sc.rounded_rect(xx, plot_y, 1.0, plot_h, fill=C.from_hex(0x162033))
+                else:
+                    if ppb >= 56.0:
+                        sc.rounded_rect(xx, plot_y, 1.0, plot_h, fill=C.from_hex(0x111929))
+        else:
+            bpb = 4.0
+            n_beats_i = max(1, int(math.ceil(max_b)))
+            beat_step_g = 1 if ppb >= 28.0 else (2 if ppb >= 14.0 else 4)
+            first_bi = max(0, int(math.floor(left_b)))
+            last_bi = min(n_beats_i, int(math.ceil(right_b)))
+            for bi in range(first_bi - (first_bi % beat_step_g), last_bi + 1, beat_step_g):
+                if bi < left_b - 1e-4 or bi > right_b + 1e-4:
+                    continue
+                xx = plot_x + (float(bi) - left_b) * ppb
+                is_bar = (bi % 4 == 0)
+                sc.rounded_rect(xx, plot_y, 1.4 if is_bar else 1.0, plot_h, fill=C.from_hex(0x334155 if is_bar else 0x172033))
+                lbl_b = f"B{bi // 4 + 1}" if is_bar else f"{bi}b"
+                sc.text(xx - 4.0, plot_y + plot_h + 4.0, lbl_b, font_size=9.0, mono=True, bold=is_bar, color=C.from_hex(0x94A3B8 if is_bar else 0x64748B))
+
+        # 2. Ghost Phrase Rhythm & Melody Shadow Overlay (behind curve!)
+        if parent_phrase is not None:
+            p_notes = list(parent_phrase.payload.get("notes") or ())
+            if p_notes:
+                pitches = [int(n.get("pitch", 60)) for n in p_notes]
+                p_lo = min(pitches) - 2
+                p_hi = max(pitches) + 2
+                if p_hi - p_lo < 12:
+                    mid_p = 0.5 * (p_lo + p_hi)
+                    p_lo, p_hi = mid_p - 6.0, mid_p + 6.0
+                ghost_top = plot_y + 24.0
+                ghost_h = max(36.0, plot_h - 48.0)
+                note_h = max(7.0, min(11.0, ghost_h / max(12.0, float(p_hi - p_lo))))
+                contour_pts: list[tuple[float, float]] = []
+                last_syl_x = -1e9
+                for nt in sorted(p_notes, key=lambda item: (float(item.get("start_beat", 0.0)), int(item.get("pitch", 60)))):
+                    nb0 = float(nt.get("start_beat", 0.0)) - au_start_b
+                    nb1 = nb0 + max(0.08, float(nt.get("dur_beats", 0.5)))
+                    if nb1 < left_b or nb0 > right_b:
+                        continue
+                    vis_x0 = plot_x + (max(left_b, nb0) - left_b) * ppb
+                    vis_x1 = plot_x + (min(right_b, nb1) - left_b) * ppb
+                    pitch_f = float(nt.get("pitch", 60))
+                    pf = (pitch_f - float(p_lo)) / max(1.0, float(p_hi - p_lo))
+                    ny = ghost_top + (1.0 - max(0.0, min(1.0, pf))) * (ghost_h - note_h)
+                    # Subtle vertical rhythm-onset shadow line spanning plot height
+                    if nb0 >= left_b - 1e-4 and nb0 <= right_b + 1e-4:
+                        sc.rounded_rect(vis_x0, plot_y + 2.0, 1.0, plot_h - 4.0, fill=C(56, 189, 248, 28))
+                    # Translucent melody note shadow bar
+                    bw = max(4.0, vis_x1 - vis_x0)
+                    sc.rounded_rect(
+                        vis_x0, ny, bw, note_h, corner_radius=2.5,
+                        fill=C(148, 163, 184, 38),
+                        border_width=1.0,
+                        border_color=C(148, 163, 184, 82),
+                    )
+                    contour_pts.append((vis_x0 + bw * 0.5, ny + note_h * 0.5))
+                    syl = str(nt.get("syllable") or "").strip()
+                    if syl and vis_x0 >= last_syl_x + 18.0 and vis_x0 + 10.0 < plot_x + plot_w:
+                        sc.text(
+                            vis_x0 + 2.0, max(plot_y + 22.0, ny - 11.0),
+                            syl[:10],
+                            font_size=8.6, mono=True, color=C(203, 213, 225, 128),
+                        )
+                        last_syl_x = vis_x0 + min(36.0, len(syl[:10]) * 5.2)
+                if len(contour_pts) >= 2:
+                    sc.polyline(contour_pts, stroke_width=1.2, color=C(148, 163, 184, 58))
+
+        # 3. Horizontal value gridlines & upper/lower bound rails
         n_rows = 4 if abs(v_max - v_min) <= 2.0 else 6
         for ri in range(n_rows + 1):
             frac = ri / float(n_rows)
@@ -1018,26 +1271,45 @@ class GessoExtraEditorsMixin:
         sc.rounded_rect(plot_x + 8.0, plot_y + plot_h - 21.0, max(96.0, len(min_lbl) * 6.8 + 18.0), 17.0, corner_radius=4.0, fill=C(42, 26, 12, 220), border_width=1.0, border_color=C.from_hex(0xF59E0B))
         sc.text(plot_x + 14.0, plot_y + plot_h - 18.0, f"▼ {min_lbl}", font_size=9.2, mono=True, bold=True, color=C.from_hex(0xFDE68A))
 
-        # Vertical beat gridlines
-        n_beats_i = max(1, int(math.ceil(max_b)))
-        beat_step_g = 1 if n_beats_i <= 16 else (2 if n_beats_i <= 32 else 4)
-        for bi in range(0, n_beats_i + 1, beat_step_g):
-            xx = plot_x + (float(bi) / max(0.01, max_b)) * plot_w
-            sc.rounded_rect(xx, plot_y, 1.2 if bi % 4 == 0 else 1.0, plot_h, fill=C.from_hex(0x334155 if bi % 4 == 0 else 0x172033))
-            sc.text(xx - 4.0, plot_y + plot_h + 6.0, f"{bi}b", font_size=9.0, mono=True, color=C.from_hex(0x64748B))
-
-        # Curve polyline (honoring `linear` & `step`)
-        poly: list[tuple[float, float]] = []
+        # 4. Curve polyline (honoring `linear` & `step`, clipped cleanly to visible plot X span!)
+        raw_poly: list[tuple[float, float]] = []
         screen_pts: list[tuple[float, float, int]] = []
         for i, pt in enumerate(pts):
             lx_p, ly_p = self._curve_bv_to_local(node, float(pt.get("beat", 0.0)), float(pt.get("value", 0.0)))
             sx_p, sy_p = ccx + lx_p, ccy + ly_p
             if i > 0 and str(pts[i - 1].get("interp", "linear")).lower() == "step":
-                poly.append((sx_p, poly[-1][1]))
-            poly.append((sx_p, sy_p))
-            screen_pts.append((sx_p, sy_p, i))
-        if len(poly) >= 2:
-            sc.polyline(poly, stroke_width=2.8, color=C.from_hex(0xA855F7))
+                raw_poly.append((sx_p, raw_poly[-1][1]))
+            raw_poly.append((sx_p, sy_p))
+            if plot_x - 8.0 <= sx_p <= plot_x + plot_w + 8.0:
+                screen_pts.append((sx_p, sy_p, i))
+        # Clip polyline segments cleanly against [plot_x, plot_x + plot_w]
+        x_lo, x_hi = plot_x, plot_x + plot_w
+        clipped_poly: list[tuple[float, float]] = []
+        for si in range(len(raw_poly) - 1):
+            ax, ay = raw_poly[si]
+            bx_s, by_s = raw_poly[si + 1]
+            if (ax < x_lo and bx_s < x_lo) or (ax > x_hi and bx_s > x_hi):
+                continue
+            dx_s = bx_s - ax
+            t0, t1 = 0.0, 1.0
+            if abs(dx_s) > 1e-6:
+                if ax < x_lo:
+                    t0 = max(t0, (x_lo - ax) / dx_s)
+                if bx_s > x_hi:
+                    t1 = min(t1, (x_hi - ax) / dx_s)
+                if ax > x_hi:
+                    t0 = max(t0, (x_hi - ax) / dx_s)
+                if bx_s < x_lo:
+                    t1 = min(t1, (x_lo - ax) / dx_s)
+            if t1 < t0:
+                continue
+            p0 = (ax + t0 * dx_s, ay + t0 * (by_s - ay))
+            p1 = (ax + t1 * dx_s, ay + t1 * (by_s - ay))
+            if not clipped_poly or math.hypot(clipped_poly[-1][0] - p0[0], clipped_poly[-1][1] - p0[1]) > 0.5:
+                clipped_poly.append(p0)
+            clipped_poly.append(p1)
+        if len(clipped_poly) >= 2:
+            sc.polyline(clipped_poly, stroke_width=2.8, color=C.from_hex(0xA855F7))
 
         # Breakpoint diamond handles
         for sx_p, sy_p, i in screen_pts:
@@ -1052,10 +1324,22 @@ class GessoExtraEditorsMixin:
                 stroke_color=C.from_hex(0xF8FAFC),
             )
             if is_sel:
+                lbl_x = sx_p + 10.0 if sx_p < plot_x + plot_w - 92.0 else sx_p - 86.0
                 sc.text(
-                    sx_p + 10.0, sy_p - 12.0,
+                    lbl_x, sy_p - 12.0,
                     f"({float(pts[i]['beat']):g}b, {float(pts[i]['value']):g})",
                     font_size=9.5, mono=True, bold=True, color=C.from_hex(0x38BDF8),
                 )
 
-        sc.hit_region("curve_canvas", ccx, ccy, ccw, cch, capture_drag=True, cursor="crosshair")
+        # Horizontal scrollbar along the bottom of the plot when zoomed / scrollable
+        hs_y = plot_y + plot_h + 18.0
+        hs_h = 11.0
+        self._curve_hscroll_rect = (plot_x, hs_y, plot_w, hs_h)
+        if max_left > 1e-4:
+            sc.rounded_rect(plot_x, hs_y, plot_w, hs_h, corner_radius=5.0, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B))
+            thumb_w = max(28.0, plot_w * min(1.0, vis_b / max(1e-4, max_b)))
+            thumb_x = plot_x + (left_b / max(1e-4, max_left)) * max(0.0, plot_w - thumb_w)
+            sc.rounded_rect(thumb_x, hs_y + 1.5, thumb_w, hs_h - 3.0, corner_radius=4.0, fill=C.from_hex(0x475569))
+            sc.hit_region("curve_hscroll", plot_x, hs_y - 2.0, plot_w, hs_h + 4.0, capture_drag=True, capture_wheel=True, cursor="pointer")
+
+        sc.hit_region("curve_canvas", ccx, ccy, ccw, plot_y + plot_h - ccy + 16.0, capture_drag=True, capture_wheel=True, cursor="crosshair")

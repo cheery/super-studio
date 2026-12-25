@@ -1020,6 +1020,33 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             sc, phrase, grid_x=grid_x, grid_y=grid_y0, grid_w=max(40.0, pw - KEY_RAIL_W), grid_h=grid_h, row_h=row_h,
         )
 
+        # Polymetric Elektron ghost notes (`lane_lengths`) so 5/16 & 7/16 lanes dance visibly across Piano Roll!
+        ll_map = dict(phrase.payload.get("lane_lengths") or {}) if phrase is not None else {}
+        if ll_map and notes:
+            from core.step_seq import expand_polymetric_notes
+
+            seed_keys = {(int(n.get("pitch", 60)), round(float(n.get("start_beat", 0.0)), 4)) for n in notes}
+            for gn in expand_polymetric_notes(notes, core_beats=core_beats, lane_lengths=ll_map):
+                gp = int(gn.get("pitch", 60))
+                gs = float(gn.get("start_beat", 0.0))
+                if (gp, round(gs, 4)) in seed_keys:
+                    continue
+                grow = self.pr_top_pitch - gp
+                if not (0 <= grow < VISIBLE_PITCH_ROWS):
+                    continue
+                gx_g = grid_x + (gs - self.pr_left_beat) * self.pr_px_per_beat
+                gw_g = max(8.0, _note_dur(gn) * self.pr_px_per_beat)
+                if gx_g + gw_g < grid_x or gx_g > px + pw:
+                    continue
+                gy_g = grid_y0 + grow * row_h + 1.5
+                gh_g = max(5.0, row_h - 4.0)
+                if gp in drum_map and _note_dur(gn) <= 0.35:
+                    dr = max(4.5, min(7.0, gh_g * 0.48))
+                    cx_d, cy_d = gx_g + dr, gy_g + gh_g * 0.5
+                    sc.polygon([(cx_d, cy_d - dr), (cx_d + dr, cy_d), (cx_d, cy_d + dr), (cx_d - dr, cy_d)], fill=C(56, 189, 248, 56), stroke_width=1.1, stroke_color=C(56, 189, 248, 150))
+                else:
+                    sc.rounded_rect(gx_g, gy_g, gw_g, gh_g, corner_radius=3.0, fill=C(56, 189, 248, 44), border_width=1.0, border_color=C(56, 189, 248, 135))
+
         sorted_note_order = sorted(
             range(len(notes)),
             key=lambda i: (float(notes[i].get("start_beat", 0.0)), int(notes[i].get("pitch", 60))),
@@ -1084,17 +1111,42 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             else:
                 bdr_w = 1.8 if (is_sel or shells) else 1.0
                 bdr_hex = 0xF8FAFC if is_sel else (0xFDE047 if shells else bdr_default)
-            sc.rounded_rect(
-                nx, ny, nw, nh, corner_radius=4.0,
-                fill=C.from_hex(base_col),
-                border_width=bdr_w,
-                border_color=C.from_hex(bdr_hex),
-            )
+            is_drum_diamond = (pitch in drum_map) and (_note_dur(nt) <= 0.35)
+            if is_drum_diamond:
+                dr = max(5.0, min(8.0, nh * 0.50))
+                cx_d, cy_d = nx + dr, ny + nh * 0.5
+                sc.polygon(
+                    [(cx_d, cy_d - dr), (cx_d + dr, cy_d), (cx_d, cy_d + dr), (cx_d - dr, cy_d)],
+                    fill=C.from_hex(0x38BDF8 if is_sel else 0xF59E0B),
+                    stroke_width=1.6 if is_sel else 1.2,
+                    stroke_color=C.from_hex(0xF8FAFC if is_sel else 0xFEF08A),
+                )
+            else:
+                sc.rounded_rect(
+                    nx, ny, nw, nh, corner_radius=4.0,
+                    fill=C.from_hex(base_col),
+                    border_width=bdr_w,
+                    border_color=C.from_hex(bdr_hex),
+                )
+            # Elektron P-Lock (`P`) and Hit Probability (`%`) mini-badges right on Piano Roll notes!
+            has_pl = bool(nt.get("p_locks"))
+            prob_raw = nt.get("prob")
+            has_prob = prob_raw is not None and float(Decimal(str(prob_raw))) < 0.999
+            if has_pl:
+                px_b = (nx + 16.0) if is_drum_diamond else (nx + nw - 11.0)
+                sc.rounded_rect(px_b, ny + 1.0, 9.5, min(11.0, nh - 1.0), corner_radius=2.0, fill=C.from_hex(0xF59E0B))
+                sc.text(px_b + 1.8, ny + 1.5, "P", font_size=7.8, mono=True, bold=True, color=C.from_hex(0x0B1220))
+            if has_prob:
+                pct_s = f"{int(round(float(Decimal(str(prob_raw))) * 100))}%"
+                prob_x = (nx + (27.0 if has_pl else 16.0)) if is_drum_diamond else max(nx + 3.0, nx + nw - (34.0 if has_pl else 24.0))
+                sc.text(prob_x, ny + 1.5, pct_s, font_size=7.8, mono=True, bold=True, color=C.from_hex(0xFDE047))
             syl_info = syl_by_note_idx.get(idx)
             play_prefix = "! " if play_sev == "impossible" else ("~ " if play_sev == "warn" else "")
             badge_prefix = f"{play_prefix}{badges} " if badges else play_prefix
             note_lbl_base = drum_map.get(pitch) or midi_name(pitch)
-            if syl_info is not None and nw >= 20.0:
+            if is_drum_diamond:
+                pass
+            elif syl_info is not None and nw >= 20.0:
                 syl_raw, is_mel = syl_info
                 syl_txt = f"~{syl_raw}" if is_mel else syl_raw
                 full_lbl = f"{badge_prefix}{syl_txt} · {note_lbl_base}" if nw >= 68.0 else f"{badge_prefix}{syl_txt}"
@@ -1371,6 +1423,22 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             voice, notes, has_drum_map=bool(self._active_drum_map()),
         )
 
+        # Sync phrase-saved `view_mode` (`piano` | `steps` | `score`) when switching phrases or via Undo/Redo
+        if phrase is not None:
+            saved_vm = str(phrase.payload.get("view_mode") or "piano").strip().lower()
+            if saved_vm not in ("piano", "steps", "score"):
+                saved_vm = "piano"
+            prev_pid = getattr(self, "_pr_synced_view_pid", None)
+            prev_saved = getattr(self, "_pr_synced_view_saved", None)
+            if phrase.id != prev_pid:
+                self._pr_synced_view_pid = phrase.id
+                self._pr_synced_view_saved = saved_vm
+                if prev_pid is not None or saved_vm != "piano":
+                    self.phrase_view_mode = saved_vm
+            elif saved_vm != prev_saved:
+                self._pr_synced_view_saved = saved_vm
+                self.phrase_view_mode = saved_vm
+
         # View Mode Toggle: Piano Roll | Step Sequencer | Sheet Music (`SPEC-022` / `SPEC-032`) + Meter Selector (`WRK-027`)
         nb.segmented_tabs(
             "phrase_view_tabs",
@@ -1528,7 +1596,8 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         )
         midi_rec_on = self._midi_session is not None
         midi_conn_on = self.midi.connected_port is not None
-        midi_btn_w = 72.0
+        midi_btn_w = 68.0
+        smart_btn_w = 66.0
         midi_lbl = "● MIDI" if midi_rec_on else "▦ MIDI"
         midi_acc = 0xDC2626 if midi_rec_on else (0x059669 if midi_conn_on else 0x334155)
         if self.selected_realization_id and self.selected_realization_id in self.controller.graph:
@@ -1549,8 +1618,10 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             else:
                 state_txt, bar_col = "", (0x38BDF8 if self._anchor_hit else 0xE2E8F0)
             prefix = "◆ Anchored:" if self._anchor_hit else "Take:"
+            smart_x = px + pw - 106.0 - midi_btn_w - smart_btn_w - 12.0
+            midi_x = px + pw - 106.0 - midi_btn_w - 6.0
             ctx_left_x = self._render_phrase_track_ctx_take_bar_controls(
-                ctx, phrase, right_x=px + pw - 184.0, bar_y=bar_y, min_x=px + 130.0
+                ctx, phrase, right_x=smart_x, bar_y=bar_y, min_x=px + 130.0
             )
             take_bar_txt = self._trunc(
                 f"{prefix} {_display_name(rn)} ({eng_id}, {dur_s:.1f}s){state_txt} · {self.render_status}",
@@ -1563,13 +1634,16 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                 take_bar_txt,
                 font_size=11.0, mono=True, color=C.from_hex(bar_col),
             )
-            nb.button("btn_midi_modal", midi_lbl, accent=C.from_hex(midi_acc), rect=(px + pw - 184.0, bar_y + 2.0, midi_btn_w, 28.0))
+            nb.button("btn_pr_smart_score", "✦ Smart", accent=C.from_hex(0x7C3AED), rect=(smart_x, bar_y + 2.0, smart_btn_w, 28.0))
+            nb.button("btn_midi_modal", midi_lbl, accent=C.from_hex(midi_acc), rect=(midi_x, bar_y + 2.0, midi_btn_w, 28.0))
             pt_r = (px + pw - 106.0, bar_y + 2.0, 96.0, 28.0)
             nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
-            sc.hit_region(f"node:{rn.id}", px, bar_y, pw - 190.0, 32.0, capture_drag=False)
+            sc.hit_region(f"node:{rn.id}", px, bar_y, max(80.0, smart_x - px - 6.0), 32.0, capture_drag=False)
         else:
+            midi_x = px + pw - midi_btn_w - 10.0
+            smart_x = midi_x - smart_btn_w - 6.0
             ctx_left_x = self._render_phrase_track_ctx_take_bar_controls(
-                ctx, phrase, right_x=px + pw - 82.0, bar_y=bar_y, min_x=px + 130.0
+                ctx, phrase, right_x=smart_x, bar_y=bar_y, min_x=px + 130.0
             )
             sc.text(
                 px + 12, bar_y + 9,
@@ -1581,7 +1655,8 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                 ),
                 font_size=11.0, mono=True, color=C.from_hex(0x94A3B8),
             )
-            nb.button("btn_midi_modal", midi_lbl, accent=C.from_hex(midi_acc), rect=(px + pw - 82.0, bar_y + 2.0, midi_btn_w, 28.0))
+            nb.button("btn_pr_smart_score", "✦ Smart", accent=C.from_hex(0x7C3AED), rect=(smart_x, bar_y + 2.0, smart_btn_w, 28.0))
+            nb.button("btn_midi_modal", midi_lbl, accent=C.from_hex(midi_acc), rect=(midi_x, bar_y + 2.0, midi_btn_w, 28.0))
 
         # --- Right Dock: Finnish Lyrics & Syllable Guard ---
         rx = px + pw + 12.0
