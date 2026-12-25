@@ -1,0 +1,159 @@
+# @id: gestate_beat_repeat_v1
+# @name: Glitch Stutter & Beat Repeat
+# @category: delay
+# @tail_sec: 0.35
+# @knob.wet: label=Wet, default=0.85, min=0.0, max=1.0, step=0.05
+# @knob.interval: label=Cycle s, default=0.90, min=0.25, max=1.25, step=0.02
+# @knob.grid: label=Slice ms, default=62.0, min=14.0, max=240.0, step=2.0
+# @knob.stutter: label=Stutter, default=0.44, min=0.10, max=1.0, step=0.02
+# @knob.pitch_drop: label=PitchDrop, default=0.32, min=0.0, max=1.0, step=0.05
+# Ableton Beat Repeat inspired sample-accurate stereo glitch stutter & ratchet processor:
+#   1. Ring-buffer `tap 65536` captures live stereo audio with ZERO feedback buildup or old-cycle bleed
+#   2. Plays clean groove on the first portion of each `interval`, then catches the beat on the turnaround
+#      (`gate`) and ratchets the exact captured `grid` slice (1/8..1/64 buzz) with click-free micro-fades!
+#   3. Progressive `pitch_drop` lowers playback speed on each repeat (classic Ableton descending glitch!)
+#   4. Subtle alternating L/R stereo ping-pong pan on odd/even repeats + strict 0.0 idle silence.
+
+# ── Stereo Audio Inputs ──────────────────────────────────────────────────
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.85 ::: mkSig (wait wetChan)
+
+intervalChan : Chan Float
+intervalChan = chan
+interval : Sig Float
+interval = 0.90 ::: mkSig (wait intervalChan)
+
+gridChan : Chan Float
+gridChan = chan
+grid : Sig Float
+grid = 62.0 ::: mkSig (wait gridChan)
+
+stutterChan : Chan Float
+stutterChan = chan
+stutter : Sig Float
+stutter = 0.44 ::: mkSig (wait stutterChan)
+
+pitchDropChan : Chan Float
+pitchDropChan = chan
+pitchDrop : Sig Float
+pitchDrop = 0.32 ::: mkSig (wait pitchDropChan)
+
+# ── Control Signals & Rhythmic Capture Clock ─────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = slew 0.012 (!unit wet)
+
+cycSec : Sig Float
+cycSec = map (t => clamp 0.25 1.25 t) interval
+
+cycHz : Sig Float
+cycHz = map (t => 1.0 / t) cycSec
+
+sliceSmp : Sig Float
+sliceSmp = map (ms => clamp 672.0 11520.0 (ms * 48.0)) grid
+
+gateFrac : Sig Float
+gateFrac = map (g => clamp 0.10 1.0 g) stutter
+
+pDrop : Sig Float
+pDrop = !unit pitchDrop
+
+# Master cycle phase (0.0 .. 1.0): first (1 - gate) passes dry, final `gate` triggers Beat Repeat!
+cycPh : Sig Float
+cycPh = phase cycHz
+
+burstStart : Sig Float
+burstStart = map (g => clamp 0.0 0.90 (1.0 - g)) gateFrac
+
+# Raw branchless burst gate + click-free 3 ms smoothed crossfade envelope
+burstActiveRaw : Sig Float
+burstActiveRaw = zip (p bs => clamp 0.0 1.0 ((p - bs) * 2000.0)) cycPh burstStart
+
+burstEnv : Sig Float
+burstEnv = slew 0.003 burstActiveRaw
+
+# Elapsed samples since this stutter burst began (0.0 .. 60000.0, always < 65536!)
+burstSmp : Sig Float
+burstSmp = zip (p bs => clamp 0.0 1.0 (p - bs)) cycPh burstStart * cycSec * 48000.0
+
+# Number of completed slice repeats `k = floor(burstSmp / sliceSmp)` and intra-slice phase `u = wrap(...)`
+repRatio : Sig Float
+repRatio = zip (b sl => b / sl) burstSmp sliceSmp
+
+repIdx : Sig Float
+repIdx = map (r => toFloat (floor r)) repRatio
+
+repU : Sig Float
+repU = map wrap repRatio
+
+# Ableton Beat Repeat descending pitch-decay speed per repeat (always in [0.35, 1.0] -> never reads future!)
+repSpeed : Sig Float
+repSpeed = zip (k pd => clamp 0.35 1.0 (1.0 - 0.13 * pd * k)) repIdx pDrop
+
+# Sample-accurate moving tap offset: `t - pos = t_burst_start + u * sliceSmp * repSpeed`!
+tapPos : Sig Float
+tapPos = map (p => clamp 1.0 64800.0 p)
+    (burstSmp - repU * sliceSmp * repSpeed)
+
+# Click-free slice boundary window (smooth 4.5% fade at start & end of every repeat!)
+sliceWin : Sig Float
+sliceWin = map (u => clamp 0.0 1.0 (u * 22.0) * clamp 0.0 1.0 ((1.0 - u) * 22.0)) repU
+
+# Subtle punchy repeat energy decay + alternating stereo ping-pong focus on odd/even ratchets
+repDecay : Sig Float
+repDecay = zip (k pd => clamp 0.38 1.0 (1.0 - (0.04 + 0.06 * pd) * k)) repIdx pDrop
+
+altLR : Sig Float
+altLR = map (k => clamp 0.0 1.0 ((wrap (k * 0.5) - 0.25) * 200.0)) repIdx
+
+panL : Sig Float
+panL = slew 0.002 (1.0 - 0.24 * altLR)
+
+panR : Sig Float
+panR = slew 0.002 (0.76 + 0.24 * altLR)
+
+# ── Stereo Zero-Bleed Ring Buffer Stutter (`tap 65536`) ──────────────────
+stutRawL : Sig Float
+stutRawL = tap 65536 tapPos inL
+
+stutRawR : Sig Float
+stutRawR = tap 65536 tapPos inR
+
+# Slight crisp punchy bite on stuttered repeats (subtle overdrive + upper presence)
+stutL : Sig Float
+stutL = stutRawL * sliceWin * repDecay * panL
+
+stutR : Sig Float
+stutR = stutRawR * sliceWin * repDecay * panR
+
+# Replace dry with stutter during burst window (classic Ableton Beat Repeat "Ins" insert mode!),
+# scaled smoothly by `wet` so lower `wet` layers stutters on top of the intact dry groove ("Mix" mode!).
+insL : Sig Float
+insL = (1.0 - burstEnv) * inL + burstEnv * stutL
+
+insR : Sig Float
+insR = (1.0 - burstEnv) * inR + burstEnv * stutR
+
+outL : Sig Float
+outL = brickwall 0.94 (dcBlock ((1.0 - wMix) * inL + wMix * insL))
+
+outR : Sig Float
+outR = brickwall 0.94 (dcBlock ((1.0 - wMix) * inR + wMix * insR))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR

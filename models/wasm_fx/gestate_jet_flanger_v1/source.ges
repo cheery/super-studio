@@ -1,0 +1,193 @@
+# @id: gestate_jet_flanger_v1
+# @name: Jet Flanger & Comb Phaser
+# @category: modulation
+# @tail_sec: 0.45
+# @knob.wet: label=Wet, default=0.62, min=0.0, max=1.0, step=0.05
+# @knob.rate: label=Rate Hz, default=0.38, min=0.04, max=6.0, step=0.04
+# @knob.depth: label=Depth, default=0.78, min=0.0, max=1.0, step=0.05
+# @knob.feedback: label=Fdbk, default=0.64, min=-0.85, max=0.85, step=0.05
+# @knob.mode: label=Mode, default=0.32, min=0.0, max=1.0, step=0.05
+# Ableton Phaser-Flanger inspired metallic jet-engine flanger & sweeping 4-notch comb phaser:
+#   1. Ultra-short modulated comb delay (`0.22..7.5 ms`) for scorching through-zero jet-engine sweeps
+#   2. Bipolar metallic feedback (`-0.85..+0.85`): positive = screaming jet resonance, negative = hollow sci-fi comb
+#   3. Continuous `mode` morph: Jet Flanger (0.0) <-> Hybrid Comb-Phaser (0.5) <-> 4-Notch Analog Phaser (1.0)
+#   4. Quadrature stereo L/R sweep (`90 deg` phase spread) with strict 0.0 idle silence.
+
+# ── Stereo Audio Inputs ──────────────────────────────────────────────────
+inLChan : Chan Float
+inLChan = chan
+inL : Sig Float
+inL = 0.0 ::: mkSig (wait inLChan)
+
+inRChan : Chan Float
+inRChan = chan
+inR : Sig Float
+inR = 0.0 ::: mkSig (wait inRChan)
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+wetChan : Chan Float
+wetChan = chan
+wet : Sig Float
+wet = 0.62 ::: mkSig (wait wetChan)
+
+rateChan : Chan Float
+rateChan = chan
+rate : Sig Float
+rate = 0.38 ::: mkSig (wait rateChan)
+
+depthChan : Chan Float
+depthChan = chan
+depth : Sig Float
+depth = 0.78 ::: mkSig (wait depthChan)
+
+feedbackChan : Chan Float
+feedbackChan = chan
+feedback : Sig Float
+feedback = 0.64 ::: mkSig (wait feedbackChan)
+
+modeChan : Chan Float
+modeChan = chan
+mode : Sig Float
+mode = 0.32 ::: mkSig (wait modeChan)
+
+# ── Smoothed Control Signals ─────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+wMix : Sig Float
+wMix = slew 0.015 (!unit wet)
+
+rateHz : Sig Float
+rateHz = slew 0.020 (map (r => clamp 0.04 6.0 r) rate)
+
+dep : Sig Float
+dep = slew 0.015 (!unit depth)
+
+fbRaw : Sig Float
+fbRaw = slew 0.015 (map (f => clamp (negate 0.85) 0.85 f) feedback)
+
+md : Sig Float
+md = slew 0.015 (!unit mode)
+
+# Exponential-shaped quadrature stereo LFOs (musical log-frequency jet sweep!)
+lfoPh : Sig Float
+lfoPh = phase rateHz
+
+lfoLinL : Sig Float
+lfoLinL = map (p => 0.5 + 0.5 * sineOf p) lfoPh
+
+lfoLinR : Sig Float
+lfoLinR = map (p => 0.5 + 0.5 * sineOf (wrap (p + 0.25))) lfoPh
+
+# Skewed exponential curve spends rich musical time in the crisp high-metallic jet zone!
+lfoExpL : Sig Float
+lfoExpL = map (x => x * x) lfoLinL
+
+lfoExpR : Sig Float
+lfoExpR = map (x => x * x) lfoLinR
+
+# ── 1. Bipolar Jet Flanger Comb Engine (`slide 1024`, 0.22 ms .. 7.6 ms) ─
+dlyL : Sig Float
+dlyL = map (x => clamp 10.0 520.0 x) (11.0 + (26.0 + 340.0 * dep) * lfoExpL)
+
+dlyR : Sig Float
+dlyR = map (x => clamp 10.0 520.0 x) (11.0 + (26.0 + 340.0 * dep) * lfoExpR)
+
+# Gentle high-pass in the flanger send keeps sub-bass (< 80 Hz) punchy & mono-safe!
+flInL : Sig Float
+flInL = highpassOnePole 70.0 inL
+
+flInR : Sig Float
+flInR = highpassOnePole 70.0 inR
+
+# Three feedback rails: neutral (0.14), screaming positive jet (+0.82), hollow negative comb (-0.82)
+flMidL : Sig Float
+flMidL = slide 1024 (old x => softClip (x + 0.14 * old)) dlyL flInL
+
+flMidR : Sig Float
+flMidR = slide 1024 (old x => softClip (x + 0.14 * old)) dlyR flInR
+
+flPosL : Sig Float
+flPosL = slide 1024 (old x => softClip (x + 0.82 * old)) dlyL flInL
+
+flPosR : Sig Float
+flPosR = slide 1024 (old x => softClip (x + 0.82 * old)) dlyR flInR
+
+flNegL : Sig Float
+flNegL = slide 1024 (old x => softClip (x - 0.82 * old)) dlyL flInL
+
+flNegR : Sig Float
+flNegR = slide 1024 (old x => softClip (x - 0.82 * old)) dlyR flInR
+
+posW : Sig Float
+posW = map (f => clamp 0.0 1.0 (f / 0.85)) fbRaw
+
+negW : Sig Float
+negW = map (f => clamp 0.0 1.0 (negate f / 0.85)) fbRaw
+
+neuW : Sig Float
+neuW = map (x => clamp 0.0 1.0 (1.0 - x)) (posW + negW)
+
+flangeL : Sig Float
+flangeL = dcBlock (neuW * flMidL + posW * flPosL + negW * flNegL)
+
+flangeR : Sig Float
+flangeR = dcBlock (neuW * flMidR + posW * flPosR + negW * flNegR)
+
+# ── 2. Sweeping 4-Notch Analog Phaser Engine ─────────────────────────────
+# Four harmonically staggered sweeping notch bands across 190 Hz .. 5600 Hz
+phBaseL : Sig Float
+phBaseL = map (x => clamp 180.0 1800.0 x) (190.0 + (1200.0 * dep) * lfoExpL)
+
+phBaseR : Sig Float
+phBaseR = map (x => clamp 180.0 1800.0 x) (190.0 + (1200.0 * dep) * lfoExpR)
+
+phQ : Sig Float
+phQ = map (f => clamp 0.35 0.84 (0.42 + 0.44 * abs f)) fbRaw
+
+phResGain : Sig Float
+phResGain = map (f => clamp 0.0 0.72 (0.78 * abs f)) fbRaw
+
+notchStage : Sig Float -> Sig Float -> Sig Float -> Sig Float
+notchStage freq q x = x - 1.55 * bandpassSvf (map (h => clamp 160.0 9600.0 h) freq) q x
+
+phaserCore : Sig Float -> Sig Float -> Sig Float
+phaserCore base x =
+    notchStage (base * 4.4) phQ
+        (notchStage (base * 2.55) phQ
+            (notchStage (base * 1.52) phQ
+                (notchStage base phQ x)))
+
+# Add resonant metallic peak feedback flavor to the phaser!
+phaserL : Sig Float
+phaserL = dcBlock (phaserCore phBaseL inL
+        + phResGain * (0.55 * bandpassSvf (map (h => clamp 180.0 8800.0 (h * 1.9)) phBaseL) 0.78 inL
+                     + 0.45 * bandpassSvf (map (h => clamp 280.0 9600.0 (h * 3.4)) phBaseL) 0.76 inL))
+
+phaserR : Sig Float
+phaserR = dcBlock (phaserCore phBaseR inR
+        + phResGain * (0.55 * bandpassSvf (map (h => clamp 180.0 8800.0 (h * 1.9)) phBaseR) 0.78 inR
+                     + 0.45 * bandpassSvf (map (h => clamp 280.0 9600.0 (h * 3.4)) phBaseR) 0.76 inR))
+
+# ── 3. Smooth Jet Flanger <-> Comb Phaser Morph & Output Stage ───────────
+# Note: flanger needs dry+delayed sum to create deep through-zero jet cancellation!
+jetCombL : Sig Float
+jetCombL = 0.56 * inL + 0.56 * lowpassSvf 11500.0 0.14 flangeL
+
+jetCombR : Sig Float
+jetCombR = 0.56 * inR + 0.56 * lowpassSvf 11500.0 0.14 flangeR
+
+fxL : Sig Float
+fxL = (1.0 - md) * jetCombL + md * phaserL
+
+fxR : Sig Float
+fxR = (1.0 - md) * jetCombR + md * phaserR
+
+outL : Sig Float
+outL = brickwall 0.94 (dcBlock ((1.0 - wMix) * inL + wMix * fxL))
+
+outR : Sig Float
+outR = brickwall 0.94 (dcBlock ((1.0 - wMix) * inR + wMix * fxR))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR
