@@ -256,3 +256,78 @@ def test_wrk060_piano_roll_and_track_ui_visuals(tmp_path: Path) -> None:
                 Path("/tmp/wrk060_track_tails.png").write_bytes(ui.render_png())
     finally:
         app.close()
+
+
+def test_bug074_front_and_back_tail_rhythm_grid_spans_and_snapping(tmp_path: Path) -> None:
+    """BUG-074: Front Tail (`[-lead, 0)`) and Back Tail (`[core, core+tail)`) support custom rhythm grid spans & snapping."""
+    from core.rhythm_grid import (
+        cell_at_beat,
+        clear_grid_span,
+        list_ruler_badges,
+        resolve_grid_lines,
+        set_grid_span,
+        snap_beat_to_grid,
+    )
+
+    # 1. Pure core/rhythm_grid.py checks on negative Front Tail & Back Tail spans
+    g0 = set_grid_span(None, -2.0, -1.0, 3)
+    g1 = set_grid_span(g0, -1.0, 0.0, 2, ratios=[2, 1])
+    g2 = set_grid_span(g1, 16.0, 17.0, 5)
+    badges = list_ruler_badges(g2, total_beats=18.0, min_beat=-2.0)
+    assert [(b.start, b.end, b.label) for b in badges] == [(-2.0, -1.0, "3"), (-1.0, 0.0, "Sw67"), (16.0, 17.0, "5")]
+
+    lines = resolve_grid_lines(g2, total_beats=18.0, beats_per_bar=4.0, min_beat=-2.0)
+    line_beats = [ln.beat for ln in lines]
+    assert any(abs(b - (-1.6667)) < 1e-3 for b in line_beats)  # Front tail triplet
+    assert any(abs(b - (-0.3333)) < 1e-3 for b in line_beats)  # Front tail swing
+    assert any(abs(b - 16.2) < 1e-3 for b in line_beats)       # Back tail quintuplet
+
+    assert abs(snap_beat_to_grid(g2, -1.65, total_beats=18.0, min_beat=-2.0) - (-1.6667)) < 1e-3
+    assert abs(snap_beat_to_grid(g2, 16.41, total_beats=18.0, min_beat=-2.0) - 16.4) < 1e-3
+    assert abs(cell_at_beat(g2, -1.8, total_beats=18.0, min_beat=-2.0).dur - (1.0 / 3.0)) < 1e-3
+    assert abs(cell_at_beat(g2, 16.1, total_beats=18.0, min_beat=-2.0).dur - 0.2) < 1e-3
+
+    g_clr = clear_grid_span(g2, -2.0, -1.0)
+    assert all(sp["start"] >= -1.0 - 1e-4 for sp in g_clr["spans"])
+
+    # 2. Gesso UI Grid Ruler click & Piano Roll snapping on Front & Back Tails + visual PNG
+    import sys
+
+    gesso_py = Path.home() / "gesso" / "python"
+    if not gesso_py.is_dir():
+        pytest.skip("gesso python bindings not installed")
+    if str(gesso_py) not in sys.path:
+        sys.path.insert(0, str(gesso_py))
+    import gesso
+    from ui.gesso_app import GessoStudioApp
+
+    studio = GessoStudioApp(tmp_path / "bug074_ui", enable_audio=False, start_audio_device=False)
+    try:
+        assert studio.run_command("phrase.set_bars phrase_piano 2").ok
+        assert studio.run_command("phrase.set_tails phrase_piano lead=2 tail=2").ok
+        assert studio.run_command("phrase.set_grid phrase_piano span=-2:-1 div=3").ok
+        assert studio.run_command("phrase.set_grid phrase_piano span=8:9 div=5").ok
+        studio.run_command("view.focus phrase_piano open_editor=true")
+
+        phr = studio.controller.graph.get("phrase_piano")
+        # Front tail snaps to triplet (-1.6667), Back tail snaps to quintuplet (8.4) — never clamped to 0 or 8!
+        assert abs(studio._snap(-1.65, phr) - (-1.6667)) < 1e-3
+        assert abs(studio._snap(8.41, phr) - 8.4) < 1e-3
+        assert abs(studio._cell_dur(-1.8, phr) - (1.0 / 3.0)) < 1e-3
+        assert abs(studio._cell_dur(8.1, phr) - 0.2) < 1e-3
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 760, software=True) as ui:
+            studio.pr_left_beat = -2.0
+            ui.apply(studio.notebook.build_update_messages())
+            # Right-click Front Tail beat -1..-0 on pr_grid_ruler -> creates triplet span [-1, 0)
+            lx_neg1 = (-0.5 - studio.pr_left_beat) * studio.pr_px_per_beat
+            studio.notebook.handle_event(
+                {"type": "pointer_down", "region_id": "pr_grid_ruler", "button": "right", "local": [lx_neg1, 9.0], "screen": [300.0, 120.0]}
+            )
+            spans_now = studio.controller.graph.get("phrase_piano").metadata["rhythm_grid"]["spans"]
+            assert any(abs(sp["start"] - (-1.0)) < 1e-3 and sp["div"] == 3 for sp in spans_now)
+
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/bug074_tails_custom_grid.png").write_bytes(ui.render_png())
+    finally:
+        studio.close()

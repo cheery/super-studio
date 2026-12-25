@@ -830,6 +830,7 @@ def split_track_clip_payload(
     split_beat: float,
     bpm: float,
     source_duration_sec: float,
+    crossfade_sec: float = 0.010,
 ) -> tuple[dict[str, Any], str, str]:
     """Purely split one clip inside a `track` payload at `split_beat` (`SPEC-051`).
 
@@ -867,8 +868,11 @@ def split_track_clip_payload(
 
     from .hashing import canonical_decimal_str
 
+    xf_s = max(0.0, min(0.5, round(float(crossfade_sec), 4)))
     left_cl = dict(cl)
     left_cl["trim_end_sec"] = canonical_decimal_str(_dec(mid_trim_s))
+    if xf_s > 0.0:
+        left_cl["fade_out_sec"] = canonical_decimal_str(_dec(xf_s))
 
     existing_ids = {str(c.get("clip_id", "")) for c in clips}
     base_right = f"{clip_id}_r"
@@ -882,6 +886,8 @@ def split_track_clip_payload(
     right_cl["clip_id"] = right_cid
     right_cl["start_beat"] = canonical_decimal_str(_dec(round(float(split_beat), 4)))
     right_cl["trim_start_sec"] = canonical_decimal_str(_dec(mid_trim_s))
+    if xf_s > 0.0:
+        right_cl["fade_in_sec"] = canonical_decimal_str(_dec(xf_s))
     if orig_trim_end_raw is not None:
         right_cl["trim_end_sec"] = canonical_decimal_str(_dec(round(orig_trim_end_s, 4)))
     else:

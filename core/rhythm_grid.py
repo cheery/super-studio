@@ -128,9 +128,9 @@ def _normalize_child(raw: Mapping[str, Any], parent_div: int, depth: int = 1) ->
 def _normalize_span(raw: Mapping[str, Any]) -> dict[str, Any]:
     start = round(float(raw.get("start", 0.0)), 4)
     end = round(float(raw.get("end", 0.0)), 4)
-    if not (math.isfinite(start) and math.isfinite(end)) or start < -_EPS or end <= start + _EPS:
-        raise ValueError(f"Invalid grid span [{start}, {end}): requires 0 <= start < end")
-    start = max(0.0, start)
+    if not (math.isfinite(start) and math.isfinite(end)) or start < -16.0 - _EPS or end <= start + _EPS:
+        raise ValueError(f"Invalid grid span [{start}, {end}): requires -16 <= start < end")
+    start = max(-16.0, start)
     div = int(raw.get("div", 2))
     if not (MIN_DIV <= div <= MAX_DIV):
         raise ValueError(f"Grid subdivision must be in {MIN_DIV}..{MAX_DIV}, got {div}")
@@ -282,8 +282,10 @@ def _walk_grid(
     total_beats: float,
     *,
     beats_per_bar: float = 4.0,
+    min_beat: float = 0.0,
 ) -> tuple[list[GridCell], list[GridLine]]:
     g = normalize_rhythm_grid(grid)
+    min_b = min(0.0, round(float(min_beat), 4))
     tb = max(0.25, float(total_beats))
     bpb = max(0.25, float(beats_per_bar))
     def_div = int(g["default_subdiv"])
@@ -293,14 +295,19 @@ def _walk_grid(
     cells: list[GridCell] = []
     lines: list[GridLine] = []
 
-    # Add structural bar & beat lines first
+    # Add structural bar & beat lines first (including negative front-tail bar boundary when min_b < 0)
+    if min_b < -_EPS:
+        cur_neg = -bpb
+        while cur_neg >= min_b - _EPS:
+            lines.append(GridLine(beat=round(cur_neg, 4), level="bar", is_custom=False))
+            cur_neg -= bpb
     cur_bar = 0.0
     while cur_bar <= tb + _EPS:
         lines.append(GridLine(beat=round(cur_bar, 4), level="bar", is_custom=False))
         cur_bar += bpb
 
     sp_idx = 0
-    pos = 0.0
+    pos = min_b
     while pos < tb - _EPS:
         # Advance past any span ending at or before `pos`
         while sp_idx < len(spans) and spans[sp_idx]["end"] <= pos + _EPS:
@@ -309,7 +316,7 @@ def _walk_grid(
         if sp_idx < len(spans) and spans[sp_idx]["start"] <= pos + _EPS:
             sp = spans[sp_idx]
             s_end = min(tb, float(sp["end"]))
-            if pos > _EPS and abs((pos % bpb)) > _EPS:
+            if abs(pos) > _EPS and abs((pos % bpb)) > _EPS:
                 lines.append(GridLine(beat=round(pos, 4), level="beat", is_custom=True))
             _expand_node_cells(
                 pos,
@@ -330,7 +337,7 @@ def _walk_grid(
         next_beat = math.floor(pos + _EPS) + 1.0
         next_sp = float(spans[sp_idx]["start"]) if sp_idx < len(spans) else tb
         seg_end = min(tb, next_beat, next_sp)
-        if pos > _EPS and abs((pos % bpb)) > _EPS and abs(pos - round(pos)) < _EPS:
+        if abs(pos) > _EPS and abs((pos % bpb)) > _EPS and abs(pos - round(pos)) < _EPS:
             lines.append(GridLine(beat=round(pos, 4), level="beat", is_custom=False))
 
         is_full_beat = abs((seg_end - pos) - 1.0) < 0.02
@@ -367,9 +374,10 @@ def resolve_grid_cells(
     total_beats: float,
     *,
     beats_per_bar: float = 4.0,
+    min_beat: float = 0.0,
 ) -> list[GridCell]:
-    """Return contiguous leaf snap cells covering `[0, total_beats)`."""
-    cells, _ = _walk_grid(grid, total_beats, beats_per_bar=beats_per_bar)
+    """Return contiguous leaf snap cells covering `[min_beat, total_beats)`."""
+    cells, _ = _walk_grid(grid, total_beats, beats_per_bar=beats_per_bar, min_beat=min_beat)
     return cells
 
 
@@ -378,9 +386,10 @@ def resolve_grid_lines(
     total_beats: float,
     *,
     beats_per_bar: float = 4.0,
+    min_beat: float = 0.0,
 ) -> list[GridLine]:
-    """Return ordered vertical grid lines covering `[0, total_beats]`."""
-    _, lines = _walk_grid(grid, total_beats, beats_per_bar=beats_per_bar)
+    """Return ordered vertical grid lines covering `[min_beat, total_beats]`."""
+    _, lines = _walk_grid(grid, total_beats, beats_per_bar=beats_per_bar, min_beat=min_beat)
     return lines
 
 
@@ -390,12 +399,14 @@ def cell_at_beat(
     *,
     total_beats: float,
     beats_per_bar: float = 4.0,
+    min_beat: float = 0.0,
 ) -> GridCell:
-    """Return the leaf `GridCell` containing `beat` (clamped cleanly to `[0, total_beats)`)."""
-    cells = resolve_grid_cells(grid, total_beats, beats_per_bar=beats_per_bar)
+    """Return the leaf `GridCell` containing `beat` (clamped cleanly to `[min_beat, total_beats)`)."""
+    min_b = min(0.0, float(min_beat))
+    cells = resolve_grid_cells(grid, total_beats, beats_per_bar=beats_per_bar, min_beat=min_b)
     if not cells:
         return GridCell(start=0.0, end=0.5)
-    b = max(0.0, float(beat))
+    b = max(min_b, float(beat))
     for c in cells:
         if b < c.end - _EPS:
             return c
@@ -409,12 +420,14 @@ def snap_beat_to_grid(
     total_beats: float,
     beats_per_bar: float = 4.0,
     mode: str = "nearest",
+    min_beat: float = 0.0,
 ) -> float:
     """Snap `beat` to the nearest (or floor) boundary of the phrase's hierarchical grid."""
-    cells = resolve_grid_cells(grid, total_beats, beats_per_bar=beats_per_bar)
+    min_b = min(0.0, float(min_beat))
+    cells = resolve_grid_cells(grid, total_beats, beats_per_bar=beats_per_bar, min_beat=min_b)
     if not cells:
-        return max(0.0, round(float(beat), 4))
-    b = max(0.0, min(float(total_beats), float(beat)))
+        return max(min_b, round(float(beat), 4))
+    b = max(min_b, min(float(total_beats), float(beat)))
     if mode == "floor":
         for c in cells:
             if b < c.end - _EPS:
@@ -472,9 +485,9 @@ def set_grid_span(
     g = normalize_rhythm_grid(grid)
     s0 = round(float(start), 4)
     s1 = round(float(end), 4)
-    if s0 < -_EPS or s1 <= s0 + _EPS:
+    if s0 < -16.0 - _EPS or s1 <= s0 + _EPS:
         raise ValueError(f"Invalid grid span [{s0}, {s1})")
-    s0 = max(0.0, s0)
+    s0 = max(-16.0, s0)
     d_int = int(div)
     if not (MIN_DIV <= d_int <= MAX_DIV):
         raise ValueError(f"Grid subdivision must be in {MIN_DIV}..{MAX_DIV}, got {d_int}")
@@ -510,7 +523,7 @@ def clear_grid_span(
 ) -> dict[str, Any]:
     """Remove any custom grid spans overlapping `[start, end)`."""
     g = normalize_rhythm_grid(grid)
-    s0 = max(0.0, float(start))
+    s0 = max(-16.0, float(start))
     s1 = float(end)
     kept = [sp for sp in g["spans"] if sp["end"] <= s0 + _EPS or sp["start"] >= s1 - _EPS]
     return normalize_rhythm_grid({**g, "spans": kept})
@@ -519,15 +532,18 @@ def clear_grid_span(
 def list_ruler_badges(
     grid: Mapping[str, Any] | None,
     total_beats: float,
+    *,
+    min_beat: float = 0.0,
 ) -> list[SpanBadge]:
-    """Return custom span badges for the interactive Piano Roll Grid Ruler."""
+    """Return custom span badges for the interactive Piano Roll Grid Ruler across `[min_beat, total_beats)`."""
     g = normalize_rhythm_grid(grid)
+    min_b = min(0.0, float(min_beat))
     tb = max(0.25, float(total_beats))
     out: list[SpanBadge] = []
     for sp in g["spans"]:
-        if sp["start"] >= tb - _EPS:
+        if sp["start"] >= tb - _EPS or sp["end"] <= min_b + _EPS:
             continue
-        s0 = float(sp["start"])
+        s0 = max(min_b, float(sp["start"]))
         s1 = min(tb, float(sp["end"]))
         rat = tuple(float(r) for r in sp["ratios"]) if sp.get("ratios") else None
         lbl = format_span_label(s0, s1, int(sp["div"]), rat)

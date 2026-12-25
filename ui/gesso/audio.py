@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 
-from engine.mixer_dsp import has_fx_knob_curves
+from engine.mixer_dsp import extract_trimmed_faded_clip_segment, has_fx_knob_curves
 from engine.runner_mix import _auto_wasm_cache_get, _auto_wasm_cache_put
 from engine.wasm_audition import apply_preview_fx_pipeline
 
@@ -549,7 +549,11 @@ class GessoAudioMixin:
                 else:
                     src_id = str(fcl.get("realization_id") or "")
                     sha = str(g.get(src_id).payload.get("audio_sha256", "")) if (src_id in g and g.get(src_id).kind == "realization") else ""
-                    clip_shas.append((src_id, sha, round(float(fcl.get("start_beat", 0.0)), 4), str(fcl.get("channel") or ""), round(float(fcl.get("gain_db", 0.0)), 3)))
+                    clip_shas.append((
+                        src_id, sha, round(float(fcl.get("start_beat", 0.0)), 4), str(fcl.get("channel") or ""),
+                        round(float(fcl.get("gain_db", 0.0)), 3), round(float(fcl.get("trim_start_sec", 0.0) or 0.0), 4),
+                        fcl.get("trim_end_sec"), fcl.get("fade_in_sec"), fcl.get("fade_out_sec"),
+                    ))
             for fau in flat_autos:
                 curve_hashes.append((
                     str(fau.get("channel") or ""),
@@ -1021,34 +1025,20 @@ class GessoAudioMixin:
                 clip_tail_s = float(Decimal(str(src.payload.get("tail_sec", "0"))))
                 lead_in_s = float(Decimal(str(src.payload.get("lead_in_sec", "0"))))
             trim_start_s = float(cl.get("trim_start_sec", 0.0) or 0.0)
-            trim_start = max(0, int(round(trim_start_s * sr)))
             raw_te = cl.get("trim_end_sec")
-            trim_end = int(round(float(raw_te) * sr)) if raw_te is not None else len(pcm)
-            seg = pcm[trim_start : min(len(pcm), max(trim_start, trim_end))].copy()
+            clip_gdb = float(cl.get("gain_db", 0.0) or 0.0)
+            seg, fade_in_s, fade_out_s = extract_trimmed_faded_clip_segment(
+                pcm,
+                sr,
+                trim_start_sec=trim_start_s,
+                trim_end_sec=float(raw_te) if raw_te is not None else None,
+                fade_in_sec=float(cl["fade_in_sec"]) if cl.get("fade_in_sec") is not None else None,
+                fade_out_sec=float(cl["fade_out_sec"]) if cl.get("fade_out_sec") is not None else None,
+                gain_db=clip_gdb,
+                clip_tail_sec=clip_tail_s,
+            )
             if len(seg) == 0:
                 continue
-            clip_gdb = float(cl.get("gain_db", 0.0) or 0.0)
-            if abs(clip_gdb) > 1e-6:
-                seg = (seg.astype(np.float64) * (10.0 ** (clip_gdb / 20.0))).astype(np.float32)
-            # Match offline bounce (`engine/runner.py::_accumulate_clips`): smooth half-cosine
-            # clip edge micro-fades prevent clicks on takes starting/ending at non-zero amplitude (`BUG-055`)
-            fade_in_s = float(cl["fade_in_sec"]) if cl.get("fade_in_sec") is not None else 0.008
-            if cl.get("fade_out_sec") is not None:
-                fade_out_s = float(cl["fade_out_sec"])
-            elif clip_tail_s > 0.05 and raw_te is None:
-                fade_out_s = min(0.25, clip_tail_s * 0.45)
-            elif raw_te is not None:
-                fade_out_s = 0.060
-            else:
-                fade_out_s = 0.025
-            fade_in_n = min(int(round(fade_in_s * sr)), len(seg) // 2)
-            fade_out_n = min(int(round(fade_out_s * sr)), len(seg) // 2)
-            if fade_in_n > 1:
-                t_in = np.linspace(0.0, np.pi, fade_in_n, dtype=np.float32)
-                seg[:fade_in_n] *= (0.5 * (1.0 - np.cos(t_in)))[:, None]
-            if fade_out_n > 1:
-                t_out = np.linspace(0.0, np.pi, fade_out_n, dtype=np.float32)
-                seg[-fade_out_n:] *= (0.5 * (1.0 + np.cos(t_out)))[:, None]
             eff_lead = max(0.0, lead_in_s - trim_start_s)
             cl_sb = float(cl.get("start_beat", 0.0) or 0.0)
             start_s = (tempo_map.beat_to_sec(cl_sb) if not tempo_map.is_constant else cl_sb * sec_per_beat) - eff_lead
@@ -1070,7 +1060,9 @@ class GessoAudioMixin:
                 buf = padded
             buf[start_f:end_f] += seg
             ch_bufs[ck] = buf
-            ch_clip_sigs.setdefault(ck, []).append((sha, start_f, len(seg), round(clip_gdb, 3)))
+            ch_clip_sigs.setdefault(ck, []).append((
+                sha, start_f, len(seg), round(trim_start_s, 4), round(fade_in_s, 4), round(fade_out_s, 4), round(clip_gdb, 3)
+            ))
 
         # Inject live Score draft staves & Phrase-in-Track stale-take substitutions (`SPEC-062` / `SPEC-063`)
         max_end_frame, total_frames = self._inject_live_draft_buffers(
@@ -1912,23 +1904,24 @@ class GessoAudioMixin:
     def _snap(self, beat: float, phrase: Node | None = None) -> float:
         p = phrase if phrase is not None else self._active_phrase()
         rg = self._active_rhythm_grid(p)
-        if rg is not None and p is not None and beat >= 0.0:
+        min_b = -self._phrase_lead_beats(p) if p is not None else self._pr_min_beat()
+        if rg is not None and p is not None:
             ts = self._phrase_time_sig(p)
             bpb = beats_per_bar(ts)
-            tb = max(bpb, float(p.payload.get("length_bars", 4.0)) * bpb)
-            return snap_beat_to_grid(rg, beat, total_beats=tb, beats_per_bar=bpb, mode="nearest")
+            tb = max(bpb, float(p.payload.get("length_bars", 4.0)) * bpb) + self._phrase_tail_beats(p)
+            return snap_beat_to_grid(rg, beat, total_beats=tb, beats_per_bar=bpb, mode="nearest", min_beat=min_b)
         s = max(0.0625, self.snap_beats)
-        min_b = -self._phrase_lead_beats(p) if p is not None else self._pr_min_beat()
         return max(min_b, round(beat / s) * s)
 
     def _cell_dur(self, beat: float, phrase: Node | None = None) -> float:
         p = phrase if phrase is not None else self._active_phrase()
         rg = self._active_rhythm_grid(p)
-        if rg is not None and p is not None and beat >= 0.0:
+        if rg is not None and p is not None:
             ts = self._phrase_time_sig(p)
             bpb = beats_per_bar(ts)
-            tb = max(bpb, float(p.payload.get("length_bars", 4.0)) * bpb)
-            return round(max(0.0625, cell_at_beat(rg, beat, total_beats=tb, beats_per_bar=bpb).dur), 4)
+            min_b = -self._phrase_lead_beats(p)
+            tb = max(bpb, float(p.payload.get("length_bars", 4.0)) * bpb) + self._phrase_tail_beats(p)
+            return round(max(0.0625, cell_at_beat(rg, beat, total_beats=tb, beats_per_bar=bpb, min_beat=min_b).dur), 4)
         return max(self.snap_beats, 0.5)
 
     def _slide_handle_coords(

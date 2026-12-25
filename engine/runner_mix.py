@@ -567,36 +567,19 @@ class RunnerMixMixin:
                 clip_lead_in = float(Decimal(r_node.payload.get("lead_in_sec", "0")))
                 clip_tail = float(Decimal(r_node.payload.get("tail_sec", "0")))
             trim_start_s = float(ev.get("trim_start_sec", 0.0))
-            trim_start = int(round(trim_start_s * sample_rate))
-            trim_end = int(round(float(ev["trim_end_sec"]) * sample_rate)) if ev.get("trim_end_sec") is not None else len(audio)
-            seg = audio[max(0, trim_start) : min(len(audio), max(trim_start, trim_end))].astype(np.float64, copy=True)
-            if len(seg) == 0:
+            seg_f32, _fi_s, _fo_s = extract_trimmed_faded_clip_segment(
+                audio,
+                sample_rate,
+                trim_start_sec=trim_start_s,
+                trim_end_sec=float(ev["trim_end_sec"]) if ev.get("trim_end_sec") is not None else None,
+                fade_in_sec=float(ev["fade_in_sec"]) if ev.get("fade_in_sec") is not None else None,
+                fade_out_sec=float(ev["fade_out_sec"]) if ev.get("fade_out_sec") is not None else None,
+                gain_db=float(ev.get("gain_db", 0.0)),
+                clip_tail_sec=clip_tail,
+            )
+            if len(seg_f32) == 0:
                 continue
-            gain_db = float(ev.get("gain_db", 0.0))
-            if abs(gain_db) > 1e-6:
-                seg *= 10.0 ** (gain_db / 20.0)
-            # Smooth half-cosine clip fades prevent section-boundary clicks and let release tails dissolve cleanly
-            if ev.get("fade_in_sec") is not None:
-                fade_in_s = float(ev["fade_in_sec"])
-            else:
-                fade_in_s = 0.015
-            if ev.get("fade_out_sec") is not None:
-                fade_out_s = float(ev["fade_out_sec"])
-            elif clip_tail > 0.05 and ev.get("trim_end_sec") is None:
-                fade_out_s = min(0.25, clip_tail * 0.45)
-            elif ev.get("trim_end_sec") is not None:
-                fade_out_s = 0.060
-            else:
-                fade_out_s = 0.025
-
-            fade_in_n = min(int(round(fade_in_s * sample_rate)), len(seg) // 2)
-            fade_out_n = min(int(round(fade_out_s * sample_rate)), len(seg) // 2)
-            if fade_in_n > 1:
-                t_in = np.linspace(0.0, np.pi, fade_in_n, dtype=np.float64)
-                seg[:fade_in_n] *= (0.5 * (1.0 - np.cos(t_in)))[:, None]
-            if fade_out_n > 1:
-                t_out = np.linspace(0.0, np.pi, fade_out_n, dtype=np.float64)
-                seg[-fade_out_n:] *= (0.5 * (1.0 + np.cos(t_out)))[:, None]
+            seg = seg_f32.astype(np.float64, copy=False)
 
             eff_lead_in = max(0.0, clip_lead_in - trim_start_s)
             downbeat_sec = (
@@ -886,25 +869,19 @@ class RunnerMixMixin:
             clip_lead_in = float(Decimal(r_node.payload.get("lead_in_sec", "0")))
             clip_tail = float(Decimal(r_node.payload.get("tail_sec", "0")))
             trim_start_s = float(Decimal(clip.get("trim_start_sec", "0")))
-            trim_start = int(round(trim_start_s * sample_rate))
-            trim_end = (
-                int(round(float(Decimal(clip["trim_end_sec"])) * sample_rate))
-                if clip.get("trim_end_sec") is not None
-                else len(audio)
+            seg_f32, _fi_s, _fo_s = extract_trimmed_faded_clip_segment(
+                audio,
+                sample_rate,
+                trim_start_sec=trim_start_s,
+                trim_end_sec=float(Decimal(clip["trim_end_sec"])) if clip.get("trim_end_sec") is not None else None,
+                fade_in_sec=float(Decimal(clip["fade_in_sec"])) if clip.get("fade_in_sec") is not None else None,
+                fade_out_sec=float(Decimal(clip["fade_out_sec"])) if clip.get("fade_out_sec") is not None else None,
+                gain_db=float(Decimal(clip.get("gain_db", "0"))),
+                clip_tail_sec=clip_tail,
             )
-            seg = audio[max(0, trim_start) : min(len(audio), max(trim_start, trim_end))].astype(np.float64, copy=True)
-            if len(seg) == 0:
+            if len(seg_f32) == 0:
                 continue
-
-            gain_db = float(Decimal(clip.get("gain_db", "0")))
-            if abs(gain_db) > 1e-6:
-                seg *= 10.0 ** (gain_db / 20.0)
-
-            fade_n = min(int(round(0.005 * sample_rate)), len(seg) // 4)
-            if fade_n > 1:
-                ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float64)[:, None]
-                seg[:fade_n] *= ramp
-                seg[-fade_n:] *= ramp[::-1]
+            seg = seg_f32.astype(np.float64, copy=False)
 
             # Align clip's musical downbeat (at `clip_lead_in - trim_start_s`) to `start_beat * sec_per_beat`
             eff_lead_in = max(0.0, clip_lead_in - trim_start_s)

@@ -754,9 +754,10 @@ class GessoInputHandlersMixin:
                 if phrase is None or not isinstance(loc, list) or len(loc) < 1:
                     return
                 lx_r = float(loc[0])
+                min_b = self._pr_min_beat()
                 total_b = self._pr_total_beats()
-                raw_b = max(0.0, min(total_b, self.pr_left_beat + lx_r / max(12.0, self.pr_px_per_beat)))
-                beat_i = min(max(0.0, math.floor(raw_b)), max(0.0, total_b - 1.0))
+                raw_b = max(min_b, min(total_b, self.pr_left_beat + lx_r / max(12.0, self.pr_px_per_beat)))
+                beat_i = min(max(min_b, math.floor(raw_b)), max(min_b, total_b - 1.0))
                 rg = normalize_rhythm_grid(phrase.metadata.get("rhythm_grid"))
 
                 # Right-click a beat on the Grid Ruler cycles `÷3 -> ÷5 -> Sw66 -> Clear` in 1 click!
@@ -996,8 +997,9 @@ class GessoInputHandlersMixin:
                 phrase = self._active_phrase()
                 if phrase is not None and isinstance(loc, list) and len(loc) >= 1:
                     lx_r = float(loc[0])
+                    min_b = self._pr_min_beat()
                     total_b = self._pr_total_beats()
-                    raw_b = max(0.0, min(total_b, self.pr_left_beat + lx_r / max(12.0, self.pr_px_per_beat)))
+                    raw_b = max(min_b, min(total_b, self.pr_left_beat + lx_r / max(12.0, self.pr_px_per_beat)))
                     if self._pr_grid_drag["kind"] == "swing_div":
                         s0 = float(self._pr_grid_drag["start"])
                         s1 = float(self._pr_grid_drag["end"])
@@ -1012,7 +1014,7 @@ class GessoInputHandlersMixin:
                             )
                     else:
                         anc = float(self._pr_grid_drag["anchor"])
-                        cur_bi = min(max(0.0, math.floor(raw_b)), max(0.0, total_b - 1.0))
+                        cur_bi = min(max(min_b, math.floor(raw_b)), max(min_b, total_b - 1.0))
                         self._pr_grid_sel = (min(anc, cur_bi), min(total_b, max(anc, cur_bi) + 1.0))
                         self._render_studio(ctx)
                 return
@@ -1522,9 +1524,10 @@ class GessoInputHandlersMixin:
                 if phrase is None or not isinstance(loc, list) or len(loc) < 1:
                     return
                 lx_r = float(loc[0])
+                min_b = self._pr_min_beat()
                 total_b = self._pr_total_beats()
-                raw_b = max(0.0, min(total_b, self.pr_left_beat + lx_r / max(12.0, self.pr_px_per_beat)))
-                beat_i = min(max(0.0, math.floor(raw_b)), max(0.0, total_b - 1.0))
+                raw_b = max(min_b, min(total_b, self.pr_left_beat + lx_r / max(12.0, self.pr_px_per_beat)))
+                beat_i = min(max(min_b, math.floor(raw_b)), max(min_b, total_b - 1.0))
                 rg = normalize_rhythm_grid(phrase.metadata.get("rhythm_grid"))
 
                 # Right-click a beat on the Grid Ruler cycles `÷3 -> ÷5 -> Sw66 -> Clear` in 1 click!

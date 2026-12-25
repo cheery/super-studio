@@ -479,14 +479,18 @@ class GessoTrackMixerMixin:
                             "applied_dl": 0,
                         }
                     else:
-                        self._tr_drag = {
-                            "kind": "clip",
-                            "clip_id": cid,
-                            "orig_beat": sb,
-                            "start_beat": beat,
-                            "last_beat": sb,
-                            "last_lane": lane_id,
-                        }
+                        trim_drag = self._try_start_track_clip_trim_drag(tr, cl, lx, beat, lead_b, core_b, tail_b)
+                        if trim_drag is not None:
+                            self._tr_drag = trim_drag
+                        else:
+                            self._tr_drag = {
+                                "kind": "clip",
+                                "clip_id": cid,
+                                "orig_beat": sb,
+                                "start_beat": beat,
+                                "last_beat": sb,
+                                "last_lane": lane_id,
+                            }
                 return
 
         # Hit-test automation blocks on this lane (supports dragging across beats AND across lanes — `WRK-033`!)
@@ -566,6 +570,8 @@ class GessoTrackMixerMixin:
                 )
             return
         beat = max(0.0, self.tr_left_beat + (lx - TR_LANE_W) / max(10.0, self.tr_px_per_beat))
+        if self._handle_track_clip_trim_drag_move(ctx, tr, beat):
+            return
         if kind == "move_group":
             raw_db = round((beat - float(self._tr_drag["start_beat"])) * 2.0) / 2.0
             raw_dl = lane_idx - int(self._tr_drag["start_lane_idx"])
@@ -1101,6 +1107,13 @@ class GessoTrackMixerMixin:
                 sha = str(g.get(src_id).payload.get("audio_sha256", ""))
                 peaks = self._get_clip_peaks(sha)
                 if peaks:
+                    src_dur_w = float(Decimal(str(g.get(src_id).payload.get("duration_sec", "0"))))
+                    ts_w = float(cl.get("trim_start_sec", 0.0) or 0.0)
+                    te_w = float(cl["trim_end_sec"]) if cl.get("trim_end_sec") is not None else src_dur_w
+                    if src_dur_w > 0.01 and (ts_w > 1e-4 or te_w < src_dur_w - 1e-4):
+                        p_i0 = max(0, min(len(peaks) - 1, int(round((ts_w / src_dur_w) * len(peaks)))))
+                        p_i1 = max(p_i0 + 1, min(len(peaks), int(round((te_w / src_dur_w) * len(peaks)))))
+                        peaks = peaks[p_i0:p_i1]
                     n_bars = min(len(peaks), max(8, int((full_w - 8.0) // 6.0)))
                     bar_step = (full_w - 8.0) / max(1, n_bars)
                     bar_w = max(1.5, bar_step - 1.5)
@@ -1124,6 +1137,7 @@ class GessoTrackMixerMixin:
                             fill=wf_col if in_core else wf_tail_col,
                         )
 
+            self._draw_clip_trim_and_fades(sc, C, cl, cx_lead, cx_core, cx_core_end, cx_tail_end, ly, ch0, is_sel)
             # 4) Crisp vertical boundary markers for Lead-In downbeat & Tail start!
             if cw_lead >= 2.0 and grid_x <= cx_core <= grid_right:
                 sc.rounded_rect(cx_core - 1.0, ly + 6.0, 2.0, ch0 + 4.0, fill=C.from_hex(0x2DD4BF))

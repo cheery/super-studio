@@ -407,21 +407,115 @@ class CmdVariationsMixin:
             else:
                 split_beat = round((sb + core_b * 0.5) * 2.0) / 2.0
 
+            xf_s = float(kw["crossfade"]) if kw.get("crossfade") is not None else 0.010
+            if xf_s < 0.0 or xf_s > 0.5:
+                raise ValueError(f"`crossfade` must be in [0.0, 0.5] s, got {xf_s}")
             new_tp, left_cid, right_cid = split_track_clip_payload(
                 tp,
                 cid,
                 split_beat=split_beat,
                 bpm=bpm,
                 source_duration_sec=src_dur_s,
+                crossfade_sec=xf_s,
             )
             res = c.update_node(tid, {"payload": new_tp})
-            canon = format_command("track.split_clip", tid, cid, beat=split_beat)
+            canon = format_command(
+                "track.split_clip", tid, cid, beat=split_beat, crossfade=xf_s if abs(xf_s - 0.010) > 1e-6 else None
+            )
             return (
                 f"Split `{cid}` @ beat {split_beat:g} -> `{left_cid}` + `{right_cid}`",
                 {"left_clip_id": left_cid, "right_clip_id": right_cid, "split_beat": split_beat, **res},
                 True,
                 canon,
             )
+
+        if v == "track.trim_clip":
+            if len(args) < 2:
+                raise ValueError(
+                    "Usage: track.trim_clip <track_id> <clip_id> [trim_start=<sec>] [trim_end=<sec|none>] [fade_in=<sec|none>] [fade_out=<sec|none>] [beat=<f>] [reset=true]"
+                )
+            tid = self._resolve_node_ref(args[0])
+            cid = str(args[1]).strip()
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ImmutableNodeError(f"Derived track `{tid}` is immutable; Thaw a copy before trimming clips")
+            tp = tr.payload_copy()
+            clips = [dict(x) for x in (tp.get("clips") or [])]
+            c_idx = next((i for i, x in enumerate(clips) if str(x.get("clip_id")) == cid), -1)
+            if c_idx < 0:
+                raise LookupError(f"Clip `{cid}` not found on track `{tid}`")
+            cl = clips[c_idx]
+            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+            src_dur_s: float | None = None
+            if src_id in g and g.get(src_id).kind == "realization":
+                src_dur_s = float(Decimal(str(g.get(src_id).payload.get("duration_sec", "0"))))
+                if src_dur_s <= 0.0:
+                    src_dur_s = None
+
+            canon_kw: dict[str, Any] = {}
+            if _as_bool(kw.get("reset"), False):
+                cl["trim_start_sec"] = "0"
+                cl.pop("trim_end_sec", None)
+                cl.pop("fade_in_sec", None)
+                cl.pop("fade_out_sec", None)
+                canon_kw["reset"] = True
+            else:
+                if "beat" in kw and str(kw["beat"]).strip():
+                    nb_val = round(float(kw["beat"]), 4)
+                    if nb_val < 0.0:
+                        raise ValueError(f"`beat` must be >= 0, got {nb_val}")
+                    cl["start_beat"] = nb_val
+                    canon_kw["beat"] = nb_val
+                if "trim_start" in kw or "trim_start_sec" in kw:
+                    ts_val = round(float(kw.get("trim_start", kw.get("trim_start_sec", "0"))), 4)
+                    if ts_val < 0.0:
+                        raise ValueError(f"`trim_start` must be >= 0, got {ts_val}")
+                    cl["trim_start_sec"] = ts_val
+                    canon_kw["trim_start"] = ts_val
+                if "trim_end" in kw or "trim_end_sec" in kw:
+                    raw_te = str(kw.get("trim_end", kw.get("trim_end_sec", ""))).strip().lower()
+                    if raw_te in ("none", "clear", "full", ""):
+                        cl.pop("trim_end_sec", None)
+                        canon_kw["trim_end"] = "none"
+                    else:
+                        te_val = round(float(raw_te), 4)
+                        if src_dur_s is not None and te_val > src_dur_s + 0.02:
+                            raise ValueError(
+                                f"`trim_end` ({te_val:.3f}s) exceeds clip source duration ({src_dur_s:.3f}s)"
+                            )
+                        cl["trim_end_sec"] = te_val
+                        canon_kw["trim_end"] = te_val
+                eff_ts = float(Decimal(str(cl.get("trim_start_sec", "0"))))
+                if cl.get("trim_end_sec") is not None:
+                    eff_te = float(Decimal(str(cl["trim_end_sec"])))
+                    if eff_te <= eff_ts + 0.02:
+                        raise ValueError(
+                            f"`trim_end` ({eff_te:.3f}s) must be at least 20 ms after `trim_start` ({eff_ts:.3f}s)"
+                        )
+                elif src_dur_s is not None and eff_ts >= src_dur_s - 0.02:
+                    raise ValueError(
+                        f"`trim_start` ({eff_ts:.3f}s) leaves < 20 ms before source end ({src_dur_s:.3f}s)"
+                    )
+                for fk, k_short in (("fade_in_sec", "fade_in"), ("fade_out_sec", "fade_out")):
+                    if k_short in kw or fk in kw:
+                        raw_f = str(kw.get(k_short, kw.get(fk, ""))).strip().lower()
+                        if raw_f in ("none", "auto", "clear", ""):
+                            cl.pop(fk, None)
+                            canon_kw[k_short] = "none"
+                        else:
+                            fv = round(float(raw_f), 4)
+                            if fv < 0.0:
+                                raise ValueError(f"`{k_short}` must be >= 0, got {fv}")
+                            cl[fk] = fv
+                            canon_kw[k_short] = fv
+
+            clips[c_idx] = cl
+            tp["clips"] = clips
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.trim_clip", tid, cid, **canon_kw)
+            return f"Updated trim/fades on `{cid}`", {"clip": cl, **res}, True, canon
 
         if v == "track.quick_var_clip":
             if len(args) < 2 or "mode" not in kw:

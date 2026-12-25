@@ -1005,3 +1005,67 @@ def apply_note_shells_to_audio(
     if has_trem:
         out = (out.astype(np.float64) * trem_env[:, None]).astype(np.float32)
     return out
+
+
+def extract_trimmed_faded_clip_segment(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    trim_start_sec: float = 0.0,
+    trim_end_sec: float | None = None,
+    fade_in_sec: float | None = None,
+    fade_out_sec: float | None = None,
+    gain_db: float = 0.0,
+    clip_tail_sec: float = 0.0,
+) -> tuple[np.ndarray, float, float]:
+    """Single-source-of-truth non-destructive clip trim, gain & half-cosine fade DSP (`SPEC-066`, Trap `T03`).
+
+    Shared identically across live Track playback (`ui/gesso/audio.py`) and offline bounce
+    (`engine/runner_mix.py::_sum_clip_events` & `render_track`). Returns `(stereo_f32, fade_in_s, fade_out_s)`.
+    """
+    arr = ensure_stereo_f32(audio)
+    n_tot = int(arr.shape[0])
+    sr = max(8000, int(sample_rate))
+    ts = max(0.0, float(trim_start_sec or 0.0))
+    trim_start = max(0, min(n_tot, int(round(ts * sr))))
+    trim_end = (
+        max(trim_start, min(n_tot, int(round(float(trim_end_sec) * sr))))
+        if trim_end_sec is not None
+        else n_tot
+    )
+    if trim_end <= trim_start:
+        return np.zeros((0, 2), dtype=np.float32), 0.0, 0.0
+
+    seg = arr[trim_start:trim_end].astype(np.float64, copy=True)
+    gdb = float(gain_db or 0.0)
+    if abs(gdb) > 1e-6:
+        seg *= 10.0 ** (gdb / 20.0)
+
+    if fade_in_sec is not None:
+        fi_s = max(0.0, float(fade_in_sec))
+    else:
+        fi_s = 0.010
+
+    if fade_out_sec is not None:
+        fo_s = max(0.0, float(fade_out_sec))
+    elif float(clip_tail_sec) > 0.05 and trim_end_sec is None:
+        fo_s = min(0.25, float(clip_tail_sec) * 0.45)
+    elif trim_end_sec is not None:
+        fo_s = 0.020
+    else:
+        fo_s = 0.015
+
+    n_seg = int(seg.shape[0])
+    fi_n = int(round(fi_s * sr))
+    fo_n = int(round(fo_s * sr))
+    if fi_n + fo_n > n_seg and (fi_n + fo_n) > 0:
+        scale = float(n_seg) / float(fi_n + fo_n)
+        fi_n = int(fi_n * scale)
+        fo_n = int(fo_n * scale)
+    if fi_n > 1:
+        t_in = np.linspace(0.0, np.pi, fi_n, dtype=np.float64)
+        seg[:fi_n] *= (0.5 * (1.0 - np.cos(t_in)))[:, None]
+    if fo_n > 1:
+        t_out = np.linspace(0.0, np.pi, fo_n, dtype=np.float64)
+        seg[-fo_n:] *= (0.5 * (1.0 + np.cos(t_out)))[:, None]
+    return np.ascontiguousarray(seg, dtype=np.float32), fi_s, fo_s

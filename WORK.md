@@ -24,10 +24,6 @@
 - **Because:** Super Studio already has a Step Sequencer and sample-accurate per-block WASM `knob_curves` (`WRK-062`), yet step patterns remain static across loops — missing per-step parameter locks (e.g. Acid 303 cutoff or Choir vowel spikes on single steps), probabilistic ghost hits, and independent polymetric lane lengths (`5/16` over `4/4`).
 - **Postcondition:** Optional backward-compatible step `p_locks`, `prob`, and lane loop-length metadata (`core/kinds.py`, omitted when default for zero `v1` hash drift), deterministic seeded evaluation into WASM synth knob curves & MIDI notes, and tactile Step Sequencer UI controls verified by unit tests & ear-check.
 
-### WRK-073: [Local] Non-Destructive Audio Clip Trim, Split & Micro-Crossfades on Track Timeline
-- **Because:** Now that live mic recordings (`WRK-054`) and rendered takes sit directly on Track lanes, musicians cannot trim leading breaths/silence, slice an audio clip cleanly at a beat marker, or apply non-destructive clip fade-in/out ramps without re-recording or editing external WAV files.
-- **Postcondition:** Optional `trim_start_sec`, `trim_end_sec`, `fade_in_sec`, and `fade_out_sec` fields on `track.clips[]` (omitted when `0` for zero `v1` hash drift) honored identically across live playback (`audio.py`) and offline bounce (`runner_mix.py`, Trap `T03`), with Track Timeline edge-drag trimming, `S` split on audio clips, and automated parity tests.
-
 ### WRK-074: [Local] Microtonal Tuning Support (`.scl` Scala Files & Just Intonation for WASM Synths)
 - **Because:** Piano Roll, MIDI audition, and all 25 Gestate WASM synths currently assume fixed 12-TET (`440 * 2^((p-69)/12)`), preventing composers from exploring pure *Just Intonation*, Bohlen-Pierce, or historical/experimental `.scl` Scala tunings on ambient and physical-modeling instruments.
 - **Postcondition:** Pure-stdlib Scala `.scl` parser + frequency table mapper (`core/tuning.py`, `G06` clean) wired optionally to project/voice tuning (`12-TET` default omitted for zero `v1` hash drift), honored by live MIDI audition and offline WASM synth renders with portable bundle inclusion and frequency-accuracy tests.
@@ -43,7 +39,12 @@
 
 ## Done
 
-> Showing the 16 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-055`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+> Showing the 17 most recent completed cards; earlier completed cards (`WRK-001` – `WRK-055`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-073: [Local] Non-Destructive Audio Clip Trim, Split & Micro-Crossfades on Track Timeline (`SPEC-066`)
+- **Because:** Now that live mic recordings (`WRK-054`) and rendered takes sit directly on Track lanes, musicians cannot trim leading breaths/silence, slice an audio clip cleanly at a beat marker, or apply non-destructive clip fade-in/out ramps without re-recording or editing external WAV files.
+- **Spec:** `specs/066-audio-clip-trim-split-and-crossfades.md`
+- **Postcondition:** Unified live Track playback (`ui/gesso/audio.py`) and both offline bounce paths (`engine/runner_mix.py::_sum_clip_events` & `bounce_track`) onto single-source-of-truth `engine/mixer_dsp.py::extract_trimmed_faded_clip_segment()` (`Trap T03` bit-exact `< 1e-4` parity + full trim/fade cache invalidation in `_live_fx_cache`); added smooth default `10 ms` micro-crossfades (`crossfade_sec`) to `core/arrange.py::split_track_clip_payload()` & `track.split_clip`, plus fail-closed 1-step-Undo `track.trim_clip` (`trim_start`, `trim_end`, `fade_in`, `fade_out`, `beat`, `reset=true`) in `ui/cmd/variations.py`; and added Track Timeline left/right edge-drag trimming, cropped waveform rendering, visual fade-in/out ramp polylines, edge handles, and `In:`/`Out:`/`↺ Trim` controls in `ui/gesso/{variations,track_mixer}.py`; verified by `tests/test_wrk073_audio_clip_trim_split_and_fades.py` + variation/compat/track suites (`15 passed in 4.13s`), ear-checked `/tmp/wrk073_trim_split_earcheck.wav`, visually inspected `/tmp/wrk073_track_trim_fades.png`, and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
 
 ### WRK-075: [Local] Scriptable `CommandBus` Batch Runner & Bulk Song-Authoring Ergonomics (`.ss` CLI + `phrase.set_notes`) (`SPEC-065`)
 - **Because:** Composing or editing full songs programmatically (for both power users and LLMs) currently bypasses `CommandBus` with raw `StudioApp` Python scripts because `CommandBus` lacks a CLI `.ss` batch runner and bulk phrase/note replacement verbs (`phrase.set_notes`, atomic multi-command transactions with single-step Undo).

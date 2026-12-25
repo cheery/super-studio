@@ -925,8 +925,9 @@ class GessoPhraseScoreMixin:
             bar_idx += 1
 
         # Custom span pills (`÷3`, `÷5`, `3:2`, `Sw66`, `3+3+2`) + draggable swing divider handle on ruler
+        pr_min_b = -self._phrase_lead_beats(phrase)
         if rg is not None:
-            for sp_b in list_ruler_badges(rg, total_beats):
+            for sp_b in list_ruler_badges(rg, total_beats, min_beat=pr_min_b):
                 rx0 = grid_x + (sp_b.start - self.pr_left_beat) * self.pr_px_per_beat
                 rx1 = grid_x + (sp_b.end - self.pr_left_beat) * self.pr_px_per_beat
                 if rx1 < grid_x or rx0 > px + pw:
@@ -936,7 +937,7 @@ class GessoPhraseScoreMixin:
                 if cx1 - cx0 >= 12.0:
                     sc.rounded_rect(
                         cx0 + 1.0, ruler_y + 2.0, cx1 - cx0 - 2.0, PR_RULER_H - 4.0, corner_radius=3.0,
-                        fill=C(245, 158, 11, 75), border_width=1.0, border_color=C.from_hex(0xF59E0B),
+                        fill=C(108, 48, 12, 232), border_width=1.0, border_color=C.from_hex(0xF59E0B),
                     )
                     lbl_s = f"÷{sp_b.label}" if sp_b.label.isdigit() else sp_b.label
                     sc.text(
@@ -1114,9 +1115,9 @@ class GessoPhraseScoreMixin:
                                 border_width=0.8 if is_exact else 0.0,
                                 border_color=exact_bdr if is_exact else C(0, 0, 0, 0),
                             )
-        # Hierarchical vertical grid lines from `core/rhythm_grid.py` (`SPEC-041`)
+        # Hierarchical vertical grid lines from `core/rhythm_grid.py` (`SPEC-041` + `BUG-074` Front/Back Tails)
         if has_custom_grid and rg is not None:
-            for gl in resolve_grid_lines(rg, total_beats, beats_per_bar=bpb):
+            for gl in resolve_grid_lines(rg, total_beats, beats_per_bar=bpb, min_beat=pr_min_b):
                 bx = grid_x + (gl.beat - self.pr_left_beat) * self.pr_px_per_beat
                 if bx < grid_x - 2.0 or bx > px + pw + 1.0:
                     continue

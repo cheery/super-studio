@@ -48,6 +48,21 @@ class GessoVariationsMixin:
         def _on_tr_split(ctx: Any) -> None:
             self._track_split_selected(ctx)
 
+        @nb.on_click("btn_tr_fade_in")
+        def _on_tr_fade_in(ctx: Any) -> None:
+            self._cycle_selected_clip_fade(ctx, edge="in")
+
+        @nb.on_click("btn_tr_fade_out")
+        def _on_tr_fade_out(ctx: Any) -> None:
+            self._cycle_selected_clip_fade(ctx, edge="out")
+
+        @nb.on_click("btn_tr_reset_trim")
+        def _on_tr_reset_trim(ctx: Any) -> None:
+            tr = self._active_track()
+            cid = self._tr_selected_clip_id
+            if tr is not None and tr.is_editable and cid:
+                self.run_command(format_command("track.trim_clip", tr.id, cid, reset=True), ctx=ctx)
+
         @nb.on_click("btn_pr_continue")
         def _on_pr_continue(ctx: Any) -> None:
             phr = self._active_phrase()
@@ -311,11 +326,175 @@ class GessoVariationsMixin:
             btns.append(("btn_tr_fork_var", "✦ Fork", 0x10B981, 56.0))
             btns.append(("btn_tr_cont", "→ Cont", 0x0EA5E9, 56.0))
         btns.append(("btn_tr_split", "✂ Split", 0xD97706, 56.0))
+        if src_n is not None and src_n.kind == "realization":
+            fi = float(cl["fade_in_sec"]) if cl.get("fade_in_sec") is not None else 0.0
+            fo = float(cl["fade_out_sec"]) if cl.get("fade_out_sec") is not None else 0.0
+            fi_lbl = f"In:{fi:.2g}s" if cl.get("fade_in_sec") is not None else "Fade In"
+            fo_lbl = f"Out:{fo:.2g}s" if cl.get("fade_out_sec") is not None else "Fade Out"
+            btns.append(("btn_tr_fade_in", fi_lbl, 0x0284C7 if fi > 0.015 else 0x334155, 62.0))
+            btns.append(("btn_tr_fade_out", fo_lbl, 0x0284C7 if fo > 0.015 else 0x334155, 66.0))
+            is_trimmed = (
+                float(cl.get("trim_start_sec", 0.0) or 0.0) > 1e-4
+                or cl.get("trim_end_sec") is not None
+                or cl.get("fade_in_sec") is not None
+                or cl.get("fade_out_sec") is not None
+            )
+            if is_trimmed:
+                btns.append(("btn_tr_reset_trim", "↺ Trim", 0x475569, 54.0))
         for wid, lbl, acc, bw_b in btns:
             if lx_b + bw_b < right_limit:
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=(lx_b, bar_y + 3.0, bw_b, 26.0))
                 lx_b += bw_b + 4.0
         return lx_b
+
+    def _cycle_selected_clip_fade(self, ctx: Any, *, edge: str) -> None:
+        """Cycle clip fade-in/out ramp duration cleanly (`auto -> 0.05 -> 0.25 -> 0.5 -> 1.0 -> 0 -> auto`)."""
+        tr = self._active_track()
+        cid = self._tr_selected_clip_id
+        if tr is None or not tr.is_editable or not cid:
+            return
+        cl = next((c for c in (tr.payload.get("clips") or ()) if str(c.get("clip_id")) == cid), None)
+        if cl is None:
+            return
+        fk = "fade_in_sec" if edge == "in" else "fade_out_sec"
+        kw_name = "fade_in" if edge == "in" else "fade_out"
+        cur_raw = cl.get(fk)
+        steps: tuple[float | str, ...] = (0.05, 0.25, 0.5, 1.0, 0.0, "none")
+        if cur_raw is None:
+            nxt: float | str = steps[0]
+        else:
+            cur_v = float(cur_raw)
+            if cur_v <= 1e-4:
+                nxt = "none"
+            else:
+                nxt = next((s for s in steps[:-2] if isinstance(s, float) and s > cur_v + 1e-3), 0.0)
+        self.run_command(format_command("track.trim_clip", tr.id, cid, **{kw_name: nxt}), ctx=ctx)
+
+    def _try_start_track_clip_trim_drag(
+        self,
+        tr: Node,
+        cl: Mapping[str, Any],
+        lx: float,
+        beat: float,
+        lead_b: float,
+        core_b: float,
+        tail_b: float,
+    ) -> dict[str, Any] | None:
+        """Start non-destructive left/right edge trim drag when pointer lands within 8 px of an audio clip edge."""
+        g = self.controller.graph
+        src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+        if src_id not in g or g.get(src_id).kind != "realization":
+            return None
+        rn = g.get(src_id)
+        src_dur_s = float(Decimal(str(rn.payload.get("duration_sec", "0"))))
+        if src_dur_s <= 0.05:
+            return None
+        sb = float(cl.get("start_beat", 0.0))
+        px_b = max(10.0, self.tr_px_per_beat)
+        x_left = TR_LANE_W + ((sb - lead_b) - self.tr_left_beat) * px_b
+        x_right = TR_LANE_W + ((sb + core_b + tail_b) - self.tr_left_beat) * px_b
+        if (x_right - x_left) < 22.0:
+            return None
+        orig_ts = float(cl.get("trim_start_sec", 0.0) or 0.0)
+        orig_te = float(cl["trim_end_sec"]) if cl.get("trim_end_sec") is not None else src_dur_s
+        if abs(lx - x_left) <= 8.0:
+            return {
+                "kind": "trim_left",
+                "clip_id": str(cl.get("clip_id")),
+                "orig_beat": sb,
+                "start_beat": beat,
+                "orig_ts": orig_ts,
+                "orig_te": orig_te,
+                "src_dur_s": src_dur_s,
+                "last_ts": orig_ts,
+            }
+        if abs(lx - x_right) <= 8.0:
+            return {
+                "kind": "trim_right",
+                "clip_id": str(cl.get("clip_id")),
+                "orig_beat": sb,
+                "start_beat": beat,
+                "orig_ts": orig_ts,
+                "orig_te": orig_te,
+                "src_dur_s": src_dur_s,
+                "last_te": orig_te,
+            }
+        return None
+
+    def _handle_track_clip_trim_drag_move(self, ctx: Any, tr: Node, beat: float) -> bool:
+        """Apply live edge-drag trimming on the Track Timeline (`SPEC-066`)."""
+        kind = str(self._tr_drag.get("kind") or "")
+        if kind not in ("trim_left", "trim_right"):
+            return False
+        bpm = max(30.0, float(self._get_bpm()))
+        spb = 60.0 / bpm
+        delta_b = round((beat - float(self._tr_drag["start_beat"])) * 4.0) / 4.0
+        cid = str(self._tr_drag["clip_id"])
+        orig_ts = float(self._tr_drag["orig_ts"])
+        orig_te = float(self._tr_drag["orig_te"])
+        src_dur = float(self._tr_drag["src_dur_s"])
+
+        if kind == "trim_left":
+            new_ts = max(0.0, min(orig_te - 0.05, round(orig_ts + delta_b * spb, 4)))
+            eff_db = (new_ts - orig_ts) / spb
+            new_beat = max(0.0, round(float(self._tr_drag["orig_beat"]) + eff_db, 4))
+            if abs(new_ts - float(self._tr_drag["last_ts"])) > 1e-4:
+                res = self.run_command(
+                    format_command("track.trim_clip", tr.id, cid, trim_start=new_ts, beat=new_beat),
+                    ctx=ctx,
+                    toast=False,
+                )
+                if res.ok:
+                    self._tr_drag["last_ts"] = new_ts
+            return True
+
+        new_te = max(orig_ts + 0.05, min(src_dur, round(orig_te + delta_b * spb, 4)))
+        if abs(new_te - float(self._tr_drag["last_te"])) > 1e-4:
+            te_arg: float | str = "none" if abs(new_te - src_dur) < 0.015 else new_te
+            res = self.run_command(
+                format_command("track.trim_clip", tr.id, cid, trim_end=te_arg),
+                ctx=ctx,
+                toast=False,
+            )
+            if res.ok:
+                self._tr_drag["last_te"] = new_te
+        return True
+
+    def _draw_clip_trim_and_fades(
+        self,
+        sc: Any,
+        C: Any,
+        cl: Mapping[str, Any],
+        cx_lead: float,
+        cx_core: float,
+        cx_core_end: float,
+        cx_tail_end: float,
+        ly: float,
+        ch0: float,
+        is_sel: bool,
+    ) -> None:
+        """Render visual half-cosine fade-in/out ramps & crisp edge-trim handles on Track audio clips (`SPEC-066`)."""
+        px_per_sec = max(10.0, self.tr_px_per_beat) * (max(30.0, float(self._get_bpm())) / 60.0)
+        x0 = min(cx_lead, cx_core)
+        x1 = max(cx_core_end, cx_tail_end)
+        span_w = max(1.0, x1 - x0)
+        y_top = ly + 9.0
+        y_bot = ly + 8.0 + ch0 - 1.0
+
+        fi_raw = cl.get("fade_in_sec")
+        if fi_raw is not None and float(fi_raw) > 0.015:
+            fw = min(span_w * 0.48, float(fi_raw) * px_per_sec)
+            if fw >= 4.0:
+                sc.polyline([(x0 + 1.0, y_bot), (x0 + fw * 0.5, (y_top + y_bot) * 0.5), (x0 + fw, y_top)], stroke_width=1.8, color=C.from_hex(0x38BDF8))
+        fo_raw = cl.get("fade_out_sec")
+        if fo_raw is not None and float(fo_raw) > 0.015:
+            fw = min(span_w * 0.48, float(fo_raw) * px_per_sec)
+            if fw >= 4.0:
+                sc.polyline([(x1 - fw, y_top), (x1 - fw * 0.5, (y_top + y_bot) * 0.5), (x1 - 1.0, y_bot)], stroke_width=1.8, color=C.from_hex(0xFBBF24))
+
+        if is_sel and span_w >= 26.0:
+            sc.rounded_rect(x0 + 1.0, ly + 12.0, 3.0, max(12.0, ch0 - 8.0), corner_radius=1.5, fill=C.from_hex(0x38BDF8))
+            sc.rounded_rect(x1 - 4.0, ly + 12.0, 3.0, max(12.0, ch0 - 8.0), corner_radius=1.5, fill=C.from_hex(0x38BDF8))
 
     def _draw_prev_phrase_ghost_notes(
         self,

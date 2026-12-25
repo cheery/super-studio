@@ -40,7 +40,7 @@ from core import (
 )
 
 from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
-from .mixer_dsp import apply_gain_and_pan, collect_fx_knob_curves, evaluate_automation_samples, process_fx_chain
+from .mixer_dsp import apply_gain_and_pan, collect_fx_knob_curves, evaluate_automation_samples, extract_trimmed_faded_clip_segment, process_fx_chain
 from .protocol import AudioEngine, GuideSynthEngine, RenderRequest
 from .store import AudioBlobStore
 from .voice_designer import VoiceDesignSpec, synthesize_voice_sample
@@ -121,6 +121,7 @@ __all__ = [
     "detect_key",
     "evaluate_arrange_block",
     "evaluate_automation_samples",
+    "extract_trimmed_faded_clip_segment",
     "generate_chord_phrase",
     "generate_euclidean_phrase",
     "harmonize_phrase",
