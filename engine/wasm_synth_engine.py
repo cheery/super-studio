@@ -376,7 +376,10 @@ class WasmSynthEngine:
             expected_sha256=want_sha,
         )
         guide_notes, core_dur = phrase_notes_to_guide_notes(
-            request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
+            request.phrase_notes,
+            bpm=request.bpm,
+            length_bars=request.length_bars,
+            beats_per_bar=request.beats_per_bar,
         )
         sec_per_beat_req = 60.0 / max(1.0, float(request.bpm))
         tm = p.get("tempo_map")

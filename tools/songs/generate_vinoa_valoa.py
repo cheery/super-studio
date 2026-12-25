@@ -610,8 +610,10 @@ def build_project(project_dir: Path, *, render: bool = False, bounce: bool = Fal
         record_recent_project(project_dir)
 
         if render and bounce:
-            print("Bouncing full master mix with Tape Memory 5s + Shimmer Abyss...", flush=True)
-            bounced_exec = runner.bounce_track(g, track_id=track.id, name="Vinoa Valoa (Master)", label="Vinoa Valoa (Master)")
+            print("Rendering full mixed master with Tape Chorus + Tape Memory 5s + Shimmer Abyss...", flush=True)
+            bounced_exec = runner.render_track_against_mixer(
+                g, track.id, board.id, name="Vinoa Valoa (Master)", label="Vinoa Valoa (Master)"
+            )
             bounced = bounced_exec.node
             g.save_json(project_dir / "studio.json")
             sha = str(bounced.payload["audio_sha256"])
