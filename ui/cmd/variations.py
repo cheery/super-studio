@@ -474,6 +474,7 @@ class CmdVariationsMixin:
                 cl.pop("trim_end_sec", None)
                 cl.pop("fade_in_sec", None)
                 cl.pop("fade_out_sec", None)
+                cl.pop("offset_beats", None)
                 canon_kw["reset"] = True
             else:
                 if "beat" in kw and str(kw["beat"]).strip():
@@ -482,6 +483,31 @@ class CmdVariationsMixin:
                         raise ValueError(f"`beat` must be >= 0, got {nb_val}")
                     cl["start_beat"] = nb_val
                     canon_kw["beat"] = nb_val
+                if "offset" in kw or "offset_beats" in kw or "nudge_offset" in kw:
+                    if "nudge_offset" in kw and str(kw["nudge_offset"]).strip():
+                        cur_ob = float(Decimal(str(cl.get("offset_beats", "0") or "0")))
+                        ob_val = max(-4.0, min(4.0, round(cur_ob + float(kw["nudge_offset"]), 4)))
+                        if abs(ob_val) < 1e-4:
+                            cl.pop("offset_beats", None)
+                            canon_kw["offset"] = "none"
+                        else:
+                            cl["offset_beats"] = ob_val
+                            canon_kw["offset"] = ob_val
+                    else:
+                        raw_ob = str(kw.get("offset", kw.get("offset_beats", ""))).strip().lower()
+                        if raw_ob in ("none", "clear", "0", "0.0", ""):
+                            cl.pop("offset_beats", None)
+                            canon_kw["offset"] = "none"
+                        else:
+                            ob_val = round(float(raw_ob), 4)
+                            if ob_val < -4.0 or ob_val > 4.0:
+                                raise ValueError(f"`offset` must be in [-4, 4] beats, got {ob_val}")
+                            if abs(ob_val) < 1e-4:
+                                cl.pop("offset_beats", None)
+                                canon_kw["offset"] = "none"
+                            else:
+                                cl["offset_beats"] = ob_val
+                                canon_kw["offset"] = ob_val
                 if "trim_start" in kw or "trim_start_sec" in kw:
                     ts_val = round(float(kw.get("trim_start", kw.get("trim_start_sec", "0"))), 4)
                     if ts_val < 0.0:

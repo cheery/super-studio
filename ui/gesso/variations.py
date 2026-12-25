@@ -298,6 +298,11 @@ class GessoVariationsMixin:
             out.append((f"✂ Split Here (@ {sb_cut:g}b)", format_command("track.split_clip", focal.id, cid, beat=sb_cut), 0x38BDF8))
         else:
             out.append(("✂ Split Clip Midpoint (S)", format_command("track.split_clip", focal.id, cid), 0x38BDF8))
+        ob_cur = float(cl.get("offset_beats", 0.0) or 0.0)
+        out.append(("« Micro-Shift −¼b (−1/16)", format_command("track.trim_clip", focal.id, cid, nudge_offset=-0.25), 0x06B6D4))
+        out.append(("» Micro-Shift +¼b (+1/16)", format_command("track.trim_clip", focal.id, cid, nudge_offset=0.25), 0x06B6D4))
+        if abs(ob_cur) > 1e-4:
+            out.append((f"↺ Reset Micro-Shift ({ob_cur:+g}b)", format_command("track.trim_clip", focal.id, cid, offset="none"), 0x475569))
         return out
 
     def _draw_clip_repeat_badge(
@@ -341,6 +346,11 @@ class GessoVariationsMixin:
             btns.append(("btn_tr_fork_var", "✦ Fork", 0x10B981, 56.0))
             btns.append(("btn_tr_cont", "→ Cont", 0x0EA5E9, 56.0))
         btns.append(("btn_tr_split", "✂ Split", 0xD97706, 56.0))
+        ob_v = float(cl.get("offset_beats", 0.0) or 0.0)
+        ob_lbl = f"{ob_v:+g}b" if abs(ob_v) > 1e-4 else "±0b"
+        btns.append(("btn_tr_offset_dec", "«¼", 0x0891B2 if abs(ob_v) > 1e-4 else 0x334155, 28.0))
+        btns.append(("btn_tr_offset_reset", ob_lbl, 0x0E7490 if abs(ob_v) > 1e-4 else 0x1E293B, 46.0 if abs(ob_v) > 1e-4 else 36.0))
+        btns.append(("btn_tr_offset_inc", "¼»", 0x0891B2 if abs(ob_v) > 1e-4 else 0x334155, 28.0))
         if src_n is not None and src_n.kind == "realization":
             fi = float(cl["fade_in_sec"]) if cl.get("fade_in_sec") is not None else 0.0
             fo = float(cl["fade_out_sec"]) if cl.get("fade_out_sec") is not None else 0.0
@@ -353,6 +363,7 @@ class GessoVariationsMixin:
                 or cl.get("trim_end_sec") is not None
                 or cl.get("fade_in_sec") is not None
                 or cl.get("fade_out_sec") is not None
+                or abs(ob_v) > 1e-4
             )
             if is_trimmed:
                 btns.append(("btn_tr_reset_trim", "↺ Trim", 0x475569, 54.0))
@@ -510,6 +521,17 @@ class GessoVariationsMixin:
         if is_sel and span_w >= 26.0:
             sc.rounded_rect(x0 + 1.0, ly + 12.0, 3.0, max(12.0, ch0 - 8.0), corner_radius=1.5, fill=C.from_hex(0x38BDF8))
             sc.rounded_rect(x1 - 4.0, ly + 12.0, 3.0, max(12.0, ch0 - 8.0), corner_radius=1.5, fill=C.from_hex(0x38BDF8))
+        ob_draw = float(cl.get("offset_beats", 0.0) or 0.0)
+        if abs(ob_draw) > 1e-4 and (cx_core_end - cx_core) >= 54.0:
+            ob_txt = f"«{abs(ob_draw):g}b" if ob_draw < 0.0 else f"+{ob_draw:g}b»"
+            ob_w = max(34.0, len(ob_txt) * 5.8 + 8.0)
+            ob_x = cx_core_end - ob_w - 5.0
+            ob_y = ly + ch0 - 10.0
+            sc.rounded_rect(
+                ob_x, ob_y, ob_w, 14.0, corner_radius=3.0,
+                fill=C(8, 145, 178, 225), border_width=0.8, border_color=C.from_hex(0x67E8F9),
+            )
+            sc.text(ob_x + 4.0, ob_y + 2.0, ob_txt, font_size=8.5, mono=True, bold=True, color=C.from_hex(0xECFEFF))
 
     def _draw_prev_phrase_ghost_notes(
         self,

@@ -143,7 +143,7 @@ class RunnerMixMixin:
                     continue
             src_id = str(clip.get("source_node_id") or clip.get("realization_id"))
             src = graph.get(src_id)
-            abs_beat = beat_offset + float(Decimal(clip["start_beat"]))
+            abs_beat = beat_offset + float(Decimal(clip["start_beat"])) + float(Decimal(str(clip.get("offset_beats", "0") or "0")))
             eff_gain = gain_offset_db + float(Decimal(clip.get("gain_db", "0")))
             clip_ch = channel_override or str(clip.get("channel") or "").strip()
 
@@ -892,9 +892,10 @@ class RunnerMixMixin:
                 continue
             seg = seg_f32.astype(np.float64, copy=False)
 
-            # Align clip's musical downbeat (at `clip_lead_in - trim_start_s`) to `start_beat * sec_per_beat`
+            # Align clip's musical downbeat (at `clip_lead_in - trim_start_s`) to `(start_beat + offset_beats) * sec_per_beat`
             eff_lead_in = max(0.0, clip_lead_in - trim_start_s)
-            downbeat_sec = float(Decimal(clip["start_beat"])) * sec_per_beat
+            eff_beat = float(Decimal(clip["start_beat"])) + float(Decimal(str(clip.get("offset_beats", "0") or "0")))
+            downbeat_sec = eff_beat * sec_per_beat
             audio_start_sec = downbeat_sec - eff_lead_in
             seg_dur_sec = float(len(seg)) / float(sample_rate)
             audio_end_sec = audio_start_sec + seg_dur_sec

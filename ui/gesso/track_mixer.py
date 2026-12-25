@@ -160,6 +160,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 "gain_db": float(cl.get("gain_db", 0.0)),
                 "trim_start_sec": float(cl.get("trim_start_sec", 0.0)),
                 **({"trim_end_sec": float(cl["trim_end_sec"])} if cl.get("trim_end_sec") is not None else {}),
+                **({"offset_beats": float(cl["offset_beats"])} if cl.get("offset_beats") is not None else {}),
                 "label": str(cl.get("label") or ""),
             }
             for cl in sel_clips

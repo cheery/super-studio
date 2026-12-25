@@ -668,6 +668,28 @@ class GessoAutomationToolsMixin:
             if ctx is not None:
                 ctx.toast("✂ Cut Tool ON — click any clip to slice at exact beat" if nxt else "↖ Select Tool ON")
 
+        def _nudge_selected_clip_offset(delta_b: float | None, ctx: Any) -> None:
+            tr = self._active_track()
+            cid = self._tr_selected_clip_id
+            if tr is None or not tr.is_editable or not cid:
+                return
+            if delta_b is None:
+                self.run_command(format_command("track.trim_clip", tr.id, cid, offset="none"), ctx=ctx)
+            else:
+                self.run_command(format_command("track.trim_clip", tr.id, cid, nudge_offset=delta_b), ctx=ctx)
+
+        @nb.on_click("btn_tr_offset_dec")
+        def _on_tr_offset_dec(ctx: Any) -> None:
+            _nudge_selected_clip_offset(-0.25, ctx)
+
+        @nb.on_click("btn_tr_offset_inc")
+        def _on_tr_offset_inc(ctx: Any) -> None:
+            _nudge_selected_clip_offset(0.25, ctx)
+
+        @nb.on_click("btn_tr_offset_reset")
+        def _on_tr_offset_reset(ctx: Any) -> None:
+            _nudge_selected_clip_offset(None, ctx)
+
     def _try_track_cut_clip_at(self, ctx: Any, tr: Node, cl: Mapping[str, Any], beat: float, *, fine: bool = False) -> bool:
         """When Track `✂ Cut` tool is active, left-clicking a clip slices it cleanly at the exact snapped beat (`BUG-085`)."""
         if not bool(getattr(self, "_tr_cut_mode", False)) or not tr.is_editable:

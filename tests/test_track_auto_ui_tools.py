@@ -205,3 +205,46 @@ def test_bug085_exact_beat_split_cut_tool_and_mid_song_cursor_insert(tmp_path: P
         # Latest clip starts at beat 48 and is 16 beats long -> ends at beat 64 = 32.0s @ 120 BPM!
         assert abs(app._track_duration_sec(tr) - 32.0) < 0.1
         assert app._format_track_duration(tr) == "0:32 (32s)"
+
+
+def test_spec074_track_clip_micro_offset_grid_locked_live_and_offline(tmp_path: Path) -> None:
+    """Verify SPEC-074: grid-locked `offset_beats` stays intact across moves/copy/paste, shifts `flatten_track`, and validates [-4, 4]."""
+    with GessoStudioApp(tmp_path / "proj_spec074", enable_audio=False) as app:
+        tr = app._active_track()
+        ph = app._active_phrase()
+        assert tr is not None and ph is not None
+        add_r = app.run_command(f"track.add_clip {tr.id} {ph.id} lane=lane_1 beat=16")
+        assert add_r.ok, add_r.error
+        cid = str(add_r.data["clip_id"])
+        app.run_command(f"view.focus {tr.id}")
+        app.notebook.handle_event({"type": "ready", "viewport": [1440, 840]})
+        app._tr_selected_clip_ids = {cid}
+
+        # 1. Clicking `«¼` (`btn_tr_offset_dec`) nudges offset_beats to -0.25 while keeping start_beat locked at 16!
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_offset_dec"})
+        tr = app._active_track()
+        cl = next(c for c in tr.payload["clips"] if c["clip_id"] == cid)
+        assert float(cl["start_beat"]) == 16.0
+        assert float(cl["offset_beats"]) == -0.25
+
+        # 2. Both live and offline pipelines read `flatten_track()`, which shifts audio start_beat to 15.75!
+        flat_clips, _ = app.controller.runner.flatten_track(app.controller.graph, tr.id)
+        assert len(flat_clips) == 1
+        assert abs(float(flat_clips[0]["start_beat"]) - 15.75) < 1e-6
+
+        # 3. Moving clip to bar boundary beat 24 keeps `offset_beats == -0.25` intact (never snaps back to 0)!
+        assert app.run_command(f"track.move_clip {tr.id} clip_id={cid} beat=24").ok
+        tr = app._active_track()
+        cl2 = next(c for c in tr.payload["clips"] if c["clip_id"] == cid)
+        assert float(cl2["start_beat"]) == 24.0
+        assert float(cl2["offset_beats"]) == -0.25
+
+        # 4. NEG-1: Out-of-range offset (> 4.0 beats) fails closed!
+        bad_r = app.run_command(f"track.trim_clip {tr.id} {cid} offset=5.0")
+        assert not bad_r.ok
+
+        # 5. Clicking `¼»` (`btn_tr_offset_inc`) brings -0.25 back to 0 and omits `offset_beats` (zero v1 hash drift!)
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_tr_offset_inc"})
+        tr = app._active_track()
+        cl3 = next(c for c in tr.payload["clips"] if c["clip_id"] == cid)
+        assert "offset_beats" not in cl3

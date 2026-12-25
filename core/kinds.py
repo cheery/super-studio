@@ -746,6 +746,13 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
                 if Decimal(fv) < 0:
                     raise PayloadValidationError(f"`track.clips[{idx}].{fk}` must be >= 0, got {fv}")
                 entry[fk] = fv
+        if clip.get("offset_beats") is not None:
+            ob = canonical_decimal_str(clip["offset_beats"])
+            ob_d = Decimal(ob)
+            if ob_d < Decimal("-4") or ob_d > Decimal("4"):
+                raise PayloadValidationError(f"`track.clips[{idx}].offset_beats` must be in [-4, 4], got {ob}")
+            if ob_d != 0:
+                entry["offset_beats"] = ob
         raw_vid = clip.get("voice_node_id")
         if raw_vid is not None and str(raw_vid).strip():
             entry["voice_node_id"] = _require_str("track", f"clips[{idx}].voice_node_id", raw_vid, allow_empty=False).strip()

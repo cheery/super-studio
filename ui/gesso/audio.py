@@ -1051,7 +1051,11 @@ class GessoAudioMixin:
                 continue
             eff_lead = max(0.0, lead_in_s - trim_start_s)
             cl_sb = float(cl.get("start_beat", 0.0) or 0.0)
-            start_s = (tempo_map.beat_to_sec(cl_sb) if not tempo_map.is_constant else cl_sb * sec_per_beat) - eff_lead
+            if not tempo_map.is_constant:
+                beat_s = tempo_map.beat_to_sec(max(0.0, cl_sb)) + min(0.0, cl_sb) * sec_per_beat
+            else:
+                beat_s = cl_sb * sec_per_beat
+            start_s = beat_s - eff_lead
             start_f = int(round(start_s * sr))
             if start_f < 0:
                 seg = seg[-start_f:]
