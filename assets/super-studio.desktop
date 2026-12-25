@@ -11,4 +11,4 @@ Terminal=false
 Categories=AudioVideo;Audio;Music;Midi;Sequencer;
 Keywords=music;daw;synth;wasm;midi;super-studio;kaikukone;
 StartupNotify=true
-StartupWMClass=gesso_watch
+StartupWMClass=super-studio

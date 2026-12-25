@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-081: Ubuntu Wayland Dock Shows Generic Gear Icon Instead of Grouping Super Studio Under Its Desktop Icon
+- **Status:** fixed (2026-12-25)
+- **Symptom:** Launching Super Studio from Ubuntu's desktop icon or Applications menu spawned a separate generic gear icon ("ratas") in the Ubuntu dock instead of grouping the window under `super-studio.desktop`'s icon.
+- **Root cause:** On Ubuntu Wayland (`XDG_SESSION_TYPE=wayland`), `/home/henri/gesso/crates/gesso-window/src/lib.rs` created its `winit 0.30.13` window via `Window::default_attributes().with_title(...)` without ever calling `WindowAttributesExtWayland::with_name` or `WindowAttributesExtX11::with_name`, leaving Wayland `xdg_toplevel.app_id` unset so GNOME Shell could not match the window to `super-studio.desktop` (`StartupWMClass=gesso_watch`). Updated `gesso-window/src/lib.rs` to read `GESSO_APP_ID` (defaulting to `"gesso_watch"`) and set both Wayland `app_id` and X11 `WM_CLASS`, set `GESSO_APP_ID=super-studio` in `tools/launch_super_studio.sh` and `ui/__main__.py`, updated `assets/super-studio.desktop` to `StartupWMClass=super-studio`, rebuilt `/home/henri/gesso/target/release/gesso_watch`, and reinstalled `~/.local/share/applications/super-studio.desktop` + `~/Desktop/super-studio.desktop`.
+- **Verification:** Confirmed `gesso.live.find_watch_binary()` resolves to the rebuilt `/home/henri/gesso/target/release/gesso_watch` containing `GESSO_APP_ID`, reinstalled desktop launcher via `tools/install_desktop_icon.sh`, and ran `pytest -q tests/test_gesso_studio_headless.py` (`6 passed`) + `tools/gate.py` `7/7 PASS` (`0` lamps).
+
 ### BUG-080: `Stem Synth v2` Band Context Ignores Specific `target_realization_id`, `draft_phrase` Clip Placement, and Nested Sub-Track Siblings
 - **Status:** fixed (2026-12-25)
 - **Symptom:** Placing two separate takes of the same phrase (e.g. `seed=42` at Bar 1 Verse and `seed=43` at Bar 5 Chorus) on a Track caused both takes to receive Bar 1's band context during `recompute_node` / `render_realization`; draft `(phrase_id, voice_id)` placements (`source_node_id`) and sibling clips inside nested sub-tracks were also ignored.

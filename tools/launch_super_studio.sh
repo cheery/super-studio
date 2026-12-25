@@ -11,6 +11,8 @@ cd "${STUDIO_DIR}"
 
 # Ensure user-local binaries (gesso_watch, node, ffmpeg) are always on PATH from GNOME Desktop
 export PATH="${HOME}/gesso/target/release:${HOME}/.local/bin:${HOME}/.cargo/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+# Match `super-studio.desktop` (`StartupWMClass=super-studio`) so Ubuntu Wayland/X11 dock groups under our icon
+export GESSO_APP_ID="${GESSO_APP_ID:-super-studio}"
 
 # Pick the first Python that can actually import numpy + ui.gesso_app (avoids stale/empty .venv symlinks!)
 PYTHON_BIN=""

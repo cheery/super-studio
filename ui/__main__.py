@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 
@@ -25,6 +26,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8787, help="HTTP port (default: 8787)")
     args = ap.parse_args()
     if args.gesso:
+        os.environ.setdefault("GESSO_APP_ID", "super-studio")
         from .gesso_app import run_gesso_studio
 
         raise SystemExit(run_gesso_studio(args.project))
