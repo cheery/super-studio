@@ -1118,6 +1118,31 @@ class GessoEditorHandlersMixin:
                 cur_g = bool((v.payload.get("default_params") or {}).get("vocal_gesture", False))
                 self.run_command(format_command("voice.update", v.id, vocal_gesture=("false" if cur_g else "true")), ctx=ctx, toast=False)
 
+        def _apply_svs_v3_preset(ctx: Any, loud: float, eff: float, br: float, label: str) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                kw_p: dict[str, Any] = {
+                    "vocal_loudness": loud,
+                    "vocal_effort": eff,
+                    "vocal_breathiness": br,
+                }
+                if (Path(__file__).resolve().parents[2] / "models" / "finnish_svs_v3.pt").is_file():
+                    kw_p["model"] = "finnish_svs_v3"
+                self.run_command(format_command("voice.update", v.id, **kw_p), ctx=ctx, toast=False)
+                ctx.toast(f"SVS v3 preset: {label} (L={loud:.2f} E={eff:.2f} B={br:.2f})")
+
+        @nb.on_click("btn_svs_v3_whisper")
+        def _on_voice_svs_whisper(ctx: Any) -> None:
+            _apply_svs_v3_preset(ctx, 0.25, 0.15, 0.85, "Kuiskaus")
+
+        @nb.on_click("btn_svs_v3_intimate")
+        def _on_voice_svs_intimate(ctx: Any) -> None:
+            _apply_svs_v3_preset(ctx, 0.50, 0.40, 0.45, "Intiimi")
+
+        @nb.on_click("btn_svs_v3_belt")
+        def _on_voice_svs_belt(ctx: Any) -> None:
+            _apply_svs_v3_preset(ctx, 0.95, 0.95, 0.05, "Lujaa")
+
         @nb.on_click("btn_svs_v3_reset")
         def _on_voice_svs_v3_reset(ctx: Any) -> None:
             v = self._active_voice()

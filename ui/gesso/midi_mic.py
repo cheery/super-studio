@@ -206,7 +206,7 @@ class GessoMidiMicMixin:
 
     def _resolve_midi_quant_beats(self, raw_q: str) -> float | None:
         s = (raw_q or "snap").strip().lower()
-        if s in ("off", "none", "raw", "0"):
+        if s in ("off", "none", "raw", "0", "smart"):
             return None
         if s == "snap":
             return max(0.0625, float(self.snap_beats or 0.25))
@@ -263,7 +263,7 @@ class GessoMidiMicMixin:
         self._midi_rec_start_mono = time.monotonic()
         self._midi_rec_start_beat = 0.0
         self._midi_rec_phrase_beats = max(bpb, lead_b + p_bars * bpb + tail_b)
-        self._midi_rec_count_in_beats = 4
+        self._midi_rec_count_in_beats = 0 if raw_q.strip().lower() == "smart" else 4
         self._midi_in_turnaround = False
         self._midi_started_playback = False
         self._midi_session = MidiRecordingSession(
@@ -337,6 +337,27 @@ class GessoMidiMicMixin:
         existing = list(phr.payload.get("notes") or [])
         cur_bars = float(phr.payload.get("length_bars", 4.0))
         merged, new_bars, rec_n = sess.finish(end_beat, existing, existing_length_bars=cur_bars)
+        smart_meta: dict[str, Any] | None = None
+        if rec_n > 0 and self._midi_quantize.strip().lower() == "smart":
+            try:
+                from engine.midi_to_score import transcribe_phrase_notes
+
+                tr_s = transcribe_phrase_notes(
+                    merged,
+                    source_bpm=max(30.0, float(self._get_bpm())),
+                    time_sig=self._phrase_time_sig(phr),
+                    split_voices=False,
+                )
+                if tr_s.all_notes:
+                    merged = tr_s.all_notes
+                    new_bars = max(int(cur_bars), int(tr_s.length_bars))
+                    smart_meta = {
+                        "estimated_bpm": tr_s.estimated_bpm,
+                        "used_neural": tr_s.used_neural,
+                        "expressive_offsets_sec": tr_s.expressive_offsets_sec[:256],
+                    }
+            except Exception:
+                pass
         cc_streams = cc_sess.finish() if cc_sess is not None else []
         created_curve_ids: list[str] = []
         if rec_n > 0 or cc_streams:
@@ -345,6 +366,8 @@ class GessoMidiMicMixin:
             if rec_n > 0:
                 payload["notes"] = merged
                 payload["length_bars"] = Decimal(f"{new_bars:g}")
+            if smart_meta is not None:
+                phr.metadata["midi_to_score"] = smart_meta
             if cc_streams:
                 autos = list(payload.get("automations") or ())
                 bpb = self._phrase_bpb(phr)
@@ -1406,6 +1429,16 @@ class GessoMidiMicMixin:
                 return
             self._render_studio(ctx)
 
+        @nb.on_click("btn_midi_smart_score")
+        def _on_midi_smart_score(ctx) -> None:
+            phr = self._active_phrase()
+            if phr is None:
+                ctx.toast("Select a phrase to Smart-Score transcribe")
+                return
+            r = self.run_command(format_command("midi.to_score", phr.id, split_voices=True), toast=False)
+            ctx.toast(r.message if r.ok else f"Smart Score failed: {r.message}")
+            self._render_studio(ctx)
+
         @nb.on_click("btn_midi_rec_toggle")
         def _on_midi_rec_toggle(ctx: Any) -> None:
             if self._midi_session is not None:
@@ -1625,6 +1658,7 @@ class GessoMidiMicMixin:
         nb.dropdown(
             "midi_quant_sel", "",
             [
+                ("smart", "✦ Smart Rubato"),
                 ("off", "Off (Raw)"),
                 ("snap", f"Snap ({self.snap_beats:g}b)"),
                 ("0.25", "1/16 Grid"),
@@ -1652,16 +1686,23 @@ class GessoMidiMicMixin:
             "btn_midi_rec_toggle",
             rec_lbl,
             accent=C.from_hex(0xDC2626 if is_rec else 0x10B981),
-            rect=(mx + 14.0, my + 182.0, 186.0, 28.0),
+            rect=(mx + 14.0, my + 182.0, 146.0, 28.0),
             layer=10,
         )
         cc_rec = self._midi_cc_rec_session is not None
         cc_n = self._midi_cc_rec_session.sample_count if cc_rec else 0
         nb.button(
             "btn_midi_cc_rec_toggle",
-            f"■ Stop CC ({cc_n}pt)" if cc_rec else "● Rec CC → Curve",
+            f"■ Stop CC ({cc_n}pt)" if cc_rec else "● Rec CC",
             accent=C.from_hex(0xDC2626 if cc_rec else 0x0EA5E9),
-            rect=(mx + 208.0, my + 182.0, 178.0, 28.0),
+            rect=(mx + 166.0, my + 182.0, 114.0, 28.0),
+            layer=10,
+        )
+        nb.button(
+            "btn_midi_smart_score",
+            "✦ Smart Score",
+            accent=C.from_hex(0x7C3AED),
+            rect=(mx + 286.0, my + 182.0, 108.0, 28.0),
             layer=10,
         )
         phr = self._active_phrase()
@@ -1671,8 +1712,8 @@ class GessoMidiMicMixin:
             else (f"CC b{self._current_midi_cc_beat():.1f}" if cc_rec else (_display_name(phr) if phr else "No phrase"))
         )
         ov.text(
-            mx + 394.0, my + 190.0,
-            self._trunc(target_lbl, mw - 408.0, 9.5, mono=True),
+            mx + 400.0, my + 190.0,
+            self._trunc(target_lbl, mw - 414.0, 9.5, mono=True),
             font_size=9.5, mono=True, color=C.from_hex(0xFCA5A5 if (is_rec or cc_rec) else 0xCBD5E1),
         )
 

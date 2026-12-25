@@ -401,4 +401,153 @@ class CmdLiveIOMixin:
                 canon,
             )
 
+        if v == "midi.to_score":
+            if len(args) < 1 and "phrase" not in kw and "file" not in kw:
+                raise ValueError(
+                    "Usage: midi.to_score <phrase_id|mid_path> [split_voices=true|false] [time_sig=4/4] [name=<str>] [export_notes=<path>]"
+                )
+            from engine.midi_to_score import (
+                format_gestate_notes,
+                transcribe_midi_file,
+                transcribe_phrase_notes,
+            )
+            from core.score_transcribe import SCORE_VOICE_NAMES
+
+            raw_target = (args[0] if args else kw.get("phrase") or kw.get("file") or "").strip()
+            split_voices = _as_bool(kw.get("split_voices"), True)
+            ts_v = str(kw.get("time_sig", "4/4")).strip() or "4/4"
+            ckpt_ovr = kw.get("checkpoint") or None
+            export_notes_raw = (kw.get("export_notes") or "").strip()
+
+            bpm_n = g.get_tag_node("project.bpm")
+            def_bpm = float(bpm_n.as_decimal()) if (bpm_n is not None and bpm_n.kind == "decimal") else 120.0
+
+            src_phrase_id = ""
+            resolved = self._resolve_node_ref(raw_target)
+            if resolved in g:
+                src_node = g.get(resolved)
+                if src_node.kind != "phrase":
+                    raise TypeError(f"`midi.to_score` expects a `phrase` node or `.mid` path, got `{src_node.kind}`")
+                src_notes = list(src_node.payload.get("notes") or [])
+                if not src_notes:
+                    raise ValueError(f"Phrase `{resolved}` has 0 notes to transcribe")
+                src_phrase_id = resolved
+                ts_v = str(kw.get("time_sig") or src_node.payload.get("time_sig") or ts_v)
+                default_label = f"{src_node.name or resolved} Score"
+                tr_res = transcribe_phrase_notes(
+                    src_notes,
+                    source_bpm=float(kw.get("bpm", def_bpm)),
+                    time_sig=ts_v,
+                    split_voices=split_voices,
+                    checkpoint_path=ckpt_ovr,
+                )
+            else:
+                p_cand = Path(raw_target).expanduser()
+                if not p_cand.is_file():
+                    raise ValueError(f"Target `{raw_target}` is neither a `phrase` node nor an existing `.mid` file")
+                default_label = f"{p_cand.stem} Score"
+                tr_res = transcribe_midi_file(
+                    p_cand,
+                    time_sig=ts_v,
+                    split_voices=split_voices,
+                    checkpoint_path=ckpt_ovr,
+                )
+                if not tr_res.all_notes:
+                    raise ValueError(f"MIDI file `{p_cand}` contained 0 playable notes")
+
+            base_name = (kw.get("name") or default_label).strip()
+            voice_items = (
+                sorted(tr_res.voices.items(), key=lambda kv: kv[0])
+                if (split_voices and len(tr_res.voices) > 1)
+                else [(0, tr_res.all_notes)]
+            )
+
+            undo_before = len(g._undo_stack)
+            created_ids: list[str] = []
+            created_voices: list[dict[str, Any]] = []
+            try:
+                for vid, v_notes in voice_items:
+                    v_lbl = SCORE_VOICE_NAMES[vid] if 0 <= vid < len(SCORE_VOICE_NAMES) else f"Voice {vid + 1}"
+                    pname = f"{base_name} ({v_lbl})" if len(voice_items) > 1 else base_name
+                    meta: dict[str, Any] = {
+                        "midi_to_score": {
+                            "estimated_bpm": tr_res.estimated_bpm,
+                            "used_neural": tr_res.used_neural,
+                            "voice_id": vid,
+                            "voice_label": v_lbl,
+                            "phrase_breaks_beats": tr_res.phrase_breaks_beats,
+                            "tempo_points": tr_res.tempo_points[:32],
+                            "expressive_offsets_sec": tr_res.expressive_offsets_sec[:256],
+                        }
+                    }
+                    if src_phrase_id:
+                        meta["source_phrase_id"] = src_phrase_id
+                    res_n = c.create_node(
+                        {
+                            "kind": "phrase",
+                            "name": pname,
+                            "label": pname,
+                            "metadata": meta,
+                            "payload": {
+                                "name": pname,
+                                "length_bars": tr_res.length_bars,
+                                "notes": v_notes,
+                                "lyrics_text": "",
+                                "language": "fi",
+                                "time_sig": ts_v,
+                            },
+                        }
+                    )
+                    nid_new = str(res_n["node"]["id"])
+                    created_ids.append(nid_new)
+                    created_voices.append({"phrase_id": nid_new, "voice_id": vid, "label": v_lbl, "notes": len(v_notes)})
+            except Exception:
+                while len(g._undo_stack) > undo_before:
+                    g.undo()
+                raise
+
+            # Collapse multi-voice phrase creation into 1 single atomic Undo step!
+            if len(g._undo_stack) > undo_before + 1:
+                first_snap = g._undo_stack[undo_before]
+                del g._undo_stack[undo_before + 1 :]
+                g._undo_stack[undo_before] = first_snap
+
+            exported_notes_path = ""
+            if export_notes_raw:
+                out_p = Path(export_notes_raw).expanduser()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(
+                    format_gestate_notes(tr_res.all_notes, bpm=tr_res.estimated_bpm, title=base_name),
+                    encoding="utf-8",
+                )
+                exported_notes_path = str(out_p)
+
+            if created_ids:
+                self._call_hook("on_node_selected", created_ids[0])
+            payload_out = {
+                "phrase_ids": created_ids,
+                "voices": created_voices,
+                "estimated_bpm": tr_res.estimated_bpm,
+                "length_bars": tr_res.length_bars,
+                "note_count": len(tr_res.all_notes),
+                "phrase_breaks_beats": tr_res.phrase_breaks_beats,
+                "used_neural": tr_res.used_neural,
+                "export_notes": exported_notes_path,
+            }
+            canon = format_command(
+                "midi.to_score",
+                src_phrase_id or raw_target,
+                split_voices=split_voices,
+                time_sig=ts_v if "time_sig" in kw else None,
+                name=base_name if "name" in kw else None,
+                export_notes=exported_notes_path or None,
+            )
+            eng_tag = "neural" if tr_res.used_neural else "heuristic"
+            return (
+                f"Transcribed {len(tr_res.all_notes)} note(s) -> {len(created_ids)} phrase(s) @ ~{tr_res.estimated_bpm:.1f} BPM ({eng_tag})",
+                payload_out,
+                True,
+                canon,
+            )
+
         return None

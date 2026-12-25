@@ -434,25 +434,79 @@ class GessoMixHandlersMixin:
         @nb.on_click("btn_phr_auto_add")
         def _on_phr_auto_add(ctx: Any) -> None:
             phr = self._active_phrase()
+            if phr is None or not phr.is_editable:
+                return
+            autos = list(phr.payload.get("automations") or ())
+            existing_params = {str(a.get("param") or "").lower() for a in autos}
+            items: list[tuple[str, str, int]] = []
+
+            # 1. Available curves to add for the active voice (SVS v3 or WASM cartridge)
             wv_pair = self._active_wasm_voice()
-            if phr is None or not phr.is_editable or wv_pair is None:
+            if wv_pair is not None:
+                _wv, cart = wv_pair
+                for kd in cart.knobs:
+                    pkey = f"knob.{kd.id}"
+                    if pkey in existing_params:
+                        continue
+                    v_lo = round(kd.min_val + 0.15 * (kd.max_val - kd.min_val), 3)
+                    v_hi = round(kd.min_val + 0.85 * (kd.max_val - kd.min_val), 3)
+                    items.append((
+                        f"+ {kd.label} ({kd.id})",
+                        format_command("phrase.add_auto", phr.id, param=pkey, **{"from": v_lo, "to": v_hi}),
+                        0x0F766E,
+                    ))
+            else:
+                act_v = self._active_voice()
+                if act_v is not None and str(act_v.payload.get("engine_id") or "") == "finnish_svs":
+                    svs_opts = (
+                        ("vocal.loudness", "Loudness (Kuiskaus → Lujaa)", 0.30, 0.95),
+                        ("vocal.effort", "Effort / Belt (Pehmeä → Voima)", 0.20, 0.92),
+                        ("vocal.breathiness", "Breathiness (Henkäily → Puhdas)", 0.80, 0.10),
+                    )
+                    for v_param, v_desc, v_from, v_to in svs_opts:
+                        if v_param in existing_params:
+                            continue
+                        items.append((
+                            f"+ {v_desc}",
+                            format_command("phrase.add_auto", phr.id, param=v_param, **{"from": v_from, "to": v_to}),
+                            0x7C3AED,
+                        ))
+
+            # 2. Edit or remove already-attached curves in 1 click
+            for au in autos:
+                aid = str(au.get("auto_id") or "")
+                cid = str(au.get("curve_node_id") or "")
+                albl = str(au.get("label") or au.get("param") or "auto")
+                if cid and cid in self.controller.graph:
+                    items.append((f"∿ Edit {albl}", format_command("view.focus", cid, open_editor=True), 0x0284C7))
+                if aid:
+                    items.append((f"× Remove {albl}", format_command("phrase.remove_auto", phr.id, aid), 0xDC2626))
+            if len(autos) >= 2:
+                items.append(("× Remove ALL curves", format_command("phrase.remove_auto", phr.id, "all"), 0x991B1B))
+
+            if not items:
+                ctx.toast("No automatable curves available for this voice")
                 return
-            _wv, cart = wv_pair
-            if not cart.knobs:
-                return
-            pref = ("cutoff", "shimmer", "tear", "brightness", "drive_knob", "morph", "vibrato", "resonance")
-            existing_params = {str(a.get("param") or "").lower() for a in (phr.payload.get("automations") or ())}
-            chosen = next((kd for p in pref for kd in cart.knobs if kd.id == p and f"knob.{kd.id}" not in existing_params), None)
-            if chosen is None:
-                chosen = next((kd for kd in cart.knobs if f"knob.{kd.id}" not in existing_params), cart.knobs[0])
-            res = self.run_command(
-                format_command("phrase.add_auto", phr.id, param=f"knob.{chosen.id}", **{"from": round(chosen.min_val + 0.15 * (chosen.max_val - chosen.min_val), 3), "to": round(chosen.min_val + 0.85 * (chosen.max_val - chosen.min_val), 3)}),
-                ctx=ctx,
-            )
-            if res.ok and isinstance(res.data.get("curve"), dict):
-                cid = str(res.data["curve"].get("id") or "")
-                if cid:
-                    self.run_command(format_command("view.focus", cid, open_editor=True), ctx=ctx, toast=False)
+
+            vw, vh = self._logical_viewport()
+            mw = 368.0
+            vis_items = items[:16]
+            actions_y = 86.0
+            row_step = 28.0 if len(vis_items) > 11 else 32.0
+            mh = actions_y + len(vis_items) * row_step + 8.0
+            mx = max(8.0, vw - mw - 18.0)
+            my = max(44.0, min(vh - mh - 46.0, vh - 210.0 - mh * 0.5))
+            self._ctx_rename_val = phr.name
+            self._ctx_replace_target = ""
+            self._context_menu = {
+                "node_id": phr.id,
+                "items": vis_items,
+                "replace_opts": [],
+                "actions_y": actions_y,
+                "row_step": row_step,
+                "rect": (mx, my, mw, mh),
+            }
+            self._render_studio(ctx)
 
         @nb.on_click("btn_shell_clear")
         def _on_shell_clear(ctx: Any) -> None:

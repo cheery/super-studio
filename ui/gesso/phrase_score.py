@@ -1702,31 +1702,40 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                 font_size=9.5, mono=True, color=b_txt,
             )
 
-        # --- Phrase-Local Automation Curves Strip (`SPEC-057` / `WRK-064`) ---
+        # --- Phrase-Local Automation Curves Strip (`SPEC-057` / `WRK-064` + `SPEC-070` SVS v3) ---
         sh_h = 152.0
         sh_y = py + ph - 38.0 - sh_h
         phr_autos = list(phrase.payload.get("automations") or ()) if phrase is not None else []
         au_y = sh_y - 30.0
-        if phrase is not None and au_y >= info_y + 58.0 and (phr_autos or (phrase.is_editable and self._active_wasm_voice() is not None)):
+        _act_v = self._active_voice()
+        _is_svs_v = (_act_v is not None and str(_act_v.payload.get("engine_id") or "") == "finnish_svs")
+        _can_add_auto = (
+            phrase is not None
+            and phrase.is_editable
+            and (self._active_wasm_voice() is not None or _is_svs_v)
+        )
+        if phrase is not None and au_y >= info_y + 58.0 and (phr_autos or _can_add_auto):
             sc.rounded_rect(
                 rx + 10, au_y, rw - 20, 26.0, corner_radius=5,
                 fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(0x1E293B),
             )
             sc.text(rx + 16, au_y + 7.0, "∿ Auto:", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x38BDF8 if phr_autos else 0x64748B))
             px_au = rx + 66.0
-            max_au_x = rx + rw - (54.0 if (phrase.is_editable and self._active_wasm_voice() is not None) else 14.0)
+            max_au_x = rx + rw - (54.0 if _can_add_auto else 14.0)
             for ai, au in enumerate(phr_autos[:3]):
                 albl = str(au.get("label") or au.get("param") or "auto")
                 if albl.startswith("knob."):
                     albl = albl[5:]
+                elif albl.startswith("vocal."):
+                    albl = albl[6:]
                 short_lbl = albl if len(albl) <= 7 else (albl[:6] + "…")
                 pill_txt = f"∿ {short_lbl}"
                 pw_au = min(84.0, max(48.0, len(pill_txt) * 6.6 + 14.0))
                 if px_au + pw_au <= max_au_x:
-                    nb.button(f"btn_phr_auto_{ai}", pill_txt, accent=C.from_hex(0x0284C7), rect=(px_au, au_y + 3.0, pw_au, 20.0))
+                    nb.button(f"btn_phr_auto_{ai}", pill_txt, accent=C.from_hex(0x7C3AED if str(au.get("param") or "").startswith("vocal.") else 0x0284C7), rect=(px_au, au_y + 3.0, pw_au, 20.0))
                     px_au += pw_au + 4.0
-            if phrase.is_editable and self._active_wasm_voice() is not None:
-                nb.button("btn_phr_auto_add", "+∿", accent=C.from_hex(0x0F766E), rect=(rx + rw - 48.0, au_y + 3.0, 34.0, 20.0))
+            if _can_add_auto:
+                nb.button("btn_phr_auto_add", "+∿", accent=C.from_hex(0x7C3AED if _is_svs_v else 0x0F766E), rect=(rx + rw - 48.0, au_y + 3.0, 34.0, 20.0))
 
         # --- Composable Note Shells ("Nuottikuoret") Panel (`SPEC-026` + `WRK-047`) ---
         sc.rounded_rect(

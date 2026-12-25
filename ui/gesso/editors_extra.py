@@ -493,7 +493,7 @@ class GessoExtraEditorsMixin:
             cap_target = str(cap_nid) if (cap_nid and str(cap_nid) in self.controller.graph) else voice.id
             sc.text(rx + 14, ly + 12, "Timbre / Performance Caption", font_size=12.5, bold=True, color=C.from_hex(0xF8FAFC))
             is_svs = eng == "finnish_svs"
-            timbre_card_h = 114.0 if is_svs else 0.0
+            timbre_card_h = 136.0 if is_svs else 0.0
             choir_card_h = 148.0 if is_svs else 0.0
             svs_stack_h = (timbre_card_h + choir_card_h + 22.0) if is_svs else 0.0
             cap_region_h = (lh - svs_stack_h) if is_svs else lh
@@ -544,8 +544,37 @@ class GessoExtraEditorsMixin:
                     accent=C.from_hex(0x475569),
                     rect=(rx + rw - 74.0, ty_v3 + 5.0, 52.0, 22.0),
                 )
+                # Quick 1-click presets: Kuiskaus (Whisper) / Intiimi (Intimate) / Lujaa (Belt)
+                def _v3_match(tl: float, te: float, tb: float) -> bool:
+                    return (
+                        v_loud is not None and v_eff is not None and v_br is not None
+                        and abs(float(v_loud) - tl) < 0.04
+                        and abs(float(v_eff) - te) < 0.04
+                        and abs(float(v_br) - tb) < 0.04
+                    )
+
+                pr_w = max(68.0, (rw - 60.0) / 3.0)
+                pr_y = ty_v3 + 31.0
+                nb.button(
+                    "btn_svs_v3_whisper",
+                    "Kuiskaus",
+                    accent=C.from_hex(0x0EA5E9 if _v3_match(0.25, 0.15, 0.85) else 0x1E293B),
+                    rect=(rx + 22.0, pr_y, pr_w, 22.0),
+                )
+                nb.button(
+                    "btn_svs_v3_intimate",
+                    "Intiimi",
+                    accent=C.from_hex(0xA855F7 if _v3_match(0.50, 0.40, 0.45) else 0x1E293B),
+                    rect=(rx + 30.0 + pr_w, pr_y, pr_w, 22.0),
+                )
+                nb.button(
+                    "btn_svs_v3_belt",
+                    "Lujaa",
+                    accent=C.from_hex(0xEF4444 if _v3_match(0.95, 0.95, 0.05) else 0x1E293B),
+                    rect=(rx + 38.0 + 2.0 * pr_w, pr_y, pr_w, 22.0),
+                )
                 sl3_w = max(84.0, (rw - 60.0) / 3.0)
-                sl3_y = ty_v3 + 34.0
+                sl3_y = ty_v3 + 58.0
                 nb.slider("voice_svs_loud_sl", "Loudness", 0.0, 1.0, value=float(v_loud if v_loud is not None else 0.55), rect=(rx + 22.0, sl3_y, sl3_w, 34.0))
                 nb.slider("voice_svs_eff_sl", "Effort/Belt", 0.0, 1.0, value=float(v_eff if v_eff is not None else 0.50), rect=(rx + 30.0 + sl3_w, sl3_y, sl3_w, 34.0))
                 nb.slider("voice_svs_br_sl", "Breathiness", 0.0, 1.0, value=float(v_br if v_br is not None else 0.25), rect=(rx + 38.0 + 2.0 * sl3_w, sl3_y, sl3_w, 34.0))
@@ -554,7 +583,7 @@ class GessoExtraEditorsMixin:
                     if (v_loud is not None and v_eff is not None and v_br is not None)
                     else ("GestureController v1 vocal curves ON" if v_gest else "Drag sliders or automate vocal.{loudness,effort,breathiness}")
                 )
-                sc.text(rx + 22.0, ty_v3 + 88.0, self._trunc(v3_hint, rw - 44.0, 9.4, mono=True), font_size=9.4, mono=True, color=C.from_hex(0x94A3B8))
+                sc.text(rx + 22.0, ty_v3 + 112.0, self._trunc(v3_hint, rw - 44.0, 9.4, mono=True), font_size=9.4, mono=True, color=C.from_hex(0x94A3B8))
 
                 cy_ch = ly + lh - choir_card_h - 10.0
                 cur_cv = max(1, min(6, int(dp.get("choir_voices", 1) or 1)))
@@ -782,28 +811,42 @@ class GessoExtraEditorsMixin:
     # --- Interactive GPU `curve` Kind Editor (`SPEC-028`) ---
 
     @staticmethod
-    def _curve_domain(node: Node) -> tuple[float, float, float]:
+    def _curve_bounds_meta(node: Node) -> tuple[float, float, str, str, bool]:
+        """Return `(lim_min, lim_max, min_label, max_label, hard_clamp)` for a `curve` node."""
+        unit = str(node.payload.get("unit") or "").strip().lower()
+        tp = str(node.payload.get("target_param") or "").strip().lower()
+        if tp == "vocal.loudness":
+            return 0.0, 1.0, "MIN 0.0 (Kuiskaus)", "MAX 1.0 (Lujaa)", True
+        if tp in ("vocal.effort", "vocal.brightness"):
+            return 0.0, 1.0, "MIN 0.0 (Pehmeä)", "MAX 1.0 (Belt)", True
+        if tp == "vocal.breathiness":
+            return 0.0, 1.0, "MIN 0.0 (Puhdas)", "MAX 1.0 (Henkäily)", True
+        if tp.startswith("vocal.") or tp.startswith("knob.") or "knob." in tp or unit in ("norm", "prob", "ratio"):
+            return 0.0, 1.0, "MIN 0.0", "MAX 1.0", True
+        if unit == "pan" or tp == "pan":
+            return -1.0, 1.0, "MIN -1.0 (L)", "MAX +1.0 (R)", True
+        if unit == "db" or tp in ("gain", "gain_db"):
+            return -24.0, 6.0, "MIN -24 dB", "MAX +6 dB", False
+        if unit == "bpm" or tp == "bpm":
+            return 40.0, 220.0, "MIN 40 BPM", "MAX 220 BPM", True
+        pts = list(node.payload.get("points") or ())
+        vals = [float(pt.get("value", 0.0)) for pt in pts] or [0.0, 1.0]
+        lo, hi = min(vals) - 1.0, max(vals) + 1.0
+        return lo, hi, f"MIN {lo:g}", f"MAX {hi:g}", False
+
+    @classmethod
+    def _curve_domain(cls, node: Node) -> tuple[float, float, float]:
         """Return `(max_beat, v_min, v_max)` for displaying/editing a `curve` node."""
         pts = list(node.payload.get("points") or ())
-        unit = str(node.payload.get("unit") or "").strip().lower()
         max_b = max(4.0, max((float(pt.get("beat", 0.0)) for pt in pts), default=4.0))
-        if unit == "db":
-            v_min, v_max = -24.0, 6.0
-        elif unit == "pan":
-            v_min, v_max = -1.0, 1.0
-        elif unit == "bpm" or str(node.payload.get("target_param") or "").strip().lower() == "bpm":
-            v_min, v_max = 40.0, 220.0
-        elif unit in ("norm", "prob", "ratio") or "knob." in str(node.payload.get("target_param") or "").lower():
-            v_min, v_max = 0.0, 1.0
-        else:
-            vals = [float(pt.get("value", 0.0)) for pt in pts] or [0.0, 1.0]
-            v_min, v_max = min(vals) - 1.0, max(vals) + 1.0
-        for pt in pts:
-            v = float(pt.get("value", 0.0))
-            if v < v_min:
-                v_min = math.floor(v - 1.0)
-            if v > v_max:
-                v_max = math.ceil(v + 1.0)
+        v_min, v_max, _, _, hard_clamp = cls._curve_bounds_meta(node)
+        if not hard_clamp:
+            for pt in pts:
+                v = float(pt.get("value", 0.0))
+                if v < v_min:
+                    v_min = math.floor(v - 1.0)
+                if v > v_max:
+                    v_max = math.ceil(v + 1.0)
         if v_max <= v_min + 1e-4:
             v_max = v_min + 1.0
         return max_b, v_min, v_max
@@ -814,12 +857,15 @@ class GessoExtraEditorsMixin:
         plot_w = max(40.0, cw - pad_l - pad_r)
         plot_h = max(40.0, ch - pad_t - pad_b)
         max_b, v_min, v_max = self._curve_domain(node)
+        lim_min, lim_max, _, _, hard_clamp = self._curve_bounds_meta(node)
         fx = max(0.0, min(1.0, (lx - pad_l) / plot_w))
         fy = max(0.0, min(1.0, 1.0 - (ly - pad_t) / plot_h))
         beat = round((fx * max_b) * 4.0) / 4.0
         raw_v = v_min + fy * (v_max - v_min)
         step_v = 0.5 if (v_max - v_min) > 4.0 else 0.05
         val = round(raw_v / step_v) * step_v
+        if hard_clamp:
+            val = max(lim_min, min(lim_max, val))
         return max(0.0, beat), round(val, 3)
 
     def _curve_bv_to_local(self, node: Node, beat: float, value: float) -> tuple[float, float]:
@@ -949,18 +995,28 @@ class GessoExtraEditorsMixin:
         plot_w = max(40.0, ccw - pad_l - pad_r)
         plot_h = max(40.0, cch - pad_t - pad_b)
         max_b, v_min, v_max = self._curve_domain(node)
+        lim_min, lim_max, min_lbl, max_lbl, _hard = self._curve_bounds_meta(node)
 
         sc.rounded_rect(plot_x, plot_y, plot_w, plot_h, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x1E293B))
 
         # Horizontal value gridlines
-        n_rows = 6
+        n_rows = 4 if abs(v_max - v_min) <= 2.0 else 6
         for ri in range(n_rows + 1):
             frac = ri / float(n_rows)
             val = v_max - frac * (v_max - v_min)
             yy = plot_y + frac * plot_h
-            is_zero = abs(val) < 0.05
-            sc.rounded_rect(plot_x, yy, plot_w, 1.4 if is_zero else 1.0, fill=C.from_hex(0x475569 if is_zero else 0x172033))
-            sc.text(ccx + 6.0, yy - 5.0, f"{val:+.1f}" if abs(v_max - v_min) <= 4.0 else f"{val:+.0f}", font_size=9.5, mono=True, color=C.from_hex(0xCBD5E1 if is_zero else 0x64748B))
+            is_bound = (ri == 0 or ri == n_rows)
+            is_zero = (not is_bound) and abs(val) < 0.05
+            line_col = 0x38BDF8 if ri == 0 else (0xF59E0B if ri == n_rows else (0x475569 if is_zero else 0x172033))
+            sc.rounded_rect(plot_x, yy, plot_w, 1.8 if is_bound else (1.4 if is_zero else 1.0), fill=C.from_hex(line_col))
+            lbl_v = f"{val:.2f}" if abs(v_max - v_min) <= 2.0 else (f"{val:+.1f}" if abs(v_max - v_min) <= 4.0 else f"{val:+.0f}")
+            sc.text(ccx + 6.0, yy - 5.0, lbl_v, font_size=9.5, mono=True, bold=is_bound, color=C.from_hex(line_col if is_bound else (0xCBD5E1 if is_zero else 0x64748B)))
+
+        # Crisp Upper & Lower Bound badges right inside the plot so limits are unmistakable!
+        sc.rounded_rect(plot_x + 8.0, plot_y + 4.0, max(96.0, len(max_lbl) * 6.8 + 18.0), 17.0, corner_radius=4.0, fill=C(12, 30, 52, 220), border_width=1.0, border_color=C.from_hex(0x38BDF8))
+        sc.text(plot_x + 14.0, plot_y + 7.0, f"▲ {max_lbl}", font_size=9.2, mono=True, bold=True, color=C.from_hex(0x7DD3FC))
+        sc.rounded_rect(plot_x + 8.0, plot_y + plot_h - 21.0, max(96.0, len(min_lbl) * 6.8 + 18.0), 17.0, corner_radius=4.0, fill=C(42, 26, 12, 220), border_width=1.0, border_color=C.from_hex(0xF59E0B))
+        sc.text(plot_x + 14.0, plot_y + plot_h - 18.0, f"▼ {min_lbl}", font_size=9.2, mono=True, bold=True, color=C.from_hex(0xFDE68A))
 
         # Vertical beat gridlines
         n_beats_i = max(1, int(math.ceil(max_b)))
