@@ -306,6 +306,7 @@ def reconstruct_score_notes(
     time_sig: str = "4/4",
     split_voices: bool = True,
     used_neural: bool = False,
+    reference_bpm: float | None = None,
 ) -> TranscribedScoreResult:
     """Integrate per-note tempo, 1/12-beat phase, duration & voice predictions into canonical Super Studio notes."""
     if not notes:
@@ -342,12 +343,34 @@ def reconstruct_score_notes(
         groups.append(g)
         i = j
 
-    # Smooth local beat duration across chord groups
-    first_bds = sorted(max(0.28, min(1.35, preds[k].beat_dur_sec)) for k in groups[0])
-    ema_bd = first_bds[len(first_bds) // 2]
+    # Initialize beat duration from IOI autocorrelation (zero barline drift!), gently informed by neural tempo
+    ioi_bd = _estimate_heuristic_beat_dur([notes[g[0]].onset_sec for g in groups])
+    all_raw_bds = sorted(max(0.28, min(1.35, pr.beat_dur_sec)) for pr in preds)
+    med_raw_bd = all_raw_bds[len(all_raw_bds) // 2]
+    bd_scale = 1.0
+    if used_neural:
+        ref_bd = (
+            60.0 / max(30.0, min(240.0, float(reference_bpm)))
+            if (reference_bpm is not None and len(groups) < 16)
+            else ioi_bd
+        )
+        ratio = med_raw_bd / max(0.20, ref_bd)
+        if ratio > 1.55:
+            bd_scale = 0.5
+        elif ratio < 0.65:
+            bd_scale = 2.0
+    neural_med_scaled = max(0.25, min(1.50, med_raw_bd * bd_scale))
+    # Anchor base tempo to measured IOI (with gentle neural prior) so barlines never drift by 10%+!
+    if used_neural and abs(neural_med_scaled - ioi_bd) / max(0.20, ioi_bd) <= 0.14:
+        base_bd = 0.70 * ioi_bd + 0.30 * neural_med_scaled
+    else:
+        base_bd = ioi_bd
+    ema_bd = base_bd
 
     t_origin = notes[groups[0][0]].onset_sec
     prev_group_t = t_origin
+    last_beat_t = t_origin
+    last_beat_idx = 0
     cont_beat = 0.0
     prev_quant_beat = -1.0
 
@@ -359,30 +382,56 @@ def reconstruct_score_notes(
 
     for g_idx, g in enumerate(groups):
         g_t = sum(notes[k].onset_sec for k in g) / float(len(g))
-        g_bds = sorted(max(0.28, min(1.35, preds[k].beat_dur_sec)) for k in g)
+        g_bds = sorted(max(0.25, min(1.50, preds[k].beat_dur_sec * bd_scale)) for k in g)
         raw_bd = g_bds[len(g_bds) // 2]
-        ema_bd = 0.72 * ema_bd + 0.28 * raw_bd
 
         dt = max(0.0, g_t - prev_group_t)
         prev_group_t = g_t
         if g_idx > 0:
             cont_beat += dt / max(0.25, ema_bd)
+            # Phase-Locked Loop: whenever an onset lands near an integer beat (`±0.16` beat),
+            # measure true elapsed rubato tempo and lock beat phase tightly onto the barline!
+            nearest_b = int(round(cont_beat))
+            if nearest_b > last_beat_idx and abs(cont_beat - float(nearest_b)) <= 0.16:
+                db_int = nearest_b - last_beat_idx
+                meas_bd = (g_t - last_beat_t) / float(db_int)
+                if 0.72 * base_bd <= meas_bd <= 1.38 * base_bd:
+                    ema_bd = 0.55 * ema_bd + 0.45 * meas_bd
+                cont_beat = float(nearest_b)
+                last_beat_t = g_t
+                last_beat_idx = nearest_b
+            elif used_neural and 0.80 * base_bd <= raw_bd <= 1.25 * base_bd:
+                ema_bd = 0.90 * ema_bd + 0.10 * raw_bd
 
         # Pick consensus 1/12-beat subdivision within chord group, anchored near `cont_beat`
         sd_votes: dict[int, int] = {}
         for k in g:
             sd_k = int(preds[k].subdiv_12) % SCORE_SUBDIVS_PER_BEAT
             sd_votes[sd_k] = sd_votes.get(sd_k, 0) + 1
-        best_sd = max(sd_votes.items(), key=lambda kv: (kv[1], -abs(((cont_beat * SCORE_SUBDIVS_PER_BEAT) % SCORE_SUBDIVS_PER_BEAT) - kv[0])))[0]
+        best_sd = max(
+            sd_votes.items(),
+            key=lambda kv: (kv[1], -abs(((cont_beat * SCORE_SUBDIVS_PER_BEAT) % SCORE_SUBDIVS_PER_BEAT) - kv[0])),
+        )[0]
 
-        # Find integer beat nearest to `cont_beat` that has subdivision `best_sd`
+        # Trust-region phase snap: accept neural `best_sd` only within ±0.16 beat of `cont_beat`,
+        # otherwise quantize `cont_beat` directly to the nearest 1/12-beat grid slot!
         cand_wb = int(round(cont_beat - float(best_sd) / float(SCORE_SUBDIVS_PER_BEAT)))
-        q_beat = max(0.0, float(cand_wb) + float(best_sd) / float(SCORE_SUBDIVS_PER_BEAT))
-        # Guard against small backward jumps while allowing legitimate exact chords
-        if prev_quant_beat >= 0.0 and q_beat < prev_quant_beat - 1e-6:
-            q_beat = prev_quant_beat
-        # Keep `cont_beat` gently phase-locked so accumulated floating error never drifts > 0.35 beats
-        cont_beat = 0.65 * cont_beat + 0.35 * q_beat
+        cand_q = max(0.0, float(cand_wb) + float(best_sd) / float(SCORE_SUBDIVS_PER_BEAT))
+        if abs(cand_q - cont_beat) <= 0.16:
+            q_beat = cand_q
+        else:
+            wb_c, sd_c = quantize_subdiv_12(cont_beat)
+            q_beat = max(0.0, float(wb_c) + float(sd_c) / float(SCORE_SUBDIVS_PER_BEAT))
+
+        # Strictly preserve temporal order: distinct non-simultaneous groups (`dt > CHORD_SIMUL_SEC`)
+        # MUST NEVER collapse backwards onto `prev_quant_beat` into a mashed chord!
+        if prev_quant_beat >= 0.0:
+            min_next = prev_quant_beat + (1.0 / float(SCORE_SUBDIVS_PER_BEAT)) if dt > CHORD_SIMUL_SEC else prev_quant_beat
+            if q_beat < min_next - 1e-6:
+                wb_m, sd_m = quantize_subdiv_12(max(cont_beat, min_next))
+                q_beat = max(min_next, float(wb_m) + float(sd_m) / float(SCORE_SUBDIVS_PER_BEAT))
+
+        cont_beat = 0.70 * cont_beat + 0.30 * q_beat
         prev_quant_beat = q_beat
 
         if g_idx == 0 or (q_beat - tempo_knots_raw[-1][0]) >= 2.0:
@@ -398,7 +447,13 @@ def reconstruct_score_notes(
             nt = notes[k]
             pr = preds[k]
             dc = max(0, min(len(SCORE_DUR_CLASSES) - 1, int(pr.dur_class)))
-            dur_b = SCORE_DUR_CLASSES[dc]
+            pred_dur_b = SCORE_DUR_CLASSES[dc]
+            meas_dur_b = max(1.0 / 12.0, nt.dur_sec / max(0.25, ema_bd))
+            # Physical duration sanity guard: never chop a sustained note or stretch a staccato note by > 2x!
+            if pred_dur_b < meas_dur_b * 0.50 or pred_dur_b > meas_dur_b * 2.0:
+                dur_b = SCORE_DUR_CLASSES[nearest_dur_class(meas_dur_b)]
+            else:
+                dur_b = pred_dur_b
             ideal_t = t_origin + q_beat * ema_bd
             off_s = round(nt.onset_sec - ideal_t, 4)
             expr_offsets.append(off_s)

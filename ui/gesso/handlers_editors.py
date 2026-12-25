@@ -1053,7 +1053,10 @@ class GessoEditorHandlersMixin:
                 elif eng == "stem_synth":
                     dp = dict(v.payload.get("default_params") or {})
                     inst = resolve_stem_instrument(str(dp.get("instrument") or v.name or "piano"))
-                    has_v2 = (Path(__file__).resolve().parents[2] / "models" / "stem_synth_v2.pt").is_file()
+                    has_v2 = any(
+                        (r / "stem_synth_v2.pt").is_file()
+                        for r in (Path(__file__).resolve().parents[2] / "models", Path.home() / "super-studio-models")
+                    )
                     pref_mod = "stem_synth_v2" if (has_v2 or inst == "drums" or dp.get("stem_context")) else DEFAULT_STEM_MODEL_REF
                     self.run_command(
                         format_command("voice.update", v.id, engine=eng, model=pref_mod, instrument=inst),
@@ -1135,7 +1138,10 @@ class GessoEditorHandlersMixin:
                     "vocal_effort": eff,
                     "vocal_breathiness": br,
                 }
-                if (Path(__file__).resolve().parents[2] / "models" / "finnish_svs_v3.pt").is_file():
+                if any(
+                    (r / "finnish_svs_v3.pt").is_file()
+                    for r in (Path(__file__).resolve().parents[2] / "models", Path.home() / "super-studio-models")
+                ):
                     kw_p["model"] = "finnish_svs_v3"
                 self.run_command(format_command("voice.update", v.id, **kw_p), ctx=ctx, toast=False)
                 ctx.toast(f"SVS v3 preset: {label} (L={loud:.2f} E={eff:.2f} B={br:.2f})")
@@ -1188,7 +1194,10 @@ class GessoEditorHandlersMixin:
             if v is not None and v.is_editable:
                 cur_c = bool((v.payload.get("default_params") or {}).get("stem_context", False))
                 kw_c: dict[str, Any] = {"stem_context": ("false" if cur_c else "true")}
-                if not cur_c and (Path(__file__).resolve().parents[2] / "models" / "stem_synth_v2.pt").is_file():
+                if not cur_c and any(
+                    (r / "stem_synth_v2.pt").is_file()
+                    for r in (Path(__file__).resolve().parents[2] / "models", Path.home() / "super-studio-models")
+                ):
                     kw_c["model"] = "stem_synth_v2"
                 self.run_command(format_command("voice.update", v.id, **kw_c), ctx=ctx, toast=False)
 

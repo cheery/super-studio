@@ -1023,13 +1023,14 @@ def eval_stem_v2(
                 drum_notes.append({"start_beat": b + 3.0 + ti * 0.25, "dur_beats": 0.25, "pitch": tp, "velocity": 100 + ti * 6})
 
     rf_drm = rasterize_midi_roll(drum_notes, dur_sec, bpm=120.0, is_drum=True)
-    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        mel_drm = model.sample_mel(
-            roll_cond=torch.from_numpy(rf_drm.roll_cond).unsqueeze(0).to(device),
-            inst_id=torch.tensor([STEM_INST_TO_ID["drums"]], device=device, dtype=torch.long),
-            steps=24, guidance_scale=1.8, seed=42,
-        )
-    wav_drm = voc(mel_drm.transpose(1, 2).float()).squeeze().cpu().numpy().astype(np.float32)
+    with torch.inference_mode():
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            mel_drm = model.sample_mel(
+                roll_cond=torch.from_numpy(rf_drm.roll_cond).unsqueeze(0).to(device),
+                inst_id=torch.tensor([STEM_INST_TO_ID["drums"]], device=device, dtype=torch.long),
+                steps=24, guidance_scale=1.8, seed=42,
+            )
+        wav_drm = voc(mel_drm.transpose(1, 2).float()).squeeze().cpu().numpy().astype(np.float32)
     wav_drm = wav_drm * (0.90 / (float(np.max(np.abs(wav_drm))) + 1e-9))
     sf.write(out_dir / "01_neural_drums_groove.wav", wav_drm, SVS_SAMPLE_RATE)
 
@@ -1042,14 +1043,15 @@ def eval_stem_v2(
         {"start_beat": 8.0, "dur_beats": 4.0, "pitch": 69, "velocity": 100, "shells": [{"type": "vibrato", "depth_cents": 38, "rate_hz": 5.4}]},
     ]
     rf_vln = rasterize_midi_roll(vln_notes, dur_sec, bpm=120.0)
-    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        mel_vln = model.sample_mel(
-            roll_cond=torch.from_numpy(rf_vln.roll_cond).unsqueeze(0).to(device),
-            inst_id=torch.tensor([STEM_INST_TO_ID["violin"]], device=device, dtype=torch.long),
-            mpe_cond=torch.from_numpy(rf_vln.mpe_cond).unsqueeze(0).to(device) if rf_vln.mpe_cond is not None else None,
-            steps=24, guidance_scale=1.8, seed=42,
-        )
-    wav_vln = voc(mel_vln.transpose(1, 2).float()).squeeze().cpu().numpy().astype(np.float32)
+    with torch.inference_mode():
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            mel_vln = model.sample_mel(
+                roll_cond=torch.from_numpy(rf_vln.roll_cond).unsqueeze(0).to(device),
+                inst_id=torch.tensor([STEM_INST_TO_ID["violin"]], device=device, dtype=torch.long),
+                mpe_cond=torch.from_numpy(rf_vln.mpe_cond).unsqueeze(0).to(device) if rf_vln.mpe_cond is not None else None,
+                steps=24, guidance_scale=1.8, seed=42,
+            )
+        wav_vln = voc(mel_vln.transpose(1, 2).float()).squeeze().cpu().numpy().astype(np.float32)
     wav_vln = wav_vln * (0.88 / (float(np.max(np.abs(wav_vln))) + 1e-9))
     sf.write(out_dir / "02_mpe_violin_slide_vibrato.wav", wav_vln, SVS_SAMPLE_RATE)
 
@@ -1061,14 +1063,15 @@ def eval_stem_v2(
         for sb, dp in ((0.0, 0), (1.5, 0), (2.0, 7), (2.5, 0), (3.5, 5)):
             bass_notes.append({"start_beat": b + sb, "dur_beats": 0.45, "pitch": r + dp, "velocity": 102})
     rf_bas = rasterize_midi_roll(bass_notes, dur_sec, bpm=120.0, target_frames=int(ctx_drm_mel.shape[1]))
-    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        mel_bas = model.sample_mel(
-            roll_cond=torch.from_numpy(rf_bas.roll_cond).unsqueeze(0).to(device),
-            inst_id=torch.tensor([STEM_INST_TO_ID["bass"]], device=device, dtype=torch.long),
-            context_mel=ctx_drm_mel,
-            steps=24, guidance_scale=1.8, seed=42,
-        )
-    wav_bas = voc(mel_bas.transpose(1, 2).float()).squeeze().cpu().numpy().astype(np.float32)
+    with torch.inference_mode():
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            mel_bas = model.sample_mel(
+                roll_cond=torch.from_numpy(rf_bas.roll_cond).unsqueeze(0).to(device),
+                inst_id=torch.tensor([STEM_INST_TO_ID["bass"]], device=device, dtype=torch.long),
+                context_mel=ctx_drm_mel,
+                steps=24, guidance_scale=1.8, seed=42,
+            )
+        wav_bas = voc(mel_bas.transpose(1, 2).float()).squeeze().cpu().numpy().astype(np.float32)
     wav_bas = wav_bas * (0.88 / (float(np.max(np.abs(wav_bas))) + 1e-9))
     sf.write(out_dir / "03_bass_context_locked.wav", wav_bas, SVS_SAMPLE_RATE)
 
@@ -1083,14 +1086,15 @@ def eval_stem_v2(
             for p in ch:
                 pno_notes.append({"start_beat": b + sb, "dur_beats": 0.9, "pitch": p, "velocity": 90})
     rf_pno = rasterize_midi_roll(pno_notes, dur_sec, bpm=120.0, target_frames=int(ctx_db_mel.shape[1]))
-    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        mel_pno = model.sample_mel(
-            roll_cond=torch.from_numpy(rf_pno.roll_cond).unsqueeze(0).to(device),
-            inst_id=torch.tensor([STEM_INST_TO_ID["piano"]], device=device, dtype=torch.long),
-            context_mel=ctx_db_mel,
-            steps=24, guidance_scale=1.8, seed=42,
-        )
-    wav_pno = voc(mel_pno.transpose(1, 2).float()).squeeze().cpu().numpy().astype(np.float32)
+    with torch.inference_mode():
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            mel_pno = model.sample_mel(
+                roll_cond=torch.from_numpy(rf_pno.roll_cond).unsqueeze(0).to(device),
+                inst_id=torch.tensor([STEM_INST_TO_ID["piano"]], device=device, dtype=torch.long),
+                context_mel=ctx_db_mel,
+                steps=24, guidance_scale=1.8, seed=42,
+            )
+        wav_pno = voc(mel_pno.transpose(1, 2).float()).squeeze().cpu().numpy().astype(np.float32)
     wav_pno = wav_pno * (0.85 / (float(np.max(np.abs(wav_pno))) + 1e-9))
     L_all = min(L_mix, len(wav_pno))
     band = (0.42 * wav_drm[:L_all] + 0.32 * wav_bas[:L_all] + 0.34 * wav_pno[:L_all]).astype(np.float32)

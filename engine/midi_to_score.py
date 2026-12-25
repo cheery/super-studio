@@ -7,8 +7,12 @@ when no checkpoint is present (offline CI / fresh machines).
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
+import subprocess
+import sys
+import threading
 from typing import Any, Sequence
 
 from core.score_transcribe import (
@@ -26,15 +30,28 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MIDI_TO_SCORE_CKPT = REPO_ROOT / "models" / "midi_to_score_v1.pt"
 
 
+def resolve_midi_to_score_checkpoint(path: str | Path | None = None) -> Path:
+    """Resolve `midi_to_score_v1.pt` from explicit path, `<repo>/models/`, or `~/super-studio-models/`."""
+    if path is not None:
+        return Path(path).expanduser()
+    for cand in (DEFAULT_MIDI_TO_SCORE_CKPT, Path.home() / "super-studio-models" / "midi_to_score_v1.pt"):
+        if cand.is_file():
+            return cand
+    return DEFAULT_MIDI_TO_SCORE_CKPT
+
+
 class MidiToScoreTranscriber:
-    """Fast CPU rolling-window neural MIDI-to-Score transcriber with clean heuristic fallback."""
+    """Fast CPU rolling-window neural MIDI-to-Score transcriber with persistent venv bridge & heuristic fallback."""
 
     def __init__(self, checkpoint_path: str | Path | None = None, *, device: str = "cpu") -> None:
-        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else DEFAULT_MIDI_TO_SCORE_CKPT
+        self.checkpoint_path = resolve_midi_to_score_checkpoint(checkpoint_path)
         self.device = device
         self._model: Any = None
         self._loaded_path: str | None = None
         self._load_attempted: bool = False
+        self._use_worker: bool = False
+        self._worker_proc: subprocess.Popen[str] | None = None
+        self._worker_lock = threading.Lock()
 
     def _ensure_model(self) -> Any | None:
         if self._model is not None and self._loaded_path == str(self.checkpoint_path):
@@ -55,14 +72,91 @@ class MidiToScoreTranscriber:
             m = StreamingMidiToScoreModel(cfg).eval().to(self.device)
             m.load_state_dict(ck["state_dict"], strict=True)
             self._model = m
+            self._use_worker = False
             return self._model
-        except Exception:
+        except ImportError:
+            # Desktop UI runs under system python3 without torch -> bridge cleanly to the torch venv on CPU!
+            try:
+                from engine.svs_engine import resolve_svs_python
+
+                py_exec = resolve_svs_python()
+                if Path(py_exec).is_file() and str(py_exec) != sys.executable:
+                    self._use_worker = True
+            except Exception:
+                self._use_worker = False
             self._model = None
             return None
+        except Exception:
+            self._model = None
+            self._use_worker = False
+            return None
+
+    def _predict_via_worker(self, ordered: Sequence[RawMidiNote]) -> tuple[list[NoteScorePrediction], bool] | None:
+        from engine.svs_engine import resolve_svs_python
+
+        py_exec = resolve_svs_python()
+        if not Path(py_exec).is_file():
+            return None
+        req = {
+            "checkpoint_path": str(self.checkpoint_path),
+            "notes": [
+                {
+                    "pitch": int(n.pitch),
+                    "onset_sec": round(float(n.onset_sec), 6),
+                    "dur_sec": round(float(n.dur_sec), 6),
+                    "velocity": int(n.velocity),
+                    "channel": int(n.channel),
+                }
+                for n in ordered
+            ],
+        }
+        with self._worker_lock:
+            try:
+                if self._worker_proc is None or self._worker_proc.poll() is not None:
+                    self._worker_proc = subprocess.Popen(
+                        [str(py_exec), "-m", "engine.midi_to_score", "--serve"],
+                        cwd=str(REPO_ROOT),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        bufsize=1,
+                    )
+                assert self._worker_proc.stdin is not None and self._worker_proc.stdout is not None
+                self._worker_proc.stdin.write(json.dumps(req) + "\n")
+                self._worker_proc.stdin.flush()
+                line = self._worker_proc.stdout.readline()
+                if not line:
+                    self._worker_proc.kill()
+                    self._worker_proc = None
+                    return None
+                resp = json.loads(line)
+                if not resp.get("ok") or not resp.get("used_neural"):
+                    return None
+                preds = [
+                    NoteScorePrediction(
+                        beat_dur_sec=float(p["beat_dur_sec"]),
+                        subdiv_12=int(p["subdiv_12"]),
+                        dur_class=int(p["dur_class"]),
+                        voice_id=int(p["voice_id"]),
+                        downbeat_prob=float(p.get("downbeat_prob", 0.0)),
+                        phrase_break_prob=float(p.get("phrase_break_prob", 0.0)),
+                    )
+                    for p in resp["preds"]
+                ]
+                return preds, True
+            except Exception:
+                if self._worker_proc is not None:
+                    try:
+                        self._worker_proc.kill()
+                    except Exception:
+                        pass
+                    self._worker_proc = None
+                return None
 
     @property
     def is_neural_ready(self) -> bool:
-        return self._ensure_model() is not None
+        return (self._ensure_model() is not None) or (self._use_worker and self.checkpoint_path.is_file())
 
     def predict(self, notes: Sequence[RawMidiNote]) -> tuple[list[NoteScorePrediction], bool]:
         if not notes:
@@ -70,6 +164,10 @@ class MidiToScoreTranscriber:
         ordered = sort_raw_notes(notes)
         model = self._ensure_model()
         if model is None:
+            if self._use_worker and self.checkpoint_path.is_file():
+                w_out = self._predict_via_worker(ordered)
+                if w_out is not None:
+                    return w_out
             return heuristic_predict_note_score(ordered), False
 
         import torch
@@ -131,6 +229,7 @@ class MidiToScoreTranscriber:
         *,
         time_sig: str = "4/4",
         split_voices: bool = True,
+        reference_bpm: float | None = None,
     ) -> TranscribedScoreResult:
         ordered = sort_raw_notes(notes)
         preds, used_neural = self.predict(ordered)
@@ -140,6 +239,7 @@ class MidiToScoreTranscriber:
             time_sig=time_sig,
             split_voices=split_voices,
             used_neural=used_neural,
+            reference_bpm=reference_bpm,
         )
 
 
@@ -232,11 +332,13 @@ def transcribe_midi_events(
     time_sig: str = "4/4",
     split_voices: bool = True,
     checkpoint_path: str | Path | None = None,
+    reference_bpm: float | None = None,
 ) -> TranscribedScoreResult:
     return get_default_transcriber(checkpoint_path).transcribe(
         notes,
         time_sig=time_sig,
         split_voices=split_voices,
+        reference_bpm=reference_bpm,
     )
 
 
@@ -264,6 +366,7 @@ def transcribe_phrase_notes(
         time_sig=time_sig,
         split_voices=split_voices,
         checkpoint_path=checkpoint_path,
+        reference_bpm=source_bpm,
     )
 
 
@@ -332,6 +435,58 @@ def transcribe_midi_file(
         split_voices=split_voices,
         checkpoint_path=checkpoint_path,
     )
+
+
+def _serve_stdio() -> int:
+    """Persistent CPU JSON-lines inference worker for system-Python callers without `torch`."""
+    cache: dict[str, MidiToScoreTranscriber] = {}
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            ck_p = str(req.get("checkpoint_path") or resolve_midi_to_score_checkpoint())
+            tr = cache.get(ck_p)
+            if tr is None:
+                tr = MidiToScoreTranscriber(ck_p, device="cpu")
+                cache[ck_p] = tr
+            raw = [
+                RawMidiNote(
+                    pitch=int(n["pitch"]),
+                    onset_sec=float(n["onset_sec"]),
+                    dur_sec=float(n["dur_sec"]),
+                    velocity=int(n.get("velocity", 96)),
+                    channel=int(n.get("channel", 0)),
+                )
+                for n in (req.get("notes") or [])
+            ]
+            preds, used_neural = tr.predict(raw)
+            resp = {
+                "ok": True,
+                "used_neural": bool(used_neural),
+                "preds": [
+                    {
+                        "beat_dur_sec": round(p.beat_dur_sec, 6),
+                        "subdiv_12": int(p.subdiv_12),
+                        "dur_class": int(p.dur_class),
+                        "voice_id": int(p.voice_id),
+                        "downbeat_prob": round(p.downbeat_prob, 5),
+                        "phrase_break_prob": round(p.phrase_break_prob, 5),
+                    }
+                    for p in preds
+                ],
+            }
+        except Exception as exc:  # noqa: BLE001
+            resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    if "--serve" in sys.argv[1:]:
+        raise SystemExit(_serve_stdio())
 
 
 __all__ = [

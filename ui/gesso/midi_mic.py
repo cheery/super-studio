@@ -215,7 +215,12 @@ class GessoMidiMicMixin:
     def _current_midi_beat(self) -> float:
         if self._midi_beat_override is not None:
             return max(0.0, float(self._midi_beat_override))
+        if getattr(self, "_midi_waiting_first_note", False):
+            return 0.0
         bpm = max(30.0, float(self._get_bpm()))
+        if self._midi_quantize.strip().lower() == "smart" and self._midi_session is not None:
+            elapsed = max(0.0, time.monotonic() - self._midi_rec_start_mono)
+            return self._midi_rec_start_beat + elapsed * bpm / 60.0
         if self.is_playing and self.audio is not None and self.audio.backend != "headless":
             return max(0.0, float(self.audio.position_sec) * bpm / 60.0)
         elapsed = max(0.0, time.monotonic() - self._midi_rec_start_mono)
@@ -258,12 +263,14 @@ class GessoMidiMicMixin:
         lead_b = self._phrase_lead_beats(phr)
         tail_b = self._phrase_tail_beats(phr)
         p_bars = float(phr.payload.get("length_bars", 4.0))
+        is_smart = raw_q.strip().lower() == "smart"
         self._midi_quantize = raw_q
         self._midi_rec_mode = mode
         self._midi_rec_start_mono = time.monotonic()
         self._midi_rec_start_beat = 0.0
-        self._midi_rec_phrase_beats = max(bpb, lead_b + p_bars * bpb + tail_b)
-        self._midi_rec_count_in_beats = 0 if raw_q.strip().lower() == "smart" else 4
+        self._midi_waiting_first_note = is_smart
+        self._midi_rec_phrase_beats = 0.0 if is_smart else max(bpb, lead_b + p_bars * bpb + tail_b)
+        self._midi_rec_count_in_beats = 0 if is_smart else 4
         self._midi_in_turnaround = False
         self._midi_started_playback = False
         self._midi_session = MidiRecordingSession(
@@ -274,8 +281,8 @@ class GessoMidiMicMixin:
         )
         # Companion phrase CC recorder (`SPEC-057` / `WRK-064`): captures Mod Wheel & learned WASM knobs in the same pass!
         self._midi_phrase_cc_session = MidiCCRecordingSession(track_id=phrase_id)
-        # Start live playback (if audio device active and stopped) beginning on the 4-beat metronome count-in!
-        if self.audio is not None and self.audio.backend != "headless":
+        # Smart Rubato waits silently until the first key is pressed (no click / no premature sweep!).
+        if not is_smart and self.audio is not None and self.audio.backend != "headless":
             if not self.is_playing:
                 try:
                     bpm = max(30.0, float(self._get_bpm()))
@@ -315,6 +322,7 @@ class GessoMidiMicMixin:
         self._midi_session = None
         self._midi_phrase_cc_session = None
         self._midi_started_playback = False
+        self._midi_waiting_first_note = False
         self._midi_rec_phrase_beats = 0.0
         self._midi_in_turnaround = False
         self._live_melody_sig = None
@@ -1070,19 +1078,26 @@ class GessoMidiMicMixin:
         # 2. Capture into active recording session if armed
         sess = self._midi_session
         if sess is not None:
-            raw_b = self._current_midi_beat()
-            in_ci, _clk, phr_b = self._midi_rec_turnaround_state(raw_b)
-            if not in_ci:
-                sess.on_event(ev, raw_b)
-            else:
-                # During the 4-beat metronome count-in turnaround:
-                # - Note-Off / Sustain release closes any held end-of-bar notes cleanly at `phr_b`
-                # - Early human anticipation right before Beat 1 (last 1/4 beat) snaps cleanly to Beat 0!
-                is_note_on = ev.kind == "note_on" and ev.velocity > 0
-                if not is_note_on:
-                    sess.on_event(ev, phr_b)
-                elif raw_b >= phr_b + max(1, int(self._midi_rec_count_in_beats)) - 0.25:
+            if getattr(self, "_midi_waiting_first_note", False):
+                if ev.kind == "note_on" and ev.velocity > 0:
+                    self._midi_waiting_first_note = False
+                    self._midi_rec_start_mono = time.monotonic()
+                    self._midi_rec_start_beat = 0.0
                     sess.on_event(ev, 0.0)
+            else:
+                raw_b = self._current_midi_beat()
+                in_ci, _clk, phr_b = self._midi_rec_turnaround_state(raw_b)
+                if not in_ci:
+                    sess.on_event(ev, raw_b)
+                else:
+                    # During the 4-beat metronome count-in turnaround:
+                    # - Note-Off / Sustain release closes any held end-of-bar notes cleanly at `phr_b`
+                    # - Early human anticipation right before Beat 1 (last 1/4 beat) snaps cleanly to Beat 0!
+                    is_note_on = ev.kind == "note_on" and ev.velocity > 0
+                    if not is_note_on:
+                        sess.on_event(ev, phr_b)
+                    elif raw_b >= phr_b + max(1, int(self._midi_rec_count_in_beats)) - 0.25:
+                        sess.on_event(ev, 0.0)
         self._midi_dirty_ui = True
 
     def _poll_live_io_ui(self) -> None:
@@ -1436,7 +1451,7 @@ class GessoMidiMicMixin:
                 ctx.toast("Select a phrase to Smart-Score transcribe")
                 return
             r = self.run_command(format_command("midi.to_score", phr.id, split_voices=True), toast=False)
-            ctx.toast(r.message if r.ok else f"Smart Score failed: {r.message}")
+            ctx.toast(r.summary if r.ok else f"Smart Score failed: {r.summary}")
             self._render_studio(ctx)
 
         @nb.on_click("btn_pr_smart_score")
@@ -1711,9 +1726,13 @@ class GessoMidiMicMixin:
         )
         phr = self._active_phrase()
         target_lbl = (
-            f"REC b{self._current_midi_beat():.1f}"
-            if is_rec
-            else (f"CC b{self._current_midi_cc_beat():.1f}" if cc_rec else (_display_name(phr) if phr else "No phrase"))
+            "⏳ Wait Note…"
+            if (is_rec and getattr(self, "_midi_waiting_first_note", False))
+            else (
+                f"REC b{self._current_midi_beat():.1f}"
+                if is_rec
+                else (f"CC b{self._current_midi_cc_beat():.1f}" if cc_rec else (_display_name(phr) if phr else "No phrase"))
+            )
         )
         ov.text(
             mx + 400.0, my + 190.0,

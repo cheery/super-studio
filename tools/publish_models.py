@@ -26,6 +26,26 @@ LICENSE_ID = "cc-by-nc-sa-4.0"
 DEFAULT_HF_REPO = "henrituhola/super-studio-models"
 
 MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "finnish_svs_v3": {
+        "file": "finnish_svs_v3.pt",
+        "role": "vocal_svs",
+        "params": "78.9M",
+        "architecture": "OT-CFM ConvNeXt+RoPE DiT + Continuous Timbre Controls (Loudness/Effort/Breathiness) + Perceiver Timbre -> BigVGAN-v2 (44.1 kHz, 128-mel)",
+        "languages": ["fi", "en", "de", "it", "es"],
+        "metrics": "best_fi_val_loss=0.1816 (step 10k), whisper=-25.1dB/effort=0.60/breathy=0.37 -> belt=-17.3dB/effort=0.68/breathy=0.25",
+        "description": (
+            "Continuous Emotional Timbre Finnish SVS v3 model (`WRK-013` / `SPEC-070`). Warm-started with "
+            "bit-exact 0.00e+00 identity from `finnish_svs_v2` and trained with GTSinger Pharyngeal + "
+            "frame-level effort/breathiness conditioning for smooth whisper -> intimate -> full-power belt transitions."
+        ),
+        "recommended_params": {
+            "steps": 24,
+            "guidance_scale": 2.0,
+            "expression_mode": "auto",
+            "expression_strength": 0.55,
+            "vocoder": "nvidia/bigvgan_v2_44khz_128band_512x",
+        },
+    },
     "finnish_svs_v2": {
         "file": "finnish_svs_v2.pt",
         "role": "vocal_svs",
@@ -63,6 +83,25 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
             "expr_cfg": 1.6,
         },
     },
+    "stem_synth_v2": {
+        "file": "stem_synth_v2.pt",
+        "role": "instrument_stem",
+        "params": "58.9M",
+        "architecture": "OT-CFM 13-Class MIDI-to-Stem (12 Pitched + Neural Drums) + Native Polyphonic MPE (pitch_frac/f0) + Sibling Band Context Mel -> BigVGAN-v2 (44.1 kHz, 128-mel)",
+        "languages": [],
+        "metrics": "best_val_loss=0.10804 (step 14k on L40S, 12,359 segments: Groove Drums + Slakh2100 Context + URMP MPE), violin_mpe_oct_fold=97.0%, ctx_piano_chroma=0.9867, ctx_bass_chroma=0.9253",
+        "description": (
+            "Stem Synth v2 (`WRK-007-full` / `SPEC-072`): adds expressive neural acoustic drums (Google Magenta Groove MIDI Dataset), "
+            "native polyphonic MPE continuous pitch bends/slides/vibrato (URMP `torchfcpe` F0 + `SPEC-026` Note Shells), "
+            "and cross-element sibling-band context conditioning (`mix - target_stem`) in < 1.3 GB VRAM alongside SVS."
+        ),
+        "recommended_params": {
+            "steps": 24,
+            "guidance_scale": 2.0,
+            "tail_sec": 1.5,
+            "vocoder": "nvidia/bigvgan_v2_44khz_128band_512x",
+        },
+    },
     "stem_synth_v1": {
         "file": "stem_synth_v1.pt",
         "role": "instrument_stem",
@@ -81,6 +120,23 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
             "guidance_scale": 2.0,
             "tail_sec": 1.5,
             "vocoder": "nvidia/bigvgan_v2_44khz_128band_512x",
+        },
+    },
+    "midi_to_score_v1": {
+        "file": "midi_to_score_v1.pt",
+        "role": "midi_to_score",
+        "params": "6.11M",
+        "architecture": "Bounded-Lookahead Streaming RoPE Transformer (14-D Note Features -> Local Tempo, 1/12 Straight+Triplet Subdiv, Duration, RH/LH Voice Split)",
+        "languages": [],
+        "metrics": "7.5ms CPU inference, val_bpm_mape=10.17%, subdiv=74.7%, dur=78.5%, voice=90.2% (105.6 vs 106.5 BPM, 48/48 RH/LH, 16/16 triplets)",
+        "description": (
+            "Pure-CPU Streaming MIDI-to-Score Partituuri Transcriber (`WRK-012` / `SPEC-071`) trained on "
+            "1,067 human rubato ASAP classical performances + 288 Slakh2100 multi-instrument scores + triplet etudes. "
+            "Recovers rubato tempo, exact straight & triplet notation, and two-hand voice separation with zero GPU contention."
+        ),
+        "recommended_params": {
+            "device": "cpu",
+            "split_voices": True,
         },
     },
     "gesture_controller_v1": {
@@ -175,9 +231,10 @@ tags:
 
 # Super Studio Models (`super-studio-models`)
 
-Standalone lightweight **Super-Instrument 2.0** Flow-Matching neural models for **Super Studio** (and external synthesizers like **Gestate**):
-- **Finnish SVS 2.0 (`finnish_svs_v2.pt` + `finnish_svs_flow_expr_v2.pt`)** — 78.9M dry studio Finnish singing & zero-shot voice cloning + 9.4M Flow-Matching vibrato/duration expression.
-- **Polyphonic MIDI-to-Stem Synth (`stem_synth_v1.pt`)** — 58.5M dry acoustic/electric instrument synthesizer across 12 studio classes.
+Standalone lightweight **Super-Instrument 2.0** Flow-Matching & Transformer neural models for **Super Studio** (and external synthesizers like **Gestate**):
+- **Finnish SVS v3 (`finnish_svs_v3.pt` + `finnish_svs_flow_expr_v2.pt`)** — 78.9M dry studio Finnish singing with continuous whisper → intimate → belt timbre control & zero-shot voice cloning.
+- **Stem Synth v2 (`stem_synth_v2.pt`)** — 58.9M polyphonic MIDI-to-Stem synthesizer across 12 pitched instruments + expressive neural acoustic drums, native MPE pitch-bend/vibrato, and band-context conditioning.
+- **Streaming MIDI-to-Score Transcriber (`midi_to_score_v1.pt`)** — 6.11M pure-CPU (`7.5 ms`) rubato/triplet/RH-LH score transcriber.
 - **Neural Expressive Gesture Controller (`gesture_controller_v1.pt`)** — 5.75M MIDI → 6-channel 100 Hz continuous control signal generator (`pitch_dev_cents, amplitude, brightness, noisiness, onset_impulse, voicing`).
 - **Curated Studio Voice References (`voices/`, {n_voices} clips)** — public dataset reference clips for zero-shot singer selection.
 
@@ -214,6 +271,7 @@ Released under **CC-BY-NC-SA 4.0** (`{LICENSE_ID}`) to honor the non-commercial 
 - **Finnish Speech (22–48 kHz):** Mozilla Common Voice 22.0 (`CC0`), EuroSpeech-24kHz (`CC-BY-4.0`), CSS10 Finnish (`CC0`)
 - **Studio Singing (48 kHz):** GTSinger (`CC-BY-NC-SA-4.0`) + distilled Stage 5 Finnish singing (`CC-BY-NC-SA-4.0`)
 - **Solo & Multitrack Instruments:** URMP (`CC-BY-NC`), Slakh2100 (`CC-BY-4.0`)
+- **Acoustic Drums & Rubato Performances:** Google Magenta Groove MIDI Dataset (`CC-BY-4.0`), ASAP Dataset (`CC-BY-NC-SA-4.0`)
 """
 
 

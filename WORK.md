@@ -4,10 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-### WRK-007-full: [Modal — Month 3] Expressive Neural Drums & Percussion + Polyphonic MPE Pitch-Bend (`pitch_frac` / `f0_hz`) + Cross-Element Context-Conditioned Stem Synth (`SPEC-072`)
-- **Because:** `WRK-007-light` covered 12 pitched instruments on a discrete 88-key MIDI grid with zero drums/percussion (not even a triangle!) and no native continuous per-note pitch bend (currently bridged by post-render phase-vocoder DSP in `SPEC-026`), yet expressive drumming (ghost notes, hi-hat sizzle/openness, rimshots, brush/cymbal swells, percussion, and band-locked groove micro-timing), native polyphonic per-note MPE pitch slides/vibrato (`pitch_frac ∈ [-0.5, +0.5]` semitone channel per key + continuous `f0_hz` on solo URMP strings/brass/woodwinds/bass), and cross-element groove/harmony context conditioning (piano/bass/drums listening to each other & vocals) are central to cohesive full-band music without 4B models.
-- **Spec:** `specs/072-stem-synth-v2-drums-mpe-context.md`
-- **Postcondition:** Expressive neural drum/percussion + native MPE continuous-pitch (`pitch_frac` / `f0_hz` driving `SPEC-026` `slide`/`vibrato` Note Shells without DSP pitch-warping) + context-conditioned stem synth (`models/stem_synth_v2.pt`) renders cohesive multi-stem grooves with expressive slides, ghost-note/cymbal dynamics, and harmonic lock, fitting concurrently in local XPU memory alongside SVS 2.0.
+*(Empty — ready to pull next card from `## Next`)*
 
 ## Next (Ordered Roadmap)
 
@@ -23,6 +20,11 @@
 ## Done
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-063`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-007-full: [Modal — Month 3] Expressive Neural Drums & Percussion + Polyphonic MPE Pitch-Bend (`pitch_frac` / `f0_hz`) + Cross-Element Context-Conditioned Stem Synth (`SPEC-072`)
+- **Because:** `WRK-007-light` covered 12 pitched instruments on a discrete 88-key MIDI grid with zero drums/percussion and no native continuous per-note pitch bend or sibling-band acoustic context conditioning.
+- **Spec:** `specs/072-stem-synth-v2-drums-mpe-context.md`
+- **Postcondition:** Shipped 100% backward-compatible 13-class `StemFlowConfig.default_v2()` (`STEM_INSTRUMENTS` appending `"drums"` at id `12` while keeping `allow_drums=False` default for `SPEC-011 NEG-01`), native `mpe_cond [T, 90]` (`SPEC-026` slide/vibrato/fall Note Shells + `torchfcpe` continuous `f0_hz`), and zero-initialized `mpe_proj` + `context_proj` (`0.00e+00` warm-start identity vs `stem_synth_v1.pt`, `58.9M` params) in `engine/{stem_planner,stem_model}.py`; trained `models/stem_synth_v2.pt` on Modal (`engine/training/modal_stem_v2.py`: `4,364` real human Google Magenta Groove MIDI acoustic drum segments + `7,995` Slakh2100 sibling-band context & URMP `torchfcpe` MPE segments = `12,359` total, `14k` steps on `1x L40S` in `27.45 min`, `best_val_loss=0.10804` beating `v1`'s `0.1163`); wired `engine/{stem_worker,stem_engine,runner}.py` (automatic sibling-Track context WAV mixing when `stem_context=true`, native MPE bypassing DSP pitch-warping, drum pitch-eval skip), fail-closed `voice.update ... stem_context=true|false`, and Voice Editor (`Drums & Percussion (Neural)`, `v2`/`v1` selector, `✦ Band Context` toggle); packaged & published `finnish_svs_v3.pt`, `midi_to_score_v1.pt`, and `stem_synth_v2.pt` to `~/super-studio-models/` (`tools/publish_models.py`); verified by `tests/test_wrk007_stem_synth_v2.py` + local Intel Arc XPU showcase renders & mandatory ear-checks (`/tmp/eval_stem_v2/01_neural_drums_groove.wav`, `02_mpe_violin_slide_vibrato.wav` `oct_fold=97.0%`, `03_bass_context_locked.wav` `chroma=0.9253`, `04_full_band_cohesive_mix.wav` `piano chroma=0.9867 / oct_fold=95.7%`, `4.8–5.7 s` warm XPU), headless PNG `/tmp/wrk007_stem_v2_voice_ui.png`, and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
 
 ### WRK-012: [Modal — Month 3] Streaming MIDI-to-Score Partituuri Transcriber (Inverse of `WRK-011`) (`SPEC-071`)
 - **Because:** Rigid DAW grid quantization destroys rubato, triplets (`1/3`, `2/3`), and two-hand voice separation unless playing to a strict click track.

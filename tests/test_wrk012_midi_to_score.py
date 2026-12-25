@@ -232,3 +232,49 @@ def test_neural_model_tiny_forward_loss_and_checkpoint_roundtrip(tmp_path: Path)
     res = transcribe_midi_events(raw, checkpoint_path=ckpt_p)
     assert res.used_neural is True
     assert len(res.all_notes) == len(raw)
+
+
+def test_bug076_smart_score_button_callback_uses_summary_and_zero_crash(tmp_path: Path) -> None:
+    """BUG-076: Clicking `btn_pr_smart_score` / `btn_midi_smart_score` uses `r.summary` cleanly with zero crash."""
+    app = GessoStudioApp(tmp_path / "proj_bug076", enable_audio=False)
+    try:
+        phr = app.controller.graph.nodes(kind="phrase")[0]
+        app.selected_node_id = phr.id
+        with app.gesso.HeadlessSession(app.notebook, 1219, 686, software=True) as ui:
+            ui.apply(app.notebook.build_update_messages())
+            for btn_id in ("btn_pr_smart_score", "btn_midi_smart_score"):
+                handlers = [h for wid, h in app.notebook._click_handlers if wid == btn_id]
+                assert handlers, f"Missing click handler for {btn_id}"
+                before_n = len(app.controller.graph.nodes(kind="phrase"))
+                handlers[0](app.notebook.ctx)
+                assert len(app.controller.graph.nodes(kind="phrase")) >= before_n + 1
+    finally:
+        app.close()
+
+
+def test_bug077_neural_reconstruction_preserves_monotonic_melody_and_barlines() -> None:
+    """BUG-077: Hybrid PLL + trust-region phase & duration guards prevent collapsed chords and tempo drift."""
+    from core.score_transcribe import NoteScorePrediction, reconstruct_score_notes
+
+    raw_mel = [
+        RawMidiNote(60, 0.00, 0.45, 90),
+        RawMidiNote(62, 0.48, 0.22, 85),
+        RawMidiNote(64, 0.72, 0.24, 92),
+        RawMidiNote(65, 0.99, 0.48, 95),
+        RawMidiNote(67, 1.50, 0.16, 88),
+        RawMidiNote(65, 1.67, 0.16, 84),
+        RawMidiNote(64, 1.84, 0.16, 82),
+        RawMidiNote(62, 2.02, 0.95, 96),
+    ]
+    # Adversarial neural predictions: halved tempo (~65 BPM), all subdiv_12=0, chopped dur_class=1 (0.1667)
+    bad_preds = [
+        NoteScorePrediction(beat_dur_sec=0.92, subdiv_12=0, dur_class=1, voice_id=0)
+        for _ in raw_mel
+    ]
+    res = reconstruct_score_notes(raw_mel, bad_preds, time_sig="4/4", used_neural=True, reference_bpm=120.0)
+    beats = [n["start_beat"] for n in res.all_notes]
+    # Strict monotonic advance: zero sequential notes collapsed onto the same beat!
+    assert all(beats[i] < beats[i + 1] for i in range(len(beats) - 1)), beats
+    # Final downbeat stays locked on beat 4.0 (zero barline drift) and keeps sustained duration >= 1.5 beats!
+    assert abs(beats[-1] - 4.0) <= 0.10, beats
+    assert res.all_notes[-1]["dur_beats"] >= 1.5, res.all_notes[-1]
