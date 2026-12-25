@@ -33,10 +33,20 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
     def _resolve_step_lane_mode(self, phrase: Node | None, voice: Node | None) -> str:
         if self.step_lane_mode in ("kit", "scale"):
             return self.step_lane_mode
-        if voice is not None and str(voice.payload.get("engine_id", "")) == "wasm_synth":
-            cart = self._active_wasm_cartridge(voice)
-            if cart is not None and cart.drum_map:
-                return "kit"
+        if voice is not None:
+            eng_id = str(voice.payload.get("engine_id", ""))
+            if eng_id == "wasm_synth":
+                cart = self._active_wasm_cartridge(voice)
+                if cart is not None and cart.drum_map:
+                    return "kit"
+            elif eng_id == "stem_synth":
+                if str((voice.payload.get("default_params") or {}).get("instrument") or "").strip().lower() == "drums":
+                    return "kit"
+            elif eng_id == "sampler":
+                scfg = (voice.payload.get("default_params") or {}).get("sampler")
+                if isinstance(scfg, Mapping) and str(scfg.get("play_mode", "slices")).strip().lower() == "slices":
+                    if scfg.get("slices"):
+                        return "kit"
         if phrase is not None:
             notes = list(phrase.payload.get("notes") or ())
             if notes:
@@ -46,15 +56,49 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         return "scale"
 
     def _step_sequencer_lanes(self, phrase: Node | None, voice: Node | None) -> list[tuple[int, str, int]]:
-        """Return 8 `(midi_pitch, label, accent_hex)` lanes top-to-bottom for the Step Sequencer."""
+        """Return `(midi_pitch, label, accent_hex)` lanes top-to-bottom for the Step Sequencer (`BUG-083`)."""
         mode = self._resolve_step_lane_mode(phrase, voice)
         if mode == "kit":
-            dm: dict[int, str] = {}
-            if voice is not None and str(voice.payload.get("engine_id", "")) == "wasm_synth":
-                cart = self._active_wasm_cartridge(voice)
-                if cart is not None:
-                    dm = cart.drum_map
-            base_kit = [
+            gm_colors = {
+                36: 0xEF4444,
+                38: 0xF97316,
+                37: 0xA855F7,
+                39: 0xEC4899,
+                45: 0x38BDF8,
+                42: 0xFDE047,
+                46: 0xFBBF24,
+                49: 0xF59E0B,
+                51: 0x22D3EE,
+                54: 0x34D399,
+            }
+            kit_palette = [0xF59E0B, 0xFBBF24, 0xFDE047, 0x34D399, 0x38BDF8, 0x818CF8, 0xA855F7, 0xEC4899, 0xF97316, 0xEF4444]
+            if voice is not None:
+                eng_id = str(voice.payload.get("engine_id", ""))
+                if eng_id == "wasm_synth":
+                    cart = self._active_wasm_cartridge(voice)
+                    if cart is not None and cart.drum_map:
+                        entries = sorted(((int(p), str(lbl).strip()) for p, lbl in cart.drum_map.items()), reverse=True)
+                        return [
+                            (p, lbl or midi_name(p), gm_colors.get(p, kit_palette[i % len(kit_palette)]))
+                            for i, (p, lbl) in enumerate(entries)
+                        ]
+                elif eng_id == "sampler":
+                    scfg = (voice.payload.get("default_params") or {}).get("sampler")
+                    if isinstance(scfg, Mapping) and str(scfg.get("play_mode", "slices")).strip().lower() == "slices":
+                        raw_sl = list(scfg.get("slices") or ())[:16]
+                        if raw_sl:
+                            base_p = int(scfg.get("base_pitch", 36))
+                            lanes_s = [
+                                (
+                                    min(127, max(0, base_p + i)),
+                                    str(sl.get("label") or f"Slice {i + 1}").strip(),
+                                    kit_palette[i % len(kit_palette)],
+                                )
+                                for i, sl in enumerate(raw_sl)
+                            ]
+                            lanes_s.reverse()
+                            return lanes_s
+            return [
                 (49, "Crash", 0xF59E0B),
                 (46, "Open Hat", 0xFBBF24),
                 (42, "Closed Hat", 0xFDE047),
@@ -64,7 +108,6 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                 (38, "Snare", 0xF97316),
                 (36, "Kick", 0xEF4444),
             ]
-            return [(p, dm.get(p, lbl), col) for p, lbl, col in base_kit]
 
         key_str = self._get_key()
         try:

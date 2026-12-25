@@ -102,11 +102,13 @@ def test_gesso_step_sequencer_kit_and_scale_views_and_screenshots(tmp_path: Path
             assert app._resolve_step_lane_mode(app._active_phrase(), app._active_voice()) == "kit"
 
             # Verify live step click through `step_grid` hit region mutates canonical phrase notes!
+            lanes = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
+            assert len(lanes) == 10 and lanes[-1][0] == 36
             n_before = len(app.controller.graph.get(pid).payload["notes"])
             gx, gy, gw, gh = app._step_grid_rect
-            # Click Kick (last row = index 7), step 12 (beat 3.0)
+            # Click Kick (last row), step 12 (beat 3.0)
             cx_click = gx + (12.5 * app._step_col_w)
-            cy_click = gy + (7.5 * app._step_row_h)
+            cy_click = gy + ((len(lanes) - 0.5) * app._step_row_h)
             ui.click(cx_click, cy_click)
             ui.apply(app.notebook.build_update_messages())
             n_after = len(app.controller.graph.get(pid).payload["notes"])
@@ -168,3 +170,87 @@ def test_bug028_fast_render_loop_and_step_wheel_bar_paging(tmp_path: Path) -> No
             ui.wheel(gx + gw * 0.5, gy + gh * 0.5, dy=1.0)
             ui.apply(app.notebook.build_update_messages())
             assert app.step_bar_idx == 0
+
+
+def test_bug083_step_sequencer_uses_instrument_drum_map_labels_and_pitches(tmp_path: Path) -> None:
+    """BUG-083: Step Sequencer Kit mode shows the active instrument's real `drum_map` / Sampler slices instead of a hardcoded generic drum kit."""
+    gesso = _import_gesso()
+    with GessoStudioApp(tmp_path / "proj_bug083", enable_audio=False) as app:
+        rp = app.run_command('phrase.create name="Kulkuset Pattern" bars=2')
+        assert rp.ok
+        pid = str(rp.data["node"]["id"])
+
+        # 1. `gestate_shaker_bells_v1` (Kulkuset): must show all 9 mapped articulations (MIDI 84..54)
+        rv_sb = app.run_command('voice.create name="Kulkuset" engine=wasm_synth model=gestate_shaker_bells_v1')
+        assert rv_sb.ok
+        vid_sb = str(rv_sb.data["node"]["id"])
+        app.selection_by_kind["voice"] = vid_sb
+        assert app.run_command(f"focus {pid} open_editor=true").ok
+        app.phrase_view_mode = "steps"
+        app.step_lane_mode = "auto"
+
+        lanes_sb = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
+        assert [p for p, _, _ in lanes_sb] == [84, 83, 82, 71, 70, 69, 56, 55, 54]
+        assert lanes_sb[0][1] == "Sleigh Bells Accent"
+        assert lanes_sb[1][1] == "Sleigh Bells Shake"
+        assert lanes_sb[2][1] == "Sleigh Bells Soft"
+        assert lanes_sb[-1][1] == "Tambourine Hit"
+
+        with gesso.HeadlessSession(app.notebook, 1280, 780, software=True) as ui:
+            ui.apply(app.notebook.build_update_messages())
+            gx, gy, gw, gh = app._step_grid_rect
+            # Click row 0 (Sleigh Bells Accent, MIDI 84) at step 0 and row 8 (Tambourine Hit, MIDI 54) at step 4
+            ui.click(gx + 0.5 * app._step_col_w, gy + 0.5 * app._step_row_h)
+            ui.click(gx + 4.5 * app._step_col_w, gy + 8.5 * app._step_row_h)
+            ui.apply(app.notebook.build_update_messages())
+            pitches = sorted(int(n["pitch"]) for n in app.controller.graph.get(pid).payload["notes"])
+            assert pitches == [54, 84]
+            Path("/tmp/bug083_shaker_bells_steps.png").write_bytes(ui.render_png())
+
+        # 2. `gestate_triangle_v1`: 4 mapped Triangle articulations (MIDI 82..79)
+        rv_tri = app.run_command('voice.create name="Triangle" engine=wasm_synth model=gestate_triangle_v1')
+        assert rv_tri.ok
+        app.selection_by_kind["voice"] = str(rv_tri.data["node"]["id"])
+        lanes_tri = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
+        assert [(p, lbl) for p, lbl, _ in lanes_tri] == [
+            (82, "Bright Apex"),
+            (81, "Open Triangle"),
+            (80, "Muted Triangle"),
+            (79, "Half-Mute"),
+        ]
+
+        # 3. `gestate_cymbal_plate_v1`: all 7 Cymbal Plate articulations (MIDI 57..42)
+        rv_cym = app.run_command('voice.create name="Cymbals" engine=wasm_synth model=gestate_cymbal_plate_v1')
+        assert rv_cym.ok
+        app.selection_by_kind["voice"] = str(rv_cym.data["node"]["id"])
+        lanes_cym = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
+        assert [p for p, _, _ in lanes_cym] == [57, 55, 52, 51, 49, 46, 42]
+        assert lanes_cym[0][1] == "Heavy Crash"
+        assert lanes_cym[-1][1] == "Closed Hat"
+
+        # 4. Sampler voice in `slices` mode: uses actual named slice pads!
+        v_samp = app.controller.graph.create_node(
+            "voice",
+            {
+                "name": "Chopped Loop",
+                "role": "instrument",
+                "engine_id": "sampler",
+                "model_ref": "sampler_v1",
+                "default_params": {
+                    "sampler": {
+                        "play_mode": "slices",
+                        "base_pitch": 48,
+                        "slices": [
+                            {"slice_id": "s1", "start_sec": 0.0, "end_sec": 0.25, "label": "Thump"},
+                            {"slice_id": "s2", "start_sec": 0.25, "end_sec": 0.5, "label": "Snap"},
+                            {"slice_id": "s3", "start_sec": 0.5, "end_sec": 0.75, "label": "Chime"},
+                        ],
+                    }
+                },
+            },
+            name="Chopped Loop",
+        )
+        app.selection_by_kind["voice"] = v_samp.id
+        assert app._resolve_step_lane_mode(app._active_phrase(), app._active_voice()) == "kit"
+        lanes_s = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
+        assert [(p, lbl) for p, lbl, _ in lanes_s] == [(50, "Chime"), (49, "Snap"), (48, "Thump")]

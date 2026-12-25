@@ -489,9 +489,8 @@ class GessoInputHandlersMixin:
                     )
                     if res.ok and res.data.get("action") != "off":
                         self._step_selected_cell = (pitch, beat)
-                        if self.audio is not None:
-                            v_aud = max(0.25, min(1.0, float(res.data.get("velocity", 104)) / 127.0))
-                            self.audio.audition_note(pitch, velocity=v_aud, duration_sec=0.22)
+                        v_aud = max(0.25, min(1.0, float(res.data.get("velocity", 104)) / 127.0))
+                        self._audition_step_pitch(pitch, velocity=v_aud, duration_sec=0.22)
                 return
 
             if rid.startswith("step_len:") and self._handle_step_elektron_pointer(rid, btn, ctx):
@@ -506,8 +505,8 @@ class GessoInputHandlersMixin:
                     ridx = int(rid.split(":", 1)[1])
                 except ValueError:
                     return
-                if 0 <= ridx < len(lanes) and btn == "left" and self.audio is not None:
-                    self.audio.audition_note(int(lanes[ridx][0]), velocity=0.88, duration_sec=0.28)
+                if 0 <= ridx < len(lanes) and btn == "left":
+                    self._audition_step_pitch(int(lanes[ridx][0]), velocity=0.88, duration_sec=0.28)
                 return
 
             if rid.startswith("step_clear:"):
@@ -1487,12 +1486,12 @@ class GessoInputHandlersMixin:
                 w_delta = dx if abs(dx) > 1e-6 else dy
                 self._step_wheel_accum += w_delta
                 steps = 0
-                while self._step_wheel_accum >= 0.45:
+                while self._step_wheel_accum >= 0.55:
                     steps -= 1
-                    self._step_wheel_accum -= 0.45
-                while self._step_wheel_accum <= -0.45:
+                    self._step_wheel_accum -= 0.55
+                while self._step_wheel_accum <= -0.55:
                     steps += 1
-                    self._step_wheel_accum += 0.45
+                    self._step_wheel_accum += 0.55
                 if steps != 0:
                     eff_mode = self._resolve_step_lane_mode(phrase, voice)
                     if mods.get("shift") and eff_mode == "scale":

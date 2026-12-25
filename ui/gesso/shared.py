@@ -151,7 +151,29 @@ GM_DRUM_MAP: dict[int, str] = {
     41: "LoTom", 42: "ClHat", 43: "FlTom", 44: "PdHat", 45: "MidTm", 46: "OpHat",
     47: "HiMid", 48: "HiTom", 49: "Crash", 50: "TomHi", 51: "Ride", 53: "Bell",
 }
-_STEP_DRUM_ALIASES = {"Closed Hat": "ClHat", "Open Hat": "OpHat", "Mid Tom": "Tom", "Tambourine": "Tamb"}
+_STEP_DRUM_ALIASES = {
+    "Closed Hat": "ClHat",
+    "Open Hat": "OpHat",
+    "Mid Tom": "Tom",
+    "Tambourine": "Tamb",
+    "Tambourine Hit": "TmbHit",
+    "Tambourine Shake": "TmbShk",
+    "Tambourine Rim": "TmbRim",
+    "Cabasa Shaker": "Cabasa",
+    "Maracas Forward": "MarFwd",
+    "Maracas Back": "MarBck",
+    "Sleigh Bells Soft": "SlSoft",
+    "Sleigh Bells Shake": "SlShk",
+    "Sleigh Bells Accent": "SlAcc",
+    "Half-Mute": "HfMute",
+    "Muted Triangle": "MutTri",
+    "Open Triangle": "OpnTri",
+    "Bright Apex": "BrApex",
+    "B20 Crash": "Crash",
+    "Bronze Ride": "Ride",
+    "Dark China": "China",
+    "Heavy Crash": "HvCrsh",
+}
 
 BLACK_PCS = {1, 3, 6, 8, 10}
 MAJOR_INTERVALS = {0, 2, 4, 5, 7, 9, 11}

@@ -16,6 +16,26 @@ _PROB_CYCLE: tuple[float, ...] = (1.0, 0.75, 0.5, 0.25)
 
 
 class GessoStepElektronMixin:
+    def _audition_step_pitch(self, pitch: int, *, velocity: float = 0.88, duration_sec: float = 0.25) -> None:
+        """Audition a Step Sequencer pad/lane via the real chambered WASM/Sampler instrument when warm, else instant guide synth (`BUG-083`)."""
+        if self.audio is None:
+            return
+        p_int = max(0, min(127, int(pitch)))
+        vel_f = max(0.2, min(1.2, float(velocity)))
+        fx_spec = self._build_preview_fx_spec(include_pan_in_sig=True) if hasattr(self, "_build_preview_fx_spec") else None
+        if hasattr(self, "_try_play_sampler_midi_note") and self._try_play_sampler_midi_note(p_int, vel_f, 0.0, fx_spec):
+            return
+        if hasattr(self, "_wasm_audition") and hasattr(self, "_effective_voice_payload_with_tuning"):
+            v = self._active_voice()
+            vp_eff = self._effective_voice_payload_with_tuning(v)
+            if vp_eff is not None:
+                hit = self._wasm_audition.get_note_sample(vp_eff, p_int, fx_spec=fx_spec)
+                if hit is not None:
+                    pcm, _is_perc = hit
+                    self.audio.audition_sample(pcm, gain=vel_f, pitch=p_int)
+                    return
+        self.audio.audition_note(p_int, velocity=vel_f, duration_sec=duration_sec)
+
     def _eval_melody_elektron(self, phrase: Node, lead_b: float) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Evaluate Elektron polymeter/prob/P-Locks for live Phrase/Melody preview (`SPEC-068`)."""
         if not has_elektron_features(phrase.payload):
@@ -145,7 +165,8 @@ class GessoStepElektronMixin:
         bpb = beats_per_bar(ts)
         n_steps = steps_per_bar(ts)
         sub_steps = max(1, int(round(beat_subdivision(ts) / 0.25)))
-        rail_w = 146.0
+        max_lbl_len = max((len(lbl) for _, lbl, _ in lanes), default=0)
+        rail_w = 188.0 if (eff_mode == "kit" and max_lbl_len > 11) else 146.0
         col_hdr_h = 20.0
         hscroll_h = 16.0
         lock_bar_h = 34.0
@@ -159,6 +180,8 @@ class GessoStepElektronMixin:
         self._step_grid_rect = (gx, gy, gw, gh)
         self._step_col_w = col_w
         self._step_row_h = row_h
+        if eff_mode == "kit" and getattr(self, "_meter_thread", None) is not None and hasattr(self, "_maybe_prewarm_midi_voice"):
+            self._maybe_prewarm_midi_voice()
 
         lane_lengths = dict((phrase.payload.get("lane_lengths") or {}) if phrase is not None else {})
         bar_start = self.step_bar_idx * bpb
@@ -210,10 +233,11 @@ class GessoStepElektronMixin:
                 fill=C.from_hex(0x111B2E), border_width=1.0, border_color=C.from_hex(0x1E293B),
             )
             sc.rounded_rect(px + 6.0, ry + 5.0, 4.0, max(6.0, row_h - 10.0), corner_radius=2.0, fill=C.from_hex(accent_hex))
+            lbl_fs = 9.5 if (max_lbl_len > 11 or row_h < 28.0) else 10.2
             sc.text(
-                px + 14.0, ry + max(4.0, (row_h - 12.0) * 0.5),
-                self._trunc(label, rail_w - 68.0, 10.2),
-                font_size=10.2, bold=True, color=C.from_hex(0xE2E8F0),
+                px + 14.0, ry + max(4.0, (row_h - (lbl_fs + 1.5)) * 0.5),
+                self._trunc(label, rail_w - 66.0, lbl_fs),
+                font_size=lbl_fs, bold=True, color=C.from_hex(0xE2E8F0),
             )
             sc.hit_region(f"step_row:{r_idx}", px + 4.0, ry + 2.0, rail_w - 58.0, max(12.0, row_h - 4.0), capture_wheel=True, cursor="pointer")
 
