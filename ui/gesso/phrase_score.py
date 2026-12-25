@@ -1490,10 +1490,19 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             rect=(px + 6.0, py + 3.0, 156.0, 22.0),
         )
         pr_ts = self._phrase_time_sig(phrase)
-        pr_m_opts = [(ts, ts) for ts in TIME_SIG_PRESETS]
-        if pr_ts not in TIME_SIG_PRESETS:
-            pr_m_opts.insert(0, (pr_ts, pr_ts))
-        nb.dropdown("phrase_meter_sel", "", pr_m_opts, value=pr_ts, rect=(px + 166.0, py + 3.0, 56.0, 22.0))
+        if bool(getattr(self, "_pr_meter_custom_mode", False)):
+            nb.text_input(
+                "phrase_meter_custom_in", "",
+                value=str(getattr(self, "_pr_meter_custom_str", pr_ts) or pr_ts),
+                placeholder="11/8",
+                rect=(px + 166.0, py + 3.0, 56.0, 22.0),
+            )
+        else:
+            pr_m_opts = [(ts, ts) for ts in TIME_SIG_PRESETS]
+            if pr_ts not in TIME_SIG_PRESETS:
+                pr_m_opts.insert(0, (pr_ts, pr_ts))
+            pr_m_opts.append(("__custom__", "Custom…"))
+            nb.dropdown("phrase_meter_sel", "", pr_m_opts, value=pr_ts, rect=(px + 166.0, py + 3.0, 56.0, 22.0))
 
         if self.phrase_view_mode == "steps":
             sc.text(

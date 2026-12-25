@@ -836,7 +836,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         mic_rec_now = self.mic.is_recording
         nb.button("btn_mic_modal", "● Mic" if mic_rec_now else "◉ Mic", accent=C.from_hex(0xDC2626 if mic_rec_now else (0x0F766E if self.mic.is_monitoring else 0x334155)), rect=(mx_ctrl - 68.0, ty + 3.0, 62.0, 22.0))
         if tw >= 720.0:
-            nb.dropdown("track_meter_sel", "", meter_opts, value=base_ts, rect=(mx_ctrl, ty + 3.0, 56.0, 22.0))
+            self._render_track_meter_widget(nb, base_ts, meter_opts, (mx_ctrl, ty + 3.0, 56.0, 22.0))
             sc.text(mx_ctrl + 62.0, ty + 8.0, "@B", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
             nb.text_input("tr_meter_bar_in", "", value=self._tr_meter_bar_str, rect=(mx_ctrl + 78.0, ty + 3.0, 34.0, 22.0))
             mc_opts = [(ts, ts) for ts in TIME_SIG_PRESETS]

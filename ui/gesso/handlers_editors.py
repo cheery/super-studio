@@ -864,7 +864,12 @@ class GessoEditorHandlersMixin:
         @nb.on_click("btn_new_phrase")
         def _on_new_phrase(ctx: Any) -> None:
             n = len(self._phrases()) + 1
-            res = self.run_command(format_command("phrase.create", name=f"Phrase {n}", bars=4), ctx=ctx)
+            tr = self._active_track()
+            tr_ts = str(tr.payload.get("time_sig") or "4/4") if tr is not None else "4/4"
+            res = self.run_command(
+                format_command("phrase.create", name=f"Phrase {n}", bars=4, time_sig=tr_ts if tr_ts != "4/4" else None),
+                ctx=ctx,
+            )
             if res.ok and res.data.get("node"):
                 nid = str(res.data["node"]["id"])
                 self.run_command(format_command("view.focus", nid, open_editor=True), ctx=ctx, toast=False)

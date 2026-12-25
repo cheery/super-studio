@@ -817,3 +817,15 @@ class GessoAutomationToolsMixin:
         bx = min(grid_right - bw - 2.0, max(grid_x + 2.0, cx - bw * 0.5))
         sc.rounded_rect(bx, view_top + 2.0, bw, 13.0, corner_radius=3.0, fill=C(217, 119, 6, 230))
         sc.text(bx + 4.0, view_top + 3.0, lbl, font_size=8.5, mono=True, bold=True, color=C.from_hex(0xFFFBEB))
+
+    def _render_track_meter_widget(self, nb: Any, base_ts: str, meter_opts: list[tuple[str, str]], rect: tuple[float, float, float, float]) -> None:
+        """Render Track meter dropdown with `Custom…` inline text input fallback for arbitrary `<num>/<den>`."""
+        if bool(getattr(self, "_tr_meter_custom_mode", False)):
+            nb.text_input(
+                "track_meter_custom_in", "",
+                value=str(getattr(self, "_tr_meter_custom_str", base_ts) or base_ts),
+                placeholder="11/8",
+                rect=rect,
+            )
+            return
+        nb.dropdown("track_meter_sel", "", meter_opts + [("__custom__", "Custom…")], value=base_ts, rect=rect)

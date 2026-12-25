@@ -150,3 +150,32 @@ def test_spec025_pos02_and_neg01_mid_track_meter_changes_and_validation(tmp_path
         assert studio.run_command("phrase.set_meter phrase_piano 4/3").ok is False
         assert studio.run_command("track.set_meter track_song 0/4").ok is False
         assert studio.run_command("track.remove_meter track_song bar=1").ok is False
+
+
+def test_odd_meter_presets_custom_input_and_new_phrase_inherits_track_meter(tmp_path: Path) -> None:
+    """Verify `11/8`, `13/8`, `15/16` presets, `Custom…` inline meter entry (`17/16`), and `+ Phrase` inheriting Track meter."""
+    from core import TIME_SIG_PRESETS
+    from ui.gesso_app import GessoStudioApp
+
+    for odd in ("7/4", "11/8", "13/8", "15/16"):
+        assert odd in TIME_SIG_PRESETS
+
+    with GessoStudioApp(tmp_path / "proj_odd_meter", enable_audio=False) as app:
+        tr = app._active_track()
+        assert tr is not None
+        assert app.run_command(f"track.set_meter {tr.id} 11/8").ok
+        app.notebook.handle_event({"type": "ready", "viewport": [1440, 840]})
+
+        # Clicking `+ Phrase` while Track is `11/8` inherits `11/8` automatically!
+        app.notebook.handle_event({"type": "widget_event", "kind": "button", "id": "btn_new_phrase"})
+        p_new = app._active_phrase()
+        assert p_new is not None
+        assert p_new.payload.get("time_sig") == "11/8"
+
+        # Selecting `Custom…` (`__custom__`) switches to text input and accepts any valid `<num>/<den>` (e.g. `17/16`)!
+        app.notebook.handle_event({"type": "widget_event", "kind": "dropdown", "id": "phrase_meter_sel", "value": "__custom__"})
+        assert getattr(app, "_pr_meter_custom_mode", False) is True
+        app.notebook.handle_event({"type": "widget_event", "kind": "text_input", "id": "phrase_meter_custom_in", "value": "17/16", "submitted": True})
+        assert getattr(app, "_pr_meter_custom_mode", False) is False
+        p_upd = app._active_phrase()
+        assert p_upd is not None and p_upd.payload.get("time_sig") == "17/16"

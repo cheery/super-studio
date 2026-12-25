@@ -12,18 +12,22 @@ class CmdPhraseVoiceScoreMixin:
             bars = float(kw.get("bars", "4"))
             lyrics = kw.get("lyrics", "")
             node_id = kw.get("node_id")
+            raw_ts = str(kw.get("time_sig") or "").strip()
+            pl_new: dict[str, Any] = {
+                "name": name,
+                "length_bars": bars,
+                "notes": [],
+                "lyrics_text": lyrics,
+                "language": kw.get("language", "fi"),
+            }
+            if raw_ts and raw_ts != "4/4":
+                pl_new["time_sig"] = raw_ts
             res = c.create_node({
                 "kind": "phrase",
                 "node_id": node_id,
                 "name": name,
                 "label": name,
-                "payload": {
-                    "name": name,
-                    "length_bars": bars,
-                    "notes": [],
-                    "lyrics_text": lyrics,
-                    "language": kw.get("language", "fi"),
-                },
+                "payload": pl_new,
             })
             created_id = str(res["node"]["id"])
             self._call_hook("on_node_selected", created_id)
@@ -31,6 +35,7 @@ class CmdPhraseVoiceScoreMixin:
                 "phrase.create",
                 name=name,
                 bars=int(bars) if bars.is_integer() else bars,
+                time_sig=raw_ts if (raw_ts and raw_ts != "4/4") else None,
                 node_id=created_id,
             )
             return f"Created phrase {name} ({created_id})", res, True, canon

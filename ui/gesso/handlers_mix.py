@@ -350,8 +350,25 @@ class GessoMixHandlersMixin:
         def _on_phrase_meter_sel(ctx: Any) -> None:
             p = self._active_phrase()
             ts = str(ctx.value("phrase_meter_sel")).strip()
+            if ts == "__custom__":
+                self._pr_meter_custom_mode = True
+                self._pr_meter_custom_str = self._phrase_time_sig(p) if p is not None else "11/8"
+                if ctx is not None:
+                    ctx.toast("Type any meter (e.g. 11/8, 13/8, 17/16) + Enter")
+                return
             if p is not None and p.is_editable and ts and ts != self._phrase_time_sig(p):
                 self.run_command(format_command("phrase.set_meter", p.id, ts), ctx=ctx)
+
+        @nb.on_change("phrase_meter_custom_in")
+        def _on_phrase_meter_custom_in(ctx: Any, ev: dict[str, Any]) -> None:
+            val = str(ev.get("value", "")).strip()
+            self._pr_meter_custom_str = val
+            if not ev.get("submitted"):
+                return
+            self._pr_meter_custom_mode = False
+            p = self._active_phrase()
+            if p is not None and p.is_editable and val:
+                self.run_command(format_command("phrase.set_meter", p.id, val), ctx=ctx)
 
         @nb.on_change("pr_mask_sel")
         def _on_pr_mask_sel(ctx: Any) -> None:
@@ -375,8 +392,25 @@ class GessoMixHandlersMixin:
         def _on_track_meter_sel(ctx: Any) -> None:
             tr = self._active_track()
             ts = str(ctx.value("track_meter_sel")).strip()
+            if ts == "__custom__":
+                self._tr_meter_custom_mode = True
+                self._tr_meter_custom_str = str(tr.payload.get("time_sig") or "11/8") if tr is not None else "11/8"
+                if ctx is not None:
+                    ctx.toast("Type any track meter (e.g. 11/8, 13/8, 17/16) + Enter")
+                return
             if tr is not None and tr.is_editable and ts and ts != str(tr.payload.get("time_sig") or "4/4"):
                 self.run_command(format_command("track.set_meter", tr.id, ts), ctx=ctx)
+
+        @nb.on_change("track_meter_custom_in")
+        def _on_track_meter_custom_in(ctx: Any, ev: dict[str, Any]) -> None:
+            val = str(ev.get("value", "")).strip()
+            self._tr_meter_custom_str = val
+            if not ev.get("submitted"):
+                return
+            self._tr_meter_custom_mode = False
+            tr = self._active_track()
+            if tr is not None and tr.is_editable and val:
+                self.run_command(format_command("track.set_meter", tr.id, val), ctx=ctx)
 
         @nb.on_change("tr_meter_bar_in")
         def _on_tr_meter_bar_in(_ctx: Any, ev: dict[str, Any]) -> None:
