@@ -386,6 +386,9 @@ class GessoZenTransportMixin:
         if focal.kind == "phrase" and self.play_mode in ("melody", "realization"):
             in_ci, _clk, _phr_b = self._midi_rec_turnaround_state(beat)
             if self.phrase_view_mode == "steps":
+                # Do not yank `step_bar_idx` away while the user is actively editing or paging bars (`BUG-084`)
+                if getattr(self, "_step_hscroll_drag", False) or (time.monotonic() - float(getattr(self, "_step_manual_nav_at", 0.0))) < 3.0:
+                    return False
                 ts = self._phrase_time_sig(focal)
                 bpb = max(0.25, beats_per_bar(ts))
                 max_bars = max(1, int(math.ceil(float(focal.payload.get("length_bars", 4.0)))))

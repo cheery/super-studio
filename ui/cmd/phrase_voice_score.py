@@ -110,7 +110,7 @@ class CmdPhraseVoiceScoreMixin:
                 out_vel = vel
 
             p["notes"] = notes
-            res = c.update_node(pid, {"payload": p})
+            res = c.update_node(pid, {"payload": p}, include_state=False)
             canon = format_command("step.toggle", pid, pitch=pitch, beat=beat, dur=dur, vel=vel, cycle=cycle)
             return f"Step p={pitch} @ {beat:g} -> {action}", {"action": action, "velocity": out_vel, "count": len(notes), **res}, True, canon
 
@@ -137,7 +137,7 @@ class CmdPhraseVoiceScoreMixin:
                 else:
                     kept.append(n)
             p["notes"] = kept
-            res = c.update_node(pid, {"payload": p})
+            res = c.update_node(pid, {"payload": p}, include_state=False)
             canon = format_command("step.clear_row", pid, pitch=pitch, bar=bar_filter)
             return f"Cleared {removed} step(s) on pitch={pitch}", {"removed": removed, "count": len(kept), **res}, True, canon
 

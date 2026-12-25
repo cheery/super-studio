@@ -143,6 +143,10 @@ class WasmFxCartridge:
 # ---------------------------------------------------------------------------
 
 
+_FX_CARTRIDGE_CACHE_LOCK = threading.Lock()
+_FX_CARTRIDGE_CACHE: dict[str, tuple[tuple[int, int, int, int], WasmFxCartridge]] = {}
+
+
 def load_fx_cartridge(path: Path | str) -> WasmFxCartridge:
     """Load and security-validate a `super-studio-wasm-fx/v1` cartridge directory or `cartridge.json`."""
     p = Path(path).expanduser().resolve()
@@ -150,6 +154,21 @@ def load_fx_cartridge(path: Path | str) -> WasmFxCartridge:
     if not manifest_path.is_file():
         raise WasmCartridgeError(f"FX cartridge manifest not found: {manifest_path}")
     cart_dir = manifest_path.parent
+    cache_key = str(manifest_path)
+    try:
+        m_st = manifest_path.stat()
+    except OSError as exc:
+        raise WasmCartridgeError(f"FX cartridge manifest not found: {manifest_path}") from exc
+    with _FX_CARTRIDGE_CACHE_LOCK:
+        hit = _FX_CARTRIDGE_CACHE.get(cache_key)
+    if hit is not None:
+        sig_cached, cart_cached = hit
+        try:
+            w_st = cart_cached.wasm_path.stat()
+            if sig_cached == (m_st.st_mtime_ns, m_st.st_size, w_st.st_mtime_ns, w_st.st_size):
+                return cart_cached
+        except OSError:
+            pass
     raw_bytes = manifest_path.read_bytes()
     manifest_sha = hashlib.sha256(raw_bytes).hexdigest()
     try:
@@ -253,7 +272,7 @@ def load_fx_cartridge(path: Path | str) -> WasmFxCartridge:
         )
 
     src_cand = cart_dir / "source.ges"
-    return WasmFxCartridge(
+    cart_obj = WasmFxCartridge(
         id=cid,
         name=str(data.get("name") or cid),
         category=str(data.get("category") or "fx"),
@@ -283,6 +302,15 @@ def load_fx_cartridge(path: Path | str) -> WasmFxCartridge:
         description=str(data.get("description") or "").strip(),
         source_path=src_cand if src_cand.is_file() else None,
     )
+    try:
+        w_st2 = wasm_path.stat()
+        with _FX_CARTRIDGE_CACHE_LOCK:
+            if len(_FX_CARTRIDGE_CACHE) >= 256:
+                _FX_CARTRIDGE_CACHE.clear()
+            _FX_CARTRIDGE_CACHE[cache_key] = ((m_st.st_mtime_ns, m_st.st_size, w_st2.st_mtime_ns, w_st2.st_size), cart_obj)
+    except OSError:
+        pass
+    return cart_obj
 
 
 _PROJECT_WASM_FX_DIR: Path | None = None

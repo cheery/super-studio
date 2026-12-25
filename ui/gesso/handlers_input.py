@@ -443,8 +443,8 @@ class GessoInputHandlersMixin:
                 loc = ev.get("local")
                 if btn == "left" and isinstance(loc, list) and len(loc) >= 1:
                     self._step_hscroll_drag = True
-                    if self._step_hscroll_from_local_x(float(loc[0]), self._active_phrase()):
-                        self._render_studio(ctx)
+                    self._step_manual_nav_at = time.monotonic()
+                    self._step_hscroll_from_local_x(float(loc[0]), self._active_phrase())
                 return
 
             if rid == "step_grid":
@@ -473,13 +473,13 @@ class GessoInputHandlersMixin:
                 if not phrase.is_editable:
                     self.toast = "Derived phrase is read-only — click Thaw first"
                     return
+                self._step_manual_nav_at = time.monotonic()
                 if btn == "right":
                     self.run_command(format_command("step.toggle", phrase.id, pitch=pitch, beat=beat, cycle=False), ctx=ctx, toast=False)
                 elif btn == "left":
                     mods_st = ev.get("modifiers") or {}
                     if bool(mods_st.get("shift")):
                         self._step_selected_cell = (pitch, beat)
-                        self._render_studio(ctx)
                         return
                     def_vel = 114 if (step_idx % sub_steps == 0) else 104
                     res = self.run_command(
@@ -494,6 +494,7 @@ class GessoInputHandlersMixin:
                 return
 
             if rid.startswith("step_len:") and self._handle_step_elektron_pointer(rid, btn, ctx):
+                self._step_manual_nav_at = time.monotonic()
                 return
 
             if rid.startswith("step_row:"):
@@ -507,6 +508,8 @@ class GessoInputHandlersMixin:
                     return
                 if 0 <= ridx < len(lanes) and btn == "left":
                     self._audition_step_pitch(int(lanes[ridx][0]), velocity=0.88, duration_sec=0.28)
+                    if hasattr(ctx, "suppress_full_render"):
+                        ctx.suppress_full_render()
                 return
 
             if rid.startswith("step_clear:"):
@@ -519,6 +522,7 @@ class GessoInputHandlersMixin:
                 except ValueError:
                     return
                 if phrase is not None and phrase.is_editable and 0 <= ridx < len(lanes) and btn == "left":
+                    self._step_manual_nav_at = time.monotonic()
                     self.run_command(
                         format_command("step.clear_row", phrase.id, pitch=int(lanes[ridx][0]), bar=self.step_bar_idx),
                         ctx=ctx,
@@ -1142,8 +1146,12 @@ class GessoInputHandlersMixin:
             if getattr(self, "_step_hscroll_drag", False) and ev.get("dragging"):
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 1:
-                    if self._step_hscroll_from_local_x(float(loc[0]), self._active_phrase()):
-                        self._render_studio(ctx)
+                    self._step_manual_nav_at = time.monotonic()
+                    if not self._step_hscroll_from_local_x(float(loc[0]), self._active_phrase()):
+                        if hasattr(ctx, "suppress_full_render"):
+                            ctx.suppress_full_render()
+                elif hasattr(ctx, "suppress_full_render"):
+                    ctx.suppress_full_render()
                 return
             if getattr(self, "_curve_hscroll_drag", False) and ev.get("dragging"):
                 loc = ev.get("local")
@@ -1180,6 +1188,9 @@ class GessoInputHandlersMixin:
                     self._update_marquee_selection()
                 return
             if not ev.get("dragging") or ev.get("region_id") != "piano_roll" or not self._pr_drag:
+                # Idle mouse hover never mutates scene state: suppress full scene rebuild (`BUG-084`)!
+                if hasattr(ctx, "suppress_full_render"):
+                    ctx.suppress_full_render()
                 return
             loc = ev.get("local")
             if not isinstance(loc, list) or len(loc) < 2:
@@ -1307,6 +1318,25 @@ class GessoInputHandlersMixin:
                 self._zen_scrub_drag = False
                 return
             was_drag = bool(self._tr_drag or self._mixer_drag or self._pr_drag or self._score_drag or self._sc_roll_drag)
+            was_any_drag = bool(
+                was_drag
+                or getattr(self, "_pr_hscroll_drag", False)
+                or getattr(self, "_pr_marquee", None)
+                or getattr(self, "_pr_grid_drag", None)
+                or getattr(self, "_sc_roll_marquee", None)
+                or getattr(self, "_sc_roll_vscroll_drag", False)
+                or getattr(self, "_sc_hscroll_drag", False)
+                or getattr(self, "_sc_vscroll_drag", False)
+                or getattr(self, "_tr_marquee", None)
+                or getattr(self, "_tr_hscroll_drag", False)
+                or getattr(self, "_tr_vscroll_drag", False)
+                or getattr(self, "_curve_drag", None)
+                or getattr(self, "_curve_hscroll_drag", False)
+                or getattr(self, "_step_hscroll_drag", False)
+                or getattr(self, "_lab_drag", None)
+                or getattr(self, "_lab_vscroll_drag", False)
+                or getattr(self, "_lab_hscroll_drag", False)
+            )
             was_fx_drag = bool(self._mixer_drag and self._mixer_drag.get("kind") == "fx_bar")
             ruler_drag = self._tr_ruler_drag
             self._tr_ruler_drag = None
@@ -1349,6 +1379,8 @@ class GessoInputHandlersMixin:
                 self._live_audio_sync_at = 0.0
                 if self._meter_thread is None:
                     self.flush_live_audio_sync(force=True)
+            if not was_any_drag and ruler_drag is None and hasattr(_ctx, "suppress_full_render"):
+                _ctx.suppress_full_render()
 
         @nb.on_event("wheel")
         def _on_wheel(ctx: Any, ev: dict[str, Any]) -> None:
@@ -1499,7 +1531,9 @@ class GessoInputHandlersMixin:
                     else:
                         max_bars = max(1, int(math.ceil(float(phrase.payload.get("length_bars", 4.0))))) if phrase else 4
                         self.step_bar_idx = max(0, min(max_bars - 1, self.step_bar_idx + steps))
-                    self._render_studio(ctx)
+                        self._step_manual_nav_at = time.monotonic()
+                elif hasattr(ctx, "suppress_full_render"):
+                    ctx.suppress_full_render()
                 return
 
             if rid == "lab_fx_rack":

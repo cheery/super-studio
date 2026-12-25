@@ -632,12 +632,14 @@ class GessoEditorHandlersMixin:
         @nb.on_click("btn_step_bar_prev")
         def _on_step_bar_prev(_ctx: Any) -> None:
             self.step_bar_idx = max(0, self.step_bar_idx - 1)
+            self._step_manual_nav_at = time.monotonic()
 
         @nb.on_click("btn_step_bar_next")
         def _on_step_bar_next(_ctx: Any) -> None:
             p = self._active_phrase()
             max_bars = max(1, int(math.ceil(float(p.payload.get("length_bars", 4.0))))) if p else 4
             self.step_bar_idx = min(max_bars - 1, self.step_bar_idx + 1)
+            self._step_manual_nav_at = time.monotonic()
 
         @nb.on_click("btn_step_oct_down")
         def _on_step_oct_down(_ctx: Any) -> None:

@@ -710,7 +710,8 @@ class GessoAudioMixin:
         if not force:
             if self._tr_drag is not None or self._mixer_drag is not None or self._pr_drag is not None or self._score_drag is not None:
                 return False
-            if (time.monotonic() - self._live_audio_sync_at) < 0.06:
+            debounce_s = 0.18 if self.phrase_view_mode == "steps" else 0.06
+            if (time.monotonic() - self._live_audio_sync_at) < debounce_s:
                 return False
         self._live_audio_sync_dirty = False
         if force or self._meter_thread is None:

@@ -254,3 +254,71 @@ def test_bug083_step_sequencer_uses_instrument_drum_map_labels_and_pitches(tmp_p
         assert app._resolve_step_lane_mode(app._active_phrase(), app._active_voice()) == "kit"
         lanes_s = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
         assert [(p, lbl) for p, lbl, _ in lanes_s] == [(50, "Chime"), (49, "Snap"), (48, "Thump")]
+
+
+def test_bug084_step_sequencer_suppresses_idle_renders_caches_cartridges_and_guards_bar_yank(tmp_path: Path) -> None:
+    """BUG-084: idle pointer_move/pointer_up emit 0 full renders, load_cartridge caches by mtime, and playhead won't yank step_bar_idx mid-edit."""
+    import time
+    from engine.wasm_cartridge import load_cartridge, resolve_cartridge
+    from engine.wasm_fx import load_fx_cartridge
+    from ui.gesso_app import GessoStudioApp
+
+    # 1. Cartridge loader mtime/size cache returns identical object without re-hashing
+    c1 = resolve_cartridge("gestate_drums_v1")
+    c2 = resolve_cartridge("gestate_drums_v1")
+    assert c1 is c2
+    fx1 = load_fx_cartridge(Path("models/wasm_fx/gestate_bitcrush_8bit_v1"))
+    fx2 = load_fx_cartridge(Path("models/wasm_fx/gestate_bitcrush_8bit_v1"))
+    assert fx1 is fx2
+
+    with GessoStudioApp(tmp_path / "proj_bug084", enable_audio=False) as app:
+        v_kit = app.controller.graph.create_node(
+            "voice",
+            {
+                "name": "Kit",
+                "role": "instrument",
+                "engine_id": "wasm_synth",
+                "model_ref": "gestate_drums_v1",
+                "default_params": {"knobs": {"punch": 0.7}},
+            },
+            name="Kit",
+        )
+        p_node = app._active_phrase()
+        assert p_node is not None
+        app.selection_by_kind["voice"] = v_kit.id
+        app.phrase_view_mode = "steps"
+        app.notebook.handle_event({"type": "ready", "viewport": [1280, 800]})
+
+        gx, gy, _gw, _gh = app._step_grid_rect
+        lx, ly = 0.5 * app._step_col_w, 0.5 * app._step_row_h
+
+        # 2. Idle mouse move over step_grid suppresses full scene rebuilds (`0` messages!)
+        msgs_move = app.notebook.handle_event(
+            {"type": "pointer_move", "region_id": "step_grid", "local": [lx + 4.0, ly], "screen": [gx + lx + 4.0, gy + ly], "dragging": False}
+        )
+        assert msgs_move == []
+
+        # 3. Pad click toggles note cleanly & emits scene_update, while pointer_up emits 0 wasted rebuilds & 0 errors!
+        msgs_down = app.notebook.handle_event(
+            {"type": "pointer_down", "region_id": "step_grid", "button": "left", "local": [lx, ly], "screen": [gx + lx, gy + ly], "clicks": 1}
+        )
+        assert any(m.get("type") == "scene_update" for m in msgs_down)
+        assert not any(m.get("type") == "error" for m in msgs_down)
+
+        msgs_up = app.notebook.handle_event(
+            {"type": "pointer_up", "region_id": "step_grid", "button": "left", "local": [lx, ly], "screen": [gx + lx, gy + ly]}
+        )
+        assert msgs_up == []
+
+        # 4. Playhead auto-follow must NOT yank `step_bar_idx` away right after editing on Bar 2
+        app.is_playing = True
+        app.play_mode = "melody"
+        app.step_bar_idx = 1
+        app._step_manual_nav_at = time.monotonic()
+        # Simulate playhead at beat 0 (Bar 0) right after user clicked on Bar 1
+        assert app._follow_playhead_scroll({"position_sec": 0.0}) is False
+        assert app.step_bar_idx == 1
+        # Once the 3 s edit grace window expires, playhead auto-follow resumes cleanly
+        app._step_manual_nav_at = time.monotonic() - 5.0
+        assert app._follow_playhead_scroll({"position_sec": 0.0}) is True
+        assert app.step_bar_idx == 0

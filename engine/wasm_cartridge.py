@@ -19,6 +19,7 @@ import math
 from pathlib import Path
 import re
 import shutil
+import threading
 from typing import Any, Mapping, Sequence
 import zipfile
 
@@ -395,6 +396,10 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_CARTRIDGE_CACHE_LOCK = threading.Lock()
+_CARTRIDGE_CACHE: dict[tuple[str, bool], tuple[tuple[int, int, int, int], WasmCartridge]] = {}
+
+
 def load_cartridge(path_or_dir: Path | str, *, verify_sha: bool = True) -> WasmCartridge:
     """Load and security-validate a `super-studio-wasm-cartridge/v1` directory or `cartridge.json`."""
     p = Path(path_or_dir).expanduser().resolve()
@@ -409,6 +414,22 @@ def load_cartridge(path_or_dir: Path | str, *, verify_sha: bool = True) -> WasmC
 
     if not manifest_path.is_file():
         raise WasmCartridgeError(f"Cartridge manifest missing: {manifest_path}")
+
+    cache_key = (str(manifest_path), bool(verify_sha))
+    try:
+        m_st = manifest_path.stat()
+    except OSError as exc:
+        raise WasmCartridgeError(f"Cartridge manifest missing: {manifest_path}") from exc
+    with _CARTRIDGE_CACHE_LOCK:
+        hit = _CARTRIDGE_CACHE.get(cache_key)
+    if hit is not None:
+        sig_cached, cart_cached = hit
+        try:
+            w_st = cart_cached.wasm_path.stat()
+            if sig_cached == (m_st.st_mtime_ns, m_st.st_size, w_st.st_mtime_ns, w_st.st_size):
+                return cart_cached
+        except OSError:
+            pass
 
     raw_manifest = manifest_path.read_bytes()
     manifest_sha = _sha256_bytes(raw_manifest)
@@ -552,7 +573,7 @@ def load_cartridge(path_or_dir: Path | str, *, verify_sha: bool = True) -> WasmC
                 pass
 
     src_ges = cart_dir / "source.ges"
-    return WasmCartridge(
+    cart_obj = WasmCartridge(
         id=cid,
         name=str(doc.get("name") or cid),
         author=str(doc.get("author") or "unknown"),
@@ -584,6 +605,15 @@ def load_cartridge(path_or_dir: Path | str, *, verify_sha: bool = True) -> WasmC
         playing_tips=str(doc.get("playing_tips") or "").strip(),
         source_path=src_ges if src_ges.is_file() else None,
     )
+    try:
+        w_st2 = wasm_path.stat()
+        with _CARTRIDGE_CACHE_LOCK:
+            if len(_CARTRIDGE_CACHE) >= 256:
+                _CARTRIDGE_CACHE.clear()
+            _CARTRIDGE_CACHE[cache_key] = ((m_st.st_mtime_ns, m_st.st_size, w_st2.st_mtime_ns, w_st2.st_size), cart_obj)
+    except OSError:
+        pass
+    return cart_obj
 
 
 def _iter_cartridge_dirs(root: Path) -> list[Path]:
@@ -635,6 +665,20 @@ def resolve_cartridge(
             return load_cartridge(p)
         roots = [Path(r).expanduser() for r in (search_roots if search_roots is not None else default_wasm_search_roots())]
         fallback_match: WasmCartridge | None = None
+        # O(1) direct `<root>/<id>/cartridge.json` fast path avoids scanning all installed cartridges (`BUG-084`)
+        if is_safe_cartridge_id(cleaned):
+            for root in roots:
+                direct = root / cleaned
+                if (direct / "cartridge.json").is_file():
+                    try:
+                        cart = load_cartridge(direct)
+                    except Exception:
+                        continue
+                    if cart.id == cleaned:
+                        if not want_sha or cart.wasm_sha256.lower() == want_sha:
+                            return cart
+                        if fallback_match is None:
+                            fallback_match = cart
         for root in roots:
             for sub in _iter_cartridge_dirs(root):
                 try:
@@ -642,7 +686,7 @@ def resolve_cartridge(
                 except Exception:
                     continue
                 if cart.id == cleaned or cart.name.lower() == cleaned.lower():
-                    if want_sha and cart.wasm_sha256.lower() == want_sha:
+                    if not want_sha or cart.wasm_sha256.lower() == want_sha:
                         return cart
                     if fallback_match is None:
                         fallback_match = cart

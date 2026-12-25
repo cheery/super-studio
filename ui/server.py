@@ -849,7 +849,7 @@ class StudioApp:
             self._save()
             return {"node": self._serialize_node(node), "state": self.get_state()}
 
-    def update_node(self, node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    def update_node(self, node_id: str, body: Mapping[str, Any], *, include_state: bool = True) -> dict[str, Any]:
         with self._lock:
             existing = self.graph.get(node_id)
             payload = body["payload"]
@@ -869,7 +869,7 @@ class StudioApp:
                 label=body.get("label"),
             )
             self._save()
-            return {"node": self._serialize_node(node), "state": self.get_state()}
+            return {"node": self._serialize_node(node), **({"state": self.get_state()} if include_state else {})}
 
     def update_metadata(self, node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:

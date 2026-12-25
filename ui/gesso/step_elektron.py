@@ -376,7 +376,14 @@ class GessoStepElektronMixin:
             bx += 120.0
             pl_dict = sel_nt.get("p_locks") or {}
             is_locked = cur_kid in pl_dict
-            base_knobs = self.controller.runner._resolve_wasm_base_knobs(_wv)
+            base_knobs = dict(cart.default_knob_values())
+            raw_vk = (_wv.payload.get("default_params") or {}).get("knobs")
+            if isinstance(raw_vk, Mapping):
+                for _kk, _vv in raw_vk.items():
+                    try:
+                        base_knobs[str(_kk)] = float(_vv)
+                    except (TypeError, ValueError):
+                        pass
             k_val = float(Decimal(str(pl_dict[cur_kid]))) if is_locked else float(base_knobs.get(cur_kid, kdef.default))
             sl_w = min(155.0, max(85.0, pw - (bx - px) - 110.0))
             nb.slider("step_plock_val_sl", f"{'★ ' if is_locked else ''}{cur_kid}", float(kdef.min_val), float(kdef.max_val), value=k_val, rect=(bx, by + 1.0, sl_w, 30.0))

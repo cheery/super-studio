@@ -75,7 +75,7 @@ class CmdStepElektronMixin:
                 canon_val = fv
                 msg = f"Locked `{knob_id}={fv:g}` @ p={pitch} b={beat:g}"
             p["notes"] = notes
-            res = c.update_node(pid, {"payload": p})
+            res = c.update_node(pid, {"payload": p}, include_state=False)
             canon = format_command("step.set_plock", pid, pitch=pitch, beat=beat, knob=knob_id, value=canon_val)
             return msg, {"p_locks": pl, **res}, True, canon
 
@@ -98,7 +98,7 @@ class CmdStepElektronMixin:
             else:
                 notes[idx]["prob"] = prob_f
             p["notes"] = notes
-            res = c.update_node(pid, {"payload": p})
+            res = c.update_node(pid, {"payload": p}, include_state=False)
             canon = format_command("step.set_prob", pid, pitch=pitch, beat=beat, prob=prob_f)
             return f"Set step prob={int(round(prob_f * 100))}% @ p={pitch} b={beat:g}", {"prob": prob_f, **res}, True, canon
 
@@ -127,7 +127,7 @@ class CmdStepElektronMixin:
                 p["lane_lengths"] = ll
                 canon_st = st_i
                 msg = f"Set polymetric lane pitch={pitch} -> {st_i}/16 steps"
-            res = c.update_node(pid, {"payload": p})
+            res = c.update_node(pid, {"payload": p}, include_state=False)
             canon = format_command("step.set_lane_len", pid, pitch=pitch, steps=canon_st)
             return msg, {"lane_lengths": ll, **res}, True, canon
 
