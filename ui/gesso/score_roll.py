@@ -376,6 +376,7 @@ class GessoScoreRollMixin:
         sc_node = self._active_score()
         if sc_node is None:
             return False
+        built_ssig = self._active_score_live_sig()
         g = self.controller.graph
         staves = list(sc_node.payload.get("staves") or [])
         any_solo = any(bool(s.get("solo")) for s in staves)
@@ -467,11 +468,12 @@ class GessoScoreRollMixin:
         self.audio.set_loop(0, loop_frames)
         if need_seek:
             self.audio.seek(target_frame)
-        ssig = self._active_score_live_sig()
-        self._live_score_sig = ssig
-        self._warm_score_sig = ssig
+        self._live_score_sig = built_ssig
+        self._warm_score_sig = built_ssig
         self._warm_track_sig = None
         self._warm_melody_sig = None
+        if self._active_score_live_sig() != built_ssig:
+            self._live_audio_sync_dirty, self._live_audio_sync_at = True, 0.0
         return True
 
     def _start_score_playback_worker(self, req_seq: int) -> None:

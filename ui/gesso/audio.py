@@ -743,6 +743,7 @@ class GessoAudioMixin:
         phrase = self._active_phrase()
         if phrase is None:
             return
+        built_msig = self._active_melody_live_sig()
         from core.step_seq import merge_knob_curves
 
         self.audio.set_tuning(self._active_tuning_table())
@@ -756,27 +757,16 @@ class GessoAudioMixin:
         span_beats = lead_b + length_bars * bpb + tail_b
         span_bars = span_beats / max(0.25, bpb)
         if lead_b > 1e-6:
-            shifted_notes = [
-                {**nt, "start_beat": round(max(0.0, float(nt.get("start_beat", 0.0)) + lead_b), 4)}
-                for nt in raw_notes
-            ]
+            shifted_notes = [{**nt, "start_beat": round(max(0.0, float(nt.get("start_beat", 0.0)) + lead_b), 4)} for nt in raw_notes]
         else:
             shifted_notes = raw_notes
         phrase_sec = span_beats * 60.0 / max(30.0, bpm)
         phrase_frames = max(1, int(round(phrase_sec * self.audio.sample_rate)))
-        # During live MIDI recording into this phrase, append 4 dry studio metronome click beats at
-        # the end of the phrase before the cursor wraps back to Beat 1!
-        rec_ci_beats = (
-            max(0, int(getattr(self, "_midi_rec_count_in_beats", 4)))
-            if (self._midi_session is not None and self._midi_session.phrase_id == phrase.id)
-            else 0
-        )
+        rec_ci_beats = max(0, int(getattr(self, "_midi_rec_count_in_beats", 4))) if (self._midi_session is not None and self._midi_session.phrase_id == phrase.id) else 0
         metro_extra: list[dict[str, Any]] = []
         if rec_ci_beats > 0:
             self._midi_rec_phrase_beats = float(span_beats)
-            metro_pcm = _synthesize_metronome_turnaround_pcm(
-                phrase_frames, rec_ci_beats, bpm, self.audio.sample_rate
-            )
+            metro_pcm = _synthesize_metronome_turnaround_pcm(phrase_frames, rec_ci_beats, bpm, self.audio.sample_rate)
             loop_frames = len(metro_pcm)
             metro_extra = [{"key": "midi_metronome", "audio": metro_pcm, "gain_db": 0.0, "pan": 0.0}]
         else:
@@ -840,9 +830,10 @@ class GessoAudioMixin:
                 self.audio.set_loop(0, loop_frames)
                 if need_seek:
                     self.audio.seek(target_frame)
-                msig = self._active_melody_live_sig()
-                self._live_melody_sig = msig
-                self._warm_melody_sig = msig if rec_ci_beats == 0 else None
+                self._live_melody_sig = built_msig
+                self._warm_melody_sig = built_msig if rec_ci_beats == 0 else None
+                if self._active_melody_live_sig() != built_msig:
+                    self._live_audio_sync_dirty, self._live_audio_sync_at = True, 0.0
                 return
 
         # If any note wears composable Note Shells OR a `preview` Mixer channel exists,
@@ -869,9 +860,10 @@ class GessoAudioMixin:
             self.audio.set_loop(0, loop_frames)
             if need_seek:
                 self.audio.seek(target_frame)
-            msig = self._active_melody_live_sig()
-            self._live_melody_sig = msig
-            self._warm_melody_sig = msig if rec_ci_beats == 0 else None
+            self._live_melody_sig = built_msig
+            self._warm_melody_sig = built_msig if rec_ci_beats == 0 else None
+            if self._active_melody_live_sig() != built_msig:
+                self._live_audio_sync_dirty, self._live_audio_sync_at = True, 0.0
             return
         norm_notes = [
             {
@@ -891,22 +883,19 @@ class GessoAudioMixin:
         self.audio.set_loop(0, loop_frames)
         if need_seek:
             self.audio.seek(target_frame)
-        msig = self._active_melody_live_sig()
-        self._live_melody_sig = msig
-        self._warm_melody_sig = msig if rec_ci_beats == 0 else None
+        self._live_melody_sig = built_msig
+        self._warm_melody_sig = built_msig if rec_ci_beats == 0 else None
+        if self._active_melody_live_sig() != built_msig:
+            self._live_audio_sync_dirty, self._live_audio_sync_at = True, 0.0
 
-    def _sync_audio_for_track(
-        self,
-        *,
-        preserve_position: bool = False,
-        start_frame_override: int | None = None,
-    ) -> bool:
+    def _sync_audio_for_track(self, *, preserve_position: bool = False, start_frame_override: int | None = None) -> bool:
         """Publish all Track clips onto Gestate `LiveAudioEngine` channels with FX chains, Sends & live Mixer settings."""
         if self.audio is None:
             return False
         track = self._playback_track()
         if track is None:
             return False
+        built_tsig = self._active_track_live_sig()
         g = self.controller.graph
         bpm = self._get_bpm()
         sr = self.audio.sample_rate
@@ -1099,7 +1088,9 @@ class GessoAudioMixin:
                 self.audio.publish_scene(channels=[], notes=[], start_frame=cur_pos)
                 self.audio.set_loop(0, max(1, total_frames))
                 self.audio.seek(cur_pos)
-                self._live_track_sig = self._active_track_live_sig()
+                self._live_track_sig = built_tsig
+                if self._active_track_live_sig() != built_tsig:
+                    self._live_audio_sync_dirty, self._live_audio_sync_at = True, 0.0
                 return True
             return False
 
@@ -1353,13 +1344,15 @@ class GessoAudioMixin:
             target_frame = cur_pos
 
         self.audio.publish_scene(channels=channels_spec, start_frame=target_frame if need_seek else None)
+        self._push_mixer_controls_to_live_audio()
         self.audio.set_loop(loop_f0, loop_f1)
         if need_seek:
             self.audio.seek(target_frame)
-        sig = self._active_track_live_sig()
-        self._live_track_sig = sig
-        self._warm_track_sig = sig
+        self._live_track_sig = built_tsig
+        self._warm_track_sig = built_tsig
         self._warm_melody_sig = None
+        if self._active_track_live_sig() != built_tsig:
+            self._live_audio_sync_dirty, self._live_audio_sync_at = True, 0.0
         return True
 
     def _start_track_playback_worker(self, req_seq: int, start_frame: int = 0) -> None:

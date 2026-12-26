@@ -363,6 +363,150 @@ class GessoZenTransportMixin:
             if tr is not None:
                 self.run_command(format_command("track.resync", tr.id, **{"async": True}), ctx=ctx, toast=True)
 
+    # --- Peripheral-Vision End-of-Track / Loop Countdown & Optional Final-Bar Audio Cue (`SPEC-080` / `WRK-082`) ---
+
+    def _get_end_cue_mode(self) -> str:
+        from core.transport_cue import normalize_end_cue_mode
+
+        cur = getattr(self, "_end_cue_mode", None)
+        if cur is None:
+            if os.environ.get("PYTEST_CURRENT_TEST"):
+                cur = "visual"
+            else:
+                from engine.project_io import load_ui_prefs
+
+                cur = normalize_end_cue_mode(load_ui_prefs().get("end_cue_mode", "visual"))
+            self._end_cue_mode = cur
+        return str(cur)
+
+    def _set_end_cue_mode(self, mode: str = "toggle") -> str:
+        from core.transport_cue import next_end_cue_mode, normalize_end_cue_mode
+
+        act = str(mode or "toggle").strip().lower()
+        cur = self._get_end_cue_mode()
+        new_mode = next_end_cue_mode(cur) if act == "toggle" else normalize_end_cue_mode(act)
+        self._end_cue_mode = new_mode
+        self._end_cue_last_beat_key = None
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            from engine.project_io import save_ui_prefs
+
+            save_ui_prefs({"end_cue_mode": new_mode})
+        return new_mode
+
+    def _compute_active_end_cue(self, beat: float, *, count_in_active: bool = False) -> Any:
+        from core.transport_cue import EndCueState, compute_end_cue_state
+
+        mode = self._get_end_cue_mode()
+        if not self.is_playing or mode == "off" or count_in_active:
+            self._end_cue_last_beat_key = None
+            return EndCueState()
+        bpm = max(30.0, float(self._get_bpm()))
+        if self.play_mode == "track":
+            tr = self._playback_track()
+            bpb = beats_per_bar(str(tr.payload.get("time_sig") or "4/4")) if tr is not None else 4.0
+            if self._tr_loop_enabled and self._tr_loop_range is not None:
+                lb0, lb1 = float(self._tr_loop_range[0]), float(self._tr_loop_range[1])
+                return compute_end_cue_state(beat, lb1, bpb=bpb, bpm=bpm, start_beat=lb0, is_loop=True)
+            end_b = 0.0
+            if tr is not None:
+                bar_b = max(bpb, float(tr.payload.get("length_bars", 8)) * bpb)
+                # Use the musical end (core clip span without silent reverb tail) so countdown locks to real bars!
+                core_end = 0.0
+                for cl in tr.payload.get("clips") or ():
+                    sb = float(cl.get("start_beat", 0.0) or 0.0)
+                    core_b, _tail_b, _lead_b = self._clip_timing_beats(cl)
+                    core_end = max(core_end, sb + core_b)
+                if core_end > 1e-4:
+                    end_b = max(bar_b, math.ceil((core_end - 1e-4) / bpb) * bpb)
+                else:
+                    end_b = bar_b
+            return compute_end_cue_state(beat, end_b, bpb=bpb, bpm=bpm, start_beat=0.0, is_loop=False)
+        focal = self._focal_node()
+        if focal is not None and focal.kind == "phrase" and self.play_mode in ("melody", "realization"):
+            bpb = beats_per_bar(self._phrase_time_sig(focal))
+            end_b = float(focal.payload.get("length_bars", 4.0)) * bpb
+            pr_beat = beat - (self._phrase_lead_beats(focal) if self.play_mode == "melody" else 0.0)
+            return compute_end_cue_state(pr_beat, end_b, bpb=bpb, bpm=bpm, start_beat=0.0, is_loop=True)
+        if focal is not None and focal.kind == "score" and self.play_mode == "score":
+            bpb = beats_per_bar(self._score_time_sig(focal)) if hasattr(self, "_score_time_sig") else 4.0
+            end_b = float(self._score_total_beats(focal)) if hasattr(self, "_score_total_beats") else 0.0
+            return compute_end_cue_state(beat, end_b, bpb=bpb, bpm=bpm, start_beat=0.0, is_loop=True)
+        return EndCueState()
+
+    def _maybe_trigger_end_cue_audio(self, state: Any) -> None:
+        if not state.active or not state.is_final_bar or self._get_end_cue_mode() != "audio" or self.audio is None:
+            if not getattr(state, "active", False) or not getattr(state, "is_final_bar", False):
+                self._end_cue_last_beat_key = None
+            return
+        bkey = (int(state.bars_left), int(state.beat_in_bar), bool(state.is_loop))
+        if getattr(self, "_end_cue_last_beat_key", None) == bkey:
+            return
+        self._end_cue_last_beat_key = bkey
+        # Soft wooden rimstick-like cue on each beat of the final bar (subtle accent on beat 1 & final beat)
+        is_accent = state.beat_in_bar in (1, state.total_beats_in_bar)
+        pitch = 81.0 if state.beat_in_bar == state.total_beats_in_bar else (79.0 if state.beat_in_bar == 1 else 76.0)
+        vel = 0.34 if is_accent else 0.24
+        try:
+            self.audio.audition_note(pitch, velocity=vel, duration_sec=0.045)
+        except Exception:
+            pass
+
+    def _draw_end_cue_overlay(self, ov: Any, vw: float, state: Any) -> None:
+        if not state.active:
+            return
+        C = self.gesso.Color
+        is_final = bool(state.is_final_bar)
+        accent_hex = 0xF43F5E if is_final else 0xF59E0B
+        accent_rgba = C(244, 63, 94, 232) if is_final else C(245, 158, 11, 205)
+        glow_rgba = C(244, 63, 94, 88) if is_final else C(245, 158, 11, 56)
+
+        # Full-width top-edge peripheral-vision warning bar (catches the eye while looking at the keyboard!)
+        strip_h = 7.0 if is_final else 5.0
+        ov.rounded_rect(0.0, 44.0, vw, strip_h, fill=accent_rgba)
+        ov.rounded_rect(0.0, 44.0 + strip_h, vw, 10.0 if is_final else 6.0, fill=glow_rgba)
+
+        # Centered high-contrast countdown HUD pill with meter-accurate beat boxes
+        n_boxes = max(1, min(8, int(state.total_beats_in_bar)))
+        box_w = 24.0
+        box_gap = 5.0
+        boxes_w = n_boxes * box_w + max(0, n_boxes - 1) * box_gap
+        pw = max(296.0, 184.0 + boxes_w)
+        ph = 40.0
+        px = max(12.0, (vw - pw) * 0.5)
+        py = 56.0
+        ov.rounded_rect(
+            px, py, pw, ph, corner_radius=9.0,
+            fill=C(15, 23, 42, 242),
+            border_width=2.0,
+            border_color=C.from_hex(accent_hex),
+        )
+        prefix = "↻" if state.is_loop else ("●" if is_final else "▶")
+        ov.text(
+            px + 12.0, py + 11.0, f"{prefix} {state.headline}",
+            font_size=11.5, bold=True, mono=True,
+            color=C.from_hex(0xFECDD3 if is_final else 0xFDE68A),
+        )
+        bx0 = px + pw - boxes_w - 12.0
+        for k in range(1, n_boxes + 1):
+            bx = bx0 + (k - 1) * (box_w + box_gap)
+            is_cur = k == state.beat_in_bar
+            is_past = k < state.beat_in_bar
+            if is_cur:
+                b_fill = 0xF43F5E if is_final else 0xF59E0B
+                t_col = 0x0F172A
+            elif is_past:
+                b_fill = 0x334155
+                t_col = 0x94A3B8
+            else:
+                b_fill = 0x1E293B
+                t_col = 0xE2E8F0
+            ov.rounded_rect(bx, py + 7.0, box_w, 22.0, corner_radius=5.0, fill=C.from_hex(b_fill))
+            ov.text(bx + 8.0, py + 11.0, str(k), font_size=11.2, bold=True, mono=True, color=C.from_hex(t_col))
+        # Bottom depletion rail inside pill
+        rail_w = max(4.0, (pw - 24.0) * max(0.0, min(1.0, 1.0 - float(state.progress_frac))))
+        ov.rounded_rect(px + 12.0, py + ph - 5.0, pw - 24.0, 3.0, corner_radius=1.5, fill=C.from_hex(0x1E293B))
+        ov.rounded_rect(px + 12.0, py + ph - 5.0, rail_w, 3.0, corner_radius=1.5, fill=C.from_hex(accent_hex))
+
     # --- Live Playhead Auto-Scroll & Transport Overlay ---
 
     def _follow_playhead_scroll(self, meters: Mapping[str, Any] | None = None) -> bool:
@@ -464,6 +608,7 @@ class GessoZenTransportMixin:
 
         # BUG-026 + BUG-057 fix: scope vertical cyan playhead strictly to the active editor AND matching `play_mode`!
         focal = self._focal_node()
+        in_ci_any = False
         if self.is_playing and self.view_mode == "lab" and self.play_mode in ("melody", "realization") and self._lab_board_out is not None:
             bout = self._lab_board_out
             hx = bout.grid_x + (beat - bout.left_beat) * bout.px_per_beat
@@ -516,6 +661,7 @@ class GessoZenTransportMixin:
                     is_rec_this = self._midi_session is not None and self._midi_session.phrase_id == focal.id
                     in_ci, ci_click, _phr_b = self._midi_rec_turnaround_state(beat) if is_rec_this else (False, 0, beat)
                     if in_ci:
+                        in_ci_any = True
                         # Subtle amber Beat-1 ready line + prominent 1-2-3-4 Metronome Count-In Banner!
                         ready_x = grid_x + (0.0 - self.pr_left_beat) * self.pr_px_per_beat
                         if grid_x <= ready_x <= grid_x + grid_w:
@@ -657,6 +803,9 @@ class GessoZenTransportMixin:
             ov.rounded_rect(hx - 1.5, zy + 2.0, 3.0, zh - 4.0, fill=self.gesso.Color.from_hex(0x22D3EE))
 
         vw, _vh = self._logical_viewport()
+        end_cue = self._compute_active_end_cue(beat, count_in_active=in_ci_any)
+        self._maybe_trigger_end_cue_audio(end_cue)
+        self._draw_end_cue_overlay(ov, vw, end_cue)
         meter_x = min(vw - 296.0, 816.0)
         ov.rounded_rect(
             meter_x, 15.0, 74.0, 14.0, corner_radius=4.0,

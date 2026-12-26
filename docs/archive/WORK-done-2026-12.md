@@ -1,6 +1,16 @@
 # Archived Completed Work Cards (Dec 19–24, 2026)
 
-> Moved verbatim from [WORK.md](../../WORK.md) during the 2026-12-23/25 5S maintenance passes (`DEC-068`, `DEC-088`, `DEC-092`, `DEC-098`) to keep cold-start reads `< 40 KB`.
+> Moved verbatim from [WORK.md](../../WORK.md) during the 2026-12-23/26 5S maintenance passes (`DEC-068`, `DEC-088`, `DEC-092`, `DEC-098`) to keep cold-start reads `< 40 KB`.
+
+### WRK-065: [Local] 1-Click Quick Sketch (`✦ Sketch`) & Live Project Rename (`project.rename`) (`SPEC-058`)
+- **Because:** Creating a new project in `Proj` previously required inventing a name up front and offered no in-app way to rename a scratchpad folder once an improvisation turned into a real song — creating friction whenever a musician just wants to open Super Studio and play.
+- **Spec:** `specs/058-quick-sketch-and-project-rename.md`
+- **Postcondition:** Shipped collision-free `next_sketch_project_name()`, fail-closed `resolve_rename_project_dir()`, and `replace_recent_project()` in `engine/project_io.py`, atomic `StudioController.rename_project()` in `ui/server.py`, `project.sketch` & `project.rename` verbs in `ui/commands.py`, and 1-click `✦ Sketch` + inline `✎ Rename` controls in `ui/gesso/projects_modal.py` (`layer=10`); verified by `tests/test_wrk065_quick_sketch_and_rename.py` + `tests/test_wrk051_project_switcher_and_export.py` (`6 passed`), headless PNG visual inspection (`/tmp/wrk065_projects_modal.png`), and `tools/gate.py` (`7/7 PASS`, `0` lamps).
+
+### WRK-064: [Local] Phrase-Local Automation Curves & Unified Phrase MIDI Note+CC Recording (`SPEC-057`)
+- **Because:** MIDI note recording targets the active `phrase`, whereas MIDI CC recording previously targeted only a `track` — so twisting Mod Wheel (CC1) or a learned WASM knob while playing a phrase in the Phrase Editor left only the final knob value instead of capturing an expressive automation curve that travels with the phrase across renders, live melody playback, and repeated Track placements.
+- **Spec:** `specs/057-phrase-automations-and-unified-midi-rec.md`
+- **Postcondition:** Shipped optional `phrase.automations` (`core/kinds.py`, omitted when empty for zero `v1` hash drift, tracked in `extract_structural_refs`/`rewrite_structural_refs`), `splice_phrase_automation()` (`core/midi_cc.py`), `StudioRunner.collect_phrase_knob_curves()` + `inputs["auto_curves"]` STALE propagation across `render_realization`, stale/async recompute, Track/TempoMap re-synthesis with Track-over-Phrase precedence (`engine/runner.py`, `engine/runner_mix.py`), live Phrase/Melody preview (`ui/gesso/audio.py`), unified Phrase MIDI recording capturing notes + simplified Mod Wheel / learned WASM knob curves in 1 atomic Undo step (`ui/gesso/midi_mic.py`, `ui/cmd/live_io.py`), `phrase.{add,remove}_auto` (`ui/cmd/phrase_voice_score.py`), and clickable `∿ Auto:` curve pills in Phrase Editor (`ui/gesso/{phrase_score,handlers_mix}.py`); verified by `tests/test_wrk064_phrase_automations.py` (`17 passed` across automation/compat suites, `98×` Bar 2 phrase vs Bar 4 Track-override separation), WAV ear-check (`wrk064_phrase_modwheel_demo.wav`), and headless PNG visual inspection (`/tmp/wrk064_phrase_auto_strip.png`).
 
 ### WRK-063: [Local] Track Tempo Map (`bpm` Automation Curve — Accelerando, Ritardando & Section Tempo Changes) (`SPEC-056`)
 - **Because:** Super Studio only supported a single constant global `#project.bpm` per track, preventing musical accelerando, ritardando, or section-to-section tempo shifts inside a Track arrangement.

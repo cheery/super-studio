@@ -383,6 +383,7 @@ class GessoStudioApp(
                 "view_toggle_hidden": self._set_show_hidden,
                 "view_toggle_outliner": self._set_show_outliner,
                 "view_zen": self._set_zen_mode,
+                "view_end_cue": self._set_end_cue_mode,
                 "view_draft_inject": self._set_draft_inject,
                 "view_score_mode": self._set_score_view_mode,
                 "view_track_mode": self._set_track_view_mode,
@@ -393,7 +394,6 @@ class GessoStudioApp(
                 "studio_rec_stop": self.stop_video_recording,
             },
         )
-
         self._ensure_selections()
 
         self.recorder = StudioSessionRecorder()

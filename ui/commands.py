@@ -258,6 +258,14 @@ class CommandBus(CmdTrackRecipesMixin, CmdTuningMixin, CmdStepElektronMixin, Cmd
             is_on = bool(self._call_hook("view_zen", act))
             return f"Zen Focus {'ON' if is_on else 'OFF'}", {"zen_mode": is_on}, False, format_command("view.zen", "on" if is_on else "off")
 
+        if v == "view.end_cue":
+            act = str(args[0]).strip().lower() if args else "toggle"
+            if act not in ("visual", "audio", "off", "toggle"):
+                raise ValueError(f"Usage: view.end_cue [visual|audio|off|toggle], got `{act}`")
+            mode = str(self._call_hook("view_end_cue", act) or ("visual" if act == "toggle" else act))
+            lbl_map = {"visual": "Visual", "audio": "Visual + Click", "off": "OFF"}
+            return f"End Cue: {lbl_map.get(mode, mode)}", {"end_cue_mode": mode}, False, format_command("view.end_cue", mode)
+
         if v == "view.draft_inject":
             act = str(args[0]).strip().lower() if args else ("keep" if ("bar" in kw or "preroll" in kw) else "toggle")
             if act not in ("on", "off", "toggle", "true", "false", "1", "0", "keep"):

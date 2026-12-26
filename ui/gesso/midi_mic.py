@@ -1365,6 +1365,10 @@ class GessoMidiMicMixin:
             self.show_midi_modal = False
             self._render_studio(ctx)
 
+        @nb.on_click("btn_midi_end_cue")
+        def _on_midi_end_cue(ctx: Any) -> None:
+            self.run_command("view.end_cue toggle", ctx=ctx, toast=True)
+
         @nb.on_click("btn_midi_rescan")
         def _on_midi_rescan(ctx: Any) -> None:
             self.run_command("midi.ports", ctx=ctx)
@@ -1615,6 +1619,10 @@ class GessoMidiMicMixin:
         )
         ov.rounded_rect(mx, my, mw, mh, corner_radius=10.0, fill=C.from_hex(0x0F172A), border_width=1.6, border_color=C.from_hex(border_col))
         ov.text(mx + 14.0, my + 12.0, "▦ Live MIDI Controller, CC-Learn & Automation", font_size=12.0, bold=True, color=C.from_hex(0xF8FAFC))
+        ec_mode = self._get_end_cue_mode()
+        ec_lbl = {"visual": "◔ Cue: Visual", "audio": "◔ Cue: +Click", "off": "○ Cue: Off"}.get(ec_mode, "◔ Cue: Visual")
+        ec_acc = 0xB45309 if ec_mode == "visual" else (0xBE123C if ec_mode == "audio" else 0x334155)
+        nb.button("btn_midi_end_cue", ec_lbl, accent=C.from_hex(ec_acc), rect=(mx + mw - 150.0, my + 8.0, 110.0, 22.0), layer=10)
         nb.button("btn_close_midi", "×", accent=C.from_hex(0x475569), rect=(mx + mw - 34.0, my + 8.0, 24.0, 22.0), layer=10)
         ov.rounded_rect(mx + 10.0, my + 36.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
 
