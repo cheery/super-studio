@@ -286,3 +286,62 @@ def test_track_new_phrase_at_cursor_inherits_meter_and_lane_voice(tmp_path: Path
         app._tr_ctx_click_lane_id = dj_lane
         items = app._build_context_menu_items(tr_after)
         assert items and "+ New Phrase Here (@ 198b)" in items[0][0]
+
+
+def test_bug088_automation_over_clip_split_band_hit_test_and_visual(tmp_path: Path) -> None:
+    """`BUG-088`: Automation block sitting on top of a clip on the same lane must be 100% clickable in its
+    purple lower body while leaving the clip's top title bar visible and clickable for the clip."""
+    from ui.gesso.shared import TR_HEADER_H, TR_LANE_W, TR_RULER_H
+
+    with GessoStudioApp(tmp_path / "proj_bug088", enable_audio=False) as app:
+        tr = app._active_track()
+        assert tr is not None
+        ph = app.controller.graph.nodes(kind="phrase")[0]
+        v = app.controller.graph.nodes(kind="voice")[0]
+        # Place a 4-bar (16b) clip on `lane_piano` at beat 0
+        assert app.run_command(f"track.add_clip {tr.id} {ph.id} lane=lane_piano beat=0 voice={v.id}").ok
+        # Place an overlapping automation block on the SAME `lane_piano` (beats 2..10)
+        r_au1 = app.run_command(
+            f"track.add_curve {tr.id} lane=lane_piano channel=piano param=gain_db beat=2 dur=8 points='[[0,-6],[4,0],[8,-3]]' label='Piano Swell'"
+        )
+        assert r_au1.ok, r_au1.error
+        au1_id = str(r_au1.data["auto_id"])
+        # Place a standalone automation block on empty `lane_auto` (beats 1..9)
+        r_au2 = app.run_command(
+            f"track.add_curve {tr.id} lane=lane_auto channel=master param=gain_db beat=1 dur=8 points='[[0,-8],[8,0]]' label='Master Fade'"
+        )
+        assert r_au2.ok, r_au2.error
+        au2_id = str(r_au2.data["auto_id"])
+
+        app.run_command(f"view.focus {tr.id}", toast=False)
+        tr_now = app.controller.graph.get(tr.id)
+        clip_id = str(tr_now.payload["clips"][-1]["clip_id"])
+
+        with app.gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+            ui.render_png()  # prime `_tr_rect` & layout
+            tx, ty, _tw, _th = app._tr_rect
+            view_top = ty + TR_HEADER_H + TR_RULER_H
+            lane_h = app._tr_lane_h(tr_now)
+            au1_obj = next(a for a in tr_now.payload["automations"] if a["auto_id"] == au1_id)
+            au2_obj = next(a for a in tr_now.payload["automations"] if a["auto_id"] == au2_id)
+            y_off1, ah1, _sb1, _ve1, over1 = app._auto_block_visual_rect(tr_now, au1_obj, lane_h)
+            y_off2, ah2, _sb2, _ve2, over2 = app._auto_block_visual_rect(tr_now, au2_obj, lane_h)
+            assert over1 is True and y_off1 >= 22.0
+            assert over2 is False and y_off2 == 8.0 and ah2 >= 24.0
+
+            click_x = tx + TR_LANE_W + (5.0 - app.tr_left_beat) * app.tr_px_per_beat
+            # 1) Click purple automation body on `lane_piano` -> MUST select automation, NOT clip!
+            ui.click(click_x, view_top + y_off1 + min(14.0, ah1 * 0.5))
+            assert app._tr_selected_auto_ids == {au1_id}
+            assert app._tr_selected_clip_ids == set()
+            Path("/tmp/bug088_auto_over_clip.png").write_bytes(ui.render_png())
+
+            # 2) Click clip's unobstructed top title strip above the automation -> MUST select clip!
+            ui.click(click_x, view_top + 12.0)
+            assert app._tr_selected_clip_ids == {clip_id}
+            assert app._tr_selected_auto_ids == set()
+
+            # 3) Click full-height standalone automation on `lane_auto` (lane index 2) -> selects `au2_id`
+            ui.click(click_x, view_top + 2.0 * lane_h + 14.0)
+            assert app._tr_selected_auto_ids == {au2_id}
+            assert app._tr_selected_clip_ids == set()

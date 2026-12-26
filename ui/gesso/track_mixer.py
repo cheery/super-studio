@@ -447,6 +447,45 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
             return
 
         beat = max(0.0, self.tr_left_beat + (lx - TR_LANE_W) / max(10.0, self.tr_px_per_beat))
+        ly_in_lane = (max(0.0, ly) + self.tr_scroll_y) - lane_idx * lane_h
+
+        # Hit-test automation blocks FIRST using their exact drawn WYSIWYG rect (`BUG-088`)!
+        # Over clips, automations sit below the clip's top title bar (`y_off = 22..25`), so top bar -> Clip & purple box -> Auto.
+        for au in reversed(list(tr.payload.get("automations") or ())):
+            if str(au.get("lane_id")) != lane_id:
+                continue
+            y_off, ah0, sb, vis_end_b, _over_cl = self._auto_block_visual_rect(tr, au, lane_h)
+            if sb <= beat <= vis_end_b and y_off <= ly_in_lane <= y_off + ah0:
+                aid = str(au.get("auto_id"))
+                self._tr_selected_lane_id = lane_id
+                if shift_held and btn == "left":
+                    if aid in self._tr_selected_auto_ids:
+                        self._tr_selected_auto_ids.discard(aid)
+                    else:
+                        self._tr_selected_auto_ids.add(aid)
+                    return
+                if aid not in self._tr_selected_auto_ids:
+                    self._tr_selected_auto_ids = {aid}
+                    self._tr_selected_clip_ids.clear()
+                if btn == "right":
+                    cnid = str(au.get("curve_node_id", ""))
+                    self.open_context_menu(cnid if cnid in self.controller.graph else tr.id, sx, sy)
+                elif btn == "left" and tr.is_editable:
+                    total_sel = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)
+                    if total_sel > 1:
+                        self._tr_drag = {
+                            "kind": "move_group",
+                            "clips": sorted(self._tr_selected_clip_ids),
+                            "autos": sorted(self._tr_selected_auto_ids),
+                            "start_beat": beat,
+                            "start_lane_idx": lane_idx,
+                            "applied_db": 0.0,
+                            "applied_dl": 0,
+                        }
+                    else:
+                        self._start_auto_block_interaction(ctx, tr, au, beat=beat, lane_id=lane_id, clicks=clicks)
+                return
+
         # Hit-test clips on this lane
         for cl in reversed(list(tr.payload.get("clips") or ())):
             if str(cl.get("lane_id")) != lane_id:
@@ -497,43 +536,6 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                                 "last_beat": sb,
                                 "last_lane": lane_id,
                             }
-                return
-
-        # Hit-test automation blocks on this lane (supports dragging across beats AND across lanes — `WRK-033`!)
-        for au in reversed(list(tr.payload.get("automations") or ())):
-            if str(au.get("lane_id")) != lane_id:
-                continue
-            sb = float(au.get("start_beat", 0.0))
-            db = float(au.get("duration_beats", 4.0))
-            if sb <= beat <= sb + db:
-                aid = str(au.get("auto_id"))
-                self._tr_selected_lane_id = lane_id
-                if shift_held and btn == "left":
-                    if aid in self._tr_selected_auto_ids:
-                        self._tr_selected_auto_ids.discard(aid)
-                    else:
-                        self._tr_selected_auto_ids.add(aid)
-                    return
-                if aid not in self._tr_selected_auto_ids:
-                    self._tr_selected_auto_ids = {aid}
-                    self._tr_selected_clip_ids.clear()
-                if btn == "right":
-                    cnid = str(au.get("curve_node_id", ""))
-                    self.open_context_menu(cnid if cnid in self.controller.graph else tr.id, sx, sy)
-                elif btn == "left" and tr.is_editable:
-                    total_sel = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)
-                    if total_sel > 1:
-                        self._tr_drag = {
-                            "kind": "move_group",
-                            "clips": sorted(self._tr_selected_clip_ids),
-                            "autos": sorted(self._tr_selected_auto_ids),
-                            "start_beat": beat,
-                            "start_lane_idx": lane_idx,
-                            "applied_db": 0.0,
-                            "applied_dl": 0,
-                        }
-                    else:
-                        self._start_auto_block_interaction(ctx, tr, au, beat=beat, lane_id=lane_id, clicks=clicks)
                 return
 
         # Left-Drag on empty Track grid draws a marquee multi-selection box & sets insert cursor (`BUG-085`)!
@@ -1193,35 +1195,35 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                     color=C.from_hex(0xFECACA if is_missing else (0x99F6E4 if is_nested_tr else 0xE0F2FE)),
                 )
 
-        # Draw automation blocks with sloped ramp preview & selection state (`SPEC-018`)
+        # Draw automation blocks with sloped ramp preview & selection state (`SPEC-018` + `BUG-088` split-band WYSIWYG)
         for au in autos:
             lid = str(au.get("lane_id", ""))
             if lid not in lane_y_map:
                 continue
             ly = lane_y_map[lid]
-            sb = float(au.get("start_beat", 0.0))
+            y_off, ah0, sb, _vis_end_b, _over_cl = self._auto_block_visual_rect(track, au, lane_h)
             db = float(au.get("duration_beats", 4.0))
             ax0 = grid_x + (sb - self.tr_left_beat) * self.tr_px_per_beat
             aw0 = max(28.0, db * self.tr_px_per_beat)
             if ax0 + aw0 < grid_x or ax0 > grid_right:
                 continue
-            ah0 = max(24.0, lane_h - 18.0)
+            ay0 = ly + y_off
             is_sel_au = str(au.get("auto_id")) in self._tr_selected_auto_ids
             sc.rounded_rect(
-                ax0, ly + 8.0, aw0, ah0, corner_radius=5.0,
-                fill=C(49, 24, 89, 220),
+                ax0, ay0, aw0, ah0, corner_radius=5.0,
+                fill=C(49, 24, 89, 224),
                 border_width=2.0 if is_sel_au else 1.2,
                 border_color=C.from_hex(0xF8FAFC if is_sel_au else 0xA855F7),
             )
-            sc.text(ax0 + 6.0, ly + 12.0, str(au.get("label") or f"{au.get('channel')}.{au.get('param')}")[:20], font_size=9.5, mono=True, bold=True, color=C.from_hex(0xE9D5FF))
+            sc.text(ax0 + 6.0, ay0 + 3.0, str(au.get("label") or f"{au.get('channel')}.{au.get('param')}")[:20], font_size=9.0, mono=True, bold=True, color=C.from_hex(0xE9D5FF))
             # Render real multi-breakpoint automation curve polyline inside block (`SPEC-028`)
             cnid = str(au.get("curve_node_id") or "")
             pts = sorted(
                 list(g.get(cnid).payload.get("points") or ()) if (cnid in g and g.get(cnid).kind == "curve") else [],
                 key=lambda pt: float(pt.get("beat", 0.0)),
             )
-            ramp_top = ly + 26.0
-            ramp_h = max(10.0, ah0 - 24.0)
+            ramp_top = ay0 + 16.0
+            ramp_h = max(8.0, ah0 - 20.0)
             if pts:
                 vals = [float(pt.get("value", 0.0)) for pt in pts]
                 lo_v, hi_v = min(vals), max(vals)

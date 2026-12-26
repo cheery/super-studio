@@ -405,6 +405,40 @@ class GessoAutomationToolsMixin:
             for _pi in range(4):
                 nb.on_click(f"btn_fx_auto_{_mi}_{_pi}")(_make_fx_auto_handler(_mi, _pi))
 
+    def _auto_block_visual_rect(
+        self,
+        tr: Node,
+        au: Mapping[str, Any],
+        lane_h: float,
+    ) -> tuple[float, float, float, float, bool]:
+        """Single source of truth for a Track automation block's `(y_off, height, start_beat, vis_end_beat, over_clip)`.
+
+        When an automation overlaps a clip on the same lane, it sits cleanly below the clip's ~18 px
+        top title strip (`y_off = 25` or `22`) so BOTH remain visually legible and 100% WYSIWYG-clickable:
+        top title bar -> Clip, purple automation body -> Automation (`BUG-088`).
+        """
+        lid = str(au.get("lane_id") or "")
+        sb = float(au.get("start_beat", 0.0))
+        db = float(au.get("duration_beats", 4.0))
+        px_per_b = max(10.0, float(self.tr_px_per_beat))
+        vis_end_b = sb + max(db, 28.0 / px_per_b)
+        over_clip = False
+        for cl in tr.payload.get("clips") or ():
+            if str(cl.get("lane_id") or "") != lid:
+                continue
+            csb = float(cl.get("start_beat", 0.0))
+            lead_b, core_b, tail_b = self._clip_timing_beats(cl)
+            if (csb - lead_b) < vis_end_b and (csb + core_b + tail_b) > sb:
+                over_clip = True
+                break
+        if over_clip:
+            y_off = 25.0 if lane_h >= 62.0 else 22.0
+            ah0 = max(22.0, lane_h - y_off - 9.0)
+        else:
+            y_off = 8.0
+            ah0 = max(24.0, lane_h - 18.0)
+        return y_off, ah0, sb, vis_end_b, over_clip
+
     def _start_auto_block_interaction(
         self,
         ctx: Any,
