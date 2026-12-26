@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-093: End-of-Track Countdown Starts Early When Clips Extend Past `track.length_bars` Due to Swapped `_clip_timing_beats()` Tuple Unpacking
+- **Status:** fixed (2026-12-26)
+- **Symptom:** On a Track whose clips extend past `length_bars` (e.g. `~/super-studio-projects/default` with `length_bars=8` = `32b` and clips spanning `0..44b`), the End-of-Track countdown fired 2–3 bars early (counting down to beat `32` instead of beat `44`).
+- **Root cause:** `ui/gesso/zen_transport.py::_compute_active_end_cue()` unpacked `core_b, _tail_b, _lead_b = self._clip_timing_beats(cl)` instead of `_lead_b, core_b, _tail_b = self._clip_timing_beats(cl)` (`ui/gesso/track_compose.py::_clip_timing_beats()` returns `(lead_in_beats, core_beats, tail_beats)`), so `core_b` received `lead_in_beats` (`0.0`) and `sb + core_b` ignored the final clip's duration. Fixed the tuple unpacking order to `_lead_b, core_b, _tail_b`.
+- **Verification:** Added `test_bug093_end_cue_uses_core_beats_not_lead_beats_past_length_bars` in `tests/test_wrk082_end_of_track_countdown_cue.py` (`4 passed in 2.32s`), verified directly against `~/super-studio-projects/default` (`35.5b` inactive -> `36.5b` `END IN 2 BARS` -> `40.5b` `FINAL BAR` -> `44.0b` end), and ran `tools/gate.py` (`7/7 PASS`, `0` lamps).
+
 ### BUG-092: End-of-Track Countdown Pill Z-Fights With Toolbar Widgets on `live_transport` (`z_layer=0`)
 - **Status:** fixed (2026-12-26)
 - **Symptom:** The `▶ END IN 2 BARS` / `● FINAL BAR` HUD pill overlapped and z-fought with Revolver/Track toolbar widgets (`Mixer`, `+ Track`, `+ Inst`, `↻ Loop`) because it was drawn on the `z_layer=0` `live_transport` overlay instead of a dedicated elevated overlay layer.

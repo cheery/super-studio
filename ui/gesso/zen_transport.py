@@ -414,7 +414,7 @@ class GessoZenTransportMixin:
                 core_end = 0.0
                 for cl in tr.payload.get("clips") or ():
                     sb = float(cl.get("start_beat", 0.0) or 0.0)
-                    core_b, _tail_b, _lead_b = self._clip_timing_beats(cl)
+                    _lead_b, core_b, _tail_b = self._clip_timing_beats(cl)
                     core_end = max(core_end, sb + core_b)
                 if core_end > 1e-4:
                     end_b = max(bar_b, math.ceil((core_end - 1e-4) / bpb) * bpb)

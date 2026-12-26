@@ -234,3 +234,33 @@ def test_bug091_rapid_mute_unmute_mid_flight_never_leaves_channel_silent(tmp_pat
     finally:
         if studio.audio is not None:
             studio.audio.close()
+
+
+def test_bug093_end_cue_uses_core_beats_not_lead_beats_past_length_bars(tmp_path: Path) -> None:
+    """BUG-093: `_clip_timing_beats()` returns `(lead_in_beats, core_beats, tail_beats)` — clips extending
+    past `track.length_bars` (e.g. `length_bars=8` with a 4-bar clip at beat 32 -> ends at beat 48) must
+    trigger the 2-bar countdown at beat 40, NOT early at beat 24."""
+    studio = GessoStudioApp(tmp_path / "proj_bug093", enable_audio=True, start_audio_device=False)
+    try:
+        r1 = studio.run_command("render.run phrase_piano voice_piano engine=guide_synth")
+        assert r1.ok
+        rid = str(r1.data["node"]["id"])
+        # Default track has `length_bars=8` (32 beats). Place a 4-bar (16-beat) clip at beat 32 -> musical end is beat 48!
+        assert studio.run_command(f"track.add_clip track_song {rid} beat=32 lane=lane_piano").ok
+        studio.run_command("view.focus track_song open_editor=true")
+        studio.play_mode = "track"
+        studio.is_playing = True
+
+        # At beat 30.0 (2 beats before length_bars=32, but 18 beats before true end=48): MUST NOT trigger early!
+        assert not studio._compute_active_end_cue(30.0).active
+        # At beat 39.5 (8.5 beats before end=48): still inactive
+        assert not studio._compute_active_end_cue(39.5).active
+        # At beat 40.5 (7.5 beats before end=48): active, `END IN 2 BARS`!
+        st_2b = studio._compute_active_end_cue(40.5)
+        assert st_2b.active and st_2b.bars_left == 2 and st_2b.headline == "END IN 2 BARS"
+        # At beat 44.5 (3.5 beats before end=48): active, `FINAL BAR`!
+        st_fb = studio._compute_active_end_cue(44.5)
+        assert st_fb.active and st_fb.is_final_bar and st_fb.headline == "FINAL BAR"
+    finally:
+        if studio.audio is not None:
+            studio.audio.close()
