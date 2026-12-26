@@ -1613,6 +1613,7 @@ class GessoAudioMixin:
                 self.audio.publish_scene(channels=[], notes=[], start_frame=0)
         self._sync_shell_policy()
         self.notebook.ctx.patch_overlay("live_transport", [])
+        self.notebook.ctx.patch_overlay("live_end_cue", [], z_layer=6)
 
     def step_playback_headless(self, frames: int = 12000) -> dict[str, Any]:
         """Advance `LiveAudioEngine` deterministically in headless tests and return meter snapshot."""

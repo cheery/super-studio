@@ -451,6 +451,29 @@ class GessoZenTransportMixin:
         except Exception:
             pass
 
+    def _build_end_cue_overlay(self, meters: Mapping[str, Any] | None = None) -> Any:
+        """Build elevated `z_layer=6` peripheral-vision End-of-Track / Loop countdown overlay (`BUG-092`)."""
+        ov = self.gesso.ScreenCanvas()
+        if not self.is_playing:
+            self._end_cue_last_beat_key = None
+            return ov
+        m = dict(meters) if meters is not None else (self.audio.poll_meters() if self.audio else {})
+        pos_sec = float(m.get("position_sec", 0.0))
+        bpm = max(30.0, float(self._get_bpm()))
+        tm_live = getattr(self, "_live_track_tempo_map", None) if self.play_mode == "track" else None
+        beat = tm_live.sec_to_beat(pos_sec) if (tm_live is not None and not tm_live.is_constant) else (pos_sec * bpm / 60.0)
+        focal = self._focal_node()
+        in_ci = False
+        if focal is not None and focal.kind == "phrase" and self.play_mode in ("melody", "realization"):
+            if self._midi_session is not None and self._midi_session.phrase_id == focal.id:
+                in_ci, _clk, _pb = self._midi_rec_turnaround_state(beat)
+        state = self._compute_active_end_cue(beat, count_in_active=in_ci)
+        self._maybe_trigger_end_cue_audio(state)
+        if state.active:
+            vw, _vh = self._logical_viewport()
+            self._draw_end_cue_overlay(ov, vw, state)
+        return ov
+
     def _draw_end_cue_overlay(self, ov: Any, vw: float, state: Any) -> None:
         if not state.active:
             return
@@ -803,9 +826,6 @@ class GessoZenTransportMixin:
             ov.rounded_rect(hx - 1.5, zy + 2.0, 3.0, zh - 4.0, fill=self.gesso.Color.from_hex(0x22D3EE))
 
         vw, _vh = self._logical_viewport()
-        end_cue = self._compute_active_end_cue(beat, count_in_active=in_ci_any)
-        self._maybe_trigger_end_cue_audio(end_cue)
-        self._draw_end_cue_overlay(ov, vw, end_cue)
         meter_x = min(vw - 296.0, 816.0)
         ov.rounded_rect(
             meter_x, 15.0, 74.0, 14.0, corner_radius=4.0,
@@ -910,6 +930,7 @@ class GessoZenTransportMixin:
     def _meter_push_loop(self) -> None:
         tick = 0
         idle_meter_active = False
+        end_cue_visible = False
         while not self._stop_meter_ev.is_set():
             tick += 1
             if self.audio is not None:
@@ -918,8 +939,18 @@ class GessoZenTransportMixin:
                     if self._follow_playhead_scroll(meters):
                         self._push_notebook_update()
                     self.notebook.push_overlay("live_transport", self._build_transport_overlay(meters))
+                    ec_ov = self._build_end_cue_overlay(meters)
+                    if ec_ov.commands:
+                        self.notebook.push_overlay("live_end_cue", ec_ov, z_layer=6)
+                        end_cue_visible = True
+                    elif end_cue_visible:
+                        self.notebook.push_overlay("live_end_cue", [], z_layer=6)
+                        end_cue_visible = False
                     idle_meter_active = False
                 else:
+                    if end_cue_visible:
+                        self.notebook.push_overlay("live_end_cue", [], z_layer=6)
+                        end_cue_visible = False
                     meters = self.audio.poll_meters()
                     aud_p = meters.get("audition_peak") or (0.0, 0.0)
                     aud_lv = max(float(aud_p[0]), float(aud_p[1])) if isinstance(aud_p, (list, tuple)) and len(aud_p) >= 2 else 0.0

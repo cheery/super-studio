@@ -125,30 +125,32 @@ def test_wrk082_gesso_overlay_midi_toggle_and_audio_cue(tmp_path: Path) -> None:
 
         studio.audio.audition_note = _spy_aud  # type: ignore[method-assign]
 
-        # At beat 24.2 (12.1s @ 120 BPM -> 2 bars left, penultimate bar): amber overlay, ZERO audio click!
-        ov_2b = studio._build_transport_overlay({"position_sec": 12.1, "master_peak": 0.2})
+        # At beat 24.2 (12.1s @ 120 BPM -> 2 bars left, penultimate bar): amber overlay on elevated `live_end_cue`, ZERO audio click!
+        ov_2b = studio._build_end_cue_overlay({"position_sec": 12.1, "master_peak": 0.2})
         texts_2b = [str(c.get("text", "")) for c in ov_2b.commands if c.get("type") == "text"]
         assert any("END IN 2 BARS" in t for t in texts_2b), texts_2b
         assert len(clicks) == 0
 
         # At beat 28.1 (14.05s -> final bar beat 1): crimson overlay + EXACTLY 1 audio click even across 2 frames!
-        ov_fb1 = studio._build_transport_overlay({"position_sec": 14.05, "master_peak": 0.2})
+        ov_fb1 = studio._build_end_cue_overlay({"position_sec": 14.05, "master_peak": 0.2})
         texts_fb1 = [str(c.get("text", "")) for c in ov_fb1.commands if c.get("type") == "text"]
         assert any("FINAL BAR" in t for t in texts_fb1), texts_fb1
         assert len(clicks) == 1
-        studio._build_transport_overlay({"position_sec": 14.15, "master_peak": 0.2})
+        studio._build_end_cue_overlay({"position_sec": 14.15, "master_peak": 0.2})
         assert len(clicks) == 1  # deduplicated within beat 1!
 
         # Beat 2 (14.55s) and Beat 4 (15.55s) fire new clicks
-        studio._build_transport_overlay({"position_sec": 14.55, "master_peak": 0.2})
-        studio._build_transport_overlay({"position_sec": 15.55, "master_peak": 0.2})
+        studio._build_end_cue_overlay({"position_sec": 14.55, "master_peak": 0.2})
+        studio._build_end_cue_overlay({"position_sec": 15.55, "master_peak": 0.2})
         assert len(clicks) == 3
 
-        # Switching to `off` hides overlay completely
+        # Switching to `off` hides overlay completely (and `live_transport` stays free of HUD pills -> `BUG-092`)
         studio.run_command("view.end_cue off")
-        ov_off = studio._build_transport_overlay({"position_sec": 15.6, "master_peak": 0.2})
-        texts_off = [str(c.get("text", "")) for c in ov_off.commands if c.get("type") == "text"]
-        assert not any("FINAL BAR" in t or "END IN" in t for t in texts_off)
+        ov_off = studio._build_end_cue_overlay({"position_sec": 15.6, "master_peak": 0.2})
+        assert ov_off.commands == []
+        ov_tr = studio._build_transport_overlay({"position_sec": 15.6, "master_peak": 0.2})
+        texts_tr = [str(c.get("text", "")) for c in ov_tr.commands if c.get("type") == "text"]
+        assert not any("FINAL BAR" in t or "END IN" in t for t in texts_tr)
     finally:
         if studio.audio is not None:
             studio.audio.close()
