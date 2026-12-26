@@ -129,7 +129,7 @@ class AlsaSeqMidiBackend:
         self._seq: ctypes.c_void_p | None = None
         self._my_client: int = -1
         self._my_port: int = -1
-        self._connected: tuple[int, int] | None = None
+        self._connected_ports: set[tuple[int, int]] = set()
 
     @property
     def available(self) -> bool:
@@ -194,23 +194,35 @@ class AlsaSeqMidiBackend:
                 out.append(MidiPortInfo(port_id=f"{cid}:{pid}", client_id=cid, port_num=pid, name=label))
         return out
 
-    def connect(self, client_id: int, port_num: int) -> None:
+    def connect_port(self, client_id: int, port_num: int) -> None:
         if not self._ensure_open() or self._lib is None or self._seq is None:
             raise RuntimeError("ALSA MIDI sequencer is unavailable on this system")
-        self.disconnect()
-        rc = int(self._lib.snd_seq_connect_from(self._seq, self._my_port, int(client_id), int(port_num)))
+        key = (int(client_id), int(port_num))
+        if key in self._connected_ports:
+            return
+        rc = int(self._lib.snd_seq_connect_from(self._seq, self._my_port, key[0], key[1]))
         if rc < 0:
-            raise RuntimeError(f"Could not connect ALSA MIDI port {client_id}:{port_num} (rc={rc})")
-        self._connected = (int(client_id), int(port_num))
+            raise RuntimeError(f"Could not connect ALSA MIDI port {key[0]}:{key[1]} (rc={rc})")
+        self._connected_ports.add(key)
+
+    def disconnect_port(self, client_id: int, port_num: int) -> None:
+        key = (int(client_id), int(port_num))
+        if key in self._connected_ports and self._lib is not None and self._seq is not None:
+            self._lib.snd_seq_disconnect_from(self._seq, self._my_port, key[0], key[1])
+        self._connected_ports.discard(key)
+
+    def connect(self, client_id: int, port_num: int) -> None:
+        self.disconnect()
+        self.connect_port(client_id, port_num)
 
     def disconnect(self) -> None:
-        if self._connected is not None and self._lib is not None and self._seq is not None:
-            cid, pid = self._connected
-            self._lib.snd_seq_disconnect_from(self._seq, self._my_port, cid, pid)
-        self._connected = None
+        if self._lib is not None and self._seq is not None:
+            for cid, pid in list(self._connected_ports):
+                self._lib.snd_seq_disconnect_from(self._seq, self._my_port, cid, pid)
+        self._connected_ports.clear()
 
     def poll_events(self, timeout_sec: float = 0.05) -> list[MidiEvent]:
-        if self._lib is None or self._seq is None or self._connected is None:
+        if self._lib is None or self._seq is None or not self._connected_ports:
             time.sleep(min(0.05, max(0.005, timeout_sec)))
             return []
         lib = self._lib
@@ -286,7 +298,7 @@ class MockMidiBackend:
             if ports is not None
             else [MidiPortInfo(port_id="mock:0", client_id=99, port_num=0, name="Virtual MIDI Keyboard")]
         )
-        self._connected: tuple[int, int] | None = None
+        self._connected_ports: set[tuple[int, int]] = set()
         self._queue: list[MidiEvent] = []
         self._lock = threading.Lock()
 
@@ -297,13 +309,20 @@ class MockMidiBackend:
     def list_ports(self) -> list[MidiPortInfo]:
         return list(self._ports)
 
-    def connect(self, client_id: int, port_num: int) -> None:
+    def connect_port(self, client_id: int, port_num: int) -> None:
         if not any(p.client_id == client_id and p.port_num == port_num for p in self._ports):
             raise RuntimeError(f"Unknown mock MIDI port {client_id}:{port_num}")
-        self._connected = (client_id, port_num)
+        self._connected_ports.add((int(client_id), int(port_num)))
+
+    def disconnect_port(self, client_id: int, port_num: int) -> None:
+        self._connected_ports.discard((int(client_id), int(port_num)))
+
+    def connect(self, client_id: int, port_num: int) -> None:
+        self.disconnect()
+        self.connect_port(client_id, port_num)
 
     def disconnect(self) -> None:
-        self._connected = None
+        self._connected_ports.clear()
 
     def push_event(self, ev: MidiEvent) -> None:
         with self._lock:
@@ -533,7 +552,7 @@ class LiveMidiController:
         )
         self._on_event = on_event
         self._lock = threading.Lock()
-        self._connected_port: MidiPortInfo | None = None
+        self._connected_ports: dict[str, MidiPortInfo] = {}
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._held_pitches: set[int] = set()
@@ -542,9 +561,18 @@ class LiveMidiController:
         self._closed = False
 
     @property
+    def connected_ports(self) -> tuple[MidiPortInfo, ...]:
+        with self._lock:
+            return tuple(self._connected_ports.values())
+
+    @property
     def connected_port(self) -> MidiPortInfo | None:
         with self._lock:
-            return self._connected_port
+            return next(iter(self._connected_ports.values()), None)
+
+    def is_port_connected(self, port_id: str) -> bool:
+        with self._lock:
+            return str(port_id) in self._connected_ports
 
     @property
     def held_pitches(self) -> tuple[int, ...]:
@@ -573,49 +601,101 @@ class LiveMidiController:
         except Exception:
             return []
 
-    def connect(self, port_spec: str = "auto") -> MidiPortInfo | None:
+    def _ensure_poll_thread(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_ev.clear()
+        self._thread = threading.Thread(target=self._poll_loop, name="super-studio-midi-in", daemon=True)
+        self._thread.start()
+
+    def _stop_poll_thread(self) -> None:
+        self._stop_ev.set()
+        th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.3)
+        self._thread = None
+
+    def _resolve_port_token(self, token: str, ports: Sequence[MidiPortInfo]) -> MidiPortInfo:
+        t = token.strip()
+        if t.lower() == "auto":
+            return next((p for p in ports if "midi through" not in p.name.lower()), ports[0])
+        for p in ports:
+            if p.port_id == t or p.name.lower() == t.lower() or t.lower() in p.name.lower():
+                return p
+        avail = ", ".join(f"{p.port_id} ({p.name})" for p in ports)
+        raise RuntimeError(f"Unknown MIDI port `{t}` (available: {avail})")
+
+    def connect(self, port_spec: str = "auto", *, mode: str = "replace") -> MidiPortInfo | None:
         spec = (port_spec or "auto").strip()
+        m = (mode or "replace").strip().lower()
+        if m not in ("replace", "add", "remove", "toggle"):
+            raise ValueError(f"Unsupported MIDI connect mode `{mode}` (expected replace|add|remove|toggle)")
         if spec.lower() in ("off", "none", "disconnect", ""):
             self.disconnect()
             return None
         ports = self.list_ports()
         if not ports:
             raise RuntimeError("No MIDI input ports detected (connect a USB MIDI keyboard or virtual port)")
-        chosen: MidiPortInfo | None = None
-        if spec.lower() == "auto":
-            # Prefer real hardware/virtual controllers over ALSA's default `Midi Through` loopback port.
-            chosen = next((p for p in ports if "midi through" not in p.name.lower()), ports[0])
-        else:
-            for p in ports:
-                if p.port_id == spec or p.name.lower() == spec.lower() or spec.lower() in p.name.lower():
-                    chosen = p
-                    break
-        if chosen is None:
-            avail = ", ".join(f"{p.port_id} ({p.name})" for p in ports)
-            raise RuntimeError(f"Unknown MIDI port `{spec}` (available: {avail})")
 
-        self.disconnect()
-        self._backend.connect(chosen.client_id, chosen.port_num)
-        with self._lock:
-            self._connected_port = chosen
-            self._held_pitches.clear()
-        self._stop_ev.clear()
-        self._thread = threading.Thread(target=self._poll_loop, name="super-studio-midi-in", daemon=True)
-        self._thread.start()
-        return chosen
+        if spec.lower() == "all":
+            real_ports = [p for p in ports if "midi through" not in p.name.lower()]
+            targets = real_ports if real_ports else list(ports)
+            self.disconnect()
+            for p in targets:
+                self._backend.connect_port(p.client_id, p.port_num)
+            with self._lock:
+                self._connected_ports = {p.port_id: p for p in targets}
+                self._held_pitches.clear()
+            self._ensure_poll_thread()
+            return targets[0] if targets else None
+
+        tokens = [tok.strip() for tok in spec.split(",") if tok.strip()]
+        resolved = [self._resolve_port_token(tok, ports) for tok in tokens]
+        # Deduplicate preserving order
+        uniq_targets: list[MidiPortInfo] = []
+        seen_ids: set[str] = set()
+        for p in resolved:
+            if p.port_id not in seen_ids:
+                seen_ids.add(p.port_id)
+                uniq_targets.append(p)
+
+        if m == "replace":
+            self.disconnect()
+            for p in uniq_targets:
+                self._backend.connect_port(p.client_id, p.port_num)
+            with self._lock:
+                self._connected_ports = {p.port_id: p for p in uniq_targets}
+                self._held_pitches.clear()
+            self._ensure_poll_thread()
+            return uniq_targets[0] if uniq_targets else None
+
+        for p in uniq_targets:
+            currently_on = self.is_port_connected(p.port_id)
+            want_on = (not currently_on) if m == "toggle" else (m == "add")
+            if want_on and not currently_on:
+                self._backend.connect_port(p.client_id, p.port_num)
+                with self._lock:
+                    self._connected_ports[p.port_id] = p
+            elif not want_on and currently_on:
+                self._backend.disconnect_port(p.client_id, p.port_num)
+                with self._lock:
+                    self._connected_ports.pop(p.port_id, None)
+        if self.connected_ports:
+            self._ensure_poll_thread()
+        else:
+            self._stop_poll_thread()
+            with self._lock:
+                self._held_pitches.clear()
+        return self.connected_port
 
     def disconnect(self) -> None:
-        self._stop_ev.set()
-        th = self._thread
-        if th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=0.3)
-        self._thread = None
+        self._stop_poll_thread()
         try:
             self._backend.disconnect()
         except Exception:
             pass
         with self._lock:
-            self._connected_port = None
+            self._connected_ports.clear()
             self._held_pitches.clear()
 
     def inject_event(self, ev: MidiEvent) -> None:

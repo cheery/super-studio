@@ -31,10 +31,17 @@ class CmdLiveIOMixin:
 
         if v == "midi.connect":
             target = args[0] if args else kw.get("port", "auto")
-            res = self._call_hook("midi_connect", target)
+            mode = str(kw.get("mode", "replace")).strip().lower() or "replace"
+            if mode not in ("replace", "add", "remove", "toggle"):
+                raise ValueError(f"`midi.connect` mode must be replace|add|remove|toggle, got `{mode}`")
+            res = self._call_hook("midi_connect", target, mode)
             if res is None:
                 raise RuntimeError("Live MIDI controller hook is not active in this headless bus")
-            canon = format_command("midi.connect", target)
+            canon = format_command("midi.connect", target, mode=mode if mode != "replace" else None)
+            ports_on = list(res.get("ports") or [])
+            if len(ports_on) >= 2:
+                names = ", ".join(str(p.get("name") or p.get("port_id")) for p in ports_on[:3])
+                return f"MIDI connected ({len(ports_on)}): {names}", res, False, canon
             if res.get("connected"):
                 return f"MIDI connected: {res['name']} ({res['port_id']})", res, False, canon
             return "MIDI input disconnected", res, False, canon

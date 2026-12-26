@@ -17,6 +17,11 @@
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-063`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
 
+### WRK-081: [Local] Multi-Device ALSA MIDI Input & Per-Device Toggle List (`SPEC-079`)
+- **Because:** Musicians with multiple MIDI controllers (e.g. a Korg keyboard for notes + a dedicated MIDI knob box for CC-Learn) previously could only connect one MIDI port at a time because `AlsaSeqMidiBackend.connect()` disconnected the prior port and `▦ MIDI` offered only a single-select dropdown.
+- **Spec:** `specs/079-multi-device-midi-input-toggles.md`
+- **Postcondition:** Shipped multi-subscription `AlsaSeqMidiBackend` / `MockMidiBackend` / `LiveMidiController` (`connect_port`, `disconnect_port`, `connected_ports`, `is_port_connected`, `midi.connect all`, comma-separated lists, and `mode=replace|add|remove|toggle`) in `engine/midi_input.py` & `ui/cmd/live_io.py`, plus the `layer=10` per-device ON/OFF toggle checklist (`● ON` / `○ OFF`, `All`, `Off`, `↻ Scan`, `▲`/`▼` paging) inside `▦ MIDI` (`ui/gesso/midi_mic.py`, `1945 L <= 2000 L`) — verified by `tests/test_wrk081_multi_device_midi.py` + MIDI/headless suites (`22 passed`), visually inspected PNGs (`/tmp/wrk081_multi_device_midi_modal.png`, `/tmp/wrk057_midi_cc_modal_paged.png`, zero overlap/tofu), and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
+
 ### WRK-080: [Local] MIDI Jam Auto-Split on Pause (`"Fraasi 1"`, `"Fraasi 2"`, ...) (`SPEC-078`)
 - **Because:** Improvising multiple short motifs/ideas on a MIDI keyboard previously required stopping, creating a new named `phrase`, and re-arming recording after every single idea — breaking creative flow whenever a musician wants to play calmly, pause between ideas, and harvest clean numbered phrases automatically.
 - **Spec:** `specs/078-midi-jam-auto-split-on-pause.md`

@@ -53,6 +53,7 @@ class GessoMidiMicMixin:
         self._midi_rec_count_in_beats: int = 4
         self._midi_in_turnaround: bool = False
         self._midi_ports_cache: list[MidiPortInfo] = []
+        self._midi_port_scroll: int = 0
         self._midi_dirty_ui: bool = False
         self._midi_beat_override: float | None = None
 
@@ -132,13 +133,16 @@ class GessoMidiMicMixin:
             for p in self._midi_ports_cache
         ]
 
-    def _hook_midi_connect(self, target: str) -> dict[str, Any]:
-        port = self.midi.connect(target)
+    def _hook_midi_connect(self, target: str, mode: str = "replace") -> dict[str, Any]:
+        port = self.midi.connect(target, mode=mode)
         self._midi_ports_cache = self.midi.list_ports()
-        if port is None:
-            return {"connected": False, "port_id": "", "name": ""}
+        conns = self.midi.connected_ports
+        ports_d = [{"port_id": p.port_id, "name": p.name} for p in conns]
+        if not conns:
+            return {"connected": False, "port_id": "", "name": "", "ports": [], "count": 0}
         self._maybe_prewarm_midi_voice()
-        return {"connected": True, "port_id": port.port_id, "name": port.name}
+        first = port if port is not None else conns[0]
+        return {"connected": True, "port_id": first.port_id, "name": first.name, "ports": ports_d, "count": len(conns)}
 
     def _hook_midi_preview(self, mode: str) -> dict[str, Any]:
         self._midi_preview_source = "synth" if mode == "synth" else "revolver"
@@ -1364,11 +1368,38 @@ class GessoMidiMicMixin:
         @nb.on_click("btn_midi_rescan")
         def _on_midi_rescan(ctx: Any) -> None:
             self.run_command("midi.ports", ctx=ctx)
+            self._render_studio(ctx)
 
-        @nb.on_change("midi_port_sel")
-        def _on_midi_port_sel(ctx: Any) -> None:
-            val = str(ctx.value("midi_port_sel")).strip()
-            self.run_command(format_command("midi.connect", val or "off"), ctx=ctx)
+        @nb.on_click("btn_midi_all")
+        def _on_midi_all(ctx: Any) -> None:
+            self.run_command("midi.connect all", ctx=ctx)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_off")
+        def _on_midi_off(ctx: Any) -> None:
+            self.run_command("midi.connect off", ctx=ctx)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_port_prev")
+        def _on_midi_port_prev(ctx: Any) -> None:
+            self._midi_port_scroll = max(0, self._midi_port_scroll - 3)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_port_next")
+        def _on_midi_port_next(ctx: Any) -> None:
+            self._midi_port_scroll = min(max(0, len(self._midi_ports_cache) - 3), self._midi_port_scroll + 3)
+            self._render_studio(ctx)
+
+        for _pi in range(3):
+            def _make_port_toggle_handler(slot_idx: int) -> Any:
+                def _hp(ctx: Any) -> None:
+                    real_idx = self._midi_port_scroll + slot_idx
+                    if 0 <= real_idx < len(self._midi_ports_cache):
+                        pid = self._midi_ports_cache[real_idx].port_id
+                        self.run_command(format_command("midi.connect", pid, mode="toggle"), ctx=ctx)
+                        self._render_studio(ctx)
+                return _hp
+            nb.on_click(f"btn_midi_port_{_pi}")(_make_port_toggle_handler(_pi))
 
         @nb.on_change("midi_quant_sel")
         def _on_midi_quant_sel(ctx: Any) -> None:
@@ -1556,13 +1587,23 @@ class GessoMidiMicMixin:
         self._ensure_midi_bindings_loaded()
         nb = self.notebook
         C = self.gesso.Color
+        conns = self.midi.connected_ports
+        all_ports = list(self._midi_ports_cache)
+        for cp in conns:
+            if not any(p.port_id == cp.port_id for p in all_ports):
+                all_ports.append(cp)
+        max_ps = max(0, len(all_ports) - 3)
+        self._midi_port_scroll = max(0, min(self._midi_port_scroll, max_ps))
+        vis_ports = all_ports[self._midi_port_scroll : self._midi_port_scroll + 3]
+        n_dev_rows = max(1, len(vis_ports))
+        dev_h = 26.0 + n_dev_rows * 22.0
         max_bs = max(0, len(self._midi_bindings) - 4)
         self._midi_bind_scroll = max(0, min(self._midi_bind_scroll, max_bs))
         vis_binds = self._midi_bindings[self._midi_bind_scroll : self._midi_bind_scroll + 4]
         mw = 548.0
-        mh = 446.0 if (vis_binds or self._midi_learn_armed) else 402.0
+        mh = (420.0 if (vis_binds or self._midi_learn_armed) else 376.0) + dev_h
         mx = max(16.0, (vw - mw) * 0.5)
-        my = max(72.0, (vh - mh) * 0.48)
+        my = max(44.0, (vh - mh) * 0.46)
 
         ov = self.gesso.ScreenCanvas()
         ctx.screen.hit_region("midi_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
@@ -1572,31 +1613,34 @@ class GessoMidiMicMixin:
             if (self._midi_session is not None or self._midi_cc_rec_session is not None)
             else (0xF59E0B if self._midi_learn_armed else 0x38BDF8)
         )
-        ov.rounded_rect(
-            mx, my, mw, mh, corner_radius=10.0,
-            fill=C.from_hex(0x0F172A), border_width=1.6,
-            border_color=C.from_hex(border_col),
-        )
+        ov.rounded_rect(mx, my, mw, mh, corner_radius=10.0, fill=C.from_hex(0x0F172A), border_width=1.6, border_color=C.from_hex(border_col))
         ov.text(mx + 14.0, my + 12.0, "▦ Live MIDI Controller, CC-Learn & Automation", font_size=12.0, bold=True, color=C.from_hex(0xF8FAFC))
         nb.button("btn_close_midi", "×", accent=C.from_hex(0x475569), rect=(mx + mw - 34.0, my + 8.0, 24.0, 22.0), layer=10)
         ov.rounded_rect(mx + 10.0, my + 36.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
 
-        # Row 1: ALSA MIDI Port Picker + Rescan
-        conn = self.midi.connected_port
-        port_opts: list[tuple[str, str]] = [("off", "Off (Disconnected)")]
-        for p in self._midi_ports_cache:
-            port_opts.append((p.port_id, self._trunc(f"{p.name} ({p.port_id})", 260.0, 10.0)))
-        if conn is not None and not any(k == conn.port_id for k, _ in port_opts):
-            port_opts.append((conn.port_id, self._trunc(f"{conn.name} ({conn.port_id})", 260.0, 10.0)))
-        ov.text(mx + 14.0, my + 52.0, "MIDI Port", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
-        nb.dropdown(
-            "midi_port_sel", "",
-            port_opts,
-            value=conn.port_id if conn is not None else "off",
-            rect=(mx + 92.0, my + 45.0, mw - 184.0, 26.0),
-            layer=10,
-        )
-        nb.button("btn_midi_rescan", "↻ Scan", accent=C.from_hex(0x334155), rect=(mx + mw - 86.0, my + 45.0, 72.0, 26.0), layer=10)
+        # Row 1: Multi-Device MIDI Input Toggle List (`SPEC-079` / `WRK-081`, layer=10)
+        y = my + 42.0
+        ov.text(mx + 14.0, y + 4.0, f"MIDI Devices ({len(conns)} active)", font_size=10.0, bold=True, mono=True, color=C.from_hex(0x34D399 if conns else 0x94A3B8))
+        if len(all_ports) > 3:
+            nb.button("btn_midi_port_prev", "▲", accent=C.from_hex(0x334155 if self._midi_port_scroll > 0 else 0x1E293B), rect=(mx + mw - 234.0, y, 22.0, 20.0), layer=10)
+            nb.button("btn_midi_port_next", "▼", accent=C.from_hex(0x334155 if self._midi_port_scroll < max_ps else 0x1E293B), rect=(mx + mw - 208.0, y, 22.0, 20.0), layer=10)
+        nb.button("btn_midi_all", "All", accent=C.from_hex(0x0D9488 if all_ports else 0x1E293B), rect=(mx + mw - 180.0, y, 42.0, 20.0), layer=10)
+        nb.button("btn_midi_off", "Off", accent=C.from_hex(0x475569 if conns else 0x1E293B), rect=(mx + mw - 134.0, y, 42.0, 20.0), layer=10)
+        nb.button("btn_midi_rescan", "↻ Scan", accent=C.from_hex(0x334155), rect=(mx + mw - 86.0, y, 72.0, 20.0), layer=10)
+        y += 24.0
+        if vis_ports:
+            for pi, p in enumerate(vis_ports):
+                p_on = self.midi.is_port_connected(p.port_id)
+                ry = y + pi * 22.0
+                ov.rounded_rect(mx + 14.0, ry, mw - 28.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x0D2420 if p_on else 0x111827), border_width=1.0, border_color=C.from_hex(0x10B981 if p_on else 0x1E293B))
+                nb.button(f"btn_midi_port_{pi}", "● ON" if p_on else "○ OFF", accent=C.from_hex(0x059669 if p_on else 0x334155), rect=(mx + 18.0, ry + 1.0, 56.0, 18.0), layer=10)
+                is_thru = "midi through" in p.name.lower()
+                ov.text(mx + 82.0, ry + 4.0, self._trunc(f"{p.name} ({p.port_id})", mw - 104.0, 9.4, mono=True), font_size=9.4, mono=True, color=C.from_hex(0xECFDF5 if p_on else (0x64748B if is_thru else 0xCBD5E1)))
+            y += len(vis_ports) * 22.0 + 6.0
+        else:
+            ov.rounded_rect(mx + 14.0, y, mw - 28.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B))
+            ov.text(mx + 22.0, y + 4.0, "No MIDI input ports found — plug in USB MIDI keyboard / knobs & click ↻ Scan.", font_size=9.2, mono=True, color=C.from_hex(0x64748B))
+            y += 28.0
 
         # Row 2: Live Preview Sound (Revolver Voice vs Built-in Synth) + Active Voice status
         v_cur = self._active_voice()
@@ -1604,141 +1648,61 @@ class GessoMidiMicMixin:
         is_w, w_c, w_t = self._wasm_audition.status_for_voice(
             v_cur.payload if v_cur is not None else None, fx_spec=pv_spec
         )
-        ov.text(mx + 14.0, my + 87.0, "Preview", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
-        nb.dropdown(
-            "midi_preview_sel", "",
-            [("revolver", "Revolver Voice"), ("synth", "Built-in Synth")],
-            value=self._midi_preview_source,
-            rect=(mx + 92.0, my + 80.0, 152.0, 26.0),
-            layer=10,
-        )
+        ov.text(mx + 14.0, y + 7.0, "Preview", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        nb.dropdown("midi_preview_sel", "", [("revolver", "Revolver Voice"), ("synth", "Built-in Synth")], value=self._midi_preview_source, rect=(mx + 92.0, y, 152.0, 26.0), layer=10)
         if self._midi_preview_source == "synth":
             if pv_spec is not None and pv_spec["has_fx"]:
-                _, sc_c, sc_t = self._wasm_audition.status_for_voice(
-                    {"engine_id": BUILTIN_SYNTH_CARTRIDGE_ID}, fx_spec=pv_spec
-                )
+                _, sc_c, sc_t = self._wasm_audition.status_for_voice({"engine_id": BUILTIN_SYNTH_CARTRIDGE_ID}, fx_spec=pv_spec)
                 rdy_s = "ready" if sc_c >= sc_t and sc_t > 0 else f"warming {sc_c}/{sc_t}"
-                v_stat_s = f"♪ Built-in Synth · FX {rdy_s}"
-                v_stat_c = 0x34D399 if (sc_c >= sc_t and sc_t > 0) else 0x38BDF8
+                v_stat_s, v_stat_c = f"♪ Built-in Synth · FX {rdy_s}", (0x34D399 if (sc_c >= sc_t and sc_t > 0) else 0x38BDF8)
             else:
-                v_stat_s = "C Audition Synth (< 10 ms)"
-                v_stat_c = 0x94A3B8
+                v_stat_s, v_stat_c = "C Audition Synth (< 10 ms)", 0x94A3B8
         elif v_cur is not None and is_w:
             rdy_s = "ready" if w_c >= w_t and w_t > 0 else f"warming {w_c}/{w_t}"
-            v_stat_s = f"♬ {_display_name(v_cur)} (WASM · {rdy_s})"
-            v_stat_c = 0x34D399 if (w_c >= w_t and w_t > 0) else 0x38BDF8
+            v_stat_s, v_stat_c = f"♬ {_display_name(v_cur)} (WASM · {rdy_s})", (0x34D399 if (w_c >= w_t and w_t > 0) else 0x38BDF8)
         elif v_cur is not None:
-            v_stat_s = f"♪ {_display_name(v_cur)} (Synth preview)"
-            v_stat_c = 0xCBD5E1
+            v_stat_s, v_stat_c = f"♪ {_display_name(v_cur)} (Synth preview)", 0xCBD5E1
         else:
-            v_stat_s = "No Revolver voice selected"
-            v_stat_c = 0x64748B
-        ov.text(
-            mx + 252.0, my + 87.0,
-            self._trunc(v_stat_s, mw - 266.0, 9.6, mono=True),
-            font_size=9.6, mono=True, color=C.from_hex(v_stat_c),
-        )
+            v_stat_s, v_stat_c = "No Revolver voice selected", 0x64748B
+        ov.text(mx + 252.0, y + 7.0, self._trunc(v_stat_s, mw - 266.0, 9.6, mono=True), font_size=9.6, mono=True, color=C.from_hex(v_stat_c))
+        y += 32.0
 
         # Row 2b: Mixer `preview` Routing Key Reminder & Quick FX Access
-        ov.text(mx + 14.0, my + 119.0, "Mixer FX", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        ov.text(mx + 14.0, y + 7.0, "Mixer FX", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
         if pv_spec is not None:
             pv_muted = bool(pv_spec["mute"])
-            fx_n = int(pv_spec["fx_count"])
-            sd_n = int(pv_spec["send_count"])
+            fx_n, sd_n = int(pv_spec["fx_count"]), int(pv_spec["send_count"])
             if pv_muted:
-                rt_s = '→ key "preview" · MUTED'
-                rt_border = 0xEF4444
-                rt_txt = 0xFCA5A5
+                rt_s, rt_border, rt_txt = '→ key "preview" · MUTED', 0xEF4444, 0xFCA5A5
             else:
-                parts: list[str] = []
-                if fx_n > 0:
-                    parts.append(f"{fx_n} FX")
-                if sd_n > 0:
-                    parts.append(f"{sd_n} send" if sd_n == 1 else f"{sd_n} sends")
-                fx_desc = ", ".join(parts) if parts else "dry"
-                rt_s = f'→ key "preview" · {fx_desc} ({pv_spec["gain_db"]:+.1f} dB)'
-                rt_border = 0x14B8A6
-                rt_txt = 0x5EEAD4
-            pv_btn_lbl = "Open FX →"
-            pv_btn_acc = 0x0F766E
+                parts = ([f"{fx_n} FX"] if fx_n > 0 else []) + ([f"{sd_n} send" if sd_n == 1 else f"{sd_n} sends"] if sd_n > 0 else [])
+                rt_s, rt_border, rt_txt = f'→ key "preview" · {", ".join(parts) if parts else "dry"} ({pv_spec["gain_db"]:+.1f} dB)', 0x14B8A6, 0x5EEAD4
+            pv_btn_lbl, pv_btn_acc = "Open FX →", 0x0F766E
         else:
-            rt_s = 'Routes via Mixer key "preview" (add channel)'
-            rt_border = 0x334155
-            rt_txt = 0x94A3B8
-            pv_btn_lbl = "+ Preview Ch"
-            pv_btn_acc = 0x0284C7
-        ov.rounded_rect(
-            mx + 92.0, my + 112.0, mw - 284.0, 24.0, corner_radius=5.0,
-            fill=C.from_hex(0x0B1220), border_width=1.0, border_color=C.from_hex(rt_border),
-        )
-        ov.text(
-            mx + 100.0, my + 118.0,
-            self._trunc(rt_s, mw - 298.0, 9.2, mono=True),
-            font_size=9.2, mono=True, color=C.from_hex(rt_txt),
-        )
-        nb.button(
-            "btn_midi_preview_ring",
-            "∞ Ring ON" if self._midi_preview_ring else "∞ Ring",
-            accent=C.from_hex(0x14B8A6 if self._midi_preview_ring else 0x334155),
-            rect=(mx + mw - 186.0, my + 112.0, 74.0, 24.0),
-            layer=10,
-        )
-        nb.button(
-            "btn_midi_preview_fx",
-            pv_btn_lbl,
-            accent=C.from_hex(pv_btn_acc),
-            rect=(mx + mw - 106.0, my + 112.0, 92.0, 24.0),
-            layer=10,
-        )
+            rt_s, rt_border, rt_txt, pv_btn_lbl, pv_btn_acc = 'Routes via Mixer key "preview" (add channel)', 0x334155, 0x94A3B8, "+ Preview Ch", 0x0284C7
+        ov.rounded_rect(mx + 92.0, y, mw - 284.0, 24.0, corner_radius=5.0, fill=C.from_hex(0x0B1220), border_width=1.0, border_color=C.from_hex(rt_border))
+        ov.text(mx + 100.0, y + 6.0, self._trunc(rt_s, mw - 298.0, 9.2, mono=True), font_size=9.2, mono=True, color=C.from_hex(rt_txt))
+        nb.button("btn_midi_preview_ring", "∞ Ring ON" if self._midi_preview_ring else "∞ Ring", accent=C.from_hex(0x14B8A6 if self._midi_preview_ring else 0x334155), rect=(mx + mw - 186.0, y, 74.0, 24.0), layer=10)
+        nb.button("btn_midi_preview_fx", pv_btn_lbl, accent=C.from_hex(pv_btn_acc), rect=(mx + mw - 106.0, y, 92.0, 24.0), layer=10)
+        y += 32.0
 
-        # Row 3: Quantize + Mode
-        ov.text(mx + 14.0, my + 153.0, "Quantize", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
-        nb.dropdown(
-            "midi_quant_sel", "",
-            [
-                ("smart", "✦ Smart Rubato"),
-                ("off", "Off (Raw)"),
-                ("snap", f"Snap ({self.snap_beats:g}b)"),
-                ("0.25", "1/16 Grid"),
-                ("0.5", "1/8 Grid"),
-                ("1.0", "1/4 Grid"),
-            ],
-            value=self._midi_quantize,
-            rect=(mx + 92.0, my + 146.0, 152.0, 26.0),
-            layer=10,
-        )
-        ov.text(mx + 258.0, my + 153.0, "Mode", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
-        nb.dropdown(
-            "midi_mode_sel", "",
-            [("overdub", "Overdub"), ("replace", "Replace")],
-            value=self._midi_rec_mode,
-            rect=(mx + 298.0, my + 146.0, max(92.0, mw - 418.0), 26.0),
-            layer=10,
-        )
+        # Row 3: Quantize + Mode + Vel→Vol
+        ov.text(mx + 14.0, y + 7.0, "Quantize", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        nb.dropdown("midi_quant_sel", "", [("smart", "✦ Smart Rubato"), ("off", "Off (Raw)"), ("snap", f"Snap ({self.snap_beats:g}b)"), ("0.25", "1/16 Grid"), ("0.5", "1/8 Grid"), ("1.0", "1/4 Grid")], value=self._midi_quantize, rect=(mx + 92.0, y, 152.0, 26.0), layer=10)
+        ov.text(mx + 258.0, y + 7.0, "Mode", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        nb.dropdown("midi_mode_sel", "", [("overdub", "Overdub"), ("replace", "Replace")], value=self._midi_rec_mode, rect=(mx + 298.0, y, max(92.0, mw - 418.0), 26.0), layer=10)
         v2v_on = bool(getattr(self, "_midi_vel_to_vol", False))
-        nb.button(
-            "btn_midi_vel_to_vol",
-            "✦ Vel→Vol" if v2v_on else "○ Vel→Vol",
-            accent=C.from_hex(0x7C3AED if v2v_on else 0x334155),
-            rect=(mx + mw - 112.0, my + 146.0, 98.0, 26.0),
-            layer=10,
-        )
+        nb.button("btn_midi_vel_to_vol", "✦ Vel→Vol" if v2v_on else "○ Vel→Vol", accent=C.from_hex(0x7C3AED if v2v_on else 0x334155), rect=(mx + mw - 112.0, y, 98.0, 26.0), layer=10)
+        y += 32.0
 
         # Row 3b: Auto-Split Jam on Pause (`SPEC-078` / `WRK-080`, layer=10)
         sp_name = self._midi_split_name.strip()
-        ov.text(mx + 14.0, my + 185.0, "Auto-Split", font_size=9.8, mono=True, color=C.from_hex(0x5EEAD4 if sp_name else 0x94A3B8))
-        nb.text_input(
-            "midi_split_name_in", "", value=self._midi_split_name,
-            placeholder="Phrase base name (e.g. Fraasi) · empty = single",
-            rect=(mx + 92.0, my + 178.0, (mw - 222.0) if sp_name else (mw - 196.0), 26.0), layer=10,
-        )
+        ov.text(mx + 14.0, y + 7.0, "Auto-Split", font_size=9.8, mono=True, color=C.from_hex(0x5EEAD4 if sp_name else 0x94A3B8))
+        nb.text_input("midi_split_name_in", "", value=self._midi_split_name, placeholder="Phrase base name (e.g. Fraasi) · empty = single", rect=(mx + 92.0, y, (mw - 222.0) if sp_name else (mw - 196.0), 26.0), layer=10)
         if sp_name:
-            nb.button("btn_midi_split_clear", "×", accent=C.from_hex(0x475569), rect=(mx + mw - 126.0, my + 178.0, 24.0, 26.0), layer=10)
-        nb.dropdown(
-            "midi_split_gap_sel", "",
-            [("1.5", "1.5s gap"), ("2.0", "2.0s gap"), ("3.0", "3.0s gap"), ("4.0", "4.0s gap"), ("6.0", "6.0s gap")],
-            value=f"{self._midi_split_pause_sec:.1f}", rect=(mx + mw - 98.0, my + 178.0, 84.0, 26.0), layer=10,
-        )
+            nb.button("btn_midi_split_clear", "×", accent=C.from_hex(0x475569), rect=(mx + mw - 126.0, y, 24.0, 26.0), layer=10)
+        nb.dropdown("midi_split_gap_sel", "", [("1.5", "1.5s gap"), ("2.0", "2.0s gap"), ("3.0", "3.0s gap"), ("4.0", "4.0s gap"), ("6.0", "6.0s gap")], value=f"{self._midi_split_pause_sec:.1f}", rect=(mx + mw - 98.0, y, 84.0, 26.0), layer=10)
+        y += 34.0
 
         # Row 4: Live Record Notes / Jam Split + Record CC → Track Curve
         is_rec = self._midi_session is not None
@@ -1759,11 +1723,11 @@ class GessoMidiMicMixin:
             rec_lbl = f"■ Stop Notes ({rec_n}n)"
         else:
             rec_lbl = "● Jam Split" if sp_name else "● Record Notes"
-        nb.button("btn_midi_rec_toggle", rec_lbl, accent=C.from_hex(0xDC2626 if is_rec else (0x0D9488 if sp_name else 0x10B981)), rect=(mx + 14.0, my + 214.0, 146.0, 28.0), layer=10)
+        nb.button("btn_midi_rec_toggle", rec_lbl, accent=C.from_hex(0xDC2626 if is_rec else (0x0D9488 if sp_name else 0x10B981)), rect=(mx + 14.0, y, 146.0, 28.0), layer=10)
         cc_rec = self._midi_cc_rec_session is not None
         cc_n = self._midi_cc_rec_session.sample_count if cc_rec else 0
-        nb.button("btn_midi_cc_rec_toggle", f"■ Stop CC ({cc_n}pt)" if cc_rec else "● Rec CC", accent=C.from_hex(0xDC2626 if cc_rec else 0x0EA5E9), rect=(mx + 166.0, my + 214.0, 114.0, 28.0), layer=10)
-        nb.button("btn_midi_smart_score", "✦ Smart Score", accent=C.from_hex(0x7C3AED), rect=(mx + 286.0, my + 214.0, 108.0, 28.0), layer=10)
+        nb.button("btn_midi_cc_rec_toggle", f"■ Stop CC ({cc_n}pt)" if cc_rec else "● Rec CC", accent=C.from_hex(0xDC2626 if cc_rec else 0x0EA5E9), rect=(mx + 166.0, y, 114.0, 28.0), layer=10)
+        nb.button("btn_midi_smart_score", "✦ Smart Score", accent=C.from_hex(0x7C3AED), rect=(mx + 286.0, y, 108.0, 28.0), layer=10)
         phr = self._active_phrase()
         if is_rec and getattr(self, "_midi_waiting_first_note", False):
             target_lbl = "◌ Play first note…"
@@ -1777,10 +1741,10 @@ class GessoMidiMicMixin:
             target_lbl = f"→ {sp_name} 1, 2…"
         else:
             target_lbl = _display_name(phr) if phr else "No phrase"
-        ov.text(mx + 400.0, my + 222.0, self._trunc(target_lbl, mw - 414.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0xFCA5A5 if (is_rec or cc_rec) else (0x5EEAD4 if sp_name else 0xCBD5E1)))
+        ov.text(mx + 400.0, y + 8.0, self._trunc(target_lbl, mw - 414.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0xFCA5A5 if (is_rec or cc_rec) else (0x5EEAD4 if sp_name else 0xCBD5E1)))
 
         # Row 5: MIDI CC-Learn Quick Actions & Bindings (`SPEC-054`)
-        cy = my + 252.0
+        cy = y + 36.0
         ov.rounded_rect(mx + 10.0, cy - 4.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
         n_b = len(self._midi_bindings)
         b_rng = f" {self._midi_bind_scroll + 1}–{self._midi_bind_scroll + len(vis_binds)}/{n_b}" if n_b > 4 else f" ({n_b})"
@@ -1849,11 +1813,15 @@ class GessoMidiMicMixin:
         else:
             cc_s = "—"
         pb_semi = pitch_bend_to_semitones(self.midi.pitch_bend_raw, bend_range=2.0)
-        conn_s = f"● {conn.name}" if conn is not None else "○ Disconnected (connect USB MIDI & Scan)"
+        conn_s = (
+            f"● {len(conns)} MIDI: " + " + ".join(p.name for p in conns[:2]) + ("…" if len(conns) > 2 else "")
+            if len(conns) >= 2
+            else (f"● {conns[0].name}" if conns else "○ Disconnected (toggle a device ON above)")
+        )
         ov.text(
             mx + 22.0, mon_y + 6.0,
             self._trunc(f"{conn_s}  ·  Last CC: {cc_s}  ·  PB: {pb_semi:+.2f}st", mw - 44.0, 9.3, mono=True),
-            font_size=9.3, mono=True, color=C.from_hex(0x34D399 if conn is not None else 0x94A3B8),
+            font_size=9.3, mono=True, color=C.from_hex(0x34D399 if conns else 0x94A3B8),
         )
         ov.text(
             mx + 22.0, mon_y + 22.0,
