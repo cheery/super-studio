@@ -97,7 +97,7 @@ class GessoStudioApp(
         self._outliner_search: str = ""
         self._outliner_only_takes: bool = False
         self._outliner_only_unplaced: bool = False
-        self._outliner_newest_first: bool = True
+        self._outliner_newest_first: bool = self._load_outliner_sort_pref()
         self._outliner_collapsed: set[str] = set()
         self.lineage_show_all: bool = False
         self.lineage_sort_mode: str = "name"

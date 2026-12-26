@@ -57,6 +57,7 @@ class GessoEditorHandlersMixin:
         @nb.on_click("btn_outliner_sort")
         def _on_outliner_sort(ctx: Any) -> None:
             self._outliner_newest_first = not self._outliner_newest_first
+            self._save_outliner_sort_pref()
             self._outliner_scroll = 0
             self._render_studio(ctx)
 
@@ -1358,7 +1359,7 @@ class GessoEditorHandlersMixin:
             def _make_wasm_learn_handler(idx: int) -> Any:
                 def _hl(ctx: Any) -> None:
                     v = self._active_voice()
-                    if v is None or not v.is_editable:
+                    if v is None:
                         return
                     cart = self._active_wasm_cartridge(v)
                     if cart is None or idx >= len(cart.knobs):
@@ -1368,13 +1369,17 @@ class GessoEditorHandlersMixin:
                     if self._is_midi_learn_armed_for("voice_knob", v.id, kp):
                         self.run_command("midi.learn_cancel", ctx=ctx, toast=False)
                     else:
-                        self.run_command(
-                            format_command(
-                                "midi.learn", "voice_knob", v.id, kp,
-                                min=float(kdef.min_val), max=float(kdef.max_val), step=float(kdef.step or 0.01),
-                            ),
-                            ctx=ctx,
-                        )
+                        cc_b = self._binding_for_target("voice_knob", v.id, kp)
+                        if cc_b is not None:
+                            self.run_command(format_command("midi.unlearn", cc_b.binding_id), ctx=ctx)
+                        elif v.is_editable:
+                            self.run_command(
+                                format_command(
+                                    "midi.learn", "voice_knob", v.id, kp,
+                                    min=float(kdef.min_val), max=float(kdef.max_val), step=float(kdef.step or 0.01),
+                                ),
+                                ctx=ctx,
+                            )
                     self._render_studio(ctx)
                 return _hl
             nb.on_click(f"btn_wasm_learn_{_ki}")(_make_wasm_learn_handler(_ki))

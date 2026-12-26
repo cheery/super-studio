@@ -58,6 +58,54 @@ def recent_projects_file() -> Path:
     return (Path.home() / ".config" / "super-studio" / "recent_projects.json").resolve()
 
 
+def ui_prefs_file() -> Path:
+    env = os.environ.get("SUPER_STUDIO_UI_PREFS_FILE", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return (Path.home() / ".config" / "super-studio" / "ui_prefs.json").resolve()
+
+
+def load_ui_prefs(prefs_file: Path | str | None = None) -> dict[str, Any]:
+    """Fail-safe loader for persisted Gesso UI preferences (`~/.config/super-studio/ui_prefs.json`)."""
+    if (
+        prefs_file is None
+        and not os.environ.get("SUPER_STUDIO_UI_PREFS_FILE", "").strip()
+        and os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        return {}
+    pf = Path(prefs_file).expanduser() if prefs_file is not None else ui_prefs_file()
+    if not pf.is_file():
+        return {}
+    try:
+        data = json.loads(pf.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return dict(data)
+    except Exception:
+        pass
+    return {}
+
+
+def save_ui_prefs(updates: dict[str, Any], *, prefs_file: Path | str | None = None) -> dict[str, Any]:
+    """Atomically merge and persist Gesso UI preferences."""
+    if (
+        prefs_file is None
+        and not os.environ.get("SUPER_STUDIO_UI_PREFS_FILE", "").strip()
+        and os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        return dict(updates)
+    pf = Path(prefs_file).expanduser() if prefs_file is not None else ui_prefs_file()
+    cur = load_ui_prefs(pf)
+    cur.update(updates)
+    try:
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        tmp = pf.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cur, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(pf)
+    except OSError:
+        pass
+    return cur
+
+
 def slugify_project_name(raw: str) -> str:
     s = str(raw or "").strip().translate(_FINNISH_TRANS).lower()
     s = _SLUG_RE.sub("_", s).strip("._-")

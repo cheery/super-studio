@@ -230,6 +230,30 @@ def test_neg03_gesso_midi_modal_layer10_and_visual_pngs(tmp_path: Path) -> None:
             assert app._midi_learn_armed is not None
             assert app._midi_learn_armed["param"] == "knob.resonance"
 
+            # Clicking the armed amber pill cancels Learn cleanly
+            ui.click(r_btn[0] + r_btn[2] * 0.5, r_btn[1] + r_btn[3] * 0.5)
+            ui.apply(app.notebook.build_update_messages())
+            assert app._midi_learn_armed is None
+
+            # Real screen-coordinate click on the blue bound `CC74` pill (`btn_wasm_learn_1`, Cutoff) -> unlearns it!
+            assert wmap["btn_wasm_learn_1"]["label"] == "CC74"
+            r_cut = wmap["btn_wasm_learn_1"]["rect"]
+            ui.click(r_cut[0] + r_cut[2] * 0.5, r_cut[1] + r_cut[3] * 0.5)
+            msgs_after = app.notebook.build_update_messages()
+            ui.apply(msgs_after)
+            assert app._binding_for_target("voice_knob", vid, "knob.cutoff") is None
+            assert app._midi_learn_armed is None
+            wmap_after = {w["id"]: w for w in msgs_after[-1]["doc"]["widgets"]}
+            assert wmap_after["btn_wasm_learn_1"]["label"] == "CC"
+            Path("/tmp/wrk057_voice_cc_badges_after_unlearn.png").write_bytes(ui.render_png())
+
+            # Clicking the now-muted `CC` pill arms Learn again cleanly
+            ui.click(r_cut[0] + r_cut[2] * 0.5, r_cut[1] + r_cut[3] * 0.5)
+            ui.apply(app.notebook.build_update_messages())
+            assert app._midi_learn_armed is not None
+            assert app._midi_learn_armed["param"] == "knob.cutoff"
+            assert app.run_command("midi.learn_cancel", toast=False).ok
+
             # Open `▦ MIDI` modal -> verify EVERY modal widget & hit region is at `layer=10` (`BUG-064`)!
             app.show_midi_modal = True
             msgs_m = app.notebook.build_update_messages()

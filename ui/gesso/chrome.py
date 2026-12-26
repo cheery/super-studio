@@ -940,6 +940,16 @@ class GessoChromeMixin:
         self._wasm_fx_cart_cache_ts = now
         return self._wasm_fx_cart_cache
 
+    def _load_outliner_sort_pref(self) -> bool:
+        from engine.project_io import load_ui_prefs
+
+        return bool(load_ui_prefs().get("outliner_newest_first", False))
+
+    def _save_outliner_sort_pref(self) -> None:
+        from engine.project_io import save_ui_prefs
+
+        save_ui_prefs({"outliner_newest_first": bool(self._outliner_newest_first)})
+
     def _render_outliner_rail(self, ctx: Any, vh: float) -> None:
         nb = self.notebook
         sc = ctx.screen

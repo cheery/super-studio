@@ -67,7 +67,7 @@ This spec defines:
 
 ## 5. Gesso UI Surfaces (`ui/gesso/{midi_mic,editors_extra,handlers_input}.py`)
 
-1. **Voice Editor WASM Knobs (`editors_extra.py`):** Compact `CC` pill button (`btn_wasm_learn_0..7`) beside each WASM synth knob showing active binding (`CC1` / `PB` in cyan, pulsing amber `◎…` when armed for MIDI Learn, or muted `CC` when unbound; clicking arms MIDI Learn or cancels if already armed).
+1. **Voice Editor WASM Knobs (`editors_extra.py`):** Compact `CC` pill button (`btn_wasm_learn_0..7`) beside each WASM synth knob showing active binding (`CC1` / `PB` in blue, pulsing amber `◎…` when armed for MIDI Learn, or muted `CC` when unbound; clicking a muted `CC` pill arms MIDI Learn, clicking an amber `◎…` pill cancels Learn, and clicking a blue bound pill unlearns that knob's CC binding).
 2. **Mixer FX Rack Parameter Bars (`handlers_input.py`):** Right-clicking any `fx_bar:<mi>:<pi>` opens a crisp context action or directly arms MIDI Learn for that exact FX parameter (`fx_chain_id`, `mi:param_key`, exact `[lo, hi, step]` range) and shows a toast `◎ Twist a MIDI knob/wheel to bind...`.
 3. **`▦ MIDI` Modal (`ui/gesso/midi_mic.py`, uniform `layer=10`):**
    - Live readout of last MIDI CC / Pitch Bend event (`Last CC: CC1 Mod = 96 · PB: +0.00`).

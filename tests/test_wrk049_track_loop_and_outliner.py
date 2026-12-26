@@ -200,7 +200,10 @@ def test_outliner_search_newest_unplaced_and_collapsible_sections(tmp_path: Path
         assert app.run_command(f"track.add_clip {tid} {tk1} lane={ln_id} beat=0", toast=False).ok
         assert app.run_command(f"view.focus {tid} open_editor=true", toast=False).ok
 
-        # 1. Default `New↓` puts newest take (`tk2`) BEFORE `tk1` in the DAG Outliner!
+        # 1. Default `A–Z` sorts takes naturally; clicking `btn_outliner_sort` switches to `New↓` (`tk2` before `tk1`)!
+        assert app._outliner_newest_first is False
+        app.notebook.handle_event({"type": "widget_event", "id": "btn_outliner_sort", "kind": "button"})
+        assert app._outliner_newest_first is True
         msgs = app.notebook.build_update_messages()
         hrs = _hit_region_ids(msgs)
         assert f"outliner:{tk2}" in hrs and f"outliner:{tk1}" in hrs
@@ -277,12 +280,58 @@ def test_dag_canvas_and_outliner_natural_name_sorting(tmp_path: Path) -> None:
         app.notebook.handle_event({"type": "widget_event", "id": "btn_lineage_sort", "kind": "button"})
         assert app.lineage_sort_mode == "name"
 
-        # 3. Left DAG Outliner `A–Z` sorts ALL groups naturally (including VOICES & PHRASES)
+        # 3. Left DAG Outliner defaults to `A–Z`, sorting ALL groups naturally (including VOICES & PHRASES)
         assert app.run_command(f"view.focus {p1} open_editor=true", toast=False).ok
-        app.notebook.handle_event({"type": "widget_event", "id": "btn_outliner_sort", "kind": "button"})
         assert app._outliner_newest_first is False
         hrs = _hit_region_ids(app.notebook.build_update_messages())
         assert hrs.index(f"outliner:{p1}") < hrs.index(f"outliner:{p2}") < hrs.index(f"outliner:{p10}")
         assert hrs.index(f"outliner:{va}") < hrs.index(f"outliner:{vz}")
+
+        # Clicking `btn_outliner_sort` toggles to `New↓` (VOICES revert to creation order: Zebra before Alto)
+        app.notebook.handle_event({"type": "widget_event", "id": "btn_outliner_sort", "kind": "button"})
+        assert app._outliner_newest_first is True
+        hrs_new = _hit_region_ids(app.notebook.build_update_messages())
+        assert hrs_new.index(f"outliner:{vz}") < hrs_new.index(f"outliner:{va}")
     finally:
         app.close()
+
+
+def test_dag_outliner_sort_defaults_az_and_persists_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    prefs_path = tmp_path / "ui_prefs.json"
+    monkeypatch.setenv("SUPER_STUDIO_UI_PREFS_FILE", str(prefs_path))
+
+    app1 = GessoStudioApp(tmp_path / "proj_sort_persist", enable_audio=False)
+    try:
+        # Fresh launch defaults to `A–Z`
+        assert app1._outliner_newest_first is False
+        assert app1.run_command('phrase.create name="Motif A" bars=2', toast=False).ok
+        assert app1.run_command('phrase.create name="Motif B" bars=2', toast=False).ok
+        msgs = app1.notebook.build_update_messages()
+        wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+        assert wmap["btn_outliner_sort"]["label"] == "A–Z"
+        hrs = _hit_region_ids(msgs)
+        pa = next(n.id for n in app1.controller.graph.nodes(kind="phrase") if n.name == "Motif A")
+        pb = next(n.id for n in app1.controller.graph.nodes(kind="phrase") if n.name == "Motif B")
+        assert hrs.index(f"outliner:{pa}") < hrs.index(f"outliner:{pb}")
+
+        # Toggle to `New↓` -> persisted to `ui_prefs.json`
+        app1.notebook.handle_event({"type": "widget_event", "id": "btn_outliner_sort", "kind": "button"})
+        assert app1._outliner_newest_first is True
+        assert prefs_path.is_file()
+    finally:
+        app1.close()
+
+    # Reopen -> remembers `New↓`, then toggle back to `A–Z` and verify it persists too
+    app2 = GessoStudioApp(tmp_path / "proj_sort_persist", enable_audio=False)
+    try:
+        assert app2._outliner_newest_first is True
+        app2.notebook.handle_event({"type": "widget_event", "id": "btn_outliner_sort", "kind": "button"})
+        assert app2._outliner_newest_first is False
+    finally:
+        app2.close()
+
+    app3 = GessoStudioApp(tmp_path / "proj_sort_persist", enable_audio=False)
+    try:
+        assert app3._outliner_newest_first is False
+    finally:
+        app3.close()
