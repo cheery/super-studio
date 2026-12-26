@@ -267,3 +267,57 @@ def test_neg03_gesso_midi_modal_layer10_and_visual_pngs(tmp_path: Path) -> None:
             Path("/tmp/wrk057_midi_cc_modal.png").write_bytes(ui.render_png())
     finally:
         app.close()
+
+
+def test_fx_bar_cc_badge_right_click_unlearn_and_modal_binding_paging(tmp_path: Path) -> None:
+    """Mixer FX Rack shows `CCxx` badges + right-click unlearns, and `▦ MIDI` modal pages > 4 bindings cleanly."""
+    gesso = pytest.importorskip("gesso")
+    app = GessoStudioApp(tmp_path / "proj_cc_fx_paging", enable_audio=False)
+    try:
+        ch = app.controller.graph.get("ch_piano")
+        fx_id = str(ch.payload["fx_chain_node_id"])
+        assert app.run_command("view.focus mix_master open_editor=true", toast=False).ok
+        app.selected_mixer_channel_id = "ch_piano"
+        # Bind 6 controls so MIDI modal paging (`▲` / `▼`) activates!
+        assert app.run_command(f"midi.learn fx_param {fx_id} 0:freq_hz cc=74 min=20 max=600 step=5", toast=False).ok
+        assert app.run_command("midi.learn mixer_gain ch_piano gain_db cc=7", toast=False).ok
+        assert app.run_command("midi.learn mixer_pan ch_piano pan cc=10", toast=False).ok
+        assert app.run_command("midi.learn mixer_gain ch_vocal gain_db cc=11", toast=False).ok
+        assert app.run_command("midi.learn mixer_pan ch_vocal pan cc=12", toast=False).ok
+        assert app.run_command("midi.learn mixer_master_gain mix_master gain_db cc=13", toast=False).ok
+
+        with gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+            msgs_mx = app.notebook.build_update_messages()
+            ui.apply(msgs_mx)
+            # Verify `CC74` badge is drawn on the FX bar in Mixer FX Rack!
+            cmds_mx = msgs_mx[-1]["doc"].get("screen_commands", [])
+            assert any(str(c.get("text", "")) == "CC74" for c in cmds_mx)
+            Path("/tmp/wrk057_mixer_fx_cc_badge.png").write_bytes(ui.render_png())
+
+            # Right-click `fx_bar:0:0` -> unlearns `CC74` in 1 click!
+            app.notebook.handle_event({"type": "pointer_down", "region_id": "fx_bar:0:0", "button": "right", "screen": [100.0, 600.0]})
+            ui.apply(app.notebook.build_update_messages())
+            assert app._binding_for_target("fx_param", fx_id, "0:freq_hz") is None
+            assert len(app._midi_bindings) == 5
+
+            # Open `▦ MIDI` modal -> 5 bindings shows `▲`/`▼` paging buttons at `layer=10`!
+            app.show_midi_modal = True
+            msgs_m1 = app.notebook.build_update_messages()
+            ui.apply(msgs_m1)
+            wmap1 = {w["id"]: w for w in msgs_m1[-1]["doc"]["widgets"]}
+            assert "btn_midi_bind_next" in wmap1 and int(wmap1["btn_midi_bind_next"]["layer"]) == 10
+            assert "btn_midi_bind_prev" in wmap1 and int(wmap1["btn_midi_bind_prev"]["layer"]) == 10
+
+            # Page down (`▼`) -> shows binding #5 (`CC13`) and clicking `btn_midi_unlearn_0` removes binding #5 specifically!
+            app.notebook.handle_event({"type": "widget_event", "id": "btn_midi_bind_next", "kind": "button"})
+            ui.apply(app.notebook.build_update_messages())
+            assert app._midi_bind_scroll == 1
+            Path("/tmp/wrk057_midi_cc_modal_paged.png").write_bytes(ui.render_png())
+
+            fifth_id = app._midi_bindings[1].binding_id
+            app.notebook.handle_event({"type": "widget_event", "id": "btn_midi_unlearn_0", "kind": "button"})
+            ui.apply(app.notebook.build_update_messages())
+            assert all(b.binding_id != fifth_id for b in app._midi_bindings)
+            assert len(app._midi_bindings) == 4
+    finally:
+        app.close()

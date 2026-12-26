@@ -1,7 +1,7 @@
 """Project Switcher, New Project Dialog & 1-Click Export Modals (`SPEC-044` / `WRK-051`)."""
 from __future__ import annotations
 
-from engine.project_io import default_projects_root
+from engine.project_io import default_projects_root, load_ui_prefs, save_ui_prefs
 from .shared import *  # noqa: F401,F403
 
 _PROJ_VISIBLE_ROWS = 7
@@ -14,6 +14,10 @@ class GessoProjectsModalMixin:
         self._proj_catalog: list[dict[str, Any]] = []
         self._proj_visible_paths: list[str] = []
         self._proj_search: str = ""
+        self._proj_fav_only: bool = False
+        self._proj_favorites: set[str] = {
+            str(p) for p in (load_ui_prefs().get("favorite_projects") or []) if isinstance(p, str) and p.strip()
+        }
         self._proj_scroll: int = 0
         self._proj_scroll_accum: float = 0.0
         self._proj_new_name: str = ""
@@ -123,16 +127,35 @@ class GessoProjectsModalMixin:
         self._load_song_info_drafts()
         self._refresh_projects_catalog()
 
+    def _toggle_project_favorite(self, proj_path: str) -> bool:
+        key = str(Path(proj_path).expanduser().resolve())
+        if key in self._proj_favorites:
+            self._proj_favorites.remove(key)
+            fav = False
+        else:
+            self._proj_favorites.add(key)
+            fav = True
+        save_ui_prefs({"favorite_projects": sorted(self._proj_favorites)})
+        return fav
+
     def _filtered_projects(self) -> list[dict[str, Any]]:
         q = self._proj_search.strip().lower()
-        if not q:
-            return list(self._proj_catalog)
-        return [
-            p for p in self._proj_catalog
-            if q in str(p.get("display_name", "")).lower()
-            or q in str(p.get("dir_name", "")).lower()
-            or q in str(p.get("key", "")).lower()
-        ]
+        out: list[dict[str, Any]] = []
+        for p in self._proj_catalog:
+            pkey = str(Path(str(p.get("path", ""))).expanduser().resolve()) if p.get("path") else ""
+            is_fav = pkey in self._proj_favorites
+            if self._proj_fav_only and not is_fav:
+                continue
+            if q and not (
+                q in str(p.get("display_name", "")).lower()
+                or q in str(p.get("dir_name", "")).lower()
+                or q in str(p.get("key", "")).lower()
+            ):
+                continue
+            out.append({**p, "is_favorite": is_fav})
+        # Keep current project first, then starred favorites pinned to the top, preserving recency within each group
+        out.sort(key=lambda it: (0 if it.get("is_current") else 1, 0 if it.get("is_favorite") else 1))
+        return out
 
     def _render_projects_modal(self, ctx: Any, vw: float, vh: float) -> None:
         nb = self.notebook
@@ -186,20 +209,37 @@ class GessoProjectsModalMixin:
             layer=10,
         )
 
-        # Search filter + Refresh + 1-Click Quick Sketch (`SPEC-058` / `WRK-065`)
+        # Search filter + Clear + ★ Favorites Filter + Refresh + 1-Click Quick Sketch (`SPEC-058` / `WRK-065`)
+        has_q = bool(self._proj_search.strip())
+        srch_w = mw - (274.0 if has_q else 248.0)
         nb.text_input(
             "proj_search_in",
             "",
             value=self._proj_search,
             placeholder="Filter projects by title, folder, or key...",
-            rect=(mx + 14.0, my + 74.0, mw - 202.0, 26.0),
+            rect=(mx + 14.0, my + 74.0, max(120.0, srch_w), 26.0),
+            layer=10,
+        )
+        if has_q:
+            nb.button(
+                "btn_proj_search_clr",
+                "×",
+                accent=C.from_hex(0x475569),
+                rect=(mx + mw - 256.0, my + 74.0, 22.0, 26.0),
+                layer=10,
+            )
+        nb.button(
+            "btn_proj_fav_only",
+            "★",
+            accent=C.from_hex(0xD97706 if self._proj_fav_only else 0x334155),
+            rect=(mx + mw - 230.0, my + 74.0, 32.0, 26.0),
             layer=10,
         )
         nb.button(
             "btn_proj_refresh",
             "↻ Refresh",
             accent=C.from_hex(0x334155),
-            rect=(mx + mw - 182.0, my + 74.0, 72.0, 26.0),
+            rect=(mx + mw - 192.0, my + 74.0, 82.0, 26.0),
             layer=10,
         )
         nb.button(
@@ -244,15 +284,23 @@ class GessoProjectsModalMixin:
                 folder_s = str(it.get("dir_name") or "")
                 title_part = f"{name_s}  ({folder_s})" if name_s != folder_s else folder_s
                 meta_part = f"{it.get('bpm', '120')} BPM · {it.get('key') or '—'} · {it.get('clip_count', 0)} clips"
+                is_fav = bool(it.get("is_favorite"))
                 ov.text(
                     mx + 26.0, ry + 3.0,
-                    self._trunc(title_part, mw - 134.0, 10.5, bold=True),
+                    self._trunc(title_part, mw - 166.0, 10.5, bold=True),
                     font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC if is_cur else 0xE2E8F0),
                 )
                 ov.text(
                     mx + 26.0, ry + 17.0,
-                    self._trunc(meta_part, mw - 134.0, 9.0, mono=True),
+                    self._trunc(meta_part, mw - 166.0, 9.0, mono=True),
                     font_size=9.0, mono=True, color=C.from_hex(0x7DD3FC if is_cur else 0x94A3B8),
+                )
+                nb.button(
+                    f"btn_proj_fav_{slot_idx}",
+                    "★" if is_fav else "☆",
+                    accent=C.from_hex(0xD97706 if is_fav else 0x1E293B),
+                    rect=(mx + mw - 124.0, ry + 3.0, 26.0, 24.0),
+                    layer=10,
                 )
                 if is_cur:
                     ov.rounded_rect(mx + mw - 94.0, ry + 5.0, 68.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x0284C7))
@@ -684,6 +732,16 @@ class GessoProjectsModalMixin:
             self._proj_search = str(ev.get("value", ""))
             self._proj_scroll = 0
 
+        @nb.on_click("btn_proj_search_clr")
+        def _on_proj_search_clr(_ctx: Any) -> None:
+            self._proj_search = ""
+            self._proj_scroll = 0
+
+        @nb.on_click("btn_proj_fav_only")
+        def _on_proj_fav_only(_ctx: Any) -> None:
+            self._proj_fav_only = not self._proj_fav_only
+            self._proj_scroll = 0
+
         @nb.on_change("proj_new_name_in")
         def _on_proj_new_name(ctx: Any, ev: dict[str, Any]) -> None:
             self._proj_new_name = str(ev.get("value", ""))
@@ -741,8 +799,14 @@ class GessoProjectsModalMixin:
                 self._proj_modal_err = "Enter a new name to rename the current project."
                 return
             self._proj_modal_err = ""
+            old_key = str(self.controller.project_dir.expanduser().resolve())
             res = self.run_command(format_command("project.rename", new_name), ctx=ctx)
             if res.ok:
+                new_key = str(self.controller.project_dir.expanduser().resolve())
+                if old_key in self._proj_favorites:
+                    self._proj_favorites.discard(old_key)
+                    self._proj_favorites.add(new_key)
+                    save_ui_prefs({"favorite_projects": sorted(self._proj_favorites)})
                 self._proj_modal_err = ""
                 self.show_projects_modal = False
             else:
@@ -769,8 +833,15 @@ class GessoProjectsModalMixin:
                         self._proj_modal_err = res.error or res.summary
             return _h
 
+        def _make_fav_proj_handler(slot_idx: int) -> Any:
+            def _hf(_ctx: Any) -> None:
+                if 0 <= slot_idx < len(self._proj_visible_paths):
+                    self._toggle_project_favorite(self._proj_visible_paths[slot_idx])
+            return _hf
+
         for _pi in range(_PROJ_VISIBLE_ROWS):
             nb.on_click(f"btn_proj_open_{_pi}")(_make_open_proj_handler(_pi))
+            nb.on_click(f"btn_proj_fav_{_pi}")(_make_fav_proj_handler(_pi))
 
         # Export Modal handlers
         @nb.on_click("btn_open_export")

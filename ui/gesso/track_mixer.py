@@ -1849,23 +1849,30 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                             val = float(self._fx_pending_edits.get(staged_k, knobs_d.get(k_spec.id, k_spec.default)))
                             lo_v, hi_v = float(k_spec.min_val), float(k_spec.max_val)
                             frac = max(0.0, min(1.0, (val - lo_v) / max(1e-6, hi_v - lo_v)))
+                            cc_k = f"{mi}:knob.{k_spec.id}"
+                            cc_b = self._binding_for_target("fx_param", fx_node.id, cc_k)
+                            cc_arm = self._is_midi_learn_armed_for("fx_param", fx_node.id, cc_k)
+                            bdr_hex = 0xF59E0B if cc_arm else (0x38BDF8 if cc_b is not None else (0x4C1D95 if enabled else 0x1E293B))
                             sc.rounded_rect(
                                 bar_x, row_y, w_bar_w, bar_h, corner_radius=4.0,
-                                fill=C.from_hex(0x0B1020),
-                                border_width=1.0,
-                                border_color=C.from_hex(0x4C1D95 if enabled else 0x1E293B),
+                                fill=C.from_hex(0x0B1020), border_width=1.2 if (cc_arm or cc_b is not None) else 1.0,
+                                border_color=C.from_hex(bdr_hex),
                             )
                             if frac > 0.01:
                                 sc.rounded_rect(
                                     bar_x + 1.0, row_y + 1.0, max(3.0, (w_bar_w - 2.0) * frac), bar_h - 2.0,
-                                    corner_radius=3.0,
-                                    fill=C(147, 51, 234, 150 if enabled else 50),
+                                    corner_radius=3.0, fill=C(147, 51, 234, 150 if enabled else 50),
                                 )
+                            cc_tag = "◎…" if cc_arm else (cc_b.source_label(short=True) if cc_b is not None else "")
+                            tag_w = (len(cc_tag) * 5.6 + 8.0) if cc_tag else 0.0
                             sc.text(
                                 bar_x + 5.0, row_y + 3.0,
-                                self._trunc(f"{k_spec.label} {val:g}", w_bar_w - 10.0, 9.5, mono=True),
+                                self._trunc(f"{k_spec.label} {val:g}", max(24.0, w_bar_w - 10.0 - tag_w), 9.5, mono=True),
                                 font_size=9.5, mono=True, color=C.from_hex(0xF5F3FF if enabled else 0x64748B),
                             )
+                            if cc_tag:
+                                sc.rounded_rect(bar_x + w_bar_w - tag_w - 2.0, row_y + 2.0, tag_w, bar_h - 4.0, corner_radius=3.0, fill=C.from_hex(0xB45309 if cc_arm else 0x0284C7))
+                                sc.text(bar_x + w_bar_w - tag_w + 2.0, row_y + 3.0, cc_tag, font_size=8.3, mono=True, bold=True, color=C.from_hex(0xF8FAFC))
                             self._fx_bar_meta[(mi, pi)] = (fx_node.id, f"knob.{k_spec.id}", lo_v, hi_v, float(k_spec.step), w_bar_w)
                             sc.hit_region(f"fx_bar:{mi}:{pi}", bar_x, row_y, w_bar_w, bar_h, capture_drag=True, cursor="ew-resize")
                             nb.button(f"btn_fx_dec_{mi}_{pi}", "−", accent=C.from_hex(0x3B2A54), rect=(mx_c + card_w - 62.0, row_y, 17.0, bar_h))
@@ -1903,23 +1910,30 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                             val = float(self._fx_pending_edits.get(staged_k, m.get(pkey, 0.0)))
                             lo_v, hi_v = float(lo), float(hi)
                             frac = max(0.0, min(1.0, (val - lo_v) / max(1e-6, hi_v - lo_v)))
+                            cc_k = f"{mi}:{pkey}"
+                            cc_b = self._binding_for_target("fx_param", fx_node.id, cc_k)
+                            cc_arm = self._is_midi_learn_armed_for("fx_param", fx_node.id, cc_k)
+                            bdr_hex = 0xF59E0B if cc_arm else (0x38BDF8 if cc_b is not None else (0x1E3A5F if enabled else 0x1E293B))
                             sc.rounded_rect(
                                 bar_x, row_y, bar_w, bar_h, corner_radius=4.0,
-                                fill=C.from_hex(0x0B1220),
-                                border_width=1.0,
-                                border_color=C.from_hex(0x1E3A5F if enabled else 0x1E293B),
+                                fill=C.from_hex(0x0B1220), border_width=1.2 if (cc_arm or cc_b is not None) else 1.0,
+                                border_color=C.from_hex(bdr_hex),
                             )
                             if frac > 0.01:
                                 sc.rounded_rect(
                                     bar_x + 1.0, row_y + 1.0, max(3.0, (bar_w - 2.0) * frac), bar_h - 2.0,
-                                    corner_radius=3.0,
-                                    fill=C(14, 165, 233, 130 if enabled else 45),
+                                    corner_radius=3.0, fill=C(14, 165, 233, 130 if enabled else 45),
                                 )
+                            cc_tag = "◎…" if cc_arm else (cc_b.source_label(short=True) if cc_b is not None else "")
+                            tag_w = (len(cc_tag) * 5.6 + 8.0) if cc_tag else 0.0
                             sc.text(
                                 bar_x + 5.0, row_y + 3.0,
-                                self._trunc(f"{slbl} {val:g}{unit}", bar_w - 10.0, 9.5, mono=True),
+                                self._trunc(f"{slbl} {val:g}{unit}", max(24.0, bar_w - 10.0 - tag_w), 9.5, mono=True),
                                 font_size=9.5, mono=True, color=C.from_hex(0xF1F5F9 if enabled else 0x64748B),
                             )
+                            if cc_tag:
+                                sc.rounded_rect(bar_x + bar_w - tag_w - 2.0, row_y + 2.0, tag_w, bar_h - 4.0, corner_radius=3.0, fill=C.from_hex(0xB45309 if cc_arm else 0x0284C7))
+                                sc.text(bar_x + bar_w - tag_w + 2.0, row_y + 3.0, cc_tag, font_size=8.3, mono=True, bold=True, color=C.from_hex(0xF8FAFC))
                             self._fx_bar_meta[(mi, pi)] = (fx_node.id, pkey, lo_v, hi_v, float(step), bar_w)
                             sc.hit_region(f"fx_bar:{mi}:{pi}", bar_x, row_y, bar_w, bar_h, capture_drag=True, cursor="ew-resize")
                             dec_r = (mx_c + card_w - 42.0, row_y, 17.0, bar_h)

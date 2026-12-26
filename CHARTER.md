@@ -15,9 +15,9 @@ Two cleanly separated pillars live in one cohesive repo:
    - **`ƒ Lab` Motif Board** *(focused procedural phrase algebra workbench with live DAG links, cut tool, stackable FX, and Chords/Euclidean/Follow-Chords editors)*
    - **Provenance & Local Lineage Graph** *(inspect, edit, fork, recompute stale takes in place, and export self-contained bundles)*
 2. **Super-Instrument 2.0 (`engine/`):** Specialized, **10–60× lighter, near-realtime** local neural & physical-modeling instruments running under `2.5 GB` VRAM (or pure CPU/WASM):
-   - **Finnish SVS 2.0 (`78.9M` + `9.4M` Flow Expression)** taking explicit Finnish IPA phonemes + 100 Hz F0 + Note Shells + zero-shot vocal cloning.
-   - **Lightweight Stem Synth v1 (`58.5M`)** rendering 12 dry polyphonic studio instruments from 88-key MIDI, plus **Gesture Controller v1 (`5.75M`)** for 6-channel 100 Hz physical expression curves.
-   - **Portable Gestate WASM Synth & Audio FX Cartridges** (`10` physical-modeling instruments + `4` stereo DSP FX cartridges running sandboxed via V8 WebAssembly) paired with a **zero-GIL native C ALSA/PipeWire live audio engine** and built-in **1080p YouTube video + bit-exact 48 kHz audio recorder** (with legacy ACE-Step 1.5 compatibility retained).
+   - **Finnish SVS v3 (`78.9M` + `9.4M` Flow Expression + continuous loudness/effort/breathiness + multi-singer Choir Ensemble)** taking explicit Finnish IPA phonemes + 100 Hz F0 + Note Shells + zero-shot vocal cloning.
+   - **Stem Synth v2 (`58.9M`)** rendering 13 dry polyphonic studio instruments (incl. neural drums, MPE pitch bend, and band-context conditioning), **Gesture Controller v1 (`5.75M`)**, **Streaming MIDI-to-Score v1 (`6.11M`)**, and the **Sampler & Transient Slicer (`sampler_v1`)**.
+   - **Portable Gestate WASM Synth & Audio FX Cartridges** (`29` physical-modeling instruments + `14` stereo DSP FX cartridges running sandboxed via V8 WebAssembly) paired with a **zero-GIL native C ALSA/PipeWire live audio engine** and built-in **1080p YouTube video + bit-exact 48 kHz audio recorder** (with legacy ACE-Step 1.5 compatibility retained).
 
 ---
 

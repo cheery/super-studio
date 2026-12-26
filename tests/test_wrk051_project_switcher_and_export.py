@@ -337,3 +337,63 @@ def test_bug086_bounce_and_export_show_live_processing_overlay_and_modal_progres
             assert studio.wait_for_render_queue(timeout=10.0)
             assert studio.render_busy is False
             assert studio._export_busy_btn == ""
+
+
+def test_projects_modal_favorites_pin_to_top_filter_and_search_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`Proj` modal `★` favorites pin to top, persist via `ui_prefs.json`, filter by `★`, and clear search via `×`."""
+    proj_root = tmp_path / "projects"
+    proj_root.mkdir()
+    monkeypatch.setenv("SUPER_STUDIO_PROJECTS_DIR", str(proj_root))
+    monkeypatch.setenv("SUPER_STUDIO_RECENT_FILE", str(tmp_path / "recent.json"))
+    prefs_file = tmp_path / "ui_prefs.json"
+    monkeypatch.setenv("SUPER_STUDIO_UI_PREFS_FILE", str(prefs_file))
+
+    p_cur = proj_root / "alpha_current"
+    p_mid = proj_root / "beta_other"
+    p_fav = proj_root / "zeta_favorite"
+    for pd, title in ((p_mid, "Beta Other"), (p_fav, "Zeta Favorite"), (p_cur, "Alpha Current")):
+        with _make_studio(pd) as s_init:
+            assert s_init.run_command(f'project.set_title "{title}"').ok
+
+    gesso = _import_gesso()
+    with _make_studio(p_cur) as studio:
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "btn_open_projects", "kind": "button"}))
+            msgs0 = studio.notebook.build_update_messages()
+            ui.apply(msgs0)
+            # Find `zeta_favorite` slot and star it!
+            z_idx = next(i for i, p in enumerate(studio._proj_visible_paths) if Path(p).name == "zeta_favorite")
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": f"btn_proj_fav_{z_idx}", "kind": "button"}))
+            msgs1 = studio.notebook.build_update_messages()
+            ui.apply(msgs1)
+            # Starred project pins directly behind current project (`slot 1`) and persists to `ui_prefs.json`!
+            assert Path(studio._proj_visible_paths[0]).name == "alpha_current"
+            assert Path(studio._proj_visible_paths[1]).name == "zeta_favorite"
+            assert prefs_file.is_file()
+            Path("/tmp/wrk051_projects_favorites_modal.png").write_bytes(ui.render_png())
+
+            # Toggle `★` favorites-only filter -> only `zeta_favorite` remains visible!
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "btn_proj_fav_only", "kind": "button"}))
+            ui.apply(studio.notebook.build_update_messages())
+            assert [Path(p).name for p in studio._proj_visible_paths] == ["zeta_favorite"]
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "btn_proj_fav_only", "kind": "button"}))
+
+            # Search filter + `×` clear button (`layer=10`)
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "proj_search_in", "kind": "text_input", "value": "beta"}))
+            msgs_s = studio.notebook.build_update_messages()
+            ui.apply(msgs_s)
+            assert [Path(p).name for p in studio._proj_visible_paths] == ["beta_other"]
+            wmap_s = {w["id"]: w for w in msgs_s[-1]["doc"]["widgets"]}
+            assert "btn_proj_search_clr" in wmap_s and int(wmap_s["btn_proj_search_clr"]["layer"]) == 10
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "btn_proj_search_clr", "kind": "button"}))
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._proj_search == ""
+            assert len(studio._proj_visible_paths) == 3
+
+    # Reload fresh studio -> remembers `zeta_favorite` pinned right behind current project!
+    with _make_studio(p_cur) as studio2:
+        studio2._refresh_projects_catalog()
+        filtered = studio2._filtered_projects()
+        assert filtered[1]["dir_name"] == "zeta_favorite" and filtered[1]["is_favorite"] is True

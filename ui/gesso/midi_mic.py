@@ -58,6 +58,7 @@ class GessoMidiMicMixin:
 
         # Live MIDI CC-Learn, Mod Wheel, Pitch Bend & Automation Curves (`SPEC-054` / `WRK-057`)
         self._midi_bindings: list[MidiCCBinding] = []
+        self._midi_bind_scroll: int = 0
         self._midi_bindings_dir: Path | None = None
         self._midi_learn_armed: dict[str, Any] | None = None
         self._midi_cc_rec_session: MidiCCRecordingSession | None = None
@@ -1522,15 +1523,28 @@ class GessoMidiMicMixin:
 
         @nb.on_click("btn_midi_unlearn_all")
         def _on_midi_unlearn_all(ctx: Any) -> None:
+            self._midi_bind_scroll = 0
             self.run_command("midi.unlearn all", ctx=ctx)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_bind_prev")
+        def _on_midi_bind_prev(ctx: Any) -> None:
+            self._midi_bind_scroll = max(0, self._midi_bind_scroll - 4)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_bind_next")
+        def _on_midi_bind_next(ctx: Any) -> None:
+            max_sc = max(0, len(self._midi_bindings) - 4)
+            self._midi_bind_scroll = min(max_sc, self._midi_bind_scroll + 4)
             self._render_studio(ctx)
 
         for _bi in range(4):
             def _make_unlearn_row_handler(idx: int) -> Any:
                 def _h(ctx: Any) -> None:
                     self._ensure_midi_bindings_loaded()
-                    if 0 <= idx < len(self._midi_bindings):
-                        bid = self._midi_bindings[idx].binding_id
+                    real_idx = self._midi_bind_scroll + idx
+                    if 0 <= real_idx < len(self._midi_bindings):
+                        bid = self._midi_bindings[real_idx].binding_id
                         self.run_command(format_command("midi.unlearn", bid), ctx=ctx)
                         self._render_studio(ctx)
                 return _h
@@ -1542,7 +1556,9 @@ class GessoMidiMicMixin:
         self._ensure_midi_bindings_loaded()
         nb = self.notebook
         C = self.gesso.Color
-        vis_binds = self._midi_bindings[:4]
+        max_bs = max(0, len(self._midi_bindings) - 4)
+        self._midi_bind_scroll = max(0, min(self._midi_bind_scroll, max_bs))
+        vis_binds = self._midi_bindings[self._midi_bind_scroll : self._midi_bind_scroll + 4]
         mw = 548.0
         mh = 446.0 if (vis_binds or self._midi_learn_armed) else 402.0
         mx = max(16.0, (vw - mw) * 0.5)
@@ -1766,11 +1782,12 @@ class GessoMidiMicMixin:
         # Row 5: MIDI CC-Learn Quick Actions & Bindings (`SPEC-054`)
         cy = my + 252.0
         ov.rounded_rect(mx + 10.0, cy - 4.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
-        ov.text(
-            mx + 14.0, cy + 4.0,
-            f"◎ MIDI CC-Learn ({len(self._midi_bindings)} bound)",
-            font_size=10.2, bold=True, color=C.from_hex(0xF8FAFC),
-        )
+        n_b = len(self._midi_bindings)
+        b_rng = f" {self._midi_bind_scroll + 1}–{self._midi_bind_scroll + len(vis_binds)}/{n_b}" if n_b > 4 else f" ({n_b})"
+        ov.text(mx + 14.0, cy + 4.0, f"◎ CC-Learn{b_rng}", font_size=10.2, bold=True, color=C.from_hex(0xF8FAFC))
+        if n_b > 4:
+            nb.button("btn_midi_bind_prev", "▲", accent=C.from_hex(0x334155 if self._midi_bind_scroll > 0 else 0x1E293B), rect=(mx + 162.0, cy, 22.0, 22.0), layer=10)
+            nb.button("btn_midi_bind_next", "▼", accent=C.from_hex(0x334155 if self._midi_bind_scroll < max_bs else 0x1E293B), rect=(mx + 188.0, cy, 22.0, 22.0), layer=10)
         nb.button("btn_midi_learn_ch_gain", "+ Ch Gain", accent=C.from_hex(0x1E293B), rect=(mx + 216.0, cy, 80.0, 22.0), layer=10)
         nb.button("btn_midi_learn_ch_pan", "+ Ch Pan", accent=C.from_hex(0x1E293B), rect=(mx + 302.0, cy, 76.0, 22.0), layer=10)
         nb.button("btn_midi_learn_master", "+ Master", accent=C.from_hex(0x1E293B), rect=(mx + 384.0, cy, 76.0, 22.0), layer=10)

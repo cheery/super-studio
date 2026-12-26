@@ -431,13 +431,21 @@ class GessoInputHandlersMixin:
                     meta = self._fx_bar_meta.get((mi_i, pi_i))
                     if meta is not None:
                         fid, pkey, lo, hi, step_v, _bar_w = meta
-                        self.run_command(
-                            format_command(
-                                "midi.learn", "fx_param", fid, f"{mi_i}:{pkey}",
-                                min=float(lo), max=float(hi), step=float(step_v),
-                            ),
-                            ctx=ctx,
-                        )
+                        fx_prm = f"{mi_i}:{pkey}"
+                        if self._is_midi_learn_armed_for("fx_param", fid, fx_prm):
+                            self.run_command("midi.learn_cancel", ctx=ctx, toast=False)
+                        else:
+                            cc_b = self._binding_for_target("fx_param", fid, fx_prm)
+                            if cc_b is not None:
+                                self.run_command(format_command("midi.unlearn", cc_b.binding_id), ctx=ctx)
+                            else:
+                                self.run_command(
+                                    format_command(
+                                        "midi.learn", "fx_param", fid, fx_prm,
+                                        min=float(lo), max=float(hi), step=float(step_v),
+                                    ),
+                                    ctx=ctx,
+                                )
                         self._render_studio(ctx)
                 return
 
