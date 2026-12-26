@@ -2,6 +2,16 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
+## 2026-12-26 — Session 047: Fix `BUG-088`–`BUG-090`, Render-Take `track.new_phrase`, Complete *Murtunut sekunti* Full 10-Track Album & 1080p YouTube Release, & Polish *"Avoimeksi jäänyt"*
+
+- **Decisions:** None new (reused `core/track_context.py` pure-stdlib single source of truth for recursive nested-track timing, `BUG-088` split-band WYSIWYG overlay geometry, and `albums/` YouTube release conventions).
+
+### Kaizen
+
+- **Learned:** (1) Pure-stdlib `compute_clip_timing_beats()` in `core/track_context.py` unified Track timeline rendering, `_tr_total_beats()`, and `track.split_clip` so nested sub-tracks display their true recursive clip/automation span & tail (`BUG-090`); (2) keeping Track copy/paste/dup/`+ Auto` under the visible cursor/hover/viewport (`BUG-089`) and split-band hit-testing automations above clips (`BUG-088`) eliminated off-screen jumps and unclickable overlays; (3) ear-checking `Keskiyön torni` caught the 12-instrument wall masking the climax 4-voice Finnish choir and the anvil/brass swell masking chimes 1–4 — clearing mid-range competitors during `b=168..192` + adding sidechain ducking made every word and all 12 midnight bronze chimes crystal clear; (4) locking every instrument strictly to mathematical rhythm grids (zero neural-drum flamming over rigid WASM kits) matched Henri's ear preference across Tracks `07–10`.
+- **Mistakes & mechanism:** (1) `revennyt_hetki` v1 layered straight 4/4 vocals and 2-bar `5/7` loops over Henri's `5→7→9→5` tuplet grid -> caught by Henri's ear, rebuilt in v2 locked 100% to exact tuplet timestamps; (2) initial `hurja_takaa_ajo` lyrics had plural `"Anna ne sekunnit takaisin"` -> fixed cleanly to singular 9-syllable `"Anna se sekunti takaisin"` and rebuilt the full 10-track `-13.4 LUFS` master + 1080p YouTube release; (3) `track.new_phrase` initially lacked `import copy` during `rhythm_grid` inheritance -> caught immediately by pytest and fixed.
+- **Next:** Queue open (`WORK.md` `## Now` empty, 0 open bugs, `tools/gate.py` 7/7 + 0 lamps). Full 10-track *Murtunut sekunti* album (`17:54`, `-13.4 LUFS`), cover art, `youtube_release.md`, and 1080p YouTube MP4 are ready in `~/super-studio/albums/murtunut_sekunti/`; minimalist piece *"Avoimeksi jäänyt"* is polished in `~/super-studio-projects/default`.
+
 ## 2026-12-26 — Session 046: Ship `WRK-077` (Track Instrument Recipes & Revolver Mixer Routing, `SPEC-075`), Fix `BUG-086` & `BUG-087`, Songs *"Yli hilseen"* / *"Rataskoneisto"* / *"Aikavartijat"*, & *Murtunut sekunti* Sketch Album (01–06)
 
 - **Decisions:** None new (reused existing Gesso `z_layer=10`/`11` overlay patterns, `gestate_host_advancing` seek ordering invariant, and omitted-when-empty optional lane `default_voice_id` for zero `v1` hash drift).
@@ -91,13 +101,3 @@
 - **Learned:** (1) Super Studio's `realization` nodes, Track Timeline (`track_mixer.py`), live audio (`audio.py`), and offline bounce (`runner_mix.py`) already honored `lead_in_sec`, `core_duration_sec`, and `tail_sec`, so shifting `RenderRequest` notes by `+lead_in_beats` inside `engine/runner.py` gave full Track pickup-fill and overhang alignment with zero mixer/track rewrites; (2) visually inspecting `/tmp/wrk060_pr_tails.png` immediately caught `"+Tail"` touching `"+1"` at `26 px/beat` — switching to `"+T"` below `42 px/beat` made both Piano Roll and Track screenshots crisp with zero overlap.
 - **Mistakes & mechanism:** (1) An `edit_file` target in `core/kinds.py` matched both `_normalize_phrase` and `_normalize_score`, inserting `lead_in_beats` into `_normalize_score` -> caught immediately by the full `pytest -q tests` run (`NameError`) and removed cleanly; (2) `ui/gesso/audio.py::_snap()` had `max(0.0, ...)` which would have clamped negative pickup clicks back to beat `0` -> caught while auditing negative-beat input paths and updated to `max(min_b, ...)`; (3) `phrase.set_tails` computed `trimmed_cnt` after reassigning `notes` -> caught by `test_wrk060_command_trim_undo_and_negative_errors` and fixed to `len(oob)`.
 - **Next:** Queue open (`WORK.md` `## Now` empty, 0 open bugs, 0 `L01`/`L02` lamps, `288 passed, 9 skipped`). Ready for Henri's next songwriting session (try drum pickup fills with `←L 2` / `T 2→`!) or next roadmap card.
-
-## 2026-12-23 — Session 037: Ship Name-Sorted DAG Canvas, `Leslie Rotary` FX + `Concert Tuba` WASM Cartridges & `WRK-059` Anti-Loop Creative Variation Flow (`SPEC-051`)
-
-- **Decisions:** `DEC-079` (see [DECISIONS.md](DECISIONS.md)).
-
-### Kaizen
-
-- **Learned:** (1) Visually inspecting `dag_after_kind_az.png` caught that Gesso's `preserve_geometry=True` kept existing DAG cards frozen at old `(x, y)` positions when toggling sort mode — flipping `nb.preserve_geometry = False` for one relayout frame fixed it cleanly while preserving manual drags afterward; (2) ear-checking `gestate_leslie_rotary_v1` immediately caught `lowpassOnePole 0.22` starting static renders from `0 Hz` spin-up -> speeding control smoothing to `3.8 Hz` gave instant authentic Leslie swirl from beat 0; (3) ear-checking `huilun_lumo` and `tuolilla_pyorin` reaffirmed that real human Finnish voice references (`fi_baritone_pop.wav`, `fi_tenor_rock.wav`) avoid `mode="synth"` register flip-flops.
-- **Mistakes & mechanism:** Adding `"→ Continue New Phrase"` to Phrase's right-click context menu bumped it from 10 to 11 items, crossing `open_context_menu`'s `len > 10` compact-row threshold (`32 -> 28 px`) and breaking `test_bug021`'s `del_idx * 32.0` click -> caught immediately by the full `pytest -q tests` run and fixed cleanly by raising the compact threshold to `> 11`.
-- **Next:** Queue open (`WORK.md` `## Now` empty, 0 open bugs, 0 `L01`/`L02` lamps). Ready for Henri's next songwriting session or Modal GPU / local feature card (`WRK-013`, `WRK-057`, `WRK-058`).

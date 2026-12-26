@@ -4,7 +4,9 @@
 'Kaikukone — Murtunut sekunti (2026)'."""
 from __future__ import annotations
 
+import argparse
 import json
+import subprocess
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -256,18 +258,18 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: TrackDim,Lato,23,&H00D4DCE6,&H00FFFFFF,&H00081018,&H00000000,0,0,0,0,100,100,0.3,0,1,0.8,0,7,0,0,0,1
-Style: TrackActive,Lato,24,&H0068C2F8,&H00FFFFFF,&H00081018,&H00000000,1,0,0,0,100,100,0.4,0,1,1.1,0,7,0,0,0,1
-Style: TimeDim,Lato,21,&H009AA8B8,&H00FFFFFF,&H00081018,&H00000000,0,0,0,0,100,100,0.3,0,1,0.8,0,9,0,0,0,1
-Style: TimeActive,Lato,22,&H00F0E092,&H00FFFFFF,&H00081018,&H00000000,1,0,0,0,100,100,0.4,0,1,1.0,0,9,0,0,0,1
+Style: TrackDim,Lato,22,&H00D4DCE6,&H00FFFFFF,&H00081018,&H00000000,0,0,0,0,100,100,0.3,0,1,0.8,0,7,0,0,0,1
+Style: TrackActive,Lato,23,&H0068C2F8,&H00FFFFFF,&H00081018,&H00000000,1,0,0,0,100,100,0.4,0,1,1.1,0,7,0,0,0,1
+Style: TimeDim,DejaVu Sans Mono,18,&H009AA8B8,&H00FFFFFF,&H00081018,&H00000000,0,0,0,0,100,100,0,0,1,0.7,0,9,0,0,0,1
+Style: TimeActive,DejaVu Sans Mono,19,&H00F0E092,&H00FFFFFF,&H00081018,&H00000000,1,0,0,0,100,100,0,0,1,1.0,0,9,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header.rstrip()]
-    x_left = 98
+    x_left = 96
     x_right = 714
-    y0 = 274
+    y0 = 278
     step = 50
     for idx, t in enumerate(tracks):
         t_start = float(t["start_sec"])
@@ -277,16 +279,135 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         for j, tr in enumerate(tracks):
             y = y0 + j * step
             active = j == idx
-            prefix = "▸ " if active else f"{tr['num']:02d}. "
+            prefix = "▶ " if active else f"{tr['num']:02d}. "
             lbl = f"{prefix}{tr['title']}  ({tr['meter']})"
             s_lbl = "TrackActive" if active else "TrackDim"
             s_tm = "TimeActive" if active else "TimeDim"
-            lines.append(f"Dialogue: 0,{st},{en},{s_lbl},,0,0,0,,{{\\pos({x_left},{y})}}{lbl}")
-            lines.append(f"Dialogue: 0,{st},{en},{s_tm},,0,0,0,,{{\\pos({x_right},{y})}}{tr['start_mmss']}")
+            lines.append(f"Dialogue: 1,{st},{en},{s_lbl},,0,0,0,,{{\\pos({x_left},{y})}}{lbl}")
+            lines.append(f"Dialogue: 1,{st},{en},{s_tm},,0,0,0,,{{\\pos({x_right},{y + 3})}}{tr['start_mmss']}")
     return "\n".join(lines) + "\n"
 
 
+def write_chapters_ffmeta(meta: dict) -> Path:
+    tracks = meta["tracks"]
+    total_ms = int(round(float(meta["duration_sec"]) * 1000.0))
+    lines = [
+        ";FFMETADATA1",
+        "title=Kaikukone — Murtunut Sekunti",
+        "artist=Kaikukone",
+        "album=Murtunut Sekunti",
+        "date=2026",
+        "genre=Progressive Action Soundtrack",
+        "",
+    ]
+    for idx, t in enumerate(tracks):
+        st_ms = int(round(float(t["start_sec"]) * 1000.0))
+        en_ms = int(round(float(tracks[idx + 1]["start_sec"]) * 1000.0)) if idx + 1 < len(tracks) else total_ms
+        lines.extend([
+            "[CHAPTER]",
+            "TIMEBASE=1/1000",
+            f"START={st_ms}",
+            f"END={en_ms}",
+            f"title={t['num']:02d}. {t['title']} ({t['meter']})",
+            "",
+        ])
+    out = OUT_DIR / "chapters.ffmeta"
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return out
+
+
+def render_youtube_mp4(bg_path: Path, ass_path: Path, chap_path: Path) -> Path:
+    wav_path = OUT_DIR / "Murtunut_sekunti_FULL.wav"
+    out_mp4 = OUT_DIR / "Kaikukone_-_Murtunut_Sekunti_YouTube_1080p.mp4"
+    ass_escaped = str(ass_path).replace("\\", "\\\\").replace(":", "\\:")
+
+    # Electric-cyan & molten-amber dual-channel stereo spectrum inside glass box (96..716, 802..946)
+    fc = (
+        "[1:a]showfreqs=s=604x132:mode=bar:ascale=log:fscale=log:win_size=2048:overlap=0.75:"
+        "averaging=3:colors=0x66DCEB|0xF5B254:cmode=separate,format=rgba,"
+        "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(gt(r(X,Y)+g(X,Y)+b(X,Y),18),228,0)'[spec];"
+        "[0:v][spec]overlay=104:808:shortest=1,"
+        f"ass='{ass_escaped}',format=yuv420p[vout]"
+    )
+    print(f"Rendering 1080p Full HD YouTube video -> {out_mp4} ...")
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+            "-loop", "1", "-framerate", "24", "-i", str(bg_path),
+            "-i", str(wav_path), "-i", str(chap_path),
+            "-filter_complex", fc,
+            "-map", "[vout]", "-map", "1:a", "-map_metadata", "2",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-r", "24",
+            "-pix_fmt", "yuv420p", "-tune", "stillimage",
+            "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
+            "-movflags", "+faststart", "-shortest",
+            str(out_mp4),
+        ],
+        check=True,
+    )
+    print(f"✓ Rendered YouTube 1080p MP4 -> {out_mp4} ({out_mp4.stat().st_size / (1024 * 1024):.1f} MB)")
+    return out_mp4
+
+
+def write_youtube_release_md(meta: dict) -> Path:
+    tr_lines = "\n".join(f"{t['start_mmss']} {t['num']:02d}. {t['title']} ({t['meter']})" for t in meta["tracks"])
+    md = f"""# YouTube-julkaisupaketti: Kaikukone — Murtunut Sekunti
+
+Valmis YouTube- ja arkistojulkaisupaketti!
+
+## 1. Ladattavat tiedostot
+- **Video (1080p Full HD, 24 fps, 320 kbps AAC, live-stereospektri, korostuva 10-osainen biisilista + MP4-kappalemerkit):**
+  `{OUT_DIR / "Kaikukone_-_Murtunut_Sekunti_YouTube_1080p.mp4"}`
+- **Pikkukuva / Custom Thumbnail (1280×720 PNG):**
+  `{OUT_DIR / "youtube_thumbnail.png"}`
+- **Albumin neliökansi (2000×2000 PNG):**
+  `{OUT_DIR / "cover.png"}`
+- **Häviötön arkistomasteri:**
+  `{OUT_DIR / "Murtunut_sekunti_FULL.flac"}` · `{OUT_DIR / "Murtunut_sekunti_FULL.wav"}` · `{OUT_DIR / "Murtunut_sekunti.cue"}`
+
+---
+
+## 2. Otsikko (Title — kopioi suoraan)
+```text
+Kaikukone – Murtunut Sekunti (Koko albumi / Progressive Odd-Meter Action Soundtrack)
+```
+
+---
+
+## 3. Kuvaus (Description — kopioi suoraan, sisältää automaattiset YouTube-kappalemerkit!)
+```text
+Kaikukone – Murtunut Sekunti
+Koko albumi (10 lukua, {meta['duration_mmss']}) — tarina varastetusta viimeisestä ehjästä sekunnista, murtuneista tahtilajeista (7/8, 5/4, 9/8, 11/8, polymetri 5-7-11-13, 13/8, 5/7/9-tupletit, 15/16, 6/8 vs 4/4 hemiola) ja lopputaistelusta keskiyön kellotornin huipulla.
+
+Kun viimeinen ehjä sekunti viedään holvista, kaupungin aika alkaa kompuroida: takaa-ajo 7/8:ssa, pimeä aikavarjo 5/4:ssa, katujen raivo 9/8:ssa, kääntyvä 11/8-labyrintti, maanalaisten kellorattaiden polymetri, rautaiset 13/8-aikavartijat, sirpaleiksi repeävä todellisuus, kaksintaistelu sillalla, kiihdyttävä 15/16-paniikkikone — ja lopulta keskiyön 12 lyöntiä, joissa viimeinen sekunti palaa paikalleen D-duurin auringonnousuun.
+
+Kappaleet / Tracklist:
+{tr_lines}
+
+Tuotanto & tekniikka:
+Kaikki sävellykset, parittomat rytmirakenteet, fyysisesti mallinnetut Gestate WASM -soittimet (Pronssikello, Alasin, Sotatorvi, Spiccato-jouset, Djent-kitara, Cyber-Reese, Minimoog, Katedraalikuoro, Aaltojohde-Erhu, Konserttituuba, Konepaja-Kit & Taiko), neuraaliset MPE-jouset (Stem Synth v2) sekä suomenkieliset kuoro- ja lauluosuudet (Suomi SVS v3) on luotu 100 % paikallisesti omalla Super Studio / Super-Instrument 2.0 -työnkululla.
+
+#Kaikukone #MurtunutSekunti #OddMeter #ProgressiveElectronic #ActionSoundtrack #KokoAlbumi #FullAlbum #Suomimusiikki #Polyrhythm #Hemiola #SuperStudio
+```
+
+---
+
+## 4. Tagit (YouTube Studio → Näytä lisää → Tagit)
+```text
+Kaikukone, Murtunut Sekunti, koko albumi, full album, suomimusiikki, odd meter, progressive electronic, action soundtrack, cinematic orchestral electronic, 7/8, 11/8, 13/8, 15/16, hemiola, polymeter, gestate wasm, super studio
+```
+"""
+    out = OUT_DIR / "youtube_release.md"
+    out.write_text(md, encoding="utf-8")
+    print(f"✓ Wrote release guide -> {out}")
+    return out
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Build visuals and optional 1080p YouTube MP4 for Murtunut Sekunti.")
+    ap.add_argument("--video", action="store_true", help="Also render full 1080p YouTube MP4 video with live spectrum & chapters.")
+    args = ap.parse_args()
+
     meta = json.loads((OUT_DIR / "album_manifest.json").read_text(encoding="utf-8"))
     if not RAW_COVER_PATH.is_file() or not RAW_YT_PATH.is_file():
         raise FileNotFoundError(f"Expected raw art at {RAW_COVER_PATH} and {RAW_YT_PATH}")
@@ -303,11 +424,16 @@ def main() -> int:
     build_youtube_thumbnail(raw_yt, meta).save(thumb_path, format="PNG", optimize=True)
     build_youtube_bg(raw_yt, meta).save(bg_path, format="PNG", optimize=True)
     ass_path.write_text(build_ass_overlay(meta), encoding="utf-8")
+    chap_path = write_chapters_ffmeta(meta)
+    write_youtube_release_md(meta)
 
     print(f"✓ {cover_path} ({cover_path.stat().st_size / 1e6:.2f} MB)")
     print(f"✓ {thumb_path} ({thumb_path.stat().st_size / 1e6:.2f} MB)")
     print(f"✓ {bg_path} ({bg_path.stat().st_size / 1e6:.2f} MB)")
-    print(f"✓ {ass_path}")
+    print(f"✓ {ass_path} & {chap_path}")
+
+    if args.video:
+        render_youtube_mp4(bg_path, ass_path, chap_path)
     return 0
 
 
