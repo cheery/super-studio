@@ -15,6 +15,7 @@ Tänne kerätään tiiviitä, pysyviä oppaita musiikintekoon, luovaan prosessii
 | 05 | [Rytmi, groove ja basson suhde rumpuihin](05-rytmi-groove-ja-basso.md) | Hitaat (~75–85 BPM) vs. nopeat tahdit, velocity, swing & haamuiskut, polymetria sekä potkun ja basson yhteispeli (`SC: #key` sidechain-kompressio). |
 | 06 | [Miksaus ja tilantuntu](06-miksaus-ja-tilantuntu.md) | 80/20-miksausjärjestys, HPF- ja keskialuesiivous, 3D-tilakuva, yhteinen Send-huone, BPM-lukitut viiveajat sekä jaetut `fx_chain`-ketjut & `Fork`. |
 | 07 | [Viimeistely ja masterointi](07-viimeistely-ja-masterointi.md) | Kevyt master-bussi, LUFS ja dynamiikan suojelu, rinnakkaiset miksausvariantit (`+ Variant` / `Export All`) ja 10 minuutin julkaisutarkistuslista. |
+| 08 | [Noir-Bossa Nova: Savuinen keskiyön bossa Super Studiossa](08-noir-bossa-nova.md) | Suora 2 tahdin bossa clave & surdo-basso, kromaattiset mollisoinnut & tritonuskorvaus (`Em7b5 -> Eb7#11 -> Dm6/9`), kuiskiva melodia, valmis Gestate WASM -orkesteri ja 10 min MIDI-harjoitus. |
 
 Katso myös [README.md](../../README.md) (*Muusikon kenttäopas Super Studioon*) — siellä on Super Studion mallikohtaiset niksit (rekisterit, 3D-huone, syvä baritoni / basso profundo ja suomenkielinen lyriikka).
 
