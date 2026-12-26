@@ -17,6 +17,11 @@
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-063`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
 
+### WRK-079: [Local] Shared FX Chain Binding & Forking in Mixer FX Rack (`SPEC-077`)
+- **Because:** `fx_chain` nodes are already independent DAG nodes supported 1:1 across offline bounce and live playback, yet Mixer channels had no UI control or command to bind multiple channels to one shared `fx_chain` (e.g. shared sidechain ducking or EQ across backing channels) or fork a shared chain back to a private copy.
+- **Spec:** `specs/077-shared-fx-chain-binding-and-fork.md`
+- **Postcondition:** Shipped fail-closed 1-step-Undo `mixer.set_fx_chain <channel_or_board_id> <fx_chain_id>` and `mixer.fork_fx_chain <channel_or_board_id> [name=...]` (`ui/cmd/track_recipes.py`) plus Mixer FX Rack `Chain:` dropdown (`fx_chain_sel`), amber `⇄ ×N` shared badge when `>= 2` channels/boards share the same `fx_chain`, and 1-click `Fork` button (`btn_fx_fork`) in `ui/gesso/{handlers_mix,track_mixer}.py` — verified by `tests/test_wrk079_shared_fx_chain.py` + mixer/headless suites (FFT-verified shared HPF filtering both channels simultaneously, private fork restoring low band on forked channel only, 1-step Undo), visually inspected `/tmp/wrk079_shared_fx_chain_ui.png` (crisp `Chain:` / `⇄ ×2` / `Fork`, zero overlap/tofu), and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
+
 ### WRK-078: [Local] Multi-Version Mix Variants (`+ Variant` / Per-Board Channel Mutes) & Batch Multi-File Export (`SPEC-076`)
 - **Because:** Producing multiple mix versions of a song (e.g. `tippukiviluolatekno` with and without Erhu) or keeping multiple album tracks inside one Super Studio project currently forced manual CLI commands because `export_project_outputs()` overwrote `{project}_master.{wav,mp3}`, the Export Modal lacked Track/Mixer/Filename selectors and batch `Export All`, and muting a shared `mix_channel` mutated all `mix_board`s simultaneously.
 - **Spec:** `specs/076-multi-version-mix-variants-and-batch-export.md`

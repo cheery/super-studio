@@ -22,6 +22,66 @@ class GessoMixHandlersMixin:
             self.audio.set_monitor_mode(mono=self._mon_mono, laptop=self._mon_laptop)
         return {"mono": self._mon_mono, "laptop": self._mon_laptop}
 
+    def _fx_chain_usage_counts(self) -> dict[str, int]:
+        """Count how many `mix_channel` / `mix_board` nodes reference each `fx_chain` ID (`SPEC-077`)."""
+        g = self.controller.graph
+        counts: dict[str, int] = {}
+        for kind in ("mix_channel", "mix_board"):
+            for nd in g.nodes(kind=kind):
+                fid = str(nd.payload.get("fx_chain_node_id") or "").strip()
+                if fid:
+                    counts[fid] = counts.get(fid, 0) + 1
+        return counts
+
+    def _render_fx_chain_header_bar(
+        self,
+        sc: Any,
+        nb: Any,
+        C: Any,
+        owner_node: Node,
+        fx_node: Node | None,
+        cx: float,
+        cw: float,
+        fx_y: float,
+    ) -> None:
+        """Render Mixer FX Rack title + Shared `Chain:` dropdown + amber `×N` badge + `Fork` button (`SPEC-077`)."""
+        g = self.controller.graph
+        o_disp = _display_name(owner_node).replace("Mix: ", "")
+        title_txt = self._trunc(f"FX · {o_disp}", 146.0, 11.5, bold=True)
+        sc.text(cx + 10.0, fx_y + 11.0, title_txt, font_size=11.5, bold=True, color=C.from_hex(0x38BDF8))
+        if fx_node is not None:
+            sc.hit_region(f"node:{fx_node.id}", cx + 8.0, fx_y + 4.0, 148.0, 28.0, capture_drag=False, cursor="pointer")
+
+        usage = self._fx_chain_usage_counts()
+        all_fx = g.nodes(kind="fx_chain")
+        fx_opts: list[tuple[str, str]] = []
+        for fn in all_fx:
+            cnt = usage.get(fn.id, 0)
+            lbl = _display_name(fn)[:16]
+            if cnt >= 2:
+                lbl = f"{lbl[:12]} (×{cnt})"
+            fx_opts.append((fn.id, lbl))
+        if not fx_opts:
+            fx_opts = [("", "— None —")]
+
+        cur_fid = fx_node.id if fx_node is not None else fx_opts[0][0]
+        sel_x = cx + 162.0
+        sel_w = 166.0
+        nb.dropdown("fx_chain_sel", "Chain", fx_opts, value=cur_fid, rect=(sel_x, fx_y + 6.0, sel_w, 26.0))
+
+        cur_use = usage.get(fx_node.id, 0) if fx_node is not None else 0
+        next_x = sel_x + sel_w + 6.0
+        if cur_use >= 2:
+            sc.rounded_rect(
+                next_x, fx_y + 8.0, 52.0, 22.0, corner_radius=5.0,
+                fill=C.from_hex(0x451A03), border_width=1.0, border_color=C.from_hex(0xF59E0B),
+            )
+            sc.text(next_x + 7.0, fx_y + 13.0, f"⇄ ×{cur_use}", font_size=9.5, mono=True, bold=True, color=C.from_hex(0xFCD34D))
+            next_x += 56.0
+        fork_lbl = "Fork" if fx_node is not None else "+ New"
+        fork_acc = 0x0F766E if cur_use >= 2 else 0x334155
+        nb.button("btn_fx_fork", fork_lbl, accent=C.from_hex(fork_acc), rect=(next_x, fx_y + 6.0, 48.0, 26.0))
+
     def _wire_mix_handlers(self, nb: Any) -> None:
         # --- Track Arrangement Timeline Handlers (`SPEC-017`) ---
 
@@ -754,6 +814,20 @@ class GessoMixHandlersMixin:
 
             nb.on_click(f"btn_mix_mute_{_mi}")(_make_mute_h(_mi))
             nb.on_click(f"btn_mix_solo_{_mi}")(_make_solo_h(_mi))
+
+        @nb.on_change("fx_chain_sel")
+        def _on_fx_chain_sel(ctx: Any) -> None:
+            owner = _selected_mix_owner()
+            fid = str(ctx.value("fx_chain_sel") or "").strip()
+            if owner is not None and fid and fid in self.controller.graph:
+                if str(owner.payload.get("fx_chain_node_id") or "") != fid:
+                    self.run_command(format_command("mixer.set_fx_chain", owner.id, fid), ctx=ctx)
+
+        @nb.on_click("btn_fx_fork")
+        def _on_fx_fork(ctx: Any) -> None:
+            owner = _selected_mix_owner()
+            if owner is not None and owner.is_editable:
+                self.run_command(format_command("mixer.fork_fx_chain", owner.id), ctx=ctx)
 
         @nb.on_change("fx_preset_sel")
         def _on_fx_preset_sel(ctx: Any) -> None:

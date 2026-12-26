@@ -600,6 +600,57 @@ class CmdTrackRecipesMixin:
             canon = format_command("recipe.save", tid, lane_id=lid, name=rec_name, board=board.id if board else None)
             return f"Saved recipe ★ {rec_name} ({rec_id})", {"recipe": rec.to_dict()}, False, canon
 
+        if v == "mixer.set_fx_chain":
+            if len(args) < 2:
+                raise ValueError("Usage: mixer.set_fx_chain <channel_or_board_id> <fx_chain_id>")
+            oid = self._resolve_node_ref(args[0])
+            fid = self._resolve_node_ref(args[1])
+            owner = g.get(oid)
+            if owner.kind not in ("mix_channel", "mix_board"):
+                raise TypeError(f"Expected `mix_channel` or `mix_board`, got `{owner.kind}` ({oid})")
+            if not owner.is_editable:
+                raise ValueError(f"Mixer node `{oid}` is derived/immutable — thaw it first")
+            fx_n = g.get(fid)
+            if fx_n.kind != "fx_chain":
+                raise TypeError(f"Expected `fx_chain`, got `{fx_n.kind}` ({fid})")
+            op = owner.payload_copy()
+            if op.get("fx_chain_node_id") == fid:
+                return f"{owner.name or oid} already uses {fx_n.name or fid}", {"owner_id": oid, "fx_chain_id": fid}, False, format_command("mixer.set_fx_chain", oid, fid)
+            op["fx_chain_node_id"] = fid
+            res = c.update_node(oid, {"payload": op})
+            self._call_hook("on_graph_changed")
+            o_lbl = owner.name or owner.payload.get("name") or oid
+            f_lbl = fx_n.name or fx_n.label or fid
+            return f"Bound {o_lbl} FX -> {f_lbl}", {**res, "owner_id": oid, "fx_chain_id": fid}, True, format_command("mixer.set_fx_chain", oid, fid)
+
+        if v == "mixer.fork_fx_chain":
+            if len(args) < 1:
+                raise ValueError("Usage: mixer.fork_fx_chain <channel_or_board_id> [name=<str>]")
+            oid = self._resolve_node_ref(args[0])
+            owner = g.get(oid)
+            if owner.kind not in ("mix_channel", "mix_board"):
+                raise TypeError(f"Expected `mix_channel` or `mix_board`, got `{owner.kind}` ({oid})")
+            if not owner.is_editable:
+                raise ValueError(f"Mixer node `{oid}` is derived/immutable — thaw it first")
+            cur_fid = str(owner.payload.get("fx_chain_node_id") or "")
+            if cur_fid and cur_fid in g and g.get(cur_fid).kind == "fx_chain":
+                fx_payload = g.get(cur_fid).payload_copy()
+            else:
+                fx_payload = {"preset": "custom", "modules": []}
+            o_lbl = str(owner.name or owner.payload.get("name") or oid).replace("Mix: ", "").strip()
+            new_name = str(kw.get("name") or "").strip() or f"{o_lbl} FX"
+            undo_before = len(g._undo_stack)
+            r_fx = c.create_node({"kind": "fx_chain", "name": new_name, "label": new_name, "payload": fx_payload})
+            new_fid = str(r_fx["node"]["id"])
+            op = owner.payload_copy()
+            op["fx_chain_node_id"] = new_fid
+            c.update_node(oid, {"payload": op})
+            while len(g._undo_stack) > undo_before + 1:
+                g._undo_stack.pop()
+            self._call_hook("on_graph_changed")
+            canon = format_command("mixer.fork_fx_chain", oid, name=new_name)
+            return f"Forked private FX chain `{new_name}` ({new_fid}) for {o_lbl}", {"owner_id": oid, "fx_chain_id": new_fid, "node": r_fx["node"]}, True, canon
+
         if v == "recipe.delete":
             if len(args) < 1:
                 raise ValueError("Usage: recipe.delete <recipe_id>")

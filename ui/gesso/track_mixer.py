@@ -1760,10 +1760,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         fx_node = g.get(fx_id) if (fx_id and fx_id in g) else None
         self._fx_active_chain_id = fx_node.id if fx_node is not None else None
 
-        fx_title = f"FX Rack · {_display_name(owner_node)} → {_display_name(fx_node)}" if fx_node is not None else f"FX Rack · {_display_name(owner_node)} (no FX chain)"
-        sc.text(cx + 12, fx_y + 10, fx_title[:68], font_size=12.0, bold=True, color=C.from_hex(0x38BDF8))
-        if fx_node is not None:
-            sc.hit_region(f"node:{fx_node.id}", cx + 8, fx_y + 4, min(460.0, cw - 240.0), 28.0, capture_drag=False, cursor="pointer")
+        self._render_fx_chain_header_bar(sc, nb, C, owner_node, fx_node, cx, cw, fx_y)
 
         if fx_node is not None:
             # Add FX dropdown (built-ins + Gestate WASM FX cartridges!) + button + Preset dropdown

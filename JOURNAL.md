@@ -2,7 +2,7 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
-## 2026-12-26 — Session 047: Ship `WRK-078` (Multi-Version Mix Variants & Batch Export, `SPEC-076`), Fix `BUG-088`–`BUG-090`, Complete *Murtunut sekunti* Full 10-Track Album & 1080p YouTube Release, & Polish *"Avoimeksi jäänyt"*
+## 2026-12-26 — Session 047: Ship `WRK-078` (Multi-Version Mix Variants & Batch Export, `SPEC-076`) & `WRK-079` (Shared FX Chain Binding & Fork, `SPEC-077`), Fix `BUG-088`–`BUG-090`, Complete *Murtunut sekunti* Full 10-Track Album & 1080p YouTube Release, & Polish *"Avoimeksi jäänyt"*
 
 - **Decisions:** None new (reused `core/track_context.py` pure-stdlib single source of truth for recursive nested-track timing, omitted-when-empty `mix_board.muted_channel_ids` + `project.export_targets` tag for zero `v1` hash drift, `BUG-088` split-band WYSIWYG overlay geometry, and `albums/` YouTube release conventions).
 
