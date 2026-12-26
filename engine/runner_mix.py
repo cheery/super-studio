@@ -1108,11 +1108,33 @@ class RunnerMixMixin:
         visiting: set[str],
         routed_buffers: Mapping[str, tuple[np.ndarray, float, float]] | None = None,
         auto_by_target: Mapping[tuple[str, str], list[tuple[float, float, list[dict[str, Any]]]]] | None = None,
+        board_channels_by_key: Mapping[str, str] | None = None,
     ) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
         for mod in modules:
             if not mod.get("enabled", True):
                 continue
+            raw_sc_key = str(mod.get("sidechain_channel_key") or "").strip()
+            if raw_sc_key:
+                sc_key = self._norm_ch_key(raw_sc_key)
+                map_k = f"key:{sc_key}"
+                if map_k not in out:
+                    tgt_cid = (board_channels_by_key or {}).get(sc_key)
+                    if tgt_cid and tgt_cid in graph and tgt_cid not in visiting:
+                        sc_arr, _lead, _tail = self._synthesize_mix_node(
+                            graph,
+                            tgt_cid,
+                            bpm=bpm,
+                            sample_rate=sample_rate,
+                            send_inbox={},
+                            visiting=set(visiting),
+                            routed_buffers=routed_buffers,
+                            auto_by_target=auto_by_target,
+                            board_channels_by_key=board_channels_by_key,
+                        )
+                        out[map_k] = sc_arr
+                    elif routed_buffers is not None and sc_key in routed_buffers:
+                        out[map_k] = routed_buffers[sc_key][0]
             sc_id = str(mod.get("sidechain_node_id") or "").strip()
             if sc_id and sc_id not in out and sc_id in graph and sc_id not in visiting:
                 sc_arr, _lead, _tail = self._synthesize_mix_node(
@@ -1124,6 +1146,7 @@ class RunnerMixMixin:
                     visiting=set(visiting),
                     routed_buffers=routed_buffers,
                     auto_by_target=auto_by_target,
+                    board_channels_by_key=board_channels_by_key,
                 )
                 out[sc_id] = sc_arr
         return out
@@ -1168,6 +1191,7 @@ class RunnerMixMixin:
         consumed_keys: set[str] | None = None,
         is_root_board: bool = False,
         tempo_map: Any | None = None,
+        board_channels_by_key: Mapping[str, str] | None = None,
     ) -> tuple[np.ndarray, float, float]:
         """Recursively render a `mix_board`, `mix_channel`, `track`, or `realization` into aligned stereo audio."""
         if node_id in visiting:
@@ -1224,6 +1248,7 @@ class RunnerMixMixin:
                     visiting=visiting,
                     routed_buffers=routed_buffers,
                     auto_by_target=auto_by_target,
+                    board_channels_by_key=board_channels_by_key,
                 )
                 fx_kc = collect_fx_knob_curves(
                     autos,
@@ -1274,6 +1299,10 @@ class RunnerMixMixin:
                 board_key = "master" if is_root_board else self._norm_ch_key(str(p.get("name", "")))
                 child_ids = list(p.get("channel_ids") or ())
                 child_nodes = [graph.get(cid) for cid in child_ids]
+                local_ch_map: dict[str, str] = dict(board_channels_by_key or {})
+                for cn in child_nodes:
+                    if cn.kind == "mix_channel":
+                        local_ch_map[self._norm_ch_key(str(cn.payload.get("channel_key") or cn.payload.get("name", "")))] = cn.id
                 any_solo = any(bool(cn.payload.get("solo", False)) for cn in child_nodes)
 
                 send_targets: set[str] = set()
@@ -1325,6 +1354,7 @@ class RunnerMixMixin:
                         auto_by_target=auto_by_target,
                         consumed_keys=consumed_keys,
                         tempo_map=tempo_map,
+                        board_channels_by_key=local_ch_map,
                     )
                     if not muted:
                         summed_items.append((c_buf, c_lead, c_tail))
@@ -1339,6 +1369,7 @@ class RunnerMixMixin:
                     visiting=visiting,
                     routed_buffers=routed_buffers,
                     auto_by_target=auto_by_target,
+                    board_channels_by_key=board_channels_by_key,
                 )
                 fx_kc = collect_fx_knob_curves(
                     autos,

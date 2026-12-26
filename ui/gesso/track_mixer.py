@@ -1929,10 +1929,12 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                             row_y += 21.0
 
                         if mtype == "comp" and row_y + 20.0 <= card_y + card_h - 2.0:
-                            sc_id = str(m.get("sidechain_node_id") or "")
-                            sc_lbl = _display_name(g.get(sc_id)).replace("Mix: ", "")[:10] if (sc_id and sc_id in g) else "None"
+                            sc_key = str(m.get("sidechain_channel_key") or "").strip()
+                            sc_id = str(m.get("sidechain_node_id") or "").strip()
+                            sc_lbl = f"#{sc_key[:10]}" if sc_key else (_display_name(g.get(sc_id)).replace("Mix: ", "")[:10] if (sc_id and sc_id in g) else "None")
+                            sc_acc = 0x0284C7 if sc_key else (0x7C3AED if sc_id else 0x1E293B)
                             sc_r = (mx_c + 8.0, card_y + card_h - 23.0, card_w - 16.0, 19.0)
-                            nb.button(f"btn_fx_sc_{mi}", f"SC: {sc_lbl}", accent=C.from_hex(0x7C3AED if sc_id else 0x1E293B), rect=sc_r)
+                            nb.button(f"btn_fx_sc_{mi}", f"SC: {sc_lbl}", accent=C.from_hex(sc_acc), rect=sc_r)
 
                     if slot_i < n_show - 1:
                         sc.text(mx_c + card_w + 3.0, card_y + card_h * 0.45, "→", font_size=11.5, color=C.from_hex(0x475569))

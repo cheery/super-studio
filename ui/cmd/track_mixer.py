@@ -1849,7 +1849,7 @@ class CmdTrackMixerMixin:
 
         if v == "fx.set_sidechain":
             if len(args) < 1 or "idx" not in kw or "source" not in kw:
-                raise ValueError("Usage: fx.set_sidechain <fx_chain_id> idx=<int> source=<channel_id|none>")
+                raise ValueError("Usage: fx.set_sidechain <fx_chain_id> idx=<int> source=<key:channel_key|channel_id|none>")
             fid = self._resolve_node_ref(args[0])
             idx = int(kw["idx"])
             src_raw = kw["source"].strip()
@@ -1860,10 +1860,19 @@ class CmdTrackMixerMixin:
                 raise IndexError(f"FX module index {idx} out of range")
             if src_raw.lower() in ("", "none", "off"):
                 mods[idx].pop("sidechain_node_id", None)
+                mods[idx].pop("sidechain_channel_key", None)
                 lbl = "None"
+            elif src_raw.lower().startswith("key:") or src_raw.startswith("#"):
+                sc_k = (src_raw[4:] if src_raw.lower().startswith("key:") else src_raw[1:]).strip().lower().replace(" ", "_")
+                if not sc_k:
+                    raise ValueError("Sidechain channel key cannot be empty")
+                mods[idx].pop("sidechain_node_id", None)
+                mods[idx]["sidechain_channel_key"] = sc_k
+                lbl = f"#{sc_k}"
             else:
                 src_id = self._resolve_node_ref(src_raw)
                 src_n = g.get(src_id)
+                mods[idx].pop("sidechain_channel_key", None)
                 mods[idx]["sidechain_node_id"] = src_id
                 lbl = src_n.name or src_id
             fp["modules"] = mods

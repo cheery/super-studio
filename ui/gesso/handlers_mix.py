@@ -1042,8 +1042,16 @@ class GessoMixHandlersMixin:
                     if not (0 <= mod_idx < len(mods)):
                         return
                     owner = _selected_mix_owner()
-                    cur_sc = str(mods[mod_idx].get("sidechain_node_id") or "")
-                    cands = ["none"] + [ch.id for ch in g.nodes(kind="mix_channel") if owner is None or ch.id != owner.id]
+                    owner_ck = str(owner.payload.get("channel_key") or "").strip().lower() if (owner is not None and owner.kind == "mix_channel") else ""
+                    cur_sc_k = str(mods[mod_idx].get("sidechain_channel_key") or "").strip().lower()
+                    cur_sc = f"key:{cur_sc_k}" if cur_sc_k else str(mods[mod_idx].get("sidechain_node_id") or "none")
+                    key_cands: list[str] = []
+                    for ch in g.nodes(kind="mix_channel"):
+                        ck = str(ch.payload.get("channel_key") or "").strip().lower()
+                        if ck and ck != owner_ck and f"key:{ck}" not in key_cands:
+                            key_cands.append(f"key:{ck}")
+                    node_cands = [ch.id for ch in g.nodes(kind="mix_channel") if owner is None or ch.id != owner.id]
+                    cands = ["none"] + key_cands + node_cands
                     nxt = cands[(cands.index(cur_sc) + 1) % len(cands)] if cur_sc in cands else (cands[1] if len(cands) > 1 else "none")
                     self.run_command(format_command("fx.set_sidechain", fid, idx=mod_idx, source=nxt), ctx=ctx)
                 return _h

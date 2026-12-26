@@ -1129,6 +1129,11 @@ class GessoAudioMixin:
                 for mod in mods:
                     if not mod.get("enabled", True):
                         continue
+                    sc_key = str(mod.get("sidechain_channel_key") or "").strip().lower()
+                    matched_ck = next((k for k in ch_bufs if k.strip().lower() == sc_key), None) if (sc_key and f"key:{sc_key}" not in sc_bufs) else None
+                    if matched_ck is not None:
+                        sc_bufs[f"key:{sc_key}"] = ch_bufs[matched_ck]
+                        sc_sig_parts.append((f"key:{sc_key}", f"ch:{matched_ck}:{tuple(ch_clip_sigs.get(matched_ck, ()))}"))
                     sc_id = str(mod.get("sidechain_node_id") or "").strip()
                     if sc_id and sc_id in g and sc_id not in sc_bufs:
                         sc_node = g.get(sc_id)

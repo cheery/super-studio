@@ -672,8 +672,11 @@ def process_fx_chain(
                     pending_biquads.append(c)
         elif mtype == "comp":
             _flush_biquads()
-            sc_id = str(mod.get("sidechain_node_id") or "")
-            sc_buf = sc_map.get(sc_id) if sc_id else None
+            sc_key = str(mod.get("sidechain_channel_key") or "").strip().lower()
+            sc_id = str(mod.get("sidechain_node_id") or "").strip()
+            sc_buf = sc_map.get(f"key:{sc_key}") if sc_key else None
+            if sc_buf is None and sc_id:
+                sc_buf = sc_map.get(sc_id)
             raw_mk = mod.get("makeup_db")
             arr = _apply_compressor(
                 arr,

@@ -117,3 +117,81 @@ def test_neg01_fail_closed_and_headless_shared_fx_rack_ui(tmp_path: Path) -> Non
             texts = " | ".join(str(c.get("text", "")) for c in doc["screen_commands"] if c.get("type") == "text")
             assert "×2" in texts
             Path("/tmp/wrk079_shared_fx_chain_ui.png").write_bytes(ui.render_png())
+
+
+def test_pos02_key_based_sidechain_ducks_across_different_mix_boards_and_ui(tmp_path: Path) -> None:
+    """Key-based sidechain (`sidechain_channel_key`) lets ONE shared `fx_chain` duck against each
+    `mix_board`'s own `lead_vocal` channel (and renders `SC: #lead_vocal` cleanly in Mixer FX Rack)."""
+    with GessoStudioApp(tmp_path / "key_sidechain_proj", enable_audio=False) as app:
+        g = app.controller.graph
+        sr = 48000
+        # Sustained 220 Hz piano pad (`0.8s`), plus loud 880 Hz vocal burst in the second half (`0.4..0.8s`)
+        pad = _tone_stereo(220.0, 0.8, sr, amp=0.55)
+        vox = np.zeros((int(0.8 * sr), 2), dtype=np.float32)
+        vox[int(0.4 * sr) :] = _tone_stereo(880.0, 0.4, sr, amp=0.85)
+        sha_p, _ = app.controller.blob_store.put_audio(pad, sr)
+        sha_v, _ = app.controller.blob_store.put_audio(vox, sr)
+
+        ph = g.get("phrase_piano")
+        v = g.get("voice_piano")
+        s1 = g.create_node("decimal", {"value": Decimal("11"), "unit": "seed"}, name="", label="S1")
+        s2 = g.create_node("decimal", {"value": Decimal("12"), "unit": "seed"}, name="", label="S2")
+        rp = g.derive("render.realization", inputs={"phrase": ph.id, "voice": v.id, "seed": s1.id}, kind="realization", payload={"audio_sha256": sha_p, "sample_rate": sr, "duration_sec": Decimal("0.8")}, label="Pad")
+        rv = g.derive("render.realization", inputs={"phrase": ph.id, "voice": v.id, "seed": s2.id}, kind="realization", payload={"audio_sha256": sha_v, "sample_rate": sr, "duration_sec": Decimal("0.8")}, label="Vox")
+
+        tr = app._active_track()
+        bd1 = app._active_mix_board()
+        assert tr is not None and bd1 is not None
+        assert app.run_command(f"track.add_clip {tr.id} {rp.id} lane=lane_piano beat=0").ok
+        assert app.run_command(f"track.add_clip {tr.id} {rv.id} lane=lane_vocal beat=0").ok
+
+        # Shared FX chain with a strong key-based sidechain compressor ducking against `key:lead_vocal`!
+        fx_duck = g.create_node(
+            "fx_chain",
+            {
+                "preset": "custom",
+                "modules": [
+                    {"type": "comp", "enabled": True, "threshold_db": -28.0, "ratio": 10.0, "attack_ms": 4.0, "release_ms": 40.0}
+                ],
+            },
+            name="Portable Duck",
+            label="Portable Duck",
+        )
+        r_sc = app.run_command(f"fx.set_sidechain {fx_duck.id} idx=0 source=key:lead_vocal")
+        assert r_sc.ok, r_sc.error
+        assert g.get(fx_duck.id).payload["modules"][0]["sidechain_channel_key"] == "lead_vocal"
+        assert "sidechain_node_id" not in g.get(fx_duck.id).payload["modules"][0]
+        assert app.run_command(f"mixer.set_fx_chain ch_piano {fx_duck.id}").ok
+
+        # Create a second independent MixBoard with its OWN separate `piano` & `lead_vocal` channel nodes sharing `fx_duck`!
+        ch_p2 = g.create_node("mix_channel", {"name": "Piano B", "channel_key": "piano", "gain_db": Decimal("0"), "pan": Decimal("0"), "fx_chain_node_id": fx_duck.id}, name="Piano B")
+        ch_v2 = g.create_node("mix_channel", {"name": "Vocal B", "channel_key": "lead_vocal", "gain_db": Decimal("-40"), "pan": Decimal("0")}, name="Vocal B")
+        bd2 = g.create_node("mix_board", {"name": "Alt Mix B", "channel_ids": [ch_p2.id, ch_v2.id]}, name="Alt Mix B")
+
+        # Export Alt Mix B -> vocal is quiet (-40 dB post-fader, or routed raw), wait: ch_v2 is -40 dB so check Piano B
+        # Actually give ch_v2 gain 0 dB & mute ch_v2? Better: measure 220 Hz pad energy in 1st half (0.05..0.35s) vs 2nd half (0.50..0.75s)!
+        g.update_node(ch_v2.id, payload={**ch_v2.payload_copy(), "gain_db": Decimal("0")})
+        r_exp = app.run_command(f"project.export mode=wav mixer={bd2.id} name=alt_mix_duck")
+        assert r_exp.ok, r_exp.error
+        pcm, r_sr = read_audio_file(Path(r_exp.data["path"]), target_sr=sr)
+        mono = pcm.mean(axis=1)
+
+        def _tone220(seg: np.ndarray) -> float:
+            freqs = np.fft.rfftfreq(len(seg), d=1.0 / r_sr)
+            spec = np.abs(np.fft.rfft(seg))
+            return float(np.max(spec[(freqs >= 200.0) & (freqs <= 240.0)]))
+
+        e_first = _tone220(mono[int(0.05 * r_sr) : int(0.35 * r_sr)])
+        e_second = _tone220(mono[int(0.50 * r_sr) : int(0.75 * r_sr)])
+        assert e_second < e_first * 0.45, f"Expected key:lead_vocal sidechain to duck 220 Hz pad in Alt Mix B ({e_second:.1f} vs {e_first:.1f})"
+
+        # UI check: COMP card shows `SC: #lead_vocal`
+        app.selected_mixer_channel_id = "ch_piano"
+        app.run_command(f"view.focus {bd1.id} open_editor=true", toast=False)
+        with app.gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+            msgs = app.notebook.build_update_messages()
+            ui.apply(msgs)
+            doc = next(m["doc"] for m in reversed(msgs) if "doc" in m)
+            sc_btn = next(w for w in doc["widgets"] if w["id"] == "btn_fx_sc_0")
+            assert sc_btn["label"] == "SC: #lead_vocal", sc_btn
+            Path("/tmp/wrk079_key_sidechain_ui.png").write_bytes(ui.render_png())
