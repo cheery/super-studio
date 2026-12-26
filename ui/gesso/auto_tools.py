@@ -107,12 +107,182 @@ class GessoAutomationToolsMixin:
         })
         return targets
 
+    def _set_track_cursor_beat(self, beat: float | None) -> None:
+        """Set Track insert/paste cursor beat and bump monotonic freshness sequence (`BUG-089`)."""
+        self._tr_cursor_beat = None if beat is None else round(max(0.0, float(beat)) * 2.0) / 2.0
+        self._tr_cursor_seq = int(getattr(self, "_tr_cursor_seq", 0)) + 1
+
+    def _mark_track_selection_changed(self) -> None:
+        """Mark Track item selection as at least as recent as the current cursor beat (`BUG-089`)."""
+        self._tr_sel_seq = int(getattr(self, "_tr_cursor_seq", 0))
+
+    def _tr_visible_window(self, track: Node | None = None) -> tuple[float, float]:
+        vis_lo = max(0.0, float(self.tr_left_beat))
+        vis_b = max(4.0, float(self._tr_visible_beats(track)))
+        return vis_lo, vis_lo + vis_b
+
+    def _tr_is_beat_visible(self, beat: float, track: Node | None = None, *, margin_right: float = 0.5) -> bool:
+        vis_lo, vis_hi = self._tr_visible_window(track)
+        return (vis_lo - 1e-4) <= float(beat) <= (vis_hi - margin_right)
+
+    def _tr_screen_fallback_beat(self, track: Node) -> float:
+        """Pick a clean beat inside the currently visible Track viewport (`BUG-089`)."""
+        vis_lo, vis_hi = self._tr_visible_window(track)
+        if vis_lo <= 1e-4:
+            return 0.0
+        bpb = max(1.0, beats_per_bar(str(track.payload.get("time_sig") or "4/4")))
+        bar_b = math.ceil(vis_lo / bpb) * bpb
+        if bar_b <= vis_hi - 1.0:
+            return round(bar_b, 4)
+        return round(math.ceil(vis_lo * 2.0) / 2.0, 4)
+
+    def _ensure_track_range_visible(self, track: Node | None, start_beat: float, end_beat: float) -> None:
+        """Pan `tr_left_beat` smoothly only when `[start_beat, end_beat]` lies outside the visible viewport (`BUG-089`)."""
+        if track is None:
+            return
+        vis_lo, vis_hi = self._tr_visible_window(track)
+        vis_b = max(4.0, vis_hi - vis_lo)
+        sb = max(0.0, float(start_beat))
+        eb = max(sb + 1.0, float(end_beat))
+        if sb >= vis_lo - 1e-4 and eb <= vis_hi + 1e-4:
+            return
+        if sb < vis_lo:
+            self._set_tr_left_beat(max(0.0, sb - vis_b * 0.15), track)
+        elif eb > vis_hi:
+            if (eb - sb) <= vis_b * 0.85:
+                self._set_tr_left_beat(max(0.0, eb - vis_b * 0.80), track)
+            else:
+                self._set_tr_left_beat(max(0.0, sb - vis_b * 0.10), track)
+
+    def _payload_span_beats(self, payload: Mapping[str, Any]) -> float:
+        max_e = 0.0
+        for cl in payload.get("clips") or ():
+            try:
+                dur = self._clip_duration_beats(cl)
+            except Exception:
+                dur = 4.0
+            max_e = max(max_e, float(cl.get("rel_beat", 0.0)) + dur)
+        for au in payload.get("autos") or ():
+            max_e = max(max_e, float(au.get("rel_beat", 0.0)) + float(au.get("duration_beats", 4.0)))
+        return max(1.0, max_e)
+
+    @staticmethod
+    def _non_overlapping_paste_offset(tr: Node, payload: Mapping[str, Any], start_offset: float) -> float:
+        """Advance `start_offset` if any pasted automation would overlap an existing same-(channel,param) automation."""
+        autos_in = list(payload.get("autos") or ())
+        existing = list(tr.payload.get("automations") or ())
+        if not autos_in or not existing:
+            return max(0.0, float(start_offset))
+        off = max(0.0, float(start_offset))
+        for _ in range(48):
+            bumped = False
+            for pa in autos_in:
+                ch = str(pa.get("channel") or "master").strip().lower()
+                pm = str(pa.get("param") or "gain_db").strip().lower()
+                s0 = off + float(pa.get("rel_beat", 0.0))
+                s1 = s0 + float(pa.get("duration_beats", 4.0))
+                for ex in existing:
+                    if str(ex.get("channel") or "").strip().lower() != ch or str(ex.get("param") or "").strip().lower() != pm:
+                        continue
+                    e0 = float(ex.get("start_beat", 0.0))
+                    e1 = e0 + float(ex.get("duration_beats", 4.0))
+                    if s0 < e1 - 1e-6 and s1 > e0 + 1e-6:
+                        off = math.ceil(e1 - float(pa.get("rel_beat", 0.0)))
+                        bumped = True
+                        break
+                if bumped:
+                    break
+            if not bumped:
+                break
+        return max(0.0, off)
+
+    def _resolve_non_overlapping_track_offset(self, tr: Node, payload: Mapping[str, Any], target_beat: float) -> float:
+        """Find a non-overlapping Track paste/duplicate beat near `target_beat`, preferring a free on-screen slot (`BUG-089`)."""
+        tgt = max(0.0, float(target_beat))
+        if not (payload.get("autos") or ()):
+            return round(tgt * 4.0) / 4.0
+        cand = self._non_overlapping_paste_offset(tr, payload, tgt)
+        vis_lo, vis_hi = self._tr_visible_window(tr)
+        if cand > tgt + 1e-6 and self._tr_is_beat_visible(tgt, tr) and cand >= vis_hi - 0.5:
+            # Collision pushed the item off-screen right: search for a free gap inside the visible viewport first!
+            span_b = self._payload_span_beats(payload)
+            best_vis: float | None = None
+            probe = max(0.0, math.ceil(vis_lo * 2.0) / 2.0)
+            for _ in range(48):
+                if probe >= vis_hi - 0.5:
+                    break
+                free_b = self._non_overlapping_paste_offset(tr, payload, probe)
+                if free_b >= vis_hi - 0.5:
+                    break
+                if best_vis is None or abs(free_b - tgt) < abs(best_vis - tgt):
+                    best_vis = free_b
+                if free_b < tgt:
+                    step_b = max(1.0, min(span_b, tgt - free_b))
+                    probe = free_b + step_b
+                else:
+                    probe = free_b + max(1.0, span_b)
+            if best_vis is not None:
+                return max(0.0, round(best_vis * 4.0) / 4.0)
+        return max(0.0, round(cand * 4.0) / 4.0)
+
+    def _resolve_track_paste_beat(self, tr: Node, *, from_keyboard: bool = False) -> float:
+        """Pick smart Track Paste beat: visible cursor > mouse hover (kbd) > visible selection end > visible loop > screen (`BUG-089`)."""
+        cur_b = getattr(self, "_tr_cursor_beat", None)
+        cursor_fresh = int(getattr(self, "_tr_cursor_seq", 0)) > int(getattr(self, "_tr_sel_seq", 0))
+        sel_clips = [cl for cl in (tr.payload.get("clips") or ()) if str(cl.get("clip_id")) in self._tr_selected_clip_ids]
+        sel_autos = [au for au in (tr.payload.get("automations") or ()) if str(au.get("auto_id")) in self._tr_selected_auto_ids]
+        has_sel = bool(sel_clips or sel_autos)
+        sel_min = min(
+            [float(cl.get("start_beat", 0.0)) for cl in sel_clips]
+            + [float(au.get("start_beat", 0.0)) for au in sel_autos],
+            default=0.0,
+        )
+        sel_end = max(
+            [float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl) for cl in sel_clips]
+            + [float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)) for au in sel_autos],
+            default=0.0,
+        )
+        if cur_b is not None and self._tr_is_beat_visible(cur_b, tr) and ((not has_sel) or cursor_fresh):
+            return round(max(0.0, float(cur_b)) * 4.0) / 4.0
+        if from_keyboard:
+            hov_b = getattr(self, "_tr_hover_beat", None)
+            if hov_b is not None and self._tr_is_beat_visible(hov_b, tr):
+                if (not has_sel) or not (sel_min - 0.5 <= float(hov_b) <= sel_end + 0.5):
+                    return round(max(0.0, float(hov_b)) * 2.0) / 2.0
+        if has_sel and self._tr_is_beat_visible(sel_end, tr):
+            return float(math.ceil(sel_end))
+        if self._tr_loop_range is not None and self._tr_is_beat_visible(min(self._tr_loop_range), tr):
+            return round(max(0.0, float(min(self._tr_loop_range))) * 4.0) / 4.0
+        if cur_b is not None and self._tr_is_beat_visible(cur_b, tr):
+            return round(max(0.0, float(cur_b)) * 4.0) / 4.0
+        return self._tr_screen_fallback_beat(tr)
+
+    def _resolve_track_duplicate_beat(self, tr: Node, sel_min: float, sel_end: float) -> float:
+        """Pick smart Track Duplicate beat: fresh visible cursor > sequential after visible selection > on-screen (`BUG-089`)."""
+        cur_b = getattr(self, "_tr_cursor_beat", None)
+        cursor_fresh = int(getattr(self, "_tr_cursor_seq", 0)) > int(getattr(self, "_tr_sel_seq", 0))
+        if cursor_fresh and cur_b is not None and self._tr_is_beat_visible(cur_b, tr):
+            return round(max(0.0, float(cur_b)) * 4.0) / 4.0
+        vis_lo, vis_hi = self._tr_visible_window(tr)
+        if sel_min < vis_hi - 1e-4 and sel_end > vis_lo + 1e-4:
+            return float(sel_end)
+        if cur_b is not None and self._tr_is_beat_visible(cur_b, tr):
+            return round(max(0.0, float(cur_b)) * 4.0) / 4.0
+        if self._tr_loop_range is not None and self._tr_is_beat_visible(min(self._tr_loop_range), tr):
+            return round(max(0.0, float(min(self._tr_loop_range))) * 4.0) / 4.0
+        return self._tr_screen_fallback_beat(tr)
+
     def _next_free_auto_beat(self, track: Node, channel: str, param: str, dur: float = 4.0) -> float:
-        next_b = 0.0
-        for au in track.payload.get("automations") or ():
-            if str(au.get("channel", "")).lower() == channel.lower() and str(au.get("param", "")).lower() == param.lower():
-                next_b = max(next_b, float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)))
-        return round(next_b, 4)
+        """Pick the earliest non-overlapping beat under the Track cursor or inside the visible viewport (`BUG-089`)."""
+        cur_b = getattr(self, "_tr_cursor_beat", None)
+        if cur_b is not None and self._tr_is_beat_visible(cur_b, track):
+            pref_b = float(cur_b)
+        elif self._tr_loop_range is not None and self._tr_is_beat_visible(min(self._tr_loop_range), track):
+            pref_b = float(min(self._tr_loop_range))
+        else:
+            pref_b = self._tr_screen_fallback_beat(track)
+        synth = {"clips": [], "autos": [{"rel_beat": 0.0, "channel": channel, "param": param, "duration_beats": float(dur)}]}
+        return round(self._resolve_non_overlapping_track_offset(track, synth, pref_b), 4)
 
     def _add_track_auto_from_target(
         self,
@@ -154,6 +324,8 @@ class GessoAutomationToolsMixin:
             aid = str(res.data["auto_id"])
             self._tr_selected_auto_ids = {aid}
             self._tr_selected_clip_ids.clear()
+            self._mark_track_selection_changed()
+            self._ensure_track_range_visible(self._active_track(), beat, beat + float(dur))
         return res
 
     def _automate_fx_knob_on_track(self, fx_id: str, mod_idx: int, knob_id: str, lo: float, hi: float, label: str, ctx: Any) -> None:
@@ -256,18 +428,23 @@ class GessoAutomationToolsMixin:
         lx += 24.0
         nb.text_input("tr_auto_dur_in", "", value=f"{cur_dur:g}", rect=(lx, bar_y + 3.0, 44.0, 26.0))
         lx += 48.0
-        if lx + 56.0 < max_x - 196.0:
+        if lx + 56.0 < max_x - 320.0:
             nb.button("btn_tr_auto_dur_dec", "−b", accent=C.from_hex(0x334155), rect=(lx, bar_y + 3.0, 26.0, 26.0))
             nb.button("btn_tr_auto_dur_inc", "+b", accent=C.from_hex(0x334155), rect=(lx + 28.0, bar_y + 3.0, 26.0, 26.0))
             lx += 60.0
 
-        # 4. Right-aligned action buttons: `⇄ Flip`, `✎ Curve`, `× Del`
+        # 4. Right-aligned action buttons: `[Copy] [Paste] [Dup] [⇄ Flip] [✎ Curve] [× Del]`
         rx = max_x
-        for wid, lbl, acc, bw in [
+        auto_btns: list[tuple[str, str, int, float]] = [
             ("btn_tr_auto_del", "× Del", 0xDC2626, 52.0),
             ("btn_tr_edit_curve", "✎ Curve", 0x7C3AED, 74.0),
             ("btn_tr_auto_flip", "⇄ Flip", 0x0284C7, 56.0),
-        ]:
+            ("btn_tr_dup", "Dup", 0x4F46E5, 38.0),
+        ]
+        if self._tr_clipboard is not None:
+            auto_btns.append(("btn_tr_paste", "Paste", 0x0284C7, 46.0))
+        auto_btns.append(("btn_tr_copy", "Copy", 0x334155, 44.0))
+        for wid, lbl, acc, bw in auto_btns:
             rx -= bw
             if rx >= lx + 2.0:
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=(rx, bar_y + 3.0, bw, 26.0))
@@ -738,8 +915,9 @@ class GessoAutomationToolsMixin:
                 lb0, lb1 = sorted(self._tr_loop_range)
                 if lb1 - lb0 >= bpb - 1e-4:
                     bars_n = max(1, min(32, int(round((lb1 - lb0) / bpb))))
+            seed_nid = self._ensure_seed_node().id
             self.run_command(
-                format_command("track.new_phrase", tr.id, lane=lid, beat=b_ins, bars=bars_n, open=True),
+                format_command("track.new_phrase", tr.id, lane=lid, beat=b_ins, bars=bars_n, seed_node_id=seed_nid, open=True),
                 ctx=ctx,
             )
 
@@ -765,7 +943,7 @@ class GessoAutomationToolsMixin:
         return True
 
     def _resolve_track_insert_beat(self, track: Node, lane_id: str) -> float:
-        """Pick smart placement beat for Outliner `+`/`◉`: Loop Range start > Track cursor > end of lane (`BUG-085`)."""
+        """Pick smart placement beat for Outliner `+`/`◉`: Loop Range > Track cursor > visible lane end > screen (`BUG-085`/`BUG-089`)."""
         if self._tr_loop_range is not None:
             return round(max(0.0, float(min(self._tr_loop_range))) * 4.0) / 4.0
         cur_c = getattr(self, "_tr_cursor_beat", None)
@@ -776,10 +954,12 @@ class GessoAutomationToolsMixin:
             if cl.get("lane_id") == lane_id:
                 end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
                 next_beat = max(next_beat, math.ceil(end_b))
+        if self.tr_left_beat > 1e-4 and not self._tr_is_beat_visible(next_beat, track):
+            return self._tr_screen_fallback_beat(track)
         return float(next_beat)
 
     def _build_track_empty_context_items(self, node: Node) -> list[tuple[str, str, int]]:
-        """Context items when right-clicking empty space on an editable Track (`Place Here` / `Insert 4 Bars Here`)."""
+        """Context items when right-clicking empty space on an editable Track (`Place Here` / `Paste Here` / `Insert 4 Bars Here`)."""
         focal = self._focal_node()
         if self.view_mode != "editor" or focal is None or focal.id != node.id or not node.is_editable:
             return []
@@ -791,13 +971,22 @@ class GessoAutomationToolsMixin:
         lid = str(getattr(self, "_tr_ctx_click_lane_id", "") or self._tr_selected_lane_id or (lanes[0]["lane_id"] if lanes else "lane_1"))
         bpb = max(1.0, beats_per_bar(str(node.payload.get("time_sig") or "4/4")))
         at_bar = max(1, int(b_ins // bpb) + 1)
+        seed_nid = self._ensure_seed_node().id
         out: list[tuple[str, str, int]] = [
             (
                 f"+ New Phrase Here (@ {b_ins:g}b)",
-                format_command("track.new_phrase", node.id, lane=lid, beat=b_ins, bars=4, open=True),
+                format_command("track.new_phrase", node.id, lane=lid, beat=b_ins, bars=4, seed_node_id=seed_nid, open=True),
                 0x10B981,
             )
         ]
+        if self._tr_clipboard:
+            safe_b = self._resolve_non_overlapping_track_offset(node, self._tr_clipboard, b_ins)
+            cnt_cb = len(self._tr_clipboard.get("clips") or ()) + len(self._tr_clipboard.get("autos") or ())
+            out.append((
+                f"+ Paste {cnt_cb} Item(s) Here (@ {safe_b:g}b)",
+                format_command("track.paste_items", node.id, items_json=json.dumps(self._tr_clipboard), offset_beat=safe_b),
+                0x0284C7,
+            ))
         v_act = self._active_voice()
         p_act = self._active_phrase()
         r_id = self.selected_realization_id

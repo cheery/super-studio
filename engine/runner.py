@@ -819,15 +819,22 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
 
         # ENG-2 + Ship-Anchor lookup: Pre-GPU idempotent cache hit (exact node IDs OR semantic `(phrase, voice, seed)` match)!
         cached = graph.find_derived(command, inputs, output_key="audio", params=recipe_params)
+        pending_target: Node | None = None
         if cached is not None:
-            sha = cached.payload["audio_sha256"]
-            if self.blob_store.has(sha):
+            sha = str(cached.payload.get("audio_sha256", ""))
+            if sha and not cached.payload.get("pending") and self.blob_store.has(sha):
                 return RenderExecution(
                     node=cached,
                     audio_path=self.blob_store.path_for(sha),
                     cache_hit=True,
                     warnings=(),
                 )
+            if bool(cached.payload.get("pending")) and not sha:
+                pending_target = cached
+        if pending_target is None and node_id is None:
+            pending_target = self._find_pending_placeholder(
+                graph, command, inputs, resolved_seed=resolved_seed, output_key="audio"
+            )
         anchored = self.find_anchored_realization(
             graph,
             phrase.id,
@@ -938,6 +945,15 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             str(voice.payload.get("engine_id") or "").strip()
             and engine.engine_id != str(voice.payload.get("engine_id") or "").strip()
         )
+        if pending_target is not None:
+            node = graph.update_derivation_in_place(
+                pending_target.id,
+                realization_payload,
+                new_params=recipe_params,
+                new_inputs=inputs,
+            )
+            return RenderExecution(node=node, audio_path=audio_path, cache_hit=False, warnings=res.warnings)
+
         node = graph.derive(
             command,
             inputs=inputs,
@@ -1385,6 +1401,42 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             return ()
         return tuple(graph.topological_order(stale))
 
+    @staticmethod
+    def _find_pending_placeholder(
+        graph: ProvenanceGraph,
+        command: str,
+        inputs: Mapping[str, str | Sequence[str]],
+        *,
+        resolved_seed: int,
+        output_key: str = "audio",
+    ) -> Node | None:
+        """Find an existing unrendered `pending=True` placeholder take for the same `(phrase, voice, seed)` so
+        rendering after editing notes/lyrics fills the Track's placed take in-place without creating duplicates."""
+        p_id = str(inputs.get("phrase") or "")
+        v_id = str(inputs.get("voice") or "")
+        if not p_id or not v_id:
+            return None
+        seed_nid = str(inputs.get("seed") or "")
+        for n in graph.nodes(kind="realization"):
+            if not n.is_derived or not isinstance(n.origin, Derivation):
+                continue
+            if not bool(n.payload.get("pending")) or str(n.payload.get("audio_sha256") or ""):
+                continue
+            if n.origin.command != command or n.origin.output_key != output_key:
+                continue
+            if n.origin.inputs.get("phrase") != (p_id,) or n.origin.inputs.get("voice") != (v_id,):
+                continue
+            if seed_nid:
+                n_s = n.origin.inputs.get("seed")
+                if n_s == (seed_nid,):
+                    return n
+                if n_s and n_s[0] in graph and graph.get(n_s[0]).kind == "decimal":
+                    if int(graph.get(n_s[0]).as_decimal()) == int(resolved_seed):
+                        return n
+            elif int(n.origin.params.get("seed", resolved_seed)) == int(resolved_seed):
+                return n
+        return None
+
     def prepare_realization_placeholder(
         self,
         graph: ProvenanceGraph,
@@ -1405,6 +1457,7 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         node_id: str | None = None,
         name: str = "",
         label: str = "",
+        allow_empty_lyrics: bool = False,
     ) -> tuple[Node, bool]:
         """Validate recipe, check cache/anchor, or immediately create an empty `pending=True` placeholder take.
 
@@ -1442,7 +1495,7 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
 
         lyrics_text = self._extract_canonical_lyrics(graph, phrase, lyrics_node_id)
         voice_role = str(voice.payload["role"])
-        if voice_role == "vocal" and not lyrics_text:
+        if voice_role == "vocal" and not lyrics_text and not allow_empty_lyrics:
             raise EmptyLyricsError(
                 f"Vocal voice `{voice.payload['name']}` requires canonical lyrics on phrase `{phrase.id}` "
                 "or an upstream `text` node in `lyrics_node_id`."
@@ -1503,6 +1556,19 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
                 "model_ref": str(voice.payload.get("model_ref", "")),
             },
         }
+        if node_id is None:
+            pend = self._find_pending_placeholder(
+                graph, command, inputs, resolved_seed=resolved_seed, output_key="audio"
+            )
+            if pend is not None:
+                updated_pend = graph.update_derivation_in_place(
+                    pend.id,
+                    placeholder_payload,
+                    new_params=recipe_params,
+                    new_inputs=inputs,
+                    record_undo=False,
+                )
+                return updated_pend, False
         is_eng_override = bool(
             str(voice.payload.get("engine_id") or "").strip()
             and engine.engine_id != str(voice.payload.get("engine_id") or "").strip()
@@ -1533,6 +1599,7 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         node_id: str | None = None,
         name: str = "",
         label: str = "",
+        allow_empty_lyrics: bool = False,
     ) -> tuple[Node, bool]:
         """Validate Track×Mixer arrangement render or immediately create an empty `pending=True` placeholder."""
         track = graph.get(track_id)

@@ -996,9 +996,20 @@ class ProvenanceGraph:
             resolved[slot] = hashes
         return resolved
 
-    def _validate_vocal_lyrics_contract(self, output_kind: str, norm_inputs: Mapping[str, tuple[str, ...]]) -> None:
-        """INV-6: Vocal realizations MUST have canonical non-empty lyrics from an upstream Phrase or Text node."""
+    def _validate_vocal_lyrics_contract(
+        self,
+        output_kind: str,
+        norm_inputs: Mapping[str, tuple[str, ...]],
+        *,
+        payload: Mapping[str, Any] | None = None,
+    ) -> None:
+        """INV-6: Vocal realizations MUST have canonical non-empty lyrics from an upstream Phrase or Text node.
+
+        Unrendered `pending=True` placeholders with empty `audio_sha256` are exempt until materialized.
+        """
         if output_kind != "realization":
+            return
+        if isinstance(payload, Mapping) and bool(payload.get("pending", False)) and not str(payload.get("audio_sha256", "")):
             return
         upstream_nodes: list[tuple[str, Node]] = []
         for slot, ids in norm_inputs.items():
@@ -1080,7 +1091,7 @@ class ProvenanceGraph:
         resolved_hashes = self._resolve_input_hashes(norm_inputs)
         norm_params = normalize_json_value(dict(params or {}))
         norm_payload = self._registry.validate_and_normalize(kind, payload)
-        self._validate_vocal_lyrics_contract(kind, norm_inputs)
+        self._validate_vocal_lyrics_contract(kind, norm_inputs, payload=norm_payload)
 
         inv_hash = compute_invocation_hash(command, resolved_hashes, norm_params)
         rec_hash = compute_recipe_hash(command, resolved_hashes, output_key, norm_params)
@@ -1153,7 +1164,7 @@ class ProvenanceGraph:
                 raise ValueError("output_key must not be empty")
             kind, raw_payload = outputs[out_key]
             norm_payload = self._registry.validate_and_normalize(kind, raw_payload)
-            self._validate_vocal_lyrics_contract(kind, norm_inputs)
+            self._validate_vocal_lyrics_contract(kind, norm_inputs, payload=norm_payload)
             rec_hash = compute_recipe_hash(command, resolved_hashes, out_key, norm_params)
             match = self._find_idempotent_match(command, norm_inputs, out_key, rec_hash)
             if match is not None and (out_key not in explicit_ids or explicit_ids[out_key].strip() == match.id):
@@ -1298,7 +1309,7 @@ class ProvenanceGraph:
         if not self.is_stale(node_id):
             return existing
         norm_payload = self._registry.validate_and_normalize(existing.kind, new_payload)
-        self._validate_vocal_lyrics_contract(existing.kind, existing.origin.inputs)
+        self._validate_vocal_lyrics_contract(existing.kind, existing.origin.inputs, payload=norm_payload)
         eff_cmd = str(new_command) if new_command is not None else existing.origin.command
         eff_params = (
             normalize_json_value(dict(new_params))
@@ -1366,7 +1377,7 @@ class ProvenanceGraph:
             else deepcopy(existing.origin.params)
         )
         norm_payload = self._registry.validate_and_normalize(existing.kind, new_payload)
-        self._validate_vocal_lyrics_contract(existing.kind, eff_inputs)
+        self._validate_vocal_lyrics_contract(existing.kind, eff_inputs, payload=norm_payload)
 
         resolved_hashes = self._resolve_input_hashes(eff_inputs)
         eff_cmd = existing.origin.command

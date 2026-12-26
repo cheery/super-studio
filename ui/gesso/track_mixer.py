@@ -67,6 +67,11 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 if end_b > total:
                     extra_bars = math.ceil((end_b - total) / max(0.5, last_bpb))
                     total += extra_bars * last_bpb
+            for au in tr.payload.get("automations") or ():
+                end_b = float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0))
+                if end_b > total:
+                    extra_bars = math.ceil((end_b - total) / max(0.5, last_bpb))
+                    total += extra_bars * last_bpb
         return total
 
     def _tr_grid_h(self) -> float:
@@ -160,7 +165,10 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 "gain_db": float(cl.get("gain_db", 0.0)),
                 "trim_start_sec": float(cl.get("trim_start_sec", 0.0)),
                 **({"trim_end_sec": float(cl["trim_end_sec"])} if cl.get("trim_end_sec") is not None else {}),
+                **({"fade_in_sec": float(cl["fade_in_sec"])} if cl.get("fade_in_sec") is not None else {}),
+                **({"fade_out_sec": float(cl["fade_out_sec"])} if cl.get("fade_out_sec") is not None else {}),
                 **({"offset_beats": float(cl["offset_beats"])} if cl.get("offset_beats") is not None else {}),
+                **({"voice_node_id": str(cl["voice_node_id"])} if str(cl.get("voice_node_id") or "").strip() else {}),
                 "label": str(cl.get("label") or ""),
             }
             for cl in sel_clips
@@ -198,65 +206,32 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         except Exception:
             pass
 
-    @staticmethod
-    def _non_overlapping_paste_offset(tr: Node, payload: Mapping[str, Any], start_offset: float) -> float:
-        """Advance `start_offset` if any pasted automation would overlap an existing same-(channel,param) automation."""
-        autos_in = list(payload.get("autos") or ())
-        existing = list(tr.payload.get("automations") or ())
-        if not autos_in or not existing:
-            return start_offset
-        off = float(start_offset)
-        for _ in range(32):
-            bumped = False
-            for pa in autos_in:
-                ch = str(pa.get("channel") or "master").strip().lower()
-                pm = str(pa.get("param") or "gain_db").strip().lower()
-                s0 = off + float(pa.get("rel_beat", 0.0))
-                s1 = s0 + float(pa.get("duration_beats", 4.0))
-                for ex in existing:
-                    if str(ex.get("channel") or "").strip().lower() != ch or str(ex.get("param") or "").strip().lower() != pm:
-                        continue
-                    e0 = float(ex.get("start_beat", 0.0))
-                    e1 = e0 + float(ex.get("duration_beats", 4.0))
-                    if s0 < e1 - 1e-6 and s1 > e0 + 1e-6:
-                        off = math.ceil(e1 - float(pa.get("rel_beat", 0.0)))
-                        bumped = True
-                        break
-                if bumped:
-                    break
-            if not bumped:
-                break
-        return max(0.0, off)
-
-    def _track_paste_clipboard(self, ctx: Any, *, offset_beat: float | None = None) -> None:
+    def _track_paste_clipboard(self, ctx: Any, *, offset_beat: float | None = None, from_keyboard: bool = False) -> None:
         tr = self._active_track()
         if tr is None or not tr.is_editable or not self._tr_clipboard:
             return
-        if offset_beat is None:
-            _p, sel_end = self._track_collect_selected_payload(tr)
-            if sel_end > 0.0:
-                offset_beat = math.ceil(sel_end)
-            else:
-                all_ends = [float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl) for cl in (tr.payload.get("clips") or ())]
-                all_ends += [float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)) for au in (tr.payload.get("automations") or ())]
-                offset_beat = math.ceil(max(all_ends)) if all_ends else 0.0
-        offset_beat = self._non_overlapping_paste_offset(tr, self._tr_clipboard, float(offset_beat))
+        tgt_b = self._resolve_track_paste_beat(tr, from_keyboard=from_keyboard) if offset_beat is None else float(offset_beat)
+        safe_off = self._resolve_non_overlapping_track_offset(tr, self._tr_clipboard, tgt_b)
         res = self.run_command(
-            format_command("track.paste_items", tr.id, items_json=json.dumps(self._tr_clipboard), offset_beat=offset_beat),
+            format_command("track.paste_items", tr.id, items_json=json.dumps(self._tr_clipboard), offset_beat=safe_off),
             ctx=ctx,
         )
         if res.ok:
             self._tr_selected_clip_ids = set(str(x) for x in (res.data.get("clip_ids") or ()))
             self._tr_selected_auto_ids = set(str(x) for x in (res.data.get("auto_ids") or ()))
+            self._mark_track_selection_changed()
+            self._ensure_track_range_visible(self._active_track(), safe_off, safe_off + self._payload_span_beats(self._tr_clipboard))
 
-    def _track_duplicate_selected(self, ctx: Any) -> None:
+    def _track_duplicate_selected(self, ctx: Any, *, from_keyboard: bool = False) -> None:
         tr = self._active_track()
         if tr is None or not tr.is_editable:
             return
         payload, max_e = self._track_collect_selected_payload(tr)
         if not payload:
             return
-        safe_off = self._non_overlapping_paste_offset(tr, payload, max_e)
+        sel_min = max(0.0, max_e - self._payload_span_beats(payload))
+        tgt_b = self._resolve_track_duplicate_beat(tr, sel_min, max_e)
+        safe_off = self._resolve_non_overlapping_track_offset(tr, payload, tgt_b)
         res = self.run_command(
             format_command("track.paste_items", tr.id, items_json=json.dumps(payload), offset_beat=safe_off),
             ctx=ctx,
@@ -264,6 +239,8 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         if res.ok:
             self._tr_selected_clip_ids = set(str(x) for x in (res.data.get("clip_ids") or ()))
             self._tr_selected_auto_ids = set(str(x) for x in (res.data.get("auto_ids") or ()))
+            self._mark_track_selection_changed()
+            self._ensure_track_range_visible(self._active_track(), safe_off, safe_off + self._payload_span_beats(payload))
 
     def _update_track_marquee_selection(self) -> None:
         m = self._tr_marquee
@@ -467,6 +444,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 if aid not in self._tr_selected_auto_ids:
                     self._tr_selected_auto_ids = {aid}
                     self._tr_selected_clip_ids.clear()
+                self._mark_track_selection_changed()
                 if btn == "right":
                     cnid = str(au.get("curve_node_id", ""))
                     self.open_context_menu(cnid if cnid in self.controller.graph else tr.id, sx, sy)
@@ -504,6 +482,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 if cid not in self._tr_selected_clip_ids:
                     self._tr_selected_clip_ids = {cid}
                     self._tr_selected_auto_ids.clear()
+                self._mark_track_selection_changed()
                 if btn == "right":
                     self._tr_ctx_click_beat = round(beat * 4.0) / 4.0
                     self._tr_ctx_click_lane_id = lane_id
@@ -541,7 +520,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         # Left-Drag on empty Track grid draws a marquee multi-selection box & sets insert cursor (`BUG-085`)!
         if btn == "left":
             self._tr_selected_lane_id = lane_id
-            self._tr_cursor_beat = round(beat * 2.0) / 2.0
+            self._set_track_cursor_beat(beat)
             base_c = set(self._tr_selected_clip_ids) if shift_held else set()
             base_a = set(self._tr_selected_auto_ids) if shift_held else set()
             self._tr_marquee = {"x0": lx, "y0": ly, "x1": lx, "y1": ly, "additive": bool(shift_held), "base_clips": base_c, "base_autos": base_a}
@@ -556,7 +535,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         if btn == "right":
             self._tr_ctx_click_beat = round(beat * 2.0) / 2.0
             self._tr_ctx_click_lane_id = lane_id
-            self._tr_cursor_beat = round(beat * 2.0) / 2.0
+            self._set_track_cursor_beat(beat)
             self.open_context_menu(tr.id, sx, sy)
 
     def _handle_track_pointer_move(self, ctx: Any, lx: float, ly: float) -> None:

@@ -102,6 +102,11 @@ class GessoInputHandlersMixin:
                 if res.ok and res.data.get("clip_id"):
                     self._tr_selected_clip_ids = {str(res.data["clip_id"])}
                     self._tr_selected_auto_ids.clear()
+                    self._mark_track_selection_changed()
+                    tr_now = self._active_track()
+                    cl_new = next((c for c in ((tr_now.payload.get("clips") or ()) if tr_now else ()) if str(c.get("clip_id")) == str(res.data["clip_id"])), None)
+                    dur_b = self._clip_duration_beats(cl_new) if cl_new is not None else 4.0
+                    self._ensure_track_range_visible(tr_now, next_beat, next_beat + dur_b)
                 return
 
             if rid.startswith("outliner:"):
@@ -1186,6 +1191,17 @@ class GessoInputHandlersMixin:
                     self._update_marquee_selection()
                 return
             if not ev.get("dragging") or ev.get("region_id") != "piano_roll" or not self._pr_drag:
+                # Track live Track-timeline mouse hover beat for `Ctrl+V` without triggering scene rebuilds (`BUG-084`/`BUG-089`)!
+                if ev.get("region_id") == "track_timeline" and not ev.get("dragging"):
+                    loc_h = ev.get("local")
+                    if isinstance(loc_h, list) and len(loc_h) >= 1 and float(loc_h[0]) >= TR_LANE_W:
+                        self._tr_hover_beat = round(
+                            max(0.0, self.tr_left_beat + (float(loc_h[0]) - TR_LANE_W) / max(10.0, self.tr_px_per_beat)) * 2.0
+                        ) / 2.0
+                    else:
+                        self._tr_hover_beat = None
+                else:
+                    self._tr_hover_beat = None
                 # Idle mouse hover never mutates scene state: suppress full scene rebuild (`BUG-084`)!
                 if hasattr(ctx, "suppress_full_render"):
                     ctx.suppress_full_render()
@@ -1343,7 +1359,7 @@ class GessoInputHandlersMixin:
                     self._apply_track_loop_to_audio(seek_if_outside=True)
                 else:
                     self._tr_selected_marker_beat = None
-                    self._tr_cursor_beat = round(max(0.0, float(ruler_drag.get("anchor_beat", 0.0))) * 2.0) / 2.0
+                    self._set_track_cursor_beat(float(ruler_drag.get("anchor_beat", 0.0)))
                     if self.audio is not None:
                         bpm_s = max(20.0, float(self._get_bpm()))
                         target_f = max(0, int(round(float(ruler_drag.get("anchor_beat", 0.0)) * (60.0 / bpm_s) * self.audio.sample_rate)))
@@ -1843,7 +1859,7 @@ class GessoInputHandlersMixin:
                     if res.ok and res.data.get("indices"):
                         self.selected_note_indices = set(int(i) for i in res.data["indices"])
                 elif focal is not None and focal.kind == "track" and focal.is_editable:
-                    self._track_paste_clipboard(ctx)
+                    self._track_paste_clipboard(ctx, from_keyboard=True)
                 return
 
             if ctrl and key.lower() == "d" and self.view_mode == "editor":
@@ -1878,7 +1894,7 @@ class GessoInputHandlersMixin:
                     if shift:
                         self._track_fork_selected(ctx, place="after")
                     else:
-                        self._track_duplicate_selected(ctx)
+                        self._track_duplicate_selected(ctx, from_keyboard=True)
                 return
 
             if not ctrl and not mods.get("alt") and key.lower() == "s" and self.view_mode == "editor":

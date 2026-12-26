@@ -538,7 +538,10 @@ class CmdTrackMixerMixin:
                         "gain_db": cl.get("gain_db", 0),
                         "trim_start_sec": cl.get("trim_start_sec", 0),
                         **({"trim_end_sec": cl["trim_end_sec"]} if cl.get("trim_end_sec") is not None else {}),
+                        **({"fade_in_sec": cl["fade_in_sec"]} if cl.get("fade_in_sec") is not None else {}),
+                        **({"fade_out_sec": cl["fade_out_sec"]} if cl.get("fade_out_sec") is not None else {}),
                         **({"offset_beats": cl["offset_beats"]} if cl.get("offset_beats") is not None else {}),
+                        **({"voice_node_id": str(cl["voice_node_id"])} if str(cl.get("voice_node_id") or "").strip() else {}),
                         "label": str(cl.get("label") or ""),
                     }
                 )
@@ -670,16 +673,47 @@ class CmdTrackMixerMixin:
             }
             if tr_ts != "4/4":
                 pl_phr["time_sig"] = tr_ts
-            phr_res = c.create_node({"kind": "phrase", "name": phr_name, "label": phr_name, "payload": pl_phr})
-            pid = str(phr_res["node"]["id"])
+
+            undo_before = len(g._undo_stack)
+            phr_node = g.create_node("phrase", pl_phr, name=phr_name, label=phr_name)
+            pid = phr_node.id
+
+            use_draft = _as_bool(kw.get("draft"), False)
+            placed_take_id: str | None = None
+            if vid and not use_draft:
+                seed_nid = str(kw.get("seed_node_id") or "").strip() or None
+                if seed_nid and (seed_nid not in g or g.get(seed_nid).kind != "decimal"):
+                    seed_nid = None
+                if seed_nid is None:
+                    for dn in g.nodes(kind="decimal"):
+                        if str(dn.payload.get("unit", "")).lower() == "seed":
+                            seed_nid = dn.id
+                            break
+                if seed_nid is None:
+                    seed_val = int(kw.get("seed", "42"))
+                    sn = g.create_node("decimal", {"value": Decimal(str(seed_val)), "unit": "seed"}, name="", label=f"Seed ({seed_val})")
+                    seed_nid = sn.id
+                v_node = g.get(vid)
+                v_disp = v_node.name or str(v_node.payload.get("name") or vid)
+                ph_take, _ = c.runner.prepare_realization_placeholder(
+                    g,
+                    pid,
+                    vid,
+                    seed_node_id=seed_nid,
+                    name=f"{phr_name} × {v_disp}",
+                    label=phr_name,
+                    allow_empty_lyrics=True,
+                )
+                placed_take_id = ph_take.id
 
             clips = list(tp.get("clips") or [])
-            cid_new = f"clip_{len(clips) + 1}_{pid[-4:]}"
+            src_clip_id = placed_take_id or pid
+            cid_new = f"clip_{len(clips) + 1}_{src_clip_id[-4:]}"
             while any(str(x.get("clip_id")) == cid_new for x in clips):
                 cid_new += "x"
             new_cl: dict[str, Any] = {
                 "clip_id": cid_new,
-                "source_node_id": pid,
+                "source_node_id": src_clip_id,
                 "lane_id": lid,
                 "start_beat": beat_val,
                 "channel": ch,
@@ -687,15 +721,29 @@ class CmdTrackMixerMixin:
                 "trim_start_sec": 0,
                 "label": phr_name,
             }
-            if vid:
+            if placed_take_id:
+                new_cl["realization_id"] = placed_take_id
+            elif vid:
                 new_cl["voice_node_id"] = vid
             clips.append(new_cl)
             tp["clips"] = clips
             need_bars = int(math.ceil((beat_val + bars_val * bpb) / bpb))
             if need_bars > int(round(float(Decimal(str(tp.get("length_bars", "8")))))):
                 tp["length_bars"] = need_bars
-            tr_res = c.update_node(tid, {"payload": tp})
-            data = {"phrase_id": pid, "clip_id": cid_new, "voice_id": vid, "beat": beat_val, "lane_id": lid, **tr_res}
+            g.update_node(tid, payload=tp)
+            while len(g._undo_stack) > undo_before + 1:
+                g._undo_stack.pop()
+            c._save()
+            tr_res = {"node": c._serialize_node(g.get(tid)), "track_id": tid}
+            data = {
+                "phrase_id": pid,
+                "realization_id": placed_take_id or "",
+                "clip_id": cid_new,
+                "voice_id": vid,
+                "beat": beat_val,
+                "lane_id": lid,
+                **tr_res,
+            }
             if open_ed:
                 self._call_hook("on_variation_ready", data)
             canon = format_command(
@@ -703,7 +751,7 @@ class CmdTrackMixerMixin:
                 bars=int(bars_val) if bars_val.is_integer() else bars_val,
                 voice=vid or None, name=phr_name, open=open_ed,
             )
-            return f"Created & placed `{phr_name}` @ beat {beat_val:g}", data, True, canon
+            return f"Created & placed render `{phr_name}` @ beat {beat_val:g}", data, True, canon
 
         if v == "track.delete_clip":
             if len(args) < 1 or "clip_id" not in kw:
