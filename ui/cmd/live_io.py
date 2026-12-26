@@ -51,12 +51,35 @@ class CmdLiveIOMixin:
             return f"MIDI preview source: {lbl}", res, False, canon
 
         if v == "midi.rec_start":
+            split_name = str(kw.get("split_name", kw.get("split", ""))).strip()
+            raw_q = kw.get("quantize", "snap").strip().lower()
+            mode = kw.get("mode", "overdub").strip().lower()
+            if mode not in ("overdub", "replace"):
+                raise ValueError(f"`mode` must be `overdub` or `replace`, got `{mode}`")
+            if split_name:
+                from core.midi_jam import DEFAULT_PAUSE_SEC, validate_pause_sec
+
+                pause_sec = validate_pause_sec(kw.get("pause_sec", kw.get("pause", str(DEFAULT_PAUSE_SEC))))
+                res = self._call_hook("midi_rec_start", "", raw_q, mode, split_name, pause_sec)
+                if res is None:
+                    raise RuntimeError("Live MIDI recording hook is not active in this headless bus")
+                canon = format_command(
+                    "midi.rec_start",
+                    quantize=raw_q,
+                    mode=mode,
+                    split_name=split_name,
+                    pause_sec=pause_sec,
+                )
+                return f"MIDI Jam Split armed: '{split_name} 1, 2…' (pause {pause_sec:g}s)", res, False, canon
+
             raw_pid = args[0] if args else kw.get("phrase", "")
             pid = self._resolve_node_ref(raw_pid) if raw_pid else ""
             if not pid:
                 pid = str(self._call_hook("midi_default_phrase_id") or "")
             if not pid or pid not in g:
-                raise ValueError("Usage: midi.rec_start [phrase=<id>] [quantize=off|snap|<beats>] [mode=overdub|replace]")
+                raise ValueError(
+                    "Usage: midi.rec_start [phrase=<id>] [quantize=off|snap|smart|<beats>] [mode=overdub|replace] [split_name=<str>] [pause_sec=2.0]"
+                )
             phr = g.get(pid)
             if phr.kind != "phrase":
                 raise TypeError(f"`midi.rec_start` requires a `phrase` node, got `{phr.kind}`")
@@ -64,10 +87,6 @@ class CmdLiveIOMixin:
                 raise ValueError(
                     f"Phrase `{pid}` is derived (immutable) — Thaw a copy or pick an editable phrase to record MIDI"
                 )
-            raw_q = kw.get("quantize", "snap").strip().lower()
-            mode = kw.get("mode", "overdub").strip().lower()
-            if mode not in ("overdub", "replace"):
-                raise ValueError(f"`mode` must be `overdub` or `replace`, got `{mode}`")
             res = self._call_hook("midi_rec_start", pid, raw_q, mode)
             if res is None:
                 raise RuntimeError("Live MIDI recording hook is not active in this headless bus")
@@ -78,6 +97,20 @@ class CmdLiveIOMixin:
             res = self._call_hook("midi_rec_stop")
             if res is None:
                 raise RuntimeError("Live MIDI recording hook is not active in this headless bus")
+            if res.get("split_mode"):
+                created_names = list(res.get("created_names") or [])
+                created_ids = list(res.get("created_phrase_ids") or [])
+                rec_n = int(res.get("recorded_count", 0))
+                if not created_ids:
+                    return "MIDI Jam Split stopped (0 notes captured — no phrases created)", res, False, "midi.rec_stop"
+                self._call_hook("on_node_selected", created_ids[0])
+                preview = ", ".join(created_names[:4]) + ("…" if len(created_names) > 4 else "")
+                return (
+                    f"Created {len(created_ids)} phrase(s) from MIDI jam: {preview} ({rec_n} notes)",
+                    res,
+                    True,
+                    "midi.rec_stop",
+                )
             rec_n = int(res.get("recorded_count", 0))
             curves_n = int(res.get("curves_created", 0))
             pid = str(res.get("phrase_id") or "")

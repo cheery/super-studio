@@ -658,3 +658,270 @@ class LiveMidiController:
             self._backend.close()
         except Exception:
             pass
+
+
+def commit_single_midi_phrase(
+    controller: Any,
+    session: MidiRecordingSession,
+    *,
+    end_beat: float,
+    bpm: float,
+    raw_quantize: str,
+    vel_to_vol: bool = False,
+    cc_session: MidiCCRecordingSession | None = None,
+) -> dict[str, Any]:
+    """Commit a single-phrase MIDI recording (plus optional Smart Rubato, Vel->Vol, and phrase CC curves) atomically."""
+    from core.midi_cc import splice_phrase_automation
+
+    g = controller.graph
+    if session.phrase_id not in g:
+        return {"recording": False, "phrase_id": session.phrase_id, "recorded_count": 0, "curves_created": 0, "curve_ids": []}
+    phr = g.get(session.phrase_id)
+    existing = list(phr.payload.get("notes") or [])
+    cur_bars = float(phr.payload.get("length_bars", 4.0))
+    ts = str(phr.payload.get("time_sig") or session.time_sig or "4/4")
+    merged, new_bars, rec_n = session.finish(end_beat, existing, existing_length_bars=cur_bars)
+    smart_meta: dict[str, Any] | None = None
+    if rec_n > 0 and str(raw_quantize or "").strip().lower() == "smart":
+        try:
+            from engine.midi_to_score import transcribe_phrase_notes
+
+            tr_s = transcribe_phrase_notes(
+                merged,
+                source_bpm=max(30.0, float(bpm)),
+                time_sig=ts,
+                split_voices=False,
+            )
+            if tr_s.all_notes:
+                merged = tr_s.all_notes
+                new_bars = max(int(cur_bars), int(tr_s.length_bars))
+                smart_meta = {
+                    "estimated_bpm": tr_s.estimated_bpm,
+                    "used_neural": tr_s.used_neural,
+                    "expressive_offsets_sec": tr_s.expressive_offsets_sec[:256],
+                }
+        except Exception:
+            pass
+    cc_streams = cc_session.finish() if cc_session is not None else []
+    created_curve_ids: list[str] = []
+    if rec_n > 0 or cc_streams:
+        undo_before = len(g._undo_stack)
+        payload = phr.payload_copy()
+        if rec_n > 0 and vel_to_vol:
+            from core.shells import apply_note_shell
+
+            for nt_m in merged:
+                vel_i = max(1, min(127, int(nt_m.get("velocity", 96))))
+                gdb = round(max(-18.0, min(6.0, 20.0 * math.log10(vel_i / 96.0))), 1)
+                if abs(gdb) >= 0.8:
+                    nt_m["shells"] = apply_note_shell(nt_m.get("shells"), "volume", gain_db=gdb)
+        if rec_n > 0:
+            payload["notes"] = merged
+            payload["length_bars"] = Decimal(f"{new_bars:g}")
+        if smart_meta is not None:
+            phr.metadata["midi_to_score"] = smart_meta
+        if cc_streams:
+            autos = list(payload.get("automations") or ())
+            bpb = max(1.0, float(beats_per_bar(ts)))
+            max_cc_beat = 0.0
+            for idx, st in enumerate(cc_streams):
+                c_name = f"Phrase CC: {st['label']}"
+                c_node = g.create_node(
+                    "curve",
+                    {"target_param": st["param"], "unit": st["unit"], "points": st["points"]},
+                    name=c_name,
+                    label=c_name,
+                )
+                created_curve_ids.append(c_node.id)
+                sb_f = max(0.0, float(st["start_beat"]))
+                dur_f = max(0.25, float(st["duration_beats"]))
+                max_cc_beat = max(max_cc_beat, sb_f + dur_f)
+                autos = splice_phrase_automation(
+                    autos,
+                    {
+                        "auto_id": f"pauto_cc_{c_node.id}_{idx}",
+                        "curve_node_id": c_node.id,
+                        "param": st["param"],
+                        "start_beat": Decimal(f"{sb_f:.4f}".rstrip("0").rstrip(".") or "0"),
+                        "duration_beats": Decimal(f"{dur_f:.4f}".rstrip("0").rstrip(".") or "0.25"),
+                        "label": str(st["label"]),
+                    },
+                )
+            payload["automations"] = autos
+            eff_bars = max(float(payload.get("length_bars", cur_bars)), math.ceil(max_cc_beat / max(1.0, bpb)))
+            payload["length_bars"] = Decimal(f"{eff_bars:g}")
+            new_bars = eff_bars
+        g.update_node(session.phrase_id, payload=payload)
+        while len(g._undo_stack) > undo_before + 1:
+            g._undo_stack.pop()
+        controller._save()
+    return {
+        "recording": False,
+        "phrase_id": session.phrase_id,
+        "recorded_count": rec_n,
+        "total_notes": len(merged),
+        "length_bars": new_bars,
+        "mode": session.mode,
+        "curves_created": len(created_curve_ids),
+        "curve_ids": created_curve_ids,
+    }
+
+
+def commit_split_midi_jam(
+    controller: Any,
+    session: MidiRecordingSession,
+    *,
+    end_beat: float,
+    bpm: float,
+    split_name: str,
+    pause_sec: float,
+    raw_quantize: str,
+    quantize_beats: float | None,
+    vel_to_vol: bool = False,
+    cc_session: MidiCCRecordingSession | None = None,
+) -> dict[str, Any]:
+    """Split a recorded MIDI Jam session at pauses and commit all numbered phrases in 1 atomic Undo step."""
+    from core.midi_cc import splice_phrase_automation
+    from core.midi_jam import allocate_numbered_phrase_names, split_notes_on_pauses
+
+    merged, _bars, rec_n = session.finish(end_beat, [], existing_length_bars=1.0)
+    if rec_n <= 0:
+        return {
+            "recording": False,
+            "split_mode": True,
+            "phrase_id": "",
+            "created_phrase_ids": [],
+            "created_names": [],
+            "recorded_count": 0,
+            "total_notes": 0,
+            "curves_created": 0,
+            "curve_ids": [],
+        }
+
+    eff_bpm = max(30.0, float(bpm))
+    pause_beats = max(0.25, float(pause_sec) * eff_bpm / 60.0)
+    is_smart = str(raw_quantize or "").strip().lower() == "smart"
+    raw_cc = list(cc_session.streams.values()) if cc_session is not None else []
+    segments = split_notes_on_pauses(
+        merged,
+        pause_beats=pause_beats,
+        time_sig=session.time_sig,
+        quantize_beats=None if is_smart else quantize_beats,
+        cc_streams=raw_cc,
+    )
+    if not segments:
+        return {
+            "recording": False,
+            "split_mode": True,
+            "phrase_id": "",
+            "created_phrase_ids": [],
+            "created_names": [],
+            "recorded_count": 0,
+            "total_notes": 0,
+            "curves_created": 0,
+            "curve_ids": [],
+        }
+
+    g = controller.graph
+    existing_names = [n.name for n in g.nodes(kind="phrase") if n.name]
+    names = allocate_numbered_phrase_names(split_name, len(segments), existing_names)
+
+    undo_before = len(g._undo_stack)
+    created_ids: list[str] = []
+    created_names: list[str] = []
+    created_curve_ids: list[str] = []
+    total_notes = 0
+    try:
+        for seg, pname in zip(segments, names):
+            seg_notes = [dict(nt) for nt in seg.notes]
+            seg_bars = float(seg.length_bars)
+            meta: dict[str, Any] = {}
+            if is_smart and seg_notes:
+                try:
+                    from engine.midi_to_score import transcribe_phrase_notes
+
+                    tr_s = transcribe_phrase_notes(
+                        seg_notes,
+                        source_bpm=eff_bpm,
+                        time_sig=session.time_sig,
+                        split_voices=False,
+                    )
+                    if tr_s.all_notes:
+                        seg_notes = tr_s.all_notes
+                        seg_bars = float(max(1, int(tr_s.length_bars)))
+                        meta["midi_to_score"] = {
+                            "estimated_bpm": tr_s.estimated_bpm,
+                            "used_neural": tr_s.used_neural,
+                            "expressive_offsets_sec": tr_s.expressive_offsets_sec[:256],
+                        }
+                except Exception:
+                    pass
+            if vel_to_vol:
+                from core.shells import apply_note_shell
+
+                for nt_m in seg_notes:
+                    vel_i = max(1, min(127, int(nt_m.get("velocity", 96))))
+                    gdb = round(max(-18.0, min(6.0, 20.0 * math.log10(vel_i / 96.0))), 1)
+                    if abs(gdb) >= 0.8:
+                        nt_m["shells"] = apply_note_shell(nt_m.get("shells"), "volume", gain_db=gdb)
+
+            autos: list[dict[str, Any]] = []
+            for idx_c, st in enumerate(seg.cc_curves):
+                c_name = f"Phrase CC: {st['label']}"
+                c_node = g.create_node(
+                    "curve",
+                    {"target_param": st["param"], "unit": st["unit"], "points": st["points"]},
+                    name=c_name,
+                    label=c_name,
+                )
+                created_curve_ids.append(c_node.id)
+                sb_f = max(0.0, float(st["start_beat"]))
+                dur_f = max(0.25, float(st["duration_beats"]))
+                autos = splice_phrase_automation(
+                    autos,
+                    {
+                        "auto_id": f"pauto_cc_{c_node.id}_{idx_c}",
+                        "curve_node_id": c_node.id,
+                        "param": st["param"],
+                        "start_beat": Decimal(f"{sb_f:.4f}".rstrip("0").rstrip(".") or "0"),
+                        "duration_beats": Decimal(f"{dur_f:.4f}".rstrip("0").rstrip(".") or "0.25"),
+                        "label": str(st["label"]),
+                    },
+                )
+
+            payload: dict[str, Any] = {
+                "name": pname,
+                "length_bars": Decimal(f"{seg_bars:g}"),
+                "time_sig": session.time_sig,
+                "notes": seg_notes,
+                "lyrics_text": "",
+                "language": "fi",
+            }
+            if autos:
+                payload["automations"] = autos
+            p_node = g.create_node("phrase", payload, name=pname, label=pname, metadata=meta)
+            created_ids.append(p_node.id)
+            created_names.append(pname)
+            total_notes += len(seg_notes)
+    except Exception:
+        while len(g._undo_stack) > undo_before:
+            g.undo()
+        raise
+
+    # Collapse all created phrases & curves into ONE atomic Undo step!
+    if len(g._undo_stack) > undo_before + 1:
+        first_snap = g._undo_stack[undo_before]
+        del g._undo_stack[undo_before + 1 :]
+        g._undo_stack[undo_before] = first_snap
+    controller._save()
+    return {
+        "recording": False,
+        "split_mode": True,
+        "phrase_id": created_ids[0] if created_ids else "",
+        "created_phrase_ids": created_ids,
+        "created_names": created_names,
+        "recorded_count": total_notes,
+        "total_notes": total_notes,
+        "curves_created": len(created_curve_ids),
+        "curve_ids": created_curve_ids,
+    }

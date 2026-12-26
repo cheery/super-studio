@@ -17,6 +17,11 @@
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-063`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
 
+### WRK-080: [Local] MIDI Jam Auto-Split on Pause (`"Fraasi 1"`, `"Fraasi 2"`, ...) (`SPEC-078`)
+- **Because:** Improvising multiple short motifs/ideas on a MIDI keyboard previously required stopping, creating a new named `phrase`, and re-arming recording after every single idea — breaking creative flow whenever a musician wants to play calmly, pause between ideas, and harvest clean numbered phrases automatically.
+- **Spec:** `specs/078-midi-jam-auto-split-on-pause.md`
+- **Postcondition:** Shipped pure-stdlib `core/midi_jam.py` (`G06` clean: polyphonic/sustain-aware pause splitting, beat-0 shifting + per-segment quantization, per-segment CC curve slicing, collision-free continuation naming `"<Base> 1, 2, 3…"`, live segment counter), unified atomic 1-step-Undo `commit_single_midi_phrase()` / `commit_split_midi_jam()` in `engine/midi_input.py`, backward-compatible `midi.rec_start ... [split_name=<str>] [pause_sec=<float>]` & `midi.rec_stop` (`ui/cmd/live_io.py`), and the `layer=10` `Auto-Split` row inside `▦ MIDI` (`ui/gesso/midi_mic.py`, `1960 L <= 2000 L`: base-name input, `×` clear, `1.5s–6.0s gap` picker, `● Jam Split` / `■ Stop (N·Mn)` live clip counter) — verified by `tests/test_wrk080_midi_jam_auto_split.py` + MIDI/headless suites (`21 passed`), visually inspected PNGs (`/tmp/wrk080_midi_jam_split_{modal,recording}.png`, zero overlap/tofu), and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
+
 ### WRK-079: [Local] Shared FX Chain Binding & Forking in Mixer FX Rack (`SPEC-077`)
 - **Because:** `fx_chain` nodes are already independent DAG nodes supported 1:1 across offline bounce and live playback, yet Mixer channels had no UI control or command to bind multiple channels to one shared `fx_chain` (e.g. shared sidechain ducking or EQ across backing channels) or fork a shared chain back to a private copy.
 - **Spec:** `specs/077-shared-fx-chain-binding-and-fork.md`

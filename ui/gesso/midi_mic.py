@@ -42,6 +42,9 @@ class GessoMidiMicMixin:
         self._midi_quantize: str = "snap"  # "off" | "snap" | "0.25" | "0.5" | "1.0"
         self._midi_rec_mode: str = "overdub"  # "overdub" | "replace"
         self._midi_vel_to_vol: bool = False  # True -> convert recorded MIDI velocities into explicit `volume` Note Shells!
+        self._midi_split_name: str = ""
+        self._midi_split_pause_sec: float = 2.0
+        self._midi_split_active: dict[str, Any] | None = None
         self._midi_session: MidiRecordingSession | None = None
         self._midi_started_playback: bool = False
         self._midi_rec_start_mono: float = 0.0
@@ -219,7 +222,7 @@ class GessoMidiMicMixin:
         if getattr(self, "_midi_waiting_first_note", False):
             return 0.0
         bpm = max(30.0, float(self._get_bpm()))
-        if self._midi_quantize.strip().lower() == "smart" and self._midi_session is not None:
+        if (self._midi_quantize.strip().lower() == "smart" or self._midi_split_active is not None) and self._midi_session is not None:
             elapsed = max(0.0, time.monotonic() - self._midi_rec_start_mono)
             return self._midi_rec_start_beat + elapsed * bpm / 60.0
         if self.is_playing and self.audio is not None and self.audio.backend != "headless":
@@ -256,34 +259,45 @@ class GessoMidiMicMixin:
             sess._finalize_note(p, st_b, vel, max(eb, st_b + 0.125))
         sess.sustained_notes.clear()
 
-    def _hook_midi_rec_start(self, phrase_id: str, raw_q: str, mode: str) -> dict[str, Any]:
-        phr = self.controller.graph.get(phrase_id)
+    def _hook_midi_rec_start(
+        self, phrase_id: str, raw_q: str, mode: str, split_name: str = "", pause_sec: float = 2.0
+    ) -> dict[str, Any]:
         q_beats = self._resolve_midi_quant_beats(raw_q)
-        ts = self._phrase_time_sig(phr)
-        bpb = self._phrase_bpb(phr)
-        lead_b = self._phrase_lead_beats(phr)
-        tail_b = self._phrase_tail_beats(phr)
-        p_bars = float(phr.payload.get("length_bars", 4.0))
+        phr = self.controller.graph.get(phrase_id) if (phrase_id and phrase_id in self.controller.graph) else self._active_phrase()
+        ts = self._phrase_time_sig(phr) if phr is not None else "4/4"
+        is_split = bool(split_name.strip())
         is_smart = raw_q.strip().lower() == "smart"
         self._midi_quantize = raw_q
         self._midi_rec_mode = mode
         self._midi_rec_start_mono = time.monotonic()
         self._midi_rec_start_beat = 0.0
-        self._midi_waiting_first_note = is_smart
-        self._midi_rec_phrase_beats = 0.0 if is_smart else max(bpb, lead_b + p_bars * bpb + tail_b)
-        self._midi_rec_count_in_beats = 0 if is_smart else 4
+        self._midi_split_active = (
+            {"name": split_name.strip(), "pause_sec": float(pause_sec), "raw_q": raw_q, "q_beats": q_beats}
+            if is_split
+            else None
+        )
+        if is_split:
+            self._midi_split_name = split_name.strip()
+            self._midi_split_pause_sec = float(pause_sec)
+        self._midi_waiting_first_note = is_smart or is_split
+        bpb = self._phrase_bpb(phr) if phr is not None else 4.0
+        lead_b = self._phrase_lead_beats(phr) if phr is not None else 0.0
+        tail_b = self._phrase_tail_beats(phr) if phr is not None else 0.0
+        p_bars = float(phr.payload.get("length_bars", 4.0)) if phr is not None else 4.0
+        self._midi_rec_phrase_beats = 0.0 if (is_smart or is_split) else max(bpb, lead_b + p_bars * bpb + tail_b)
+        self._midi_rec_count_in_beats = 0 if (is_smart or is_split) else 4
         self._midi_in_turnaround = False
         self._midi_started_playback = False
         self._midi_session = MidiRecordingSession(
-            phrase_id=phrase_id,
-            quantize_beats=q_beats,
-            mode=mode,
+            phrase_id="" if is_split else phrase_id,
+            quantize_beats=None if is_split else q_beats,
+            mode="replace" if is_split else mode,
             time_sig=ts,
         )
         # Companion phrase CC recorder (`SPEC-057` / `WRK-064`): captures Mod Wheel & learned WASM knobs in the same pass!
-        self._midi_phrase_cc_session = MidiCCRecordingSession(track_id=phrase_id)
-        # Smart Rubato waits silently until the first key is pressed (no click / no premature sweep!).
-        if not is_smart and self.audio is not None and self.audio.backend != "headless":
+        self._midi_phrase_cc_session = MidiCCRecordingSession(track_id=phrase_id or "jam_split")
+        # Smart Rubato & Split Jam wait silently until the first key is pressed (no click / no premature sweep!).
+        if not (is_smart or is_split) and self.audio is not None and self.audio.backend != "headless":
             if not self.is_playing:
                 try:
                     bpm = max(30.0, float(self._get_bpm()))
@@ -303,7 +317,10 @@ class GessoMidiMicMixin:
                     pass
         return {
             "recording": True,
-            "phrase_id": phrase_id,
+            "phrase_id": "" if is_split else phrase_id,
+            "split_mode": is_split,
+            "split_name": split_name.strip() if is_split else "",
+            "pause_sec": float(pause_sec) if is_split else 0.0,
             "quantize": raw_q,
             "quantize_beats": q_beats,
             "mode": mode,
@@ -313,6 +330,7 @@ class GessoMidiMicMixin:
     def _hook_midi_rec_stop(self) -> dict[str, Any]:
         sess = self._midi_session
         cc_sess = self._midi_phrase_cc_session
+        split_meta = self._midi_split_active
         started_pb = self._midi_started_playback
         phr_b_limit = self._midi_rec_phrase_beats
         raw_end = self._current_midi_beat()
@@ -323,6 +341,7 @@ class GessoMidiMicMixin:
         )
         self._midi_session = None
         self._midi_phrase_cc_session = None
+        self._midi_split_active = None
         self._midi_started_playback = False
         self._midi_waiting_first_note = False
         self._midi_rec_phrase_beats = 0.0
@@ -341,100 +360,38 @@ class GessoMidiMicMixin:
                 self._sync_audio_for_melody(preserve_position=True)
             except Exception:
                 pass
-        g = self.controller.graph
-        if sess.phrase_id not in g:
-            return {"recording": False, "phrase_id": sess.phrase_id, "recorded_count": 0, "curves_created": 0, "curve_ids": []}
-        phr = g.get(sess.phrase_id)
-        existing = list(phr.payload.get("notes") or [])
-        cur_bars = float(phr.payload.get("length_bars", 4.0))
-        merged, new_bars, rec_n = sess.finish(end_beat, existing, existing_length_bars=cur_bars)
-        smart_meta: dict[str, Any] | None = None
-        if rec_n > 0 and self._midi_quantize.strip().lower() == "smart":
-            try:
-                from engine.midi_to_score import transcribe_phrase_notes
+        if split_meta is not None:
+            from engine.midi_input import commit_split_midi_jam
 
-                tr_s = transcribe_phrase_notes(
-                    merged,
-                    source_bpm=max(30.0, float(self._get_bpm())),
-                    time_sig=self._phrase_time_sig(phr),
-                    split_voices=False,
-                )
-                if tr_s.all_notes:
-                    merged = tr_s.all_notes
-                    new_bars = max(int(cur_bars), int(tr_s.length_bars))
-                    smart_meta = {
-                        "estimated_bpm": tr_s.estimated_bpm,
-                        "used_neural": tr_s.used_neural,
-                        "expressive_offsets_sec": tr_s.expressive_offsets_sec[:256],
-                    }
-            except Exception:
-                pass
-        cc_streams = cc_sess.finish() if cc_sess is not None else []
-        created_curve_ids: list[str] = []
-        if rec_n > 0 or cc_streams:
-            undo_before = len(g._undo_stack)
-            payload = phr.payload_copy()
-            if rec_n > 0 and getattr(self, "_midi_vel_to_vol", False):
-                from core.shells import apply_note_shell
+            out_sp = commit_split_midi_jam(
+                self.controller,
+                sess,
+                end_beat=end_beat,
+                bpm=self._get_bpm(),
+                split_name=str(split_meta["name"]),
+                pause_sec=float(split_meta["pause_sec"]),
+                raw_quantize=str(split_meta["raw_q"]),
+                quantize_beats=split_meta["q_beats"],
+                vel_to_vol=bool(getattr(self, "_midi_vel_to_vol", False)),
+                cc_session=cc_sess,
+            )
+            if out_sp.get("created_phrase_ids"):
+                self._sync_live_audio_if_needed()
+            return out_sp
+        from engine.midi_input import commit_single_midi_phrase
 
-                for nt_m in merged:
-                    vel_i = max(1, min(127, int(nt_m.get("velocity", 96))))
-                    gdb = round(max(-18.0, min(6.0, 20.0 * math.log10(vel_i / 96.0))), 1)
-                    if abs(gdb) >= 0.8:
-                        nt_m["shells"] = apply_note_shell(nt_m.get("shells"), "volume", gain_db=gdb)
-            if rec_n > 0:
-                payload["notes"] = merged
-                payload["length_bars"] = Decimal(f"{new_bars:g}")
-            if smart_meta is not None:
-                phr.metadata["midi_to_score"] = smart_meta
-            if cc_streams:
-                autos = list(payload.get("automations") or ())
-                bpb = self._phrase_bpb(phr)
-                max_cc_beat = 0.0
-                for idx, st in enumerate(cc_streams):
-                    c_name = f"Phrase CC: {st['label']}"
-                    c_node = g.create_node(
-                        "curve",
-                        {
-                            "target_param": st["param"],
-                            "unit": st["unit"],
-                            "points": st["points"],
-                        },
-                        name=c_name,
-                        label=c_name,
-                    )
-                    created_curve_ids.append(c_node.id)
-                    sb_f = max(0.0, float(st["start_beat"]))
-                    dur_f = max(0.25, float(st["duration_beats"]))
-                    max_cc_beat = max(max_cc_beat, sb_f + dur_f)
-                    new_auto = {
-                        "auto_id": f"pauto_cc_{c_node.id}_{idx}",
-                        "curve_node_id": c_node.id,
-                        "param": st["param"],
-                        "start_beat": Decimal(f"{sb_f:.4f}".rstrip("0").rstrip(".") or "0"),
-                        "duration_beats": Decimal(f"{dur_f:.4f}".rstrip("0").rstrip(".") or "0.25"),
-                        "label": str(st["label"]),
-                    }
-                    autos = splice_phrase_automation(autos, new_auto)
-                payload["automations"] = autos
-                eff_bars = max(float(payload.get("length_bars", cur_bars)), math.ceil(max_cc_beat / max(1.0, bpb)))
-                payload["length_bars"] = Decimal(f"{eff_bars:g}")
-                new_bars = eff_bars
-            g.update_node(sess.phrase_id, payload=payload)
-            while len(g._undo_stack) > undo_before + 1:
-                g._undo_stack.pop()
-            self.controller._save()
+        out_single = commit_single_midi_phrase(
+            self.controller,
+            sess,
+            end_beat=end_beat,
+            bpm=self._get_bpm(),
+            raw_quantize=self._midi_quantize,
+            vel_to_vol=bool(getattr(self, "_midi_vel_to_vol", False)),
+            cc_session=cc_sess,
+        )
+        if out_single.get("recorded_count", 0) > 0 or out_single.get("curves_created", 0) > 0:
             self._sync_live_audio_if_needed()
-        return {
-            "recording": False,
-            "phrase_id": sess.phrase_id,
-            "recorded_count": rec_n,
-            "total_notes": len(merged),
-            "length_bars": new_bars,
-            "mode": sess.mode,
-            "curves_created": len(created_curve_ids),
-            "curve_ids": created_curve_ids,
-        }
+        return out_single
 
     def _hook_midi_inject(
         self,
@@ -1475,10 +1432,39 @@ class GessoMidiMicMixin:
         def _on_pr_smart_score(ctx) -> None:
             _on_midi_smart_score(ctx)
 
+        @nb.on_change("midi_split_name_in")
+        def _on_midi_split_name(ctx: Any, ev: dict[str, Any]) -> None:
+            self._midi_split_name = str(ev.get("value", ""))
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_midi_split_clear")
+        def _on_midi_split_clear(ctx: Any) -> None:
+            self._midi_split_name = ""
+            self._render_studio(ctx)
+
+        @nb.on_change("midi_split_gap_sel")
+        def _on_midi_split_gap(ctx: Any) -> None:
+            try:
+                self._midi_split_pause_sec = float(ctx.value("midi_split_gap_sel"))
+            except ValueError:
+                self._midi_split_pause_sec = 2.0
+            self._render_studio(ctx)
+
         @nb.on_click("btn_midi_rec_toggle")
         def _on_midi_rec_toggle(ctx: Any) -> None:
             if self._midi_session is not None:
                 self.run_command("midi.rec_stop", ctx=ctx)
+            elif self._midi_split_name.strip():
+                self.run_command(
+                    format_command(
+                        "midi.rec_start",
+                        quantize=self._midi_quantize,
+                        mode=self._midi_rec_mode,
+                        split_name=self._midi_split_name.strip(),
+                        pause_sec=self._midi_split_pause_sec,
+                    ),
+                    ctx=ctx,
+                )
             else:
                 phr = self._active_phrase()
                 pid = phr.id if phr is not None else ""
@@ -1558,7 +1544,7 @@ class GessoMidiMicMixin:
         C = self.gesso.Color
         vis_binds = self._midi_bindings[:4]
         mw = 548.0
-        mh = 412.0 if (vis_binds or self._midi_learn_armed) else 368.0
+        mh = 446.0 if (vis_binds or self._midi_learn_armed) else 402.0
         mx = max(16.0, (vw - mw) * 0.5)
         my = max(72.0, (vh - mh) * 0.48)
 
@@ -1722,51 +1708,63 @@ class GessoMidiMicMixin:
             layer=10,
         )
 
-        # Row 4: Live Record Notes + Record CC → Track Curve
-        is_rec = self._midi_session is not None
-        rec_n = len(self._midi_session.completed_notes) + len(self._midi_session.active_notes) if is_rec else 0
-        rec_lbl = f"■ Stop Notes ({rec_n}n)" if is_rec else "● Record Notes"
-        nb.button(
-            "btn_midi_rec_toggle",
-            rec_lbl,
-            accent=C.from_hex(0xDC2626 if is_rec else 0x10B981),
-            rect=(mx + 14.0, my + 182.0, 146.0, 28.0),
-            layer=10,
+        # Row 3b: Auto-Split Jam on Pause (`SPEC-078` / `WRK-080`, layer=10)
+        sp_name = self._midi_split_name.strip()
+        ov.text(mx + 14.0, my + 185.0, "Auto-Split", font_size=9.8, mono=True, color=C.from_hex(0x5EEAD4 if sp_name else 0x94A3B8))
+        nb.text_input(
+            "midi_split_name_in", "", value=self._midi_split_name,
+            placeholder="Phrase base name (e.g. Fraasi) · empty = single",
+            rect=(mx + 92.0, my + 178.0, (mw - 222.0) if sp_name else (mw - 196.0), 26.0), layer=10,
         )
-        cc_rec = self._midi_cc_rec_session is not None
-        cc_n = self._midi_cc_rec_session.sample_count if cc_rec else 0
-        nb.button(
-            "btn_midi_cc_rec_toggle",
-            f"■ Stop CC ({cc_n}pt)" if cc_rec else "● Rec CC",
-            accent=C.from_hex(0xDC2626 if cc_rec else 0x0EA5E9),
-            rect=(mx + 166.0, my + 182.0, 114.0, 28.0),
-            layer=10,
-        )
-        nb.button(
-            "btn_midi_smart_score",
-            "✦ Smart Score",
-            accent=C.from_hex(0x7C3AED),
-            rect=(mx + 286.0, my + 182.0, 108.0, 28.0),
-            layer=10,
-        )
-        phr = self._active_phrase()
-        target_lbl = (
-            "⏳ Wait Note…"
-            if (is_rec and getattr(self, "_midi_waiting_first_note", False))
-            else (
-                f"REC b{self._current_midi_beat():.1f}"
-                if is_rec
-                else (f"CC b{self._current_midi_cc_beat():.1f}" if cc_rec else (_display_name(phr) if phr else "No phrase"))
-            )
-        )
-        ov.text(
-            mx + 400.0, my + 190.0,
-            self._trunc(target_lbl, mw - 414.0, 9.5, mono=True),
-            font_size=9.5, mono=True, color=C.from_hex(0xFCA5A5 if (is_rec or cc_rec) else 0xCBD5E1),
+        if sp_name:
+            nb.button("btn_midi_split_clear", "×", accent=C.from_hex(0x475569), rect=(mx + mw - 126.0, my + 178.0, 24.0, 26.0), layer=10)
+        nb.dropdown(
+            "midi_split_gap_sel", "",
+            [("1.5", "1.5s gap"), ("2.0", "2.0s gap"), ("3.0", "3.0s gap"), ("4.0", "4.0s gap"), ("6.0", "6.0s gap")],
+            value=f"{self._midi_split_pause_sec:.1f}", rect=(mx + mw - 98.0, my + 178.0, 84.0, 26.0), layer=10,
         )
 
+        # Row 4: Live Record Notes / Jam Split + Record CC → Track Curve
+        is_rec = self._midi_session is not None
+        rec_n = len(self._midi_session.completed_notes) + len(self._midi_session.active_notes) if is_rec else 0
+        sp_act = self._midi_split_active
+        seg_n, seg_sealed = (0, False)
+        if is_rec and sp_act is not None:
+            from core.midi_jam import count_live_jam_segments
+
+            pb = max(0.25, float(sp_act["pause_sec"]) * max(30.0, float(self._get_bpm())) / 60.0)
+            seg_n, seg_sealed = count_live_jam_segments(
+                self._midi_session.completed_notes,
+                has_held_notes=bool(self._midi_session.active_notes or self._midi_session.sustained_notes),
+                cur_beat=self._current_midi_beat(), pause_beats=pb,
+            )
+            rec_lbl = f"■ Stop ({seg_n}·{rec_n}n)"
+        elif is_rec:
+            rec_lbl = f"■ Stop Notes ({rec_n}n)"
+        else:
+            rec_lbl = "● Jam Split" if sp_name else "● Record Notes"
+        nb.button("btn_midi_rec_toggle", rec_lbl, accent=C.from_hex(0xDC2626 if is_rec else (0x0D9488 if sp_name else 0x10B981)), rect=(mx + 14.0, my + 214.0, 146.0, 28.0), layer=10)
+        cc_rec = self._midi_cc_rec_session is not None
+        cc_n = self._midi_cc_rec_session.sample_count if cc_rec else 0
+        nb.button("btn_midi_cc_rec_toggle", f"■ Stop CC ({cc_n}pt)" if cc_rec else "● Rec CC", accent=C.from_hex(0xDC2626 if cc_rec else 0x0EA5E9), rect=(mx + 166.0, my + 214.0, 114.0, 28.0), layer=10)
+        nb.button("btn_midi_smart_score", "✦ Smart Score", accent=C.from_hex(0x7C3AED), rect=(mx + 286.0, my + 214.0, 108.0, 28.0), layer=10)
+        phr = self._active_phrase()
+        if is_rec and getattr(self, "_midi_waiting_first_note", False):
+            target_lbl = "◌ Play first note…"
+        elif is_rec and sp_act is not None:
+            target_lbl = f"✂ {seg_n} clip(s)" + (" · next" if seg_sealed else "")
+        elif is_rec:
+            target_lbl = f"REC b{self._current_midi_beat():.1f}"
+        elif cc_rec:
+            target_lbl = f"CC b{self._current_midi_cc_beat():.1f}"
+        elif sp_name:
+            target_lbl = f"→ {sp_name} 1, 2…"
+        else:
+            target_lbl = _display_name(phr) if phr else "No phrase"
+        ov.text(mx + 400.0, my + 222.0, self._trunc(target_lbl, mw - 414.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0xFCA5A5 if (is_rec or cc_rec) else (0x5EEAD4 if sp_name else 0xCBD5E1)))
+
         # Row 5: MIDI CC-Learn Quick Actions & Bindings (`SPEC-054`)
-        cy = my + 220.0
+        cy = my + 252.0
         ov.rounded_rect(mx + 10.0, cy - 4.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
         ov.text(
             mx + 14.0, cy + 4.0,
