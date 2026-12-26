@@ -13,6 +13,7 @@ import math
 from typing import Any, Mapping
 
 from .graph import Derivation, Node, ProvenanceGraph
+from .kinds import track_total_beats_from_grid
 from .notation import beats_per_bar
 
 
@@ -102,6 +103,139 @@ def _resolve_realization_phrase_voice(graph: ProvenanceGraph, rn: Node) -> tuple
     pid = str(p_in[0]) if (p_in and str(p_in[0]) in graph and graph.get(str(p_in[0])).kind == "phrase") else ""
     vid = str(v_in[0]) if (v_in and str(v_in[0]) in graph and graph.get(str(v_in[0])).kind == "voice") else ""
     return pid, vid
+
+
+def _apply_clip_trim_beats(
+    lead_b: float,
+    core_b: float,
+    tail_b: float,
+    clip: Mapping[str, Any],
+    b_per_sec: float,
+) -> tuple[float, float, float]:
+    """Clamp `(lead_b, core_b, tail_b)` against optional `trim_start_sec` / `trim_end_sec`."""
+    trim_s = float(Decimal(str(clip.get("trim_start_sec") or "0")))
+    raw_te = clip.get("trim_end_sec")
+    if trim_s <= 1e-6 and raw_te is None:
+        return lead_b, core_b, tail_b
+    lead_s = lead_b / b_per_sec
+    tail_s = tail_b / b_per_sec
+    total_s = (lead_b + core_b + tail_b) / b_per_sec
+    if total_s <= 0.0:
+        return lead_b, core_b, tail_b
+    eff_end = float(Decimal(str(raw_te))) if raw_te is not None else total_s
+    eff_total = max(0.05, eff_end - trim_s)
+    eff_lead = max(0.0, min(eff_total - 0.05, lead_s - trim_s))
+    eff_tail = 0.0 if raw_te is not None else max(0.0, min(tail_s, eff_total - eff_lead - 0.05))
+    core_s = max(0.05, eff_total - eff_lead - eff_tail)
+    return eff_lead * b_per_sec, core_s * b_per_sec, eff_tail * b_per_sec
+
+
+def compute_clip_timing_beats(
+    graph: ProvenanceGraph,
+    clip: Mapping[str, Any],
+    *,
+    bpm: float = 120.0,
+    visiting: frozenset[str] | None = None,
+) -> tuple[float, float, float]:
+    """Return `(lead_in_beats, core_beats, tail_beats)` for a Track clip (`SPEC-027` + `SPEC-063` + `BUG-090`).
+
+    For nested `track` clips, recursively derives the true musical span & tail from active inner clips
+    (honoring lane `mute`/`solo`, `offset_beats`, and inner automations with cycle protection), falling
+    back to `track_total_beats_from_grid()` only when the nested track has no clips or automations.
+    """
+    src_id = str(clip.get("source_node_id") or clip.get("realization_id") or "")
+    b_per_sec = max(30.0, float(bpm)) / 60.0
+    if not src_id or src_id not in graph:
+        return 0.0, 4.0, 0.0
+
+    src = graph.get(src_id)
+    if src.kind == "realization":
+        total_s = float(Decimal(str(src.payload.get("duration_sec") or src.payload.get("core_duration_sec") or "0")))
+        lead_s = float(Decimal(str(src.payload.get("lead_in_sec") or "0")))
+        tail_s = float(Decimal(str(src.payload.get("tail_sec") or "0")))
+        if total_s > 0.0:
+            core_s = max(0.05, total_s - lead_s - tail_s)
+            return _apply_clip_trim_beats(lead_s * b_per_sec, core_s * b_per_sec, tail_s * b_per_sec, clip, b_per_sec)
+        # Pending placeholder realization with `duration_sec == 0`: inherit upstream phrase span if present.
+        pid, _vid = _resolve_realization_phrase_voice(graph, src)
+        if pid and pid in graph:
+            pn = graph.get(pid)
+            bpb_p = max(0.25, beats_per_bar(str(pn.payload.get("time_sig") or "4/4")))
+            lead_p = max(0.0, float(Decimal(str(pn.payload.get("lead_in_beats", "0")))))
+            tail_p = max(0.0, float(Decimal(str(pn.payload.get("tail_out_beats", "0")))))
+            core_p = max(0.25, float(Decimal(str(pn.payload.get("length_bars", "4")))) * bpb_p)
+            return _apply_clip_trim_beats(lead_p, core_p, tail_p, clip, b_per_sec)
+        return 0.0, 4.0, 0.0
+
+    if src.kind == "phrase":
+        bpb_p = max(0.25, beats_per_bar(str(src.payload.get("time_sig") or "4/4")))
+        lead_p = max(0.0, float(Decimal(str(src.payload.get("lead_in_beats", "0")))))
+        tail_p = max(0.0, float(Decimal(str(src.payload.get("tail_out_beats", "0")))))
+        core_p = max(0.25, float(Decimal(str(src.payload.get("length_bars", "4")))) * bpb_p)
+        return _apply_clip_trim_beats(lead_p, core_p, tail_p, clip, b_per_sec)
+
+    if src.kind == "track":
+        seen = visiting or frozenset()
+        if src.id in seen:
+            return 0.0, 4.0, 0.0
+        next_seen = seen | {src.id}
+
+        lane_ms: dict[str, tuple[bool, bool]] = {}
+        for ln in src.payload.get("lanes") or ():
+            if isinstance(ln, Mapping):
+                lid = str(ln.get("lane_id") or "")
+                lane_ms[lid] = (bool(ln.get("mute", False)), bool(ln.get("solo", False)))
+        any_solo = any(s for _m, s in lane_ms.values())
+
+        all_clips = [c for c in (src.payload.get("clips") or ()) if isinstance(c, Mapping)]
+        active_clips: list[Mapping[str, Any]] = []
+        for scl in all_clips:
+            clid = str(scl.get("lane_id") or "")
+            if clid in lane_ms:
+                l_mut, l_sol = lane_ms[clid]
+                if l_mut or (any_solo and not l_sol):
+                    continue
+            active_clips.append(scl)
+        scan_clips = active_clips if active_clips else all_clips
+        autos = [a for a in (src.payload.get("automations") or ()) if isinstance(a, Mapping)]
+
+        if scan_clips or autos:
+            max_lead = 0.0
+            max_core_end = 0.0
+            max_tail_end = 0.0
+            for scl in scan_clips:
+                s_lead, s_core, s_tail = compute_clip_timing_beats(graph, scl, bpm=bpm, visiting=next_seen)
+                s_sb = float(Decimal(str(scl.get("start_beat", "0")))) + float(
+                    Decimal(str(scl.get("offset_beats", "0") or "0"))
+                )
+                if s_lead - s_sb > max_lead:
+                    max_lead = s_lead - s_sb
+                c_end = s_sb + s_core
+                t_end = c_end + s_tail
+                if c_end > max_core_end:
+                    max_core_end = c_end
+                if t_end > max_tail_end:
+                    max_tail_end = t_end
+            for au in autos:
+                a_end = float(Decimal(str(au.get("start_beat", "0")))) + float(
+                    Decimal(str(au.get("duration_beats", "4")))
+                )
+                if a_end > max_core_end:
+                    max_core_end = a_end
+                if a_end > max_tail_end:
+                    max_tail_end = a_end
+            lead_b = max(0.0, max_lead)
+            core_b = max(0.25, max_core_end)
+            tail_b = max(0.0, max_tail_end - core_b)
+        else:
+            base_ts = str(src.payload.get("time_sig") or "4/4")
+            bpb = max(0.25, beats_per_bar(base_ts))
+            bars = float(Decimal(str(src.payload.get("length_bars", "4"))))
+            mcs = src.payload.get("meter_changes") or ()
+            lead_b, core_b, tail_b = 0.0, max(bpb, track_total_beats_from_grid(bars, base_ts, mcs)), 0.0
+        return _apply_clip_trim_beats(lead_b, core_b, tail_b, clip, b_per_sec)
+
+    return 0.0, 4.0, 0.0
 
 
 def extract_track_phrase_events(

@@ -10,6 +10,7 @@ from core.track_context import (
     ProjectedTrackStaff,
     TrackPhraseEvent,
     build_combined_staff_notes,
+    compute_clip_timing_beats,
     extract_track_phrase_events,
     find_phrase_contexts_in_track,
     project_track_staves,
@@ -999,37 +1000,8 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
             return []
 
     def _clip_timing_beats(self, clip: Mapping[str, Any]) -> tuple[float, float, float]:
-        """Return `(lead_in_beats, core_beats, tail_beats)` for a Track clip (`SPEC-027` + `SPEC-063` Draft Clips)."""
-        g = self.controller.graph
-        src_id = str(clip.get("source_node_id") or clip.get("realization_id") or "")
-        bpm = self._get_bpm()
-        b_per_sec = max(30.0, bpm) / 60.0
-        if src_id in g:
-            src = g.get(src_id)
-            if src.kind == "realization":
-                total_s = float(src.payload.get("duration_sec") or src.payload.get("core_duration_sec") or 0.0)
-                lead_s = float(src.payload.get("lead_in_sec") or 0.0)
-                tail_s = float(src.payload.get("tail_sec") or 0.0)
-                trim_s = float(clip.get("trim_start_sec") or 0.0)
-                raw_te = clip.get("trim_end_sec")
-                if total_s > 0.0:
-                    eff_end = float(raw_te) if raw_te is not None else total_s
-                    eff_total = max(0.05, eff_end - trim_s)
-                    eff_lead = max(0.0, min(eff_total - 0.05, lead_s - trim_s))
-                    eff_tail = 0.0 if raw_te is not None else max(0.0, min(tail_s, eff_total - eff_lead - 0.05))
-                    core_s = max(0.05, eff_total - eff_lead - eff_tail)
-                    return eff_lead * b_per_sec, core_s * b_per_sec, eff_tail * b_per_sec
-            elif src.kind == "phrase":
-                bpb_p = max(0.25, beats_per_bar(str(src.payload.get("time_sig") or "4/4")))
-                lead_p = max(0.0, float(Decimal(str(src.payload.get("lead_in_beats", "0")))))
-                tail_p = max(0.0, float(Decimal(str(src.payload.get("tail_out_beats", "0")))))
-                core_p = max(0.25, float(Decimal(str(src.payload.get("length_bars", "4")))) * bpb_p)
-                return lead_p, core_p, tail_p
-            elif src.kind == "track":
-                bpb = beats_per_bar(str(src.payload.get("time_sig") or "4/4"))
-                core_b = max(bpb, float(src.payload.get("length_bars", 4.0)) * bpb)
-                return 0.0, core_b, 0.0
-        return 0.0, 4.0, 0.0
+        """Return `(lead_in_beats, core_beats, tail_beats)` for a Track clip (`SPEC-027` + `SPEC-063` + `BUG-090`)."""
+        return compute_clip_timing_beats(self.controller.graph, clip, bpm=self._get_bpm())
 
     def _inject_live_draft_buffers(
         self,

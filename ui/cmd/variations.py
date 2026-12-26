@@ -404,13 +404,11 @@ class CmdVariationsMixin:
                 core_b = max(0.25, bars * bpb)
                 src_dur_s = core_b * spb
             elif src_id in g and g.get(src_id).kind == "track":
-                sub_tr = g.get(src_id)
-                sub_bpb = beats_per_bar(str(sub_tr.payload.get("time_sig") or "4/4"))
-                max_end = sub_bpb * 4.0
-                for scl in sub_tr.payload.get("clips") or ():
-                    max_end = max(max_end, float(Decimal(str(scl.get("start_beat", "0")))) + sub_bpb)
-                core_b = max(0.25, max_end)
-                src_dur_s = core_b * spb
+                from core.track_context import compute_clip_timing_beats
+
+                lead_b, core_b, tail_b = compute_clip_timing_beats(g, cl, bpm=bpm)
+                core_b = max(0.25, core_b)
+                src_dur_s = max(0.05, (lead_b + core_b + tail_b) * spb)
             else:
                 src_dur_s = 4.0 * spb
                 core_b = 4.0

@@ -183,3 +183,123 @@ def test_bug037_async_render_and_procedural_phrases_use_renamed_node_name(tmp_pa
     assert g.get(arp_down.id).name == "Sky Pad (Arp down)"
     assert g.get(rep.id).name == "Sky Pad (×2)"
     assert g.get(ph_node.id).label == "Pad (Sky Pad)"
+
+
+def test_bug090_nested_track_clip_uses_recursive_content_length_and_tail(tmp_path: Path) -> None:
+    """`BUG-090`: Nested Track clips must display actual recursive clip/automation content length & tail
+    rather than blindly reporting `length_bars * bpb`."""
+    from core.track_context import compute_clip_timing_beats
+    from ui.gesso_app import GessoStudioApp
+
+    with GessoStudioApp(tmp_path / "proj_bug090", enable_audio=False) as app:
+        g = app.controller.graph
+        sr = 48000
+        sha, _ = app.controller.blob_store.put_audio(np.zeros((int(3.6 * sr), 2), dtype=np.float32), sr)
+        ph = g.get("phrase_piano")
+        voice = g.get("voice_piano")
+        take = g.derive(
+            "render.realization",
+            inputs={"phrase": ph.id, "voice": voice.id},
+            kind="realization",
+            payload={
+                "audio_sha256": sha,
+                "sample_rate": sr,
+                "duration_sec": Decimal("3.6"),
+                "core_duration_sec": Decimal("2.0"),
+                "lead_in_sec": Decimal("0"),
+                "tail_sec": Decimal("1.6"),
+                "section_name": "Loop",
+            },
+            label="Piano Loop",
+        )
+
+        # 1) Sub-track with `length_bars=8` (32b) but 12 clips spanning beats `0..48` (+ `1.6s = 3.2b` tail @ 120 BPM)
+        sub_long = g.create_node(
+            "track",
+            {
+                "name": "Piano Track",
+                "length_bars": 8,
+                "lanes": [{"lane_id": "lane_piano", "label": "Piano", "default_channel": "piano"}],
+                "clips": [
+                    {
+                        "clip_id": f"c_{i}",
+                        "source_node_id": take.id,
+                        "realization_id": take.id,
+                        "lane_id": "lane_piano",
+                        "channel": "piano",
+                        "start_beat": Decimal(str(i * 4)),
+                        "gain_db": Decimal("0"),
+                    }
+                    for i in range(12)
+                ],
+                "automations": [],
+            },
+            name="Piano Track",
+        )
+        # 2) Sub-track with `length_bars=8` (32b) but only 2 clips (`0..8b` + `3.2b` tail) + 1 muted lane clip at beat 40
+        sub_short = g.create_node(
+            "track",
+            {
+                "name": "Short Chorus",
+                "length_bars": 8,
+                "lanes": [
+                    {"lane_id": "l_act", "label": "Active", "default_channel": "piano"},
+                    {"lane_id": "l_mut", "label": "Muted", "default_channel": "piano", "mute": True},
+                ],
+                "clips": [
+                    {"clip_id": "s0", "source_node_id": take.id, "realization_id": take.id, "lane_id": "l_act", "channel": "piano", "start_beat": Decimal("0"), "gain_db": Decimal("0")},
+                    {"clip_id": "s1", "source_node_id": take.id, "realization_id": take.id, "lane_id": "l_act", "channel": "piano", "start_beat": Decimal("4"), "gain_db": Decimal("0")},
+                    {"clip_id": "s_muted", "source_node_id": take.id, "realization_id": take.id, "lane_id": "l_mut", "channel": "piano", "start_beat": Decimal("40"), "gain_db": Decimal("0")},
+                ],
+                "automations": [],
+            },
+            name="Short Chorus",
+        )
+        # 3) Empty nested track falls back to `length_bars * bpb` (`6 * 3 = 18.0b` in `3/4`)
+        sub_empty = g.create_node(
+            "track",
+            {"name": "Empty Sub", "length_bars": 6, "time_sig": "3/4", "lanes": [{"lane_id": "l0", "label": "L0", "default_channel": "piano"}], "clips": [], "automations": []},
+            name="Empty Sub",
+        )
+        # 4) Deeply nested track (`sub_mid` holds `sub_short` at beat 8 -> ends at `16.0b` core + `3.2b` tail)
+        sub_mid = g.create_node(
+            "track",
+            {
+                "name": "Mid Track",
+                "length_bars": 4,
+                "lanes": [{"lane_id": "lm", "label": "M", "default_channel": "piano"}],
+                "clips": [{"clip_id": "cm0", "source_node_id": sub_short.id, "lane_id": "lm", "channel": "", "start_beat": Decimal("8"), "gain_db": Decimal("0")}],
+                "automations": [],
+            },
+            name="Mid Track",
+        )
+
+        tr = app._active_track()
+        assert tr is not None
+        assert app.run_command(f"track.add_clip {tr.id} {sub_long.id} lane=lane_piano beat=16").ok
+        assert app.run_command(f"track.add_clip {tr.id} {sub_short.id} lane=lane_piano beat=80").ok
+        assert app.run_command(f"track.add_clip {tr.id} {sub_empty.id} lane=lane_piano beat=96").ok
+        assert app.run_command(f"track.add_clip {tr.id} {sub_mid.id} lane=lane_piano beat=120").ok
+
+        clips = {c["source_node_id"]: c for c in g.get(tr.id).payload["clips"]}
+        l_long, c_long, t_long = app._clip_timing_beats(clips[sub_long.id])
+        assert abs(l_long) < 1e-4 and abs(c_long - 48.0) < 0.05 and abs(t_long - 3.2) < 0.05
+
+        l_sh, c_sh, t_sh = app._clip_timing_beats(clips[sub_short.id])
+        assert abs(l_sh) < 1e-4 and abs(c_sh - 8.0) < 0.05 and abs(t_sh - 3.2) < 0.05
+
+        l_em, c_em, t_em = app._clip_timing_beats(clips[sub_empty.id])
+        assert abs(l_em) < 1e-4 and abs(c_em - 18.0) < 0.05 and abs(t_em) < 1e-4
+
+        l_mid, c_mid, t_mid = app._clip_timing_beats(clips[sub_mid.id])
+        assert abs(l_mid) < 1e-4 and abs(c_mid - 16.0) < 0.05 and abs(t_mid - 3.2) < 0.05
+
+        # Cycle guard returns finite fallback without infinite recursion
+        assert compute_clip_timing_beats(g, {"source_node_id": sub_mid.id}, bpm=120.0, visiting=frozenset({sub_mid.id})) == (0.0, 4.0, 0.0)
+
+        # `track.split_clip` without explicit `beat=` splits 48b nested track at its true midpoint (`16 + 24 = 40b`)
+        long_cid = clips[sub_long.id]["clip_id"]
+        r_sp = app.run_command(f"track.split_clip {tr.id} {long_cid}")
+        assert r_sp.ok, r_sp.error
+        right_cl = next(c for c in g.get(tr.id).payload["clips"] if c["clip_id"] == r_sp.data["right_clip_id"])
+        assert abs(float(right_cl["start_beat"]) - 40.0) < 0.05
