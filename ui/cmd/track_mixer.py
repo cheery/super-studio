@@ -1,6 +1,8 @@
 """CommandBus handlers for track.*, curve.*, mixer.*, fx.*, wasm_fx.import, and export.master."""
 from __future__ import annotations
 
+import copy
+
 from .shared import *  # noqa: F401,F403
 
 
@@ -674,8 +676,52 @@ class CmdTrackMixerMixin:
             if tr_ts != "4/4":
                 pl_phr["time_sig"] = tr_ts
 
+            # Inherit custom `SPEC-041` `rhythm_grid` (e.g. 5/7/9-tuplets) from an overlapping sibling Track clip!
+            inherited_meta: dict[str, Any] = {}
+            new_span_b = bars_val * bpb
+            best_rg: tuple[int, dict[str, Any]] | None = None
+            for cl in tp.get("clips") or ():
+                cl_sb = float(Decimal(str(cl.get("start_beat", "0"))))
+                sid_c = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+                if not sid_c or sid_c not in g:
+                    continue
+                sn_c = g.get(sid_c)
+                sp_c = sn_c if sn_c.kind == "phrase" else None
+                if sp_c is None and sn_c.kind == "realization" and sn_c.is_derived and hasattr(sn_c.origin, "inputs"):
+                    p_in = (sn_c.origin.inputs or {}).get("phrase")
+                    p_cid = str(p_in[0] if isinstance(p_in, tuple) and p_in else (p_in or ""))
+                    if p_cid and p_cid in g and g.get(p_cid).kind == "phrase":
+                        sp_c = g.get(p_cid)
+                if sp_c is None:
+                    continue
+                rg = sp_c.metadata.get("rhythm_grid") if isinstance(sp_c.metadata, Mapping) else None
+                if not isinstance(rg, Mapping) or not (rg.get("spans") or ()):
+                    continue
+                cl_bars = float(Decimal(str(sp_c.payload.get("length_bars", "4"))))
+                cl_bpb = max(0.25, beats_per_bar(str(sp_c.payload.get("time_sig") or tr_ts)))
+                cl_eb = cl_sb + cl_bars * cl_bpb
+                if cl_sb >= beat_val + new_span_b - 1e-4 or cl_eb <= beat_val + 1e-4:
+                    continue
+                shift = cl_sb - beat_val
+                clipped_spans: list[dict[str, Any]] = []
+                for sp in rg.get("spans") or ():
+                    s0 = float(sp.get("start", 0.0)) + shift
+                    s1 = float(sp.get("end", 0.0)) + shift
+                    if s0 >= -1e-4 and s1 <= new_span_b + 1e-4 and s1 > s0 + 1e-4:
+                        sp_cp = copy.deepcopy(dict(sp))
+                        sp_cp["start"] = round(max(0.0, s0), 4)
+                        sp_cp["end"] = round(min(new_span_b, s1), 4)
+                        clipped_spans.append(sp_cp)
+                if clipped_spans:
+                    prio = 0 if abs(cl_sb - beat_val) < 1e-3 else 1
+                    cand_rg = {"version": int(rg.get("version", 1)), "default_div": int(rg.get("default_div", 4)), "spans": clipped_spans}
+                    if best_rg is None or prio < best_rg[0]:
+                        best_rg = (prio, cand_rg)
+            if best_rg is not None:
+                inherited_meta["rhythm_grid"] = best_rg[1]
+
             undo_before = len(g._undo_stack)
-            phr_node = g.create_node("phrase", pl_phr, name=phr_name, label=phr_name)
+            phr_node = g.create_node("phrase", pl_phr, name=phr_name, label=phr_name, metadata=inherited_meta or None)
             pid = phr_node.id
 
             use_draft = _as_bool(kw.get("draft"), False)

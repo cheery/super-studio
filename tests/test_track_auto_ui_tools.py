@@ -316,6 +316,27 @@ def test_track_new_phrase_at_cursor_inherits_meter_and_lane_voice(tmp_path: Path
         assert app.run_command("undo").ok
         assert vox_tid not in g
 
+        # Sibling `SPEC-041` `rhythm_grid` (e.g. 5/7/9/5 tuplets) is inherited automatically by `track.new_phrase`!
+        g.set_metadata(
+            p_new.id,
+            {
+                **dict(p_new.metadata),
+                "rhythm_grid": {
+                    "version": 1,
+                    "default_div": 4,
+                    "spans": [{"start": 0.0, "end": 4.0, "div": 5}, {"start": 4.0, "end": 8.0, "div": 7}],
+                },
+            },
+        )
+        inh_r = app.run_command(f"track.new_phrase {tr_after.id} lane=lane_piano beat=187 bars=2 open=false")
+        assert inh_r.ok, inh_r.error
+        p_inh = g.get(str(inh_r.data["phrase_id"]))
+        rg_inh = p_inh.metadata.get("rhythm_grid")
+        assert isinstance(rg_inh, dict) and [(s["start"], s["end"], s["div"]) for s in rg_inh["spans"]] == [
+            (0.0, 4.0, 5),
+            (4.0, 8.0, 7),
+        ]
+
 
 def test_bug088_automation_over_clip_split_band_hit_test_and_visual(tmp_path: Path) -> None:
     """`BUG-088`: Automation block sitting on top of a clip on the same lane must be 100% clickable in its
