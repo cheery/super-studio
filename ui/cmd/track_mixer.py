@@ -72,6 +72,15 @@ class CmdTrackMixerMixin:
             if "channel" in kw and str(kw["channel"]).strip():
                 new_ch = str(kw["channel"]).strip().lower().replace(" ", "_")
                 target["default_channel"] = new_ch
+            if "voice" in kw:
+                v_raw = str(kw.get("voice") or "").strip()
+                if v_raw:
+                    vid_r = self._resolve_node_ref(v_raw)
+                    if g.get(vid_r).kind != "voice":
+                        raise TypeError(f"Expected `voice` node, got `{g.get(vid_r).kind}` ({vid_r})")
+                    target["default_voice_id"] = vid_r
+                else:
+                    target.pop("default_voice_id", None)
             if "mute" in kw:
                 m_val = _as_bool(kw.get("mute"), False)
                 if m_val:
@@ -94,6 +103,15 @@ class CmdTrackMixerMixin:
             tp["lanes"] = lanes
             res = c.update_node(tid, {"payload": tp})
             canon_kw: dict[str, Any] = {"lane_id": lid, "label": target["label"], "channel": new_ch}
+            if "voice" in kw:
+                v_raw = str(kw.get("voice") or "").strip()
+                if v_raw:
+                    vid_r = self._resolve_node_ref(v_raw)
+                    if g.get(vid_r).kind != "voice":
+                        raise TypeError(f"Expected `voice` node, got `{g.get(vid_r).kind}` ({vid_r})")
+                    target["default_voice_id"] = vid_r
+                else:
+                    target.pop("default_voice_id", None)
             if "mute" in kw:
                 canon_kw["mute"] = bool(target.get("mute", False))
             if "solo" in kw:
@@ -598,10 +616,14 @@ class CmdTrackMixerMixin:
             bars_val = max(1.0, float(kw.get("bars", "4")))
             open_ed = _as_bool(kw.get("open"), True)
 
-            # Infer best matching Voice for this lane: explicit > existing clips on lane > channel/label match > first voice
+            # Infer best matching Voice for this lane: explicit > lane.default_voice_id > existing clips on lane > channel/label match > first voice
             vid = str(kw.get("voice") or "").strip()
             if vid and vid in g and g.get(vid).kind != "voice":
                 vid = ""
+            if not vid and lane_obj is not None:
+                lvid = str(lane_obj.get("default_voice_id") or "").strip()
+                if lvid and lvid in g and g.get(lvid).kind == "voice":
+                    vid = lvid
             if not vid:
                 for cl in reversed(list(tp.get("clips") or [])):
                     if str(cl.get("lane_id") or "") != lid:

@@ -728,7 +728,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         else:
             for wid, lbl, acc, w in [
                 ("btn_new_track", "+ Track", 0x38BDF8, 66.0),
-                ("btn_tr_add_lane", "+ Lane", 0x64748B, 60.0),
+                ("btn_tr_add_inst", "+ Inst", 0x0EA5E9, 60.0),
             ]:
                 r = (bx, 87.0, w, 28.0)
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
@@ -1367,11 +1367,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
             ln_in_w = 132.0 if not compact else 108.0
             nb.text_input("tr_lane_label_in", "", value=str(sel_lane_obj.get("label", "")), rect=(lx_b, bar_y + 3.0, ln_in_w, 26.0))
             lx_b += ln_in_w + 8.0
-            sc.text(lx_b, bar_y + 9.0, "Ch", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
-            lx_b += 20.0
-            ch_in_w = 96.0 if not compact else 80.0
-            nb.text_input("tr_lane_ch_in", "", value=str(sel_lane_obj.get("default_channel", "")), rect=(lx_b, bar_y + 3.0, ch_in_w, 26.0))
-            lx_b += ch_in_w + 6.0
+            lx_b = self._render_lane_mixer_routing_controls(ctx, track, sel_lane_obj, lx_b, bar_y, compact=compact)
             for wid, lbl, acc, bw_b in [
                 ("btn_tr_lane_up", "↑", 0x334155, 26.0),
                 ("btn_tr_lane_down", "↓", 0x334155, 26.0),
@@ -1494,8 +1490,8 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 0x7C3AED if q_cnt_mx > 0 else 0xA855F7,
                 (vw - 294.0, 87.0, 84.0, 28.0),
             ),
-            ("btn_mix_bounce", "Bounce", 0x64748B, (vw - 204.0, 87.0, 74.0, 28.0)),
-            ("btn_export_master", "⬇ Export WAV", 0x16A34A, (vw - 124.0, 87.0, 112.0, 28.0)),
+            ("btn_mix_bounce", "↻ Bounce" if self._export_busy_btn == "btn_mix_bounce" else "Bounce", 0xF59E0B if self._export_busy_btn == "btn_mix_bounce" else 0x64748B, (vw - 204.0, 87.0, 74.0, 28.0)),
+            ("btn_export_master", "↻ Export..." if self._export_busy_btn == "btn_export_master" else "⬇ Export WAV", 0xF59E0B if self._export_busy_btn == "btn_export_master" else 0x16A34A, (vw - 124.0, 87.0, 112.0, 28.0)),
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 

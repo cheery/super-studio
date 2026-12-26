@@ -14,6 +14,7 @@ from .sampler_editor import GessoSamplerEditorMixin
 from .score_roll import GessoScoreRollMixin
 from .track_compose import GessoTrackComposeMixin
 from .track_mixer import GessoTrackMixerMixin
+from .track_recipes import GessoTrackRecipesMixin
 from .variations import GessoVariationsMixin
 from .zen_transport import GessoZenTransportMixin
 
@@ -33,6 +34,7 @@ __all__ = [
     "GessoScoreRollMixin",
     "GessoTrackComposeMixin",
     "GessoTrackMixerMixin",
+    "GessoTrackRecipesMixin",
     "GessoVariationsMixin",
     "GessoZenTransportMixin",
 ]

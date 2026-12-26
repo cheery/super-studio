@@ -1381,9 +1381,10 @@ class GessoAudioMixin:
                         self._sync_audio_for_melody()
                         self._warm_track_sig = None
                 if self.audio is not None:
+                    target_f = self._apply_track_start_loop(start_frame) if ok else 0
                     self.audio.set_transport_gates(mix_enabled=True, notes_enabled=(not ok))
-                    self.audio.seek(max(0, int(start_frame)) if ok else 0)
                     self.audio.advancing = True
+                    self.audio.seek(target_f)
                     self.audio.playing = True
                 self._play_loading = False
                 self.is_playing = True
@@ -1437,10 +1438,11 @@ class GessoAudioMixin:
                 tsig = self._active_track_live_sig()
                 # Fast-path (< 1 ms): track scene is already warm in Gestate C memory!
                 if tsig is not None and self._warm_track_sig == tsig:
+                    target_f = self._apply_track_start_loop(sf)
                     self._push_mixer_controls_to_live_audio()
                     self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
-                    self.audio.seek(sf)
                     self.audio.advancing = True
+                    self.audio.seek(target_f)
                     self.audio.playing = True
                     self._live_track_sig = tsig
                     self.is_playing = True
@@ -1516,9 +1518,10 @@ class GessoAudioMixin:
                     self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
                     return
                 self._sync_audio_for_melody()
+            target_f = self._apply_track_start_loop(sf) if (mode == "track" and self._live_track_sig is not None) else sf
             self.audio.set_transport_gates(mix_enabled=True, notes_enabled=(mode == "melody"))
             self.audio.advancing = True
-            self.audio.seek(sf)
+            self.audio.seek(target_f)
             self.audio.playing = True
         self.is_playing = True
         self._sync_shell_policy()
@@ -1619,30 +1622,17 @@ class GessoAudioMixin:
         return self.audio.poll_meters()
 
     def _render_pill_rect(self, vw: float) -> tuple[float, float, float, float]:
-        """Dedicated non-overlapping secondary-bar rect `(x, y, w, h)` for the animated `live_render` pill (`BUG-071`).
-
-        Sits cleanly in the `y = 53..84` bar below the Topbar so it NEVER overlaps `◫ Proj`, `⬇ Export`,
-        `¶ Notes`, `?`, `Undo`, or `Redo` (`y = 11..39`), while staying right-aligned (`x >= 890`).
-        """
+        """Dedicated non-overlapping secondary-bar rect `(x, y, w, h)` for the animated `live_render` pill (`BUG-071`)."""
         if self.zen_mode:
-            # Zen header bar (`y = 50..80`), cleanly left of `Tab · Exit Zen` (`vw - 122..vw - 18`)
-            right_lim = vw - 128.0
-            pill_w = min(220.0, max(160.0, right_lim - 890.0))
-            return (max(890.0, right_lim - pill_w), 53.0, pill_w, 24.0)
-        if self.view_mode == "canvas":
-            # Canvas toolbar (`y = 52..88`), right-aligned inside bar
-            right_lim = vw - 18.0
-            pill_w = min(220.0, max(160.0, right_lim - 890.0))
-            return (max(890.0, right_lim - pill_w), 56.0, pill_w, 28.0)
-        if self.view_mode == "lab":
-            # Lab toolbar (`y = 52..88`), cleanly left of `▶ Play Board` (`vw - 110..vw - 18`)
-            right_lim = vw - 116.0
-            pill_w = min(210.0, max(160.0, right_lim - 890.0))
-            return (max(890.0, right_lim - pill_w), 56.0, pill_w, 28.0)
-        # Default Editor Revolver bar (`y = 50..80`), cleanly left of `✦ Zen` (`vw - 82..vw - 18`)
-        right_lim = vw - 88.0
-        pill_w = min(220.0, max(160.0, right_lim - 890.0))
-        return (max(890.0, right_lim - pill_w), 53.0, pill_w, 24.0)
+            right_lim, y0, h0, max_w = vw - 128.0, 53.0, 24.0, 220.0
+        elif self.view_mode == "canvas":
+            right_lim, y0, h0, max_w = vw - 18.0, 56.0, 28.0, 220.0
+        elif self.view_mode == "lab":
+            right_lim, y0, h0, max_w = vw - 116.0, 56.0, 28.0, 210.0
+        else:
+            right_lim, y0, h0, max_w = vw - 88.0, 53.0, 24.0, 220.0
+        pill_w = min(max_w, max(160.0, right_lim - 890.0))
+        return (max(890.0, right_lim - pill_w), y0, pill_w, h0)
 
     def _build_render_overlay(self, now: float | None = None) -> Any:
         """Animated live progress bar & elapsed timer shown while an async render is running."""
@@ -1669,11 +1659,12 @@ class GessoAudioMixin:
             bar_x, pill_y + pill_h - bar_h - 2.5, bar_w, bar_h, corner_radius=2.0,
             fill=C.from_hex(0x38BDF8),
         )
-        desc = self._render_job_desc[:12]
+        raw_desc = str(self._render_job_desc or "")
+        tag_lbl, desc = (raw_desc.split(":", 1) if raw_desc.startswith(("BOUNCE:", "EXPORT:")) else ("RENDER", raw_desc))
         with self._q_lock:
             q_rem = len(self._queued_node_ids)
         q_suf = f" +{q_rem}q" if q_rem > 0 else ""
-        pill_txt = self._trunc(f"RENDER {elapsed:.1f}s · {desc}{q_suf}", max(80.0, pill_w - 14.0), 9.2, mono=True)
+        pill_txt = self._trunc(f"{tag_lbl} {elapsed:.1f}s · {desc[:12]}{q_suf}", max(80.0, pill_w - 14.0), 9.2, mono=True)
         ov.text(
             pill_x + 7.0, pill_y + (4.0 if pill_h <= 24.5 else 5.0),
             pill_txt,
@@ -1724,8 +1715,11 @@ class GessoAudioMixin:
             job = self._render_queue.get()
             if job is None:
                 return
-            if job.get("kind") == "recompute_node":
+            kind = job.get("kind")
+            if kind == "recompute_node":
                 self._execute_node_job(str(job["node_id"]))
+            elif kind == "export_job":
+                self._execute_export_job(job)
             else:
                 self._execute_render_job(job, push=True)
 

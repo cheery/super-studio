@@ -8,6 +8,7 @@ from .procedural_lab import CmdProceduralLabMixin
 from .sampler import CmdSamplerMixin
 from .step_elektron import CmdStepElektronMixin
 from .track_mixer import CmdTrackMixerMixin
+from .track_recipes import CmdTrackRecipesMixin
 from .tuning import CmdTuningMixin
 from .variations import CmdVariationsMixin
 
@@ -21,6 +22,7 @@ __all__ = [
     "CmdSamplerMixin",
     "CmdStepElektronMixin",
     "CmdTrackMixerMixin",
+    "CmdTrackRecipesMixin",
     "CmdTuningMixin",
     "CmdVariationsMixin",
 ]

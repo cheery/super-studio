@@ -131,6 +131,14 @@ class GessoExtraEditorsMixin:
                 accent=C.from_hex(0xD97706),
                 rect=(lx + lw - 142.0, ly + 7.0, 128.0, 24.0),
             )
+        if self._inst_modal_target_track() is not None:
+            tr_btn_x = (lx + lw - 224.0) if stale_v_takes else (lx + lw - 90.0)
+            nb.button(
+                "btn_voice_add_to_track",
+                "→ Track",
+                accent=C.from_hex(0x0EA5E9),
+                rect=(tr_btn_x, ly + 7.0, 76.0, 24.0),
+            )
 
         role = str(voice.payload.get("role", "instrument"))
         eng = str(voice.payload.get("engine_id", "stem_synth"))

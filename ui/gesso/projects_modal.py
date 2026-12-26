@@ -23,6 +23,10 @@ class GessoProjectsModalMixin:
         self._proj_modal_err: str = ""
         self._export_modal_status: str = ""
         self._export_modal_err: str = ""
+        self._export_busy_label: str = ""
+        self._export_busy_btn: str = ""
+        self._export_modal_status_rect: tuple[float, float, float, float] | None = None
+        self._force_async_export: bool = False
 
     def _refresh_projects_catalog(self) -> None:
         try:
@@ -358,6 +362,8 @@ class GessoProjectsModalMixin:
         col_r = col_l + col_w + 10.0
         row1_y = my + 92.0
         row2_y = row1_y + 74.0
+        busy_btn = self._export_busy_btn
+        busy_lbl = self._export_busy_label
 
         cards = [
             ("btn_exp_wav", "⬇  Master WAV (48 kHz)", "Lossless 48 kHz stereo master bounce", 0x16A34A, col_l, row1_y),
@@ -366,33 +372,53 @@ class GessoProjectsModalMixin:
             ("btn_exp_zip", "⊞  Portable .zip Bundle", "Self-contained DAG + audio + WASM", 0xD97706, col_r, row2_y),
         ]
         for bid, blbl, bdesc, bcol, bx, by in cards:
+            is_this_busy = bool(busy_lbl and busy_btn == bid)
             ov.rounded_rect(
                 bx, by, col_w, 64.0, corner_radius=7.0,
-                fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
+                fill=C.from_hex(0x1E1535 if is_this_busy else 0x0F172A),
+                border_width=1.2 if is_this_busy else 1.0,
+                border_color=C.from_hex(0xA855F7 if is_this_busy else 0x1E293B),
             )
-            nb.button(bid, blbl, accent=C.from_hex(bcol), rect=(bx + 8.0, by + 8.0, col_w - 16.0, 28.0), layer=10)
+            btn_txt = "↻ Processing..." if is_this_busy else blbl
+            btn_acc = 0xF59E0B if is_this_busy else (0x334155 if busy_lbl else bcol)
+            nb.button(bid, btn_txt, accent=C.from_hex(btn_acc), rect=(bx + 8.0, by + 8.0, col_w - 16.0, 28.0), layer=10)
             ov.text(bx + 10.0, by + 42.0, self._trunc(bdesc, col_w - 20.0, 9.2), font_size=9.2, color=C.from_hex(0x94A3B8))
 
         # Slim Score / Phrase Interchange row (MIDI / MusicXML / Sheet PDF) (`WRK-055`)
         not_y = row2_y + 72.0
         not_w = (mw - 48.0) / 3.0
-        nb.button("btn_exp_midi", "⬇ MIDI (.mid)", accent=C.from_hex(0x0F766E), rect=(mx + 16.0, not_y, not_w, 26.0), layer=10)
-        nb.button("btn_exp_musicxml", "⬇ MusicXML", accent=C.from_hex(0x1D4ED8), rect=(mx + 24.0 + not_w, not_y, not_w, 26.0), layer=10)
-        nb.button("btn_exp_pdf", "⬇ Sheet PDF", accent=C.from_hex(0x6D28D9), rect=(mx + 32.0 + not_w * 2.0, not_y, not_w, 26.0), layer=10)
+        for _nbid, _nlbl, _nacc, _nx in (
+            ("btn_exp_midi", "⬇ MIDI (.mid)", 0x0F766E, mx + 16.0),
+            ("btn_exp_musicxml", "⬇ MusicXML", 0x1D4ED8, mx + 24.0 + not_w),
+            ("btn_exp_pdf", "⬇ Sheet PDF", 0x6D28D9, mx + 32.0 + not_w * 2.0),
+        ):
+            _is_nb = bool(busy_lbl and busy_btn == _nbid)
+            nb.button(
+                _nbid,
+                "↻ Busy..." if _is_nb else _nlbl,
+                accent=C.from_hex(0xF59E0B if _is_nb else (0x334155 if busy_lbl else _nacc)),
+                rect=(_nx, not_y, not_w, 26.0),
+                layer=10,
+            )
 
-        # Status / result banner at bottom
+        # Status / result / live-processing banner at bottom (`BUG-086`)
         stat_y = not_y + 34.0
+        self._export_modal_status_rect = (mx + 16.0, stat_y, mw - 32.0, 44.0)
         ov.rounded_rect(
             mx + 16.0, stat_y, mw - 32.0, 44.0, corner_radius=6.0,
-            fill=C.from_hex(0x090F1E), border_width=1.0,
-            border_color=C.from_hex(0xEF4444 if self._export_modal_err else (0x22C55E if self._export_modal_status else 0x1E293B)),
+            fill=C.from_hex(0x1E1535 if busy_lbl else 0x090F1E),
+            border_width=1.2 if busy_lbl else 1.0,
+            border_color=C.from_hex(
+                0xA855F7 if busy_lbl else (0xEF4444 if self._export_modal_err else (0x22C55E if self._export_modal_status else 0x1E293B))
+            ),
         )
-        if self._export_modal_err:
-            ov.text(mx + 24.0, stat_y + 14.0, self._trunc(self._export_modal_err, mw - 48.0, 9.8, mono=True), font_size=9.8, mono=True, color=C.from_hex(0xF87171))
-        elif self._export_modal_status:
-            ov.text(mx + 24.0, stat_y + 14.0, self._trunc(self._export_modal_status, mw - 48.0, 9.8, mono=True), font_size=9.8, mono=True, color=C.from_hex(0x4ADE80))
-        else:
-            ov.text(mx + 24.0, stat_y + 14.0, "Click any format above to export into this project's exports/ folder.", font_size=9.8, mono=True, color=C.from_hex(0x64748B))
+        if not busy_lbl:
+            if self._export_modal_err:
+                ov.text(mx + 24.0, stat_y + 14.0, self._trunc(self._export_modal_err, mw - 48.0, 9.8, mono=True), font_size=9.8, mono=True, color=C.from_hex(0xF87171))
+            elif self._export_modal_status:
+                ov.text(mx + 24.0, stat_y + 14.0, self._trunc(self._export_modal_status, mw - 48.0, 9.8, mono=True), font_size=9.8, mono=True, color=C.from_hex(0x4ADE80))
+            else:
+                ov.text(mx + 24.0, stat_y + 14.0, "Click any format above to export into this project's exports/ folder.", font_size=9.8, mono=True, color=C.from_hex(0x64748B))
 
         nb.button(
             "btn_export_done",
@@ -402,6 +428,133 @@ class GessoProjectsModalMixin:
             layer=10,
         )
         ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
+        if busy_lbl:
+            ctx.patch_overlay("live_export_modal", self._build_export_modal_progress_overlay().commands, z_layer=11)
+        else:
+            ctx.patch_overlay("live_export_modal", [], z_layer=11)
+
+    def _build_export_modal_progress_overlay(self, now: float | None = None) -> Any:
+        """Animated processing bar drawn inside the open Export Modal (`BUG-086`, `z_layer=11`)."""
+        ov = self.gesso.ScreenCanvas()
+        if not (self.show_export_modal and self._export_busy_label and self._export_modal_status_rect):
+            return ov
+        C = self.gesso.Color
+        sx, sy, sw, sh = self._export_modal_status_rect
+        t = time.monotonic() if now is None else float(now)
+        elapsed = max(0.0, t - self._render_started_at)
+        phase = (elapsed * 0.6) % 1.0
+        msg = self._trunc(f"Processing {self._export_busy_label}... {elapsed:.1f}s", sw - 20.0, 10.0, mono=True)
+        ov.text(sx + 10.0, sy + 9.0, msg, font_size=10.0, mono=True, bold=True, color=C.from_hex(0xE9D5FF))
+        track_x = sx + 10.0
+        track_w = max(80.0, sw - 20.0)
+        track_y = sy + sh - 12.0
+        ov.rounded_rect(track_x, track_y, track_w, 5.0, corner_radius=2.5, fill=C.from_hex(0x0F172A))
+        bar_w = max(56.0, track_w * 0.30)
+        bar_x = track_x + (track_w - bar_w) * (0.5 - 0.5 * math.cos(phase * 2.0 * math.pi))
+        ov.rounded_rect(bar_x, track_y, bar_w, 5.0, corner_radius=2.5, fill=C.from_hex(0x38BDF8))
+        return ov
+
+    def _run_bounce_or_export_job(
+        self,
+        cmd: str,
+        *,
+        label: str,
+        btn_id: str,
+        ctx: Any,
+        is_modal: bool = False,
+        tag: str = "EXPORT",
+    ) -> None:
+        """Run Bounce/Export off the UI thread with live processing feedback in desktop mode (`BUG-086`)."""
+        if self.render_busy:
+            msg = f"Already processing ({self._render_job_desc or 'render'}) — wait for it to finish."
+            if is_modal:
+                self._export_modal_err = msg
+            if ctx is not None:
+                ctx.toast(msg)
+            return
+        use_async = bool(self._force_async_export or self._meter_thread is not None)
+        if not use_async:
+            if is_modal:
+                self._export_modal_err = ""
+            res = self.run_command(cmd, ctx=ctx)
+            if res.ok:
+                self._last_export_summary = res.summary
+                if is_modal:
+                    self._export_modal_status = res.summary
+            elif is_modal:
+                self._export_modal_err = res.error or res.summary
+            return
+
+        with self._q_lock:
+            self._render_busy_override = True
+            self._q_idle_ev.clear()
+        self._export_busy_label = label
+        self._export_busy_btn = btn_id
+        self._render_started_at = time.monotonic()
+        self._render_job_desc = f"{tag}:{label}"
+        self.render_status = f"Processing {label}..."
+        self.status_message = f"Processing {label}..."
+        if is_modal:
+            self._export_modal_err = ""
+            self._export_modal_status = f"Processing {label}..."
+        self._sync_shell_policy()
+        if ctx is not None:
+            ctx.patch_overlay("live_render", self._build_render_overlay().commands, z_layer=5)
+            if is_modal and self.show_export_modal:
+                ctx.patch_overlay("live_export_modal", self._build_export_modal_progress_overlay().commands, z_layer=11)
+        self._render_queue.put({
+            "kind": "export_job",
+            "cmd": cmd,
+            "label": label,
+            "is_modal": is_modal,
+        })
+
+    def _execute_export_job(self, job: dict[str, Any]) -> None:
+        """Execute a queued Bounce/Export command on the background worker and push UI updates (`BUG-086`)."""
+        cmd = str(job.get("cmd") or "")
+        label = str(job.get("label") or "Export")
+        is_modal = bool(job.get("is_modal", False))
+        try:
+            self.notebook.push_overlay("live_render", self._build_render_overlay().commands, z_layer=5)
+            if self.show_export_modal:
+                self.notebook.push_overlay("live_export_modal", self._build_export_modal_progress_overlay().commands, z_layer=11)
+            res = self.run_command(cmd, ctx=None, toast=False, from_worker=True)
+            if res.ok:
+                self._last_export_summary = res.summary
+                if is_modal:
+                    self._export_modal_status = res.summary
+                    self._export_modal_err = ""
+                self.render_status = "Ready"
+                self.notebook.push_toast(res.summary)
+            else:
+                err = res.error or res.summary or f"{label} failed"
+                if is_modal:
+                    self._export_modal_err = err
+                    self._export_modal_status = ""
+                self.render_status = f"Error: {str(err)[:48]}"
+                self.notebook.push_toast(f"Error: {err}")
+        except Exception as exc:
+            err = f"{label} failed: {exc}"
+            if is_modal:
+                self._export_modal_err = err
+                self._export_modal_status = ""
+            self.render_status = f"Error: {str(exc)[:48]}"
+            self.notebook.push_toast(err)
+        finally:
+            self._export_busy_label = ""
+            self._export_busy_btn = ""
+            with self._q_lock:
+                self._render_busy_override = False
+                still_busy = self._rendering_node_id is not None or bool(self._queued_node_ids)
+                if not still_busy:
+                    self._q_idle_ev.set()
+            self._sync_shell_policy()
+            self.notebook.push_overlay("live_export_modal", [], z_layer=11)
+            if not still_busy:
+                self.notebook.push_overlay("live_render", [], z_layer=5)
+            else:
+                self.notebook.push_overlay("live_render", self._build_render_overlay().commands, z_layer=5)
+            self._push_notebook_update()
 
     def _wire_projects_modal_handlers(self, nb: Any) -> None:
         @nb.on_click("btn_open_projects")
@@ -538,42 +691,37 @@ class GessoProjectsModalMixin:
             if self.show_export_modal:
                 self._export_modal_err = ""
 
-        def _on_close_export(_ctx: Any) -> None:
+        def _on_close_export(ctx: Any) -> None:
             self.show_export_modal = False
+            ctx.patch_overlay("live_export_modal", [], z_layer=11)
 
         nb.on_click("btn_close_export")(_on_close_export)
         nb.on_click("btn_export_done")(_on_close_export)
 
-        def _make_export_handler(exp_mode: str) -> Any:
+        def _make_export_handler(exp_mode: str, exp_label: str, exp_btn_id: str) -> Any:
             def _h(ctx: Any) -> None:
                 tr = self._active_track()
                 bd = self._active_mix_board()
-                self._export_modal_err = ""
-                res = self.run_command(
-                    format_command(
-                        "project.export",
-                        mode=exp_mode,
-                        track=tr.id if tr else None,
-                        mixer=bd.id if bd else None,
-                    ),
-                    ctx=ctx,
+                cmd = format_command(
+                    "project.export",
+                    mode=exp_mode,
+                    track=tr.id if tr else None,
+                    mixer=bd.id if bd else None,
                 )
-                if res.ok:
-                    self._export_modal_status = res.summary
-                    self._last_export_summary = res.summary
-                else:
-                    self._export_modal_err = res.error or res.summary
+                self._run_bounce_or_export_job(
+                    cmd, label=exp_label, btn_id=exp_btn_id, ctx=ctx, is_modal=True, tag="EXPORT"
+                )
             return _h
 
-        for _bid, _mode in (
-            ("btn_exp_wav", "wav"),
-            ("btn_exp_mp3", "mp3"),
-            ("btn_exp_stems", "stems"),
-            ("btn_exp_zip", "zip"),
+        for _bid, _mode, _elbl in (
+            ("btn_exp_wav", "wav", "Master WAV"),
+            ("btn_exp_mp3", "mp3", "MP3 320k"),
+            ("btn_exp_stems", "stems", "Stems WAV"),
+            ("btn_exp_zip", "zip", "Bundle .zip"),
         ):
-            nb.on_click(_bid)(_make_export_handler(_mode))
+            nb.on_click(_bid)(_make_export_handler(_mode, _elbl, _bid))
 
-        def _make_notation_export_handler(verb: str) -> Any:
+        def _make_notation_export_handler(verb: str, exp_label: str, exp_btn_id: str) -> Any:
             def _h(ctx: Any) -> None:
                 focal = self._focal_node()
                 tr_active = self._active_track()
@@ -586,18 +734,15 @@ class GessoProjectsModalMixin:
                 if target is None:
                     self._export_modal_err = "No Track or Phrase available to export."
                     return
-                self._export_modal_err = ""
-                res = self.run_command(format_command(verb, target.id), ctx=ctx)
-                if res.ok:
-                    self._export_modal_status = res.summary
-                    self._last_export_summary = res.summary
-                else:
-                    self._export_modal_err = res.error or res.summary
+                cmd = format_command(verb, target.id)
+                self._run_bounce_or_export_job(
+                    cmd, label=exp_label, btn_id=exp_btn_id, ctx=ctx, is_modal=True, tag="EXPORT"
+                )
             return _h
 
-        for _bid, _verb in (
-            ("btn_exp_midi", "export.midi"),
-            ("btn_exp_musicxml", "export.musicxml"),
-            ("btn_exp_pdf", "export.pdf"),
+        for _bid, _verb, _elbl in (
+            ("btn_exp_midi", "export.midi", "MIDI (.mid)"),
+            ("btn_exp_musicxml", "export.musicxml", "MusicXML"),
+            ("btn_exp_pdf", "export.pdf", "Sheet PDF"),
         ):
-            nb.on_click(_bid)(_make_notation_export_handler(_verb))
+            nb.on_click(_bid)(_make_notation_export_handler(_verb, _elbl, _bid))

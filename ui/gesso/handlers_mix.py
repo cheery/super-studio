@@ -678,18 +678,27 @@ class GessoMixHandlersMixin:
         def _on_mix_bounce(ctx: Any) -> None:
             bd = self._active_mix_board()
             if bd is not None:
-                self.run_command(format_command("mixer.bounce", bd.id), ctx=ctx)
+                self._run_bounce_or_export_job(
+                    format_command("mixer.bounce", bd.id),
+                    label="Bounce Mix",
+                    btn_id="btn_mix_bounce",
+                    ctx=ctx,
+                    is_modal=False,
+                    tag="BOUNCE",
+                )
 
         @nb.on_click("btn_export_master")
         def _on_export_master(ctx: Any) -> None:
             tr = self._active_track()
             bd = self._active_mix_board()
-            res = self.run_command(
+            self._run_bounce_or_export_job(
                 format_command("export.master", track=tr.id if tr else None, mixer=bd.id if bd else None),
+                label="Export WAV",
+                btn_id="btn_export_master",
                 ctx=ctx,
+                is_modal=False,
+                tag="EXPORT",
             )
-            if res.ok:
-                self._last_export_summary = res.summary
 
         @nb.on_click("btn_mon_mono")
         def _on_mon_mono(ctx: Any) -> None:

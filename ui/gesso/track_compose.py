@@ -16,6 +16,7 @@ from core.track_context import (
 )
 from .score_roll import SCORE_ROLL_MAX_PITCH, SCORE_ROLL_MIN_PITCH, SCORE_ROLL_VISIBLE_ROWS, SCORE_STAFF_PALETTE
 from .shared import *  # noqa: F401,F403
+from .track_recipes import GessoTrackRecipesMixin
 
 TR_ROLL_RAIL_W = 184.0
 TR_ROLL_KEY_W = 40.0
@@ -26,8 +27,9 @@ def _rgb(h: int) -> tuple[int, int, int]:
     return ((h >> 16) & 0xFF, (h >> 8) & 0xFF, h & 0xFF)
 
 
-class GessoTrackComposeMixin:
+class GessoTrackComposeMixin(GessoTrackRecipesMixin):
     def _init_track_compose_state(self) -> None:
+        self._init_track_recipes_state()
         self.track_view_mode: str = "timeline"  # "timeline" | "roll" | "sheet"
         self._tr_roll_staff_idx: int = 0
         self._tr_roll_top_pitch: int = DEFAULT_VIEW_TOP_PITCH
@@ -829,6 +831,7 @@ class GessoTrackComposeMixin:
     # --- Widget Handlers ---
 
     def _wire_track_compose_handlers(self, nb: Any) -> None:
+        self._wire_track_recipes_handlers(nb)
         @nb.on_change("tr_view_tabs")
         def _on_tr_view_tabs(ctx: Any) -> None:
             mode = str(ctx.value("tr_view_tabs") or "timeline").strip().lower()

@@ -697,6 +697,11 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
         def_ch = _require_str("track", f"lanes[{idx}].default_channel", ln.get("default_channel", ""), allow_empty=True).strip()
         lane_defaults[lid] = def_ch
         lane_entry: dict[str, Any] = {"lane_id": lid, "label": lbl, "default_channel": def_ch}
+        raw_dvid = ln.get("default_voice_id")
+        if raw_dvid is not None and str(raw_dvid).strip():
+            lane_entry["default_voice_id"] = _require_str(
+                "track", f"lanes[{idx}].default_voice_id", raw_dvid, allow_empty=False
+            ).strip()
         if bool(ln.get("mute", False)):
             lane_entry["mute"] = True
         if bool(ln.get("solo", False)):
@@ -962,6 +967,9 @@ def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ..
                 _add(st.get("phrase_id"))
                 _add(st.get("voice_id"))
     elif kind == "track":
+        for ln in payload.get("lanes") or ():
+            if isinstance(ln, dict):
+                _add(ln.get("default_voice_id"))
         for clip in payload.get("clips") or ():
             if isinstance(clip, dict):
                 _add(clip.get("source_node_id") or clip.get("realization_id"))
@@ -1032,6 +1040,9 @@ def rewrite_structural_refs(
                 _rw_field(st, "phrase_id")
                 _rw_field(st, "voice_id")
     elif kind == "track":
+        for ln in out.get("lanes") or ():
+            if isinstance(ln, dict):
+                _rw_field(ln, "default_voice_id")
         for clip in out.get("clips") or ():
             if isinstance(clip, dict):
                 _rw_field(clip, "source_node_id")

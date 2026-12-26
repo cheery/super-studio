@@ -672,6 +672,16 @@ class GessoZenTransportMixin:
         )
         return ov
 
+    def _apply_track_start_loop(self, start_frame: int) -> int:
+        """Apply active Track loop bounds to native C audio and return the safe start frame (`BUG-087`)."""
+        loop_f0, loop_f1 = self._compute_track_loop_frames(self._tr_loop_max_frames)
+        if self.audio is not None:
+            self.audio.set_loop(loop_f0, loop_f1)
+        sf = max(0, int(start_frame))
+        if self._tr_loop_enabled and self._tr_loop_range is not None:
+            return sf if (sf > 0 and loop_f0 <= sf < loop_f1) else loop_f0
+        return min(max(0, loop_f1 - 1), sf) if sf > 0 else 0
+
     def _start_melody_playback_worker(self, req_seq: int) -> None:
         """Prepare WASM/Sampler/Preview-FX Phrase playback off the UI thread so Play shows `⏳ Loading` and never freezes (`BUG-082`)."""
         try:
@@ -774,6 +784,8 @@ class GessoZenTransportMixin:
             if self.render_busy and (tick % 3 == 0):
                 try:
                     self.notebook.push_overlay("live_render", self._build_render_overlay(), z_layer=5)
+                    if self.show_export_modal and self._export_busy_label:
+                        self.notebook.push_overlay("live_export_modal", self._build_export_modal_progress_overlay(), z_layer=11)
                 except Exception as exc:
                     print(f"[super-studio] Render overlay error: {exc}", file=sys.stderr, flush=True)
             if self._wasm_live_dirty_voice_id is not None:

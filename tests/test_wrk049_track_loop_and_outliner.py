@@ -106,6 +106,75 @@ def test_track_loop_selection_commands_drag_marker_and_audio(tmp_path: Path) -> 
         app.close()
 
 
+def test_bug087_track_loop_cold_warm_and_worker_play_never_jump_to_start(tmp_path: Path) -> None:
+    """`BUG-087`: Track loop must start at `loop_f0` and wrap cleanly across Cold, Warm Stop->Play, and Desktop Worker Play."""
+    app = GessoStudioApp(tmp_path / "proj_bug087", enable_audio=True, start_audio_device=False)
+    try:
+        r_p = app.run_command("phrase.create name=Melody bars=4", toast=False)
+        assert r_p.ok
+        pid = str(r_p.data["node"]["id"])
+        app.run_command(f"note.add {pid} pitch=60 beat=0 dur=4 vel=100", toast=False)
+        app.run_command(f"note.add {pid} pitch=67 beat=4 dur=4 vel=100", toast=False)
+
+        r_v = app.run_command("voice.create name=LeadGuide role=instrument engine=guide_synth", toast=False)
+        assert r_v.ok
+        vid = str(r_v.data["node"]["id"])
+        r_tk = app.run_command(f"render.run {pid} {vid} seed=7", toast=False)
+        assert r_tk.ok
+        tk_id = str(r_tk.data["node"]["id"])
+
+        r_tr = app.run_command("track.create name=SongLoop87 bars=16", toast=False)
+        assert r_tr.ok
+        tid = str(r_tr.data["node"]["id"])
+        ln_id = app.controller.graph.get(tid).payload["lanes"][0]["lane_id"]
+        for beat_pos in (0, 16, 32):
+            assert app.run_command(f"track.add_clip {tid} {tk_id} lane={ln_id} beat={beat_pos}", toast=False).ok
+        assert app.run_command(f"view.focus {tid} open_editor=true", toast=False).ok
+
+        # Set loop to Bars 5–7 (beats 16..24 -> 4.0s..6.0s @ 120 BPM) BEFORE pressing Play!
+        assert app.run_command("view.loop 16 24", toast=False).ok
+        sr = app.audio.sample_rate
+        spb = 60.0 / float(app._get_bpm())
+        exp_f0 = int(round(16.0 * spb * sr))
+        exp_f1 = int(round(24.0 * spb * sr))
+
+        # 1) Cold Sync Play (`transport.play track`): must start at loop_f0 (NOT 0!) and wrap at loop_f1 -> loop_f0
+        assert app.run_command("transport.play track", toast=False).ok
+        m1 = app.step_playback_headless(frames=2048)
+        assert exp_f0 <= int(m1["position_frames"]) < exp_f1, f"Cold play jumped outside loop: {m1}"
+        # Advance past the 2-second loop end -> must wrap back into [exp_f0, exp_f1), NEVER to 0!
+        for _ in range(55):
+            m_step = app.step_playback_headless(frames=2048)
+            assert exp_f0 <= int(m_step["position_frames"]) < exp_f1 + 4096, f"Loop escaped bounds: {m_step}"
+
+        # 2) Stop -> change loop while STOPPED to [32..40] -> Warm Fast-Path Play!
+        #    Note: `stop_playback()` sets `advancing=False` + `seek(0)` -> `fill()` sets `h->held=0`!
+        app.stop_playback()
+        app.step_playback_headless(frames=2048)  # flush stop seek(0) so C `h->held == 0`!
+        assert app.run_command("view.loop 32 40", toast=False).ok
+        exp2_f0 = int(round(32.0 * spb * sr))
+        exp2_f1 = int(round(40.0 * spb * sr))
+        assert app._warm_track_sig == app._active_track_live_sig()
+        assert app.run_command("transport.play track", toast=False).ok
+        m2 = app.step_playback_headless(frames=2048)
+        assert exp2_f0 <= int(m2["position_frames"]) < exp2_f1, f"Warm Stop->Play jumped to start instead of loop: {m2}"
+
+        # 3) Desktop Cold Worker Play (`_start_track_playback_worker`) after Stop (`h->held == 0`):
+        app.stop_playback()
+        app.step_playback_headless(frames=2048)
+        app._warm_track_sig = None
+        app._play_req_seq += 1
+        app._start_track_playback_worker(app._play_req_seq, start_frame=0)
+        m3 = app.step_playback_headless(frames=2048)
+        assert exp2_f0 <= int(m3["position_frames"]) < exp2_f1, f"Worker cold play jumped to start: {m3}"
+        # Advance past loop end -> must stay wrapped inside [exp2_f0, exp2_f1)
+        for _ in range(55):
+            m_w = app.step_playback_headless(frames=2048)
+            assert exp2_f0 <= int(m_w["position_frames"]) < exp2_f1 + 4096
+    finally:
+        app.close()
+
+
 def test_outliner_search_newest_unplaced_and_collapsible_sections(tmp_path: Path) -> None:
     app = GessoStudioApp(tmp_path / "proj_outliner", enable_audio=False)
     try:

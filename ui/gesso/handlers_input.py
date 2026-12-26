@@ -40,6 +40,8 @@ class GessoInputHandlersMixin:
                 return
             if self.show_cartridge_browser and self._handle_cartridge_browser_pointer(rid, sx, sy, clicks, ctx):
                 return
+            if self.show_inst_modal and self._handle_inst_modal_pointer(rid, ctx):
+                return
             if rid == "export_backdrop":
                 self.show_export_modal = False
                 return
@@ -1384,6 +1386,8 @@ class GessoInputHandlersMixin:
             rid = str(ev.get("region_id") or "")
             dx = float(ev.get("dx", 0.0))
             dy = float(ev.get("dy", 0.0))
+            if rid == "inst_recipe_list" and self._handle_inst_modal_wheel(rid, dy):
+                return
             if rid == "cb_list_scroll":
                 self._cb_scroll_accum += dy
                 steps = 0
@@ -1698,6 +1702,8 @@ class GessoInputHandlersMixin:
                     self.show_voice_designer = False
                 elif self.show_projects_modal:
                     self.show_projects_modal = False
+                elif self.show_inst_modal:
+                    self.close_inst_modal()
                 elif self.show_export_modal:
                     self.show_export_modal = False
                 elif self.show_midi_modal:
@@ -1723,6 +1729,7 @@ class GessoInputHandlersMixin:
                     or self.show_compose
                     or self.show_voice_designer
                     or self.show_projects_modal
+                    or self.show_inst_modal
                     or self.show_export_modal
                     or self.show_midi_modal
                     or self.show_mic_modal

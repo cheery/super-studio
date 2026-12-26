@@ -1933,8 +1933,8 @@ class GessoStudioApp(
             self._render_compose_modal(ctx, vw, vh)
         elif self.show_projects_modal:
             self._render_projects_modal(ctx, vw, vh)
-        elif self.show_cartridge_browser:
-            self._render_cartridge_browser_modal(ctx, vw, vh)
+        elif self.show_cartridge_browser or self.show_inst_modal:
+            self._render_cartridge_or_inst_modal(ctx, vw, vh)
         elif self.show_export_modal:
             self._render_export_modal(ctx, vw, vh)
         elif self.show_midi_modal:

@@ -250,3 +250,90 @@ def test_pos04_headless_gesso_projects_and_export_modals_and_png_renders(tmp_pat
             assert exp_r[0] + exp_r[2] <= song_r[0]
             assert song_r[0] + song_r[2] <= help_r[0]
             Path("/tmp/wrk051_topbar_compact_1219.png").write_bytes(ui_compact.render_png())
+
+
+def test_bug086_bounce_and_export_show_live_processing_overlay_and_modal_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`BUG-086`: Mixer Bounce/Export WAV & Export Modal buttons run off-thread with live processing UI."""
+    import threading
+
+    proj_root = tmp_path / "projects"
+    proj_root.mkdir()
+    monkeypatch.setenv("SUPER_STUDIO_PROJECTS_DIR", str(proj_root))
+    monkeypatch.setenv("SUPER_STUDIO_RECENT_FILE", str(tmp_path / "recent.json"))
+
+    proj_dir = proj_root / "bug086_demo"
+    gesso = _import_gesso()
+    with _make_studio(proj_dir) as studio:
+        assert studio.run_command('project.set_title "Bug086 Processing Demo"').ok
+        _populate_two_channel_track(studio)
+        studio._force_async_export = True
+
+        # Gate command execution so we can deterministically inspect the active mid-processing UI & PNGs!
+        gate_entered = threading.Event()
+        gate_release = threading.Event()
+        orig_run_cmd = studio.run_command
+
+        def _gated_run_cmd(cmd: str, *args: object, **kwargs: object):
+            if kwargs.get("from_worker") and cmd.startswith(("project.export", "mixer.bounce", "export.master")):
+                gate_entered.set()
+                gate_release.wait(timeout=5.0)
+            return orig_run_cmd(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(studio, "run_command", _gated_run_cmd)
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            ui.apply(studio.notebook.build_update_messages())
+
+            # 1) Export Modal -> click Master WAV -> immediately enters async processing state!
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "btn_open_export", "kind": "button"}))
+            assert studio.show_export_modal is True
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "btn_exp_wav", "kind": "button"}))
+            assert gate_entered.wait(timeout=3.0)
+            assert studio.render_busy is True
+            assert studio._export_busy_label == "Master WAV"
+            assert studio._export_busy_btn == "btn_exp_wav"
+            msgs_busy = studio.notebook.build_update_messages()
+            ui.apply(msgs_busy)
+            wmap_busy = {w["id"]: w for w in msgs_busy[-1]["doc"]["widgets"]}
+            assert "Processing" in wmap_busy["btn_exp_wav"]["label"]
+            ov_modal = studio._build_export_modal_progress_overlay()
+            assert len(ov_modal.commands) >= 3
+            ov_pill = studio._build_render_overlay()
+            assert any("EXPORT" in str(c.get("text", "")) for c in ov_pill.commands)
+            Path("/tmp/bug086_export_modal_processing.png").write_bytes(ui.render_png())
+
+            # Release export -> finishes cleanly & clears busy state!
+            gate_release.set()
+            assert studio.wait_for_render_queue(timeout=10.0)
+            assert studio.render_busy is False
+            assert studio._export_busy_label == ""
+            assert "Exported" in studio._export_modal_status
+            assert studio._export_modal_err == ""
+
+            # 2) Close modal, switch to Mixer, click Bounce -> live BOUNCE pill + amber `↻ Bounce` button!
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "btn_export_done", "kind": "button"}))
+            assert studio.show_export_modal is False
+            assert studio.run_command("focus mix_master open_editor=true").ok
+            ui.apply(studio.notebook.build_update_messages())
+
+            gate_entered.clear()
+            gate_release.clear()
+            ui.apply(studio.notebook.handle_event({"type": "widget_event", "id": "btn_mix_bounce", "kind": "button"}))
+            assert gate_entered.wait(timeout=3.0)
+            assert studio.render_busy is True
+            assert studio._export_busy_btn == "btn_mix_bounce"
+            msgs_mx = studio.notebook.build_update_messages()
+            ui.apply(msgs_mx)
+            doc_mx = next(m["doc"] for m in reversed(msgs_mx) if "doc" in m)
+            wmap_mx = {w["id"]: w for w in doc_mx["widgets"]}
+            assert wmap_mx["btn_mix_bounce"]["label"] == "↻ Bounce"
+            ov_bounce = studio._build_render_overlay()
+            assert any("BOUNCE" in str(c.get("text", "")) for c in ov_bounce.commands)
+            Path("/tmp/bug086_mixer_bounce_processing.png").write_bytes(ui.render_png())
+
+            gate_release.set()
+            assert studio.wait_for_render_queue(timeout=10.0)
+            assert studio.render_busy is False
+            assert studio._export_busy_btn == ""
