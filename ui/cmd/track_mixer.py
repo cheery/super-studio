@@ -1242,6 +1242,184 @@ class CmdTrackMixerMixin:
             self._call_hook("on_node_deleted", cid)
             return f"Deleted mixer channel {cid}", res, True, format_command("mixer.delete_channel", cid)
 
+        if v == "mixer.create_variant":
+            if len(args) < 1:
+                raise ValueError("Usage: mixer.create_variant <board_id> [name=...] [mute=<ch_id_or_key,...>]")
+            src_bid = self._resolve_node_ref(args[0])
+            src_bd = g.get(src_bid)
+            if src_bd.kind != "mix_board":
+                raise TypeError(f"Expected `mix_board`, got `{src_bd.kind}` ({src_bid})")
+            existing_names = {str(b.name or b.payload.get("name") or "").strip().lower() for b in g.nodes(kind="mix_board")}
+            raw_name = str(kw.get("name") or "").strip()
+            if not raw_name:
+                base_n = str(src_bd.name or src_bd.payload.get("name") or "Mix").strip()
+                k_i = 2
+                raw_name = f"{base_n} (Variant {k_i})"
+                while raw_name.lower() in existing_names:
+                    k_i += 1
+                    raw_name = f"{base_n} (Variant {k_i})"
+            bp = src_bd.payload_copy()
+            bp["name"] = raw_name
+            ch_ids = [str(x) for x in (bp.get("channel_ids") or [])]
+            muted = [str(x) for x in (bp.get("muted_channel_ids") or [])]
+            raw_mute = str(kw.get("mute") or "").strip()
+            if raw_mute:
+                for tok in [t.strip() for t in raw_mute.split(",") if t.strip()]:
+                    found_cid: str | None = None
+                    if tok in ch_ids:
+                        found_cid = tok
+                    else:
+                        tok_low = tok.lower()
+                        for cid in ch_ids:
+                            if cid in g:
+                                cn = g.get(cid)
+                                ck = str(cn.payload.get("channel_key") or "").strip().lower()
+                                nm = str(cn.name or cn.payload.get("name") or "").strip().lower()
+                                if tok_low in (ck, nm, cid.lower()):
+                                    found_cid = cid
+                                    break
+                    if found_cid is None:
+                        raise LookupError(f"Channel `{tok}` not found on mix board `{src_bid}`")
+                    if found_cid not in muted:
+                        muted.append(found_cid)
+            if muted:
+                bp["muted_channel_ids"] = muted
+            else:
+                bp.pop("muted_channel_ids", None)
+            res = c.create_node({"kind": "mix_board", "name": raw_name, "label": raw_name, "payload": bp})
+            new_bid = str(res["node"]["id"])
+            self._call_hook("on_graph_changed")
+            canon = format_command("mixer.create_variant", src_bid, name=raw_name, mute=raw_mute or None)
+            return f"Created mix variant `{raw_name}` ({new_bid})", res, True, canon
+
+        if v == "mixer.board_mute":
+            if len(args) < 2:
+                raise ValueError("Usage: mixer.board_mute <board_id> <channel_id_or_key> [on|off|toggle]")
+            bid = self._resolve_node_ref(args[0])
+            bd = g.get(bid)
+            if bd.kind != "mix_board":
+                raise TypeError(f"Expected `mix_board`, got `{bd.kind}` ({bid})")
+            if not bd.is_editable:
+                raise ValueError(f"Mix board `{bid}` is derived/immutable — thaw it first")
+            ch_ids = [str(x) for x in (bd.payload.get("channel_ids") or [])]
+            tok = str(args[1]).strip()
+            cid: str | None = tok if tok in ch_ids else None
+            if cid is None:
+                tok_low = tok.lower()
+                for xid in ch_ids:
+                    if xid in g:
+                        cn = g.get(xid)
+                        ck = str(cn.payload.get("channel_key") or "").strip().lower()
+                        nm = str(cn.name or cn.payload.get("name") or "").strip().lower()
+                        if tok_low in (ck, nm, xid.lower()):
+                            cid = xid
+                            break
+            if cid is None:
+                raise LookupError(f"Channel `{tok}` not found on mix board `{bid}`")
+            act = str(args[2] if len(args) >= 3 else kw.get("state", "toggle")).strip().lower()
+            if act not in ("on", "off", "toggle", "true", "false"):
+                raise ValueError(f"Invalid mute state `{act}` (expected on|off|toggle)")
+            bp = bd.payload_copy()
+            muted = [str(x) for x in (bp.get("muted_channel_ids") or []) if str(x) in ch_ids]
+            was_muted = cid in muted
+            want_muted = (not was_muted) if act == "toggle" else (act in ("on", "true"))
+            if want_muted and cid not in muted:
+                muted.append(cid)
+            elif not want_muted and cid in muted:
+                muted.remove(cid)
+            if muted:
+                bp["muted_channel_ids"] = muted
+            else:
+                bp.pop("muted_channel_ids", None)
+            res = c.update_node(bid, {"payload": bp})
+            self._call_hook("on_mixer_live_update", cid, "mute", want_muted)
+            ch_n = g.get(cid) if cid in g else None
+            ch_lbl = (ch_n.name or ch_n.label or cid) if ch_n else cid
+            canon = format_command("mixer.board_mute", bid, cid, "on" if want_muted else "off")
+            return f"Board `{bd.name or bid}` mute {ch_lbl}: {'ON' if want_muted else 'OFF'}", res, True, canon
+
+        if v == "export.target_add":
+            from core.export_targets import (
+                BATCH_EXPORT_MODES,
+                EXPORT_TARGETS_TAG,
+                load_pinned_export_targets,
+                primary_mix_board_id,
+                primary_track_id,
+                resolve_default_export_stem,
+                slugify_export_name,
+            )
+
+            tid = self._resolve_node_ref(kw["track"]) if kw.get("track") else primary_track_id(g)
+            mid = self._resolve_node_ref(kw["mixer"]) if kw.get("mixer") else primary_mix_board_id(g)
+            if tid is not None and g.get(tid).kind != "track":
+                raise TypeError(f"Expected `track`, got `{g.get(tid).kind}` ({tid})")
+            if mid is not None and g.get(mid).kind != "mix_board":
+                raise TypeError(f"Expected `mix_board`, got `{g.get(mid).kind}` ({mid})")
+            mode_t = str(kw.get("mode") or "wav").strip().lower()
+            if mode_t not in BATCH_EXPORT_MODES:
+                raise ValueError(f"Unsupported target mode `{mode_t}` (expected one of: {', '.join(BATCH_EXPORT_MODES)})")
+            proj_slug = slugify_export_name(c.project_dir.name)
+            name_t = str(kw.get("name") or (args[0] if args else "")).strip()
+            if not name_t:
+                name_t = resolve_default_export_stem(g, proj_slug, track_id=tid, mixer_id=mid)
+            targets = load_pinned_export_targets(g)
+            tgt_id = slugify_export_name(name_t)
+            targets = [t for t in targets if t["target_id"] != tgt_id]
+            new_item = {"target_id": tgt_id, "name": name_t, "track_id": tid, "mixer_id": mid, "mode": mode_t}
+            targets.append(new_item)
+            c.command_set_project_text(
+                EXPORT_TARGETS_TAG,
+                json.dumps(targets, ensure_ascii=False, separators=(",", ":")),
+                role="notes",
+                default_name="Export Targets",
+                language="",
+            )
+            self._call_hook("on_graph_changed")
+            canon = format_command("export.target_add", name=name_t, track=tid, mixer=mid, mode=mode_t)
+            return f"Pinned export target `{name_t}` ({len(targets)} total)", {"target": new_item, "targets": targets}, True, canon
+
+        if v == "export.target_remove":
+            from core.export_targets import EXPORT_TARGETS_TAG, load_pinned_export_targets, slugify_export_name
+
+            if len(args) < 1 and not kw.get("name") and not kw.get("id"):
+                raise ValueError("Usage: export.target_remove <target_id_or_name>")
+            ref = str(kw.get("id") or kw.get("name") or args[0]).strip()
+            ref_slug = slugify_export_name(ref)
+            targets = load_pinned_export_targets(g)
+            kept = [t for t in targets if t["target_id"] != ref and t["target_id"] != ref_slug and t["name"].lower() != ref.lower()]
+            if len(kept) == len(targets):
+                raise LookupError(f"Export target `{ref}` not found")
+            c.command_set_project_text(
+                EXPORT_TARGETS_TAG,
+                json.dumps(kept, ensure_ascii=False, separators=(",", ":")),
+                role="notes",
+                default_name="Export Targets",
+                language="",
+            )
+            self._call_hook("on_graph_changed")
+            canon = format_command("export.target_remove", ref)
+            return f"Removed export target `{ref}` ({len(kept)} left)", {"targets": kept}, True, canon
+
+        if v == "export.target_list":
+            from core.export_targets import discover_project_export_variants, slugify_export_name
+
+            proj_slug = slugify_export_name(c.project_dir.name)
+            variants = discover_project_export_variants(g, proj_slug)
+            items = [
+                {
+                    "target_id": vr.target_id,
+                    "label": vr.label,
+                    "track_id": vr.track_id,
+                    "mixer_id": vr.mixer_id,
+                    "stem": vr.stem,
+                    "mode": vr.mode,
+                    "pinned": vr.pinned,
+                }
+                for vr in variants
+            ]
+            summary = f"{len(items)} export variant(s): " + ", ".join(vr.stem for vr in variants[:5])
+            return summary, {"variants": items}, False, "export.target_list"
+
         if v == "mixer.move_channel":
             if len(args) < 2:
                 raise ValueError("Usage: mixer.move_channel <board_id> <channel_id> [dir=left|right] [index=<int>]")
@@ -1767,7 +1945,19 @@ class CmdTrackMixerMixin:
             dur_sec = round(len(pcm) / float(sr), 3)
 
             raw_path = kw.get("path", "").strip()
-            out_path = Path(raw_path).expanduser() if raw_path else (c.project_dir / "exports" / f"{c.project_dir.name}_master.wav")
+            if raw_path:
+                out_path = Path(raw_path).expanduser()
+            else:
+                from core.export_targets import resolve_default_export_stem, slugify_export_name
+
+                out_stem = resolve_default_export_stem(
+                    g,
+                    slugify_export_name(c.project_dir.name),
+                    track_id=tid,
+                    mixer_id=mid,
+                    custom_name=str(kw.get("name") or "").strip() or None,
+                )
+                out_path = c.project_dir / "exports" / f"{out_stem}.wav"
             out_path.parent.mkdir(parents=True, exist_ok=True)
             write_audio_file(out_path, pcm, sr)
             data = {

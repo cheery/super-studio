@@ -689,11 +689,27 @@ class CommandBus(CmdTrackRecipesMixin, CmdTuningMixin, CmdStepElektronMixin, Cmd
             return f"Renamed project -> {res.get('title') or res.get('dir_name')}", res, False, canon
 
         if v == "project.export":
+            from engine.project_io import export_project_outputs
+
             mode = str(kw.get("mode") or (args[0] if args else "wav")).strip().lower()
             tid = self._resolve_node_ref(kw["track"]) if kw.get("track") else None
             mid = self._resolve_node_ref(kw["mixer"]) if kw.get("mixer") else None
             out_p = str(kw.get("path") or "").strip() or None
-            res = c.command_export_project(mode=mode, track_id=tid, mixer_id=mid, path=out_p)
+            custom_name = str(kw.get("name") or "").strip() or None
+            with c._lock:
+                res = export_project_outputs(
+                    c.project_dir,
+                    c.graph,
+                    c.runner,
+                    mode=mode,
+                    track_id=tid,
+                    mixer_id=mid,
+                    out_path=out_p,
+                    custom_name=custom_name,
+                )
+                if mode == "zip":
+                    c._save_gen += 1
+                    c._record_disk_signature()
             if mode == "zip":
                 self._call_hook("on_graph_changed")
                 summary = f"Exported portable .zip -> {Path(res['path']).name}"
@@ -703,7 +719,26 @@ class CommandBus(CmdTrackRecipesMixin, CmdTuningMixin, CmdStepElektronMixin, Cmd
                 summary = f"Exported {Path(res['path']).name} (320k MP3 · {res['duration_sec']:.1f}s · peak {res['peak_dbfs']:+.1f} dBFS)"
             else:
                 summary = f"Exported {Path(res['path']).name} ({res['duration_sec']:.1f}s · peak {res['peak_dbfs']:+.1f} dBFS · RMS {res['rms_db']:+.1f} dB)"
-            canon = format_command("project.export", mode=mode, track=tid, mixer=mid, path=out_p)
+            canon = format_command("project.export", mode=mode, track=tid, mixer=mid, name=custom_name, path=out_p)
+            return summary, res, False, canon
+
+        if v == "project.export_all":
+            from engine.project_io import export_project_all_variants
+
+            mode = str(kw.get("mode") or (args[0] if args else "wav")).strip().lower()
+            out_dir = str(kw.get("dir") or kw.get("path") or "").strip() or None
+            with c._lock:
+                res = export_project_all_variants(
+                    c.project_dir,
+                    c.graph,
+                    c.runner,
+                    mode=mode,
+                    out_dir=out_dir,
+                )
+            names = ", ".join(Path(f).name for f in res["files"][:4])
+            more = f" (+{len(res['files']) - 4})" if len(res["files"]) > 4 else ""
+            summary = f"Exported {res['count']} {mode.upper()} variant(s) -> {names}{more}"
+            canon = format_command("project.export_all", mode=mode, dir=out_dir)
             return summary, res, False, canon
 
         if v == "project.set_title":

@@ -27,6 +27,10 @@ class GessoProjectsModalMixin:
         self._export_busy_btn: str = ""
         self._export_modal_status_rect: tuple[float, float, float, float] | None = None
         self._force_async_export: bool = False
+        self._export_track_id: str = ""
+        self._export_mixer_id: str = ""
+        self._export_filename_buf: str = ""
+        self._export_filename_dirty: bool = False
 
     def _refresh_projects_catalog(self) -> None:
         try:
@@ -317,16 +321,43 @@ class GessoProjectsModalMixin:
             ov.text(mx + 14.0, status_y, self._trunc(cnt_s, mw - 28.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0x64748B))
         ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
 
+    def _sync_export_modal_selection(self, *, reset_name: bool = False) -> tuple[Node | None, Node | None, str]:
+        """Ensure Export Modal Track/Mixer/Filename selections stay valid against the live graph."""
+        from core.export_targets import resolve_default_export_stem, slugify_export_name
+
+        g = self.controller.graph
+        tracks = g.nodes(kind="track")
+        boards = self._mix_boards()
+        if not self._export_track_id or self._export_track_id not in g or g.get(self._export_track_id).kind != "track":
+            tr0 = self._active_track() or (tracks[0] if tracks else None)
+            self._export_track_id = tr0.id if tr0 is not None else ""
+        if not self._export_mixer_id or self._export_mixer_id not in g or g.get(self._export_mixer_id).kind != "mix_board":
+            bd0 = self._active_mix_board() or (boards[0] if boards else None)
+            self._export_mixer_id = bd0.id if bd0 is not None else ""
+        tr = g.get(self._export_track_id) if (self._export_track_id and self._export_track_id in g) else None
+        bd = g.get(self._export_mixer_id) if (self._export_mixer_id and self._export_mixer_id in g) else None
+        proj_slug = slugify_export_name(self._get_song_title() or self.controller.project_dir.name)
+        auto_stem = resolve_default_export_stem(
+            g, proj_slug, track_id=tr.id if tr else None, mixer_id=bd.id if bd else None
+        )
+        if reset_name or not self._export_filename_dirty or not self._export_filename_buf.strip():
+            self._export_filename_buf = auto_stem
+            self._export_filename_dirty = False
+        return tr, bd, auto_stem
+
     def _render_export_modal(self, ctx: Any, vw: float, vh: float) -> None:
+        from core.export_targets import discover_project_export_variants, load_pinned_export_targets, slugify_export_name
+
         nb = self.notebook
         sc = ctx.screen
         ov = self.gesso.ScreenCanvas()
         C = self.gesso.Color
+        g = self.controller.graph
 
-        mw = min(540.0, vw - 48.0)
-        mh = min(392.0, vh - 84.0)
+        mw = min(612.0, vw - 48.0)
+        mh = min(496.0, vh - 68.0)
         mx = max(24.0, (vw - mw) * 0.5)
-        my = max(50.0, (vh - mh) * 0.42)
+        my = max(36.0, (vh - mh) * 0.44)
 
         sc.hit_region("export_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
         ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(4, 8, 18, 165))
@@ -336,7 +367,7 @@ class GessoProjectsModalMixin:
         )
         ov.text(
             mx + 14.0, my + 10.0,
-            "⬇  Export Project",
+            "⬇  Export Project · Multi-Version",
             font_size=13.0, bold=True, color=C.from_hex(0x4ADE80),
         )
         nb.button(
@@ -348,26 +379,89 @@ class GessoProjectsModalMixin:
         )
         ov.rounded_rect(mx + 10.0, my + 36.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
 
-        tr = self._active_track()
-        bd = self._active_mix_board()
+        tr, bd, _auto_stem = self._sync_export_modal_selection()
         title = self._get_song_title() or self.controller.project_dir.name
-        info_1 = f"Project: {title}  ({self.controller.project_dir.name}/exports/)"
-        info_2 = f"Source:  Track={_display_name(tr) if tr else '—'} · Mixer={_display_name(bd) if bd else '—'} · {self._get_bpm():.0f} BPM"
-        ov.text(mx + 16.0, my + 46.0, self._trunc(info_1, mw - 32.0, 10.5, bold=True), font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC))
-        ov.text(mx + 16.0, my + 65.0, self._trunc(info_2, mw - 32.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+        proj_slug = slugify_export_name(title or self.controller.project_dir.name)
+        info_1 = f"Project: {title}  ({self.controller.project_dir.name}/exports/ · {self._get_bpm():.0f} BPM)"
+        ov.text(mx + 16.0, my + 44.0, self._trunc(info_1, mw - 32.0, 10.2, bold=True), font_size=10.2, bold=True, color=C.from_hex(0xF8FAFC))
 
-        # 2×2 clean export action cards
-        col_w = (mw - 42.0) * 0.5
-        col_l = mx + 16.0
-        col_r = col_l + col_w + 10.0
-        row1_y = my + 92.0
-        row2_y = row1_y + 74.0
+        # Row 1: Track + Mixer variant selectors (`SPEC-076`)
+        sel_y = my + 66.0
+        sel_w = (mw - 42.0) * 0.5
+        tr_opts = [(t.id, _display_name(t)[:26]) for t in g.nodes(kind="track")] or [("", "— No Track —")]
+        bd_opts = [(b.id, _display_name(b)[:26]) for b in self._mix_boards()] or [("", "— No Mixer —")]
+        nb.dropdown("exp_track_sel", "Track", tr_opts, value=(tr.id if tr else ""), rect=(mx + 16.0, sel_y, sel_w, 26.0), layer=10)
+        nb.dropdown("exp_mixer_sel", "Mixer", bd_opts, value=(bd.id if bd else ""), rect=(mx + 26.0 + sel_w, sel_y, sel_w, 26.0), layer=10)
+
+        # Row 2: Output filename stem + Pin Variant button
+        fn_y = sel_y + 32.0
+        ov.text(mx + 16.0, fn_y + 6.0, "File:", font_size=10.0, bold=True, color=C.from_hex(0x94A3B8))
+        pin_w = 96.0
+        in_x = mx + 52.0
+        in_w = mw - 52.0 - pin_w - 24.0
+        nb.text_input(
+            "exp_filename_in",
+            "",
+            value=self._export_filename_buf,
+            placeholder="export_filename",
+            rect=(in_x, fn_y, in_w, 26.0),
+            layer=10,
+        )
+        nb.button("btn_exp_pin_target", "+ Pin Variant", accent=C.from_hex(0x0F766E), rect=(in_x + in_w + 8.0, fn_y, pin_w, 26.0), layer=10)
+
+        # Row 3: Multi-version Variants & Batch Export bar (`SPEC-076`)
+        var_y = fn_y + 34.0
+        variants = discover_project_export_variants(g, proj_slug)
+        pinned = load_pinned_export_targets(g)
+        n_var = len(variants)
         busy_btn = self._export_busy_btn
         busy_lbl = self._export_busy_label
 
+        ov.rounded_rect(
+            mx + 16.0, var_y, mw - 32.0, 56.0, corner_radius=7.0,
+            fill=C.from_hex(0x0A1426), border_width=1.0, border_color=C.from_hex(0x1E3A5F),
+        )
+        v_mode_tag = "Pinned" if pinned else "Auto"
+        v_names = ", ".join(v.stem for v in variants[:4]) + (f" +{n_var - 4}" if n_var > 4 else "")
+        v_hdr = f"{n_var} Version(s) [{v_mode_tag}]: {v_names}"
+        ov.text(mx + 24.0, var_y + 6.0, self._trunc(v_hdr, mw - 48.0, 9.4, mono=True), font_size=9.4, mono=True, color=C.from_hex(0x7DD3FC))
+
+        clr_w = 88.0 if pinned else 0.0
+        gap_b = 8.0
+        batch_w = (mw - 48.0 - (clr_w + gap_b if pinned else 0.0) - gap_b) * 0.5
+        bx_all = mx + 24.0
+        by_all = var_y + 24.0
+        for b_id, b_txt, b_col, b_x in (
+            ("btn_exp_all_wav", f"⬇ Export All ({n_var} WAV)", 0x15803D, bx_all),
+            ("btn_exp_all_mp3", f"⬇ Export All ({n_var} MP3)", 0x0369A1, bx_all + batch_w + gap_b),
+        ):
+            is_b = bool(busy_lbl and busy_btn == b_id)
+            nb.button(
+                b_id,
+                "↻ Exporting All..." if is_b else b_txt,
+                accent=C.from_hex(0xF59E0B if is_b else (0x334155 if busy_lbl else b_col)),
+                rect=(b_x, by_all, batch_w, 25.0),
+                layer=10,
+            )
+        if pinned:
+            nb.button(
+                "btn_exp_clear_pins",
+                "× Clear Pins",
+                accent=C.from_hex(0x475569),
+                rect=(bx_all + 2.0 * batch_w + 2.0 * gap_b, by_all, clr_w, 25.0),
+                layer=10,
+            )
+
+        # 2×2 clean single-export action cards
+        col_w = (mw - 42.0) * 0.5
+        col_l = mx + 16.0
+        col_r = col_l + col_w + 10.0
+        row1_y = var_y + 64.0
+        row2_y = row1_y + 72.0
+
         cards = [
-            ("btn_exp_wav", "⬇  Master WAV (48 kHz)", "Lossless 48 kHz stereo master bounce", 0x16A34A, col_l, row1_y),
-            ("btn_exp_mp3", "⬇  MP3 320 kbps", "High-quality stereo MP3 via ffmpeg", 0x0284C7, col_r, row1_y),
+            ("btn_exp_wav", "⬇  Master WAV (48 kHz)", "Lossless 48 kHz stereo bounce of selected version", 0x16A34A, col_l, row1_y),
+            ("btn_exp_mp3", "⬇  MP3 320 kbps", "High-quality stereo MP3 of selected version", 0x0284C7, col_r, row1_y),
             ("btn_exp_stems", "⬇  Stems Folder (WAV)", "Sample-aligned per-channel FX stems", 0x7C3AED, col_l, row2_y),
             ("btn_exp_zip", "⊞  Portable .zip Bundle", "Self-contained DAG + audio + WASM", 0xD97706, col_r, row2_y),
         ]
@@ -382,10 +476,10 @@ class GessoProjectsModalMixin:
             btn_txt = "↻ Processing..." if is_this_busy else blbl
             btn_acc = 0xF59E0B if is_this_busy else (0x334155 if busy_lbl else bcol)
             nb.button(bid, btn_txt, accent=C.from_hex(btn_acc), rect=(bx + 8.0, by + 8.0, col_w - 16.0, 28.0), layer=10)
-            ov.text(bx + 10.0, by + 42.0, self._trunc(bdesc, col_w - 20.0, 9.2), font_size=9.2, color=C.from_hex(0x94A3B8))
+            ov.text(bx + 10.0, by + 42.0, self._trunc(bdesc, col_w - 20.0, 9.0), font_size=9.0, color=C.from_hex(0x94A3B8))
 
         # Slim Score / Phrase Interchange row (MIDI / MusicXML / Sheet PDF) (`WRK-055`)
-        not_y = row2_y + 72.0
+        not_y = row2_y + 70.0
         not_w = (mw - 48.0) / 3.0
         for _nbid, _nlbl, _nacc, _nx in (
             ("btn_exp_midi", "⬇ MIDI (.mid)", 0x0F766E, mx + 16.0),
@@ -418,7 +512,7 @@ class GessoProjectsModalMixin:
             elif self._export_modal_status:
                 ov.text(mx + 24.0, stat_y + 14.0, self._trunc(self._export_modal_status, mw - 48.0, 9.8, mono=True), font_size=9.8, mono=True, color=C.from_hex(0x4ADE80))
             else:
-                ov.text(mx + 24.0, stat_y + 14.0, "Click any format above to export into this project's exports/ folder.", font_size=9.8, mono=True, color=C.from_hex(0x64748B))
+                ov.text(mx + 24.0, stat_y + 14.0, self._trunc(f"Ready: exports/{self._export_filename_buf or 'master'}.wav  (or Export All)", mw - 48.0, 9.6, mono=True), font_size=9.6, mono=True, color=C.from_hex(0x64748B))
 
         nb.button(
             "btn_export_done",
@@ -690,6 +784,12 @@ class GessoProjectsModalMixin:
             self.show_export_modal = not self.show_export_modal
             if self.show_export_modal:
                 self._export_modal_err = ""
+                tr0 = self._active_track()
+                bd0 = self._active_mix_board()
+                self._export_track_id = tr0.id if tr0 is not None else ""
+                self._export_mixer_id = bd0.id if bd0 is not None else ""
+                self._export_filename_dirty = False
+                self._sync_export_modal_selection(reset_name=True)
 
         def _on_close_export(ctx: Any) -> None:
             self.show_export_modal = False
@@ -698,16 +798,76 @@ class GessoProjectsModalMixin:
         nb.on_click("btn_close_export")(_on_close_export)
         nb.on_click("btn_export_done")(_on_close_export)
 
+        @nb.on_change("exp_track_sel")
+        def _on_exp_track_sel(ctx: Any) -> None:
+            self._export_track_id = str(ctx.value("exp_track_sel") or "").strip()
+            self._export_filename_dirty = False
+            self._sync_export_modal_selection(reset_name=True)
+
+        @nb.on_change("exp_mixer_sel")
+        def _on_exp_mixer_sel(ctx: Any) -> None:
+            self._export_mixer_id = str(ctx.value("exp_mixer_sel") or "").strip()
+            self._export_filename_dirty = False
+            self._sync_export_modal_selection(reset_name=True)
+
+        @nb.on_change("exp_filename_in")
+        def _on_exp_filename_in(ctx: Any) -> None:
+            self._export_filename_buf = str(ctx.value("exp_filename_in") or "").strip()
+            self._export_filename_dirty = bool(self._export_filename_buf)
+
+        @nb.on_click("btn_exp_pin_target")
+        def _on_exp_pin_target(ctx: Any) -> None:
+            tr, bd, _auto = self._sync_export_modal_selection()
+            fname = self._export_filename_buf.strip() or None
+            cmd = format_command(
+                "export.target_add",
+                name=fname,
+                track=tr.id if tr else None,
+                mixer=bd.id if bd else None,
+                mode="wav",
+            )
+            res = self.run_command(cmd, ctx=ctx, toast=True)
+            if res.ok:
+                self._export_modal_status = res.summary
+                self._export_modal_err = ""
+            else:
+                self._export_modal_err = res.error or "Failed to pin export target"
+
+        @nb.on_click("btn_exp_clear_pins")
+        def _on_exp_clear_pins(ctx: Any) -> None:
+            from core.export_targets import EXPORT_TARGETS_TAG, load_pinned_export_targets
+
+            g_c = self.controller.graph
+            if load_pinned_export_targets(g_c):
+                self.controller.command_set_project_text(
+                    EXPORT_TARGETS_TAG,
+                    "[]",
+                    role="notes",
+                    default_name="Export Targets",
+                    language="",
+                )
+                self._export_modal_status = "Cleared pinned targets (using Auto-discovery)"
+                self._export_modal_err = ""
+
         def _make_export_handler(exp_mode: str, exp_label: str, exp_btn_id: str) -> Any:
             def _h(ctx: Any) -> None:
-                tr = self._active_track()
-                bd = self._active_mix_board()
+                tr, bd, _auto = self._sync_export_modal_selection()
+                custom_nm = self._export_filename_buf.strip() if self._export_filename_dirty else None
                 cmd = format_command(
                     "project.export",
                     mode=exp_mode,
                     track=tr.id if tr else None,
                     mixer=bd.id if bd else None,
+                    name=custom_nm if exp_mode != "zip" else None,
                 )
+                self._run_bounce_or_export_job(
+                    cmd, label=exp_label, btn_id=exp_btn_id, ctx=ctx, is_modal=True, tag="EXPORT"
+                )
+            return _h
+
+        def _make_export_all_handler(exp_mode: str, exp_label: str, exp_btn_id: str) -> Any:
+            def _h(ctx: Any) -> None:
+                cmd = format_command("project.export_all", mode=exp_mode)
                 self._run_bounce_or_export_job(
                     cmd, label=exp_label, btn_id=exp_btn_id, ctx=ctx, is_modal=True, tag="EXPORT"
                 )
@@ -720,6 +880,9 @@ class GessoProjectsModalMixin:
             ("btn_exp_zip", "zip", "Bundle .zip"),
         ):
             nb.on_click(_bid)(_make_export_handler(_mode, _elbl, _bid))
+
+        nb.on_click("btn_exp_all_wav")(_make_export_all_handler("wav", "All WAV Variants", "btn_exp_all_wav"))
+        nb.on_click("btn_exp_all_mp3")(_make_export_all_handler("mp3", "All MP3 Variants", "btn_exp_all_mp3"))
 
         def _make_notation_export_handler(verb: str, exp_label: str, exp_btn_id: str) -> Any:
             def _h(ctx: Any) -> None:

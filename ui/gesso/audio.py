@@ -623,6 +623,7 @@ class GessoAudioMixin:
             return
         g = self.controller.graph
         self.audio.set_master_gain_db(self._channel_gain_db(board))
+        board_muted = {str(c).strip() for c in (board.payload.get("muted_channel_ids") or ()) if str(c).strip()}
         for cid in board.payload.get("channel_ids") or ():
             scid = str(cid)
             if scid not in g:
@@ -631,7 +632,7 @@ class GessoAudioMixin:
             ck = str(cn.payload.get("channel_key") or cn.id)
             self.audio.set_channel_gain_db(ck, self._channel_gain_db(cn))
             self.audio.set_channel_pan(ck, self._channel_pan(cn))
-            self.audio.set_channel_mute(ck, bool(cn.payload.get("mute", False)))
+            self.audio.set_channel_mute(ck, bool(cn.payload.get("mute", False)) or (scid in board_muted))
             self.audio.set_channel_solo(ck, bool(cn.payload.get("solo", False)))
 
     def _patch_live_transport_overlay(self, *, from_worker: bool = False) -> None:
@@ -1190,11 +1191,12 @@ class GessoAudioMixin:
                     proc_bufs[j_ck] = j_out
                     max_end_frame = max(max_end_frame, len(j_out))
 
+        board_muted = {str(c).strip() for c in (board.payload.get("muted_channel_ids") or ()) if str(c).strip()} if board is not None else set()
         # Plan channel Sends (check `send_key` in `_live_fx_cache` BEFORE allocating `post_sig`/`raw_send`!)
         send_plans: dict[str, list[tuple[str, bool, float, float, float, tuple[Any, ...]]]] = {}
         for ck in ch_bufs:
             cn = ch_nodes_by_key.get(ck)
-            if cn is None or bool(cn.payload.get("mute", False)):
+            if cn is None or bool(cn.payload.get("mute", False)) or (cn.id in board_muted):
                 continue
             sends = cn.payload.get("sends")
             if not isinstance(sends, list) or not sends:
@@ -1317,7 +1319,7 @@ class GessoAudioMixin:
                 "audio": buf,
                 "gain_db": base_db,
                 "pan": base_pan,
-                "muted": bool(cn.payload.get("mute", False)) if cn is not None else False,
+                "muted": (bool(cn.payload.get("mute", False)) or (cn.id in board_muted)) if cn is not None else False,
                 "solo": bool(cn.payload.get("solo", False)) if cn is not None else False,
             }
             if ag_arr is not None:

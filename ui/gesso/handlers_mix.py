@@ -634,6 +634,15 @@ class GessoMixHandlersMixin:
             if bid in self.controller.graph:
                 self.run_command(format_command("view.focus", bid, open_editor=True), ctx=ctx, toast=False)
 
+        @nb.on_click("btn_mix_add_variant")
+        def _on_mix_add_variant(ctx: Any) -> None:
+            bd = self._active_mix_board()
+            if bd is not None:
+                res = self.run_command(format_command("mixer.create_variant", bd.id), ctx=ctx)
+                if res.ok and res.data.get("node"):
+                    new_bid = str(res.data["node"]["id"])
+                    self.run_command(format_command("view.focus", new_bid, open_editor=True), ctx=ctx, toast=False)
+
         @nb.on_click("btn_mix_add_ch")
         def _on_mix_add_ch(ctx: Any) -> None:
             bd = self._active_mix_board()
@@ -713,12 +722,25 @@ class GessoMixHandlersMixin:
                 def _h(ctx: Any) -> None:
                     if 0 <= slot_idx < len(self._mixer_channel_slots):
                         cid = self._mixer_channel_slots[slot_idx]
-                        self.run_command(format_command("mixer.toggle_mute", cid), ctx=ctx, toast=False)
-                        cn = self.controller.graph.get(cid) if cid in self.controller.graph else None
+                        g_m = self.controller.graph
+                        bd_m = self._active_mix_board()
+                        from core.export_targets import board_muted_channel_ids, is_channel_shared_across_boards
+
+                        if bd_m is not None and bd_m.is_editable and (
+                            is_channel_shared_across_boards(g_m, cid) or cid in board_muted_channel_ids(bd_m)
+                        ):
+                            self.run_command(format_command("mixer.board_mute", bd_m.id, cid, "toggle"), ctx=ctx, toast=False)
+                        else:
+                            self.run_command(format_command("mixer.toggle_mute", cid), ctx=ctx, toast=False)
+                        cn = g_m.get(cid) if cid in g_m else None
+                        is_now_muted = (
+                            cn is not None
+                            and (bool(cn.payload.get("mute", False)) or (bd_m is not None and cid in board_muted_channel_ids(bd_m)))
+                        )
                         if (
                             cn is not None
                             and str(cn.payload.get("channel_key") or "").strip().lower() == "preview"
-                            and bool(cn.payload.get("mute", False))
+                            and is_now_muted
                             and self.audio is not None
                         ):
                             self.audio.audition_sample_off(-1)

@@ -23,6 +23,12 @@ from typing import Any, Mapping
 import numpy as np
 
 from core import ProvenanceGraph
+from core.export_targets import (
+    BATCH_EXPORT_MODES,
+    board_muted_channel_ids,
+    discover_project_export_variants,
+    resolve_default_export_stem,
+)
 from .audio_io import write_audio_file
 from .bundle import bundle_project
 from .mixer_dsp import apply_gain_and_pan, evaluate_automation_samples
@@ -427,6 +433,7 @@ def _render_track_stems(
     if mid and mid in graph:
         board = graph.get(mid)
         ch_ids = list(board.payload.get("channel_ids") or ())
+        board_muted = board_muted_channel_ids(board)
         ch_nodes = [graph.get(cid) for cid in ch_ids if cid in graph and graph.get(cid).kind == "mix_channel"]
         any_solo = any(bool(cn.payload.get("solo", False)) for cn in ch_nodes)
 
@@ -438,7 +445,7 @@ def _render_track_stems(
             if ck not in routed_buffers and not has_direct:
                 return_channels.append(cn)
                 continue
-            if bool(cn.payload.get("mute", False)) or (any_solo and not bool(cn.payload.get("solo", False))):
+            if bool(cn.payload.get("mute", False)) or (cn.id in board_muted) or (any_solo and not bool(cn.payload.get("solo", False))):
                 consumed_keys.add(ck)
                 continue
             buf, lead, _tail = runner._synthesize_mix_node(
@@ -459,7 +466,7 @@ def _render_track_stems(
         for rn in return_channels:
             if rn.id not in send_inbox:
                 continue
-            if bool(rn.payload.get("mute", False)) or (any_solo and not bool(rn.payload.get("solo", False))):
+            if bool(rn.payload.get("mute", False)) or (rn.id in board_muted) or (any_solo and not bool(rn.payload.get("solo", False))):
                 continue
             buf, lead, _tail = runner._synthesize_mix_node(
                 graph,
@@ -520,9 +527,10 @@ def export_project_outputs(
     track_id: str | None = None,
     mixer_id: str | None = None,
     out_path: str | Path | None = None,
+    custom_name: str | None = None,
     sample_rate: int = 48000,
 ) -> dict[str, Any]:
-    """Unified 4-mode exporter (`wav`, `mp3`, `stems`, `zip`) for Super Studio (`SPEC-044`)."""
+    """Unified 4-mode exporter (`wav`, `mp3`, `stems`, `zip`) with multi-version naming (`SPEC-044` + `SPEC-076`)."""
     norm_mode = str(mode or "wav").strip().lower()
     if norm_mode not in EXPORT_MODES:
         raise ValueError(f"Unsupported export mode `{mode}` (expected one of: {', '.join(EXPORT_MODES)})")
@@ -530,11 +538,18 @@ def export_project_outputs(
     pdir = Path(project_dir).expanduser().resolve()
     title_node = graph.get_tag_node("project.title")
     raw_stem = (title_node.as_text().strip() if (title_node is not None and title_node.kind == "text") else "") or pdir.name
-    stem = slugify_project_name(raw_stem) or pdir.name or "super_studio"
+    proj_stem = slugify_project_name(raw_stem) or pdir.name or "super_studio"
+    out_stem = resolve_default_export_stem(
+        graph,
+        proj_stem,
+        track_id=track_id,
+        mixer_id=mixer_id,
+        custom_name=custom_name,
+    )
     exports_dir = pdir / "exports"
 
     if norm_mode == "zip":
-        zp = Path(out_path).expanduser().resolve() if out_path else (exports_dir / f"{stem}_bundle.zip")
+        zp = Path(out_path).expanduser().resolve() if out_path else (exports_dir / f"{proj_stem}_bundle.zip")
         zp.parent.mkdir(parents=True, exist_ok=True)
         res = bundle_project(pdir, graph, export_zip=True, zip_path=zp)
         d = res.to_dict()
@@ -549,7 +564,8 @@ def export_project_outputs(
         }
 
     if norm_mode == "stems":
-        stems_dir = Path(out_path).expanduser().resolve() if out_path else (exports_dir / f"{stem}_stems")
+        stems_stem = out_stem[:-7] if out_stem.endswith("_master") else out_stem
+        stems_dir = Path(out_path).expanduser().resolve() if out_path else (exports_dir / f"{stems_stem}_stems")
         stems_dir.mkdir(parents=True, exist_ok=True)
         aligned = _render_track_stems(runner, graph, track_id=track_id, mixer_id=mixer_id, sample_rate=sample_rate)
         written: list[str] = []
@@ -577,7 +593,7 @@ def export_project_outputs(
     dur_sec, peak_dbfs, rms_db = _audio_metrics(pcm, sr)
 
     if norm_mode == "wav":
-        wp = Path(out_path).expanduser().resolve() if out_path else (exports_dir / f"{stem}_master.wav")
+        wp = Path(out_path).expanduser().resolve() if out_path else (exports_dir / f"{out_stem}.wav")
         wp.parent.mkdir(parents=True, exist_ok=True)
         write_audio_file(wp, pcm, sr)
         return {
@@ -594,7 +610,7 @@ def export_project_outputs(
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         raise RuntimeError("`ffmpeg` is required for MP3 export (not found on PATH); export WAV instead or install ffmpeg.")
-    mp = Path(out_path).expanduser().resolve() if out_path else (exports_dir / f"{stem}_master.mp3")
+    mp = Path(out_path).expanduser().resolve() if out_path else (exports_dir / f"{out_stem}.mp3")
     mp.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ss_mp3_") as td:
         tmp_wav = Path(td) / "master.wav"
@@ -616,4 +632,70 @@ def export_project_outputs(
         "rms_db": rms_db,
         "source_node_id": src_id,
         "sample_rate": sr,
+    }
+
+
+def export_project_all_variants(
+    project_dir: Path | str,
+    graph: ProvenanceGraph,
+    runner: StudioRunner,
+    *,
+    mode: str = "wav",
+    out_dir: str | Path | None = None,
+    sample_rate: int = 48000,
+) -> dict[str, Any]:
+    """Batch-export every pinned or auto-discovered project variant into `exports/` (`SPEC-076`)."""
+    norm_mode = str(mode or "wav").strip().lower()
+    if norm_mode not in BATCH_EXPORT_MODES:
+        raise ValueError(
+            f"Unsupported batch export mode `{mode}` (expected one of: {', '.join(BATCH_EXPORT_MODES)})"
+        )
+    pdir = Path(project_dir).expanduser().resolve()
+    title_node = graph.get_tag_node("project.title")
+    raw_stem = (title_node.as_text().strip() if (title_node is not None and title_node.kind == "text") else "") or pdir.name
+    proj_stem = slugify_project_name(raw_stem) or pdir.name or "super_studio"
+
+    variants = discover_project_export_variants(graph, proj_stem, default_mode=norm_mode)
+    if not variants:
+        raise ValueError("No exportable track or mixer variants found in this project")
+
+    target_dir = Path(out_dir).expanduser().resolve() if out_dir else (pdir / "exports")
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    items: list[dict[str, Any]] = []
+    files: list[str] = []
+    for var in variants:
+        eff_mode = norm_mode
+        if eff_mode == "stems":
+            stems_stem = var.stem[:-7] if var.stem.endswith("_master") else var.stem
+            dst = target_dir / f"{stems_stem}_stems"
+        else:
+            dst = target_dir / f"{var.stem}.{eff_mode}"
+        res = export_project_outputs(
+            pdir,
+            graph,
+            runner,
+            mode=eff_mode,
+            track_id=var.track_id,
+            mixer_id=var.mixer_id,
+            out_path=dst,
+            sample_rate=sample_rate,
+        )
+        items.append({
+            "target_id": var.target_id,
+            "label": var.label,
+            "track_id": var.track_id,
+            "mixer_id": var.mixer_id,
+            "stem": var.stem,
+            "pinned": var.pinned,
+            **res,
+        })
+        files.append(str(res["path"]))
+
+    return {
+        "mode": norm_mode,
+        "dir": str(target_dir),
+        "count": len(items),
+        "files": files,
+        "items": items,
     }

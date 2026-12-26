@@ -1444,20 +1444,21 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         cx, cw = self._content_bounds(vw)
         # Top Mixer Toolbar
         sc.rounded_rect(cx, 84, cw, 34, corner_radius=7, fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B))
-        bd_opts = [(b.id, _display_name(b)[:18]) for b in self._mix_boards()]
-        bd_r = (cx + 6.0, 87.0, 184.0, 28.0)
+        bd_opts = [(b.id, _display_name(b)[:17]) for b in self._mix_boards()]
+        bd_r = (cx + 6.0, 87.0, 168.0, 28.0)
         nb.dropdown("mix_board_sel", "Mixer", bd_opts, value=board.id, rect=bd_r)
         sc.hit_region(f"node:{board.id}", *bd_r, capture_drag=False)
 
         q_cnt_mx = self.render_queue_count()
         pv_ch = self._preview_mixer_channel()
         for wid, lbl, acc, rect in [
-            ("btn_mix_add_ch", "+ Channel", 0x38BDF8, (cx + 196.0, 87.0, 84.0, 28.0)),
+            ("btn_mix_add_variant", "+ Variant", 0x8B5CF6, (cx + 180.0, 87.0, 78.0, 28.0)),
+            ("btn_mix_add_ch", "+ Channel", 0x38BDF8, (cx + 264.0, 87.0, 82.0, 28.0)),
             (
                 "btn_mix_add_preview",
                 "♬ Preview" if pv_ch is not None else "+ Preview",
                 0x0F766E if pv_ch is not None else 0x14B8A6,
-                (cx + 286.0, 87.0, 86.0, 28.0),
+                (cx + 352.0, 87.0, 82.0, 28.0),
             ),
             (
                 "btn_play_track",
@@ -1476,7 +1477,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
-        badge_x = cx + 380.0
+        badge_x = cx + 442.0
         if (self._mon_mono or self._mon_laptop) and badge_x + 128.0 < vw - 390.0:
             mon_tag = "MON: " + "+".join(p for p, on in (("MONO", self._mon_mono), ("LAPTOP", self._mon_laptop)) if on)
             sc.rounded_rect(badge_x, 91.0, 126.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x451A03), border_width=1.0, border_color=C.from_hex(0xF59E0B))
@@ -1594,9 +1595,10 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 self._mixer_pan_rects[node.id] = (pan_x, pan_y, pan_w, 16.0)
                 sc.hit_region(f"pan:{node.id}", pan_x, pan_y, pan_w, 16.0, capture_drag=True, cursor="pointer")
 
-                # Mute / Solo buttons
+                # Mute / Solo buttons (`SPEC-076`: honor per-board `muted_channel_ids`!)
                 ms_y = pan_y + 21.0
-                is_m = bool(node.payload.get("mute", False))
+                b_muted_ids = {str(c).strip() for c in (board.payload.get("muted_channel_ids") or ()) if str(c).strip()}
+                is_m = bool(node.payload.get("mute", False)) or (node.id in b_muted_ids)
                 is_s = bool(node.payload.get("solo", False))
                 bw = (sw - 22.0) * 0.5
                 mr = (sx + 8.0, ms_y, bw, 22.0)

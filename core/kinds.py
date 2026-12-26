@@ -934,6 +934,17 @@ def _normalize_mix_board(payload: Any) -> dict[str, Any]:
     for ref_key in ("gain_node_id", "pan_node_id", "target_lufs_node_id", "fx_chain_node_id"):
         if d.get(ref_key) is not None and str(d[ref_key]).strip():
             out[ref_key] = _require_str("mix_board", ref_key, d[ref_key], allow_empty=False)
+    raw_muted = d.get("muted_channel_ids")
+    if raw_muted is not None:
+        if not isinstance(raw_muted, list) or not all(isinstance(c, str) and c.strip() for c in raw_muted):
+            raise PayloadValidationError("`mix_board.muted_channel_ids` must be a list of non-empty node ID strings")
+        dedup_muted: list[str] = []
+        for cid in raw_muted:
+            s_cid = cid.strip()
+            if s_cid not in dedup_muted:
+                dedup_muted.append(s_cid)
+        if dedup_muted:
+            out["muted_channel_ids"] = dedup_muted
     return out
 
 
@@ -988,6 +999,8 @@ def extract_structural_refs(kind: str, payload: dict[str, Any]) -> tuple[str, ..
                     _add(s.get("level_node_id"))
     elif kind == "mix_board":
         for cid in payload.get("channel_ids") or ():
+            _add(cid)
+        for cid in payload.get("muted_channel_ids") or ():
             _add(cid)
         for key in ("gain_node_id", "pan_node_id", "target_lufs_node_id", "fx_chain_node_id"):
             _add(payload.get(key))
@@ -1066,6 +1079,12 @@ def rewrite_structural_refs(
             for i, cid in enumerate(ch_ids):
                 if cid == old_id:
                     ch_ids[i] = new_id
+                    changed = True
+        muted_ids = out.get("muted_channel_ids")
+        if isinstance(muted_ids, list):
+            for i, cid in enumerate(muted_ids):
+                if cid == old_id:
+                    muted_ids[i] = new_id
                     changed = True
         for key in ("gain_node_id", "pan_node_id", "target_lufs_node_id", "fx_chain_node_id"):
             _rw_field(out, key)

@@ -1290,9 +1290,29 @@ class RunnerMixMixin:
                 if node_id in send_inbox:
                     summed_items.extend(send_inbox[node_id])
 
+                board_muted = {str(c).strip() for c in (p.get("muted_channel_ids") or ()) if str(c).strip()}
+
+                def _mark_consumed(sub_n: Node, vis_m: set[str]) -> None:
+                    if consumed_keys is None or sub_n.id in vis_m:
+                        return
+                    vis_m.add(sub_n.id)
+                    if sub_n.kind == "mix_channel":
+                        ck_m = self._norm_ch_key(str(sub_n.payload.get("channel_key") or sub_n.payload.get("name", "")))
+                        if ck_m:
+                            consumed_keys.add(ck_m)
+                    elif sub_n.kind == "mix_board":
+                        for sc_id in sub_n.payload.get("channel_ids") or ():
+                            if str(sc_id) in graph:
+                                _mark_consumed(graph.get(str(sc_id)), vis_m)
+
                 for cn in ordered_children:
-                    muted = bool(cn.payload.get("mute", False)) or (any_solo and not bool(cn.payload.get("solo", False)))
+                    muted = (
+                        bool(cn.payload.get("mute", False))
+                        or (cn.id in board_muted)
+                        or (any_solo and not bool(cn.payload.get("solo", False)))
+                    )
                     if muted and cn.id not in send_targets:
+                        _mark_consumed(cn, set())
                         continue
                     c_buf, c_lead, c_tail = self._synthesize_mix_node(
                         graph,
