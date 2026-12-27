@@ -341,3 +341,84 @@ def test_wrk085_split_topbar_root_mode_and_instant_harmony_audition(tmp_path: Pa
             r_st = wmap2["btn_lab_chd_hear"]["rect"]
             ui.click(r_st[0] + r_st[2] * 0.5, r_st[1] + r_st[3] * 0.5)
             assert not studio.is_playing and not studio._lab_chd_hearing
+
+
+def test_wrk086_wide_harmony_studio_long_progressions_and_sub_legend(tmp_path: Path) -> None:
+    """WRK-086: Readable Harmony explanation, `⇄ Wide` Studio mode, `+ Bar`/`− Bar` up to 16 bars, and Substitute color legend."""
+    with GessoStudioApp(tmp_path / "proj_wrk086", enable_audio=True, start_audio_device=False) as studio:
+        gesso = studio.gesso
+        assert studio.run_command('node.set #project.key "D dorian"').ok
+        assert studio.run_command("view.lab").ok
+        studio._lab_right_tab = "chords"
+        studio._lab_chd_prog = "i | IV | VII | i"
+        studio._lab_chd_sel_slot = 1  # Select IV (Modal Color in D dorian!)
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # 1. Compact sidebar: verify `⇄ Wide`, `+`/`−` bar buttons, readable Why? text, and Substitute color legend
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert "btn_lab_chd_wide" in wmap
+            assert "btn_lab_chd_add_bar" in wmap and "btn_lab_chd_del_bar" in wmap
+            assert "btn_lab_chd_sub_0" in wmap
+            Path("/tmp/wrk086_harmony_compact.png").write_bytes(ui.render_png())
+
+            # 2. Click `⇄ Wide` -> expands `♫ Chd` over center board (`>= 900 px` wide!)
+            r_wide = wmap["btn_lab_chd_wide"]["rect"]
+            ui.click(r_wide[0] + r_wide[2] * 0.5, r_wide[1] + r_wide[3] * 0.5)
+            assert studio._lab_chd_wide is True
+
+            # 3. Grow progression from 4 bars -> 12 bars via `+ Bar` (keeps earlier chords & inpaints each new bar!)
+            for expected_n in range(5, 13):
+                msgs_w = studio.notebook.build_update_messages()
+                ui.apply(msgs_w)
+                wmap_w = {w["id"]: w for w in msgs_w[-1]["doc"]["widgets"]}
+                r_add = wmap_w["btn_lab_chd_add_bar"]["rect"]
+                ui.click(r_add[0] + r_add[2] * 0.5, r_add[1] + r_add[3] * 0.5)
+                assert len(analyze_progression(studio._lab_chd_prog, key="D dorian")) == expected_n
+
+            # Verify all 12 chord cards (`btn_lab_chd_slot_0..11`) are rendered in Wide mode & slot 11 is clickable + audible!
+            msgs_12 = studio.notebook.build_update_messages()
+            ui.apply(msgs_12)
+            wmap_12 = {w["id"]: w for w in msgs_12[-1]["doc"]["widgets"]}
+            for idx in range(12):
+                assert f"btn_lab_chd_slot_{idx}" in wmap_12
+            assert wmap_12["btn_lab_chd_sub_0"]["rect"][2] >= 400.0  # Rich 2-column Wide substitute cards!
+            # Select slot 1 (`IV`) for the screenshot so Modal Color explanation + rich substitutes shine
+            r_s1 = wmap_12["btn_lab_chd_slot_1"]["rect"]
+            ui.click(r_s1[0] + r_s1[2] * 0.5, r_s1[1] + r_s1[3] * 0.5)
+            msgs_shot = studio.notebook.build_update_messages()
+            ui.apply(msgs_shot)
+            Path("/tmp/wrk086_harmony_wide_12bars.png").write_bytes(ui.render_png())
+
+            # Click slot 11 (12th bar!) -> selects slot 11 and auditions live polyphonic audio
+            r_s11 = wmap_12["btn_lab_chd_slot_11"]["rect"]
+            ui.click(r_s11[0] + r_s11[2] * 0.5, r_s11[1] + r_s11[3] * 0.5)
+            assert studio._lab_chd_sel_slot == 11
+            m_aud = studio.step_playback_headless(4096)
+            aud_p = m_aud.get("audition_peak") or (0.0, 0.0)
+            assert max(float(aud_p[0]), float(aud_p[1])) > 0.01
+
+            # Click `− Bar` -> shrinks 12 -> 11 bars cleanly
+            msgs_del = studio.notebook.build_update_messages()
+            ui.apply(msgs_del)
+            wmap_del = {w["id"]: w for w in msgs_del[-1]["doc"]["widgets"]}
+            r_del = wmap_del["btn_lab_chd_del_bar"]["rect"]
+            ui.click(r_del[0] + r_del[2] * 0.5, r_del[1] + r_del[3] * 0.5)
+            assert len(analyze_progression(studio._lab_chd_prog, key="D dorian")) == 11
+
+            # Click `✦ Drop on Board` -> creates 11-bar chord phrase, places on board, and automatically exits Wide mode!
+            msgs_drop = studio.notebook.build_update_messages()
+            ui.apply(msgs_drop)
+            wmap_drop = {w["id"]: w for w in msgs_drop[-1]["doc"]["widgets"]}
+            r_drop = wmap_drop["btn_lab_chd_create"]["rect"]
+            ui.click(r_drop[0] + r_drop[2] * 0.5, r_drop[1] + r_drop[3] * 0.5)
+            assert studio._lab_chd_wide is False
+            assert studio._lab_right_tab == "fx"
+            chd_nodes = [
+                n for n in studio.controller.graph.nodes(kind="phrase")
+                if n.is_derived and getattr(n.origin, "command", "") == "phrase.chords"
+            ]
+            assert len(chd_nodes) == 1
+            assert float(chd_nodes[0].payload.get("length_bars", 0)) == 11.0
+

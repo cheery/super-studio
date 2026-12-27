@@ -1063,14 +1063,20 @@ class GessoLabMixin(GessoHarmonyLabMixin):
                 font_size=9.5, mono=True, color=C.from_hex(0xFBBF24 if (is_cut or not is_native_board) else 0x38BDF8),
             )
 
-        # 2. Three-Column Body (`Left Palette 200px` | `Center Piano-Roll Motif Board` | `Right Inspector 252px`)
+        # 2. Three-Column Body (`Left Palette 200px` | `Center Motif Board` | `Right Inspector 252px`, or Wide `♫ Chd` Studio)
         body_y = tb_y + tb_h + 8.0
         body_h = max(260.0, vh - body_y - 48.0)
         pal_w = 200.0
-        insp_w = 252.0
+        is_chd_wide = (self._lab_right_tab == "chords") and bool(getattr(self, "_lab_chd_wide", False))
         board_x = cx + pal_w + 8.0
-        board_w = max(320.0, cw - pal_w - insp_w - 16.0)
-        insp_x = board_x + board_w + 8.0
+        if is_chd_wide:
+            insp_x = board_x
+            insp_w = max(520.0, cw - pal_w - 8.0)
+            board_w = 0.0
+        else:
+            insp_w = 252.0
+            board_w = max(320.0, cw - pal_w - insp_w - 16.0)
+            insp_x = board_x + board_w + 8.0
 
         # --- Left Searchable Motif Palette ---
         sc.rounded_rect(
@@ -1145,87 +1151,90 @@ class GessoLabMixin(GessoHarmonyLabMixin):
             sc.text(cx + 12.0, list_y + 12.0, "No matching phrases.", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
 
         # --- Center Focused Piano-Roll Motif Board + Compact Quick Strip ---
-        strip_h = 34.0
-        board_h = max(180.0, body_h - strip_h - 6.0)
-        ts_str = str(board.payload.get("time_sig") or "4/4") if board is not None else "4/4"
+        if not is_chd_wide:
+            strip_h = 34.0
+            board_h = max(180.0, body_h - strip_h - 6.0)
+            ts_str = str(board.payload.get("time_sig") or "4/4") if board is not None else "4/4"
 
-        self._lab_board_out = draw_motif_board(
-            sc,
-            C,
-            g,
-            blocks,
-            rect=(board_x, body_y, board_w, board_h),
-            key_str=self._get_key(),
-            length_bars=cur_bars,
-            time_sig=ts_str,
-            left_beat=self._lab_left_beat,
-            px_per_beat=self._lab_px_per_beat,
-            top_pitch=self._lab_top_pitch,
-            selected_block_id=str(sel_blk["block_id"]) if sel_blk is not None else None,
-            display_name_fn=_display_name,
-            trunc_fn=self._trunc,
-            tool_mode=self._lab_tool,
-            cut_hover_beat=self._lab_cut_hover_beat,
-            cut_hover_block_id=self._lab_cut_hover_block_id,
-        )
+            self._lab_board_out = draw_motif_board(
+                sc,
+                C,
+                g,
+                blocks,
+                rect=(board_x, body_y, board_w, board_h),
+                key_str=self._get_key(),
+                length_bars=cur_bars,
+                time_sig=ts_str,
+                left_beat=self._lab_left_beat,
+                px_per_beat=self._lab_px_per_beat,
+                top_pitch=self._lab_top_pitch,
+                selected_block_id=str(sel_blk["block_id"]) if sel_blk is not None else None,
+                display_name_fn=_display_name,
+                trunc_fn=self._trunc,
+                tool_mode=self._lab_tool,
+                cut_hover_beat=self._lab_cut_hover_beat,
+                cut_hover_block_id=self._lab_cut_hover_block_id,
+            )
 
-        sy = body_y + board_h + 6.0
-        sc.rounded_rect(
-            board_x, sy, board_w, strip_h, corner_radius=6.0,
-            fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
-        )
-        if sel_blk is None:
-            sc.text(
-                board_x + 10.0, sy + 10.0,
-                "Click a Motif Block · Horiz: Move · Vert: Transpose (Chr/Shift=Dia) · Edge: Trim · C: ✂ Cut Tool · Alt+Drag: Dup",
-                font_size=9.2, mono=True, color=C.from_hex(0x64748B),
+            sy = body_y + board_h + 6.0
+            sc.rounded_rect(
+                board_x, sy, board_w, strip_h, corner_radius=6.0,
+                fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
             )
-        else:
-            spid = str(sel_blk.get("phrase_id") or "")
-            s_lbl = _display_name(g.get(spid)) if spid in g else spid
-            tr_v = int(sel_blk.get("transpose", 0) or 0)
-            dia_v = int(sel_blk.get("diatonic_shift", 0) or 0)
-            n_fx = len(sel_blk.get("fx") or ())
-            info_s = f"{s_lbl} @b{float(sel_blk.get('start_beat', 0)):g}"
-            if tr_v:
-                info_s += f" {tr_v:+d}st"
-            if dia_v:
-                info_s += f" {dia_v:+d}d"
-            if n_fx:
-                info_s += f" · {n_fx}FX"
-            sc.text(
-                board_x + 10.0, sy + 10.0,
-                self._trunc(info_s, max(90.0, board_w - 310.0), 9.8, bold=True),
-                font_size=9.8, bold=True, color=C.from_hex(0x38BDF8),
-            )
-            is_mut = bool(sel_blk.get("mute", False))
-            q_btns = [
-                ("btn_lab_blk_dup", "Dup", 0x0284C7, 40.0),
-                ("btn_lab_blk_dn12", "-8va", 0x334155, 38.0),
-                ("btn_lab_blk_dn1", "−1", 0x334155, 28.0),
-                ("btn_lab_blk_up1", "+1", 0x334155, 28.0),
-                ("btn_lab_blk_up12", "+8va", 0x334155, 38.0),
-                ("btn_lab_blk_mute", "M", 0xDC2626 if is_mut else 0x334155, 24.0),
-                ("btn_lab_blk_src", "✎ Src", 0x475569, 48.0),
-                ("btn_lab_blk_del", "×", 0x991B1B, 26.0),
-            ]
-            rx_s = board_x + board_w - 6.0
-            for wid, lbl, acc, w in reversed(q_btns):
-                rx_s -= w
-                if rx_s >= board_x + 110.0:
-                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=(rx_s, sy + 4.0, w, 26.0))
-                rx_s -= 4.0
+            if sel_blk is None:
+                sc.text(
+                    board_x + 10.0, sy + 10.0,
+                    "Click a Motif Block · Horiz: Move · Vert: Transpose (Chr/Shift=Dia) · Edge: Trim · C: ✂ Cut Tool · Alt+Drag: Dup",
+                    font_size=9.2, mono=True, color=C.from_hex(0x64748B),
+                )
+            else:
+                spid = str(sel_blk.get("phrase_id") or "")
+                s_lbl = _display_name(g.get(spid)) if spid in g else spid
+                tr_v = int(sel_blk.get("transpose", 0) or 0)
+                dia_v = int(sel_blk.get("diatonic_shift", 0) or 0)
+                n_fx = len(sel_blk.get("fx") or ())
+                info_s = f"{s_lbl} @b{float(sel_blk.get('start_beat', 0)):g}"
+                if tr_v:
+                    info_s += f" {tr_v:+d}st"
+                if dia_v:
+                    info_s += f" {dia_v:+d}d"
+                if n_fx:
+                    info_s += f" · {n_fx}FX"
+                sc.text(
+                    board_x + 10.0, sy + 10.0,
+                    self._trunc(info_s, max(90.0, board_w - 310.0), 9.8, bold=True),
+                    font_size=9.8, bold=True, color=C.from_hex(0x38BDF8),
+                )
+                is_mut = bool(sel_blk.get("mute", False))
+                q_btns = [
+                    ("btn_lab_blk_dup", "Dup", 0x0284C7, 40.0),
+                    ("btn_lab_blk_dn12", "-8va", 0x334155, 38.0),
+                    ("btn_lab_blk_dn1", "−1", 0x334155, 28.0),
+                    ("btn_lab_blk_up1", "+1", 0x334155, 28.0),
+                    ("btn_lab_blk_up12", "+8va", 0x334155, 38.0),
+                    ("btn_lab_blk_mute", "M", 0xDC2626 if is_mut else 0x334155, 24.0),
+                    ("btn_lab_blk_src", "✎ Src", 0x475569, 48.0),
+                    ("btn_lab_blk_del", "×", 0x991B1B, 26.0),
+                ]
+                rx_s = board_x + board_w - 6.0
+                for wid, lbl, acc, w in reversed(q_btns):
+                    rx_s -= w
+                    if rx_s >= board_x + 110.0:
+                        nb.button(wid, lbl, accent=C.from_hex(acc), rect=(rx_s, sy + 4.0, w, 26.0))
+                    rx_s -= 4.0
 
         # --- Right `ƒ Lab` Inspector (`ƒ FX` Stack | `♫ Chd` Editor | `◎ Euc` Editor) ---
         sc.rounded_rect(
             insp_x, body_y, insp_w, body_h, corner_radius=8.0,
             fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x1E293B),
         )
-        tab_w = (insp_w - 20.0) / 3.0
+        tab_w = min(92.0, (insp_w - 20.0) / 3.0)
         tab_y = body_y + 6.0
         nb.button("btn_lab_tab_fx", "ƒ FX", accent=C.from_hex(0x0284C7 if self._lab_right_tab == "fx" else 0x1E293B), rect=(insp_x + 6.0, tab_y, tab_w, 24.0))
         nb.button("btn_lab_tab_chords", "♫ Chd", accent=C.from_hex(0x10B981 if self._lab_right_tab == "chords" else 0x1E293B), rect=(insp_x + 10.0 + tab_w, tab_y, tab_w, 24.0))
         nb.button("btn_lab_tab_euclid", "◎ Euc", accent=C.from_hex(0xA855F7 if self._lab_right_tab == "euclid" else 0x1E293B), rect=(insp_x + 14.0 + tab_w * 2.0, tab_y, tab_w, 24.0))
+        if self._lab_right_tab == "chords" and is_chd_wide:
+            nb.button("btn_lab_chd_wide", "⇄ Side View", accent=C.from_hex(0x334155), rect=(insp_x + insp_w - 94.0, tab_y, 86.0, 24.0))
 
         iy = tab_y + 30.0
         ix = insp_x + 8.0

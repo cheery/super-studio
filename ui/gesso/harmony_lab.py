@@ -1,4 +1,4 @@
-"""Functional Harmony `♫ Chd` Studio, Split Topbar Root/Mode Selector & Piano Roll Tone-Role Renderer (`SPEC-081` / `WRK-083` / `WRK-085`).
+"""Functional Harmony `♫ Chd` Studio (Compact + Wide 16-Bar Mode), Split Topbar Root/Mode Selector & Piano Roll Tone-Role Renderer (`SPEC-081` / `WRK-083` / `WRK-085` / `WRK-086`).
 
 Extracted into a dedicated mixin (`GessoHarmonyLabMixin`, inherited by `GessoLabMixin`)
 to keep `lab.py`, `phrase_score.py`, and `gesso_app.py` cleanly below the 2,000-line `L02` budget.
@@ -13,9 +13,11 @@ from core.harmony import (
     analyze_progression,
     classify_pitch_tone_role,
     infer_chord_root_pc,
+    join_progression_bars,
     modal_characteristic_pcs,
     mode_characteristic_summary,
     replace_progression_slot,
+    split_progression_bars,
     suggest_substitutes,
 )
 from core.procedural import (
@@ -49,14 +51,50 @@ _SUB_CAT_COLORS: dict[str, int] = {
     "extension": 0xB45309,
 }
 
+_SUB_CAT_BRIGHT: dict[str, int] = {
+    "functional": 0x38BDF8,
+    "modal_color": 0x22D3EE,
+    "borrowed": 0xC084FC,
+    "extension": 0xFBBF24,
+}
+
+_SUB_CAT_LABELS: dict[str, str] = {
+    "functional": "Func",
+    "modal_color": "Modal",
+    "borrowed": "Borrow",
+    "extension": "Ext",
+}
+
 _CANON_ROOT_BY_PC: tuple[str, ...] = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 
-_MAX_CHORD_CARDS = 8
+_MAX_CHORD_CARDS_COMPACT = 8
+_MAX_CHORD_CARDS_WIDE = 16
 _MAX_SUB_BUTTONS = 6
 
 
+def _wrap_lines(text: str, max_chars: int, max_lines: int = 3) -> list[str]:
+    words = (text or "").split()
+    if not words:
+        return []
+    lines: list[str] = []
+    cur = words[0]
+    for w in words[1:]:
+        if len(cur) + 1 + len(w) <= max_chars:
+            cur = f"{cur} {w}"
+        else:
+            lines.append(cur)
+            cur = w
+            if len(lines) >= max_lines - 1:
+                break
+    rest_idx = sum(len(ln.split()) for ln in lines)
+    if rest_idx < len(words):
+        tail = " ".join(words[rest_idx:])
+        lines.append(tail)
+    return lines[:max_lines]
+
+
 class GessoHarmonyLabMixin:
-    """Split Topbar Root+Mode selector, Instant-Audition 3-Step `♫ Chd` Studio & Piano Roll tone roles."""
+    """Split Topbar Root+Mode selector, Compact/Wide Instant-Audition `♫ Chd` Studio & Piano Roll tone roles."""
 
     # --- Split Topbar `#key` (Root + All 7 Modes, `WRK-085`) ---
 
@@ -99,7 +137,7 @@ class GessoHarmonyLabMixin:
         if key_node is not None:
             sc.hit_region(f"node:{key_node.id}", 576.0, 9.0, 23.0, 32.0, capture_drag=False, cursor="pointer")
 
-    # --- Functional Harmony Studio State & Instant Ear-Audition (`WRK-083` + `WRK-085`) ---
+    # --- Functional Harmony Studio State & Instant Ear-Audition (`WRK-083` + `WRK-085` + `WRK-086`) ---
 
     def _ensure_harmony_ui_state(self) -> None:
         if not hasattr(self, "_lab_chd_section"):
@@ -120,6 +158,8 @@ class GessoHarmonyLabMixin:
             self._lab_chd_last_fit: float | None = None
         if not hasattr(self, "_lab_chd_hearing"):
             self._lab_chd_hearing: bool = False
+        if not hasattr(self, "_lab_chd_wide"):
+            self._lab_chd_wide: bool = False
 
     def _harmony_melody_candidates(self) -> list[Node]:
         cands = [
@@ -309,6 +349,60 @@ class GessoHarmonyLabMixin:
             self._lab_chd_mel_id = str(ctx.value("lab_chd_mel_sel") or "")
             self._render_studio(ctx)
 
+        @nb.on_click("btn_lab_chd_wide")
+        def _on_lab_chd_wide(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            self._lab_chd_wide = not bool(self._lab_chd_wide)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_lab_chd_add_bar")
+        def _on_lab_chd_add_bar(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            bars = split_progression_bars(self._lab_chd_prog)
+            if len(bars) >= _MAX_CHORD_CARDS_WIDE:
+                ctx.toast(f"Max {_MAX_CHORD_CARDS_WIDE} bars reached")
+                return
+            if not bars:
+                bars = [["I"]]
+            else:
+                bars.append(["?"])
+            # Immediately inpaint the newly appended `?` slot functionally while keeping existing chords intact!
+            raw_new = join_progression_bars(bars)
+            pins_s = ",".join(str(i) for i in range(sum(len(b) for b in bars) - 1)) if len(bars) > 1 else None
+            self._lab_chd_seed = (int(self._lab_chd_seed) + 7) % 997 + 1
+            res = self.run_command(
+                format_command(
+                    "harmony.inpaint",
+                    raw_new,
+                    pins=pins_s,
+                    section=self._lab_chd_section,
+                    spice=float(self._lab_chd_spice or "0.40"),
+                    seed=self._lab_chd_seed,
+                ),
+                ctx=ctx,
+                toast=False,
+            )
+            self._lab_chd_prog = str(res.data["progression"]) if (res.ok and res.data.get("progression")) else raw_new
+            new_slots = self._harmony_safe_analyze(self._lab_chd_prog, self._get_key())
+            self._lab_chd_sel_slot = max(0, len(new_slots) - 1)
+            self._lab_chd_bars = "auto"
+            self._audition_harmony_slot(self._lab_chd_sel_slot)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_lab_chd_del_bar")
+        def _on_lab_chd_del_bar(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            bars = split_progression_bars(self._lab_chd_prog)
+            if len(bars) <= 1:
+                return
+            bars.pop()
+            self._lab_chd_prog = join_progression_bars(bars)
+            new_slots = self._harmony_safe_analyze(self._lab_chd_prog, self._get_key())
+            self._lab_chd_sel_slot = max(0, min(self._lab_chd_sel_slot, len(new_slots) - 1))
+            self._lab_chd_pins = {i for i in self._lab_chd_pins if 0 <= i < len(new_slots)}
+            self._lab_chd_bars = "auto"
+            self._render_studio(ctx)
+
         @nb.on_click("btn_lab_chd_hear")
         def _on_lab_chd_hear(ctx: Any) -> None:
             self._toggle_hear_harmony_progression(ctx)
@@ -318,7 +412,8 @@ class GessoHarmonyLabMixin:
             self._ensure_harmony_ui_state()
             self._lab_chd_seed = (int(self._lab_chd_seed) + 17) % 997 + 1
             raw_b = (self._lab_chd_bars or "auto").strip().lower()
-            bars_n = 4 if raw_b in ("", "auto", "none") else max(1, min(16, int(round(float(raw_b)))))
+            cur_n = count_progression_bars(self._lab_chd_prog)
+            bars_n = max(1, min(16, cur_n if raw_b in ("", "auto", "none") else int(round(float(raw_b)))))
             res = self.run_command(
                 format_command(
                     "harmony.generate",
@@ -404,7 +499,7 @@ class GessoHarmonyLabMixin:
                 self._lab_chd_pins.add(si)
             self._render_studio(ctx)
 
-        for _si in range(_MAX_CHORD_CARDS):
+        for _si in range(_MAX_CHORD_CARDS_WIDE):
             def _make_slot_click(idx: int) -> Any:
                 def _h(ctx: Any) -> None:
                     self._ensure_harmony_ui_state()
@@ -477,6 +572,7 @@ class GessoHarmonyLabMixin:
                     r2 = self.run_command(format_command("lab.add_block", bd.id, phrase=pid), ctx=ctx)
                     if r2.ok and r2.data.get("block_id"):
                         self._lab_selected_block_id = str(r2.data["block_id"])
+                        self._lab_chd_wide = False
                         self._lab_right_tab = "fx"
                         self._render_studio(ctx)
 
@@ -509,6 +605,234 @@ class GessoHarmonyLabMixin:
                 ctx=ctx,
             )
 
+    def _harmony_common_dropdowns(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        mel_cands = self._harmony_melody_candidates()
+        mel_opts: list[tuple[str, str]] = [("", "Melody: (none)")] + [
+            (m.id, self._trunc(_display_name(m), 140.0, 9.0)) for m in mel_cands[:16]
+        ]
+        if self._lab_chd_mel_id and not any(k == self._lab_chd_mel_id for k, _ in mel_opts):
+            self._lab_chd_mel_id = ""
+        if not self._lab_chd_mel_id and mel_cands:
+            self._lab_chd_mel_id = mel_cands[0].id
+
+        prog_n = count_progression_bars(self._lab_chd_prog)
+        chd_bar_opts: list[tuple[str, str]] = [
+            ("auto", f"Auto ({prog_n}b)"),
+            ("1", "1 bar"), ("2", "2 bars"), ("3", "3 bars"), ("4", "4 bars"),
+            ("5", "5 bars"), ("6", "6 bars"), ("7", "7 bars"), ("8", "8 bars"),
+            ("10", "10 bars"), ("12", "12 bars"), ("16", "16 bars"),
+        ]
+        if self._lab_chd_bars and not any(k == self._lab_chd_bars for k, _ in chd_bar_opts):
+            chd_bar_opts.append((self._lab_chd_bars, f"{self._lab_chd_bars} bars"))
+        return mel_opts, chd_bar_opts
+
+    def _render_lab_harmony_wide(
+        self,
+        ctx: Any,
+        *,
+        ix: float,
+        iy: float,
+        iw: float,
+        max_y: float,
+        sel_blk: dict[str, Any] | None,
+    ) -> None:
+        """Render spacious Wide Harmony Studio (up to 16 bars, 11–12 px text, rich substitute cards, `WRK-086`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        g = self.controller.graph
+        cur_key = self._get_key()
+        mel_opts, chd_bar_opts = self._harmony_common_dropdowns()
+
+        # === STEP 1: Wide Top Generation & Melody Bar ===
+        s1_h = 68.0
+        sc.rounded_rect(ix, iy, iw, s1_h, corner_radius=6.0, fill=C.from_hex(0x0B1222), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        mc_sum = mode_characteristic_summary(cur_key)
+        hdr1 = f"1 · Harmony Studio   ·   Key: {cur_key}" + (f"   ·   ◆ {mc_sum}" if mc_sum else "")
+        sc.text(ix + 10.0, iy + 6.0, self._trunc(hdr1, iw - 20.0, 10.5, bold=True), font_size=10.5, bold=True, color=C.from_hex(0x34D399))
+
+        ry = iy + 28.0
+        prog_w = max(220.0, iw * 0.36)
+        nb.text_input(
+            "lab_chd_prog", "",
+            value=self._lab_chd_prog,
+            placeholder="I | V | vi | IV | I | V | vi | IV",
+            rect=(ix + 10.0, ry, prog_w, 28.0),
+        )
+        bx = ix + 16.0 + prog_w
+        nb.dropdown("lab_chd_section", "", _HARMONY_SECTION_OPTS, value=self._lab_chd_section, rect=(bx, ry, 92.0, 28.0))
+        bx += 96.0
+        nb.dropdown("lab_chd_spice", "", _HARMONY_SPICE_OPTS, value=self._lab_chd_spice, rect=(bx, ry, 68.0, 28.0))
+        bx += 72.0
+        nb.button("btn_lab_chd_gen", "✦ Gen", accent=C.from_hex(0x059669), rect=(bx, ry, 64.0, 28.0))
+        bx += 68.0
+        nb.button("btn_lab_chd_fill", "✦ Fill", accent=C.from_hex(0x0284C7), rect=(bx, ry, 62.0, 28.0))
+        bx += 70.0
+        rem_m = (ix + iw - 10.0) - bx
+        if rem_m >= 165.0:
+            nb.dropdown("lab_chd_mel_sel", "", mel_opts, value=self._lab_chd_mel_id, rect=(bx, ry, rem_m - 94.0, 28.0))
+            nb.button("btn_lab_chd_from_mel", "♪ From Mel", accent=C.from_hex(0x7C3AED), rect=(ix + iw - 100.0, ry, 90.0, 28.0))
+
+        # === STEP 2: Up to 16 Color-Coded Chord Cards + `+ Bar` / `− Bar` ===
+        cur_y = iy + s1_h + 8.0
+        raw_prog = self._lab_chd_prog.strip()
+        slots = self._harmony_safe_analyze(raw_prog, cur_key)
+        if slots:
+            self._lab_chd_sel_slot = max(0, min(self._lab_chd_sel_slot, len(slots) - 1))
+            self._lab_chd_pins = {i for i in self._lab_chd_pins if 0 <= i < len(slots)}
+        else:
+            self._lab_chd_sel_slot = 0
+            self._lab_chd_pins.clear()
+
+        sc.text(
+            ix + 2.0, cur_y + 3.0,
+            f"2 · Chord Cards ({len(slots)} bars — click any card to hear, pin, or swap)",
+            font_size=10.5, bold=True, color=C.from_hex(0x38BDF8),
+        )
+        nb.button("btn_lab_chd_del_bar", "− Bar", accent=C.from_hex(0x334155), rect=(ix + iw - 126.0, cur_y, 58.0, 22.0))
+        nb.button("btn_lab_chd_add_bar", "+ Bar", accent=C.from_hex(0x059669), rect=(ix + iw - 64.0, cur_y, 64.0, 22.0))
+        cur_y += 26.0
+
+        vis_slots = slots[:_MAX_CHORD_CARDS_WIDE]
+        if vis_slots:
+            cols = min(8, max(4, len(vis_slots))) if len(vis_slots) > 4 else max(1, len(vis_slots))
+            cw = (iw - (cols - 1) * 6.0) / float(cols)
+            ch = 44.0
+            for si, sl in enumerate(vis_slots):
+                row_i = si // cols
+                col_i = si % cols
+                cx_c = ix + col_i * (cw + 6.0)
+                cy_c = cur_y + row_i * (ch + 6.0)
+                fcol = FUNCTION_COLORS.get(sl.function, 0x38BDF8)
+                is_sel = si == self._lab_chd_sel_slot
+                is_pin = si in self._lab_chd_pins
+                pin_pfx = "★ " if is_pin else ""
+                card_lbl = f"{pin_pfx}{sl.token}" if sl.sounding_name == sl.token else f"{pin_pfx}{sl.token} · {sl.sounding_name}"
+                nb.button(
+                    f"btn_lab_chd_slot_{si}",
+                    self._trunc(card_lbl, cw - 12.0, 10.5),
+                    accent=C.from_hex(fcol if is_sel else 0x131D33),
+                    rect=(cx_c, cy_c, cw, ch),
+                )
+                sc.rounded_rect(cx_c + 1.0, cy_c + 1.0, cw - 2.0, 3.5, corner_radius=1.5, fill=C.from_hex(fcol))
+                if is_sel:
+                    sc.rounded_rect(cx_c, cy_c, cw, ch, corner_radius=5.0, fill=C(0, 0, 0, 0), border_width=1.8, border_color=C.from_hex(0xF8FAFC))
+                sc.text(cx_c + 6.0, cy_c + ch - 13.0, f"B{sl.bar_index + 1}", font_size=8.4, mono=True, color=C.from_hex(0x0F172A if is_sel else 0x64748B))
+                sc.text(
+                    cx_c + cw - 14.0, cy_c + ch - 13.0,
+                    FUNCTION_SHORT.get(sl.function, "·"),
+                    font_size=8.8, mono=True, bold=True, color=C.from_hex(0x0F172A if is_sel else fcol),
+                )
+            rows_used = (len(vis_slots) + cols - 1) // cols
+            cur_y += rows_used * (ch + 6.0) + 2.0
+        else:
+            chd_presets = chord_presets_for_key(cur_key)
+            pw_c = (iw - 12.0) / 3.0
+            for _pi, (_pbtn, (_plbl, _pprog)) in enumerate(zip(("btn_lab_chd_p1", "btn_lab_chd_p2", "btn_lab_chd_p3"), chd_presets)):
+                nb.button(_pbtn, _plbl, accent=C.from_hex(0x1E293B), rect=(ix + (pw_c + 6.0) * _pi, cur_y, pw_c, 28.0))
+            cur_y += 34.0
+
+        # Chord function legend strip
+        lx = ix + 2.0
+        for fkey, flbl in (("tonic", "● Home (T)"), ("subdominant", "● Travel (S)"), ("dominant", "● Tension (D)"), ("modal_color", "● Modal Color (M)"), ("borrowed", "● Borrowed (B)")):
+            sc.text(lx, cur_y, flbl, font_size=9.2, mono=True, bold=True, color=C.from_hex(FUNCTION_COLORS[fkey]))
+            lx += len(flbl) * 6.0 + 16.0
+        cur_y += 17.0
+
+        # === Large, Readable "Why This Chord?" Card ===
+        if slots:
+            sel_sl = slots[self._lab_chd_sel_slot]
+            fcol = FUNCTION_COLORS.get(sel_sl.function, 0x38BDF8)
+            why_h = 74.0
+            sc.rounded_rect(ix, cur_y, iw, why_h, corner_radius=6.0, fill=C.from_hex(0x090F1C), border_width=1.1, border_color=C.from_hex(0x1E293B))
+            sc.rounded_rect(ix, cur_y + 2.0, 4.5, why_h - 4.0, corner_radius=2.0, fill=C.from_hex(fcol))
+            fit_tag = f"   ·   Melody fit {int(round(self._lab_chd_last_fit * 100))}%" if self._lab_chd_last_fit is not None else ""
+            hdr_s = f"Bar {sel_sl.bar_index + 1} (Slot #{self._lab_chd_sel_slot + 1}):  {sel_sl.token} → {sel_sl.sounding_name}   ·   {sel_sl.role_label}   (Tension {int(round(sel_sl.tension * 100))}%){fit_tag}"
+            sc.text(ix + 12.0, cur_y + 8.0, self._trunc(hdr_s, iw - 126.0, 12.2, bold=True), font_size=12.2, bold=True, color=C.from_hex(fcol))
+            is_pinned = self._lab_chd_sel_slot in self._lab_chd_pins
+            nb.button(
+                "btn_lab_chd_pin",
+                "★ Pinned" if is_pinned else "☆ Pin Bar",
+                accent=C.from_hex(0xD97706 if is_pinned else 0x1E293B),
+                rect=(ix + iw - 98.0, cur_y + 7.0, 88.0, 24.0),
+            )
+            w_lines = _wrap_lines(sel_sl.explanation, max(52, int((iw - 30.0) // 7.2)), max_lines=2)
+            for li, ltxt in enumerate(w_lines):
+                sc.text(ix + 12.0, cur_y + 31.0 + li * 18.0, ltxt, font_size=12.0, color=C.from_hex(0xF1F5F9 if li == 0 else 0xCBD5E1))
+            cur_y += why_h + 10.0
+
+            # === Rich 2-Column Substitute Cards + Explicit Color Legend ===
+            subs = self._harmony_safe_subs(raw_prog, self._lab_chd_sel_slot, cur_key)
+            self._lab_chd_last_subs = subs
+            sc.text(ix + 2.0, cur_y, "Swap & Hear Substitutes:", font_size=10.6, bold=True, color=C.from_hex(0xE2E8F0))
+            slx = ix + 174.0
+            for ck, clbl in (
+                ("functional", "● Functional (same role)"),
+                ("modal_color", "● Modal Color"),
+                ("borrowed", "● Borrowed (other key)"),
+                ("extension", "● Extension (7/9/sus)"),
+            ):
+                if slx + len(clbl) * 6.0 < ix + iw:
+                    sc.text(slx, cur_y + 1.0, clbl, font_size=9.4, mono=True, bold=True, color=C.from_hex(_SUB_CAT_BRIGHT[ck]))
+                    slx += len(clbl) * 6.0 + 14.0
+            cur_y += 20.0
+
+            if subs:
+                col_w2 = (iw - 8.0) / 2.0
+                sub_h = 36.0
+                for sub_i, sub in enumerate(subs[:_MAX_SUB_BUTTONS]):
+                    sr = sub_i // 2
+                    scol = sub_i % 2
+                    sx_b = ix + scol * (col_w2 + 8.0)
+                    sy_b = cur_y + sr * (sub_h + 6.0)
+                    if sy_b + sub_h > max_y - 46.0:
+                        break
+                    cat_tag = _SUB_CAT_LABELS.get(sub.category, sub.category)
+                    chd_s = sub.token if sub.sounding_name == sub.token else f"{sub.token} ({sub.sounding_name})"
+                    row_lbl = f"{chd_s}  [{cat_tag}]  —  {sub.explanation}"
+                    nb.button(
+                        f"btn_lab_chd_sub_{sub_i}",
+                        self._trunc(row_lbl, col_w2 - 24.0, 11.4),
+                        accent=C.from_hex(_SUB_CAT_COLORS.get(sub.category, 0x334155)),
+                        rect=(sx_b, sy_b, col_w2, sub_h),
+                    )
+                sub_rows = (min(len(subs), _MAX_SUB_BUTTONS) + 1) // 2
+                cur_y += sub_rows * (sub_h + 6.0) + 4.0
+        else:
+            self._lab_chd_last_subs = []
+
+        # === STEP 3: Bottom Voicing, Hear & Drop Strip ===
+        fy = max(cur_y + 4.0, max_y - 36.0)
+        sc.rounded_rect(ix, fy - 4.0, iw, 38.0, corner_radius=6.0, fill=C.from_hex(0x0B1222), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        fx = ix + 8.0
+        nb.dropdown("lab_chd_bars", "", chd_bar_opts, value=self._lab_chd_bars, rect=(fx, fy + 2.0, 96.0, 26.0))
+        fx += 102.0
+        nb.dropdown("lab_chd_oct", "", [("2", "Oct 2"), ("3", "Oct 3"), ("4", "Oct 4"), ("5", "Oct 5")], value=self._lab_chd_oct, rect=(fx, fy + 2.0, 74.0, 26.0))
+        fx += 80.0
+        nb.dropdown(
+            "lab_chd_voicing", "",
+            [("smooth", "Smooth VL"), ("close", "Close"), ("open", "Open"), ("drop2", "Drop2"), ("shell", "Shell"), ("power", "Power"), ("spread", "Spread")],
+            value=self._lab_chd_voicing,
+            rect=(fx, fy + 2.0, 102.0, 26.0),
+        )
+        fx += 108.0
+        nb.dropdown(
+            "lab_chd_gate", "",
+            [("0.5", "Gate 0.50"), ("0.8", "Gate 0.80"), ("0.95", "Gate 0.95"), ("1", "Gate 1.00")],
+            value=self._lab_chd_gate,
+            rect=(fx, fy + 2.0, 92.0, 26.0),
+        )
+        is_hr = bool(self.is_playing and self._lab_chd_hearing)
+        sel_src = g.get(str(sel_blk["phrase_id"])) if (sel_blk and str(sel_blk.get("phrase_id")) in g) else None
+        can_upd = sel_src is not None and sel_src.is_derived and getattr(sel_src.origin, "command", "") == "phrase.chords"
+        rx_f = ix + iw - 8.0
+        if can_upd:
+            nb.button("btn_lab_chd_update", "↻ Update Chords", accent=C.from_hex(0x0284C7), rect=(rx_f - 124.0, fy + 2.0, 124.0, 26.0))
+            rx_f -= 130.0
+        nb.button("btn_lab_chd_create", "✦ Drop on Board", accent=C.from_hex(0x10B981), rect=(rx_f - 134.0, fy + 2.0, 134.0, 26.0))
+        rx_f -= 140.0
+        nb.button("btn_lab_chd_hear", "■ Stop" if is_hr else "▶ Hear Progression", accent=C.from_hex(0xEF4444 if is_hr else 0x0EA5E9), rect=(rx_f - 138.0, fy + 2.0, 138.0, 26.0))
+
     def _render_lab_harmony_tab(
         self,
         ctx: Any,
@@ -519,52 +843,44 @@ class GessoHarmonyLabMixin:
         max_y: float,
         sel_blk: dict[str, Any] | None,
     ) -> None:
-        """Render the 3-step Instant-Audition Harmony Studio inside `ƒ Lab`'s right inspector (`WRK-083` + `WRK-085`)."""
+        """Render the Compact or Wide 3-step Harmony Studio inside `ƒ Lab` (`WRK-083` / `WRK-085` / `WRK-086`)."""
         self._ensure_harmony_ui_state()
+        if not self.is_playing:
+            self._lab_chd_hearing = False
+        if iw >= 480.0:
+            self._render_lab_harmony_wide(ctx, ix=ix, iy=iy, iw=iw, max_y=max_y, sel_blk=sel_blk)
+            return
+
         nb = self.notebook
         sc = ctx.screen
         C = self.gesso.Color
         g = self.controller.graph
         cur_key = self._get_key()
-        if not self.is_playing:
-            self._lab_chd_hearing = False
+        mel_opts, chd_bar_opts = self._harmony_common_dropdowns()
 
-        # === STEP 1: Generate or Fit Melody ===
-        s1_h = 90.0
+        # === STEP 1: Generate or Fit Melody + `⇄ Wide` button ===
+        s1_h = 88.0
         sc.rounded_rect(ix - 2.0, iy - 1.0, iw + 4.0, s1_h, corner_radius=6.0, fill=C.from_hex(0x0B1222), border_width=0.9, border_color=C.from_hex(0x1E293B))
-        sc.text(ix + 3.0, iy + 2.0, "1 · Generate / From Melody", font_size=8.6, bold=True, color=C.from_hex(0x34D399))
-        key_badge = cur_key
-        sc.text(
-            ix + max(144.0, iw - len(key_badge) * 5.2), iy + 2.0,
-            self._trunc(key_badge, max(54.0, iw - 144.0), 8.2),
-            font_size=8.2, mono=True, bold=True, color=C.from_hex(0x38BDF8),
-        )
+        sc.text(ix + 3.0, iy + 3.0, "1 · Generate", font_size=9.0, bold=True, color=C.from_hex(0x34D399))
+        nb.button("btn_lab_chd_wide", "⇄ Wide", accent=C.from_hex(0x0284C7), rect=(ix + iw - 56.0, iy + 1.0, 56.0, 17.0))
         nb.text_input(
             "lab_chd_prog", "",
             value=self._lab_chd_prog,
             placeholder="I | V | vi | IV  or  vi | ? | ? | V",
-            rect=(ix + 2.0, iy + 16.0, iw - 4.0, 22.0),
+            rect=(ix + 2.0, iy + 20.0, iw - 4.0, 21.0),
         )
-        ry1 = iy + 41.0
-        nb.dropdown("lab_chd_section", "", _HARMONY_SECTION_OPTS, value=self._lab_chd_section, rect=(ix + 2.0, ry1, 74.0, 21.0))
-        nb.dropdown("lab_chd_spice", "", _HARMONY_SPICE_OPTS, value=self._lab_chd_spice, rect=(ix + 79.0, ry1, 52.0, 21.0))
-        nb.button("btn_lab_chd_gen", "✦ Gen", accent=C.from_hex(0x059669), rect=(ix + 134.0, ry1, 48.0, 21.0))
-        nb.button("btn_lab_chd_fill", "✦ Fill", accent=C.from_hex(0x0284C7), rect=(ix + 185.0, ry1, iw - 187.0, 21.0))
+        ry1 = iy + 43.0
+        nb.dropdown("lab_chd_section", "", _HARMONY_SECTION_OPTS, value=self._lab_chd_section, rect=(ix + 2.0, ry1, 74.0, 20.0))
+        nb.dropdown("lab_chd_spice", "", _HARMONY_SPICE_OPTS, value=self._lab_chd_spice, rect=(ix + 79.0, ry1, 52.0, 20.0))
+        nb.button("btn_lab_chd_gen", "✦ Gen", accent=C.from_hex(0x059669), rect=(ix + 134.0, ry1, 48.0, 20.0))
+        nb.button("btn_lab_chd_fill", "✦ Fill", accent=C.from_hex(0x0284C7), rect=(ix + 185.0, ry1, iw - 187.0, 20.0))
 
         ry2 = iy + 65.0
-        mel_cands = self._harmony_melody_candidates()
-        mel_opts: list[tuple[str, str]] = [("", "Melody: (none)")] + [
-            (m.id, self._trunc(_display_name(m), 112.0, 8.4)) for m in mel_cands[:16]
-        ]
-        if self._lab_chd_mel_id and not any(k == self._lab_chd_mel_id for k, _ in mel_opts):
-            self._lab_chd_mel_id = ""
-        if not self._lab_chd_mel_id and mel_cands:
-            self._lab_chd_mel_id = mel_cands[0].id
-        nb.dropdown("lab_chd_mel_sel", "", mel_opts, value=self._lab_chd_mel_id, rect=(ix + 2.0, ry2, iw - 82.0, 21.0))
-        nb.button("btn_lab_chd_from_mel", "♪ From Mel", accent=C.from_hex(0x7C3AED), rect=(ix + iw - 77.0, ry2, 75.0, 21.0))
+        nb.dropdown("lab_chd_mel_sel", "", mel_opts, value=self._lab_chd_mel_id, rect=(ix + 2.0, ry2, iw - 82.0, 20.0))
+        nb.button("btn_lab_chd_from_mel", "♪ From Mel", accent=C.from_hex(0x7C3AED), rect=(ix + iw - 77.0, ry2, 75.0, 20.0))
 
-        # === STEP 2: Click Chords to Hear, Pin & Swap ===
-        cur_y = iy + s1_h + 6.0
+        # === STEP 2: Click Chords to Hear, Pin & Swap + `+` / `−` Bar ===
+        cur_y = iy + s1_h + 4.0
         raw_prog = self._lab_chd_prog.strip()
         slots = self._harmony_safe_analyze(raw_prog, cur_key)
         if slots:
@@ -574,19 +890,21 @@ class GessoHarmonyLabMixin:
             self._lab_chd_sel_slot = 0
             self._lab_chd_pins.clear()
 
-        sc.text(ix + 1.0, cur_y, "2 · Click Card = Hear · Pin · Swap", font_size=8.4, bold=True, color=C.from_hex(0x38BDF8))
-        cur_y += 13.0
+        sc.text(ix + 1.0, cur_y + 2.0, f"2 · Chords ({len(slots)}b · click=hear)", font_size=8.8, bold=True, color=C.from_hex(0x38BDF8))
+        nb.button("btn_lab_chd_del_bar", "−", accent=C.from_hex(0x334155), rect=(ix + iw - 44.0, cur_y, 20.0, 17.0))
+        nb.button("btn_lab_chd_add_bar", "+", accent=C.from_hex(0x059669), rect=(ix + iw - 21.0, cur_y, 21.0, 17.0))
+        cur_y += 20.0
 
-        vis_slots = slots[:_MAX_CHORD_CARDS]
+        vis_slots = slots[:_MAX_CHORD_CARDS_COMPACT]
         if vis_slots:
             cols = min(4, max(1, len(vis_slots)))
             cw = (iw - (cols - 1) * 4.0) / float(cols)
-            ch = 30.0
+            ch = 29.0
             for si, sl in enumerate(vis_slots):
                 row_i = si // 4
                 col_i = si % 4
                 cx_c = ix + col_i * (cw + 4.0)
-                cy_c = cur_y + row_i * (ch + 4.0)
+                cy_c = cur_y + row_i * (ch + 3.0)
                 fcol = FUNCTION_COLORS.get(sl.function, 0x38BDF8)
                 is_sel = si == self._lab_chd_sel_slot
                 is_pin = si in self._lab_chd_pins
@@ -595,7 +913,7 @@ class GessoHarmonyLabMixin:
                 card_lbl = f"{pin_pfx}{sl.token}" if sl.sounding_name == sl.token else f"{pin_pfx}{sl.token}·{sl.sounding_name}"
                 nb.button(
                     f"btn_lab_chd_slot_{si}",
-                    self._trunc(card_lbl, cw - 6.0, 8.0),
+                    self._trunc(card_lbl, cw - 6.0, 8.2),
                     accent=C.from_hex(fcol if is_sel else 0x131D33),
                     rect=(cx_c, cy_c, cw, ch),
                 )
@@ -604,7 +922,10 @@ class GessoHarmonyLabMixin:
                     sc.rounded_rect(cx_c, cy_c, cw, ch, corner_radius=4.0, fill=C(0, 0, 0, 0), border_width=1.4, border_color=C.from_hex(0xF8FAFC))
                 sc.text(cx_c + cw - 10.0, cy_c + ch - 11.0, f_pip, font_size=7.4, mono=True, bold=True, color=C.from_hex(0x0F172A if is_sel else fcol))
             rows_used = (len(vis_slots) + 3) // 4
-            cur_y += rows_used * (ch + 4.0) + 2.0
+            cur_y += rows_used * (ch + 3.0) + 2.0
+            if len(slots) > _MAX_CHORD_CARDS_COMPACT:
+                sc.text(ix + 2.0, cur_y, f"+{len(slots) - _MAX_CHORD_CARDS_COMPACT} more bars — click ⇄ Wide to edit all!", font_size=8.6, mono=True, bold=True, color=C.from_hex(0xFBBF24))
+                cur_y += 13.0
         else:
             chd_presets = chord_presets_for_key(cur_key)
             pw_c = (iw - 8.0) / 3.0
@@ -612,128 +933,83 @@ class GessoHarmonyLabMixin:
                 nb.button(_pbtn, _plbl, accent=C.from_hex(0x1E293B), rect=(ix + (pw_c + 4.0) * _pi, cur_y, pw_c, 22.0))
             cur_y += 26.0
 
-        # "Why?" Explanation Box + Pin Toggle + 1-Click Auditioned Substitutes
+        # Readable `10.8 px` fixed-height "Why?" Explanation Box (zero layout jump between slots)
         if slots:
             sel_sl = slots[self._lab_chd_sel_slot]
             fcol = FUNCTION_COLORS.get(sel_sl.function, 0x38BDF8)
-            why_h = 50.0
+            w_lines = _wrap_lines(sel_sl.explanation, 28, max_lines=3)
+            why_h = 76.0
             sc.rounded_rect(ix, cur_y, iw, why_h, corner_radius=5.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x1E293B))
             sc.rounded_rect(ix, cur_y + 2.0, 3.5, why_h - 4.0, corner_radius=1.5, fill=C.from_hex(fcol))
             fit_tag = f" · {int(round(self._lab_chd_last_fit * 100))}%" if self._lab_chd_last_fit is not None else ""
             hdr_s = f"#{self._lab_chd_sel_slot + 1} {sel_sl.token}→{sel_sl.sounding_name} · {sel_sl.role_label}{fit_tag}"
-            sc.text(ix + 7.0, cur_y + 4.0, self._trunc(hdr_s, iw - 62.0, 8.0), font_size=8.0, bold=True, color=C.from_hex(fcol))
+            sc.text(ix + 7.0, cur_y + 4.0, self._trunc(hdr_s, iw - 62.0, 10.2, bold=True), font_size=10.2, bold=True, color=C.from_hex(fcol))
             is_pinned = self._lab_chd_sel_slot in self._lab_chd_pins
             nb.button(
                 "btn_lab_chd_pin",
                 "★ Pin" if is_pinned else "☆ Pin",
                 accent=C.from_hex(0xD97706 if is_pinned else 0x1E293B),
-                rect=(ix + iw - 54.0, cur_y + 2.0, 51.0, 17.0),
+                rect=(ix + iw - 54.0, cur_y + 2.0, 51.0, 19.0),
             )
-            expl_txt = sel_sl.explanation
-            split_at = 38
-            if len(expl_txt) <= split_at:
-                l1, l2 = expl_txt, ""
-            else:
-                cut = expl_txt.rfind(" ", 0, split_at)
-                if cut < 16:
-                    cut = split_at
-                l1 = expl_txt[:cut].strip()
-                l2 = expl_txt[cut:].strip()
-            sc.text(ix + 7.0, cur_y + 20.0, self._trunc(l1, iw - 12.0, 7.9), font_size=7.9, color=C.from_hex(0xCBD5E1))
-            if l2:
-                sc.text(ix + 7.0, cur_y + 34.0, self._trunc(l2, iw - 12.0, 7.9), font_size=7.9, color=C.from_hex(0x94A3B8))
-            cur_y += why_h + 4.0
+            for li, ltxt in enumerate(w_lines):
+                sc.text(ix + 7.0, cur_y + 24.0 + li * 15.5, self._trunc(ltxt, iw - 12.0, 10.8), font_size=10.8, color=C.from_hex(0xF1F5F9 if li == 0 else 0xCBD5E1))
+            cur_y += why_h + 5.0
 
+            # Explicit Substitute Color Legend + 1-Click Auditioned Substitutes
             subs = self._harmony_safe_subs(raw_prog, self._lab_chd_sel_slot, cur_key)
             self._lab_chd_last_subs = subs
-            if subs and (cur_y + 54.0 <= max_y - 102.0):
-                sc.text(ix, cur_y, "Swap & Hear:", font_size=8.0, mono=True, color=C.from_hex(0x94A3B8))
-                cur_y += 12.0
+            if subs and (cur_y + 56.0 <= max_y - 96.0):
+                lx = ix + 1.0
+                for ck, clbl in (("functional", "●Func"), ("modal_color", "●Mode"), ("borrowed", "●Borr"), ("extension", "●Ext")):
+                    sc.text(lx, cur_y, clbl, font_size=9.2, mono=True, bold=True, color=C.from_hex(_SUB_CAT_BRIGHT[ck]))
+                    lx += 60.0
+                cur_y += 14.0
                 sw3 = (iw - 8.0) / 3.0
                 for sub_i, sub in enumerate(subs[:_MAX_SUB_BUTTONS]):
                     sr = sub_i // 3
                     scol = sub_i % 3
                     sx_b = ix + scol * (sw3 + 4.0)
-                    sy_b = cur_y + sr * 22.0
+                    sy_b = cur_y + sr * 21.0
                     full_sub = sub.token if sub.sounding_name == sub.token else f"{sub.token}·{sub.sounding_name}"
                     lbl_sub = full_sub if len(full_sub) <= 8 else sub.sounding_name
                     nb.button(
                         f"btn_lab_chd_sub_{sub_i}",
-                        self._trunc(lbl_sub, sw3 - 8.0, 8.0),
+                        self._trunc(lbl_sub, sw3 - 8.0, 8.4),
                         accent=C.from_hex(_SUB_CAT_COLORS.get(sub.category, 0x334155)),
-                        rect=(sx_b, sy_b, sw3, 19.0),
+                        rect=(sx_b, sy_b, sw3, 18.5),
                     )
                 sub_rows = (min(len(subs), _MAX_SUB_BUTTONS) + 2) // 3
-                cur_y += sub_rows * 22.0 + 4.0
+                cur_y += sub_rows * 21.0 + 4.0
         else:
             self._lab_chd_last_subs = []
 
         # === STEP 3: Voicing, Instant `▶ Hear` & Drop on Board ===
-        sc.text(ix + 1.0, cur_y, "3 · Voicing, Hear & Drop", font_size=8.4, bold=True, color=C.from_hex(0xFBBF24))
-        cur_y += 13.0
         hw = (iw - 6.0) / 2.0
-        prog_n = count_progression_bars(self._lab_chd_prog)
-        chd_bar_opts: list[tuple[str, str]] = [
-            ("auto", f"Auto ({prog_n}b)"),
-            ("1", "1 bar"), ("2", "2 bars"), ("3", "3 bars"), ("4", "4 bars"),
-            ("5", "5 bars"), ("6", "6 bars"), ("7", "7 bars"), ("8", "8 bars"),
-            ("12", "12 bars"), ("16", "16 bars"),
-        ]
-        if self._lab_chd_bars and not any(k == self._lab_chd_bars for k, _ in chd_bar_opts):
-            chd_bar_opts.append((self._lab_chd_bars, f"{self._lab_chd_bars} bars"))
-        nb.dropdown("lab_chd_bars", "", chd_bar_opts, value=self._lab_chd_bars, rect=(ix, cur_y, hw, 22.0))
-        nb.dropdown(
-            "lab_chd_oct", "",
-            [("2", "Oct 2"), ("3", "Oct 3"), ("4", "Oct 4"), ("5", "Oct 5")],
-            value=self._lab_chd_oct,
-            rect=(ix + hw + 6.0, cur_y, hw, 22.0),
-        )
-        cur_y += 25.0
+        nb.dropdown("lab_chd_bars", "", chd_bar_opts, value=self._lab_chd_bars, rect=(ix, cur_y, hw, 21.0))
+        nb.dropdown("lab_chd_oct", "", [("2", "Oct 2"), ("3", "Oct 3"), ("4", "Oct 4"), ("5", "Oct 5")], value=self._lab_chd_oct, rect=(ix + hw + 6.0, cur_y, hw, 21.0))
+        cur_y += 24.0
         nb.dropdown(
             "lab_chd_voicing", "",
-            [
-                ("smooth", "Smooth VL"),
-                ("close", "Close"),
-                ("open", "Open"),
-                ("drop2", "Drop2"),
-                ("shell", "Shell"),
-                ("power", "Power"),
-                ("spread", "Spread"),
-            ],
+            [("smooth", "Smooth VL"), ("close", "Close"), ("open", "Open"), ("drop2", "Drop2"), ("shell", "Shell"), ("power", "Power"), ("spread", "Spread")],
             value=self._lab_chd_voicing,
-            rect=(ix, cur_y, hw, 22.0),
+            rect=(ix, cur_y, hw, 21.0),
         )
         nb.dropdown(
             "lab_chd_gate", "",
             [("0.5", "Gate 0.50"), ("0.8", "Gate 0.80"), ("0.95", "Gate 0.95"), ("1", "Gate 1.00")],
             value=self._lab_chd_gate,
-            rect=(ix + hw + 6.0, cur_y, hw, 22.0),
+            rect=(ix + hw + 6.0, cur_y, hw, 21.0),
         )
-        cur_y += 26.0
+        cur_y += 25.0
         hear_w = 72.0
         is_hr = bool(self.is_playing and self._lab_chd_hearing)
-        nb.button(
-            "btn_lab_chd_hear",
-            "■ Stop" if is_hr else "▶ Hear",
-            accent=C.from_hex(0xEF4444 if is_hr else 0x0EA5E9),
-            rect=(ix, cur_y, hear_w, 25.0),
-        )
-        nb.button(
-            "btn_lab_chd_create",
-            "✦ Drop on Board",
-            accent=C.from_hex(0x10B981),
-            rect=(ix + hear_w + 5.0, cur_y, iw - hear_w - 5.0, 25.0),
-        )
-        cur_y += 29.0
+        nb.button("btn_lab_chd_hear", "■ Stop" if is_hr else "▶ Hear", accent=C.from_hex(0xEF4444 if is_hr else 0x0EA5E9), rect=(ix, cur_y, hear_w, 24.0))
+        nb.button("btn_lab_chd_create", "✦ Drop on Board", accent=C.from_hex(0x10B981), rect=(ix + hear_w + 5.0, cur_y, iw - hear_w - 5.0, 24.0))
+        cur_y += 27.0
         sel_src = g.get(str(sel_blk["phrase_id"])) if (sel_blk and str(sel_blk.get("phrase_id")) in g) else None
         can_upd_chd = sel_src is not None and sel_src.is_derived and getattr(sel_src.origin, "command", "") == "phrase.chords"
-        if can_upd_chd and (cur_y + 23.0 <= max_y):
-            nb.button("btn_lab_chd_update", "↻ Update Selected Chords", accent=C.from_hex(0x0284C7), rect=(ix, cur_y, iw, 23.0))
-            cur_y += 26.0
-        if cur_y + 14.0 <= max_y:
-            mc_sum = mode_characteristic_summary(cur_key)
-            foot = f"◆ {mc_sum}" if mc_sum else "●T Home · ●S Travel · ●D Tens · ●M Mode · ●B Borrow"
-            sc.text(ix, cur_y, self._trunc(foot, iw, 7.6), font_size=7.6, mono=True, color=C.from_hex(0x64748B))
+        if can_upd_chd and (cur_y + 22.0 <= max_y):
+            nb.button("btn_lab_chd_update", "↻ Update Selected Chords", accent=C.from_hex(0x0284C7), rect=(ix, cur_y, iw, 22.0))
 
     # --- Piano Roll Harmonic Tone-Role Distinction (`SPEC-081` / `WRK-083`) ---
 
