@@ -1535,6 +1535,139 @@ class ProvenanceGraph:
         self._nodes[nid] = copy_node
         return copy_node
 
+    def duplicate_node(
+        self,
+        source_node_id: str,
+        *,
+        name: str | None = None,
+        label: str | None = None,
+    ) -> Node:
+        """Clone ANY node into a fresh independent copy in 1 atomic Undo step (`SPEC-082` / `WRK-084`).
+
+        Clones private sub-nodes (`curve` automations on `phrase`/`track`; `gain`/`pan`/`fx_chain`/send
+        decimals on `mix_channel`/`mix_board`) so editing the copy never mutates the original.
+        Preserves `Derivation("phrase.arrange", ...)` for Motif Boards so copies stay native in `ƒ Lab`.
+        """
+        src = self.get(source_node_id)
+
+        # Collision-free `(Copy)` / `(Copy 2)` naming
+        base_disp = (src.name or src.label or (str(src.payload.get("name", "")) if isinstance(src.payload, dict) else "") or src.id).strip()
+        import re as _re
+
+        base_clean = _re.sub(r"\s*\(Copy(?:\s+\d+)?\)\s*$", "", base_disp).strip() or src.id
+        if name is not None and name.strip():
+            new_name = name.strip()
+        else:
+            existing_names = {
+                (n.name or n.label or (str(n.payload.get("name", "")) if isinstance(n.payload, dict) else "")).strip().lower()
+                for n in self._nodes.values()
+                if n.kind == src.kind
+            }
+            cand = f"{base_clean} (Copy)"
+            idx = 2
+            while cand.lower() in existing_names:
+                cand = f"{base_clean} (Copy {idx})"
+                idx += 1
+            new_name = cand
+        new_label = label.strip() if (label is not None and label.strip()) else new_name
+
+        # Snapshot once BEFORE creating any cloned helper sub-nodes or the target node -> 1-step Undo!
+        self._push_undo()
+
+        def _clone_subnode(ref_id: Any, *, sub_name: str = "") -> str | None:
+            rid = str(ref_id or "").strip()
+            if not rid or rid not in self._nodes:
+                return None
+            sn = self._nodes[rid]
+            sp = deepcopy(sn.payload)
+            s_nm = sub_name or (f"{sn.name} (Copy)" if sn.name else "")
+            if isinstance(sp, dict) and "name" in sp and s_nm:
+                sp["name"] = s_nm
+            norm_sp = self._registry.validate_and_normalize(sn.kind, self._infer_missing_auto_durations(sn.kind, sp))
+            new_sid = self._next_id(sn.kind)
+            self._nodes[new_sid] = Node(
+                id=new_sid,
+                kind=sn.kind,
+                payload=norm_sp,
+                content_hash=compute_content_hash(sn.kind, norm_sp),
+                origin=None,
+                name=s_nm,
+                label=s_nm or sn.label,
+                metadata=deepcopy(sn.metadata),
+            )
+            return new_sid
+
+        new_payload = deepcopy(src.payload)
+        if isinstance(new_payload, dict) and "name" in new_payload:
+            new_payload["name"] = new_name
+
+        if src.kind == "phrase" and isinstance(new_payload, dict):
+            autos = new_payload.get("automations")
+            if isinstance(autos, list):
+                for a in autos:
+                    if isinstance(a, dict) and a.get("curve_node_id"):
+                        cid = _clone_subnode(a.get("curve_node_id"))
+                        if cid:
+                            a["curve_node_id"] = cid
+        elif src.kind == "track" and isinstance(new_payload, dict):
+            autos = new_payload.get("automations")
+            if isinstance(autos, list):
+                for a in autos:
+                    if isinstance(a, dict) and a.get("curve_node_id"):
+                        cid = _clone_subnode(a.get("curve_node_id"))
+                        if cid:
+                            a["curve_node_id"] = cid
+        elif src.kind == "mix_channel" and isinstance(new_payload, dict):
+            for field in ("gain_node_id", "pan_node_id", "fx_chain_node_id"):
+                if new_payload.get(field):
+                    cid = _clone_subnode(new_payload.get(field))
+                    if cid:
+                        new_payload[field] = cid
+            if isinstance(new_payload.get("sends"), list):
+                for sd in new_payload["sends"]:
+                    if isinstance(sd, dict) and sd.get("level_node_id"):
+                        cid = _clone_subnode(sd.get("level_node_id"))
+                        if cid:
+                            sd["level_node_id"] = cid
+        elif src.kind == "mix_board" and isinstance(new_payload, dict):
+            for field in ("gain_node_id", "target_lufs_node_id", "fx_chain_node_id"):
+                if new_payload.get(field):
+                    cid = _clone_subnode(new_payload.get(field))
+                    if cid:
+                        new_payload[field] = cid
+
+        norm_payload = self._registry.validate_and_normalize(src.kind, self._infer_missing_auto_durations(src.kind, new_payload))
+        nid = self._next_id(src.kind)
+        new_meta = deepcopy(src.metadata)
+        for k in list(new_meta.keys()):
+            if str(k).startswith("thaw_"):
+                new_meta.pop(k, None)
+
+        new_origin: Derivation | ThawOrigin | None = None
+        if isinstance(src.origin, Derivation) and src.origin.command == "phrase.arrange":
+            new_origin = Derivation(
+                command=src.origin.command,
+                inputs={k: tuple(v) for k, v in src.origin.inputs.items()},
+                output_key=src.origin.output_key,
+                params=deepcopy(src.origin.params),
+                recipe_hash=src.origin.recipe_hash,
+                invocation_hash=src.origin.invocation_hash,
+            )
+
+        dup_node = Node(
+            id=nid,
+            kind=src.kind,
+            payload=norm_payload,
+            content_hash=compute_content_hash(src.kind, norm_payload),
+            origin=new_origin,
+            name=new_name,
+            label=new_label,
+            metadata=new_meta,
+        )
+        self._nodes[nid] = dup_node
+        self._invalidate_caches()
+        return dup_node
+
     def detach_thaw_origin(self, node_id: str) -> Node:
         """Remove the `ThawOrigin` lineage link from a thawed node, making it a standalone source node."""
         node = self.get(node_id)

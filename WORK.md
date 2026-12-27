@@ -17,6 +17,11 @@
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-067`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
 
+### WRK-084: [Local] Universal Node Duplication (`node.duplicate` & DAG Right-Click `✦ Duplicate as New`) (`SPEC-082`)
+- **Because:** Right-clicking a `phrase`, `voice`, `track`, `mix_board`, `mix_channel`, `fx_chain`, `curve`, `score`, `decimal`, `text`, or `realization` on the DAG Canvas or Outliner offered no universal `"Duplicate as New"` action to clone any node cleanly into an independent editable copy.
+- **Spec:** `specs/082-universal-node-duplicate.md`
+- **Postcondition:** Shipped pure-stdlib `ProvenanceGraph.duplicate_node()` (`core/graph.py`: atomic 1-step Undo, collision-free `(Copy)` / `(Copy N)` naming, private sub-node cloning for `phrase`/`track` automation curves and `mix_channel`/`mix_board` gain/pan/FX/send decimals, preserving `phrase.arrange` Motif Boards), fail-closed `node.duplicate` CommandBus verb (`ui/cmd/procedural_lab.py`), and universal `✦ Duplicate as New` entry in `ui/gesso_app.py::_build_context_menu_items()` (`1997 L <= 2000 L`) across DAG Canvas, Left Outliner, Breadcrumb chips, `ƒ Lab`, and Node Inspector — verified by `tests/test_wrk084_universal_node_duplicate.py` + headless/compat suites (`13 passed in 8.39s`), visually inspected `/tmp/wrk084_dag_context_menu_duplicate.png` (zero overlap/tofu), and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
+
 ### WRK-083: [Local] Functional Harmony Chord Generator (`core/harmony.py` + `♫ Chd` Studio) & Piano Roll Tone-Role Distinction (`SPEC-081`)
 - **Because:** `phrase.chords` previously turned raw chord text into jumping root-position blocks with no harmonic function awareness, no Melody → Chords Viterbi harmonizer, no pin-locked inpainting or 1-click functional/modal/borrowed substitutes, and Piano Roll `Mask` shading collapsed every non-chord tone into a single purple "outside" bucket instead of separating Root, Chord Tone, Modal Characteristic Color, In-Scale Tension (`9/11/13`), and Chromatic Outside.
 - **Spec:** `specs/081-functional-harmony-chord-generator-and-tone-roles.md`

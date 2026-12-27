@@ -1552,10 +1552,7 @@ class GessoStudioApp(
                 items.append(("↻ Recompute", format_command("node.recompute", nid, **{"async": True}), 0x0EA5E9))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
             deps = self.controller.graph.downstream(nid, recursive=True)
-            if deps:
-                items.append((f"× Delete Node (+{len(deps)} deps)", format_command("node.delete", nid, cascade=True), 0xEF4444))
-            else:
-                items.append(("× Delete Node", format_command("node.delete", nid), 0xEF4444))
+            items.append((f"× Delete Node (+{len(deps)} deps)" if deps else "× Delete Node", format_command("node.delete", nid, cascade=bool(deps) or None), 0xEF4444))
         elif node.kind == "phrase":
             items.append(("♪ Open Editor", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
             items.append(("→ Continue New Phrase", format_command("phrase.continue", nid, open=True), 0x0EA5E9))
@@ -1590,10 +1587,7 @@ class GessoStudioApp(
                 items.append(("Detach Origin", format_command("node.detach", nid), 0x818CF8))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
             deps = self.controller.graph.downstream(nid, recursive=True)
-            if deps:
-                items.append((f"× Delete Phrase (+{len(deps)} deps)", format_command("node.delete", nid, cascade=True), 0xEF4444))
-            else:
-                items.append(("× Delete Phrase", format_command("node.delete", nid), 0xEF4444))
+            items.append((f"× Delete Phrase (+{len(deps)} deps)" if deps else "× Delete Phrase", format_command("node.delete", nid, cascade=bool(deps) or None), 0xEF4444))
         elif node.kind == "score":
             items.append(("♬ Open Partituuri", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
             items.append(("✦ Render → Track", format_command("score.to_track", nid, seed=self.seed_value, **{"async": True}), 0xA855F7))
@@ -1641,10 +1635,13 @@ class GessoStudioApp(
                 items.append(("Detach Origin", format_command("node.detach", nid), 0x818CF8))
             items.append(("◈ Focus in Canvas", format_command("view.focus", nid, open_editor=False), 0x64748B))
             deps = self.controller.graph.downstream(nid, recursive=True)
-            if deps:
-                items.append((f"× Delete Node (+{len(deps)} deps)", format_command("node.delete", nid, cascade=True), 0xEF4444))
-            else:
-                items.append(("× Delete Node", format_command("node.delete", nid), 0xEF4444))
+            items.append((f"× Delete Node (+{len(deps)} deps)" if deps else "× Delete Node", format_command("node.delete", nid, cascade=bool(deps) or None), 0xEF4444))
+        ins_at = (
+            max(0, len(items) - 2)
+            if node.kind == "decimal"
+            else (1 if (items and "Open " in items[0][0]) else 0)
+        )
+        items.insert(ins_at, ("✦ Duplicate as New", format_command("node.duplicate", nid), 0x10B981))
         return items
 
     def _replaceable_named_nodes(self, node: Node) -> list[tuple[str, str]]:
@@ -1681,7 +1678,7 @@ class GessoStudioApp(
         vw, vh = self._logical_viewport()
         mw = 326.0
         vis_items = items[:16]
-        row_step = 28.0 if len(vis_items) > 11 else 32.0
+        row_step = 28.0 if len(vis_items) > 12 else 32.0
         mh = actions_y + len(vis_items) * row_step + 8.0
         mx = max(8.0, min(screen_x, vw - mw - 8.0))
         my = max(44.0, min(screen_y, vh - mh - 42.0))

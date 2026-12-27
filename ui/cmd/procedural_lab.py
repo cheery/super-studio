@@ -68,6 +68,24 @@ class CmdProceduralLabMixin:
             canon = format_command("node.replace", old_id, new_id, delete_old=del_old)
             return f"Replaced {old_id} -> {new_id}", res, True, canon
 
+        if v == "node.duplicate":
+            if len(args) < 1:
+                raise ValueError('Usage: node.duplicate <id> [name="..."] [open=false]')
+            nid = self._resolve_node_ref(args[0])
+            custom_name = kw.get("name")
+            open_ed = _as_bool(kw.get("open"), False)
+            with c._lock:
+                dup = g.duplicate_node(nid, name=custom_name)
+                c._save()
+                res = {"node": c._serialize_node(dup)}
+            new_id = str(dup.id)
+            if open_ed:
+                self._call_hook("view_focus", new_id, True)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command("node.duplicate", nid, name=custom_name, open=True if open_ed else None)
+            return f"Duplicated {nid} -> {new_id} ({dup.name or new_id})", res, True, canon
+
         if v == "node.thaw":
             if len(args) < 1:
                 raise ValueError("Usage: node.thaw <id> [bind_tag=<tag>]")
