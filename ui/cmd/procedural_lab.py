@@ -108,19 +108,24 @@ class CmdProceduralLabMixin:
                 c._save()
                 new_node = imp["node"]
                 comp = imp.get("companion_phrase")
+                comp_v = imp.get("companion_voice")
                 res = {
                     "node": c._serialize_node(new_node),
                     "imported_from": imp["imported_from"],
                     "copied_files": imp["copied_files"],
                     "companion_phrase": c._serialize_node(comp) if comp is not None else None,
+                    "companion_voice": c._serialize_node(comp_v) if comp_v is not None else None,
                 }
             self._call_hook("on_node_selected", str(new_node.id))
             src_p = imp["imported_from"]["project"]
             canon = format_command("project.import", args[0], args[1], name=kw.get("name"))
-            if comp is not None and imp.get("companion_phrase_created"):
-                msg = f"Pulled take `{new_node.name or new_node.id}` + phrase `{comp.name or comp.id}` ← {src_p}"
-            elif comp is not None:
-                msg = f"Pulled take `{new_node.name or new_node.id}` (linked phrase `{comp.name or comp.id}`) ← {src_p}"
+            extras: list[str] = []
+            if comp is not None:
+                extras.append(f"phrase `{comp.name or comp.id}`")
+            if comp_v is not None:
+                extras.append(f"voice `{comp_v.name or comp_v.id}`")
+            if extras:
+                msg = f"Pulled take `{new_node.name or new_node.id}` + {' + '.join(extras)} ← {src_p}"
             else:
                 msg = f"Pulled {new_node.kind} `{new_node.name or new_node.id}` ← {src_p}"
             return msg, res, True, canon

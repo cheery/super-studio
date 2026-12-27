@@ -52,6 +52,7 @@ class GessoProjectsModalMixin:
         self._proj_imp_scroll: int = 0
         self._proj_imp_status: str = ""
         self._proj_imp_playing_id: str = ""
+        self._proj_imp_confirm_dup_id: str = ""
         self._proj_imp_preview_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._export_modal_status: str = ""
         self._export_modal_err: str = ""
@@ -142,6 +143,7 @@ class GessoProjectsModalMixin:
         self._proj_import_assets = []
         self._proj_imp_status = ""
         self._proj_imp_playing_id = ""
+        self._proj_imp_confirm_dup_id = ""
         self._proj_imp_preview_cache.clear()
         self.show_export_modal = False
         self.show_cartridge_browser = False
@@ -447,9 +449,23 @@ class GessoProjectsModalMixin:
             self._proj_imp_search = ""
             self._proj_imp_scroll = 0
             self._proj_imp_status = ""
+            self._proj_imp_confirm_dup_id = ""
             self._proj_modal_err = ""
         except Exception as exc:
             self._proj_modal_err = f"Cannot inspect project: {exc}"
+
+    def _imported_source_node_counts(self, src_project_slug: str) -> dict[str, int]:
+        """Return `{source_node_id: count}` of assets from `src_project_slug` already in active graph."""
+        counts: dict[str, int] = {}
+        if not src_project_slug:
+            return counts
+        for n in self.controller.graph.nodes():
+            im = n.metadata.get("imported_from") if isinstance(n.metadata, dict) else None
+            if isinstance(im, dict) and str(im.get("project") or "") == src_project_slug:
+                sid = str(im.get("node_id") or "").strip()
+                if sid:
+                    counts[sid] = counts.get(sid, 0) + 1
+        return counts
 
     def _stop_import_crate_preview(self) -> None:
         was_playing = bool(self._proj_imp_playing_id)
@@ -569,6 +585,9 @@ class GessoProjectsModalMixin:
         self._proj_imp_visible_ids = []
         if self._proj_imp_playing_id and not self.is_playing:
             self._proj_imp_playing_id = ""
+        src_slug = Path(self._proj_import_src_path).name if self._proj_import_src_path else ""
+        pulled_counts = self._imported_source_node_counts(src_slug)
+        pulled_in_view = sum(1 for it in items if pulled_counts.get(str(it["id"]), 0) > 0)
         if not items:
             ov.text(mx + 26.0, list_y + 16.0, "No matching importable assets in this project.", font_size=10.5, mono=True, color=C.from_hex(0x64748B))
         else:
@@ -580,20 +599,26 @@ class GessoProjectsModalMixin:
                 self._proj_imp_visible_ids.append(nid)
                 can_play = str(it.get("kind") or "") in AUDIBLE_IMPORT_KINDS
                 is_playing_row = can_play and self._proj_imp_playing_id == nid and self.is_playing
+                pulled_n = pulled_counts.get(nid, 0)
+                is_confirm_dup = pulled_n > 0 and self._proj_imp_confirm_dup_id == nid
+                row_fill = 0x12263A if is_playing_row else (0x0D1E21 if pulled_n > 0 else 0x0F172A)
+                row_bdr = 0x38BDF8 if is_playing_row else (0x0F766E if pulled_n > 0 else 0x1E293B)
                 ov.rounded_rect(
                     mx + 18.0, ry, mw - 36.0, row_h - 4.0, corner_radius=5.0,
-                    fill=C.from_hex(0x12263A if is_playing_row else 0x0F172A),
-                    border_width=1.2 if is_playing_row else 0.9,
-                    border_color=C.from_hex(0x38BDF8 if is_playing_row else 0x1E293B),
+                    fill=C.from_hex(row_fill),
+                    border_width=1.2 if (is_playing_row or pulled_n > 0) else 0.9,
+                    border_color=C.from_hex(row_bdr),
                 )
                 blbl, bcol = _IMP_KIND_BADGE.get(str(it["kind"]), (str(it["kind"]).upper()[:5], 0x94A3B8))
                 ov.rounded_rect(mx + 24.0, ry + 6.0, 50.0, 19.0, corner_radius=3.5, fill=C.from_hex(0x162238), border_width=0.8, border_color=C.from_hex(bcol))
                 ov.text(mx + 29.0, ry + 10.0, blbl, font_size=8.2, mono=True, bold=True, color=C.from_hex(bcol))
                 txt_w = mw - (218.0 if can_play else 186.0)
+                name_prefix = "✓ " if pulled_n > 0 else ""
                 ov.text(
                     mx + 82.0, ry + 4.0,
-                    self._trunc(str(it["name"]), txt_w, 10.4, bold=True),
-                    font_size=10.4, bold=True, color=C.from_hex(0xF8FAFC if is_playing_row else 0xF1F5F9),
+                    self._trunc(f"{name_prefix}{it['name']}", txt_w, 10.4, bold=True),
+                    font_size=10.4, bold=True,
+                    color=C.from_hex(0xF8FAFC if is_playing_row else (0x99F6E4 if pulled_n > 0 else 0xF1F5F9)),
                 )
                 ov.text(
                     mx + 82.0, ry + 18.0,
@@ -608,10 +633,17 @@ class GessoProjectsModalMixin:
                         rect=(mx + mw - 126.0, ry + 4.0, 28.0, 24.0),
                         layer=10,
                     )
+                if is_confirm_dup:
+                    p_lbl, p_acc = "+ Again?", 0xD97706
+                elif pulled_n > 0:
+                    p_lbl = f"✓ ×{pulled_n}" if pulled_n > 1 else "✓ Pulled"
+                    p_acc = 0x334155
+                else:
+                    p_lbl, p_acc = "+ Pull", 0x10B981
                 nb.button(
                     f"btn_proj_imp_pull_{slot_i}",
-                    "+ Pull",
-                    accent=C.from_hex(0x10B981),
+                    p_lbl,
+                    accent=C.from_hex(p_acc),
                     rect=(mx + mw - 94.0, ry + 4.0, 68.0, 24.0),
                     layer=10,
                 )
@@ -624,7 +656,8 @@ class GessoProjectsModalMixin:
         elif self._proj_imp_status:
             ov.text(mx + 14.0, status_y, self._trunc(self._proj_imp_status, mw - 28.0, 9.6, mono=True, bold=True), font_size=9.6, mono=True, bold=True, color=C.from_hex(0x34D399))
         else:
-            cnt_s = f"{len(items)} asset(s) · ▶ Preview before pulling · Copies files & stamps ↖ origin · 1-step Undo"
+            in_part = f" ({pulled_in_view} already in project)" if pulled_in_view else ""
+            cnt_s = f"{len(items)} asset(s){in_part} · ▶ Preview · Copies files & stamps ↖ origin · 1-step Undo"
             ov.text(mx + 14.0, status_y, self._trunc(cnt_s, mw - 28.0, 9.4, mono=True), font_size=9.4, mono=True, color=C.from_hex(0x64748B))
         ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
 
@@ -1150,6 +1183,14 @@ class GessoProjectsModalMixin:
             def _ha(ctx: Any) -> None:
                 if 0 <= slot_idx < len(self._proj_imp_visible_ids) and self._proj_import_src_path:
                     nid = self._proj_imp_visible_ids[slot_idx]
+                    src_slug = Path(self._proj_import_src_path).name
+                    already_n = self._imported_source_node_counts(src_slug).get(nid, 0)
+                    if already_n > 0 and self._proj_imp_confirm_dup_id != nid:
+                        self._proj_imp_confirm_dup_id = nid
+                        self._proj_modal_err = ""
+                        self._proj_imp_status = f"Already in project (×{already_n}) — click '+ Again?' to pull another copy."
+                        return
+                    self._proj_imp_confirm_dup_id = ""
                     self._proj_modal_err = ""
                     res = self.run_command(format_command("project.import", self._proj_import_src_path, nid), ctx=ctx, toast=True)
                     if res.ok:

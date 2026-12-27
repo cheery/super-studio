@@ -1078,6 +1078,7 @@ class ProvenanceGraph:
         name: str = "",
         label: str = "",
         metadata: Mapping[str, Any] | None = None,
+        _record_undo: bool = True,
     ) -> Node:
         """Create (or idempotently reuse) a single immutable derived node."""
         if not command.strip():
@@ -1125,7 +1126,8 @@ class ProvenanceGraph:
             label=label,
             metadata=deepcopy(dict(metadata or {})),
         )
-        self._push_undo()
+        if _record_undo:
+            self._push_undo()
         self._nodes[nid] = node
         return node
 

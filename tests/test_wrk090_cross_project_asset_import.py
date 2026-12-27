@@ -309,9 +309,9 @@ def test_seed_project_flag_song_info_projects_modal_and_album_status(tmp_path: P
 
 
 def test_wrk090_pre_pull_preview_and_take_brings_source_phrase(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """WRK-090+: Pre-pull `▶`/`■` audition for Phrase/Voice/Take/FX AND pulling a Take brings its source Phrase."""
-    from core.models import Derivation
+    """WRK-090+: Pre-pull `▶`/`■` audition, `✓ Pulled` guard, AND pulling a derived Take brings Phrase + Voice & stays live-recomputable."""
     from engine.project_import import render_import_asset_preview
+    from engine.wasm_synth_engine import WasmSynthEngine
 
     projs_root = tmp_path / "projects"
     projs_root.mkdir(parents=True)
@@ -321,17 +321,25 @@ def test_wrk090_pre_pull_preview_and_take_brings_source_phrase(tmp_path: Path, m
     src_dir = projs_root / "bossa_src"
     ids = _seed_source_project(src_dir)
 
-    # Link the source realization take to its source phrase + voice via canonical `derive_node`!
+    # Link the source realization take to its source phrase + voice + bpm + key via canonical `audio.render.wasm_synth`!
     src_app = StudioApp(src_dir, engines={})
     rz = src_app.graph.get(ids["realization"])
     p_node = src_app.graph.get(ids["phrase"])
     v_node = src_app.graph.get(ids["voice"])
+    bpm_n = src_app.graph.get_tag_node("project.bpm")
+    key_n = src_app.graph.get_tag_node("project.key")
+    deriv_inputs = {"phrase": p_node.id, "voice": v_node.id}
+    if bpm_n is not None:
+        deriv_inputs["bpm"] = bpm_n.id
+    if key_n is not None:
+        deriv_inputs["key"] = key_n.id
     deriv_take = src_app.graph.derive(
-        "render.realization",
-        {"phrase": p_node.id, "voice": v_node.id},
+        "audio.render.wasm_synth",
+        deriv_inputs,
         "realization",
         dict(rz.payload),
-        params={"seed": 42},
+        output_key="audio",
+        params={"seed": 42, "sample_rate": 48000, "section_name": "Bossa Rhodes Take"},
         name="Bossa Rhodes Take",
     )
     src_app._save()
@@ -349,39 +357,61 @@ def test_wrk090_pre_pull_preview_and_take_brings_source_phrase(tmp_path: Path, m
     with pytest.raises(ValueError):
         render_import_asset_preview(src_dir, ids["curve"])
 
-    # 2. Pulling `deriv_take` automatically pulls its companion source `phrase` (+ private curve) in ONE Undo step!
+    # 2. Pulling `deriv_take` automatically pulls its companion source `phrase` (+ private curve) AND `voice` as a LIVE recomputable derivation!
     dst_dir = projs_root / "new_bossa_song"
-    dst_app = StudioApp(dst_dir, engines={})
+    dst_app = StudioApp(dst_dir, engines={"wasm_synth": WasmSynthEngine()})
     before_ids = {n.id for n in dst_app.graph.nodes()}
     imp = import_node_from_project(dst_app.graph, dst_dir, src_dir, deriv_take.id)
     new_take = imp["node"]
     comp_phr = imp["companion_phrase"]
+    comp_voice = imp["companion_voice"]
+    assert new_take.is_derived is True
     assert comp_phr is not None and imp["companion_phrase_created"] is True
-    assert comp_phr.kind == "phrase"
-    assert comp_phr.name == "Midnight Rhodes Motif"
+    assert comp_voice is not None and imp["companion_voice_created"] is True
+    assert comp_phr.kind == "phrase" and comp_phr.name == "Midnight Rhodes Motif"
+    assert comp_voice.kind == "voice" and comp_voice.name == "Smoky Rhodes"
     assert comp_phr.metadata["imported_from"]["project"] == "bossa_src"
     assert comp_phr.metadata["imported_from"]["node_id"] == p_node.id
-    assert new_take.metadata["source_phrase_id"] == comp_phr.id
+    assert comp_voice.metadata["imported_from"]["project"] == "bossa_src"
+    assert comp_voice.metadata["imported_from"]["node_id"] == v_node.id
     assert not dst_app.graph.is_stale(new_take.id)
     # Companion phrase's private automation curve was ALSO cloned & remapped!
     assert len(comp_phr.payload.get("automations") or ()) == 1
     comp_cid = comp_phr.payload["automations"][0]["curve_node_id"]
     assert comp_cid in dst_app.graph and comp_cid != ids["curve"]
 
-    # Pulling the same take a 2nd time reuses the already-imported companion phrase (no duplicate phrase!)
+    # Editing the imported companion phrase marks the imported take STALE -> `recompute_node` re-renders it cleanly!
+    old_sha = str(new_take.payload["audio_sha256"])
+    pp = comp_phr.payload_copy()
+    pp["notes"] = [dict(nt, pitch=int(nt["pitch"]) + 2) for nt in pp["notes"]]
+    dst_app.graph.update_node(comp_phr.id, pp)
+    assert dst_app.graph.is_stale(new_take.id) is True
+    rep = dst_app.runner.recompute_node(dst_app.graph, new_take.id)
+    assert new_take.id in rep.refreshed_ids
+    assert dst_app.graph.is_stale(new_take.id) is False
+    recomputed_take = dst_app.graph.get(new_take.id)
+    assert str(recomputed_take.payload["audio_sha256"]) != old_sha
+    assert (dst_dir / "audio" / f"{recomputed_take.payload['audio_sha256']}.wav").is_file()
+
+    # Undo recompute + undo phrase edit -> back to pulled state, then test deduplication on 2nd pull & 1-step Undo!
+    assert dst_app.graph.undo() is True
+    assert dst_app.graph.undo() is True
     phr_cnt_before_2nd = len(dst_app.graph.nodes(kind="phrase"))
+    voi_cnt_before_2nd = len(dst_app.graph.nodes(kind="voice"))
     imp2 = import_node_from_project(dst_app.graph, dst_dir, src_dir, deriv_take.id)
-    assert imp2["companion_phrase"] is not None
-    assert imp2["companion_phrase"].id == comp_phr.id
+    assert imp2["companion_phrase"] is not None and imp2["companion_phrase"].id == comp_phr.id
+    assert imp2["companion_voice"] is not None and imp2["companion_voice"].id == comp_voice.id
     assert imp2["companion_phrase_created"] is False
+    assert imp2["companion_voice_created"] is False
     assert len(dst_app.graph.nodes(kind="phrase")) == phr_cnt_before_2nd
+    assert len(dst_app.graph.nodes(kind="voice")) == voi_cnt_before_2nd
     assert dst_app.graph.undo() is True  # undo 2nd pull
 
-    # 1-step Undo removes BOTH the take AND its companion phrase + curve atomically!
+    # 1-step Undo removes the take, its companion phrase + curve, AND its companion voice atomically!
     assert dst_app.graph.undo() is True
     assert {n.id for n in dst_app.graph.nodes()} == before_ids
 
-    # 3. Headless Gesso verification: `▶`/`■` preview toggle in Crate + pulling take shows Phrase -> Take in Local Lineage!
+    # 3. Headless Gesso verification: `▶`/`■` preview, `✓ Pulled` on Take + Phrase + Voice, `+ Again?` guard, & Local Lineage DAG!
     with GessoStudioApp(dst_dir, enable_audio=False) as studio:
         gesso = studio.gesso
 
@@ -414,7 +444,7 @@ def test_wrk090_pre_pull_preview_and_take_brings_source_phrase(tmp_path: Path, m
             assert studio._proj_imp_playing_id == ""
             assert studio.is_playing is False
 
-            # Switch to `◎ Take` tab and pull `Bossa Rhodes Take` -> brings companion phrase + links in Local Lineage!
+            # Switch to `◎ Take` tab and pull `Bossa Rhodes Take` -> brings companion Phrase + Voice!
             _click(ui, "btn_proj_imp_kind_realization")
             ui.apply(studio.notebook.build_update_messages())
             take_idx = next(
@@ -422,7 +452,32 @@ def test_wrk090_pre_pull_preview_and_take_brings_source_phrase(tmp_path: Path, m
                 if nid == deriv_take.id
             )
             _click(ui, f"btn_proj_imp_pull_{take_idx}")
-            assert "+ phrase" in studio._proj_imp_status
+            assert "+ phrase" in studio._proj_imp_status and "+ voice" in studio._proj_imp_status
+
+            # Verify already-pulled guard: Take, companion Phrase, AND companion Voice ALL show `✓ Pulled` in the Crate!
+            _click(ui, "btn_proj_imp_kind_all")
+            msgs_after = studio.notebook.build_update_messages()
+            ui.apply(msgs_after)
+            wm_after = {w["id"]: w for w in msgs_after[-1]["doc"]["widgets"]}
+            phr_idx = studio._proj_imp_visible_ids.index(p_node.id)
+            voi_idx = studio._proj_imp_visible_ids.index(v_node.id)
+            tk_idx = studio._proj_imp_visible_ids.index(deriv_take.id)
+            assert wm_after[f"btn_proj_imp_pull_{phr_idx}"]["label"] == "✓ Pulled"
+            assert wm_after[f"btn_proj_imp_pull_{voi_idx}"]["label"] == "✓ Pulled"
+            assert wm_after[f"btn_proj_imp_pull_{tk_idx}"]["label"] == "✓ Pulled"
+            Path("/tmp/wrk090_crate_already_pulled.png").write_bytes(ui.render_png())
+
+            # First click on `✓ Pulled` arms `+ Again?` without duplicating!
+            node_cnt_before_guard = len(studio.controller.graph.nodes())
+            _click(ui, f"btn_proj_imp_pull_{voi_idx}")
+            assert len(studio.controller.graph.nodes()) == node_cnt_before_guard
+            assert studio._proj_imp_confirm_dup_id == v_node.id
+            msgs_arm = studio.notebook.build_update_messages()
+            ui.apply(msgs_arm)
+            wm_arm = {w["id"]: w for w in msgs_arm[-1]["doc"]["widgets"]}
+            assert wm_arm[f"btn_proj_imp_pull_{voi_idx}"]["label"] == "+ Again?"
+
+            # Close modal and open Local Lineage DAG -> shows real Derivation edges (Phrase + Voice + BPM + Key -> Take)!
             _click(ui, "btn_close_projects")
             studio.run_command("view.lineage")
             ui.apply(studio.notebook.build_update_messages())

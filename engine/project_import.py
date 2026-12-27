@@ -195,12 +195,18 @@ def _clone_phrase_into_target(
             cid = str(au_copy.get("curve_node_id") or "").strip()
             if cid and cid in src_graph and src_graph.get(cid).kind == "curve":
                 sc = src_graph.get(cid)
+                c_imp = {
+                    "project": proj_slug,
+                    "project_name": proj_name,
+                    "node_id": sc.id,
+                    "node_name": sc.name.strip() or sc.label.strip() or sc.id,
+                }
                 c_node = target_graph.create_node(
                     "curve",
                     deepcopy(sc.payload),
                     name=sc.name,
                     label=sc.label,
-                    metadata={**deepcopy(sc.metadata), "imported_from": dict(imp_meta)},
+                    metadata={**deepcopy(sc.metadata), "imported_from": c_imp},
                     _record_undo=False,
                 )
                 au_copy["curve_node_id"] = c_node.id
@@ -259,12 +265,69 @@ def _find_source_phrase_of_realization(src_graph: ProvenanceGraph, rz_node: Node
     return None
 
 
-def _find_already_imported_phrase(target_graph: ProvenanceGraph, proj_slug: str, src_phrase_id: str) -> Node | None:
-    for n in target_graph.nodes(kind="phrase"):
+def _prepare_voice_payload_and_copy_files(
+    src_voice: Node, src_dir: Path, target_project_dir: Path
+) -> tuple[dict[str, Any], list[str]]:
+    """Deep-copy `voice` payload and copy any project-local timbre/sampler/`.scl` files into target project."""
+    payload = deepcopy(src_voice.payload)
+    copied: list[str] = []
+    tref = str(payload.get("timbre_ref") or "").strip()
+    if tref:
+        sf = _resolve_existing_file(tref, src_dir)
+        if sf is not None and src_dir in sf.parents:
+            new_rel = _copy_asset_file(sf, target_project_dir, subdir="audio")
+            payload["timbre_ref"] = new_rel
+            copied.append(new_rel)
+    samp = payload.get("sampler")
+    if isinstance(samp, dict):
+        sap = str(samp.get("source_audio_path") or "").strip()
+        sf = _resolve_existing_file(sap, src_dir) if sap else None
+        if sf is not None:
+            new_rel = _copy_asset_file(sf, target_project_dir, subdir="audio")
+            samp["source_audio_path"] = new_rel
+            samp.pop("source_take_id", None)
+            copied.append(new_rel)
+    tun = payload.get("tuning")
+    if isinstance(tun, dict):
+        scl = str(tun.get("scl_path") or "").strip()
+        sf = _resolve_existing_file(scl, src_dir) if scl else None
+        if sf is not None and src_dir in sf.parents:
+            new_rel = _copy_asset_file(sf, target_project_dir, subdir="assets")
+            tun["scl_path"] = new_rel
+            copied.append(new_rel)
+    return payload, copied
+
+
+def _find_already_imported_node(
+    target_graph: ProvenanceGraph, kind: str, proj_slug: str, src_node_id: str
+) -> Node | None:
+    for n in target_graph.nodes(kind=kind):
         im = n.metadata.get("imported_from") if isinstance(n.metadata, dict) else None
-        if isinstance(im, dict) and im.get("project") == proj_slug and im.get("node_id") == src_phrase_id:
+        if isinstance(im, dict) and im.get("project") == proj_slug and im.get("node_id") == src_node_id:
             return n
     return None
+
+
+def _find_source_voice_of_realization(src_graph: ProvenanceGraph, rz_node: Node) -> Node | None:
+    cand_ids = _origin_input_ids(rz_node, "voice")
+    if isinstance(rz_node.origin, ThawOrigin) and rz_node.origin.source_node_id in src_graph:
+        cand_ids.extend(_origin_input_ids(src_graph.get(rz_node.origin.source_node_id), "voice"))
+    for vid in cand_ids:
+        if vid in src_graph and src_graph.get(vid).kind == "voice":
+            return src_graph.get(vid)
+    return None
+
+
+def _find_source_lyrics_of_realization(src_graph: ProvenanceGraph, rz_node: Node) -> Node | None:
+    cand_ids = _origin_input_ids(rz_node, "lyrics")
+    for lid in cand_ids:
+        if lid in src_graph and src_graph.get(lid).kind == "text":
+            return src_graph.get(lid)
+    return None
+
+
+def _find_already_imported_phrase(target_graph: ProvenanceGraph, proj_slug: str, src_phrase_id: str) -> Node | None:
+    return _find_already_imported_node(target_graph, "phrase", proj_slug, src_phrase_id)
 
 
 def import_node_from_project(
@@ -318,31 +381,21 @@ def import_node_from_project(
         payload.pop("pending", None)
         copied_files.append(f"audio/{dest_wav.name}")
     elif src_node.kind == "voice":
-        # Copy optional timbre reference, sampler WAV, or Scala `.scl` tuning file if local to source project
-        tref = str(payload.get("timbre_ref") or "").strip()
-        if tref:
-            sf = _resolve_existing_file(tref, src_dir)
-            if sf is not None and src_dir in sf.parents:
-                new_rel = _copy_asset_file(sf, target_project_dir, subdir="audio")
-                payload["timbre_ref"] = new_rel
-                copied_files.append(new_rel)
-        samp = payload.get("sampler")
-        if isinstance(samp, dict):
-            sap = str(samp.get("source_audio_path") or "").strip()
-            sf = _resolve_existing_file(sap, src_dir) if sap else None
-            if sf is not None:
-                new_rel = _copy_asset_file(sf, target_project_dir, subdir="audio")
-                samp["source_audio_path"] = new_rel
-                samp.pop("source_take_id", None)
-                copied_files.append(new_rel)
-        tun = payload.get("tuning")
-        if isinstance(tun, dict):
-            scl = str(tun.get("scl_path") or "").strip()
-            sf = _resolve_existing_file(scl, src_dir) if scl else None
-            if sf is not None and src_dir in sf.parents:
-                new_rel = _copy_asset_file(sf, target_project_dir, subdir="assets")
-                tun["scl_path"] = new_rel
-                copied_files.append(new_rel)
+        payload, v_files = _prepare_voice_payload_and_copy_files(src_node, src_dir, target_project_dir)
+        copied_files.extend(v_files)
+
+    # Pre-copy companion voice files before pushing Undo when pulling a derived `realization` take!
+    src_comp_phr: Node | None = None
+    src_comp_voice: Node | None = None
+    src_comp_lyrics: Node | None = None
+    comp_voice_payload: dict[str, Any] | None = None
+    if src_node.kind == "realization" and include_source_phrase:
+        src_comp_phr = _find_source_phrase_of_realization(src_graph, src_node)
+        src_comp_voice = _find_source_voice_of_realization(src_graph, src_node)
+        src_comp_lyrics = _find_source_lyrics_of_realization(src_graph, src_node)
+        if src_comp_voice is not None and _find_already_imported_node(target_graph, "voice", proj_slug, src_comp_voice.id) is None:
+            comp_voice_payload, cv_files = _prepare_voice_payload_and_copy_files(src_comp_voice, src_dir, target_project_dir)
+            copied_files.extend(cv_files)
 
     new_name = _unique_import_name(target_graph, custom_name or src_disp, src_node.kind)
     if src_node.kind in ("phrase", "voice", "curve", "fx_chain") and "name" in payload:
@@ -353,6 +406,9 @@ def import_node_from_project(
     cloned_aux_ids: list[str] = []
     companion_phrase: Node | None = None
     companion_phrase_created = False
+    companion_voice: Node | None = None
+    companion_voice_created = False
+    companion_lyrics: Node | None = None
     try:
         if src_node.kind == "phrase":
             created, p_aux = _clone_phrase_into_target(
@@ -369,17 +425,16 @@ def import_node_from_project(
             meta_new.pop("mask_phrase_id", None)
             meta_new["imported_from"] = dict(imp_meta)
 
-            # When pulling a `realization` take, also pull its source `phrase` alongside it (deduplicated)!
+            # When pulling a `realization` take, also pull its source `phrase` + `voice` (+ optional `lyrics`)!
             if src_node.kind == "realization" and include_source_phrase:
-                src_phr = _find_source_phrase_of_realization(src_graph, src_node)
-                if src_phr is not None:
-                    existing_phr = _find_already_imported_phrase(target_graph, proj_slug, src_phr.id)
+                if src_comp_phr is not None:
+                    existing_phr = _find_already_imported_phrase(target_graph, proj_slug, src_comp_phr.id)
                     if existing_phr is not None:
                         companion_phrase = existing_phr
                     else:
                         companion_phrase, p_aux = _clone_phrase_into_target(
                             src_graph,
-                            src_phr,
+                            src_comp_phr,
                             target_graph,
                             proj_slug=proj_slug,
                             proj_name=proj_name,
@@ -389,14 +444,119 @@ def import_node_from_project(
                         cloned_aux_ids.extend(p_aux)
                     meta_new["source_phrase_id"] = companion_phrase.id
 
-            created = target_graph.create_node(
-                src_node.kind,
-                payload,
-                name=new_name,
-                label=f"↖ {proj_slug} · {new_name}",
-                metadata=meta_new,
-                _record_undo=False,
-            )
+                if src_comp_voice is not None:
+                    existing_v = _find_already_imported_node(target_graph, "voice", proj_slug, src_comp_voice.id)
+                    if existing_v is not None:
+                        companion_voice = existing_v
+                    else:
+                        v_disp = src_comp_voice.name.strip() or src_comp_voice.label.strip() or src_comp_voice.id
+                        v_name = _unique_import_name(target_graph, v_disp, "voice")
+                        v_pl = comp_voice_payload if comp_voice_payload is not None else deepcopy(src_comp_voice.payload)
+                        if "name" in v_pl:
+                            v_pl["name"] = v_name
+                        v_imp = {
+                            "project": proj_slug,
+                            "project_name": proj_name,
+                            "node_id": src_comp_voice.id,
+                            "node_name": v_disp,
+                        }
+                        v_meta = deepcopy(src_comp_voice.metadata) if isinstance(src_comp_voice.metadata, dict) else {}
+                        v_meta["imported_from"] = v_imp
+                        companion_voice = target_graph.create_node(
+                            "voice",
+                            v_pl,
+                            name=v_name,
+                            label=f"↖ {proj_slug} · {v_name}",
+                            metadata=v_meta,
+                            _record_undo=False,
+                        )
+                        companion_voice_created = True
+                        cloned_aux_ids.append(companion_voice.id)
+
+                if src_comp_lyrics is not None:
+                    existing_l = _find_already_imported_node(target_graph, "text", proj_slug, src_comp_lyrics.id)
+                    if existing_l is not None:
+                        companion_lyrics = existing_l
+                    else:
+                        l_disp = src_comp_lyrics.name.strip() or src_comp_lyrics.label.strip() or src_comp_lyrics.id
+                        l_name = _unique_import_name(target_graph, l_disp, "text")
+                        l_imp = {
+                            "project": proj_slug,
+                            "project_name": proj_name,
+                            "node_id": src_comp_lyrics.id,
+                            "node_name": l_disp,
+                        }
+                        l_meta = deepcopy(src_comp_lyrics.metadata) if isinstance(src_comp_lyrics.metadata, dict) else {}
+                        l_meta["imported_from"] = l_imp
+                        companion_lyrics = target_graph.create_node(
+                            "text",
+                            deepcopy(src_comp_lyrics.payload),
+                            name=l_name,
+                            label=f"↖ {proj_slug} · {l_name}",
+                            metadata=l_meta,
+                            _record_undo=False,
+                        )
+                        cloned_aux_ids.append(companion_lyrics.id)
+
+            # If the source take is a live derived render (`audio.render.*`) and we have both `phrase` & `voice`,
+            # create a REAL recomputable `Derivation` in `target_graph` so editing Phrase/Voice marks it STALE & re-renders!
+            created: Node | None = None
+            if (
+                src_node.kind == "realization"
+                and isinstance(src_node.origin, Derivation)
+                and companion_phrase is not None
+                and companion_voice is not None
+            ):
+                orig = src_node.origin
+                remapped: dict[str, str | list[str]] = {
+                    "phrase": companion_phrase.id,
+                    "voice": companion_voice.id,
+                }
+                if "bpm" in orig.inputs:
+                    t_bpm = target_graph.get_tag_node("project.bpm")
+                    if t_bpm is not None:
+                        remapped["bpm"] = t_bpm.id
+                if "key" in orig.inputs:
+                    t_key = target_graph.get_tag_node("project.key")
+                    if t_key is not None:
+                        remapped["key"] = t_key.id
+                if companion_lyrics is not None:
+                    remapped["lyrics"] = companion_lyrics.id
+                comp_curve_ids = [
+                    str(au.get("curve_node_id") or "").strip()
+                    for au in (companion_phrase.payload.get("automations") or ())
+                    if isinstance(au, dict) and str(au.get("curve_node_id") or "").strip() in target_graph
+                ]
+                if comp_curve_ids:
+                    remapped["auto_curves"] = comp_curve_ids
+
+                # Avoid idempotent no-op if the user explicitly pulled a 2nd copy via `+ Again?`
+                dup_match = target_graph.find_derived(
+                    orig.command, remapped, output_key=orig.output_key, params=orig.params
+                )
+                if dup_match is None:
+                    created = target_graph.derive(
+                        orig.command,
+                        inputs=remapped,
+                        kind="realization",
+                        payload=payload,
+                        output_key=orig.output_key,
+                        params=deepcopy(orig.params),
+                        name=new_name,
+                        label=f"↖ {proj_slug} · {new_name}",
+                        metadata=meta_new,
+                        _record_undo=False,
+                    )
+
+            if created is None:
+                created = target_graph.create_node(
+                    src_node.kind,
+                    payload,
+                    name=new_name,
+                    label=f"↖ {proj_slug} · {new_name}",
+                    metadata=meta_new,
+                    _record_undo=False,
+                )
     except Exception:
         # Roll back partial snapshot on any error
         target_graph.undo()
@@ -409,6 +569,8 @@ def import_node_from_project(
         "cloned_aux_ids": cloned_aux_ids,
         "companion_phrase": companion_phrase,
         "companion_phrase_created": companion_phrase_created,
+        "companion_voice": companion_voice,
+        "companion_voice_created": companion_voice_created,
     }
 
 
