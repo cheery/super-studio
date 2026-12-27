@@ -163,6 +163,116 @@ def apply_preview_fx_pipeline(
     return np.ascontiguousarray(mix_out, dtype=np.float32)
 
 
+def _apply_loop_edge_taper(buf: np.ndarray, loop_frames: int) -> np.ndarray:
+    """Apply click-free cosine fade-in/out around `loop_frames` on a stereo buffer."""
+    out_buf = np.array(buf[: max(len(buf), loop_frames)], dtype=np.float32, copy=True)
+    if len(out_buf) >= loop_frames and loop_frames > 512:
+        fade_n = min(384, loop_frames // 8)
+        ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))
+        out_buf[loop_frames - fade_n : loop_frames] *= ramp_out[:, None]
+        fade_in = min(96, loop_frames // 16)
+        ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_in, dtype=np.float32)))
+        out_buf[:fade_in] *= ramp_in[:, None]
+    return out_buf
+
+
+def build_preview_mixer_channels(
+    stereo: np.ndarray,
+    sample_rate: int,
+    fx_spec: Mapping[str, Any],
+    *,
+    loop_frames: int | None = None,
+    apply_loop_taper: bool = False,
+    extend_tail: bool = True,
+) -> list[dict[str, Any]]:
+    """Build separate live C mixer channels for `preview` and each active Send return bus (`BUG-095`).
+
+    Exposing each send target (e.g. `studio_room`) as its own `LiveAudioEngine` channel gives
+    real per-channel VU metering on send return strips AND zero-latency live gain/pan/mute/solo
+    control on return buses during Preview playback — matching `_sync_audio_for_track()` 1:1.
+    """
+    arr = ensure_stereo_f32(stereo)
+    sr = int(sample_rate)
+    if arr.shape[0] == 0:
+        return [{
+            "key": "preview",
+            "audio": arr,
+            "gain_db": float(fx_spec.get("gain_db", 0.0)),
+            "pan": float(fx_spec.get("pan", 0.0)),
+            "mute": bool(fx_spec.get("mute", False)),
+            "solo": bool(fx_spec.get("solo", False)),
+        }]
+
+    # 1. `preview` channel insert FX
+    fx_mods = list(fx_spec.get("fx_modules") or ())
+    ch_out = process_fx_chain(arr, sr, fx_mods, extend_tail=extend_tail)[0] if fx_mods else arr
+
+    # 2. Separate Send return buses aggregated by target `channel_key`
+    sends = list(fx_spec.get("sends") or ())
+    ch_gain_lin = 10.0 ** (float(fx_spec.get("gain_db", 0.0)) / 20.0)
+    ch_pan = float(fx_spec.get("pan", 0.0))
+    ch_muted = bool(fx_spec.get("mute", False))
+    ret_accum: dict[str, np.ndarray] = {}
+    ret_meta: dict[str, Mapping[str, Any]] = {}
+    for s in sends:
+        tgt_key = str(s.get("channel_key") or s.get("target_id") or "").strip()
+        if not tgt_key or tgt_key.lower() == "preview":
+            continue
+        lvl = max(0.0, min(2.0, float(s.get("level", 0.0))))
+        if lvl <= 1e-4:
+            continue
+        pre = bool(s.get("pre_fader", False))
+        if ch_muted and not pre:
+            continue
+        src = ch_out if pre else _equal_power_pan(ch_out * ch_gain_lin, ch_pan)
+        raw_send = np.ascontiguousarray(src * np.float32(lvl), dtype=np.float32)
+        if tgt_key in ret_accum:
+            prev_b = ret_accum[tgt_key]
+            m_len = max(len(prev_b), len(raw_send))
+            if len(prev_b) < m_len:
+                padded = np.zeros((m_len, 2), dtype=np.float32)
+                padded[: len(prev_b)] = prev_b
+                prev_b = padded
+            prev_b[: len(raw_send)] += raw_send
+            ret_accum[tgt_key] = prev_b
+        else:
+            ret_accum[tgt_key] = raw_send
+            ret_meta[tgt_key] = s
+
+    master_mods = list(fx_spec.get("master_modules") or ())
+    dry_out = process_fx_chain(ch_out, sr, master_mods, extend_tail=extend_tail)[0] if master_mods else ch_out
+    if apply_loop_taper and loop_frames is not None and loop_frames > 512:
+        dry_out = _apply_loop_edge_taper(dry_out, loop_frames)
+
+    channels: list[dict[str, Any]] = [{
+        "key": "preview",
+        "audio": np.ascontiguousarray(dry_out, dtype=np.float32),
+        "gain_db": float(fx_spec.get("gain_db", 0.0)),
+        "pan": float(fx_spec.get("pan", 0.0)),
+        "mute": ch_muted,
+        "solo": bool(fx_spec.get("solo", False)),
+    }]
+
+    for tgt_key, raw_send in ret_accum.items():
+        s = ret_meta[tgt_key]
+        tgt_mods = list(s.get("modules") or ())
+        s_proc = process_fx_chain(raw_send, sr, tgt_mods, extend_tail=extend_tail)[0] if tgt_mods else raw_send
+        if master_mods:
+            s_proc = process_fx_chain(s_proc, sr, master_mods, extend_tail=extend_tail)[0]
+        if apply_loop_taper and loop_frames is not None and loop_frames > 512:
+            s_proc = _apply_loop_edge_taper(s_proc, loop_frames)
+        channels.append({
+            "key": tgt_key,
+            "audio": np.ascontiguousarray(s_proc, dtype=np.float32),
+            "gain_db": float(s.get("gain_db", 0.0)),
+            "pan": float(s.get("pan", 0.0)),
+            "mute": bool(s.get("mute", False)),
+            "solo": bool(s.get("solo", False)),
+        })
+
+    return channels
+
+
 def _render_builtin_synth_note(pitch: int, sample_rate: int, tuning: Any | None = None) -> np.ndarray:
     """Fast (< 2 ms) warm 3-harmonic stereo note matching the native C audition synth."""
     sr = max(8000, int(sample_rate))

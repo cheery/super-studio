@@ -276,3 +276,60 @@ def test_bug029_fast_track_scroll_peaks_and_vertical_lanes(tmp_path: Path) -> No
             ui.wheel(tx + tw * 0.6, ty + 100.0, dy=4.0, shift=True)
             ui.apply(studio.notebook.build_update_messages())
             assert studio.tr_scroll_y == 0.0
+
+
+def test_bug095_preview_playback_and_audition_meter_send_returns(tmp_path: Path) -> None:
+    """BUG-095: Preview playback publishes active Send return buses as separate live C channels so Send VU meters move."""
+    with GessoStudioApp(tmp_path / "proj_bug095", enable_audio=True, start_audio_device=False) as app:
+        gesso = app.gesso
+        mb = app._active_mix_board()
+        assert mb is not None
+        # Add a Preview channel wired to Studio Room (`ch_room`)
+        r_pv = app.run_command(f"mixer.create_channel {mb.id} key=preview name=Preview")
+        assert r_pv.ok
+        pv_id = str(r_pv.data["channel_id"] if "channel_id" in r_pv.data else r_pv.data["node"]["id"])
+        assert app.run_command(f"mixer.add_send {pv_id} target=ch_room level=0.35").ok
+
+        # Start Preview playback on `phrase_piano` and step C audio engine
+        app.selected_phrase_id = "phrase_piano"
+        app.focal_node_id = "phrase_piano"
+        app._start_playback(mode="melody")
+        m = app.step_playback_headless(24000)
+        peaks = m.get("channel_peaks") or {}
+        assert "preview" in peaks and max(peaks["preview"]) > 0.02
+        assert "studio_room" in peaks and max(peaks["studio_room"]) > 0.005
+
+        # Switch to Mixer view and confirm overlay draws a visible green VU bar inside `studio_room`'s meter rect
+        app.focal_node_id = mb.id
+        with gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+            ui.apply(app.notebook.build_update_messages())
+            assert "studio_room" in app._mixer_meter_rects
+            sx, sy, sw, sh = app._mixer_meter_rects["studio_room"]
+            ov = app._build_transport_overlay(meters=m)
+            has_room_bar = any(
+                cmd.get("type") == "rounded_rect"
+                and abs(float(cmd.get("x", -1)) - (sx + 1.0)) <= 1.5
+                and float(cmd.get("h", 0.0)) >= 12.0
+                for cmd in ov.commands
+            )
+            assert has_room_bar, "Expected visible perceptual-dB VU bar on `studio_room` during Preview playback"
+
+            # Also verify live MIDI audition (`audition_peak > 0`, stopped) drives `studio_room`'s meter bar
+            ov_aud = app._build_transport_overlay(
+                meters={"position_sec": 0.0, "master_peak": 0.0, "audition_peak": (0.6, 0.6), "channel_peaks": {}}
+            )
+            has_aud_room_bar = any(
+                cmd.get("type") == "rounded_rect"
+                and abs(float(cmd.get("x", -1)) - (sx + 1.0)) <= 1.5
+                and float(cmd.get("h", 0.0)) >= 10.0
+                for cmd in ov_aud.commands
+            )
+            assert has_aud_room_bar, "Expected visible VU bar on `studio_room` during live MIDI audition"
+
+        # Muting `studio_room` live drops its channel peak cleanly while `preview` keeps playing
+        app.audio.set_channel_mute("studio_room", True)
+        for _ in range(6):
+            m_muted = app.step_playback_headless(24000)
+        p_muted = m_muted.get("channel_peaks") or {}
+        assert max(p_muted.get("studio_room", (0.0, 0.0))) < 0.001
+        assert max(p_muted.get("preview", (0.0, 0.0))) > 0.02

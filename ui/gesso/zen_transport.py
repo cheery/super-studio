@@ -797,6 +797,22 @@ class GessoZenTransportMixin:
                     )
             elif focal.kind in ("mix_board", "mix_channel", "fx_chain"):
                 ch_peaks = m.get("channel_peaks") or {}
+                aud_send_lv: dict[str, float] = {}
+                if aud_lv > 0.005:
+                    pv_spec = self._build_preview_fx_spec()
+                    if pv_spec is not None and pv_spec.get("sends"):
+                        pv_muted = bool(pv_spec.get("mute", False))
+                        pv_gain = 10.0 ** (float(pv_spec.get("gain_db", 0.0)) / 20.0)
+                        for sd in pv_spec["sends"]:
+                            if bool(sd.get("mute", False)) or (pv_muted and not bool(sd.get("pre_fader", False))):
+                                continue
+                            tk = str(sd.get("channel_key") or sd.get("target_id") or "").strip()
+                            if not tk or tk.lower() == "preview":
+                                continue
+                            s_lvl = max(0.0, min(2.0, float(sd.get("level", 0.0))))
+                            t_gain = 10.0 ** (float(sd.get("gain_db", 0.0)) / 20.0)
+                            est = aud_lv * s_lvl * t_gain * (1.0 if bool(sd.get("pre_fader", False)) else pv_gain)
+                            aud_send_lv[tk] = max(aud_send_lv.get(tk, 0.0), est)
                 for ch_key, (mx, my, mw, mh) in self._mixer_meter_rects.items():
                     if ch_key == "__master__":
                         lv = max(peak, aud_lv)
@@ -806,15 +822,20 @@ class GessoZenTransportMixin:
                         lv = max(ch_lv, aud_lv)
                     else:
                         pair = ch_peaks.get(ch_key)
-                        lv = max(float(pair[0]), float(pair[1])) if isinstance(pair, (list, tuple)) and len(pair) >= 2 else 0.0
+                        ch_lv = max(float(pair[0]), float(pair[1])) if isinstance(pair, (list, tuple)) and len(pair) >= 2 else 0.0
+                        lv = max(ch_lv, aud_send_lv.get(ch_key, 0.0))
                     lv = max(0.0, min(1.0, lv))
-                    if lv > 0.005:
-                        fh = max(2.0, (mh - 2.0) * lv)
-                        bar_col = 0xEF4444 if lv > 0.92 else (0x2DD4BF if ch_key.strip().lower() == "preview" else 0x22C55E)
-                        ov.rounded_rect(
-                            mx + 1.0, my + mh - 1.0 - fh, max(2.0, mw - 2.0), fh, corner_radius=2.0,
-                            fill=self.gesso.Color.from_hex(bar_col),
-                        )
+                    if lv > 0.002:
+                        # Perceptual dBFS meter curve (-54..0 dBFS) so quiet Send returns (-35..-20 dB) read clearly (`BUG-095`)
+                        db_lv = 20.0 * math.log10(lv)
+                        disp_lv = max(0.0, min(1.0, (db_lv + 54.0) / 54.0))
+                        if disp_lv > 0.01:
+                            fh = max(2.0, (mh - 2.0) * disp_lv)
+                            bar_col = 0xEF4444 if lv > 0.90 else (0xF59E0B if lv > 0.63 else (0x2DD4BF if ch_key.strip().lower() == "preview" else 0x22C55E))
+                            ov.rounded_rect(
+                                mx + 1.0, my + mh - 1.0 - fh, max(2.0, mw - 2.0), fh, corner_radius=2.0,
+                                fill=self.gesso.Color.from_hex(bar_col),
+                            )
 
         # Zen Mode Pinned Track Scrubber playhead (`SPEC-046`)
         if self.is_playing and self.zen_mode and self.play_mode == "track" and self._zen_scrub_rect[2] > 10.0:

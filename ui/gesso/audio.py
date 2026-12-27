@@ -5,7 +5,7 @@ import hashlib
 
 from engine.mixer_dsp import extract_trimmed_faded_clip_segment, has_fx_knob_curves
 from engine.runner_mix import _auto_wasm_cache_get, _auto_wasm_cache_put
-from engine.wasm_audition import apply_preview_fx_pipeline
+from engine.wasm_audition import apply_preview_fx_pipeline, build_preview_mixer_channels
 
 from .shared import *  # noqa: F401,F403
 
@@ -82,11 +82,13 @@ class GessoAudioMixin:
         if cn is None:
             return None
         board = self._active_mix_board()
+        board_muted = {str(c).strip() for c in ((board.payload.get("muted_channel_ids") or ()) if board is not None else ()) if str(c).strip()}
         g = self.controller.graph
         fx_modules = [dict(m) for m in self._channel_fx_modules(cn) if bool(m.get("enabled", True))]
         gain_db = float(self._channel_gain_db(cn))
         pan = float(self._channel_pan(cn))
-        muted = bool(cn.payload.get("mute", False))
+        muted = bool(cn.payload.get("mute", False)) or (cn.id in board_muted)
+        soloed = bool(cn.payload.get("solo", False))
 
         sends_out: list[dict[str, Any]] = []
         sends_sig: list[tuple[Any, ...]] = []
@@ -108,16 +110,20 @@ class GessoAudioMixin:
                 tgt_mods = [dict(m) for m in self._channel_fx_modules(tgt_cn) if bool(m.get("enabled", True))]
                 tgt_db = float(self._channel_gain_db(tgt_cn))
                 tgt_pan = float(self._channel_pan(tgt_cn))
-                tgt_mute = bool(tgt_cn.payload.get("mute", False))
+                tgt_mute = bool(tgt_cn.payload.get("mute", False)) or (tgt_id in board_muted)
+                tgt_solo = bool(tgt_cn.payload.get("solo", False))
+                tgt_key = str(tgt_cn.payload.get("channel_key") or tgt_cn.id)
                 sends_out.append(
                     {
                         "target_id": tgt_id,
+                        "channel_key": tgt_key,
                         "level": lvl,
                         "pre_fader": pre,
                         "modules": tgt_mods,
                         "gain_db": tgt_db,
                         "pan": tgt_pan,
                         "mute": tgt_mute,
+                        "solo": tgt_solo,
                     }
                 )
                 sends_sig.append(
@@ -145,7 +151,7 @@ class GessoAudioMixin:
         master_json = json.dumps(master_modules, sort_keys=True)
         sig_parts: list[Any] = [cn.id, fx_json, tuple(sends_sig), master_json]
         if sends_out:
-            sig_parts.append((round(gain_db, 2), round(pan, 3)))
+            sig_parts.append((round(gain_db, 2), round(pan, 3), muted))
         elif include_pan_in_sig:
             sig_parts.append(round(pan, 3))
 
@@ -156,6 +162,7 @@ class GessoAudioMixin:
             "gain_db": gain_db,
             "pan": pan,
             "mute": muted,
+            "solo": soloed,
             "master_gain_db": master_gain_db,
             "fx_modules": fx_modules,
             "sends": sends_out,
@@ -188,43 +195,30 @@ class GessoAudioMixin:
 
         fx_spec = self._build_preview_fx_spec()
         if fx_spec is not None and arr.shape[0] > 0:
-            if fx_spec["has_fx"]:
-                arr = apply_preview_fx_pipeline(
-                    arr,
-                    self.audio.sample_rate,
-                    fx_spec,
-                    apply_pan=False,
-                    apply_gain=False,
-                    extend_tail=True,
-                )
-            ch_cfg: dict[str, Any] = {
-                "key": "preview",
-                "audio": arr,
-                "gain_db": float(fx_spec["gain_db"]),
-                "pan": float(fx_spec["pan"]),
-                "mute": bool(fx_spec["mute"]),
-                "solo": False,
-            }
+            channels = build_preview_mixer_channels(
+                arr,
+                self.audio.sample_rate,
+                fx_spec,
+                loop_frames=loop_frames,
+                apply_loop_taper=apply_loop_taper,
+                extend_tail=True,
+            )
             self.audio.set_master_gain_db(float(fx_spec["master_gain_db"]))
         else:
-            ch_cfg = {"key": fallback_key, "audio": arr, "gain_db": 0.0}
+            if apply_loop_taper and loop_frames is not None and loop_frames > 512:
+                out_buf = np.array(arr[: max(len(arr), loop_frames)], dtype=np.float32, copy=True)
+                if len(out_buf) >= loop_frames:
+                    fade_n = min(384, loop_frames // 8)
+                    out_buf[loop_frames - fade_n : loop_frames] *= (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32))))[:, None]
+                    fade_in = min(96, loop_frames // 16)
+                    out_buf[:fade_in] *= (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_in, dtype=np.float32))))[:, None]
+                arr = out_buf
+            channels = [{"key": fallback_key, "audio": arr, "gain_db": 0.0}]
 
-        if apply_loop_taper and loop_frames is not None and loop_frames > 512:
-            out_buf = np.array(ch_cfg["audio"][: max(len(ch_cfg["audio"]), loop_frames)], dtype=np.float32, copy=True)
-            if len(out_buf) >= loop_frames:
-                fade_n = min(384, loop_frames // 8)
-                ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))
-                out_buf[loop_frames - fade_n : loop_frames] *= ramp_out[:, None]
-                fade_in = min(96, loop_frames // 16)
-                ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_in, dtype=np.float32)))
-                out_buf[:fade_in] *= ramp_in[:, None]
-            ch_cfg["audio"] = out_buf
-
-        channels: list[dict[str, Any]] = [ch_cfg]
         if extra_channels:
             channels.extend(extra_channels)
         self.audio.publish_scene(channels=channels, start_frame=start_frame)
-        return int(max(len(ch_cfg["audio"]), *(len(c["audio"]) for c in channels)))
+        return int(max(len(c["audio"]) for c in channels))
 
     # --- Audio Playback & Live Overlay ---
 
