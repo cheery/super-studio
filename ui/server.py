@@ -41,15 +41,8 @@ from engine.protocol import AudioEngine, GuideSynthEngine
 from engine.registry import list_available_adapters
 from engine.bundle import audit_project, bundle_project
 from engine.project_io import (
-    default_projects_root,
-    export_project_outputs,
-    list_projects,
-    next_sketch_project_name,
-    record_recent_project,
-    replace_recent_project,
-    resolve_new_project_dir,
-    resolve_open_project_dir,
-    resolve_rename_project_dir,
+    build_clean_starter_graph, default_projects_root, export_project_outputs, list_projects, next_sketch_project_name,
+    record_recent_project, replace_recent_project, resolve_new_project_dir, resolve_open_project_dir, resolve_rename_project_dir,
 )
 from engine.runner import StudioRunner
 from engine.sampler_engine import SamplerEngine
@@ -537,7 +530,7 @@ class StudioApp:
         with self._lock:
             if create_new:
                 new_dir, inferred_title = resolve_new_project_dir(str(target), projects_root=projects_root)
-                new_graph = build_starter_graph()
+                new_graph = build_clean_starter_graph()
                 eff_title = str(title or inferred_title).strip()
                 if eff_title:
                     t_node = new_graph.create_node(

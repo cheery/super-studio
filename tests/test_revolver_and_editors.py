@@ -559,3 +559,54 @@ def test_bug100_empty_revolver_chambers_and_dag_delete_key(tmp_path: Path) -> No
             Path("/tmp/bug100_revolver_repopulated.png").write_bytes(ui.render_png())
 
 
+def test_wrk092_clean_minimal_starter_template_and_outliner_delete_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """WRK-092: New projects use the minimal clean template (0 phrases/voices, Main Arrangement w/ Automation lane, Master Mix + FX + Studio Room send) and Left DAG Outliner click + Delete deletes cleanly."""
+    projs_root = tmp_path / "projects"
+    projs_root.mkdir()
+    monkeypatch.setenv("SUPER_STUDIO_PROJECTS_DIR", str(projs_root))
+    monkeypatch.setenv("SUPER_STUDIO_RECENT_FILE", str(tmp_path / "recent.json"))
+
+    with GessoStudioApp(projs_root / "seed_host", enable_audio=False) as studio:
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # 1. Create a brand-new project via `project.new` -> minimal clean template!
+            r_new = studio.run_command('project.new "Puhdas Alku" bpm=112 key="A minor"')
+            assert r_new.ok, r_new.error
+            g = studio.controller.graph
+            assert len(g.nodes(kind="phrase")) == 0
+            assert len(g.nodes(kind="voice")) == 0
+            assert len(g.nodes(kind="realization")) == 0
+            tracks = g.nodes(kind="track")
+            assert len(tracks) == 1 and tracks[0].id == "track_song"
+            assert tracks[0].name == "Main Arrangement"
+            assert [ln["lane_id"] for ln in tracks[0].payload["lanes"]] == ["lane_auto"]
+            boards = g.nodes(kind="mix_board")
+            assert len(boards) == 1 and boards[0].id == "mix_master"
+            assert boards[0].payload["channel_ids"] == ["ch_room"]
+            assert g.get(boards[0].payload["fx_chain_node_id"]).kind == "fx_chain"
+            assert g.get("ch_room").name == "Studio Room (Send)"
+            assert studio._focal_node() is not None and studio._focal_node().id == "track_song"
+
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk092_clean_starter_project.png").write_bytes(ui.render_png())
+
+            # 2. Create a phrase, click it in the Left `DAG` Outliner rail (staying in `editor` view!), press Delete -> deleted!
+            r_ph = studio.run_command('phrase.create name="Temp Idea" bars=4')
+            assert r_ph.ok
+            pid = str(r_ph.data["node"]["id"])
+            ui.apply(studio.notebook.build_update_messages())
+            # Click first phrase row in Left DAG Outliner (`PHRASES (1)` header at y=168..192, `Temp Idea` at y=193..214)
+            ui.click(100.0, 203.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._dag_delete_armed_id == pid
+            assert studio.view_mode == "editor"
+            ui.key("Delete")
+            ui.apply(studio.notebook.build_update_messages())
+            assert pid not in studio.controller.graph
+
+            # 1-step Undo brings `Temp Idea` right back!
+            assert studio.run_command("history.undo").ok
+            assert pid in studio.controller.graph
+
+
+

@@ -1478,7 +1478,9 @@ class GessoStudioApp(
         if not self.focal_node_id or self.focal_node_id not in g:
             self.focal_node_id = (
                 self.selection_by_kind.get("phrase")
+                or self.selection_by_kind.get("track")
                 or self.selection_by_kind.get("voice")
+                or self.selection_by_kind.get("mix_board")
                 or (g.nodes()[0].id if g.nodes() else None)
             )
         self._ensure_seed_node()

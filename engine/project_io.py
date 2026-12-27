@@ -10,6 +10,7 @@ Provides:
 from __future__ import annotations
 
 import datetime as _dt
+from decimal import Decimal
 import json
 import math
 import os
@@ -31,7 +32,7 @@ from core.export_targets import (
 )
 from .audio_io import write_audio_file
 from .bundle import bundle_project
-from .mixer_dsp import apply_gain_and_pan, evaluate_automation_samples
+from .mixer_dsp import FX_ROLE_PRESETS, apply_gain_and_pan, evaluate_automation_samples
 from .runner import StudioRunner
 
 EXPORT_MODES: tuple[str, ...] = ("wav", "mp3", "stems", "zip")
@@ -750,3 +751,79 @@ def export_project_all_variants(
         "files": files,
         "items": items,
     }
+
+
+def build_clean_starter_graph() -> ProvenanceGraph:
+    """Build a clean minimal starter project (`WRK-092`): zero phrases/voices, one `Main Arrangement` (Automation lane), `Master Mix` + `Master Bus FX` + `Studio Room (Send)`."""
+    g = ProvenanceGraph()
+    bpm = g.create_node("decimal", {"value": Decimal("120"), "unit": "BPM"}, node_id="bpm", name="Tempo (BPM)", label="Tempo (BPM)")
+    key = g.create_node("text", {"value": "C major", "language": "en", "role": "key"}, node_id="key", name="Song Key", label="Song Key")
+    g.bind_tag("project.bpm", bpm.id)
+    g.bind_tag("project.key", key.id)
+
+    g.create_node(
+        "track",
+        {
+            "name": "Main Arrangement",
+            "length_bars": 8,
+            "lanes": [
+                {"lane_id": "lane_auto", "label": "Automation", "default_channel": "master"},
+            ],
+            "clips": [],
+            "automations": [],
+        },
+        node_id="track_song",
+        name="Main Arrangement",
+        label="Track: Main Arrangement",
+        metadata={"active": True},
+    )
+
+    fx_room = g.create_node(
+        "fx_chain",
+        {"modules": FX_ROLE_PRESETS["studio_room_send"], "preset": "studio_room_send"},
+        name="Studio Room FX",
+        label="Studio Room FX",
+    )
+    room_gain = g.create_node("decimal", {"value": Decimal("-2"), "unit": "dB"}, name="")
+    room_pan = g.create_node("decimal", {"value": Decimal("0"), "unit": "pan"}, name="")
+    ch_room = g.create_node(
+        "mix_channel",
+        {
+            "name": "Studio Room",
+            "channel_key": "studio_room",
+            "gain_node_id": room_gain.id,
+            "pan_node_id": room_pan.id,
+            "fx_chain_node_id": fx_room.id,
+            "sends": [],
+        },
+        node_id="ch_room",
+        name="Studio Room (Send)",
+        label="Studio Room",
+    )
+
+    m_gain = g.create_node("decimal", {"value": Decimal("0"), "unit": "dB"}, name="")
+    m_lufs = g.create_node("decimal", {"value": Decimal("-14"), "unit": "LUFS"}, name="")
+    m_fx = g.create_node(
+        "fx_chain",
+        {"modules": FX_ROLE_PRESETS["master"], "preset": "master"},
+        name="Master Bus FX",
+        label="Master Bus FX",
+    )
+    master = g.create_node(
+        "mix_board",
+        {
+            "name": "Master Mix",
+            "channel_ids": [ch_room.id],
+            "gain_node_id": m_gain.id,
+            "target_lufs_node_id": m_lufs.id,
+            "fx_chain_node_id": m_fx.id,
+            "sends": [],
+        },
+        node_id="mix_master",
+        name="Master Mix",
+        label="Master Mix",
+    )
+    g.bind_tag("project.master", master.id)
+    g._undo_stack.clear()
+    g._redo_stack.clear()
+    return g

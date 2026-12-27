@@ -17,6 +17,8 @@ class GessoInputHandlersMixin:
             if self.recorder.is_recording:
                 self.recorder.record_cursor(sx, sy, clicked=True)
             clicks = int(ev.get("clicks", 1))
+            if not rid.startswith("outliner:") and not rid.startswith("card:"):
+                self._dag_delete_armed_id = None
 
             # Clicking backdrop closes open context menu, compose modal, or help card cleanly
             if rid == "ctx_backdrop":
@@ -120,6 +122,7 @@ class GessoInputHandlersMixin:
                 if btn == "right":
                     self.open_context_menu(target_id, sx, sy)
                 elif btn == "left":
+                    self._dag_delete_armed_id = target_id
                     self.run_command(format_command("view.focus", target_id, open_editor=True), ctx=ctx, toast=False)
                 return
 
@@ -147,6 +150,7 @@ class GessoInputHandlersMixin:
                 target_id = rid[len("card:") :]
                 if target_id not in self.controller.graph:
                     return
+                self._dag_delete_armed_id = target_id
                 self._hook_node_selected(target_id)
                 if btn == "right":
                     self.open_context_menu(target_id, sx, sy)
@@ -1886,48 +1890,8 @@ class GessoInputHandlersMixin:
                             self.run_command(format_command("note.move_many", p_sc.id, indices=idx_s, dbeat=0.0, dpitch=semi), ctx=ctx, toast=False)
                             return
 
-            if key in ("Delete", "Backspace") and self.view_mode == "editor":
-                focal = self._focal_node()
-                p_tgt = focal if (focal is not None and focal.kind == "phrase") else (
-                    self._score_selected_staff_bundle(focal)[1]
-                    if (focal is not None and focal.kind == "score" and self.score_view_mode == "roll")
-                    else None
-                )
-                if p_tgt is not None and self.selected_note_indices:
-                    if not p_tgt.is_editable:
-                        ctx.toast("Derived phrase is read-only — click Thaw ƒ to hand-edit")
-                        return
-                    notes = p_tgt.payload.get("notes") or []
-                    valid = sorted(i for i in self.selected_note_indices if 0 <= i < len(notes))
-                    self.selected_note_indices.clear()
-                    if len(valid) == 1:
-                        self.run_command(format_command("note.delete", p_tgt.id, idx=valid[0]), ctx=ctx)
-                    elif len(valid) > 1:
-                        self.run_command(
-                            format_command("note.delete_many", p_tgt.id, indices=",".join(str(i) for i in valid)),
-                            ctx=ctx,
-                        )
-                elif focal is not None and focal.kind == "track" and focal.is_editable:
-                    cids = sorted(self._tr_selected_clip_ids)
-                    aids = sorted(self._tr_selected_auto_ids)
-                    self._tr_selected_clip_ids.clear()
-                    self._tr_selected_auto_ids.clear()
-                    if len(cids) + len(aids) > 1:
-                        self.run_command(
-                            format_command(
-                                "track.delete_many",
-                                focal.id,
-                                clips=",".join(cids) if cids else None,
-                                autos=",".join(aids) if aids else None,
-                            ),
-                            ctx=ctx,
-                        )
-                    elif len(cids) == 1:
-                        self.run_command(format_command("track.delete_clip", focal.id, clip_id=cids[0]), ctx=ctx)
-                    elif len(aids) == 1:
-                        self.run_command(format_command("track.delete_auto", focal.id, auto_id=aids[0]), ctx=ctx)
-            elif key in ("Delete", "Backspace") and self.view_mode == "canvas":
-                if not (
+            if key.lower() in ("delete", "backspace", "del"):
+                if (
                     self._context_menu
                     or self.show_compose
                     or self.show_voice_designer
@@ -1940,8 +1904,68 @@ class GessoInputHandlersMixin:
                     or self.show_help
                     or self.show_cartridge_browser
                 ):
+                    return
+                if self.view_mode == "editor":
+                    focal = self._focal_node()
+                    p_tgt = focal if (focal is not None and focal.kind == "phrase") else (
+                        self._score_selected_staff_bundle(focal)[1]
+                        if (focal is not None and focal.kind == "score" and self.score_view_mode == "roll")
+                        else None
+                    )
+                    if p_tgt is not None and self.selected_note_indices:
+                        if not p_tgt.is_editable:
+                            ctx.toast("Derived phrase is read-only — click Thaw ƒ to hand-edit")
+                            return
+                        notes = p_tgt.payload.get("notes") or []
+                        valid = sorted(i for i in self.selected_note_indices if 0 <= i < len(notes))
+                        self.selected_note_indices.clear()
+                        if len(valid) == 1:
+                            self.run_command(format_command("note.delete", p_tgt.id, idx=valid[0]), ctx=ctx)
+                        elif len(valid) > 1:
+                            self.run_command(
+                                format_command("note.delete_many", p_tgt.id, indices=",".join(str(i) for i in valid)),
+                                ctx=ctx,
+                            )
+                        return
+                    if focal is not None and focal.kind == "track" and focal.is_editable and (self._tr_selected_clip_ids or self._tr_selected_auto_ids):
+                        cids = sorted(self._tr_selected_clip_ids)
+                        aids = sorted(self._tr_selected_auto_ids)
+                        self._tr_selected_clip_ids.clear()
+                        self._tr_selected_auto_ids.clear()
+                        if len(cids) + len(aids) > 1:
+                            self.run_command(
+                                format_command(
+                                    "track.delete_many",
+                                    focal.id,
+                                    clips=",".join(cids) if cids else None,
+                                    autos=",".join(aids) if aids else None,
+                                ),
+                                ctx=ctx,
+                            )
+                        elif len(cids) == 1:
+                            self.run_command(format_command("track.delete_clip", focal.id, clip_id=cids[0]), ctx=ctx)
+                        elif len(aids) == 1:
+                            self.run_command(format_command("track.delete_auto", focal.id, auto_id=aids[0]), ctx=ctx)
+                        return
+                    armed_id = getattr(self, "_dag_delete_armed_id", None)
+                    if armed_id and armed_id in self.controller.graph:
+                        self._dag_delete_armed_id = None
+                        res = self.run_command(
+                            format_command("node.delete", armed_id, cascade=True if shift else None),
+                            ctx=ctx,
+                            toast=False,
+                        )
+                        if res.ok:
+                            ctx.toast(f"Deleted {armed_id} (Ctrl+Z to undo)")
+                        elif not shift and ("depend" in (res.error or "").lower() or "downstream" in (res.error or "").lower()):
+                            ctx.toast(f"{res.error} · Shift+Delete to cascade")
+                        else:
+                            ctx.toast(res.error or f"Could not delete {armed_id}")
+                        return
+                elif self.view_mode == "canvas":
                     nid = self.selected_entity_id
                     if nid and nid in self.controller.graph:
+                        self._dag_delete_armed_id = None
                         res = self.run_command(
                             format_command("node.delete", nid, cascade=True if shift else None),
                             ctx=ctx,

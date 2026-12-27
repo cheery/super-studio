@@ -17,6 +17,11 @@
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-075`, `WRK-058`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
 
+### WRK-092: [Local] Minimal Clean New-Project Starter Template & Left DAG Outliner `Delete` Key
+- **Because:** New projects created via `Projects → + Create` / `✦ Sketch` (`project.new` / `project.sketch`) previously inherited full demo fixtures (phrases, voices, 3 tracks, Piano/Vocal channels) that musicians had to delete before starting fresh, and clicking a node in the Left `DAG` Outliner rail and pressing `Delete` did nothing because `view_mode` remained `"editor"`.
+- **Spec:** `specs/044-project-library-switcher-and-multi-export.md`
+- **Postcondition:** Shipped `engine/project_io.py::build_clean_starter_graph()` (0 phrases, 0 voices, single `Main Arrangement` track with `Automation` lane only, `Studio Room (Send)` + `Studio Room FX`, `Master Mix` + `Master Bus FX`, `#project.bpm` & `#project.key`) wired into `StudioApp.switch_project(..., create_new=True)` (`ui/server.py`, `1993 L <= 2000 L`) while keeping `build_starter_graph()` intact for offline tests; updated `ui/gesso_app.py::_ensure_selections()` to open straight into `Main Arrangement`; and wired click-armed Left `DAG` Outliner & `Graph` Canvas `Delete`/`Backspace` (`Shift+Delete` cascade, 1-step Undo, disarmed on any editor click) in `ui/gesso/handlers_input.py` (`1984 L <= 2000 L`) — verified by `test_wrk092_clean_minimal_starter_template_and_outliner_delete_key` + project/sketch/headless suites (`16 passed`), visually inspected `/tmp/wrk092_clean_starter_project.png` (zero overlap/tofu), and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
+
 ### WRK-091: [Local] Track Selection → Reusable Nested Section (`track.make_section` / `track.unpack_section`, `⊞ Section` & Context Menu) (`SPEC-084`)
 - **Because:** Musicians arranging songs in Track View often marquee- or Shift-select clips/automations across lanes and want to turn that selection into a reusable nested sub-track section (`Section 1`, `A1`, `B`, `C`...) in one click instead of manually creating a Track node, recreating lanes, shifting beat offsets, and replacing clips.
 - **Spec:** `specs/084-track-make-section-from-selection.md`
