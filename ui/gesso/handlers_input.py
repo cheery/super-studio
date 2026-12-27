@@ -800,6 +800,8 @@ class GessoInputHandlersMixin:
 
             if rid == "pr_grid_ruler":
                 self._context_menu = None
+                if self._try_phrase_cut_click(ctx, ev, is_ruler=True):
+                    return
                 phrase = self._active_phrase()
                 loc = ev.get("local")
                 if phrase is None or not isinstance(loc, list) or len(loc) < 1:
@@ -862,6 +864,8 @@ class GessoInputHandlersMixin:
             shift_held = bool(mods.get("shift"))
             phrase = self._active_phrase()
             if phrase is None:
+                return
+            if self._try_phrase_cut_click(ctx, ev, is_ruler=False):
                 return
             notes = [dict(n) for n in (phrase.payload.get("notes") or [])]
 
@@ -1219,6 +1223,8 @@ class GessoInputHandlersMixin:
                     self._update_marquee_selection()
                 return
             if not ev.get("dragging") or ev.get("region_id") != "piano_roll" or not self._pr_drag:
+                if self._update_phrase_cut_hover(ctx, ev):
+                    return
                 # Track live Track-timeline mouse hover beat for `Ctrl+V` without triggering scene rebuilds (`BUG-084`/`BUG-089`)!
                 if ev.get("region_id") == "track_timeline" and not ev.get("dragging"):
                     loc_h = ev.get("local")
@@ -1707,6 +1713,8 @@ class GessoInputHandlersMixin:
                     self.show_transcript = False
                 elif self.zen_mode:
                     self.run_command("view.zen off", ctx=ctx, toast=False)
+                elif bool(getattr(self, "_pr_cut_mode", False)):
+                    self._toggle_phrase_cut_mode(ctx, force=False)
                 elif self.view_mode == "editor":
                     self.run_command("view.canvas", ctx=ctx, toast=False)
                 return
@@ -1733,6 +1741,11 @@ class GessoInputHandlersMixin:
                 self._lab_cut_hover_block_id = None
                 self._render_studio(ctx)
                 return
+            if self.view_mode == "editor" and not ctrl and not bool(mods.get("alt")) and key.lower() == "c":
+                f_c = self._focal_node()
+                if f_c is not None and f_c.kind == "phrase":
+                    self._toggle_phrase_cut_mode(ctx)
+                    return
 
             if key == "F9":
                 self.toggle_video_recording(ctx=ctx)

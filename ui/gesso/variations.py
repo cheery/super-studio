@@ -112,6 +112,10 @@ class GessoVariationsMixin:
             if phr is not None:
                 self.run_command(format_command("phrase.continue", phr.id, open=True), ctx=ctx)
 
+        @nb.on_click("btn_pr_cut_mode")
+        def _on_pr_cut_mode(ctx: Any) -> None:
+            self._toggle_phrase_cut_mode(ctx)
+
         @nb.on_click("btn_pr_lead_tail")
         def _on_pr_lead_tail(ctx: Any) -> None:
             phr = self._active_phrase()
@@ -668,3 +672,181 @@ class GessoVariationsMixin:
             fill=C(46, 16, 101, 185), border_width=0.8, border_color=C(196, 181, 253, 150),
         )
         sc.text(bx + 6.0, by + 3.0, lbl, font_size=9.0, mono=True, color=C.from_hex(0xDDD6FE))
+
+    # --- Phrase Editor Scissors (`✂ Cut` / `phrase.split` — `WRK-093` / `SPEC-085`) ---
+
+    def _hook_phrase_split(self, data: Mapping[str, Any]) -> None:
+        """Immediately chamber the right half in the Revolver at beat 0 for rapid 'snip, snip, snip' chaining."""
+        rid = str(data.get("right_phrase_id") or "")
+        if rid and rid in self.controller.graph:
+            self.selection_by_kind["phrase"] = rid
+            self.focal_node_id = rid
+            self.view_mode = "editor"
+            self.pr_left_beat = 0.0
+            self.selected_note_indices.clear()
+            self._pr_grid_sel = None
+            self._pr_cut_hover_beat = None
+            self._ensure_selections()
+
+    def _toggle_phrase_cut_mode(self, ctx: Any = None, *, force: bool | None = None) -> None:
+        cur = bool(getattr(self, "_pr_cut_mode", False))
+        nxt = (not cur) if force is None else bool(force)
+        self._pr_cut_mode = nxt
+        self._pr_cut_hover_beat = None
+        if ctx is not None:
+            ctx.toast(
+                "✂ Scissors ON — click Piano Roll to split (C / Esc / Right-click to exit)"
+                if nxt
+                else "↖ Select / Draw Tool"
+            )
+
+    def _render_phrase_cut_button(
+        self,
+        nb: Any,
+        C: Any,
+        phrase: Node | None,
+        cut_x: float,
+        y: float,
+        right_limit: float,
+    ) -> None:
+        if phrase is None:
+            return
+        avail = right_limit - cut_x - 6.0
+        if avail < 30.0:
+            return
+        cut_on = bool(getattr(self, "_pr_cut_mode", False))
+        w = 54.0 if avail >= 54.0 else 32.0
+        lbl = "✂ Cut" if w >= 50.0 else "✂"
+        nb.button(
+            "btn_pr_cut_mode",
+            lbl,
+            accent=C.from_hex(0xD97706 if cut_on else 0x334155),
+            rect=(cut_x, y, w, 28.0),
+        )
+
+    def _phrase_cut_snap_beat(
+        self,
+        phrase: Node,
+        lx: float,
+        *,
+        is_ruler: bool = False,
+        shift: bool = False,
+    ) -> float | None:
+        px_per_b = max(12.0, float(self.pr_px_per_beat))
+        x_in_grid = lx if is_ruler else (lx - KEY_RAIL_W)
+        if x_in_grid < 0.0:
+            return None
+        raw_b = self.pr_left_beat + x_in_grid / px_per_b
+        bpb = max(0.25, float(beats_per_bar(self._phrase_time_sig(phrase))))
+        total_b = max(bpb, float(self._pr_total_beats()))
+        if shift or is_ruler:
+            cut_b = round(raw_b / bpb) * bpb
+        else:
+            cut_b = float(self._snap(raw_b, phrase))
+        if cut_b <= 1e-4 or cut_b >= total_b - 1e-4:
+            return None
+        return round(cut_b, 4)
+
+    def _update_phrase_cut_hover(self, ctx: Any, ev: Mapping[str, Any]) -> bool:
+        if not bool(getattr(self, "_pr_cut_mode", False)) or self.view_mode != "editor":
+            if getattr(self, "_pr_cut_hover_beat", None) is not None:
+                self._pr_cut_hover_beat = None
+            return False
+        rid = str(ev.get("region_id") or "")
+        phrase = self._active_phrase()
+        if phrase is not None and rid in ("piano_roll", "pr_grid_ruler") and not ev.get("dragging"):
+            loc = ev.get("local")
+            if isinstance(loc, list) and len(loc) >= 1:
+                mods = ev.get("modifiers") or {}
+                cut_b = self._phrase_cut_snap_beat(
+                    phrase,
+                    float(loc[0]),
+                    is_ruler=(rid == "pr_grid_ruler"),
+                    shift=bool(mods.get("shift")),
+                )
+                prev = getattr(self, "_pr_cut_hover_beat", None)
+                if cut_b != prev:
+                    self._pr_cut_hover_beat = cut_b
+                    self._render_studio(ctx)
+                elif hasattr(ctx, "suppress_full_render"):
+                    ctx.suppress_full_render()
+                return True
+        if getattr(self, "_pr_cut_hover_beat", None) is not None:
+            self._pr_cut_hover_beat = None
+            self._render_studio(ctx)
+            return True
+        return False
+
+    def _try_phrase_cut_click(self, ctx: Any, ev: Mapping[str, Any], *, is_ruler: bool = False) -> bool:
+        if not bool(getattr(self, "_pr_cut_mode", False)):
+            return False
+        btn = str(ev.get("button") or "left")
+        if btn == "right":
+            self._toggle_phrase_cut_mode(ctx, force=False)
+            return True
+        if btn != "left":
+            return True
+        phrase = self._active_phrase()
+        loc = ev.get("local")
+        if phrase is None or not isinstance(loc, list) or len(loc) < 1:
+            return True
+        mods = ev.get("modifiers") or {}
+        cut_b = self._phrase_cut_snap_beat(
+            phrase,
+            float(loc[0]),
+            is_ruler=is_ruler,
+            shift=bool(mods.get("shift")),
+        )
+        if cut_b is None:
+            if ctx is not None:
+                ctx.toast("Click inside the phrase (past beat 0 and before the end) to split")
+            return True
+        self.run_command(format_command("phrase.split", phrase.id, beat=cut_b), ctx=ctx)
+        return True
+
+    def _render_phrase_cut_guide(
+        self,
+        sc: Any,
+        C: Any,
+        phrase: Node | None,
+        grid_x: float,
+        grid_y0: float,
+        grid_w: float,
+        grid_h: float,
+    ) -> None:
+        if not bool(getattr(self, "_pr_cut_mode", False)) or phrase is None:
+            return
+        # Subtle top-left Scissors active indicator pill
+        sc.rounded_rect(
+            grid_x + 6.0, grid_y0 + 4.0, 174.0, 18.0, corner_radius=4.0,
+            fill=C(180, 83, 9, 215), border_width=1.0, border_color=C.from_hex(0xFCD34D),
+        )
+        sc.text(
+            grid_x + 12.0, grid_y0 + 7.5,
+            "✂ CUT MODE · Click to split",
+            font_size=9.2, mono=True, bold=True, color=C.from_hex(0xFEF3C7),
+        )
+        cut_b = getattr(self, "_pr_cut_hover_beat", None)
+        if cut_b is None:
+            return
+        cx_cut = grid_x + (float(cut_b) - self.pr_left_beat) * self.pr_px_per_beat
+        if not (grid_x <= cx_cut <= grid_x + grid_w):
+            return
+        # Glowing amber vertical scissor guide line
+        sc.rounded_rect(cx_cut - 2.0, grid_y0, 4.0, grid_h, fill=C(245, 158, 11, 55))
+        sc.rounded_rect(cx_cut - 0.8, grid_y0, 1.8, grid_h, fill=C.from_hex(0xFBBF24))
+        bpb = max(0.25, float(beats_per_bar(self._phrase_time_sig(phrase))))
+        bar_idx = int(math.floor(float(cut_b) / bpb)) + 1
+        in_bar = float(cut_b) - (bar_idx - 1) * bpb
+        pill_txt = (
+            f"✂ B{bar_idx} ({cut_b:g}b)"
+            if abs(in_bar) < 1e-3
+            else f"✂ B{bar_idx}+{in_bar:g} ({cut_b:g}b)"
+        )
+        pw_p = max(66.0, len(pill_txt) * 6.0 + 12.0)
+        px_p = max(grid_x + 4.0, min(grid_x + grid_w - pw_p - 4.0, cx_cut - pw_p * 0.5))
+        sc.rounded_rect(
+            px_p, grid_y0 + 24.0, pw_p, 18.0, corner_radius=4.0,
+            fill=C(146, 64, 14, 235), border_width=1.0, border_color=C.from_hex(0xFDE68A),
+        )
+        sc.text(px_p + 6.0, grid_y0 + 27.5, pill_txt, font_size=9.2, mono=True, bold=True, color=C.from_hex(0xFFFBEB))

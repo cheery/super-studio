@@ -854,7 +854,10 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                         if grid_x <= dx <= px + pw:
                             sc.rounded_rect(dx - 2.0, ruler_y + 2.0, 4.0, PR_RULER_H - 4.0, corner_radius=1.5, fill=C.from_hex(0xFBBF24))
         sc.pop_clip()
-        sc.hit_region("pr_grid_ruler", grid_x, ruler_y, grid_w, PR_RULER_H, capture_drag=True, cursor="ew-resize")
+        sc.hit_region(
+            "pr_grid_ruler", grid_x, ruler_y, grid_w, PR_RULER_H,
+            capture_drag=True, hover_events=bool(getattr(self, "_pr_cut_mode", False)), cursor="ew-resize",
+        )
 
         # Precompute horizontal per-bar key regions for Piano Roll scale shading (`SPEC-060`)
         pr_key_segs: list[tuple[float, float, set[int]]] = []
@@ -1276,6 +1279,7 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                 mx0, my0, max(2.0, mw0), max(2.0, mh0), corner_radius=3.0,
                 fill=C(56, 189, 248, 48), border_width=1.2, border_color=C.from_hex(0x38BDF8),
             )
+        self._render_phrase_cut_guide(sc, C, phrase, grid_x, grid_y0, grid_w, grid_h)
         sc.pop_clip()
         sc.pop_clip()
         self._draw_pr_tone_role_legend(
@@ -1308,7 +1312,9 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
 
         sc.hit_region(
             "piano_roll", px, grid_y0, pw, grid_h,
-            capture_drag=True, capture_wheel=True, cursor="crosshair",
+            capture_drag=True, capture_wheel=True,
+            hover_events=bool(getattr(self, "_pr_cut_mode", False)),
+            cursor="crosshair",
         )
         sc.hit_region(
             "piano_roll_hscroll", grid_x, hs_y, grid_w, PR_HSCROLL_H,
@@ -1333,11 +1339,11 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             (p.id, (_display_name(p)[:14] + "…") if len(_display_name(p)) > 15 else _display_name(p))
             for p in self._phrases()
         ]
-        p_w = 144.0 if compact else 190.0
-        ren_w = 92.0 if compact else 120.0
-        new_w = 54.0 if compact else 72.0
-        key_w = 48.0 if compact else 76.0
-        gen_w = 62.0 if compact else 74.0
+        p_w = 134.0 if compact else 190.0
+        ren_w = 76.0 if compact else 120.0
+        new_w = 50.0 if compact else 72.0
+        key_w = 44.0 if compact else 76.0
+        gen_w = 56.0 if compact else 74.0
         p_sel_rect = (cx + 6.0, 87.0, p_w, 28.0)
         nb.dropdown("phrase_sel", "Phrase", phrase_opts, value=phrase.id if phrase else "", rect=p_sel_rect)
         if phrase is not None:
@@ -1367,21 +1373,16 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         snap_w = 74.0 if compact else 86.0
         v_rect = (vw - 298.0 - snap_w - 6.0 - v_w, 87.0, v_w, 28.0)
         cont_x = gen_x + gen_w + 5.0
-        cont_w = 56.0
+        cont_w = 54.0
         if phrase is not None and cont_x + cont_w + 6.0 <= v_rect[0]:
             nb.button("btn_pr_continue", "→ Cont", accent=C.from_hex(0x0D9488), rect=(cont_x, 87.0, cont_w, 28.0))
-
+        cut_x = cont_x + cont_w + 5.0
         if phrase is not None and not phrase.is_editable:
-            thaw_x = gen_x + gen_w + 5.0
-            avail_thaw = v_rect[0] - thaw_x - 6.0
-            if avail_thaw >= 36.0:
-                thaw_w = min(56.0 if compact else 80.0, avail_thaw)
-                nb.button(
-                    "btn_thaw_phrase",
-                    "Thaw" if thaw_w < 70.0 else "Thaw Copy",
-                    accent=C.from_hex(0xF59E0B),
-                    rect=(thaw_x, 87.0, thaw_w, 28.0),
-                )
+            thaw_w = min(52.0 if compact else 76.0, max(0.0, v_rect[0] - cut_x - 6.0))
+            if thaw_w >= 36.0:
+                nb.button("btn_thaw_phrase", "Thaw" if thaw_w < 70.0 else "Thaw Copy", accent=C.from_hex(0xF59E0B), rect=(cut_x, 87.0, thaw_w, 28.0))
+                cut_x += thaw_w + 5.0
+        self._render_phrase_cut_button(nb, C, phrase, cut_x, 87.0, v_rect[0])
         nb.dropdown("voice_sel", "Voice", voice_opts, value=voice.id if voice else "", rect=v_rect)
         if voice is not None:
             sc.hit_region(f"node:{voice.id}", *v_rect, capture_drag=False)

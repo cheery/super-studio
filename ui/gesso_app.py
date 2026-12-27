@@ -363,6 +363,7 @@ class GessoStudioApp(
                 "on_rendered": self._hook_rendered,
                 "on_variation_ready": self._hook_variation_ready,
                 "on_track_section": self._hook_track_section,
+                "on_phrase_split": self._hook_phrase_split,
                 "on_audio_transcribed": lambda d: self._focus_node(str(d.get("phrase_id") or ""), open_editor=True),
                 "on_mixer_live_update": self._hook_mixer_live_update,
                 "mixer_monitor": self._hook_mixer_monitor,

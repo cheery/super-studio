@@ -19,6 +19,7 @@ from core import (
     split_track_clip_payload,
     thin_phrase_notes,
 )
+from core.phrase_split import next_split_part_names, split_phrase_payload
 from .shared import *  # noqa: F401,F403
 
 _VAR_SUFFIX_RE = re.compile(r"\s*\((?:var|cont)\s+\d+\)\s*$", re.IGNORECASE)
@@ -934,5 +935,84 @@ class CmdVariationsMixin:
             self._call_hook("on_track_section", data)
             canon = format_command("track.unpack_section", tid, clip_id=cid)
             return f"Unpacked `{child_tr.name or child_tr.id}` ({len(new_cids)} clips) onto `{tid}`", data, True, canon
+
+        if v == "phrase.split":
+            if not args:
+                raise ValueError("Usage: phrase.split <phrase_id> beat=<float> [keep_orig=auto|true|false]")
+            pid = self._resolve_node_ref(args[0])
+            if pid not in g:
+                raise ValueError(f"Unknown phrase `{pid}`")
+            pnode = g.get(pid)
+            if pnode.kind != "phrase":
+                raise ValueError(f"`{pid}` is a `{pnode.kind}`, expected `phrase`")
+            raw_beat = kw.get("beat", args[1] if len(args) > 1 else None)
+            if raw_beat is None:
+                raise ValueError("Usage: phrase.split <phrase_id> beat=<float> [keep_orig=auto|true|false]")
+            try:
+                cut_beat = float(raw_beat)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid split beat `{raw_beat}`") from exc
+
+            keep_mode = str(kw.get("keep_orig", "auto") or "auto").strip().lower()
+            if keep_mode not in ("auto", "true", "false"):
+                raise ValueError(f"Invalid keep_orig `{keep_mode}` (expected auto|true|false)")
+            has_downstream = bool(g.downstream(pid, recursive=False))
+            if keep_mode == "auto":
+                keep_orig = (not pnode.is_editable) or has_downstream
+            elif keep_mode == "true":
+                keep_orig = True
+            else:
+                if not pnode.is_editable:
+                    raise ValueError(f"Derived phrase `{pid}` cannot be split in-place; use keep_orig=auto or keep_orig=true")
+                keep_orig = False
+
+            left_p, right_p = split_phrase_payload(pnode.payload, cut_beat)
+
+            existing_names = {
+                str(n.name or n.payload.get("name") or "").strip()
+                for n in g.nodes(kind="phrase")
+            }
+            base_lbl = str(pnode.name or pnode.payload.get("name") or pid).strip() or pid
+            left_name, right_name = next_split_part_names(base_lbl, existing_names, in_place=not keep_orig)
+            left_p["name"] = left_name
+            right_p["name"] = right_name
+
+            undo_before = len(g._undo_stack)
+            if keep_orig:
+                left_node = g.create_node("phrase", left_p, name=left_name)
+                right_node = g.create_node("phrase", right_p, name=right_name)
+            else:
+                g.update_node(pid, payload=left_p, name=left_name)
+                left_node = g.get(pid)
+                right_node = g.create_node("phrase", right_p, name=right_name)
+            _collapse_undo(g, undo_before)
+            c._save()
+
+            data = {
+                "action": "phrase_split",
+                "source_phrase_id": pid,
+                "left_phrase_id": left_node.id,
+                "right_phrase_id": right_node.id,
+                "left_label": left_name,
+                "right_label": right_name,
+                "cut_beat": round(cut_beat, 4),
+                "left_bars": int(float(left_p["length_bars"])),
+                "right_bars": int(float(right_p["length_bars"])),
+                "left_notes": len(left_p.get("notes") or ()),
+                "right_notes": len(right_p.get("notes") or ()),
+                "kept_original": keep_orig,
+            }
+            self._call_hook("on_phrase_split", data)
+            canon = format_command(
+                "phrase.split",
+                pid,
+                beat=round(cut_beat, 4),
+                keep_orig=keep_mode if keep_mode != "auto" else None,
+            )
+            msg = (
+                f'✂ Split → "{left_name}" ({data["left_bars"]}b, {data["left_notes"]}n)'
+                f' + "{right_name}" ({data["right_bars"]}b, {data["right_notes"]}n)'
+            )
+            return msg, data, True, canon
 
         return None
