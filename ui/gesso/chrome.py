@@ -842,22 +842,34 @@ class GessoChromeMixin:
             ("mix_board", "⊞ Mixer"),
         ]
         focal_kind = focal.kind if focal is not None else ""
+        empty_lbls = {
+            "phrase": "+ Phrase",
+            "voice": "+ Voice",
+            "realization": "+ Take",
+            "track": "+ Track",
+            "mix_board": "+ Mixer",
+        }
+        has_pv = bool(g.nodes(kind="phrase")) and bool(g.nodes(kind="voice"))
         for kind, lbl in chambers:
             has_any = bool(g.nodes(kind=kind))
-            chamber_node = self._chamber_node(kind)
             is_active = focal_kind == kind
             cw = 88.0 if kind in ("phrase", "voice") else 76.0
-            can_click = has_any or chamber_node is not None
-            fill_hex = 0x0284C7 if is_active else (0x111827 if can_click else 0x0A101D)
-            bdr_hex = 0x38BDF8 if is_active else (0x334155 if can_click else 0x1E293B)
-            txt_hex = 0xF8FAFC if is_active else (0xCBD5E1 if has_any else 0x475569)
+            can_create_now = (not has_any) and (kind != "realization" or has_pv)
+            shown_lbl = lbl if has_any else empty_lbls.get(kind, lbl)
+            if is_active:
+                fill_hex, bdr_hex, txt_hex = 0x0284C7, 0x38BDF8, 0xF8FAFC
+            elif has_any:
+                fill_hex, bdr_hex, txt_hex = 0x111827, 0x334155, 0xCBD5E1
+            elif can_create_now:
+                fill_hex, bdr_hex, txt_hex = 0x0D2329, 0x14B8A6, 0x5EEAD4
+            else:
+                fill_hex, bdr_hex, txt_hex = 0x0A101D, 0x1E293B, 0x64748B
             sc.rounded_rect(
                 cx, 53, cw, 24, corner_radius=5,
-                fill=C.from_hex(fill_hex), border_width=1.2 if is_active else 1.0, border_color=C.from_hex(bdr_hex),
+                fill=C.from_hex(fill_hex), border_width=1.2 if (is_active or can_create_now) else 1.0, border_color=C.from_hex(bdr_hex),
             )
-            sc.text(cx + 8, 59, lbl, font_size=10.5, mono=True, bold=is_active, color=C.from_hex(txt_hex))
-            if can_click:
-                sc.hit_region(f"revolver:{kind}", cx, 53, cw, 24, capture_drag=False, cursor="pointer")
+            sc.text(cx + 8, 59, shown_lbl, font_size=10.5, mono=True, bold=(is_active or can_create_now), color=C.from_hex(txt_hex))
+            sc.hit_region(f"revolver:{kind}", cx, 53, cw, 24, capture_drag=False, cursor="pointer")
             cx += cw + 5.0
 
         # Divider between Revolver cylinder and Focal Node Provenance Lineage
@@ -1614,6 +1626,50 @@ class GessoChromeMixin:
                 by += 34.0
 
         return ws
+
+    def _handle_revolver_chamber_click(self, kind: str, btn: str, sx: float, sy: float, ctx: Any) -> None:
+        """Focus a populated Revolver chamber, or create a fresh node when the chamber is empty (`BUG-100`)."""
+        g = self.controller.graph
+        if btn == "right":
+            node = self._chamber_node(kind)
+            if node is not None:
+                self.open_context_menu(node.id, sx, sy)
+            return
+        if btn != "left":
+            return
+        if g.nodes(kind=kind):
+            self.run_command(format_command("focus.kind", kind, open_editor=True), ctx=ctx, toast=False)
+            return
+        # Empty chamber: 1-click creation so emptying a chamber never locks out creating a new object!
+        created_id: str | None = None
+        if kind == "phrase":
+            res = self.run_command(format_command("phrase.create", name="New Phrase", bars=4), ctx=ctx)
+            if res.ok:
+                created_id = str((res.data.get("node") or {}).get("id") or "")
+        elif kind == "voice":
+            res = self.run_command(
+                format_command("voice.create", name="New Voice", role="instrument", engine="wasm_synth", model="gestate_epiano_v1"),
+                ctx=ctx,
+            )
+            if res.ok:
+                created_id = str((res.data.get("node") or {}).get("id") or "")
+        elif kind == "track":
+            res = self.run_command(format_command("track.create", name="Main Arrangement", bars=8), ctx=ctx)
+            if res.ok:
+                created_id = str((res.data.get("node") or {}).get("id") or "")
+        elif kind == "mix_board":
+            res = self.run_command(format_command("mixer.create_board", name="Master Mix"), ctx=ctx)
+            if res.ok:
+                created_id = str(res.data.get("board_id") or (res.data.get("node") or {}).get("id") or "")
+        elif kind == "realization":
+            if self._active_phrase() is None or self._active_voice() is None:
+                ctx.toast("Create a Phrase and Voice first (+ Phrase / + Voice)")
+                return
+            self.enqueue_render(async_mode=bool(getattr(self, "_worker_thread", None)))
+            if g.nodes(kind="realization"):
+                created_id = g.nodes(kind="realization")[-1].id
+        if created_id and created_id in g:
+            self.run_command(format_command("view.focus", created_id, open_editor=True), ctx=ctx, toast=False)
 
     # --- Unified Clickable & Draggable List Vertical Scrollbars (`BUG-099`) ---
 

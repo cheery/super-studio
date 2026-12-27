@@ -469,3 +469,93 @@ def test_bug099_draggable_list_scrollbars_outliner_modals_and_lab(tmp_path: Path
             assert studio._lab_fx_scroll == max_lf
             Path("/tmp/bug099_lab_vscrolls.png").write_bytes(ui.render_png())
 
+
+def test_bug100_empty_revolver_chambers_and_dag_delete_key(tmp_path: Path) -> None:
+    """BUG-100: Emptying any Revolver chamber allows 1-click creation (`+ Phrase`/`+ Voice`/`+ Take`/`+ Track`/`+ Mixer`), and Delete/Shift+Delete works in DAG Canvas with 1-step Undo."""
+    with GessoStudioApp(tmp_path / "proj_bug100", enable_audio=False) as studio:
+        g = studio.controller.graph
+        # Render one quick guide take from phrase_piano to test cascade protection on Delete vs Shift+Delete
+        r_tk = studio.controller.command_render(
+            {"phrase_id": "phrase_piano", "voice_id": "voice_piano", "engine_id": "guide_synth", "seed": 7}
+        )
+        tk_id = str(r_tk["node"]["id"])
+        assert tk_id in g
+
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # 1. DAG Canvas `Delete` key deletes leaf node cleanly + `Ctrl+Z` restores it!
+            assert studio.run_command("view.canvas").ok
+            studio.lineage_show_all = True
+            studio.selected_entity_id = tk_id
+            ui.apply(studio.notebook.build_update_messages())
+            ui.key("Delete")
+            ui.apply(studio.notebook.build_update_messages())
+            assert tk_id not in g
+
+            # Undo restores deleted take!
+            assert studio.run_command("history.undo").ok
+            assert tk_id in g
+
+            # Selecting `phrase_piano` (which has downstream take `tk_id`): plain Delete refuses safely, Shift+Delete cascades!
+            studio.selected_entity_id = "phrase_piano"
+            ui.apply(studio.notebook.build_update_messages())
+            ui.key("Delete")
+            assert "phrase_piano" in g and tk_id in g
+
+            ui.key("Delete", shift=True)
+            ui.apply(studio.notebook.build_update_messages())
+            assert "phrase_piano" not in g and tk_id not in g
+            assert studio.run_command("history.undo").ok
+            assert "phrase_piano" in g and tk_id in g
+
+            # 2. Empty ALL 5 Revolver chambers (`phrase`, `voice`, `realization`, `track`, `mix_board`)!
+            for kind in ("realization", "track", "mix_board", "phrase", "voice"):
+                for n in list(g.nodes(kind=kind)):
+                    if n.id in g:
+                        studio.controller.delete_node(n.id, cascade=True)
+            for kind in ("phrase", "voice", "realization", "track", "mix_board"):
+                assert not g.nodes(kind=kind)
+
+            studio.view_mode = "editor"
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/bug100_empty_revolver_chambers.png").write_bytes(ui.render_png())
+
+            # Revolver chips are at y=65: Phrase (104+44=148), Voice (197+44=241), Take (290+38=328), Track (371+38=409), Mixer (452+38=490)
+            # Clicking empty `+ Take` before Phrase/Voice exists fails gracefully without crash
+            ui.click(328.0, 65.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert not g.nodes(kind="realization")
+
+            # Click `+ Phrase` -> creates a new 4-bar Phrase and opens Phrase Editor
+            ui.click(148.0, 65.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert len(g.nodes(kind="phrase")) == 1
+            assert studio._focal_node() is not None and studio._focal_node().kind == "phrase"
+
+            # Click `+ Voice` -> creates a new WASM instrument Voice and opens Voice Editor
+            ui.click(241.0, 65.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert len(g.nodes(kind="voice")) == 1
+            assert studio._focal_node() is not None and studio._focal_node().kind == "voice"
+            assert studio._focal_node().payload.get("role") == "instrument"
+
+            # Click `+ Track` -> creates a new 8-bar Track and opens Track Editor
+            ui.click(409.0, 65.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert len(g.nodes(kind="track")) == 1
+            assert studio._focal_node() is not None and studio._focal_node().kind == "track"
+
+            # Click `+ Mixer` -> creates a new Master Mix board and opens Mixer Editor
+            ui.click(490.0, 65.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert len(g.nodes(kind="mix_board")) == 1
+            assert studio._focal_node() is not None and studio._focal_node().kind == "mix_board"
+
+            # Click `+ Take` (now that Phrase & Voice exist!) -> renders a real Take & opens Take Editor
+            ui.click(328.0, 65.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert len(g.nodes(kind="realization")) == 1
+            assert studio._focal_node() is not None and studio._focal_node().kind == "realization"
+            Path("/tmp/bug100_revolver_repopulated.png").write_bytes(ui.render_png())
+
+

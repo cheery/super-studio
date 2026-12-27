@@ -123,15 +123,10 @@ class GessoInputHandlersMixin:
                     self.run_command(format_command("view.focus", target_id, open_editor=True), ctx=ctx, toast=False)
                 return
 
-            # Revolver chamber clicks (`revolver:<kind>`)
+            # Revolver chamber clicks (`revolver:<kind>`) — supports 1-click create when chamber is empty (`BUG-100`)
             if rid.startswith("revolver:"):
                 kind = rid[len("revolver:") :]
-                if btn == "right":
-                    node = self._chamber_node(kind)
-                    if node is not None:
-                        self.open_context_menu(node.id, sx, sy)
-                elif btn == "left":
-                    self.run_command(format_command("focus.kind", kind, open_editor=True), ctx=ctx, toast=False)
+                self._handle_revolver_chamber_click(kind, btn, sx, sy, ctx)
                 return
 
             if rid.startswith("crumb:"):
@@ -1931,6 +1926,34 @@ class GessoInputHandlersMixin:
                         self.run_command(format_command("track.delete_clip", focal.id, clip_id=cids[0]), ctx=ctx)
                     elif len(aids) == 1:
                         self.run_command(format_command("track.delete_auto", focal.id, auto_id=aids[0]), ctx=ctx)
+            elif key in ("Delete", "Backspace") and self.view_mode == "canvas":
+                if not (
+                    self._context_menu
+                    or self.show_compose
+                    or self.show_voice_designer
+                    or self.show_projects_modal
+                    or self.show_inst_modal
+                    or self.show_export_modal
+                    or self.show_midi_modal
+                    or self.show_mic_modal
+                    or self.show_song_info
+                    or self.show_help
+                    or self.show_cartridge_browser
+                ):
+                    nid = self.selected_entity_id
+                    if nid and nid in self.controller.graph:
+                        res = self.run_command(
+                            format_command("node.delete", nid, cascade=True if shift else None),
+                            ctx=ctx,
+                            toast=False,
+                        )
+                        if res.ok:
+                            ctx.toast(f"Deleted {nid} (Ctrl+Z to undo)")
+                        elif not shift and ("depend" in (res.error or "").lower() or "downstream" in (res.error or "").lower()):
+                            ctx.toast(f"{res.error} · Shift+Delete to cascade")
+                        else:
+                            ctx.toast(res.error or f"Could not delete {nid}")
+                        return
 
         @nb.render
         def _render(ctx: Any) -> Any:

@@ -651,6 +651,63 @@ class CmdTrackRecipesMixin:
             canon = format_command("mixer.fork_fx_chain", oid, name=new_name)
             return f"Forked private FX chain `{new_name}` ({new_fid}) for {o_lbl}", {"owner_id": oid, "fx_chain_id": new_fid, "node": r_fx["node"]}, True, canon
 
+        if v == "mixer.create_board":
+            name = str(kw.get("name") or (args[0] if args else "") or "Master Mix").strip() or "Master Mix"
+            existing_names = {str(b.name or b.payload.get("name") or "") for b in g.nodes(kind="mix_board")}
+            if name in existing_names:
+                idx = 2
+                while f"{name} {idx}" in existing_names:
+                    idx += 1
+                name = f"{name} {idx}"
+            undo_before = len(g._undo_stack)
+            r_gain = c.create_node(
+                {"kind": "decimal", "name": f"{name} Gain", "payload": {"name": f"{name} Gain", "value": "0", "unit": "dB", "min_val": "-48", "max_val": "12"}}
+            )
+            r_lufs = c.create_node(
+                {"kind": "decimal", "name": f"{name} Target LUFS", "payload": {"name": f"{name} Target LUFS", "value": "-14", "unit": "LUFS", "min_val": "-30", "max_val": "-6"}}
+            )
+            r_fx = c.create_node(
+                {
+                    "kind": "fx_chain",
+                    "name": f"{name} FX",
+                    "payload": {
+                        "preset": "master",
+                        "modules": [
+                            {"type": "hpf", "enabled": True, "freq_hz": 28.0},
+                            {"type": "comp", "enabled": True, "threshold_db": -12.0, "ratio": 2.0, "attack_ms": 20.0, "release_ms": 180.0},
+                            {"type": "limiter", "enabled": True, "ceiling_db": -1.0},
+                        ],
+                    },
+                }
+            )
+            ch_ids = [ch.id for ch in g.nodes(kind="mix_channel")]
+            r_bd = c.create_node(
+                {
+                    "kind": "mix_board",
+                    "name": name,
+                    "label": name,
+                    "payload": {
+                        "name": name,
+                        "channel_ids": ch_ids,
+                        "gain_db": "0",
+                        "pan": "0",
+                        "mute": False,
+                        "solo": False,
+                        "target_lufs": "-14",
+                        "sends": [],
+                        "gain_node_id": str(r_gain["node"]["id"]),
+                        "target_lufs_node_id": str(r_lufs["node"]["id"]),
+                        "fx_chain_node_id": str(r_fx["node"]["id"]),
+                    },
+                }
+            )
+            while len(g._undo_stack) > undo_before + 1:
+                g._undo_stack.pop()
+            self._call_hook("on_graph_changed")
+            bid = str(r_bd["node"]["id"])
+            canon = format_command("mixer.create_board", name=name)
+            return f"Created mix board `{name}` ({bid})", {"board_id": bid, "node": r_bd["node"]}, True, canon
+
         if v == "recipe.delete":
             if len(args) < 1:
                 raise ValueError("Usage: recipe.delete <recipe_id>")
