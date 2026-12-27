@@ -17,6 +17,7 @@ Tänne kerätään tiiviitä, pysyviä oppaita musiikintekoon, luovaan prosessii
 | 07 | [Viimeistely ja masterointi](07-viimeistely-ja-masterointi.md) | Kevyt master-bussi, LUFS ja dynamiikan suojelu, rinnakkaiset miksausvariantit (`+ Variant` / `Export All`) ja 10 minuutin julkaisutarkistuslista. |
 | 08 | [Noir-Bossa Nova: Savuinen keskiyön bossa Super Studiossa](08-noir-bossa-nova.md) | Suora 2 tahdin bossa clave & surdo-basso, kromaattiset mollisoinnut & tritonuskorvaus (`Em7b5 -> Eb7#11 -> Dm6/9`), kuiskiva melodia, valmis Gestate WASM -orkesteri ja 10 min MIDI-harjoitus. |
 | 09 | [Sointugeneraattori ja funktionaalinen harmonia Super Studiossa](09-sointugeneraattori-ja-funktionaalinen-harmonia.md) | 5 harmonista roolia, 7 kirkkosävellajia (`#k` Root + Mode), 6 osiotyyppiä, 4 sävellystapaa (`✦ Gen`, `+ Bar`, `Pin & Fill`, `♪ From Mel`), korvaavien sointujen värikoodit, `Smooth VL`, Piano Rollin `Mask`-sävelroolit ja 20–30 min harjoitus koko kappaleen sointukuluille. |
+| 10 | [Motiivi, kantava harmonia ja hengittävä orkestrointi](10-motiivi-harmonia-ja-hengittava-orkestrointi.md) | Harmonia painovoimana, yhden 3–4 nuotin motiivin muuntelu sointujen yli, miksi kuoroharmonia ei tarvitse jatkuvaa melodiaa, raskaat soittimet peräkkäin vs. päällekkäin, Morricone-kaksikerrostempo & `Ritardando`-lopetus (*Tähtipölykanjoni* & *Robottipreeria*). |
 
 Katso myös [README.md](../../README.md) (*Muusikon kenttäopas Super Studioon*) — siellä on Super Studion mallikohtaiset niksit (rekisterit, 3D-huone, syvä baritoni / basso profundo ja suomenkielinen lyriikka).
 
