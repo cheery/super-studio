@@ -1837,7 +1837,7 @@ class GessoAudioMixin:
 
     def _pr_visible_beats(self) -> float:
         _px, _py, pw, _ph = self._pr_rect
-        grid_w = max(40.0, pw - KEY_RAIL_W)
+        grid_w = max(40.0, pw - KEY_RAIL_W - PR_VSCROLL_W)
         return grid_w / max(12.0, self.pr_px_per_beat)
 
     def _pr_max_left_beat(self) -> float:
@@ -1848,7 +1848,7 @@ class GessoAudioMixin:
 
     def _hscroll_from_local_x(self, lx: float) -> None:
         _px, _py, pw, _ph = self._pr_rect
-        grid_w = max(40.0, pw - KEY_RAIL_W)
+        grid_w = max(40.0, pw - KEY_RAIL_W - PR_VSCROLL_W)
         min_b = self._pr_min_beat()
         total_beats = self._pr_total_beats()
         span_beats = max(0.01, total_beats - min_b)

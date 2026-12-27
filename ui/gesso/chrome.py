@@ -1673,8 +1673,20 @@ class GessoChromeMixin:
 
     # --- Unified Clickable & Draggable List Vertical Scrollbars (`BUG-099`) ---
 
+    @property
+    def _pr_vscroll_idx(self) -> int:
+        min_top = MIN_PITCH + VISIBLE_PITCH_ROWS - 1
+        return max(0, min(MAX_PITCH - min_top, MAX_PITCH - int(self.pr_top_pitch)))
+
+    @_pr_vscroll_idx.setter
+    def _pr_vscroll_idx(self, val: int) -> None:
+        min_top = MIN_PITCH + VISIBLE_PITCH_ROWS - 1
+        self.pr_top_pitch = max(min_top, min(MAX_PITCH, MAX_PITCH - int(val)))
+
     def _list_vscroll_attr(self, rid: str) -> tuple[str, str] | None:
         """Map a vertical list scrollbar region id to `(scroll_attr, wheel_accum_attr)`."""
+        if rid == "piano_roll_vscroll":
+            return ("_pr_vscroll_idx", "_pr_scroll_accum")
         if rid == "outliner_vscroll":
             return ("_outliner_scroll", "_outliner_scroll_accum")
         if rid == "cb_vscroll":

@@ -680,7 +680,7 @@ class GessoZenTransportMixin:
                 else:
                     px, py, pw, ph = self._pr_rect
                     grid_x = px + KEY_RAIL_W
-                    grid_w = max(40.0, pw - KEY_RAIL_W)
+                    grid_w = max(40.0, pw - KEY_RAIL_W - PR_VSCROLL_W)
                     is_rec_this = self._midi_session is not None and self._midi_session.phrase_id == focal.id
                     in_ci, ci_click, _phr_b = self._midi_rec_turnaround_state(beat) if is_rec_this else (False, 0, beat)
                     if in_ci:

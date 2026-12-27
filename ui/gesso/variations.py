@@ -1068,3 +1068,47 @@ class GessoVariationsMixin:
             fill=C(146, 64, 14, 235), border_width=1.0, border_color=C.from_hex(0xFDE68A),
         )
         sc.text(px_p + 6.0, grid_y0 + 27.5, pill_txt, font_size=9.2, mono=True, bold=True, color=C.from_hex(0xFFFBEB))
+
+    def _render_pr_vscroll(
+        self,
+        sc: Any,
+        C: Any,
+        px: float,
+        pw: float,
+        grid_y0: float,
+        grid_h: float,
+        notes: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Draw Piano Roll right-edge draggable vertical pitch scrollbar + mini note-density radar ticks."""
+        vx = px + pw - PR_VSCROLL_W
+        sc.rounded_rect(vx, grid_y0, PR_VSCROLL_W - 1.0, grid_h, fill=C.from_hex(0x0A101E))
+        sc.rounded_rect(vx, grid_y0, 1.0, grid_h, fill=C.from_hex(0x1E293B))
+        min_top = MIN_PITCH + VISIBLE_PITCH_ROWS - 1
+        max_scroll = max(1, MAX_PITCH - min_top)
+        total_pitches = max(1, MAX_PITCH - MIN_PITCH + 1)
+        self._draw_list_vscroll(
+            sc, sc, "piano_roll_vscroll",
+            track_x=vx + 3.0, track_y=grid_y0 + 2.0,
+            track_w=PR_VSCROLL_W - 6.0, track_h=max(24.0, grid_h - 4.0),
+            hit_x=vx, hit_w=PR_VSCROLL_W,
+            scroll_idx=self._pr_vscroll_idx,
+            vis_count=VISIBLE_PITCH_ROWS,
+            total_count=total_pitches,
+            max_scroll=max_scroll,
+            track_fill=0x111827,
+        )
+        # Overlay subtle glowing cyan pitch-radar ticks so off-screen octaves are visible at a glance
+        span_p = float(max(1, MAX_PITCH - MIN_PITCH))
+        seen_p: set[int] = set()
+        for nt in notes:
+            p_val = int(nt.get("pitch", 60))
+            if p_val in seen_p or not (MIN_PITCH <= p_val <= MAX_PITCH):
+                continue
+            seen_p.add(p_val)
+            frac_p = (MAX_PITCH - p_val) / span_p
+            ry = grid_y0 + 3.0 + frac_p * max(4.0, grid_h - 8.0)
+            in_view = (self.pr_top_pitch - VISIBLE_PITCH_ROWS + 1) <= p_val <= self.pr_top_pitch
+            sc.rounded_rect(
+                vx + 2.0, ry, PR_VSCROLL_W - 4.0, 2.0, corner_radius=1.0,
+                fill=C(248, 250, 252, 210) if in_view else C(56, 189, 248, 195),
+            )

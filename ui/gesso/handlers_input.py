@@ -1653,7 +1653,7 @@ class GessoInputHandlersMixin:
                 self._render_studio(ctx)
                 return
 
-            if rid != "piano_roll":
+            if rid not in ("piano_roll", "piano_roll_vscroll"):
                 return
             mods = ev.get("modifiers") or {}
             if mods.get("ctrl"):

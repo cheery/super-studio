@@ -755,7 +755,7 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         rg = normalize_rhythm_grid(rg_raw) if isinstance(rg_raw, Mapping) else None
         has_custom_grid = rg is not None and not is_default_grid(rg)
         grid_x = px + KEY_RAIL_W
-        grid_w = max(40.0, pw - KEY_RAIL_W)
+        grid_w = max(40.0, pw - KEY_RAIL_W - PR_VSCROLL_W)
         ts = self._phrase_time_sig(phrase)
         bpb = beats_per_bar(ts)
 
@@ -1042,7 +1042,7 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             sc, C, phrase, grid_x=grid_x, grid_y0=grid_y0, row_h=row_h, bpb=bpb, px=px, pw=pw,
         )
         self._render_phrase_track_ctx_ghosts(
-            sc, phrase, grid_x=grid_x, grid_y=grid_y0, grid_w=max(40.0, pw - KEY_RAIL_W), grid_h=grid_h, row_h=row_h,
+            sc, phrase, grid_x=grid_x, grid_y=grid_y0, grid_w=grid_w, grid_h=grid_h, row_h=row_h,
         )
 
         # Polymetric Elektron ghost notes (`lane_lengths`) so 5/16 & 7/16 lanes dance visibly across Piano Roll!
@@ -1311,11 +1311,12 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         )
 
         sc.hit_region(
-            "piano_roll", px, grid_y0, pw, grid_h,
+            "piano_roll", px, grid_y0, pw - PR_VSCROLL_W, grid_h,
             capture_drag=True, capture_wheel=True,
             hover_events=bool(getattr(self, "_pr_cut_mode", False)),
             cursor="crosshair",
         )
+        self._render_pr_vscroll(sc, C, px, pw, grid_y0, grid_h, notes)
         sc.hit_region(
             "piano_roll_hscroll", grid_x, hs_y, grid_w, PR_HSCROLL_H,
             capture_drag=True, capture_wheel=True, cursor="pointer",

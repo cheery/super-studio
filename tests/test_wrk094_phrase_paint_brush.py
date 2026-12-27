@@ -307,3 +307,23 @@ def test_gesso_paint_brush_ui_drag_mask_lock_and_png_render(tmp_path: Path) -> N
             ui.key("Escape")
             ui.apply(app.notebook.build_update_messages())
             assert not bool(getattr(app, "_pr_cut_mode", False))
+
+            # Piano Roll draggable vertical pitch scrollbar (`piano_roll_vscroll`) + note-density radar ticks!
+            assert "piano_roll_vscroll" in app._list_vscroll_rects
+            vx, vy, vw_s, vh_s = app._list_vscroll_rects["piano_roll_vscroll"]
+            top_before = app.pr_top_pitch
+            # Click near bottom of scrollbar track -> scrolls down into low bass octaves!
+            ui.click(vx + vw_s * 0.5, vy + vh_s * 0.85)
+            ui.apply(app.notebook.build_update_messages())
+            assert app.pr_top_pitch < top_before - 10
+            low_top = app.pr_top_pitch
+            # Drag scrollbar thumb upward -> scrolls cleanly up toward high octaves!
+            ui.drag((vx + vw_s * 0.5, vy + vh_s * 0.85), (vx + vw_s * 0.5, vy + vh_s * 0.15), steps=5)
+            ui.apply(app.notebook.build_update_messages())
+            assert app.pr_top_pitch > low_top + 20
+            # Wheel directly over `piano_roll_vscroll` also scrolls pitch smoothly!
+            before_w = app.pr_top_pitch
+            ui.wheel(vx + vw_s * 0.5, vy + vh_s * 0.5, dy=-2.0)
+            ui.apply(app.notebook.build_update_messages())
+            assert app.pr_top_pitch < before_w
+            Path("/tmp/pr_vscroll_check.png").write_bytes(ui.render_png())
