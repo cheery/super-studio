@@ -740,7 +740,7 @@ class GessoExtraEditorsMixin:
         for wid, lbl, acc, bw in [
             ("btn_play_take", "■ Stop" if self.is_playing else "▶ Play Take", 0xEF4444 if self.is_playing else 0x22C55E, 116.0),
             ("btn_take_to_phrase", "♪ → Phrase", 0xA855F7, 106.0),
-            ("btn_insp_recompute", "↻ Recompute", 0x0EA5E9, 118.0),
+            ("btn_insp_recompute", "↻ Sync / Recompute" if stale else "↻ Recompute", 0xF59E0B if stale else 0x0EA5E9, 142.0 if stale else 118.0),
             ("btn_insp_ctx_menu", "⋮ Node Menu", 0x818CF8, 114.0),
             ("btn_insp_delete", "× Delete Take", 0xEF4444, 118.0),
         ]:

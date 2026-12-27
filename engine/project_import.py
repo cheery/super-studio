@@ -16,7 +16,8 @@ import shutil
 from typing import Any
 
 from core import ProvenanceGraph
-from core.models import Derivation, Node, ThawOrigin
+from core.kinds import canonical_decimal_str
+from core.models import Derivation, Node, ThawOrigin, compute_content_hash, normalize_inputs
 from .project_io import default_projects_root, resolve_open_project_dir
 
 IMPORTABLE_KINDS: tuple[str, ...] = ("phrase", "voice", "realization", "fx_chain", "curve", "text")
@@ -409,6 +410,7 @@ def import_node_from_project(
     companion_voice: Node | None = None
     companion_voice_created = False
     companion_lyrics: Node | None = None
+    bpm_mismatch: tuple[str, str] | None = None
     try:
         if src_node.kind == "phrase":
             created, p_aux = _clone_phrase_into_target(
@@ -499,8 +501,11 @@ def import_node_from_project(
                         cloned_aux_ids.append(companion_lyrics.id)
 
             # If the source take is a live derived render (`audio.render.*`) and we have both `phrase` & `voice`,
-            # create a REAL recomputable `Derivation` in `target_graph` so editing Phrase/Voice marks it STALE & re-renders!
+            # create a REAL recomputable `Derivation` in `target_graph` bound to target `#project.bpm` & `#project.key`.
+            # If source BPM != target BPM, record the source BPM hash in `recipe_hash` so the take is honestly `STALE`
+            # until the musician clicks `↻ Recompute` (syncing to target BPM) or sets `#bpm` to the source BPM!
             created: Node | None = None
+            bpm_mismatch: tuple[str, str] | None = None
             if (
                 src_node.kind == "realization"
                 and isinstance(src_node.origin, Derivation)
@@ -512,14 +517,12 @@ def import_node_from_project(
                     "phrase": companion_phrase.id,
                     "voice": companion_voice.id,
                 }
-                if "bpm" in orig.inputs:
-                    t_bpm = target_graph.get_tag_node("project.bpm")
-                    if t_bpm is not None:
-                        remapped["bpm"] = t_bpm.id
-                if "key" in orig.inputs:
-                    t_key = target_graph.get_tag_node("project.key")
-                    if t_key is not None:
-                        remapped["key"] = t_key.id
+                t_bpm = target_graph.get_tag_node("project.bpm")
+                if t_bpm is not None:
+                    remapped["bpm"] = t_bpm.id
+                t_key = target_graph.get_tag_node("project.key")
+                if t_key is not None and ("key" in orig.inputs or orig.command.startswith("audio.render.")):
+                    remapped["key"] = t_key.id
                 if companion_lyrics is not None:
                     remapped["lyrics"] = companion_lyrics.id
                 comp_curve_ids = [
@@ -529,6 +532,23 @@ def import_node_from_project(
                 ]
                 if comp_curve_ids:
                     remapped["auto_curves"] = comp_curve_ids
+
+                # Detect source vs target BPM mismatch so a 100 BPM WAV pulled into a 120 BPM song is honestly `STALE`!
+                rec_hashes: dict[str, tuple[str, ...]] | None = None
+                if t_bpm is not None:
+                    src_bpm_val, _ = _read_source_bpm_key(src_graph)
+                    try:
+                        dst_bpm_val = float(t_bpm.payload.get("value", 120.0))
+                    except Exception:
+                        dst_bpm_val = 120.0
+                    if abs(src_bpm_val - dst_bpm_val) > 1e-3:
+                        src_bpm_str = canonical_decimal_str(src_bpm_val)
+                        dst_bpm_str = canonical_decimal_str(dst_bpm_val)
+                        bpm_mismatch = (src_bpm_str, dst_bpm_str)
+                        rec_hashes = target_graph._resolve_input_hashes(normalize_inputs(remapped))
+                        src_bpm_pl = t_bpm.payload_copy()
+                        src_bpm_pl["value"] = src_bpm_str
+                        rec_hashes["bpm"] = (compute_content_hash("decimal", src_bpm_pl),)
 
                 # Avoid idempotent no-op if the user explicitly pulled a 2nd copy via `+ Again?`
                 dup_match = target_graph.find_derived(
@@ -546,6 +566,7 @@ def import_node_from_project(
                         label=f"↖ {proj_slug} · {new_name}",
                         metadata=meta_new,
                         _record_undo=False,
+                        _recorded_input_hashes=rec_hashes,
                     )
 
             if created is None:
@@ -571,6 +592,7 @@ def import_node_from_project(
         "companion_phrase_created": companion_phrase_created,
         "companion_voice": companion_voice,
         "companion_voice_created": companion_voice_created,
+        "bpm_mismatch": bpm_mismatch,
     }
 
 

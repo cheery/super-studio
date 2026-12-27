@@ -124,10 +124,12 @@ class CmdProceduralLabMixin:
                 extras.append(f"phrase `{comp.name or comp.id}`")
             if comp_v is not None:
                 extras.append(f"voice `{comp_v.name or comp_v.id}`")
+            bpm_mm = imp.get("bpm_mismatch")
+            mm_note = f" ({bpm_mm[0]}→{bpm_mm[1]} BPM: STALE — click ↻ Recompute)" if bpm_mm else ""
             if extras:
-                msg = f"Pulled take `{new_node.name or new_node.id}` + {' + '.join(extras)} ← {src_p}"
+                msg = f"Pulled take `{new_node.name or new_node.id}` + {' + '.join(extras)} ← {src_p}{mm_note}"
             else:
-                msg = f"Pulled {new_node.kind} `{new_node.name or new_node.id}` ← {src_p}"
+                msg = f"Pulled {new_node.kind} `{new_node.name or new_node.id}` ← {src_p}{mm_note}"
             return msg, res, True, canon
 
         if v == "node.thaw":

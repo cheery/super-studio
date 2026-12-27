@@ -482,3 +482,52 @@ def test_wrk090_pre_pull_preview_and_take_brings_source_phrase(tmp_path: Path, m
             studio.run_command("view.lineage")
             ui.apply(studio.notebook.build_update_messages())
             Path("/tmp/wrk090_take_with_companion_phrase_dag.png").write_bytes(ui.render_png())
+
+
+def test_wrk090_bpm_mismatch_marks_pulled_take_stale_and_syncs_cleanly(tmp_path: Path) -> None:
+    """Pulling a 100 BPM take into a 120 BPM song marks it honestly STALE; either `recompute_node` syncs to 120 BPM OR setting `#bpm 100` makes it FRESH."""
+    from engine.wasm_synth_engine import WasmSynthEngine
+
+    src_dir = tmp_path / "kit_100bpm"
+    ids = _seed_source_project(src_dir)
+    src_app = StudioApp(src_dir, engines={})
+    # Set source project BPM = 100
+    src_bpm = src_app.graph.get_tag_node("project.bpm")
+    sp = src_bpm.payload_copy()
+    sp["value"] = "100"
+    src_app.graph.update_node(src_bpm.id, sp)
+    rz = src_app.graph.get(ids["realization"])
+    deriv_take = src_app.graph.derive(
+        "audio.render.wasm_synth",
+        {"phrase": ids["phrase"], "voice": ids["voice"], "bpm": src_bpm.id},
+        "realization",
+        dict(rz.payload),
+        output_key="audio",
+        params={"seed": 42, "sample_rate": 48000, "section_name": "Bossa 100"},
+        name="Bossa 100 Take",
+    )
+    src_app._save()
+
+    # Target project is at default 120 BPM
+    dst_dir = tmp_path / "song_120bpm"
+    dst_app = StudioApp(dst_dir, engines={"wasm_synth": WasmSynthEngine()})
+    imp = import_node_from_project(dst_app.graph, dst_dir, src_dir, deriv_take.id)
+    tk = imp["node"]
+    assert imp["bpm_mismatch"] == ("100", "120")
+    assert dst_app.graph.is_stale(tk.id) is True
+
+    # Path B: Changing target song's `#project.bpm` to 100 makes the take immediately FRESH (0 re-render needed)!
+    dst_bpm = dst_app.graph.get_tag_node("project.bpm")
+    dp100 = dst_bpm.payload_copy()
+    dp100["value"] = "100"
+    dst_app.graph.update_node(dst_bpm.id, dp100)
+    assert dst_app.graph.is_stale(tk.id) is False
+
+    # Path A: Changing target song's `#project.bpm` back to 120 makes it STALE -> `recompute_node` syncs to 120 BPM!
+    dp120 = dst_bpm.payload_copy()
+    dp120["value"] = "120"
+    dst_app.graph.update_node(dst_bpm.id, dp120)
+    assert dst_app.graph.is_stale(tk.id) is True
+    rep = dst_app.runner.recompute_node(dst_app.graph, tk.id)
+    assert tk.id in rep.refreshed_ids
+    assert dst_app.graph.is_stale(tk.id) is False

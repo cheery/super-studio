@@ -815,6 +815,7 @@ class ProvenanceGraph:
         label: str = "",
         metadata: Mapping[str, Any] | None = None,
         _record_undo: bool = True,
+        _recorded_input_hashes: Mapping[str, Sequence[str]] | None = None,
     ) -> Node:
         """Create a new editable source node (`origin=None`)."""
         norm_payload = self._registry.validate_and_normalize(kind, self._infer_missing_auto_durations(kind, payload))
@@ -1079,6 +1080,7 @@ class ProvenanceGraph:
         label: str = "",
         metadata: Mapping[str, Any] | None = None,
         _record_undo: bool = True,
+        _recorded_input_hashes: Mapping[str, Sequence[str]] | None = None,
     ) -> Node:
         """Create (or idempotently reuse) a single immutable derived node."""
         if not command.strip():
@@ -1092,12 +1094,17 @@ class ProvenanceGraph:
             self._assert_no_cycle(node_id.strip(), all_upstream)
 
         resolved_hashes = self._resolve_input_hashes(norm_inputs)
+        hash_basis = (
+            {k: tuple(v) for k, v in _recorded_input_hashes.items()}
+            if _recorded_input_hashes is not None
+            else resolved_hashes
+        )
         norm_params = normalize_json_value(dict(params or {}))
         norm_payload = self._registry.validate_and_normalize(kind, payload)
         self._validate_vocal_lyrics_contract(kind, norm_inputs, payload=norm_payload)
 
-        inv_hash = compute_invocation_hash(command, resolved_hashes, norm_params)
-        rec_hash = compute_recipe_hash(command, resolved_hashes, output_key, norm_params)
+        inv_hash = compute_invocation_hash(command, hash_basis, norm_params)
+        rec_hash = compute_recipe_hash(command, hash_basis, output_key, norm_params)
 
         existing = self._find_idempotent_match(command, norm_inputs, output_key, rec_hash)
         if existing is not None and (node_id is None or node_id.strip() == existing.id):
