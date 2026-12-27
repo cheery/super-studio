@@ -16,10 +16,11 @@ import shutil
 from typing import Any
 
 from core import ProvenanceGraph
-from core.models import Node
+from core.models import Derivation, Node, ThawOrigin
 from .project_io import default_projects_root, resolve_open_project_dir
 
 IMPORTABLE_KINDS: tuple[str, ...] = ("phrase", "voice", "realization", "fx_chain", "curve", "text")
+AUDIBLE_IMPORT_KINDS: tuple[str, ...] = ("phrase", "voice", "realization", "fx_chain")
 
 
 def _resolve_source_dir(source_ref: Path | str) -> Path:
@@ -162,6 +163,110 @@ def _unique_import_name(graph: ProvenanceGraph, base: str, kind: str) -> str:
     return f"{clean} ({i})"
 
 
+def _clone_phrase_into_target(
+    src_graph: ProvenanceGraph,
+    src_phrase: Node,
+    target_graph: ProvenanceGraph,
+    *,
+    proj_slug: str,
+    proj_name: str,
+    custom_name: str | None = None,
+) -> tuple[Node, list[str]]:
+    """Clone a `phrase` (+ its private `automations` curves) into `target_graph` without pushing Undo."""
+    src_disp = src_phrase.name.strip() or src_phrase.label.strip() or src_phrase.id
+    imp_meta = {
+        "project": proj_slug,
+        "project_name": proj_name,
+        "node_id": src_phrase.id,
+        "node_name": src_disp,
+    }
+    payload = deepcopy(src_phrase.payload)
+    new_name = _unique_import_name(target_graph, custom_name or src_disp, "phrase")
+    if "name" in payload:
+        payload["name"] = new_name
+
+    cloned_aux: list[str] = []
+    if isinstance(payload.get("automations"), list):
+        new_autos: list[dict[str, Any]] = []
+        for au in payload["automations"]:
+            if not isinstance(au, dict):
+                continue
+            au_copy = deepcopy(au)
+            cid = str(au_copy.get("curve_node_id") or "").strip()
+            if cid and cid in src_graph and src_graph.get(cid).kind == "curve":
+                sc = src_graph.get(cid)
+                c_node = target_graph.create_node(
+                    "curve",
+                    deepcopy(sc.payload),
+                    name=sc.name,
+                    label=sc.label,
+                    metadata={**deepcopy(sc.metadata), "imported_from": dict(imp_meta)},
+                    _record_undo=False,
+                )
+                au_copy["curve_node_id"] = c_node.id
+                cloned_aux.append(c_node.id)
+            new_autos.append(au_copy)
+        payload["automations"] = new_autos
+
+    meta_new = deepcopy(src_phrase.metadata) if isinstance(src_phrase.metadata, dict) else {}
+    meta_new.pop("mask_phrase_id", None)
+    meta_new["imported_from"] = dict(imp_meta)
+    created = target_graph.create_node(
+        "phrase",
+        payload,
+        name=new_name,
+        label=f"↖ {proj_slug} · {new_name}",
+        metadata=meta_new,
+        _record_undo=False,
+    )
+    return created, cloned_aux
+
+
+def _origin_input_ids(node: Node, slot: str) -> list[str]:
+    org = node.origin
+    if isinstance(org, Derivation) and isinstance(org.inputs, dict):
+        vals = org.inputs.get(slot)
+        if isinstance(vals, (list, tuple)):
+            return [str(v).strip() for v in vals if str(v).strip()]
+        if isinstance(vals, str) and vals.strip():
+            return [vals.strip()]
+    return []
+
+
+def _find_source_phrase_of_realization(src_graph: ProvenanceGraph, rz_node: Node) -> Node | None:
+    cand_ids: list[str] = []
+    for slot in ("phrase", "phrase_id"):
+        cand_ids.extend(_origin_input_ids(rz_node, slot))
+    # Follow 1-hop `ThawOrigin` if the take itself was thawed from a derived take
+    if isinstance(rz_node.origin, ThawOrigin) and rz_node.origin.source_node_id in src_graph:
+        parent = src_graph.get(rz_node.origin.source_node_id)
+        for slot in ("phrase", "phrase_id"):
+            cand_ids.extend(_origin_input_ids(parent, slot))
+    if isinstance(rz_node.metadata, dict):
+        sp = str(rz_node.metadata.get("source_phrase_id") or "").strip()
+        if sp:
+            cand_ids.append(sp)
+    # Also check any direct upstream `phrase` node in `src_graph`
+    try:
+        for uid in src_graph.upstream(rz_node.id, recursive=False, include_structural=True):
+            if uid in src_graph and src_graph.get(uid).kind == "phrase":
+                cand_ids.append(uid)
+    except Exception:
+        pass
+    for pid in cand_ids:
+        if pid in src_graph and src_graph.get(pid).kind == "phrase":
+            return src_graph.get(pid)
+    return None
+
+
+def _find_already_imported_phrase(target_graph: ProvenanceGraph, proj_slug: str, src_phrase_id: str) -> Node | None:
+    for n in target_graph.nodes(kind="phrase"):
+        im = n.metadata.get("imported_from") if isinstance(n.metadata, dict) else None
+        if isinstance(im, dict) and im.get("project") == proj_slug and im.get("node_id") == src_phrase_id:
+            return n
+    return None
+
+
 def import_node_from_project(
     target_graph: ProvenanceGraph,
     target_project_dir: Path,
@@ -169,6 +274,7 @@ def import_node_from_project(
     source_node_id: str,
     *,
     custom_name: str | None = None,
+    include_source_phrase: bool = True,
 ) -> dict[str, Any]:
     """Copy a node (+ required audio/`.scl`/curve assets) from another project with a `imported_from` provenance tag (`SPEC-083`)."""
     src_dir = _resolve_source_dir(source_ref)
@@ -245,41 +351,52 @@ def import_node_from_project(
     # Perform all graph mutations inside ONE atomic Undo snapshot!
     target_graph._push_undo()
     cloned_aux_ids: list[str] = []
+    companion_phrase: Node | None = None
+    companion_phrase_created = False
     try:
-        if src_node.kind == "phrase" and isinstance(payload.get("automations"), list):
-            new_autos: list[dict[str, Any]] = []
-            for au in payload["automations"]:
-                if not isinstance(au, dict):
-                    continue
-                au_copy = deepcopy(au)
-                cid = str(au_copy.get("curve_node_id") or "").strip()
-                if cid and cid in src_graph and src_graph.get(cid).kind == "curve":
-                    sc = src_graph.get(cid)
-                    c_node = target_graph.create_node(
-                        "curve",
-                        deepcopy(sc.payload),
-                        name=sc.name,
-                        label=sc.label,
-                        metadata={**deepcopy(sc.metadata), "imported_from": dict(imp_meta)},
-                        _record_undo=False,
-                    )
-                    au_copy["curve_node_id"] = c_node.id
-                    cloned_aux_ids.append(c_node.id)
-                new_autos.append(au_copy)
-            payload["automations"] = new_autos
+        if src_node.kind == "phrase":
+            created, p_aux = _clone_phrase_into_target(
+                src_graph,
+                src_node,
+                target_graph,
+                proj_slug=proj_slug,
+                proj_name=proj_name,
+                custom_name=custom_name,
+            )
+            cloned_aux_ids.extend(p_aux)
+        else:
+            meta_new = deepcopy(src_node.metadata) if isinstance(src_node.metadata, dict) else {}
+            meta_new.pop("mask_phrase_id", None)
+            meta_new["imported_from"] = dict(imp_meta)
 
-        meta_new = deepcopy(src_node.metadata) if isinstance(src_node.metadata, dict) else {}
-        meta_new.pop("mask_phrase_id", None)
-        meta_new["imported_from"] = dict(imp_meta)
+            # When pulling a `realization` take, also pull its source `phrase` alongside it (deduplicated)!
+            if src_node.kind == "realization" and include_source_phrase:
+                src_phr = _find_source_phrase_of_realization(src_graph, src_node)
+                if src_phr is not None:
+                    existing_phr = _find_already_imported_phrase(target_graph, proj_slug, src_phr.id)
+                    if existing_phr is not None:
+                        companion_phrase = existing_phr
+                    else:
+                        companion_phrase, p_aux = _clone_phrase_into_target(
+                            src_graph,
+                            src_phr,
+                            target_graph,
+                            proj_slug=proj_slug,
+                            proj_name=proj_name,
+                        )
+                        companion_phrase_created = True
+                        cloned_aux_ids.append(companion_phrase.id)
+                        cloned_aux_ids.extend(p_aux)
+                    meta_new["source_phrase_id"] = companion_phrase.id
 
-        created = target_graph.create_node(
-            src_node.kind,
-            payload,
-            name=new_name,
-            label=f"↖ {proj_slug} · {new_name}",
-            metadata=meta_new,
-            _record_undo=False,
-        )
+            created = target_graph.create_node(
+                src_node.kind,
+                payload,
+                name=new_name,
+                label=f"↖ {proj_slug} · {new_name}",
+                metadata=meta_new,
+                _record_undo=False,
+            )
     except Exception:
         # Roll back partial snapshot on any error
         target_graph.undo()
@@ -290,4 +407,379 @@ def import_node_from_project(
         "imported_from": imp_meta,
         "copied_files": copied_files,
         "cloned_aux_ids": cloned_aux_ids,
+        "companion_phrase": companion_phrase,
+        "companion_phrase_created": companion_phrase_created,
     }
+
+
+def _beats_per_bar_from_ts(ts: str) -> float:
+    try:
+        num_s, den_s = str(ts or "4/4").strip().split("/", 1)
+        num, den = max(1, int(num_s)), max(1, int(den_s))
+        return float(num) * (4.0 / float(den))
+    except Exception:
+        return 4.0
+
+
+def _read_source_bpm_key(g: ProvenanceGraph) -> tuple[float, str]:
+    bpm = 120.0
+    key_s = "C major"
+    try:
+        bn = g.get_tag_node("project.bpm")
+        if bn is not None:
+            bpm = max(30.0, min(300.0, float(bn.payload.get("value", 120.0))))
+    except Exception:
+        pass
+    try:
+        kn = g.get_tag_node("project.key")
+        if kn is not None:
+            kv = str(kn.payload.get("value") or "").strip()
+            if kv:
+                key_s = kv
+    except Exception:
+        pass
+    return bpm, key_s
+
+
+def _resolve_realization_wav(src_dir: Path, node: Node) -> Path | None:
+    sha = str(node.payload.get("audio_sha256") or "").strip()
+    if sha:
+        p = src_dir / "audio" / f"{sha}.wav"
+        if p.is_file():
+            return p
+    return _resolve_existing_file(str(node.payload.get("audio_path") or ""), src_dir)
+
+
+def _trim_fade_and_limit(audio: Any, sample_rate: int, max_sec: float) -> Any:
+    import numpy as np
+    from .audio_io import ensure_stereo_f32
+
+    pcm = ensure_stereo_f32(audio)
+    max_n = max(1, int(round(max(0.25, float(max_sec)) * int(sample_rate))))
+    if len(pcm) > max_n:
+        pcm = pcm[:max_n].copy()
+        fade_n = min(len(pcm), int(round(0.03 * sample_rate)))
+        if fade_n > 1:
+            ramp = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, None]
+            pcm[-fade_n:] *= ramp
+    peak = float(np.max(np.abs(pcm))) if len(pcm) else 0.0
+    if peak > 0.92:
+        pcm = pcm * (0.92 / peak)
+    return pcm.astype(np.float32, copy=False)
+
+
+def _find_phrase_voice_or_take(
+    src_graph: ProvenanceGraph, src_dir: Path, phrase_node: Node
+) -> tuple[Node | None, Path | None]:
+    """Find the best matching `voice` (or existing rendered WAV take) for `phrase_node` inside `src_graph`."""
+    pid = phrase_node.id
+    for tr in src_graph.nodes(kind="track"):
+        lanes = {int(ln.get("index", i)): ln for i, ln in enumerate(tr.payload.get("lanes") or ()) if isinstance(ln, dict)}
+        for cl in tr.payload.get("clips") or ():
+            if not isinstance(cl, dict) or str(cl.get("source_node_id") or "") != pid:
+                continue
+            vid = str(cl.get("voice_node_id") or "").strip()
+            if not vid:
+                ln = lanes.get(int(cl.get("lane", 0)))
+                vid = str((ln or {}).get("default_voice_id") or "").strip()
+            if vid and vid in src_graph and src_graph.get(vid).kind == "voice":
+                return src_graph.get(vid), None
+
+    matched_voice: Node | None = None
+    matched_wav: Path | None = None
+    for rz in src_graph.nodes(kind="realization"):
+        if pid not in _origin_input_ids(rz, "phrase") and pid not in _origin_input_ids(rz, "phrase_id"):
+            continue
+        vids = _origin_input_ids(rz, "voice")
+        vid = vids[0] if vids else ""
+        v_node = src_graph.get(vid) if (vid and vid in src_graph and src_graph.get(vid).kind == "voice") else None
+        wav_p = _resolve_realization_wav(src_dir, rz)
+        if v_node is not None:
+            matched_voice = v_node
+        if wav_p is not None and matched_wav is None:
+            matched_wav = wav_p
+        if matched_voice is not None and matched_wav is not None:
+            break
+    if matched_voice is not None or matched_wav is not None:
+        return matched_voice, matched_wav
+
+    notes = phrase_node.payload.get("notes") or ()
+    pitches = [int(nt.get("pitch", 60)) for nt in notes if isinstance(nt, dict)]
+    nm = (phrase_node.name or "").lower()
+    looks_drum = bool(pitches) and all(35 <= p <= 81 for p in pitches) and any(
+        w in nm for w in ("drum", "rim", "shaker", "kick", "snare", "perc", "groove", "hat", "bossa", "clave", "kit")
+    )
+    wasm_voices = [v for v in src_graph.nodes(kind="voice") if str(v.payload.get("engine_id") or "") == "wasm_synth"]
+    if looks_drum:
+        for v in wasm_voices:
+            mref = str(v.payload.get("model_ref") or "").lower()
+            if "drum" in mref or "perc" in mref or "shaker" in mref or "rim" in (v.name or "").lower():
+                return v, None
+    for v in wasm_voices:
+        mref = str(v.payload.get("model_ref") or "").lower()
+        if "drum" not in mref and "perc" not in mref:
+            return v, None
+    return (wasm_voices[0] if wasm_voices else None), None
+
+
+def _render_notes_preview_pcm(
+    notes: list[dict[str, Any]],
+    *,
+    length_bars: float,
+    bpm: float,
+    bpb: float,
+    key_s: str,
+    sample_rate: int,
+    max_sec: float,
+    voice: Node | None = None,
+    src_dir: Path | None = None,
+    wasm_engine: Any = None,
+    fallback_cart_id: str = "gestate_epiano_v1",
+) -> tuple[Any, str]:
+    """Render `notes` through `voice`'s WASM cartridge (or clean guide fallback) within `max_sec`."""
+    from .guide_synth import render_notes_to_guide
+    from .protocol import RenderRequest, phrase_notes_to_guide_notes
+
+    sec_per_beat = 60.0 / max(30.0, float(bpm))
+    max_bars = max(1.0, float(max_sec) / max(0.25, float(bpb) * sec_per_beat))
+    eff_bars = max(0.5, min(float(length_bars), max_bars))
+    max_beat = eff_bars * float(bpb)
+    clipped_notes = [dict(nt) for nt in notes if float(nt.get("start_beat", 0.0)) < max_beat]
+    if not clipped_notes:
+        clipped_notes = [dict(nt) for nt in notes[:16]]
+
+    if wasm_engine is not None:
+        cart_id = ""
+        params: dict[str, Any] = {"skip_eval": True}
+        v_label = "E-Piano"
+        if voice is not None and str(voice.payload.get("engine_id") or "") == "wasm_synth":
+            cart_id = str(voice.payload.get("model_ref") or "").strip()
+            dp = deepcopy(voice.payload.get("default_params") or {})
+            dp["skip_eval"] = True
+            params = dp
+            if src_dir is not None and isinstance(voice.payload.get("tuning"), dict):
+                tun = deepcopy(voice.payload["tuning"])
+                scl = str(tun.get("scl_path") or "").strip()
+                if scl:
+                    sf = _resolve_existing_file(scl, src_dir)
+                    if sf is not None:
+                        tun["scl_path"] = str(sf)
+                params["tuning"] = tun
+            v_label = voice.name.strip() or cart_id
+        elif fallback_cart_id:
+            cart_id = fallback_cart_id
+            v_label = "Preview Synth"
+        if cart_id:
+            try:
+                req = RenderRequest(
+                    phrase_notes=clipped_notes,
+                    length_bars=eff_bars,
+                    beats_per_bar=float(bpb),
+                    bpm=float(bpm),
+                    key=key_s,
+                    voice_name=v_label,
+                    voice_role=str(voice.payload.get("role", "instrument")) if voice is not None else "instrument",
+                    caption="",
+                    model_ref=cart_id,
+                    seed=42,
+                    sample_rate=int(sample_rate),
+                    params=params,
+                )
+                res = wasm_engine.render(req)
+                if res.audio is not None and len(res.audio) > 0:
+                    return _trim_fade_and_limit(res.audio, sample_rate, max_sec), v_label
+            except Exception:
+                pass
+
+    gnotes, g_dur = phrase_notes_to_guide_notes(clipped_notes, bpm=bpm, length_bars=eff_bars, beats_per_bar=bpb)
+    dur_sec = min(float(max_sec), max(0.6, float(g_dur) + 0.25))
+    pcm = render_notes_to_guide(gnotes, dur_sec, sample_rate=sample_rate, sec_per_beat=sec_per_beat)
+    return _trim_fade_and_limit(pcm, sample_rate, max_sec), "Guide Synth"
+
+
+def render_import_asset_preview(
+    source_ref: Path | str,
+    source_node_id: str,
+    *,
+    sample_rate: int = 48000,
+    max_sec: float = 10.0,
+    wasm_engine: Any = None,
+) -> dict[str, Any]:
+    """Synthesize or load a fast, read-only audition clip for an importable asset before pulling it (`SPEC-083`)."""
+    from .audio_io import read_audio_file
+    from .mixer_dsp import process_fx_chain
+
+    src_dir = _resolve_source_dir(source_ref)
+    src_graph = ProvenanceGraph.load_json(src_dir / "studio.json")
+    if source_node_id not in src_graph:
+        raise KeyError(f"Node `{source_node_id}` not found in project `{src_dir.name}`")
+    node = src_graph.get(source_node_id)
+    if node.kind not in AUDIBLE_IMPORT_KINDS:
+        raise ValueError(f"Asset kind `{node.kind}` has no audio preview")
+
+    disp = node.name.strip() or node.label.strip() or node.id
+    bpm, key_s = _read_source_bpm_key(src_graph)
+
+    if node.kind == "realization":
+        wav_p = _resolve_realization_wav(src_dir, node)
+        if wav_p is None:
+            raise FileNotFoundError(f"Audio WAV for `{node.id}` not found")
+        pcm, _sr = read_audio_file(wav_p, target_sr=sample_rate)
+        pcm = _trim_fade_and_limit(pcm, sample_rate, max_sec)
+        dur = len(pcm) / float(sample_rate)
+        return {"audio": pcm, "sample_rate": int(sample_rate), "duration_sec": dur, "label": f"{disp} ({dur:.1f}s WAV)"}
+
+    if node.kind == "phrase":
+        notes = [dict(nt) for nt in (node.payload.get("notes") or ()) if isinstance(nt, dict)]
+        if not notes:
+            raise ValueError(f"Phrase `{disp}` has no notes to preview")
+        bpb = _beats_per_bar_from_ts(str(node.payload.get("time_sig") or "4/4"))
+        length_bars = max(1.0, float(node.payload.get("length_bars") or 2.0))
+        v_node, existing_wav = _find_phrase_voice_or_take(src_graph, src_dir, node)
+        if existing_wav is not None and (v_node is None or str(v_node.payload.get("engine_id") or "") != "wasm_synth"):
+            pcm, _sr = read_audio_file(existing_wav, target_sr=sample_rate)
+            pcm = _trim_fade_and_limit(pcm, sample_rate, max_sec)
+            dur = len(pcm) / float(sample_rate)
+            return {"audio": pcm, "sample_rate": int(sample_rate), "duration_sec": dur, "label": f"{disp} · rendered take ({dur:.1f}s)"}
+        pitches = [int(nt.get("pitch", 60)) for nt in notes]
+        nm_l = disp.lower()
+        fb_cart = (
+            "gestate_drums_v1"
+            if (all(35 <= p <= 81 for p in pitches) and any(w in nm_l for w in ("drum", "rim", "shaker", "perc", "groove", "bossa", "clave")))
+            else "gestate_epiano_v1"
+        )
+        pcm, v_lbl = _render_notes_preview_pcm(
+            notes,
+            length_bars=length_bars,
+            bpm=bpm,
+            bpb=bpb,
+            key_s=key_s,
+            sample_rate=sample_rate,
+            max_sec=max_sec,
+            voice=v_node,
+            src_dir=src_dir,
+            wasm_engine=wasm_engine,
+            fallback_cart_id=fb_cart,
+        )
+        dur = len(pcm) / float(sample_rate)
+        return {"audio": pcm, "sample_rate": int(sample_rate), "duration_sec": dur, "label": f"{disp} · {v_lbl} ({dur:.1f}s)"}
+
+    if node.kind == "voice":
+        eng_id = str(node.payload.get("engine_id") or "").strip()
+        mref = str(node.payload.get("model_ref") or "").strip().lower()
+        nm_l = disp.lower()
+        if eng_id == "sampler":
+            samp = node.payload.get("sampler") or {}
+            sf = _resolve_existing_file(str(samp.get("source_audio_path") or ""), src_dir)
+            if sf is not None:
+                pcm, _sr = read_audio_file(sf, target_sr=sample_rate)
+                pcm = _trim_fade_and_limit(pcm, sample_rate, min(6.0, max_sec))
+                dur = len(pcm) / float(sample_rate)
+                return {"audio": pcm, "sample_rate": int(sample_rate), "duration_sec": dur, "label": f"{disp} · sampler ({dur:.1f}s)"}
+        if eng_id != "wasm_synth":
+            for rz in src_graph.nodes(kind="realization"):
+                if node.id in _origin_input_ids(rz, "voice"):
+                    wp = _resolve_realization_wav(src_dir, rz)
+                    if wp is not None:
+                        pcm, _sr = read_audio_file(wp, target_sr=sample_rate)
+                        pcm = _trim_fade_and_limit(pcm, sample_rate, min(8.0, max_sec))
+                        dur = len(pcm) / float(sample_rate)
+                        return {"audio": pcm, "sample_rate": int(sample_rate), "duration_sec": dur, "label": f"{disp} · take ({dur:.1f}s)"}
+            tref = _resolve_existing_file(str(node.payload.get("timbre_ref") or ""), src_dir)
+            if tref is not None:
+                pcm, _sr = read_audio_file(tref, target_sr=sample_rate)
+                pcm = _trim_fade_and_limit(pcm, sample_rate, min(6.0, max_sec))
+                dur = len(pcm) / float(sample_rate)
+                return {"audio": pcm, "sample_rate": int(sample_rate), "duration_sec": dur, "label": f"{disp} · ref ({dur:.1f}s)"}
+
+        is_drum = False
+        drum_pitches: list[int] = [36, 38, 42, 46]
+        if eng_id == "wasm_synth" and wasm_engine is not None:
+            try:
+                cart = wasm_engine.load_cartridge(str(node.payload.get("model_ref") or ""))
+                if cart is not None and cart.drum_map:
+                    is_drum = True
+                    ks = sorted(int(k) for k in cart.drum_map.keys())
+                    drum_pitches = [
+                        36 if 36 in cart.drum_map else ks[0],
+                        38 if 38 in cart.drum_map else (ks[1] if len(ks) > 1 else ks[0]),
+                        42 if 42 in cart.drum_map else (ks[2] if len(ks) > 2 else ks[0]),
+                        49 if 49 in cart.drum_map else ks[-1],
+                    ]
+            except Exception:
+                pass
+        if is_drum or "drum" in mref or "perc" in mref:
+            k_p, s_p, h_p, c_p = drum_pitches
+            motif = [
+                {"start_beat": 0.0, "dur_beats": 0.45, "pitch": k_p, "velocity": 114},
+                {"start_beat": 0.0, "dur_beats": 0.25, "pitch": h_p, "velocity": 84},
+                {"start_beat": 0.5, "dur_beats": 0.25, "pitch": h_p, "velocity": 72},
+                {"start_beat": 1.0, "dur_beats": 0.45, "pitch": s_p, "velocity": 112},
+                {"start_beat": 1.5, "dur_beats": 0.25, "pitch": h_p, "velocity": 78},
+                {"start_beat": 2.0, "dur_beats": 0.45, "pitch": k_p, "velocity": 114},
+                {"start_beat": 2.5, "dur_beats": 0.45, "pitch": k_p, "velocity": 96},
+                {"start_beat": 3.0, "dur_beats": 0.65, "pitch": s_p, "velocity": 114},
+                {"start_beat": 3.0, "dur_beats": 0.90, "pitch": c_p, "velocity": 102},
+            ]
+            aud_bpm = 112.0
+        elif any(w in mref or w in nm_l for w in ("bass", "sub", "808", "surdo", "membrane", "timpani")):
+            motif = [
+                {"start_beat": 0.0, "dur_beats": 0.9, "pitch": 48, "velocity": 108},
+                {"start_beat": 1.0, "dur_beats": 0.9, "pitch": 43, "velocity": 102},
+                {"start_beat": 2.0, "dur_beats": 0.9, "pitch": 46, "velocity": 106},
+                {"start_beat": 3.0, "dur_beats": 1.0, "pitch": 48, "velocity": 112},
+            ]
+            aud_bpm = 108.0
+        else:
+            motif = [
+                {"start_beat": 0.0, "dur_beats": 0.85, "pitch": 60, "velocity": 96},
+                {"start_beat": 0.75, "dur_beats": 0.85, "pitch": 63, "velocity": 100},
+                {"start_beat": 1.5, "dur_beats": 0.85, "pitch": 67, "velocity": 104},
+                {"start_beat": 2.25, "dur_beats": 1.6, "pitch": 70, "velocity": 106},
+                {"start_beat": 2.25, "dur_beats": 1.6, "pitch": 60, "velocity": 86},
+                {"start_beat": 2.25, "dur_beats": 1.6, "pitch": 63, "velocity": 86},
+            ]
+            aud_bpm = 112.0
+        pcm, v_lbl = _render_notes_preview_pcm(
+            motif,
+            length_bars=1.0,
+            bpm=aud_bpm,
+            bpb=4.0,
+            key_s=key_s,
+            sample_rate=sample_rate,
+            max_sec=min(5.0, max_sec),
+            voice=node,
+            src_dir=src_dir,
+            wasm_engine=wasm_engine,
+        )
+        dur = len(pcm) / float(sample_rate)
+        return {"audio": pcm, "sample_rate": int(sample_rate), "duration_sec": dur, "label": f"{disp} · {v_lbl} ({dur:.1f}s)"}
+
+    mods = [dict(m) for m in (node.payload.get("modules") or ()) if isinstance(m, dict)]
+    fx_motif = [
+        {"start_beat": 0.0, "dur_beats": 1.5, "pitch": 48, "velocity": 92},
+        {"start_beat": 0.0, "dur_beats": 1.5, "pitch": 60, "velocity": 96},
+        {"start_beat": 0.0, "dur_beats": 1.5, "pitch": 63, "velocity": 94},
+        {"start_beat": 0.0, "dur_beats": 1.5, "pitch": 67, "velocity": 96},
+        {"start_beat": 0.0, "dur_beats": 1.5, "pitch": 70, "velocity": 92},
+        {"start_beat": 2.0, "dur_beats": 1.6, "pitch": 53, "velocity": 92},
+        {"start_beat": 2.0, "dur_beats": 1.6, "pitch": 60, "velocity": 94},
+        {"start_beat": 2.0, "dur_beats": 1.6, "pitch": 65, "velocity": 96},
+        {"start_beat": 2.0, "dur_beats": 1.6, "pitch": 68, "velocity": 94},
+        {"start_beat": 2.0, "dur_beats": 1.6, "pitch": 72, "velocity": 92},
+    ]
+    dry, _ = _render_notes_preview_pcm(
+        fx_motif,
+        length_bars=1.0,
+        bpm=108.0,
+        bpb=4.0,
+        key_s=key_s,
+        sample_rate=sample_rate,
+        max_sec=min(4.0, max_sec),
+        wasm_engine=wasm_engine,
+        fallback_cart_id="gestate_epiano_v1",
+    )
+    wet, _tail = process_fx_chain(dry, sample_rate, mods, extend_tail=True)
+    pcm = _trim_fade_and_limit(wet, sample_rate, min(7.0, max_sec))
+    dur = len(pcm) / float(sample_rate)
+    return {"audio": pcm, "sample_rate": int(sample_rate), "duration_sec": dur, "label": f"{disp} · FX preview ({dur:.1f}s)"}

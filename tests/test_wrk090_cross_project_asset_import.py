@@ -306,3 +306,124 @@ def test_seed_project_flag_song_info_projects_modal_and_album_status(tmp_path: P
             _click(ui, "btn_proj_seed_mode")  # -> all
             assert studio._proj_seed_mode == "all"
             assert len(studio._filtered_projects()) == 2
+
+
+def test_wrk090_pre_pull_preview_and_take_brings_source_phrase(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """WRK-090+: Pre-pull `▶`/`■` audition for Phrase/Voice/Take/FX AND pulling a Take brings its source Phrase."""
+    from core.models import Derivation
+    from engine.project_import import render_import_asset_preview
+
+    projs_root = tmp_path / "projects"
+    projs_root.mkdir(parents=True)
+    monkeypatch.setenv("SUPER_STUDIO_PROJECTS_DIR", str(projs_root))
+    monkeypatch.setenv("SUPER_STUDIO_RECENT_FILE", str(tmp_path / "recent.json"))
+
+    src_dir = projs_root / "bossa_src"
+    ids = _seed_source_project(src_dir)
+
+    # Link the source realization take to its source phrase + voice via canonical `derive_node`!
+    src_app = StudioApp(src_dir, engines={})
+    rz = src_app.graph.get(ids["realization"])
+    p_node = src_app.graph.get(ids["phrase"])
+    v_node = src_app.graph.get(ids["voice"])
+    deriv_take = src_app.graph.derive(
+        "render.realization",
+        {"phrase": p_node.id, "voice": v_node.id},
+        "realization",
+        dict(rz.payload),
+        params={"seed": 42},
+        name="Bossa Rhodes Take",
+    )
+    src_app._save()
+
+    # 1. Pre-pull audition works read-only across all 4 audible asset kinds (phrase, voice, realization, fx_chain)
+    for k in ("phrase", "voice", "realization", "fx_chain"):
+        prev = render_import_asset_preview(src_dir, ids[k], sample_rate=24000, max_sec=3.0)
+        pcm = prev["audio"]
+        assert pcm.ndim == 2 and pcm.shape[1] == 2
+        assert len(pcm) > 1000
+        assert float(np.max(np.abs(pcm))) > 0.01, f"Preview for `{k}` was silent!"
+        assert prev["duration_sec"] > 0.1
+        assert prev["label"]
+    # Non-audible kind (`curve`) fails cleanly
+    with pytest.raises(ValueError):
+        render_import_asset_preview(src_dir, ids["curve"])
+
+    # 2. Pulling `deriv_take` automatically pulls its companion source `phrase` (+ private curve) in ONE Undo step!
+    dst_dir = projs_root / "new_bossa_song"
+    dst_app = StudioApp(dst_dir, engines={})
+    before_ids = {n.id for n in dst_app.graph.nodes()}
+    imp = import_node_from_project(dst_app.graph, dst_dir, src_dir, deriv_take.id)
+    new_take = imp["node"]
+    comp_phr = imp["companion_phrase"]
+    assert comp_phr is not None and imp["companion_phrase_created"] is True
+    assert comp_phr.kind == "phrase"
+    assert comp_phr.name == "Midnight Rhodes Motif"
+    assert comp_phr.metadata["imported_from"]["project"] == "bossa_src"
+    assert comp_phr.metadata["imported_from"]["node_id"] == p_node.id
+    assert new_take.metadata["source_phrase_id"] == comp_phr.id
+    assert not dst_app.graph.is_stale(new_take.id)
+    # Companion phrase's private automation curve was ALSO cloned & remapped!
+    assert len(comp_phr.payload.get("automations") or ()) == 1
+    comp_cid = comp_phr.payload["automations"][0]["curve_node_id"]
+    assert comp_cid in dst_app.graph and comp_cid != ids["curve"]
+
+    # Pulling the same take a 2nd time reuses the already-imported companion phrase (no duplicate phrase!)
+    phr_cnt_before_2nd = len(dst_app.graph.nodes(kind="phrase"))
+    imp2 = import_node_from_project(dst_app.graph, dst_dir, src_dir, deriv_take.id)
+    assert imp2["companion_phrase"] is not None
+    assert imp2["companion_phrase"].id == comp_phr.id
+    assert imp2["companion_phrase_created"] is False
+    assert len(dst_app.graph.nodes(kind="phrase")) == phr_cnt_before_2nd
+    assert dst_app.graph.undo() is True  # undo 2nd pull
+
+    # 1-step Undo removes BOTH the take AND its companion phrase + curve atomically!
+    assert dst_app.graph.undo() is True
+    assert {n.id for n in dst_app.graph.nodes()} == before_ids
+
+    # 3. Headless Gesso verification: `▶`/`■` preview toggle in Crate + pulling take shows Phrase -> Take in Local Lineage!
+    with GessoStudioApp(dst_dir, enable_audio=False) as studio:
+        gesso = studio.gesso
+
+        def _click(ui_sess, wid: str):
+            msgs = studio.notebook.build_update_messages()
+            ui_sess.apply(msgs)
+            wm = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert wid in wm, f"Widget `{wid}` not found in {sorted(wm)}"
+            r = wm[wid]["rect"]
+            ui_sess.click(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            return wm
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            _click(ui, "btn_open_projects")
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            pull_idx = next(i for i, p in enumerate(studio._proj_visible_paths) if Path(p).name == "bossa_src")
+            _click(ui, f"btn_proj_pull_{pull_idx}")
+
+            # Click `▶` on the first visible asset -> starts playing, switches button to `■`, updates status!
+            _click(ui, "btn_proj_imp_play_0")
+            assert studio._proj_imp_playing_id == studio._proj_imp_visible_ids[0]
+            assert studio.is_playing is True
+            assert "▶ Playing:" in studio._proj_imp_status
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk090_crate_preview_playing.png").write_bytes(ui.render_png())
+
+            # Click `■` again -> stops preview cleanly
+            _click(ui, "btn_proj_imp_play_0")
+            assert studio._proj_imp_playing_id == ""
+            assert studio.is_playing is False
+
+            # Switch to `◎ Take` tab and pull `Bossa Rhodes Take` -> brings companion phrase + links in Local Lineage!
+            _click(ui, "btn_proj_imp_kind_realization")
+            ui.apply(studio.notebook.build_update_messages())
+            take_idx = next(
+                i for i, nid in enumerate(studio._proj_imp_visible_ids)
+                if nid == deriv_take.id
+            )
+            _click(ui, f"btn_proj_imp_pull_{take_idx}")
+            assert "+ phrase" in studio._proj_imp_status
+            _click(ui, "btn_close_projects")
+            studio.run_command("view.lineage")
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk090_take_with_companion_phrase_dag.png").write_bytes(ui.render_png())

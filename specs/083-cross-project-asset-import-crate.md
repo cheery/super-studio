@@ -9,13 +9,14 @@
    - Copies the chosen node into the active `ProvenanceGraph` as an independent, immediately editable node (or playable `realization` take) inside **one atomic Undo snapshot**.
    - Automatically copies any referenced external/project-local files (`audio_path`, `timbre_ref`, `sampler.source_audio_path`, `tuning.scl_path`) into the target project's `audio/` or `assets/` folder (content-addressed / collision-free) and rewrites paths to be self-contained inside the target project.
    - For `phrase` nodes with `phrase.automations`, clones each referenced private `curve` node with fresh IDs and rewrites `curve_node_id`.
+   - For `realization` takes derived from a source `phrase`, automatically pulls that companion `phrase` (plus its private automation curves, deduplicated if already imported from the same project) inside the **same single 1-step Undo**, stamps `source_phrase_id` on the take (drawn as a violet `Phrase → Take` edge on the DAG Canvas without triggering false `STALE`), and reports both in the toast.
    - Stamps canonical provenance metadata on every imported node:
      `node.metadata["imported_from"] = {"project": <dir_name>, "project_name": <display_name>, "node_id": <src_id>, "node_name": <src_name>}`
      with zero `v1` content-hash drift for untouched existing nodes.
 3. **Visible Origin Tag (`↖ <project>`):**
    - DAG Outliner rows display a compact `↖ <project>` tag when `metadata["imported_from"]` is present.
    - DAG Canvas cards display a `↖ <project>` badge and `FROM` provenance metric.
-   - `Projects` modal (`ui/gesso/projects_modal.py`) offers a 1-click **`↓ Pull`** button on every non-active project opening the searchable, filterable Asset Crate (`All | ♪ Phr | ◈ Voi | ◎ Take | ƒ FX | ∿ Crv`) with multi-pull support (`+ Pull`), plus Node Inspector `↖ From: <project> · <node>` display.
+   - `Projects` modal (`ui/gesso/projects_modal.py`) offers a 1-click **`↓ Pull`** button on every non-active project opening the searchable, filterable Asset Crate (`All | ♪ Phr | ◈ Voi | ◎ Take | ƒ FX | ∿ Crv`) with 1-click **`▶` / `■` live pre-pull audio audition** (`render_import_asset_preview` for Phrases, Voices, WAV Takes, and FX Chains — zero mutation of source or target graphs) and multi-pull support (`+ Pull`), plus Node Inspector `↖ From: <project> · <node>` display.
 4. **Seed / Source Project Flag (`#project.seed` / `project.set_seed`):**
    - Projects that act as reusable starter kits, soundbanks, or building-block sources (not standalone album songs) can be marked via canonical text tag `#project.seed` (`"true"` when checked, `""` when unchecked — zero `v1` hash drift).
    - `project.set_seed [true|false|toggle]` toggles `#project.seed` with 1-step Undo.

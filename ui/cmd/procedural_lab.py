@@ -107,15 +107,23 @@ class CmdProceduralLabMixin:
                 )
                 c._save()
                 new_node = imp["node"]
+                comp = imp.get("companion_phrase")
                 res = {
                     "node": c._serialize_node(new_node),
                     "imported_from": imp["imported_from"],
                     "copied_files": imp["copied_files"],
+                    "companion_phrase": c._serialize_node(comp) if comp is not None else None,
                 }
             self._call_hook("on_node_selected", str(new_node.id))
             src_p = imp["imported_from"]["project"]
             canon = format_command("project.import", args[0], args[1], name=kw.get("name"))
-            return f"Pulled {new_node.kind} `{new_node.name or new_node.id}` ← {src_p}", res, True, canon
+            if comp is not None and imp.get("companion_phrase_created"):
+                msg = f"Pulled take `{new_node.name or new_node.id}` + phrase `{comp.name or comp.id}` ← {src_p}"
+            elif comp is not None:
+                msg = f"Pulled take `{new_node.name or new_node.id}` (linked phrase `{comp.name or comp.id}`) ← {src_p}"
+            else:
+                msg = f"Pulled {new_node.kind} `{new_node.name or new_node.id}` ← {src_p}"
+            return msg, res, True, canon
 
         if v == "node.thaw":
             if len(args) < 1:

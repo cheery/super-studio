@@ -1352,13 +1352,20 @@ class GessoChromeMixin:
                 | set(g.upstream(focal.id, recursive=True, include_structural=True))
                 | set(g.downstream(focal.id, recursive=True))
             )
-            # Include persisted Phrase Mask provenance links (`tällä on tehty tämä`) in Local Lineage!
+            # Include persisted Phrase Mask & imported-take companion phrase provenance links in Local Lineage!
             mask_ref_f = str(focal.metadata.get("mask_phrase_id") or "").strip()
             if mask_ref_f and mask_ref_f in g:
                 sub_ids.add(mask_ref_f)
+            src_phr_f = str(focal.metadata.get("source_phrase_id") or "").strip()
+            if src_phr_f and src_phr_f in g:
+                sub_ids.add(src_phr_f)
+                sub_ids.update(g.upstream(src_phr_f, recursive=True, include_structural=True))
             for pn in g.nodes(kind="phrase"):
                 if str(pn.metadata.get("mask_phrase_id") or "").strip() == focal.id:
                     sub_ids.add(pn.id)
+            for rn in g.nodes(kind="realization"):
+                if str(rn.metadata.get("source_phrase_id") or "").strip() == focal.id:
+                    sub_ids.add(rn.id)
             nodes = [g.get(nid) for nid in g.topological_order(list(sub_ids)) if nid in g]
             scope_hint = f"Local Lineage of {_display_name(focal)} ({len(nodes)} connected nodes)"
         else:
@@ -1523,6 +1530,11 @@ class GessoChromeMixin:
                 mid_doc = str(n.metadata.get("mask_phrase_id") or "").strip()
                 if mid_doc and mid_doc != n.id and mid_doc in card_idx_by_id and mid_doc not in deriv_ups:
                     ws.add_edge(card_idx_by_id[mid_doc], to_idx, C.from_hex(0x10B981), 1.8)
+            # Imported take companion source-phrase lineage edge (`source_phrase -> realization`, violet)
+            elif n.kind == "realization":
+                sp_doc = str(n.metadata.get("source_phrase_id") or "").strip()
+                if sp_doc and sp_doc != n.id and sp_doc in card_idx_by_id and sp_doc not in deriv_ups:
+                    ws.add_edge(card_idx_by_id[sp_doc], to_idx, C.from_hex(0xC084FC), 1.8)
 
         # Right-side Node Inspector (bottom clearance for minimap + Command Bar)
         iw = 304.0

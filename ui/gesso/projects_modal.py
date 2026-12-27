@@ -51,6 +51,8 @@ class GessoProjectsModalMixin:
         self._proj_imp_search: str = ""
         self._proj_imp_scroll: int = 0
         self._proj_imp_status: str = ""
+        self._proj_imp_playing_id: str = ""
+        self._proj_imp_preview_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._export_modal_status: str = ""
         self._export_modal_err: str = ""
         self._export_busy_label: str = ""
@@ -139,6 +141,8 @@ class GessoProjectsModalMixin:
         self._proj_import_src_path = ""
         self._proj_import_assets = []
         self._proj_imp_status = ""
+        self._proj_imp_playing_id = ""
+        self._proj_imp_preview_cache.clear()
         self.show_export_modal = False
         self.show_cartridge_browser = False
         self._cb_entries_cache.clear()
@@ -433,6 +437,7 @@ class GessoProjectsModalMixin:
 
     def _open_project_import_crate(self, proj_path: str) -> None:
         from engine.project_import import list_project_assets
+        self._stop_import_crate_preview()
         try:
             info = list_project_assets(proj_path)
             self._proj_import_src_path = str(info["source_dir"])
@@ -445,6 +450,64 @@ class GessoProjectsModalMixin:
             self._proj_modal_err = ""
         except Exception as exc:
             self._proj_modal_err = f"Cannot inspect project: {exc}"
+
+    def _stop_import_crate_preview(self) -> None:
+        was_playing = bool(self._proj_imp_playing_id)
+        self._proj_imp_playing_id = ""
+        if was_playing and self.is_playing:
+            try:
+                self.stop_playback()
+            except Exception:
+                self.is_playing = False
+
+    def _toggle_import_crate_preview(self, node_id: str) -> bool:
+        """Play or stop a read-only audition preview of an asset inside the Cross-Project Crate (`SPEC-083`)."""
+        from engine.project_import import render_import_asset_preview
+
+        if self._proj_imp_playing_id == node_id and self.is_playing:
+            self._stop_import_crate_preview()
+            self._proj_imp_status = "■ Preview stopped"
+            return False
+        if not self._proj_import_src_path:
+            return False
+        self._proj_modal_err = ""
+        sr = int(self.audio.sample_rate) if self.audio is not None else 48000
+        ckey = (self._proj_import_src_path, node_id)
+        res = self._proj_imp_preview_cache.get(ckey)
+        if res is None:
+            try:
+                wasm_eng = self.controller.runner._engines.get("wasm_synth")
+                res = render_import_asset_preview(
+                    self._proj_import_src_path,
+                    node_id,
+                    sample_rate=sr,
+                    max_sec=10.0,
+                    wasm_engine=wasm_eng,
+                )
+            except Exception as exc:
+                self._proj_modal_err = f"Preview failed: {exc}"
+                return False
+            if len(self._proj_imp_preview_cache) >= 12:
+                self._proj_imp_preview_cache.pop(next(iter(self._proj_imp_preview_cache)))
+            self._proj_imp_preview_cache[ckey] = res
+
+        pcm = res["audio"]
+        if self.audio is not None and pcm is not None and len(pcm) > 0:
+            self._warm_track_sig = None
+            self._warm_score_sig = None
+            self._warm_melody_sig = None
+            pub_len = self._publish_preview_audio(pcm, fallback_key="crate_preview", trim_db=-3.0, start_frame=0)
+            self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
+            self.audio.set_loop(0, max(1, pub_len))
+            self.audio.seek(0)
+            self.audio.advancing = True
+            self.audio.playing = True
+        self.play_mode = "realization"
+        self.is_playing = True
+        self._proj_imp_playing_id = node_id
+        self._proj_imp_status = f"▶ Playing: {res['label']}"
+        self._sync_shell_policy()
+        return True
 
     def _filtered_import_assets(self) -> list[dict[str, Any]]:
         q = self._proj_imp_search.strip().lower()
@@ -504,29 +567,47 @@ class GessoProjectsModalMixin:
         sc.hit_region("projects_list_scroll", mx + 14.0, list_y, mw - 28.0, list_h, capture_drag=False, capture_wheel=True, layer=10)
 
         self._proj_imp_visible_ids = []
+        if self._proj_imp_playing_id and not self.is_playing:
+            self._proj_imp_playing_id = ""
         if not items:
             ov.text(mx + 26.0, list_y + 16.0, "No matching importable assets in this project.", font_size=10.5, mono=True, color=C.from_hex(0x64748B))
         else:
+            from engine.project_import import AUDIBLE_IMPORT_KINDS
+
             ry = list_y + 3.0
             for slot_i, it in enumerate(items[self._proj_imp_scroll : self._proj_imp_scroll + vis_rows]):
-                self._proj_imp_visible_ids.append(str(it["id"]))
+                nid = str(it["id"])
+                self._proj_imp_visible_ids.append(nid)
+                can_play = str(it.get("kind") or "") in AUDIBLE_IMPORT_KINDS
+                is_playing_row = can_play and self._proj_imp_playing_id == nid and self.is_playing
                 ov.rounded_rect(
                     mx + 18.0, ry, mw - 36.0, row_h - 4.0, corner_radius=5.0,
-                    fill=C.from_hex(0x0F172A), border_width=0.9, border_color=C.from_hex(0x1E293B),
+                    fill=C.from_hex(0x12263A if is_playing_row else 0x0F172A),
+                    border_width=1.2 if is_playing_row else 0.9,
+                    border_color=C.from_hex(0x38BDF8 if is_playing_row else 0x1E293B),
                 )
                 blbl, bcol = _IMP_KIND_BADGE.get(str(it["kind"]), (str(it["kind"]).upper()[:5], 0x94A3B8))
                 ov.rounded_rect(mx + 24.0, ry + 6.0, 50.0, 19.0, corner_radius=3.5, fill=C.from_hex(0x162238), border_width=0.8, border_color=C.from_hex(bcol))
                 ov.text(mx + 29.0, ry + 10.0, blbl, font_size=8.2, mono=True, bold=True, color=C.from_hex(bcol))
+                txt_w = mw - (218.0 if can_play else 186.0)
                 ov.text(
                     mx + 82.0, ry + 4.0,
-                    self._trunc(str(it["name"]), mw - 186.0, 10.4, bold=True),
-                    font_size=10.4, bold=True, color=C.from_hex(0xF1F5F9),
+                    self._trunc(str(it["name"]), txt_w, 10.4, bold=True),
+                    font_size=10.4, bold=True, color=C.from_hex(0xF8FAFC if is_playing_row else 0xF1F5F9),
                 )
                 ov.text(
                     mx + 82.0, ry + 18.0,
-                    self._trunc(f"{it['summary']}  ·  {it['id']}", mw - 186.0, 8.8, mono=True),
-                    font_size=8.8, mono=True, color=C.from_hex(0x94A3B8),
+                    self._trunc(f"{it['summary']}  ·  {nid}", txt_w, 8.8, mono=True),
+                    font_size=8.8, mono=True, color=C.from_hex(0x7DD3FC if is_playing_row else 0x94A3B8),
                 )
+                if can_play:
+                    nb.button(
+                        f"btn_proj_imp_play_{slot_i}",
+                        "■" if is_playing_row else "▶",
+                        accent=C.from_hex(0xF59E0B if is_playing_row else 0x0284C7),
+                        rect=(mx + mw - 126.0, ry + 4.0, 28.0, 24.0),
+                        layer=10,
+                    )
                 nb.button(
                     f"btn_proj_imp_pull_{slot_i}",
                     "+ Pull",
@@ -543,7 +624,7 @@ class GessoProjectsModalMixin:
         elif self._proj_imp_status:
             ov.text(mx + 14.0, status_y, self._trunc(self._proj_imp_status, mw - 28.0, 9.6, mono=True, bold=True), font_size=9.6, mono=True, bold=True, color=C.from_hex(0x34D399))
         else:
-            cnt_s = f"{len(items)} asset(s) · Copies files & stamps ↖ origin tag · 1-step Undo"
+            cnt_s = f"{len(items)} asset(s) · ▶ Preview before pulling · Copies files & stamps ↖ origin · 1-step Undo"
             ov.text(mx + 14.0, status_y, self._trunc(cnt_s, mw - 28.0, 9.4, mono=True), font_size=9.4, mono=True, color=C.from_hex(0x64748B))
         ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
 
@@ -898,6 +979,7 @@ class GessoProjectsModalMixin:
 
         @nb.on_click("btn_close_projects")
         def _on_close_projects(_ctx: Any) -> None:
+            self._stop_import_crate_preview()
             self.show_projects_modal = False
             self._proj_import_src_path = ""
             self._proj_import_assets = []
@@ -1039,6 +1121,7 @@ class GessoProjectsModalMixin:
 
         @nb.on_click("btn_proj_imp_back")
         def _on_proj_imp_back(_ctx: Any) -> None:
+            self._stop_import_crate_preview()
             self._proj_import_src_path = ""
             self._proj_import_assets = []
             self._proj_imp_status = ""
@@ -1057,6 +1140,12 @@ class GessoProjectsModalMixin:
                 return _hk
             nb.on_click(f"btn_proj_imp_kind_{_tk}")(_make_imp_kind_h(_tk))
 
+        def _make_imp_play_asset_h(slot_idx: int) -> Any:
+            def _hplay(_ctx: Any) -> None:
+                if 0 <= slot_idx < len(self._proj_imp_visible_ids) and self._proj_import_src_path:
+                    self._toggle_import_crate_preview(self._proj_imp_visible_ids[slot_idx])
+            return _hplay
+
         def _make_imp_pull_asset_h(slot_idx: int) -> Any:
             def _ha(ctx: Any) -> None:
                 if 0 <= slot_idx < len(self._proj_imp_visible_ids) and self._proj_import_src_path:
@@ -1070,6 +1159,7 @@ class GessoProjectsModalMixin:
             return _ha
 
         for _ii in range(_IMP_VISIBLE_ROWS):
+            nb.on_click(f"btn_proj_imp_play_{_ii}")(_make_imp_play_asset_h(_ii))
             nb.on_click(f"btn_proj_imp_pull_{_ii}")(_make_imp_pull_asset_h(_ii))
 
         # Export Modal handlers
