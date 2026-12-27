@@ -817,5 +817,31 @@ def test_wrk089_modulations_pivots_local_key_and_key_changes(tmp_path: Path) -> 
             Path("/tmp/wrk089_piano_roll_auto_key_changes.png").write_bytes(ui.render_png())
 
 
+def test_bug098_jazz_bossa_chord_qualities_and_no_orphan_text_on_error(tmp_path: Path) -> None:
+    """BUG-098: Bossa/Jazz chord qualities (`7#11`, `6/9`, `m6/9`, `m(maj7)`, `7b9`, `7#9`, `7alt`) parse cleanly, and invalid chords leak zero orphan `text` nodes."""
+    from core.procedural import generate_chord_phrase, parse_chord_symbol
+    from ui.commands import CommandBus
+    from ui.server import StudioApp
+
+    for sym in ("D7#11", "Db7#11", "C6/9", "Cm6/9", "Cm6/9/G", "Cm(maj7)", "G7b9", "G7(b9)", "G7#9", "G7alt", "Cmaj9#11"):
+        pts = parse_chord_symbol(sym, key="C minor")
+        assert len(pts) >= 4
+
+    app = StudioApp(tmp_path / "proj_bug098", engines={})
+    bus = CommandBus(app)
+
+    # Exact Bossa progression Henri typed in `ƒ Gen -> ✦ Chords` succeeds end-to-end
+    res_ok = bus.execute('phrase.chords "Cmaj9 | Cmaj9 | D7#11 | D7#11 | Dm9 | Db7#11 | Cmaj9 | Db7#11" bars=auto voicing=smooth')
+    assert res_ok.ok
+    phr = app.graph.get(str(res_ok.data["node"]["id"]))
+    assert phr.kind == "phrase" and len(phr.payload["notes"]) == 40
+
+    # Invalid chord fails closed WITHOUT leaking an orphan `text` node!
+    before_texts = len(app.graph.nodes(kind="text"))
+    res_bad = bus.execute('phrase.chords "Cmaj9 | NotAChord999 | G7" bars=auto')
+    assert not res_bad.ok
+    assert len(app.graph.nodes(kind="text")) == before_texts
+
+
 
 

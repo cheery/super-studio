@@ -393,7 +393,7 @@ class GessoChromeMixin:
         )
         nb.dropdown(
             "compose_voicing_sel", "",
-            [("close", "Close"), ("open", "Open"), ("drop2", "Drop2"), ("shell", "Shell"), ("power", "Power"), ("spread", "Spread")],
+            [("smooth", "Smooth VL"), ("close", "Close"), ("open", "Open"), ("drop2", "Drop2"), ("shell", "Shell"), ("power", "Power"), ("spread", "Spread")],
             value=self._comp_voicing,
             rect=(mx + 294.0, my + 58.0, 108.0, 26.0),
             layer=10,

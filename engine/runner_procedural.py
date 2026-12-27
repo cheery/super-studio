@@ -203,6 +203,7 @@ class RunnerProceduralMixin:
         label: str = "",
     ) -> Node:
         """Derive a live chord-progression `phrase` node (`phrase.chords`) wired to a `text` progression + key."""
+        prog_node: Node | None = None
         if progression_node_id is not None:
             prog_node = graph.get(progression_node_id)
             if prog_node.kind != "text":
@@ -212,12 +213,6 @@ class RunnerProceduralMixin:
             prog_text = (progression or "").strip()
             if not prog_text:
                 raise ValueError("`phrase.chords` requires a non-empty progression string (e.g. 'Am | F | C | G')")
-            prog_node = graph.create_node(
-                "text",
-                {"value": prog_text, "language": "", "role": "chord_progression"},
-                name=f"Chords: {prog_text[:20]}",
-                label=f"Chords: {prog_text[:20]}",
-            )
 
         ko_clean = str(key_override or "").strip()
         if ko_clean:
@@ -228,6 +223,7 @@ class RunnerProceduralMixin:
         is_auto_bars = bars is None or (isinstance(bars, str) and bars.strip().lower() in ("", "auto", "none"))
         bars_param: float | str = "auto" if is_auto_bars else float(bars)
         ts_clean = str(time_sig or "4/4").strip() or "4/4"
+        # Validate & generate BEFORE creating the `text` progression node so invalid chords never leak orphans (`BUG-098`)
         payload = generate_chord_phrase(
             prog_text,
             key=key_str,
@@ -240,6 +236,13 @@ class RunnerProceduralMixin:
             name=name,
             include_initial_key_change=bool(ko_clean),
         )
+        if prog_node is None:
+            prog_node = graph.create_node(
+                "text",
+                {"value": prog_text, "language": "", "role": "chord_progression"},
+                name=f"Chords: {prog_text[:20]}",
+                label=f"Chords: {prog_text[:20]}",
+            )
         inputs: dict[str, str] = {"progression": prog_node.id}
         if resolved_key_id is not None:
             inputs["key"] = resolved_key_id

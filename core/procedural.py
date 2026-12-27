@@ -105,8 +105,13 @@ CHORD_QUALITIES: dict[str, tuple[int, ...]] = {
     "m9": (0, 3, 7, 10, 14),
     "11": (0, 4, 7, 10, 14, 17),
     "m11": (0, 3, 7, 10, 14, 17),
-    "13": (0, 4, 7, 10, 14, 21),
-    "maj7#11": (0, 4, 7, 11, 18),
+    "13": (0, 4, 7, 10, 14, 21), "m13": (0, 3, 7, 10, 14, 21), "maj13": (0, 4, 7, 11, 14, 21),
+    "maj7#11": (0, 4, 7, 11, 18), "maj9#11": (0, 4, 7, 11, 14, 18),
+    "7#11": (0, 4, 7, 10, 18), "9#11": (0, 4, 7, 10, 14, 18), "13#11": (0, 4, 7, 10, 14, 18, 21),
+    "7b9": (0, 4, 7, 10, 13), "7#9": (0, 4, 7, 10, 15), "7b5": (0, 4, 6, 10), "7#5": (0, 4, 8, 10),
+    "7b13": (0, 4, 7, 10, 20), "7alt": (0, 4, 8, 10, 13, 15), "9b5": (0, 4, 6, 10, 14), "9#5": (0, 4, 8, 10, 14), "13b9": (0, 4, 7, 10, 13, 21),
+    "6/9": (0, 4, 7, 9, 14), "m6/9": (0, 3, 7, 9, 14), "69": (0, 4, 7, 9, 14), "m69": (0, 3, 7, 9, 14),
+    "m(maj7)": (0, 3, 7, 11), "mMaj7": (0, 3, 7, 11), "minmaj7": (0, 3, 7, 11), "m(maj9)": (0, 3, 7, 11, 14), "mMaj9": (0, 3, 7, 11, 14),
     "7sus2": (0, 2, 7, 10),
 }
 
@@ -301,20 +306,20 @@ def parse_chord_symbol(
     if not (0 <= int(octave) <= 8):
         raise ValueError(f"Chord octave must be in [0, 8], got {octave}")
 
-    # Optional slash bass (`C/E`, `Am7/G`)
+    # Optional slash bass (`C/E`, `Am7/G`, `Cm6/9/G`), preserving numeric chord fractions like `6/9` (`BUG-098`)
     bass_pc: int | None = None
     chord_part = raw
     if "/" in raw:
-        chord_part, bass_part = raw.split("/", 1)
-        chord_part = chord_part.strip()
-        bass_part = bass_part.strip()
-        bm = _LETTER_CHORD_RE.match(bass_part)
-        if not bm or bm.group(3):
-            raise ValueError(f"Invalid slash bass `{bass_part}` in chord `{token}`")
-        bname = (bm.group(1) + bm.group(2)).upper()
-        if bname not in NOTE_TO_PC:
-            raise ValueError(f"Unknown slash bass `{bass_part}` in chord `{token}`")
-        bass_pc = NOTE_TO_PC[bname]
+        head_p, tail_p = raw.rsplit("/", 1)
+        if tail_p.strip() and not tail_p.strip()[0].isdigit():
+            chord_part, bass_part = head_p.strip(), tail_p.strip()
+            bm = _LETTER_CHORD_RE.match(bass_part)
+            if not bm or bm.group(3):
+                raise ValueError(f"Invalid slash bass `{bass_part}` in chord `{token}`")
+            bname = (bm.group(1) + bm.group(2)).upper()
+            if bname not in NOTE_TO_PC:
+                raise ValueError(f"Unknown slash bass `{bass_part}` in chord `{token}`")
+            bass_pc = NOTE_TO_PC[bname]
 
     root_pc: int
     intervals: tuple[int, ...]
@@ -360,6 +365,9 @@ def parse_chord_symbol(
             raise ValueError(f"Unknown chord root `{rname}` in `{token}`")
         root_pc = NOTE_TO_PC[rname]
         qual = lm.group(3).strip()
+        if qual not in CHORD_QUALITIES:
+            q_flat = qual.replace("(", "").replace(")", "")
+            qual = q_flat if q_flat in CHORD_QUALITIES else qual
         if qual not in CHORD_QUALITIES:
             raise ValueError(f"Unsupported chord quality `{qual}` in `{token}`")
         intervals = CHORD_QUALITIES[qual]
