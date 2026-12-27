@@ -382,6 +382,7 @@ class StudioApp:
         project_dir: Path | str,
         *,
         engines: Mapping[str, AudioEngine] | None = None,
+        clean_starter: bool = False,
     ) -> None:
         self.project_dir = Path(project_dir).expanduser().resolve()
         self.project_dir.mkdir(parents=True, exist_ok=True)
@@ -412,7 +413,7 @@ class StudioApp:
             self.graph = ProvenanceGraph.load_json(self.graph_path)
             self._record_disk_signature()
         else:
-            self.graph = build_starter_graph()
+            self.graph = build_clean_starter_graph() if clean_starter else build_starter_graph()
             self._save()
         record_recent_project(self.project_dir)
 

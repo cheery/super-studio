@@ -395,11 +395,14 @@ class GessoHarmonyLabMixin:
             apply_loop_taper=True,
         )
         self.audio.set_loop(0, loop_frames)
+        self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
         self.audio.advancing = True
         self.audio.seek(0)
+        self.audio.playing = True
         self.is_playing = True
         self.play_mode = "melody"
         self._lab_chd_hearing = True
+        self._live_audio_sync_dirty = False
         self._render_studio(ctx)
 
     def _bind_harmony_lab_handlers(self) -> None:

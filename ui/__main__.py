@@ -29,8 +29,8 @@ def main() -> None:
         os.environ.setdefault("GESSO_APP_ID", "super-studio")
         from .gesso_app import run_gesso_studio
 
-        raise SystemExit(run_gesso_studio(args.project))
-    run_server(args.project, host=args.host, port=args.port)
+        raise SystemExit(run_gesso_studio(args.project, clean_starter=True))
+    run_server(args.project, host=args.host, port=args.port, clean_starter=True)
 
 
 if __name__ == "__main__":

@@ -69,6 +69,7 @@ class GessoStudioApp(
         project_dir: Path | str,
         *,
         engines: Mapping[str, AudioEngine] | None = None,
+        clean_starter: bool = False,
         enable_audio: bool = True,
         start_audio_device: bool = False,
         audio_fade_in: bool = True,
@@ -78,7 +79,7 @@ class GessoStudioApp(
         external_sync_interval_sec: float = 0.25,
     ) -> None:
         self.gesso = _import_gesso()
-        self.controller = StudioApp(project_dir, engines=engines)
+        self.controller = StudioApp(project_dir, engines=engines, clean_starter=clean_starter)
         self.audio: LiveAudioEngine | None = None
         if enable_audio:
             self.audio = LiveAudioEngine(fade_in=audio_fade_in)
@@ -1974,6 +1975,6 @@ class GessoStudioApp(
             self.close()
 
 
-def run_gesso_studio(project_dir: Path | str) -> int:
-    with GessoStudioApp(project_dir, enable_audio=True, start_audio_device=True) as studio:
+def run_gesso_studio(project_dir: Path | str, *, clean_starter: bool = True) -> int:
+    with GessoStudioApp(project_dir, clean_starter=clean_starter, enable_audio=True, start_audio_device=True) as studio:
         return studio.run()

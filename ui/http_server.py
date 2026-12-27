@@ -395,14 +395,21 @@ def create_http_server(
     host: str = "127.0.0.1",
     port: int = 8787,
     engines: Mapping[str, AudioEngine] | None = None,
+    clean_starter: bool = False,
 ) -> tuple[ThreadingHTTPServer, StudioApp]:
-    app = _get_studio_app_cls()(project_dir, engines=engines)
+    app = _get_studio_app_cls()(project_dir, engines=engines, clean_starter=clean_starter)
     server = ThreadingHTTPServer((host, port), make_handler(app))
     return server, app
 
 
-def run_server(project_dir: Path | str, *, host: str = "127.0.0.1", port: int = 8787) -> None:
-    server, app = create_http_server(project_dir, host=host, port=port)
+def run_server(
+    project_dir: Path | str,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    clean_starter: bool = True,
+) -> None:
+    server, app = create_http_server(project_dir, host=host, port=port, clean_starter=clean_starter)
     print(f"Super Studio running at http://{host}:{port}  (project: {app.project_dir})", flush=True)
     try:
         server.serve_forever()

@@ -914,5 +914,50 @@ def test_phrase_velocity_control_mutable_selection_and_derived_in_place(tmp_path
             Path("/tmp/phrase_velocity_strip_derived.png").write_bytes(ui.render_png())
 
 
+def test_bug103_clean_default_startup_and_bug104_hear_progression_audio_gates(tmp_path: Path) -> None:
+    """BUG-103: `clean_starter=True` creates a 0-phrase/0-voice project; BUG-104: `▶ Hear Progression` opens C audio gates & playing=True."""
+    with GessoStudioApp(tmp_path / "default", clean_starter=True, enable_audio=True, start_audio_device=False) as studio:
+        g = studio.controller.graph
+        # BUG-103: Clean startup template has zero demo phrases/voices/takes
+        assert len(g.nodes(kind="phrase")) == 0
+        assert len(g.nodes(kind="voice")) == 0
+        assert len(g.nodes(kind="realization")) == 0
+        assert [t.id for t in g.nodes(kind="track")] == ["track_song"]
+        assert [ln["lane_id"] for ln in g.get("track_song").payload["lanes"]] == ["lane_auto"]
+        assert g.get("mix_master").payload["channel_ids"] == ["ch_room"]
+
+        # BUG-104: Simulate prior warm Track/Melody stop (which closes mix_enabled=0!), then click `▶ Hear Progression`!
+        assert studio.audio is not None
+        studio.audio.set_transport_gates(mix_enabled=False, notes_enabled=False)
+        studio.audio.playing = False
+        assert studio.audio.control.mix_enabled == 0
+        assert studio.audio.playing is False
+
+        assert studio.run_command('node.set #project.key "E phrygian"').ok
+        assert studio.run_command("view.lab").ok
+        studio._lab_right_tab = "chords"
+        studio._lab_chd_wide = True
+        studio._lab_chd_prog = "i | bII | i:6 | bII:2"
+
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            r = wmap["btn_lab_chd_hear"]["rect"]
+            ui.click(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            assert studio.is_playing and studio._lab_chd_hearing
+            assert studio.audio.playing is True, "BUG-104: C audio host must be playing=True!"
+            assert studio.audio.control.mix_enabled == 1, "BUG-104: C mix_enabled gate must be open!"
+            assert studio.audio.advancing is True
+            m = studio.step_playback_headless(12000)
+            assert float(m.get("master_peak", 0.0)) > 0.01
+
+            # Background live sync must NOT clobber active harmony preview!
+            studio._live_audio_sync_dirty = True
+            assert studio.flush_live_audio_sync(force=True) is False
+
+
+
 
 
