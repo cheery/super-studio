@@ -86,9 +86,9 @@ def _phrase_dur_beats(phrase: Node) -> float:
     bars = float(Decimal(str(phrase.payload.get("length_bars", "4"))))
     dur = max(bpb * 0.25, bars * bpb)
     for nt in phrase.payload.get("notes") or ():
-        if isinstance(nt, Mapping):
-            sb = float(Decimal(str(nt.get("start_beat", "0"))))
-            db = float(Decimal(str(nt.get("dur_beats", nt.get("duration_beats", "0.5")))))
+        if isinstance(nt, dict):
+            sb = float(nt.get("start_beat", 0.0))
+            db = float(nt.get("dur_beats", nt.get("duration_beats", 0.5)))
             if sb + db > dur:
                 dur = math.ceil((sb + db) / bpb) * bpb
     return dur
@@ -383,7 +383,9 @@ def find_phrase_contexts_in_track(
     if tr.kind != "track":
         return []
     tr_bpb = max(0.25, beats_per_bar(str(tr.payload.get("time_sig") or "4/4")))
-    events = extract_track_phrase_events(graph, track_id, bpm=bpm, include_muted=False, lane_overrides=lane_overrides)
+    events = extract_track_phrase_events(
+        graph, track_id, bpm=bpm, include_muted=False, include_chord_lanes=False, lane_overrides=lane_overrides
+    )
     matches = [ev for ev in events if ev.phrase_id == phrase_id]
     if not matches:
         return []

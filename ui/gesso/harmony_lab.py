@@ -1588,9 +1588,42 @@ class GessoHarmonyLabMixin:
         total_beats: float,
         visible_rows: int,
     ) -> tuple[list[dict[str, Any]], float]:
-        """Paint Root, Chord Tone, Modal Color, and Tension rows for active Phrase Mask (`SPEC-081`)."""
-        m_spans, m_total = compute_phrase_mask_spans(mask_node.payload)
-        if not m_spans or m_total <= 0.0:
+        """Paint Root, Chord Tone, Modal Color, and Tension rows for active Phrase Mask (`SPEC-081` / `BUG-107`)."""
+        cache = getattr(self, "_pr_mask_enriched_cache", None)
+        if cache is None:
+            cache = {}
+            self._pr_mask_enriched_cache = cache
+        m_ckey = (mask_node.id, mask_node.content_hash, key_str)
+        hit = cache.get(m_ckey)
+        if hit is not None:
+            enriched_spans, m_total = hit
+        else:
+            m_spans, m_total = compute_phrase_mask_spans(mask_node.payload)
+            if not m_spans or m_total <= 0.0:
+                return [], 0.0
+            enriched_spans = []
+            m_kcs = mask_node.payload.get("key_changes") or ()
+            m_bpb = max(0.25, beats_per_bar(str(mask_node.payload.get("time_sig") or "4/4")))
+            for sp in m_spans:
+                ep = dict(sp)
+                rpc = infer_chord_root_pc(sorted(sp.get("pitches") or ()))
+                ep["root_pc"] = rpc
+                if m_kcs:
+                    b0 = max(0, int(math.floor((float(sp["start_beat"]) + 1e-4) / m_bpb)))
+                    sp_key = resolve_key_at_bar(b0, key_str, m_kcs)
+                else:
+                    sp_key = key_str
+                ep["span_key"] = sp_key
+                ep["pc_roles"] = tuple(
+                    classify_pitch_tone_role(pc, key=sp_key, chord_pcs=sp["pcs"], chord_root_pc=rpc)
+                    for pc in range(12)
+                )
+                enriched_spans.append(ep)
+            if len(cache) >= 32:
+                cache.clear()
+            cache[m_ckey] = (enriched_spans, m_total)
+
+        if not enriched_spans or m_total <= 0.0:
             return [], 0.0
         vis_start_b = max(0.0, self.pr_left_beat)
         vis_end_b = min(total_beats, self.pr_left_beat + grid_w / max(10.0, self.pr_px_per_beat) + 1.0)
@@ -1607,19 +1640,6 @@ class GessoHarmonyLabMixin:
         mod_bdr = C(34, 211, 238, 125)
         ten_fill = C(245, 158, 11, 28)
 
-        enriched_spans: list[dict[str, Any]] = []
-        m_kcs = mask_node.payload.get("key_changes") or ()
-        m_bpb = max(0.25, beats_per_bar(str(mask_node.payload.get("time_sig") or "4/4")))
-        for sp in m_spans:
-            ep = dict(sp)
-            ep["root_pc"] = infer_chord_root_pc(sorted(sp.get("pitches") or ()))
-            if m_kcs:
-                b0 = max(0, int(math.floor((float(sp["start_beat"]) + 1e-4) / m_bpb)))
-                ep["span_key"] = resolve_key_at_bar(b0, key_str, m_kcs)
-            else:
-                ep["span_key"] = key_str
-            enriched_spans.append(ep)
-
         for k_rep in range(k_start, k_end + 1):
             off_b = k_rep * m_total
             if off_b >= total_beats - 1e-4:
@@ -1634,13 +1654,11 @@ class GessoHarmonyLabMixin:
                 mw_s = mx1 - mx0
                 if mw_s <= 1.0:
                     continue
-                pcs_s = sp["pcs"]
                 exact_ps = sp["pitches"]
-                rpc = sp["root_pc"]
-                sp_key = str(sp.get("span_key") or key_str)
+                pc_roles = sp["pc_roles"]
                 for r in range(visible_rows):
                     pitch = self.pr_top_pitch - r
-                    role = classify_pitch_tone_role(pitch, key=sp_key, chord_pcs=pcs_s, chord_root_pc=rpc)
+                    role = pc_roles[pitch % 12]
                     if role == "outside":
                         continue
                     ry = grid_y0 + r * row_h

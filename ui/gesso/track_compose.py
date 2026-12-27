@@ -50,6 +50,7 @@ class GessoTrackComposeMixin(GessoTrackChordsMixin, GessoTrackRecipesMixin):
         self.pr_track_ctx_enabled: bool = True
         self.pr_track_ctx_show_ghosts: bool = True
         self._pr_track_ctx_idx_by_phrase: dict[str, int] = {}
+        self._pr_track_ctx_cache: dict[tuple[Any, ...], list[PhraseTrackContext]] = {}
         self._pr_track_ctx_ghost_boxes: list[tuple[float, float, float, float, str, float]] = []
         self.pr_draft_inject_enabled: bool = False
 
@@ -81,13 +82,23 @@ class GessoTrackComposeMixin(GessoTrackChordsMixin, GessoTrackRecipesMixin):
         tr = self._revolver_context_track()
         if ph is None or tr is None:
             return []
-        return find_phrase_contexts_in_track(
+        bpm_r = round(float(self._get_bpm()), 2)
+        ov_t = tuple(sorted((k, tuple(sorted(v.items()))) for k, v in self._tr_derived_lane_ms.items()))
+        ckey = (self._track_clip_sources_sig(tr), ph.id, ph.content_hash, bpm_r, ov_t)
+        hit = self._pr_track_ctx_cache.get(ckey)
+        if hit is not None:
+            return hit
+        ctxs = find_phrase_contexts_in_track(
             self.controller.graph,
             tr.id,
             ph.id,
-            bpm=float(self._get_bpm()),
+            bpm=bpm_r,
             lane_overrides=self._tr_derived_lane_ms,
         )
+        if len(self._pr_track_ctx_cache) >= 32:
+            self._pr_track_ctx_cache.clear()
+        self._pr_track_ctx_cache[ckey] = ctxs
+        return ctxs
 
     def _current_phrase_track_context(
         self, phrase: Node | None = None

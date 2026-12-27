@@ -50,6 +50,8 @@ class GessoTrackChordsMixin:
         self._tr_roll_mask_source: str = "auto"  # "auto" | "off" | <lane_id>
         self._tr_roll_mask_lock: bool = True
         self._tr_roll_harmony_spans_cache: list[TrackChordSpan] = []
+        self._tr_harmony_extract_cache: dict[tuple[Any, ...], list[TrackChordSpan]] = {}
+        self._tr_ctx_mask_node_cache: dict[tuple[Any, ...], Node] = {}
         self._tr_chord_lane_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._tr_chord_label_cache: dict[tuple[str, str, str], list[tuple[float, float, str]]] = {}
 
@@ -77,8 +79,46 @@ class GessoTrackChordsMixin:
             return bx + w + 5.0
         return bx
 
+    def _track_clip_sources_sig(self, track: Node) -> tuple[Any, ...]:
+        """Cheap content signature of `track` and its clip-referenced phrases/takes for per-frame UI caching (`BUG-107`)."""
+        g = self.controller.graph
+        src_sigs: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for cl in track.payload.get("clips") or ():
+            sid = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+            if not sid or sid in seen or sid not in g:
+                continue
+            seen.add(sid)
+            sn = g.get(sid)
+            src_sigs.append((sid, sn.content_hash))
+            if sn.kind == "realization" and sn.origin is not None:
+                for pid in sn.origin.inputs.get("phrase", ()):
+                    spid = str(pid)
+                    if spid not in seen and spid in g:
+                        seen.add(spid)
+                        src_sigs.append((spid, g.get(spid).content_hash))
+        return (track.id, track.content_hash, tuple(src_sigs))
+
+    def _cached_track_harmony_spans(self, track: Node, source_lane_id: str = "") -> list[TrackChordSpan]:
+        """Return cached `TrackChordSpan`s for `(track, source_lane_id, key, bpm)` (`BUG-107`)."""
+        ckey = (self._track_clip_sources_sig(track), str(source_lane_id or ""), self._get_key(), round(float(self._get_bpm()), 2))
+        hit = self._tr_harmony_extract_cache.get(ckey)
+        if hit is not None:
+            return hit
+        spans = extract_track_harmony_spans(
+            self.controller.graph,
+            track.id,
+            source_lane_id=source_lane_id,
+            default_key=self._get_key(),
+            bpm=float(self._get_bpm()),
+        )
+        if len(self._tr_harmony_extract_cache) >= 32:
+            self._tr_harmony_extract_cache.clear()
+        self._tr_harmony_extract_cache[ckey] = spans
+        return spans
+
     def _build_track_context_mask_node(self, phrase: Node) -> Node | None:
-        """Build a virtual `phrase` mask Node sliced from the Revolver Track's `♫ Chords` lane (`SPEC-088`)."""
+        """Build & cache a virtual `phrase` mask Node sliced from the Revolver Track's `♫ Chords` lane (`SPEC-088` / `BUG-107`)."""
         tr = self._revolver_context_track()
         if tr is None or find_chord_lane(tr) is None:
             tr = next((t for t in self._tracks() if find_chord_lane(t) is not None), None)
@@ -86,18 +126,30 @@ class GessoTrackChordsMixin:
             return None
         p_ctx, _idx, _cnt = self._current_phrase_track_context(phrase)
         occ_b = float(p_ctx.occurrence.start_beat) if (p_ctx is not None and p_ctx.track_id == tr.id) else None
-        payload = build_track_context_mask_for_phrase(
-            self.controller.graph,
-            phrase,
-            track_id=tr.id,
-            occurrence_beat=occ_b,
-            default_key=self._get_key(),
-            bpm=float(self._get_bpm()),
-        )
-        if payload is None:
-            ts = str(phrase.payload.get("time_sig") or "4/4")
-            payload = {"name": "♫ Context", "time_sig": ts, "length_bars": str(phrase.payload.get("length_bars", "4")), "notes": []}
-        return Node(id=TRACK_CONTEXT_MASK_ID, kind="phrase", payload=payload, content_hash="track_ctx", name="♫ Context", label="♫ Context")
+        key_s = self._get_key()
+        bpm_r = round(float(self._get_bpm()), 2)
+        tr_sig = self._track_clip_sources_sig(tr)
+        mkey = (tr_sig, phrase.id, phrase.content_hash, occ_b, key_s, bpm_r)
+        cached = self._tr_ctx_mask_node_cache.get(mkey)
+        if cached is not None:
+            return cached
+        spans = self._cached_track_harmony_spans(tr, "")
+        ts = str(phrase.payload.get("time_sig") or "4/4")
+        bars_f = float(Decimal(str(phrase.payload.get("length_bars", "4"))))
+        if spans:
+            from core.track_harmony import build_track_context_mask_payload
+            start_b = float(occ_b) if occ_b is not None else 0.0
+            payload = build_track_context_mask_payload(
+                spans, start_beat=start_b, length_bars=bars_f, time_sig=ts, default_key=key_s
+            )
+        else:
+            payload = {"name": "♫ Context", "time_sig": ts, "length_bars": str(bars_f), "notes": []}
+        chash = f"track_ctx:{hash(mkey)}"
+        node = Node(id=TRACK_CONTEXT_MASK_ID, kind="phrase", payload=payload, content_hash=chash, name="♫ Context", label="♫ Context")
+        if len(self._tr_ctx_mask_node_cache) >= 32:
+            self._tr_ctx_mask_node_cache.clear()
+        self._tr_ctx_mask_node_cache[mkey] = node
+        return node
 
     def _phrase_mask_dropdown_options(self, phrase: Node | None) -> list[tuple[str, str]]:
         """Build Phrase Editor `Mask:` dropdown options, offering `♫ Context` whenever a Track Chord Lane exists."""
@@ -168,13 +220,7 @@ class GessoTrackChordsMixin:
             src_lid = src
         else:
             src_lid = ""
-        return extract_track_harmony_spans(
-            self.controller.graph,
-            track.id,
-            source_lane_id=src_lid,
-            default_key=self._get_key(),
-            bpm=float(self._get_bpm()),
-        )
+        return self._cached_track_harmony_spans(track, src_lid)
 
     # --- Live Chord Lane Audition (100% Silent in Offline Bounce/Export!) ---
 
@@ -347,7 +393,7 @@ class GessoTrackChordsMixin:
         eff_key = self._get_key()
         chord_clips = [cl for cl in (track.payload.get("clips") or ()) if str(cl.get("lane_id") or "") == lid]
         if collapsed:
-            spans = extract_track_harmony_spans(g, track.id, source_lane_id=lid, default_key=eff_key, bpm=float(self._get_bpm()))
+            spans = self._cached_track_harmony_spans(track, lid)
             if not spans:
                 sc.text(
                     grid_x + 8.0, chord_top + 6.0,

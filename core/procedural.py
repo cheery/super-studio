@@ -8,6 +8,7 @@ can be merged into a single polyphonic `phrase` or 1-click `Thaw`ed for editing.
 from __future__ import annotations
 
 from decimal import Decimal
+from functools import lru_cache
 import math
 import random
 import re
@@ -188,6 +189,7 @@ def _phrase_bars(payload: Mapping[str, Any]) -> float:
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=64)
 def parse_key_signature(key: str) -> tuple[int, str]:
     """Parse a key string like `'C# major'`, `'A minor'`, `'Dm'`, or `'Bb dorian'` into `(root_pc, mode)`."""
     raw = (key or "C major").strip()

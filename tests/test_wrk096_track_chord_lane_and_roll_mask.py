@@ -392,3 +392,34 @@ def test_bug106_track_duplicate_lands_on_musical_core_end_over_tail(tmp_path: Pa
     app._track_duplicate_selected(_DummyCtx(), from_keyboard=True)
     clips2 = [cl for cl in g.get(tr.id).payload["clips"] if str(cl.get("source_node_id")) == rn.id]
     assert sorted(float(cl["start_beat"]) for cl in clips2) == [0.0, 16.0, 32.0]
+
+
+def test_bug107_chord_lane_hidden_from_piano_roll_ghosts_and_caches_warm(tmp_path: Path) -> None:
+    """BUG-107: Chord Lane never leaks into Piano Roll sibling ghosts when Mask is Off, and per-frame caches stay warm."""
+    app = GessoStudioApp(tmp_path / "bug107_proj", clean_starter=False, enable_audio=False, auto_sync_external=False)
+    g = app.controller.graph
+    tr = g.nodes(kind="track")[0]
+    pid_ch = _make_chord_phrase(g, "Chords", [(0.0, 4.0, [48, 52, 55]), (4.0, 4.0, [55, 59, 62])], bars=2)
+    pid_mel = _make_chord_phrase(g, "Melody", [(0.0, 1.0, [64])], bars=2)
+    l_inst = tr.payload["lanes"][0]["lane_id"]
+    assert app.run_command(f"track.add_chord_lane {tr.id} audition=true").ok
+    assert app.run_command(f"track.add_clip {tr.id} {pid_ch} lane=lane_chords beat=0").ok
+    assert app.run_command(f"track.add_clip {tr.id} {pid_mel} lane={l_inst} beat=0").ok
+    assert app.run_command(f"view.focus {pid_mel} open_editor=true").ok
+
+    # Chord Lane clips MUST NOT appear in Piano Roll sibling ghosts!
+    ctxs = app._active_phrase_track_contexts(g.get(pid_mel))
+    assert len(ctxs) == 1
+    assert all(s.event.lane_id != "lane_chords" for s in ctxs[0].siblings)
+    assert all(s.event.phrase_id != pid_ch for s in ctxs[0].siblings)
+
+    # Enable Mask: Context -> caches populate & stay hot across repeated renders
+    assert app.run_command(f"phrase.set_mask {pid_mel} context enforce=false").ok
+    app.notebook.build_update_messages()
+    assert len(app._tr_harmony_extract_cache) >= 1
+    assert len(app._tr_ctx_mask_node_cache) >= 1
+    assert len(app._pr_track_ctx_cache) >= 1
+    assert len(getattr(app, "_pr_mask_enriched_cache", {})) >= 1
+    cached_node_1 = app._active_mask_phrase(g.get(pid_mel))
+    cached_node_2 = app._active_mask_phrase(g.get(pid_mel))
+    assert cached_node_1 is cached_node_2
