@@ -222,3 +222,35 @@ def test_neg01_fail_closed_validation_and_headless_ui_modal(tmp_path: Path) -> N
                 "btn_exp_wav",
             } <= wids
             Path("/tmp/wrk078_export_modal_multi.png").write_bytes(ui.render_png())
+
+
+def test_bug105_delete_mix_channel_cleans_board_and_bounce_survives_dangling_refs(tmp_path: Path) -> None:
+    """BUG-105: `node.delete` on a `mix_channel` cleans board `channel_ids`/`muted_channel_ids`, and bounce skips legacy dangling IDs."""
+    with GessoStudioApp(tmp_path / "proj_bug105", enable_audio=False) as app:
+        g = app.controller.graph
+        bd = g.nodes(kind="mix_board")[0]
+        tr = g.nodes(kind="track")[0]
+        # Mute `ch_piano` on the board first so we also test `muted_channel_ids` cleanup!
+        assert app.run_command(f"mixer.board_mute {bd.id} ch_piano true", toast=False).ok
+        assert "ch_piano" in (g.get(bd.id).payload.get("muted_channel_ids") or ())
+
+        # Delete `ch_piano` via generic `node.delete` (DAG Delete key path!)
+        res_del = app.run_command("node.delete ch_piano", toast=False)
+        assert res_del.ok, res_del.summary
+        assert "ch_piano" not in g
+        assert "ch_piano" not in (g.get(bd.id).payload.get("channel_ids") or ())
+        assert "ch_piano" not in (g.get(bd.id).payload.get("muted_channel_ids") or ())
+
+        # 1-step Undo restores BOTH `ch_piano` AND its board wiring!
+        assert app.run_command("history.undo", toast=False).ok
+        assert "ch_piano" in g
+        assert "ch_piano" in (g.get(bd.id).payload.get("channel_ids") or ())
+
+        # Legacy dangling reference inside `mix_board.channel_ids` MUST NOT crash offline mixdown!
+        tk = app.controller.command_render({"phrase_id": "phrase_piano", "voice_id": "voice_piano", "engine_id": "guide_synth", "seed": 1})
+        assert app.run_command(f"track.add_clip {tr.id} {tk['node']['id']} lane=lane_piano beat=0", toast=False).ok
+        bp = g.get(bd.id).payload_copy()
+        bp["channel_ids"] = [*bp.get("channel_ids", []), "ch_ghost_deleted"]
+        g.update_node(bd.id, bp)
+        ex = app.controller.runner.render_track_against_mixer(g, tr.id, bd.id)
+        assert ex.node.kind == "realization"

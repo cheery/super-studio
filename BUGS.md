@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-105: Deleting a `mix_channel` via `node.delete` / DAG Delete Key Leaves Dangling `mix_board.channel_ids` That Crash Offline Bounce (`MissingNodeError`)
+- **Status:** fixed (2026-12-27)
+- **Symptom:** Deleting a `mix_channel` node via DAG Outliner / Graph Canvas `Delete` (`node.delete` → `StudioApp.delete_node`) left its ID behind inside `mix_board.payload["channel_ids"]` (and `muted_channel_ids`), causing `runner_mix._synthesize_mix_node()` (`render_track_against_mixer` / `bounce_mix_board` / export) to crash with `MissingNodeError: Node '<ch_id>' does not exist`.
+- **Root cause:** `StudioApp.delete_node()` (`ui/server.py`) called `self.graph.delete_node()` directly on `mix_channel` nodes instead of routing through `command_delete_channel()` (which atomically detaches `channel_ids`, `sends`, and `sidechain_node_id` in 1 Undo step), `command_delete_channel()` did not strip `muted_channel_ids`, and `engine/runner_mix.py::_synthesize_mix_node()` resolved `child_nodes = [graph.get(cid) for cid in child_ids]` without guarding `if cid in graph`. Routed `mix_channel` deletions in `StudioApp.delete_node()` through `command_delete_channel()`, cleaned `muted_channel_ids` alongside `channel_ids`, and filtered `if cid in graph` in `runner_mix._synthesize_mix_node()` so legacy projects with dangling channel IDs bounce and export cleanly.
+- **Verification:** Added `test_bug105_delete_mix_channel_cleans_board_and_bounce_survives_dangling_refs` in `tests/test_wrk078_multi_version_mix_variants_and_export.py` verifying `node.delete ch_piano` cleans both `channel_ids` and `muted_channel_ids`, 1-step Undo restores both, and `render_track_against_mixer` succeeds even with a legacy dangling ID in `mix_board.channel_ids`; ran `pytest -q tests/test_wrk078_multi_version_mix_variants_and_export.py` (`4 passed`) and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
+
 ### BUG-104: `▶ Hear Progression` / `▶ Hear` in `♫ Chd` Harmony Studio Produces Complete Silence When Transport Was Stopped
 - **Status:** fixed (2026-12-27)
 - **Symptom:** Clicking **`▶ Hear Progression`** (or **`▶ Hear`**) in `ƒ Lab → ♫ Chd` flipped the button to `■ Stop` and set `is_playing = True`, but no audio was heard from the speakers whenever playback was stopped beforehand.

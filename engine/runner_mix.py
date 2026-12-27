@@ -1298,7 +1298,7 @@ class RunnerMixMixin:
                 p = node.payload
                 board_key = "master" if is_root_board else self._norm_ch_key(str(p.get("name", "")))
                 child_ids = list(p.get("channel_ids") or ())
-                child_nodes = [graph.get(cid) for cid in child_ids]
+                child_nodes = [graph.get(cid) for cid in child_ids if cid in graph]
                 local_ch_map: dict[str, str] = dict(board_channels_by_key or {})
                 for cn in child_nodes:
                     if cn.kind == "mix_channel":

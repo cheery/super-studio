@@ -887,6 +887,8 @@ class StudioApp:
 
     def delete_node(self, node_id: str, *, cascade: bool = False) -> dict[str, Any]:
         with self._lock:
+            if node_id in self.graph and self.graph.get(node_id).kind == "mix_channel":
+                return self.command_delete_channel({"channel_id": node_id})
             deleted = self.graph.delete_node(node_id, cascade=cascade)
             self._save()
             return {"deleted_ids": list(deleted), "state": self.get_state()}
@@ -1696,18 +1698,20 @@ class StudioApp:
                 if ch_id in cids:
                     bp["channel_ids"] = [c for c in cids if c != ch_id]
                     changed = True
+                if ch_id in (bp.get("muted_channel_ids") or ()):
+                    bp["muted_channel_ids"] = [c for c in bp["muted_channel_ids"] if c != ch_id]
+                    if not bp["muted_channel_ids"]:
+                        bp.pop("muted_channel_ids", None)
+                    changed = True
                 raw_sends = bp.get("sends")
                 if isinstance(raw_sends, list):
-                    kept = []
+                    kept = [s for s in raw_sends if s.get("target_channel_id") != ch_id]
                     for s in raw_sends:
-                        if s.get("target_channel_id") == ch_id:
-                            changed = True
-                            if s.get("level_node_id"):
-                                orphan_send_lvl_ids.append(str(s["level_node_id"]))
-                        else:
-                            kept.append(s)
-                    if changed:
+                        if s.get("target_channel_id") == ch_id and s.get("level_node_id"):
+                            orphan_send_lvl_ids.append(str(s["level_node_id"]))
+                    if len(kept) != len(raw_sends):
                         bp["sends"] = kept
+                        changed = True
                 if changed:
                     self.graph.update_node(bd.id, bp)
 
