@@ -1249,6 +1249,9 @@ class GessoInputHandlersMixin:
             lx, ly = float(loc[0]), float(loc[1])
             beat, pitch = self._local_to_beat_pitch(lx, ly)
             mode = str(self._pr_drag["mode"])
+            if mode == "paint":
+                self._handle_phrase_paint_move(ctx, phrase, beat, pitch)
+                return
             if mode == "move_group":
                 raw_db = self._snap(beat - float(self._pr_drag["start_beat"])) if beat >= float(self._pr_drag["start_beat"]) else -self._snap(float(self._pr_drag["start_beat"]) - beat)
                 raw_dp = pitch - int(self._pr_drag["start_pitch"])
@@ -1401,6 +1404,8 @@ class GessoInputHandlersMixin:
                         target_f = max(0, int(round(float(ruler_drag.get("anchor_beat", 0.0)) * (60.0 / bpm_s) * self.audio.sample_rate)))
                         self.audio.seek(target_f)
                 self._render_studio(_ctx)
+            if self._pr_drag and self._pr_drag.get("mode") == "paint":
+                self._finish_phrase_paint_stroke(_ctx)
             self._pr_drag = None
             self._pr_hscroll_drag = False
             self._pr_marquee = None
@@ -1713,8 +1718,8 @@ class GessoInputHandlersMixin:
                     self.show_transcript = False
                 elif self.zen_mode:
                     self.run_command("view.zen off", ctx=ctx, toast=False)
-                elif bool(getattr(self, "_pr_cut_mode", False)):
-                    self._toggle_phrase_cut_mode(ctx, force=False)
+                elif self._exit_phrase_tools(ctx):
+                    pass
                 elif self.view_mode == "editor":
                     self.run_command("view.canvas", ctx=ctx, toast=False)
                 return
@@ -1741,11 +1746,8 @@ class GessoInputHandlersMixin:
                 self._lab_cut_hover_block_id = None
                 self._render_studio(ctx)
                 return
-            if self.view_mode == "editor" and not ctrl and not bool(mods.get("alt")) and key.lower() == "c":
-                f_c = self._focal_node()
-                if f_c is not None and f_c.kind == "phrase":
-                    self._toggle_phrase_cut_mode(ctx)
-                    return
+            if self._handle_phrase_tool_key(ctx, key, ctrl, mods):
+                return
 
             if key == "F9":
                 self.toggle_video_recording(ctx=ctx)

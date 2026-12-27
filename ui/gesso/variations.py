@@ -8,6 +8,11 @@ Provides:
 """
 from __future__ import annotations
 
+from core.phrase_paint import (
+    build_paint_stroke_spans,
+    format_paint_spans,
+    sample_paint_stroke_cells,
+)
 from .shared import *  # noqa: F401,F403
 
 
@@ -111,6 +116,10 @@ class GessoVariationsMixin:
             phr = self._active_phrase()
             if phr is not None:
                 self.run_command(format_command("phrase.continue", phr.id, open=True), ctx=ctx)
+
+        @nb.on_click("btn_pr_paint_mode")
+        def _on_pr_paint_mode(ctx: Any) -> None:
+            self._toggle_phrase_paint_mode(ctx)
 
         @nb.on_click("btn_pr_cut_mode")
         def _on_pr_cut_mode(ctx: Any) -> None:
@@ -688,17 +697,59 @@ class GessoVariationsMixin:
             self._pr_cut_hover_beat = None
             self._ensure_selections()
 
+    def _toggle_phrase_paint_mode(self, ctx: Any = None, *, force: bool | None = None) -> None:
+        cur = bool(getattr(self, "_pr_paint_mode", False))
+        nxt = (not cur) if force is None else bool(force)
+        self._pr_paint_mode = nxt
+        if nxt:
+            self._pr_cut_mode = False
+            self._pr_cut_hover_beat = None
+        if ctx is not None:
+            ctx.toast(
+                "✎ Paint Brush ON — drag L→R to merge (respects Mask Lock; B / Esc / Right-click to exit)"
+                if nxt
+                else "↖ Select / Draw Tool"
+            )
+
     def _toggle_phrase_cut_mode(self, ctx: Any = None, *, force: bool | None = None) -> None:
         cur = bool(getattr(self, "_pr_cut_mode", False))
         nxt = (not cur) if force is None else bool(force)
         self._pr_cut_mode = nxt
         self._pr_cut_hover_beat = None
+        if nxt:
+            self._pr_paint_mode = False
         if ctx is not None:
             ctx.toast(
                 "✂ Scissors ON — click Piano Roll to split (C / Esc / Right-click to exit)"
                 if nxt
                 else "↖ Select / Draw Tool"
             )
+
+    def _exit_phrase_tools(self, ctx: Any = None) -> bool:
+        if bool(getattr(self, "_pr_paint_mode", False)):
+            self._toggle_phrase_paint_mode(ctx, force=False)
+            return True
+        if bool(getattr(self, "_pr_cut_mode", False)):
+            self._toggle_phrase_cut_mode(ctx, force=False)
+            return True
+        return False
+
+    def _handle_phrase_tool_key(self, ctx: Any, key: str, ctrl: bool, mods: Mapping[str, Any]) -> bool:
+        if self.view_mode != "editor" or ctrl or bool(mods.get("alt")):
+            return False
+        kl = key.lower()
+        if kl not in ("c", "b"):
+            return False
+        f_n = self._focal_node()
+        if f_n is None or f_n.kind != "phrase":
+            return False
+        if kl == "c":
+            self._toggle_phrase_cut_mode(ctx)
+            return True
+        if kl == "b" and self.phrase_view_mode == "piano":
+            self._toggle_phrase_paint_mode(ctx)
+            return True
+        return False
 
     def _render_phrase_cut_button(
         self,
@@ -714,7 +765,33 @@ class GessoVariationsMixin:
         avail = right_limit - cut_x - 6.0
         if avail < 30.0:
             return
+        paint_on = bool(getattr(self, "_pr_paint_mode", False))
         cut_on = bool(getattr(self, "_pr_cut_mode", False))
+        x_cur = cut_x
+        if self.phrase_view_mode == "piano" and avail >= 60.0:
+            if avail >= 114.0:
+                pw_b, plbl = 58.0, "✎ Paint"
+                cw_b, clbl = 52.0, "✂ Cut"
+            elif avail >= 86.0:
+                pw_b, plbl = 46.0, "✎ Drw"
+                cw_b, clbl = 36.0, "✂"
+            else:
+                pw_b, plbl = 28.0, "✎"
+                cw_b, clbl = 28.0, "✂"
+            nb.button(
+                "btn_pr_paint_mode",
+                plbl,
+                accent=C.from_hex(0x0D9488 if paint_on else 0x334155),
+                rect=(x_cur, y, pw_b, 28.0),
+            )
+            x_cur += pw_b + 4.0
+            nb.button(
+                "btn_pr_cut_mode",
+                clbl,
+                accent=C.from_hex(0xD97706 if cut_on else 0x334155),
+                rect=(x_cur, y, cw_b, 28.0),
+            )
+            return
         w = 54.0 if avail >= 54.0 else 32.0
         lbl = "✂ Cut" if w >= 50.0 else "✂"
         nb.button(
@@ -723,6 +800,72 @@ class GessoVariationsMixin:
             accent=C.from_hex(0xD97706 if cut_on else 0x334155),
             rect=(cut_x, y, w, 28.0),
         )
+
+    def _phrase_paint_cell_bounds(self, phrase: Node, beat: float) -> tuple[float, float]:
+        b = max(self._pr_min_beat(), float(beat))
+        s = float(self._snap(b, phrase))
+        d = max(0.0625, float(self._cell_dur(s, phrase)))
+        return s, s + d
+
+    def _recompute_phrase_paint_preview(self, phrase: Node) -> list[dict[str, Any]]:
+        if not self._pr_drag or self._pr_drag.get("mode") != "paint":
+            return []
+        raw_pts = list(self._pr_drag.get("raw_points") or ())
+        cells = sample_paint_stroke_cells(
+            raw_pts,
+            lambda b: self._phrase_paint_cell_bounds(phrase, b),
+        )
+        mask_node = self._active_mask_phrase(phrase)
+        mask_enf = bool(mask_node is not None and self._active_mask_enforced(phrase))
+        spans = build_paint_stroke_spans(
+            cells,
+            mask_payload=(mask_node.payload if mask_node is not None else None),
+            mask_enforced=mask_enf,
+        )
+        self._pr_drag["preview_spans"] = spans
+        return spans
+
+    def _handle_phrase_paint_move(self, ctx: Any, phrase: Node, beat: float, pitch: int) -> None:
+        if not self._pr_drag or self._pr_drag.get("mode") != "paint":
+            return
+        prev_spans = list(self._pr_drag.get("preview_spans") or ())
+        self._pr_drag["raw_points"].append((float(beat), int(pitch)))
+        spans = self._recompute_phrase_paint_preview(phrase)
+        if spans:
+            tail_p = int(spans[-1]["pitch"])
+            if (
+                tail_p != self._pr_drag.get("last_audition_pitch")
+                or len(spans) > len(prev_spans)
+            ):
+                self._pr_drag["last_audition_pitch"] = tail_p
+                if self.audio is not None:
+                    self.audio.audition_note(tail_p, velocity=0.75, duration_sec=0.18)
+        if spans == prev_spans and hasattr(ctx, "suppress_full_render"):
+            ctx.suppress_full_render()
+
+    def _finish_phrase_paint_stroke(self, ctx: Any) -> None:
+        drag = self._pr_drag
+        if not drag or drag.get("mode") != "paint":
+            return
+        pid = str(drag.get("phrase_id") or "")
+        spans = list(drag.get("preview_spans") or ())
+        self._pr_drag = None
+        if not pid or pid not in self.controller.graph:
+            return
+        if not spans:
+            phr = self.controller.graph.get(pid)
+            mask_node = self._active_mask_phrase(phr)
+            if mask_node is not None and self._active_mask_enforced(phr) and ctx is not None:
+                ctx.toast("Blocked by Phrase Mask — click Free to paint outside chords")
+            return
+        res = self.run_command(
+            format_command("phrase.paint", pid, spans=format_paint_spans(spans)),
+            ctx=ctx,
+            toast=False,
+        )
+        if res.ok:
+            self.selected_note_indices = {int(i) for i in (res.data.get("affected_indices") or ())}
+            self._sync_live_audio_if_needed()
 
     def _phrase_cut_snap_beat(
         self,
@@ -778,31 +921,68 @@ class GessoVariationsMixin:
         return False
 
     def _try_phrase_cut_click(self, ctx: Any, ev: Mapping[str, Any], *, is_ruler: bool = False) -> bool:
-        if not bool(getattr(self, "_pr_cut_mode", False)):
-            return False
-        btn = str(ev.get("button") or "left")
-        if btn == "right":
-            self._toggle_phrase_cut_mode(ctx, force=False)
+        if bool(getattr(self, "_pr_cut_mode", False)):
+            btn = str(ev.get("button") or "left")
+            if btn == "right":
+                self._toggle_phrase_cut_mode(ctx, force=False)
+                return True
+            if btn != "left":
+                return True
+            phrase = self._active_phrase()
+            loc = ev.get("local")
+            if phrase is None or not isinstance(loc, list) or len(loc) < 1:
+                return True
+            mods = ev.get("modifiers") or {}
+            cut_b = self._phrase_cut_snap_beat(
+                phrase,
+                float(loc[0]),
+                is_ruler=is_ruler,
+                shift=bool(mods.get("shift")),
+            )
+            if cut_b is None:
+                if ctx is not None:
+                    ctx.toast("Click inside the phrase (past beat 0 and before the end) to split")
+                return True
+            self.run_command(format_command("phrase.split", phrase.id, beat=cut_b), ctx=ctx)
             return True
-        if btn != "left":
+
+        if not is_ruler and bool(getattr(self, "_pr_paint_mode", False)):
+            btn = str(ev.get("button") or "left")
+            if btn == "right":
+                self._toggle_phrase_paint_mode(ctx, force=False)
+                return True
+            if btn != "left":
+                return True
+            loc = ev.get("local")
+            if not isinstance(loc, list) or len(loc) < 2:
+                return True
+            lx, ly = float(loc[0]), float(loc[1])
+            if lx < KEY_RAIL_W:
+                return False
+            phrase = self._active_phrase()
+            if phrase is None:
+                return True
+            if not phrase.is_editable:
+                if ctx is not None:
+                    ctx.toast("Phrase is derived/immutable — click Thaw to paint")
+                return True
+            beat, pitch = self._local_to_beat_pitch(lx, ly)
+            self._pr_drag = {
+                "mode": "paint",
+                "phrase_id": phrase.id,
+                "raw_points": [(beat, pitch)],
+                "preview_spans": [],
+                "last_audition_pitch": None,
+            }
+            spans = self._recompute_phrase_paint_preview(phrase)
+            if spans:
+                tail_p = int(spans[-1]["pitch"])
+                self._pr_drag["last_audition_pitch"] = tail_p
+                if self.audio is not None:
+                    self.audio.audition_note(tail_p, velocity=0.82, duration_sec=0.22)
             return True
-        phrase = self._active_phrase()
-        loc = ev.get("local")
-        if phrase is None or not isinstance(loc, list) or len(loc) < 1:
-            return True
-        mods = ev.get("modifiers") or {}
-        cut_b = self._phrase_cut_snap_beat(
-            phrase,
-            float(loc[0]),
-            is_ruler=is_ruler,
-            shift=bool(mods.get("shift")),
-        )
-        if cut_b is None:
-            if ctx is not None:
-                ctx.toast("Click inside the phrase (past beat 0 and before the end) to split")
-            return True
-        self.run_command(format_command("phrase.split", phrase.id, beat=cut_b), ctx=ctx)
-        return True
+
+        return False
 
     def _render_phrase_cut_guide(
         self,
@@ -814,7 +994,45 @@ class GessoVariationsMixin:
         grid_w: float,
         grid_h: float,
     ) -> None:
-        if not bool(getattr(self, "_pr_cut_mode", False)) or phrase is None:
+        if phrase is None:
+            return
+        if bool(getattr(self, "_pr_paint_mode", False)):
+            mask_node = self._active_mask_phrase(phrase)
+            mask_lock = bool(mask_node is not None and self._active_mask_enforced(phrase))
+            pill_txt = "✎ PAINT · Mask Lock (L→R)" if mask_lock else "✎ PAINT · Drag L→R to merge"
+            pw_b = max(172.0, len(pill_txt) * 6.0 + 14.0)
+            sc.rounded_rect(
+                grid_x + 6.0, grid_y0 + 4.0, pw_b, 18.0, corner_radius=4.0,
+                fill=C(6, 95, 70, 215) if mask_lock else C(15, 118, 110, 215),
+                border_width=1.0,
+                border_color=C.from_hex(0x34D399 if mask_lock else 0x5EEAD4),
+            )
+            sc.text(
+                grid_x + 12.0, grid_y0 + 7.5,
+                pill_txt,
+                font_size=9.2, mono=True, bold=True, color=C.from_hex(0xCCFBF1),
+            )
+            drag = self._pr_drag
+            if drag and drag.get("mode") == "paint":
+                row_h = max(12.0, grid_h / VISIBLE_PITCH_ROWS)
+                for sp in drag.get("preview_spans") or ():
+                    sp_p = int(sp["pitch"])
+                    row = self.pr_top_pitch - sp_p
+                    if not (0 <= row < VISIBLE_PITCH_ROWS):
+                        continue
+                    nx = grid_x + (float(sp["start_beat"]) - self.pr_left_beat) * self.pr_px_per_beat
+                    nw = max(8.0, float(sp["dur_beats"]) * self.pr_px_per_beat)
+                    ny = grid_y0 + row * row_h + 1.5
+                    if nx + nw < grid_x or nx > grid_x + grid_w:
+                        continue
+                    sc.rounded_rect(
+                        nx, ny, nw, max(6.0, row_h - 3.0), corner_radius=4.0,
+                        fill=C(16, 185, 129, 185) if mask_lock else C(20, 184, 166, 185),
+                        border_width=1.4,
+                        border_color=C.from_hex(0xA7F3D0 if mask_lock else 0x99F6E4),
+                    )
+            return
+        if not bool(getattr(self, "_pr_cut_mode", False)):
             return
         # Subtle top-left Scissors active indicator pill
         sc.rounded_rect(

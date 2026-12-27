@@ -1339,11 +1339,11 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             (p.id, (_display_name(p)[:14] + "…") if len(_display_name(p)) > 15 else _display_name(p))
             for p in self._phrases()
         ]
-        p_w = 134.0 if compact else 190.0
+        p_w = 114.0 if compact else 190.0
         ren_w = 76.0 if compact else 120.0
-        new_w = 50.0 if compact else 72.0
-        key_w = 44.0 if compact else 76.0
-        gen_w = 56.0 if compact else 74.0
+        new_w = 46.0 if compact else 72.0
+        key_w = 38.0 if compact else 76.0
+        gen_w = 50.0 if compact else 74.0
         p_sel_rect = (cx + 6.0, 87.0, p_w, 28.0)
         nb.dropdown("phrase_sel", "Phrase", phrase_opts, value=phrase.id if phrase else "", rect=p_sel_rect)
         if phrase is not None:
@@ -1369,13 +1369,13 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             (v.id, (_display_name(v)[:16] + "…") if len(_display_name(v)) > 17 else _display_name(v))
             for v in self._voices()
         ]
-        v_w = 166.0 if compact else 196.0
-        snap_w = 74.0 if compact else 86.0
+        v_w = 142.0 if compact else 196.0
+        snap_w = 70.0 if compact else 86.0
         v_rect = (vw - 298.0 - snap_w - 6.0 - v_w, 87.0, v_w, 28.0)
         cont_x = gen_x + gen_w + 5.0
-        cont_w = 54.0
+        cont_w = 50.0 if compact else 54.0
         if phrase is not None and cont_x + cont_w + 6.0 <= v_rect[0]:
-            nb.button("btn_pr_continue", "→ Cont", accent=C.from_hex(0x0D9488), rect=(cont_x, 87.0, cont_w, 28.0))
+            nb.button("btn_pr_continue", "→Cont" if compact else "→ Cont", accent=C.from_hex(0x0D9488), rect=(cont_x, 87.0, cont_w, 28.0))
         cut_x = cont_x + cont_w + 5.0
         if phrase is not None and not phrase.is_editable:
             thaw_w = min(52.0 if compact else 76.0, max(0.0, v_rect[0] - cut_x - 6.0))

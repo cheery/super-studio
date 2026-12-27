@@ -19,6 +19,11 @@ from core import (
     split_track_clip_payload,
     thin_phrase_notes,
 )
+from core.phrase_paint import (
+    apply_paint_spans_to_notes,
+    format_paint_spans,
+    parse_paint_spans,
+)
 from core.phrase_split import next_split_part_names, split_phrase_payload
 from .shared import *  # noqa: F401,F403
 
@@ -1013,6 +1018,90 @@ class CmdVariationsMixin:
                 f'✂ Split → "{left_name}" ({data["left_bars"]}b, {data["left_notes"]}n)'
                 f' + "{right_name}" ({data["right_bars"]}b, {data["right_notes"]}n)'
             )
+            return msg, data, True, canon
+
+        if v == "phrase.paint":
+            if not args:
+                raise ValueError("Usage: phrase.paint <phrase_id> spans=<p:s:d,...> [vel=96] [merge=true|false] [respect_mask=true|false]")
+            pid = self._resolve_node_ref(args[0])
+            if pid not in g:
+                raise ValueError(f"Unknown phrase `{pid}`")
+            pnode = g.get(pid)
+            if pnode.kind != "phrase":
+                raise ValueError(f"`{pid}` is a `{pnode.kind}`, expected `phrase`")
+            if not pnode.is_editable:
+                raise ImmutableNodeError(f"Phrase `{pid}` is derived/immutable — thaw it before painting")
+            raw_spans = kw.get("spans", args[1] if len(args) > 1 else None)
+            spans = parse_paint_spans(str(raw_spans or ""))
+            try:
+                vel = int(kw.get("vel", 96))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid vel `{kw.get('vel')}`") from exc
+            if not (1 <= vel <= 127):
+                raise ValueError(f"vel `{vel}` out of range 1..127")
+            merge_raw = str(kw.get("merge", "true") or "true").strip().lower()
+            if merge_raw not in ("true", "false", "1", "0", "yes", "no"):
+                raise ValueError(f"Invalid merge `{merge_raw}` (expected true|false)")
+            merge_existing = merge_raw in ("true", "1", "yes")
+            rm_raw = str(kw.get("respect_mask", "true") or "true").strip().lower()
+            if rm_raw not in ("true", "false", "1", "0", "yes", "no"):
+                raise ValueError(f"Invalid respect_mask `{rm_raw}` (expected true|false)")
+            respect_mask = rm_raw in ("true", "1", "yes")
+
+            mask_payload: Mapping[str, Any] | None = None
+            mask_enforced = False
+            if respect_mask:
+                mp_id = str(pnode.metadata.get("mask_phrase_id") or "").strip()
+                if mp_id and mp_id != pid and mp_id in g:
+                    mp_node = g.get(mp_id)
+                    if mp_node.kind == "phrase":
+                        mask_payload = mp_node.payload
+                        mask_enforced = bool(pnode.metadata.get("mask_enforce", True))
+
+            cur_notes = list(pnode.payload.get("notes") or [])
+            new_notes, affected_indices = apply_paint_spans_to_notes(
+                cur_notes,
+                spans,
+                velocity=vel,
+                merge_existing=merge_existing,
+                mask_payload=mask_payload,
+                mask_enforced=mask_enforced,
+            )
+            if not affected_indices:
+                raise ValueError("Blocked by Phrase Mask — click Free to paint outside chords")
+
+            new_payload = copy.deepcopy(pnode.payload)
+            new_payload["notes"] = new_notes
+            bpb = max(0.25, float(beats_per_bar(str(new_payload.get("time_sig") or "4/4"))))
+            cur_bars = max(1.0, float(new_payload.get("length_bars", 4.0)))
+            max_end = max(
+                (float(nt.get("start_beat", 0.0)) + float(nt.get("dur_beats", 0.5)) for nt in new_notes),
+                default=0.0,
+            )
+            if max_end > cur_bars * bpb + 1e-4:
+                new_payload["length_bars"] = max(cur_bars, float(math.ceil((max_end - 1e-4) / bpb)))
+
+            g.update_node(pid, payload=new_payload)
+            c._save()
+
+            data = {
+                "action": "phrase_paint",
+                "phrase_id": pid,
+                "affected_indices": affected_indices,
+                "note_count": len(new_notes),
+                "painted_count": len(affected_indices),
+                "mask_enforced": mask_enforced,
+                "node": g.get(pid).to_dict(),
+            }
+            canon = format_command(
+                "phrase.paint",
+                pid,
+                spans=format_paint_spans(spans),
+                vel=vel if vel != 96 else None,
+                merge="false" if not merge_existing else None,
+                respect_mask="false" if not respect_mask else None,
+            )
+            msg = f"✎ Painted {len(affected_indices)} note(s) on `{pid}`"
             return msg, data, True, canon
 
         return None
