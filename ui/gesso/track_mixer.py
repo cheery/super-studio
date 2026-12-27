@@ -719,6 +719,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 r = (bx, 87.0, w, 28.0)
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
                 bx += w + 5.0
+            bx = self._render_track_add_chords_btn(nb, C, track, bx, compact)
 
             # Track Loop Selection toggle + clear (`WRK-049`)
             bpb_tb = max(1.0, beats_per_bar(str(track.payload.get("time_sig") or "4/4")))

@@ -1520,14 +1520,8 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             )
             self._render_phrase_score_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars, lyrics_text)
         else:
-            # Phrase Mask Selector ("Fraasimaski" — `SPEC-037`): chord phrases sorted first!
-            mask_cands = [p for p in self._phrases() if phrase is None or p.id != phrase.id]
-            mask_cands.sort(key=lambda p: (0 if (p.is_derived and getattr(p.origin, "command", "") == "phrase.chords") else 1, p.id))
-            mask_opts: list[tuple[str, str]] = [("off", "Mask: Off")]
-            for mp_n in mask_cands:
-                is_chd_m = mp_n.is_derived and getattr(mp_n.origin, "command", "") == "phrase.chords"
-                mp_lbl = ("♫ " if is_chd_m else "") + _display_name(mp_n)
-                mask_opts.append((mp_n.id, self._trunc(mp_lbl, 118.0, 9.5)))
+            # Phrase Mask Selector ("Fraasimaski" — `SPEC-037` + `SPEC-088` `♫ Context`):
+            mask_opts = self._phrase_mask_dropdown_options(phrase)
             cur_mask_val = active_mask_pr.id if active_mask_pr is not None else "off"
             mask_enforced = self._active_mask_enforced(phrase)
             right_ctrl_x = px + pw - (

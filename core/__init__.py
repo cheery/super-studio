@@ -175,8 +175,11 @@ from .step_seq import (
     merge_knob_curves,
 )
 from .track_harmony import (
+    TRACK_CONTEXT_MASK_ID,
     TrackChordSpan,
     VALID_TRACK_LANE_ROLES,
+    build_track_context_mask_for_phrase,
+    build_track_context_mask_payload,
     chord_lane_ids,
     extract_clip_chord_labels,
     extract_track_harmony_spans,
@@ -289,8 +292,11 @@ __all__ = [
     "expand_polymetric_notes",
     "has_elektron_features",
     "merge_knob_curves",
+    "TRACK_CONTEXT_MASK_ID",
     "TrackChordSpan",
     "VALID_TRACK_LANE_ROLES",
+    "build_track_context_mask_for_phrase",
+    "build_track_context_mask_payload",
     "chord_lane_ids",
     "extract_clip_chord_labels",
     "extract_track_harmony_spans",

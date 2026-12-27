@@ -1052,7 +1052,15 @@ class CmdVariationsMixin:
             mask_enforced = False
             if respect_mask:
                 mp_id = str(pnode.metadata.get("mask_phrase_id") or "").strip()
-                if mp_id and mp_id != pid and mp_id in g:
+                if mp_id == "__track_context__":
+                    from core.track_harmony import build_track_context_mask_for_phrase
+                    kn = g.get_tag_node("project.key")
+                    dk = str(kn.payload.get("value", "C major")) if (kn is not None and kn.kind == "text") else "C major"
+                    ctx_pl = build_track_context_mask_for_phrase(g, pnode, default_key=dk)
+                    if ctx_pl is not None and ctx_pl.get("notes"):
+                        mask_payload = ctx_pl
+                        mask_enforced = bool(pnode.metadata.get("mask_enforce", True))
+                elif mp_id and mp_id != pid and mp_id in g:
                     mp_node = g.get(mp_id)
                     if mp_node.kind == "phrase":
                         mask_payload = mp_node.payload

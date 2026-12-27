@@ -22,6 +22,7 @@ from .procedural import (
 )
 
 VALID_TRACK_LANE_ROLES: frozenset[str] = frozenset({"chords"})
+TRACK_CONTEXT_MASK_ID: str = "__track_context__"
 
 
 @dataclass(frozen=True)
@@ -382,3 +383,101 @@ def track_harmony_nearest_pitch(
                 best_d = d
                 best_p = cand
     return best_p
+
+
+def build_track_context_mask_payload(
+    spans: Sequence[TrackChordSpan],
+    *,
+    start_beat: float = 0.0,
+    length_bars: float = 4.0,
+    time_sig: str = "4/4",
+    default_key: str = "C major",
+) -> dict[str, Any]:
+    """Slice Track-wide `TrackChordSpan`s onto `[start_beat, start_beat + dur)` as a Phrase Mask payload (`SPEC-088`)."""
+    bpb = max(0.25, beats_per_bar(time_sig))
+    bars_f = max(0.25, float(length_bars))
+    win_start = max(0.0, float(start_beat))
+    win_dur = bars_f * bpb
+    win_end = win_start + win_dur
+
+    notes: list[dict[str, Any]] = []
+    key_changes: list[dict[str, Any]] = []
+    seen_kc_bars: set[int] = set()
+    prev_k = ""
+
+    for sp in spans:
+        if sp.end_beat <= win_start + 1e-4 or sp.start_beat >= win_end - 1e-4:
+            continue
+        rel_s = max(0.0, round(sp.start_beat - win_start, 4))
+        rel_e = min(win_dur, round(sp.end_beat - win_start, 4))
+        dur_b = round(rel_e - rel_s, 4)
+        if dur_b <= 1e-4:
+            continue
+        pitches = sorted(sp.pitches) if sp.pitches else sorted(48 + pc for pc in sp.pcs)
+        for p in pitches:
+            notes.append({
+                "start_beat": str(rel_s),
+                "dur_beats": str(dur_b),
+                "pitch": int(p),
+                "velocity": 80,
+            })
+        sp_k = str(sp.key_str or default_key or "C major").strip()
+        if sp_k and sp_k != prev_k:
+            bar_1 = max(1, int(math.floor((rel_s + 1e-4) / bpb)) + 1)
+            if bar_1 not in seen_kc_bars:
+                key_changes.append({"bar": bar_1, "key": sp_k})
+                seen_kc_bars.add(bar_1)
+            prev_k = sp_k
+
+    payload: dict[str, Any] = {
+        "name": "♫ Context",
+        "time_sig": str(time_sig or "4/4"),
+        "length_bars": str(bars_f),
+        "notes": notes,
+    }
+    if key_changes:
+        payload["key_changes"] = key_changes
+    return payload
+
+
+def build_track_context_mask_for_phrase(
+    graph: ProvenanceGraph,
+    phrase: Node,
+    *,
+    track_id: str = "",
+    occurrence_beat: float | None = None,
+    default_key: str = "C major",
+    bpm: float = 120.0,
+) -> dict[str, Any] | None:
+    """Resolve `phrase`'s active Revolver Track `♫ Chords` lane slice as a Phrase Mask payload (`SPEC-088`)."""
+    tr: Node | None = None
+    if track_id and track_id in graph and graph.get(track_id).kind == "track":
+        tr = graph.get(track_id)
+    else:
+        for cand in graph.nodes(kind="track"):
+            if find_chord_lane(cand) is not None:
+                tr = cand
+                break
+    if tr is None:
+        return None
+    spans = extract_track_harmony_spans(graph, tr.id, default_key=default_key, bpm=bpm)
+    if not spans:
+        return None
+    start_b = float(occurrence_beat) if occurrence_beat is not None else 0.0
+    if occurrence_beat is None:
+        # Check if `phrase` appears on `tr` directly (draft clip) or via realization
+        for cl in tr.payload.get("clips") or ():
+            sid = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+            if sid == phrase.id:
+                start_b = float(Decimal(str(cl.get("start_beat", "0"))))
+                break
+            if sid in graph and graph.get(sid).kind == "realization":
+                pn = _resolve_clip_phrase(graph, graph.get(sid))
+                if pn is not None and pn.id == phrase.id:
+                    start_b = float(Decimal(str(cl.get("start_beat", "0"))))
+                    break
+    ts = str(phrase.payload.get("time_sig") or "4/4")
+    bars_f = float(Decimal(str(phrase.payload.get("length_bars", "4"))))
+    return build_track_context_mask_payload(
+        spans, start_beat=start_b, length_bars=bars_f, time_sig=ts, default_key=default_key
+    )

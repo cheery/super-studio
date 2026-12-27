@@ -1608,9 +1608,16 @@ class GessoHarmonyLabMixin:
         ten_fill = C(245, 158, 11, 28)
 
         enriched_spans: list[dict[str, Any]] = []
+        m_kcs = mask_node.payload.get("key_changes") or ()
+        m_bpb = max(0.25, beats_per_bar(str(mask_node.payload.get("time_sig") or "4/4")))
         for sp in m_spans:
             ep = dict(sp)
             ep["root_pc"] = infer_chord_root_pc(sorted(sp.get("pitches") or ()))
+            if m_kcs:
+                b0 = max(0, int(math.floor((float(sp["start_beat"]) + 1e-4) / m_bpb)))
+                ep["span_key"] = resolve_key_at_bar(b0, key_str, m_kcs)
+            else:
+                ep["span_key"] = key_str
             enriched_spans.append(ep)
 
         for k_rep in range(k_start, k_end + 1):
@@ -1630,9 +1637,10 @@ class GessoHarmonyLabMixin:
                 pcs_s = sp["pcs"]
                 exact_ps = sp["pitches"]
                 rpc = sp["root_pc"]
+                sp_key = str(sp.get("span_key") or key_str)
                 for r in range(visible_rows):
                     pitch = self.pr_top_pitch - r
-                    role = classify_pitch_tone_role(pitch, key=key_str, chord_pcs=pcs_s, chord_root_pc=rpc)
+                    role = classify_pitch_tone_role(pitch, key=sp_key, chord_pcs=pcs_s, chord_root_pc=rpc)
                     if role == "outside":
                         continue
                     ry = grid_y0 + r * row_h

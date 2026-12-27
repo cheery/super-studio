@@ -1113,6 +1113,10 @@ class GessoStudioApp(
         if p is None:
             return None
         mid = str(p.metadata.get("mask_phrase_id") or "").strip()
+        if mid == "__track_context__":
+            self.pr_mask_phrase_id = mid
+            self.pr_mask_enforce = bool(p.metadata.get("mask_enforce", True))
+            return self._build_track_context_mask_node(p)
         if not mid or mid == p.id or mid not in self.controller.graph:
             return None
         mn = self.controller.graph.get(mid)

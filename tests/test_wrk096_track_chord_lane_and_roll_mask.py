@@ -282,7 +282,63 @@ def test_wrk096_headless_ui_pinned_chord_lane_collapse_and_track_roll_lock(tmp_p
         # Fallback: view.track_harmony source=nonexistent fails closed
         r_bad = app.run_command("view.track_harmony source=nonexistent_lane")
         assert not r_bad.ok
-        # Fallback: mask from an instrument lane works when chosen
+    # Fallback: mask from an instrument lane works when chosen
         assert app.run_command(f"view.track_harmony source={l_inst}").ok
         ui.apply(app.notebook.build_update_messages())
         assert len(app._tr_roll_harmony_spans_cache) >= 1
+
+
+def test_wrk096_phrase_editor_context_mask_and_narrow_add_chords(tmp_path: Path) -> None:
+    """Phrase Editor `Mask: ♫ Context` slices Track Chord Lane at Phrase occurrence bar + narrow `+ Chords` stays visible."""
+    gesso = pytest.importorskip("gesso")
+    app = GessoStudioApp(tmp_path / "ctx_mask_proj", clean_starter=False, enable_audio=False, auto_sync_external=False)
+    g = app.controller.graph
+    app.run_command('key "E phrygian"')
+    tr = g.nodes(kind="track")[0]
+
+    # Before adding Chord Lane: right-click context menu & narrow 1024px toolbar both expose `+ Chords`!
+    app.run_command(f"view.focus {tr.id} open_editor=true")
+    app._tr_ctx_click_beat = 0.0
+    ctx_items = app._build_context_menu_items(g.get(tr.id))
+    assert any("Chords Lane" in lbl for lbl, _, _ in ctx_items)
+    with gesso.HeadlessSession(app.notebook, 1024, 700, software=True) as ui_narrow:
+        msgs_n = app.notebook.build_update_messages()
+        ui_narrow.apply(msgs_n)
+        wmap_n = {w["id"]: w for w in msgs_n[-1]["doc"]["widgets"]}
+        assert "btn_tr_add_chords" in wmap_n
+
+    # Add Chord Lane: Bar 1-2 = Em | F (E phrygian), Bar 3-4 = Dm | G (D dorian)
+    pid_a = _make_chord_phrase(g, "00 Phryg", [(0.0, 4.0, [52, 55, 59]), (4.0, 4.0, [53, 57, 60])], bars=2)
+    pid_b = _make_chord_phrase(
+        g, "01 Dorian", [(0.0, 4.0, [50, 53, 57]), (4.0, 4.0, [55, 59, 62])], bars=2,
+        key_changes=[{"bar": 1, "key": "D dorian"}],
+    )
+    # Melody placed at Bar 3 (beat=8.0) -> its Context mask MUST see Dm [0..4) & G [4..8) in D dorian!
+    pid_mel = _make_chord_phrase(g, "Bar3 Melody", [(0.0, 1.0, [62]), (4.0, 1.0, [67])], bars=2)
+    l_inst = tr.payload["lanes"][0]["lane_id"]
+    assert app.run_command(f"track.add_chord_lane {tr.id} audition=true").ok
+    assert app.run_command(f"track.add_clip {tr.id} {pid_a} lane=lane_chords beat=0").ok
+    assert app.run_command(f"track.add_clip {tr.id} {pid_b} lane=lane_chords beat=8").ok
+    assert app.run_command(f"track.add_clip {tr.id} {pid_mel} lane={l_inst} beat=8").ok
+
+    # Focus Bar3 Melody in Phrase Editor and enable `Mask: ♫ Context`!
+    assert app.run_command(f"view.focus {pid_mel} open_editor=true").ok
+    r_m = app.run_command(f"phrase.set_mask {pid_mel} context enforce=true")
+    assert r_m.ok and r_m.data["mask_phrase_id"] == "__track_context__"
+
+    mask_node = app._active_mask_phrase(g.get(pid_mel))
+    assert mask_node is not None and mask_node.id == "__track_context__"
+    assert mask_node.payload["key_changes"] == [{"bar": 1, "key": "D dorian"}]
+    # Notes at beat 0 of Bar3 Melody's mask are Dm (D=50, F=53, A=57) — NOT Em!
+    b0_pcs = {int(n["pitch"]) % 12 for n in mask_node.payload["notes"] if float(n["start_beat"]) == 0.0}
+    assert b0_pcs == {2, 5, 9}  # D, F, A!
+
+    # Paint Brush (`phrase.paint`) respects `Mask: ♫ Context` + Lock!
+    r_paint = app.run_command(f"phrase.paint {pid_mel} spans=62:0.0:8.0 respect_mask=true")
+    assert r_paint.ok  # D4 (62) is in BOTH Dm [0..4) and G [4..8) -> full 8b allowed!
+    r_paint_blocked = app.run_command(f"phrase.paint {pid_mel} spans=61:0.0:2.0 respect_mask=true")
+    assert not r_paint_blocked.ok  # C#4 (61) blocked by Dm!
+
+    with gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+        ui.apply(app.notebook.build_update_messages())
+        Path("/tmp/wrk096_phrase_context_mask.png").write_bytes(ui.render_png())

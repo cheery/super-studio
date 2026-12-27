@@ -953,11 +953,6 @@ class GessoTrackComposeMixin(GessoTrackChordsMixin, GessoTrackRecipesMixin):
                 rect=(bx, 87.0, tabs_w, 28.0),
             )
             bx += tabs_w + 5.0
-        if track.is_editable and find_chord_lane(track) is None:
-            ch_w = 60.0 if compact else 72.0
-            if bx + ch_w <= limit_x:
-                nb.button("btn_tr_add_chords", "+ Chd" if compact else "+ Chords", accent=C.from_hex(0x0D9488), rect=(bx, 87.0, ch_w, 28.0))
-                bx += ch_w + 5.0
         n_drafts = self._track_draft_clip_count(track)
         if n_drafts > 0 and track.is_editable:
             fr_w = 80.0 if compact else 92.0

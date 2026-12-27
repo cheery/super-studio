@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from core.harmony import classify_pitch_tone_role
 from core.track_harmony import (
+    TRACK_CONTEXT_MASK_ID,
     TrackChordSpan,
+    build_track_context_mask_for_phrase,
     chord_lane_ids,
     extract_clip_chord_labels,
     extract_track_harmony_spans,
@@ -66,6 +68,53 @@ class GessoTrackChordsMixin:
         if cln is None:
             return 0.0
         return TR_CHORD_COLLAPSED_H if bool(cln.get("collapsed", False)) else TR_CHORD_EXPANDED_H
+
+    def _render_track_add_chords_btn(self, nb: Any, C: Any, track: Node, bx: float, compact: bool) -> float:
+        """Render `+ Chords` directly beside `+ Inst` so it never folds off narrow viewports."""
+        if track.is_editable and find_chord_lane(track) is None:
+            w = 56.0 if compact else 68.0
+            nb.button("btn_tr_add_chords", "+ Chd" if compact else "+ Chords", accent=C.from_hex(0x0D9488), rect=(bx, 87.0, w, 28.0))
+            return bx + w + 5.0
+        return bx
+
+    def _build_track_context_mask_node(self, phrase: Node) -> Node | None:
+        """Build a virtual `phrase` mask Node sliced from the Revolver Track's `♫ Chords` lane (`SPEC-088`)."""
+        tr = self._revolver_context_track()
+        if tr is None or find_chord_lane(tr) is None:
+            tr = next((t for t in self._tracks() if find_chord_lane(t) is not None), None)
+        if tr is None:
+            return None
+        p_ctx, _idx, _cnt = self._current_phrase_track_context(phrase)
+        occ_b = float(p_ctx.occurrence.start_beat) if (p_ctx is not None and p_ctx.track_id == tr.id) else None
+        payload = build_track_context_mask_for_phrase(
+            self.controller.graph,
+            phrase,
+            track_id=tr.id,
+            occurrence_beat=occ_b,
+            default_key=self._get_key(),
+            bpm=float(self._get_bpm()),
+        )
+        if payload is None:
+            ts = str(phrase.payload.get("time_sig") or "4/4")
+            payload = {"name": "♫ Context", "time_sig": ts, "length_bars": str(phrase.payload.get("length_bars", "4")), "notes": []}
+        return Node(id=TRACK_CONTEXT_MASK_ID, kind="phrase", payload=payload, content_hash="track_ctx", name="♫ Context", label="♫ Context")
+
+    def _phrase_mask_dropdown_options(self, phrase: Node | None) -> list[tuple[str, str]]:
+        """Build Phrase Editor `Mask:` dropdown options, offering `♫ Context` whenever a Track Chord Lane exists."""
+        mask_opts: list[tuple[str, str]] = [("off", "Mask: Off")]
+        has_chord_tr = any(find_chord_lane(t) is not None for t in self._tracks())
+        cur_mid = str(phrase.metadata.get("mask_phrase_id") or "").strip() if phrase is not None else ""
+        if has_chord_tr or cur_mid == TRACK_CONTEXT_MASK_ID:
+            p_ctx, _i, _n = self._current_phrase_track_context(phrase) if phrase is not None else (None, 0, 0)
+            ctx_lbl = f"♫ Context @B{p_ctx.bar_1based}" if p_ctx is not None else "♫ Context (Track)"
+            mask_opts.append((TRACK_CONTEXT_MASK_ID, self._trunc(ctx_lbl, 118.0, 9.5)))
+        mask_cands = [p for p in self._phrases() if phrase is None or p.id != phrase.id]
+        mask_cands.sort(key=lambda p: (0 if (p.is_derived and getattr(p.origin, "command", "") == "phrase.chords") else 1, p.id))
+        for mp_n in mask_cands:
+            is_chd_m = mp_n.is_derived and getattr(mp_n.origin, "command", "") == "phrase.chords"
+            mp_lbl = ("♫ " if is_chd_m else "") + _display_name(mp_n)
+            mask_opts.append((mp_n.id, self._trunc(mp_lbl, 118.0, 9.5)))
+        return mask_opts
 
     def _cached_clip_chord_labels(self, phrase: Node, key_str: str) -> list[tuple[float, float, str]]:
         ckey = (phrase.id, phrase.content_hash, key_str)

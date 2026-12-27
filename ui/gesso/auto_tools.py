@@ -9,6 +9,7 @@ Provides tactile mouse-driven UI controls for creating and editing Track automat
 """
 from __future__ import annotations
 
+from core.track_harmony import find_chord_lane
 from .shared import *  # noqa: F401,F403
 
 
@@ -1011,6 +1012,8 @@ class GessoAutomationToolsMixin:
             format_command("track.insert_bars", node.id, 4, at_bar=at_bar),
             0x0F766E,
         ))
+        if find_chord_lane(node) is None:
+            out.append(("+ ♫ Chords Lane", format_command("track.add_chord_lane", node.id, audition=True), 0x0D9488))
         out.append(("+ Add Lane", format_command("track.add_lane", node.id), 0x64748B))
         return out
 

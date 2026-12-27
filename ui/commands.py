@@ -430,6 +430,10 @@ class CommandBus(CmdTrackRecipesMixin, CmdTuningMixin, CmdStepElektronMixin, Cmd
                 if raw_m.lower() in ("off", "none", "clear"):
                     patch["mask_phrase_id"] = None
                     patch["mask_enforce"] = None
+                elif raw_m.lower() in ("context", "ctx", "track", "chords", "__track_context__"):
+                    patch["mask_phrase_id"] = "__track_context__"
+                    if enf_arg is None and "mask_enforce" not in pnode.metadata:
+                        patch["mask_enforce"] = True
                 else:
                     mid = self._resolve_node_ref(raw_m)
                     mn = g.get(mid)
