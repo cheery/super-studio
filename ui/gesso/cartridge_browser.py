@@ -847,15 +847,15 @@ class GessoCartridgeBrowserMixin:
             ov.text(rx + 60.0, ry + row_h * 0.28, "≈", font_size=11.5, color=C.from_hex(0xE0E7FF))
             sc.hit_region(f"cb_sim:{ent.id}", rx + 46.0, ry + 4.0, 40.0, row_h - 12.0, layer=10, capture_drag=False, cursor="pointer")
 
-        # Vertical scrollbar indicator when list > visible rows
+        # Draggable & clickable vertical scrollbar when list > visible rows (`BUG-099`)
         if len(visible) > _CB_VISIBLE_ROWS:
-            sb_x = lx + lw - 8.0
-            sb_h = lh - 16.0
-            thumb_h = max(24.0, sb_h * (_CB_VISIBLE_ROWS / float(len(visible))))
-            frac = self._cb_scroll / float(max(1, max_scroll))
-            thumb_y = ly + 8.0 + frac * (sb_h - thumb_h)
-            ov.rounded_rect(sb_x, ly + 8.0, 4.0, sb_h, corner_radius=2, fill=C.from_hex(0x1E293B))
-            ov.rounded_rect(sb_x, thumb_y, 4.0, thumb_h, corner_radius=2, fill=C.from_hex(0x38BDF8))
+            self._draw_list_vscroll(
+                ov, sc, "cb_vscroll",
+                track_x=lx + lw - 10.5, track_y=ly + 6.0, track_w=5.5, track_h=lh - 12.0,
+                hit_x=lx + lw - 16.0, hit_w=14.0,
+                scroll_idx=self._cb_scroll, vis_count=_CB_VISIBLE_ROWS, total_count=len(visible),
+                max_scroll=max_scroll, layer=10, track_fill=0x1E293B,
+            )
 
     def _render_cb_timbre_map(
         self,

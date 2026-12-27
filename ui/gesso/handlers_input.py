@@ -38,6 +38,8 @@ class GessoInputHandlersMixin:
             if rid == "projects_backdrop":
                 self.show_projects_modal = False
                 return
+            if self._handle_list_vscroll_pointer("down", rid, ev, ctx):
+                return
             if self.show_cartridge_browser and self._handle_cartridge_browser_pointer(rid, sx, sy, clicks, ctx):
                 return
             if self.show_inst_modal and self._handle_inst_modal_pointer(rid, ctx):
@@ -997,6 +999,8 @@ class GessoInputHandlersMixin:
                 if isinstance(scr_z, list) and len(scr_z) >= 2:
                     self._seek_zen_scrubber(float(scr_z[0]))
                 return
+            if self._handle_list_vscroll_pointer("move", "", ev, ctx):
+                return
             if self._sc_hscroll_drag and ev.get("dragging"):
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 1:
@@ -1376,6 +1380,7 @@ class GessoInputHandlersMixin:
                 or getattr(self, "_lab_drag", None)
                 or getattr(self, "_lab_vscroll_drag", False)
                 or getattr(self, "_lab_hscroll_drag", False)
+                or bool(getattr(self, "_list_vscroll_drag", ""))
             )
             was_fx_drag = bool(self._mixer_drag and self._mixer_drag.get("kind") == "fx_bar")
             ruler_drag = self._tr_ruler_drag
@@ -1413,6 +1418,7 @@ class GessoInputHandlersMixin:
             self._lab_drag = None
             self._lab_vscroll_drag = False
             self._lab_hscroll_drag = False
+            self._handle_list_vscroll_pointer("up", "", _ev)
             if was_fx_drag and self._fx_pending_edits:
                 self._fx_dirty_at = 0.0
                 if self._meter_thread is None:
@@ -1429,46 +1435,7 @@ class GessoInputHandlersMixin:
             rid = str(ev.get("region_id") or "")
             dx = float(ev.get("dx", 0.0))
             dy = float(ev.get("dy", 0.0))
-            if rid == "inst_recipe_list" and self._handle_inst_modal_wheel(rid, dy):
-                return
-            if rid == "cb_list_scroll":
-                self._cb_scroll_accum += dy
-                steps = 0
-                while self._cb_scroll_accum >= 0.45:
-                    steps -= 1
-                    self._cb_scroll_accum -= 0.45
-                while self._cb_scroll_accum <= -0.45:
-                    steps += 1
-                    self._cb_scroll_accum += 0.45
-                if steps != 0:
-                    self._cb_scroll = max(0, self._cb_scroll + steps)
-                return
-            if rid == "projects_list_scroll":
-                self._proj_scroll_accum += dy
-                steps = 0
-                while self._proj_scroll_accum >= 0.45:
-                    steps -= 1
-                    self._proj_scroll_accum -= 0.45
-                while self._proj_scroll_accum <= -0.45:
-                    steps += 1
-                    self._proj_scroll_accum += 0.45
-                if steps != 0:
-                    if getattr(self, "_proj_import_src_path", ""):
-                        self._proj_imp_scroll = max(0, int(getattr(self, "_proj_imp_scroll", 0)) + steps)
-                    else:
-                        self._proj_scroll = max(0, self._proj_scroll + steps)
-                return
-            if rid == "outliner_scroll":
-                self._outliner_scroll_accum += dy
-                steps = 0
-                while self._outliner_scroll_accum >= 0.45:
-                    steps -= 1
-                    self._outliner_scroll_accum -= 0.45
-                while self._outliner_scroll_accum <= -0.45:
-                    steps += 1
-                    self._outliner_scroll_accum += 0.45
-                if steps != 0:
-                    self._outliner_scroll = max(0, self._outliner_scroll + steps)
+            if self._handle_list_vscroll_wheel(rid, dy, ctx):
                 return
             if rid == "piano_roll_hscroll":
                 delta_h = -dx if abs(dx) > 1e-6 else -dy
@@ -1585,34 +1552,6 @@ class GessoInputHandlersMixin:
                         self._step_manual_nav_at = time.monotonic()
                 elif hasattr(ctx, "suppress_full_render"):
                     ctx.suppress_full_render()
-                return
-
-            if rid == "lab_fx_rack":
-                self._lab_fx_scroll_accum += dy
-                steps = 0
-                while self._lab_fx_scroll_accum >= 0.45:
-                    steps -= 1
-                    self._lab_fx_scroll_accum -= 0.45
-                while self._lab_fx_scroll_accum <= -0.45:
-                    steps += 1
-                    self._lab_fx_scroll_accum += 0.45
-                if steps:
-                    self._lab_fx_scroll = max(0, self._lab_fx_scroll + steps)
-                    self._render_studio(ctx)
-                return
-
-            if rid == "lab_palette":
-                self._lab_pal_scroll_accum += dy
-                steps = 0
-                while self._lab_pal_scroll_accum >= 0.45:
-                    steps -= 1
-                    self._lab_pal_scroll_accum -= 0.45
-                while self._lab_pal_scroll_accum <= -0.45:
-                    steps += 1
-                    self._lab_pal_scroll_accum += 0.45
-                if steps != 0:
-                    self._lab_pal_scroll = max(0, self._lab_pal_scroll + steps)
-                    self._render_studio(ctx)
                 return
 
             if rid == "lab_hscroll":

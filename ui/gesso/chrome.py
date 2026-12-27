@@ -1091,7 +1091,7 @@ class GessoChromeMixin:
 
         sc.hit_region("outliner_scroll", ox, list_y, ow, list_h, capture_drag=False, capture_wheel=True)
 
-        sb_w = 6.0 if max_scroll > 0 else 0.0
+        sb_w = 11.0 if max_scroll > 0 else 0.0
         row_w = ow - 12.0 - sb_w
         focal_now = self._focal_node()
         can_add_to_track = (
@@ -1244,14 +1244,15 @@ class GessoChromeMixin:
             ry += row_h
         sc.pop_clip()
 
-        # Visible scrollbar thumb when Outliner overflows vertically (`BUG-023`)
+        # Draggable & clickable vertical scrollbar thumb when Outliner overflows (`BUG-023`, `BUG-099`)
         if max_scroll > 0:
-            track_x = ox + ow - 6.0
-            track_h = list_h - 4.0
-            sc.rounded_rect(track_x, list_y + 2.0, 4.0, track_h, corner_radius=2.0, fill=C.from_hex(0x0A101E))
-            thumb_h = max(22.0, track_h * (max_vis / max(1, len(flat_rows))))
-            thumb_y = list_y + 2.0 + (self._outliner_scroll / max(1, max_scroll)) * max(0.0, track_h - thumb_h)
-            sc.rounded_rect(track_x, thumb_y, 4.0, thumb_h, corner_radius=2.0, fill=C.from_hex(0x38BDF8))
+            self._draw_list_vscroll(
+                sc, sc, "outliner_vscroll",
+                track_x=ox + ow - 9.0, track_y=list_y + 2.0, track_w=5.5, track_h=list_h - 4.0,
+                hit_x=ox + ow - 14.0, hit_w=14.0,
+                scroll_idx=self._outliner_scroll, vis_count=max_vis, total_count=len(flat_rows),
+                max_scroll=max_scroll, track_fill=0x0A101E,
+            )
 
         # Compact Outliner footer: 1-click self-contained project bundle (`WRK-034` / `SPEC-042`)
         nb.button(
@@ -1613,4 +1614,194 @@ class GessoChromeMixin:
                 by += 34.0
 
         return ws
+
+    # --- Unified Clickable & Draggable List Vertical Scrollbars (`BUG-099`) ---
+
+    def _list_vscroll_attr(self, rid: str) -> tuple[str, str] | None:
+        """Map a vertical list scrollbar region id to `(scroll_attr, wheel_accum_attr)`."""
+        if rid == "outliner_vscroll":
+            return ("_outliner_scroll", "_outliner_scroll_accum")
+        if rid == "cb_vscroll":
+            return ("_cb_scroll", "_cb_scroll_accum")
+        if rid == "proj_vscroll":
+            attr = "_proj_imp_scroll" if getattr(self, "_proj_import_src_path", "") else "_proj_scroll"
+            return (attr, "_proj_scroll_accum")
+        if rid == "inst_vscroll":
+            return ("_inst_scroll_idx", "_inst_scroll_accum")
+        if rid == "lab_fx_vscroll":
+            return ("_lab_fx_scroll", "_lab_fx_scroll_accum")
+        if rid == "lab_pal_vscroll":
+            return ("_lab_pal_scroll", "_lab_pal_scroll_accum")
+        return None
+
+    def _draw_list_vscroll(
+        self,
+        draw_target: Any,
+        sc: Any,
+        rid: str,
+        *,
+        track_x: float,
+        track_y: float,
+        track_w: float,
+        track_h: float,
+        hit_x: float,
+        hit_w: float,
+        scroll_idx: int,
+        vis_count: int,
+        total_count: int,
+        max_scroll: int,
+        layer: int = 0,
+        track_fill: int = 0x1E293B,
+    ) -> None:
+        """Draw a sky-blue vertical list scrollbar thumb and register its draggable hit region."""
+        C = self.gesso.Color
+        th = max(24.0, float(track_h))
+        thumb_h = max(22.0, th * min(1.0, float(vis_count) / float(max(1, total_count))))
+        avail = max(0.0, th - thumb_h)
+        ms = max(1, int(max_scroll))
+        clamped = max(0, min(int(scroll_idx), ms))
+        thumb_y = float(track_y) + (clamped / float(ms)) * avail
+        is_drag = getattr(self, "_list_vscroll_drag", "") == rid
+        r_rad = max(2.0, float(track_w) * 0.5)
+        draw_target.rounded_rect(track_x, track_y, track_w, th, corner_radius=r_rad, fill=C.from_hex(track_fill))
+        draw_target.rounded_rect(
+            track_x, thumb_y, track_w, thumb_h, corner_radius=r_rad,
+            fill=C.from_hex(0x7DD3FC if is_drag else 0x38BDF8),
+        )
+        meta = getattr(self, "_list_vscroll_meta", None)
+        if not isinstance(meta, dict):
+            meta = {}
+            self._list_vscroll_meta = meta
+        meta[rid] = (float(track_y), th, float(thumb_h), int(max_scroll))
+        rects = getattr(self, "_list_vscroll_rects", None)
+        if not isinstance(rects, dict):
+            rects = {}
+            self._list_vscroll_rects = rects
+        rects[rid] = (float(hit_x), float(track_y), float(hit_w), th)
+        kw: dict[str, Any] = {"capture_drag": True, "capture_wheel": True, "cursor": "pointer"}
+        if layer:
+            kw["layer"] = int(layer)
+        sc.hit_region(rid, hit_x, track_y, hit_w, th, **kw)
+
+    def _set_list_vscroll_from_local_y(self, rid: str, ly: float, *, grab_off: float | None = None) -> bool:
+        spec = self._list_vscroll_attr(rid)
+        meta_map = getattr(self, "_list_vscroll_meta", None)
+        if spec is None or not isinstance(meta_map, dict) or rid not in meta_map:
+            return False
+        scroll_attr, _acc_attr = spec
+        _ty, track_h, thumb_h, max_scroll = meta_map[rid]
+        if max_scroll <= 0:
+            setattr(self, scroll_attr, 0)
+            return True
+        avail = max(1.0, track_h - thumb_h)
+        off = float(thumb_h * 0.5) if grab_off is None else float(grab_off)
+        frac = max(0.0, min(1.0, (float(ly) - off) / avail))
+        setattr(self, scroll_attr, max(0, min(int(max_scroll), int(round(frac * max_scroll)))))
+        return True
+
+    def _handle_list_vscroll_pointer(self, phase: str, rid: str, ev: dict[str, Any], ctx: Any = None) -> bool:
+        if phase == "up":
+            was = bool(getattr(self, "_list_vscroll_drag", ""))
+            self._list_vscroll_drag = ""
+            return was
+        if phase == "down":
+            if self._list_vscroll_attr(rid) is None:
+                return False
+            if str(ev.get("button", "left")) != "left":
+                return True
+            self._context_menu = None
+            meta_map = getattr(self, "_list_vscroll_meta", None)
+            if not isinstance(meta_map, dict) or rid not in meta_map:
+                return True
+            ty, track_h, thumb_h, max_scroll = meta_map[rid]
+            loc = ev.get("local")
+            scr = ev.get("screen")
+            if isinstance(loc, list) and len(loc) >= 2:
+                ly = float(loc[1])
+            elif isinstance(scr, list) and len(scr) >= 2:
+                ly = float(scr[1]) - ty
+            else:
+                return True
+            spec = self._list_vscroll_attr(rid)
+            assert spec is not None
+            cur_idx = int(getattr(self, spec[0], 0))
+            avail = max(1.0, track_h - thumb_h)
+            cur_thumb_y = (max(0, min(cur_idx, max(1, max_scroll))) / float(max(1, max_scroll))) * avail
+            self._list_vscroll_drag = rid
+            if cur_thumb_y <= ly <= cur_thumb_y + thumb_h:
+                # Grabbed the thumb itself: preserve exact grab offset (zero jump)
+                self._list_vscroll_grab_off = ly - cur_thumb_y
+            else:
+                # Clicked on empty track: jump thumb center straight to cursor
+                self._list_vscroll_grab_off = thumb_h * 0.5
+                self._set_list_vscroll_from_local_y(rid, ly, grab_off=self._list_vscroll_grab_off)
+            if rid in ("lab_fx_vscroll", "lab_pal_vscroll") and ctx is not None:
+                self._render_studio(ctx)
+            return True
+        if phase == "move":
+            active_rid = str(getattr(self, "_list_vscroll_drag", "") or "")
+            if not active_rid or not ev.get("dragging"):
+                return False
+            meta_map = getattr(self, "_list_vscroll_meta", None)
+            if not isinstance(meta_map, dict) or active_rid not in meta_map:
+                return True
+            ty = float(meta_map[active_rid][0])
+            loc = ev.get("local")
+            scr = ev.get("screen")
+            if isinstance(loc, list) and len(loc) >= 2:
+                ly = float(loc[1])
+            elif isinstance(scr, list) and len(scr) >= 2:
+                ly = float(scr[1]) - ty
+            else:
+                return True
+            grab_off = float(getattr(self, "_list_vscroll_grab_off", 0.0))
+            self._set_list_vscroll_from_local_y(active_rid, ly, grab_off=grab_off)
+            if active_rid in ("lab_fx_vscroll", "lab_pal_vscroll") and ctx is not None:
+                self._render_studio(ctx)
+            return True
+        return False
+
+    def _handle_list_vscroll_wheel(self, rid: str, dy: float, ctx: Any = None) -> bool:
+        wheel_map = {
+            "outliner_scroll": "outliner_vscroll",
+            "outliner_vscroll": "outliner_vscroll",
+            "cb_list_scroll": "cb_vscroll",
+            "cb_vscroll": "cb_vscroll",
+            "projects_list_scroll": "proj_vscroll",
+            "proj_vscroll": "proj_vscroll",
+            "inst_recipe_list": "inst_vscroll",
+            "inst_vscroll": "inst_vscroll",
+            "lab_fx_rack": "lab_fx_vscroll",
+            "lab_fx_vscroll": "lab_fx_vscroll",
+            "lab_palette": "lab_pal_vscroll",
+            "lab_pal_vscroll": "lab_pal_vscroll",
+        }
+        vrid = wheel_map.get(rid)
+        if not vrid:
+            return False
+        if vrid == "inst_vscroll" and not getattr(self, "show_inst_modal", False):
+            return False
+        spec = self._list_vscroll_attr(vrid)
+        if spec is None:
+            return False
+        scroll_attr, acc_attr = spec
+        acc = float(getattr(self, acc_attr, 0.0)) + float(dy)
+        steps = 0
+        while acc >= 0.45:
+            steps -= 1
+            acc -= 0.45
+        while acc <= -0.45:
+            steps += 1
+            acc += 0.45
+        setattr(self, acc_attr, acc)
+        if steps != 0:
+            cur = int(getattr(self, scroll_attr, 0))
+            nxt = max(0, cur + steps)
+            meta_map = getattr(self, "_list_vscroll_meta", None)
+            if isinstance(meta_map, dict) and vrid in meta_map:
+                nxt = min(int(meta_map[vrid][3]), nxt)
+            setattr(self, scroll_attr, nxt)
+            if vrid in ("lab_fx_vscroll", "lab_pal_vscroll") and ctx is not None:
+                self._render_studio(ctx)
+        return True
 

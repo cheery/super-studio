@@ -334,7 +334,7 @@ class GessoProjectsModalMixin:
                 row_fill = 0x132642 if is_cur else 0x0F172A
                 row_bdr = 0x38BDF8 if is_cur else 0x1E293B
                 ov.rounded_rect(
-                    mx + 18.0, ry, mw - 36.0, row_h - 4.0, corner_radius=5.0,
+                    mx + 18.0, ry, mw - (42.0 if max_scroll > 0 else 36.0), row_h - 4.0, corner_radius=5.0,
                     fill=C.from_hex(row_fill), border_width=1.0, border_color=C.from_hex(row_bdr),
                 )
                 name_s = str(it.get("display_name") or it.get("dir_name") or "")
@@ -383,6 +383,15 @@ class GessoProjectsModalMixin:
                         layer=10,
                     )
                 ry += row_h
+
+        if max_scroll > 0:
+            self._draw_list_vscroll(
+                ov, sc, "proj_vscroll",
+                track_x=mx + mw - 21.5, track_y=list_y + 4.0, track_w=5.5, track_h=list_h - 8.0,
+                hit_x=mx + mw - 25.0, hit_w=11.0,
+                scroll_idx=self._proj_scroll, vis_count=vis_rows, total_count=len(items),
+                max_scroll=max_scroll, layer=10, track_fill=0x1E293B,
+            )
 
         # New Project Creator Footer
         new_y = list_y + list_h + 12.0
@@ -609,7 +618,7 @@ class GessoProjectsModalMixin:
                 row_fill = 0x12263A if is_playing_row else (0x0D1E21 if pulled_n > 0 else 0x0F172A)
                 row_bdr = 0x38BDF8 if is_playing_row else (0x0F766E if pulled_n > 0 else 0x1E293B)
                 ov.rounded_rect(
-                    mx + 18.0, ry, mw - 36.0, row_h - 4.0, corner_radius=5.0,
+                    mx + 18.0, ry, mw - (42.0 if max_sc > 0 else 36.0), row_h - 4.0, corner_radius=5.0,
                     fill=C.from_hex(row_fill),
                     border_width=1.2 if (is_playing_row or pulled_n > 0) else 0.9,
                     border_color=C.from_hex(row_bdr),
@@ -653,6 +662,15 @@ class GessoProjectsModalMixin:
                     layer=10,
                 )
                 ry += row_h
+
+        if max_sc > 0:
+            self._draw_list_vscroll(
+                ov, sc, "proj_vscroll",
+                track_x=mx + mw - 21.5, track_y=list_y + 4.0, track_w=5.5, track_h=list_h - 8.0,
+                hit_x=mx + mw - 25.0, hit_w=11.0,
+                scroll_idx=self._proj_imp_scroll, vis_count=vis_rows, total_count=len(items),
+                max_scroll=max_sc, layer=10, track_fill=0x1E293B,
+            )
 
         # Footer status line
         status_y = my + mh - 24.0

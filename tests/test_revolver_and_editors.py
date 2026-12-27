@@ -352,3 +352,120 @@ def test_piano_roll_full_0_127_range_and_syllable_labels(tmp_path: Path) -> None
             for _ in range(180):
                 ui.wheel(px + 200.0, py + 120.0, dy=-1.0)
             assert studio.pr_top_pitch - VISIBLE_PITCH_ROWS + 1 == 0
+
+
+def test_bug099_draggable_list_scrollbars_outliner_modals_and_lab(tmp_path: Path) -> None:
+    """BUG-099: Every vertical list scrollbar (DAG Outliner, Cartridge Browser, Asset Crate/Projects, Lab Palette & FX) supports click + drag + wheel."""
+    # Prepare a rich source project for testing Asset Crate scrollbar too
+    src_dir = tmp_path / "src_crate"
+    with GessoStudioApp(src_dir, enable_audio=False) as src_app:
+        for i in range(16):
+            assert src_app.run_command(f'phrase.create name="Seed Motif {i + 1:02d}" bars=4').ok
+
+    with GessoStudioApp(tmp_path / "proj_bug099", enable_audio=False) as studio:
+        for i in range(18):
+            assert studio.run_command(f'phrase.create name="Extra Phrase {i + 1:02d}" bars=4').ok
+        assert studio.run_command("focus phrase_piano open_editor=true").ok
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # 1. DAG Outliner (`outliner_vscroll`): drag blue thumb down -> bottom, drag up -> mid, click top -> 0, wheel over thumb
+            assert studio._outliner_scroll == 0
+            hx, hy, hw, hh = studio._list_vscroll_rects["outliner_vscroll"]
+            max_out = studio._list_vscroll_meta["outliner_vscroll"][3]
+            assert max_out > 4
+            cx = hx + hw * 0.5
+            ui.drag((cx, hy + 10.0), (cx, hy + hh - 6.0), steps=6)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._outliner_scroll == max_out
+            Path("/tmp/bug099_outliner_vscroll.png").write_bytes(ui.render_png())
+
+            ui.drag((cx, hy + hh - 10.0), (cx, hy + hh * 0.5), steps=5)
+            ui.apply(studio.notebook.build_update_messages())
+            assert 0 < studio._outliner_scroll < max_out
+
+            ui.click(cx, hy + 4.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._outliner_scroll == 0
+
+            ui.wheel(cx, hy + hh * 0.5, dy=-1.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._outliner_scroll > 0
+
+            # 2. Cartridge Browser (`cb_vscroll`, layer=10): drag down -> bottom, click top -> 0
+            studio.open_cartridge_browser()
+            ui.apply(studio.notebook.build_update_messages())
+            assert "cb_vscroll" in studio._list_vscroll_rects
+            bx, by, bw, bh = studio._list_vscroll_rects["cb_vscroll"]
+            max_cb = studio._list_vscroll_meta["cb_vscroll"][3]
+            assert max_cb > 0
+            ui.drag((bx + bw * 0.5, by + 10.0), (bx + bw * 0.5, by + bh - 6.0), steps=6)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._cb_scroll == max_cb
+            Path("/tmp/bug099_cb_vscroll.png").write_bytes(ui.render_png())
+            ui.click(bx + bw * 0.5, by + 4.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._cb_scroll == 0
+            studio.show_cartridge_browser = False
+            ui.apply(studio.notebook.build_update_messages())
+
+            # 3. Cross-Project Asset Crate (`proj_vscroll`, layer=10): drag down -> bottom, click top -> 0
+            studio.show_projects_modal = True
+            studio._open_project_import_crate(str(src_dir))
+            ui.apply(studio.notebook.build_update_messages())
+            assert "proj_vscroll" in studio._list_vscroll_rects
+            px, py, pw, ph = studio._list_vscroll_rects["proj_vscroll"]
+            max_pr = studio._list_vscroll_meta["proj_vscroll"][3]
+            assert max_pr > 0
+            ui.drag((px + pw * 0.5, py + 10.0), (px + pw * 0.5, py + ph - 6.0), steps=6)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._proj_imp_scroll == max_pr
+            Path("/tmp/bug099_proj_vscroll.png").write_bytes(ui.render_png())
+            ui.click(px + pw * 0.5, py + 4.0)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._proj_imp_scroll == 0
+            studio.show_projects_modal = False
+            studio._proj_import_src_path = ""
+            ui.apply(studio.notebook.build_update_messages())
+
+            # 4. Phrase Lab Palette (`lab_pal_vscroll`) & FX Rack (`lab_fx_vscroll`)
+            r_bd = studio.run_command('phrase.arrange name="LabScrollTest" bars=4')
+            assert r_bd.ok
+            lab_id = str(r_bd.data["node"]["id"])
+            r_blk = studio.run_command(f"lab.add_block {lab_id} phrase=phrase_piano beat=0")
+            assert r_blk.ok
+            blk_id = str(r_blk.data["block_id"])
+            for cmd in (
+                f"lab.fx_add {lab_id} block_id={blk_id} kind=voicing shape=open octaves=0",
+                f"lab.fx_add {lab_id} block_id={blk_id} kind=arp pattern=up rate=0.5 octaves=2",
+                f"lab.fx_add {lab_id} block_id={blk_id} kind=harmonize degree=3 include_source=true",
+                f"lab.fx_add {lab_id} block_id={blk_id} kind=invert diatonic=true",
+                f"lab.fx_add {lab_id} block_id={blk_id} kind=retrograde",
+                f"lab.fx_add {lab_id} block_id={blk_id} kind=humanize timing=0.02 vel=10",
+                f"lab.fx_add {lab_id} block_id={blk_id} kind=repeat times=2",
+                f"lab.fx_add {lab_id} block_id={blk_id} kind=transpose semitones=2 diatonic=0",
+            ):
+                assert studio.run_command(cmd).ok
+            assert studio.run_command("view.lab").ok
+            studio._lab_board_id = lab_id
+            studio.selected_phrase_id = lab_id
+            studio._lab_selected_block_id = blk_id
+            studio._lab_right_tab = "fx"
+            studio._lab_fx_scroll = 0
+            studio._lab_pal_scroll = 0
+            ui.apply(studio.notebook.build_update_messages())
+            assert "lab_pal_vscroll" in studio._list_vscroll_rects
+            assert "lab_fx_vscroll" in studio._list_vscroll_rects
+
+            lpx, lpy, lpw, lph = studio._list_vscroll_rects["lab_pal_vscroll"]
+            max_lp = studio._list_vscroll_meta["lab_pal_vscroll"][3]
+            ui.drag((lpx + lpw * 0.5, lpy + 10.0), (lpx + lpw * 0.5, lpy + lph - 6.0), steps=6)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._lab_pal_scroll == max_lp
+
+            lfx, lfy, lfw, lfh = studio._list_vscroll_rects["lab_fx_vscroll"]
+            max_lf = studio._list_vscroll_meta["lab_fx_vscroll"][3]
+            ui.drag((lfx + lfw * 0.5, lfy + 10.0), (lfx + lfw * 0.5, lfy + lfh - 6.0), steps=6)
+            ui.apply(studio.notebook.build_update_messages())
+            assert studio._lab_fx_scroll == max_lf
+            Path("/tmp/bug099_lab_vscrolls.png").write_bytes(ui.render_png())
+

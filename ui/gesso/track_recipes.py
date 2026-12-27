@@ -373,11 +373,11 @@ class GessoTrackRecipesMixin:
             )
 
             ry = list_y + 4.0
+            row_w = mw - (52.0 if max_scroll > 0 else 42.0)
             for idx in range(self._inst_scroll_idx, min(len(recipes), self._inst_scroll_idx + vis_rows)):
                 rec = recipes[idx]
                 is_custom = rec.category == "custom"
                 tag_hex = 0xF59E0B if is_custom else (0x38BDF8 if rec.category == "calm" else (0x22C55E if rec.category == "band" else 0xF97316))
-                row_w = mw - 42.0
                 ov.rounded_rect(
                     mx + 21.0, ry, row_w, _INST_MODAL_ROW_H - 4.0, corner_radius=5,
                     fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x1E293B),
@@ -418,6 +418,15 @@ class GessoTrackRecipesMixin:
                         capture_drag=False, cursor="pointer", layer=10,
                     )
                 ry += _INST_MODAL_ROW_H
+
+            if max_scroll > 0:
+                self._draw_list_vscroll(
+                    ov, sc, "inst_vscroll",
+                    track_x=mx + mw - 24.5, track_y=list_y + 4.0, track_w=5.5, track_h=list_h - 8.0,
+                    hit_x=mx + mw - 28.0, hit_w=12.0,
+                    scroll_idx=self._inst_scroll_idx, vis_count=vis_rows, total_count=len(recipes),
+                    max_scroll=max_scroll, layer=10, track_fill=0x1E293B,
+                )
 
             # Footer: Save currently selected lane as reusable custom recipe
             sel_lane = None

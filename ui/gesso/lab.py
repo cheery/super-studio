@@ -1113,11 +1113,13 @@ class GessoLabMixin(GessoHarmonyLabMixin):
         self._lab_pal_scroll = max(0, min(self._lab_pal_scroll, max_sc_p))
         sc.hit_region("lab_palette", cx, list_y, pal_w, list_h, capture_drag=False, capture_wheel=True)
 
+        pal_sb_pad = 10.0 if max_sc_p > 0 else 0.0
         for ri, pnode in enumerate(pal_phrases[self._lab_pal_scroll : self._lab_pal_scroll + max_rows_p]):
             ry = list_y + ri * row_h_p
             is_der_p = pnode.is_derived
+            row_w_p = pal_w - 12.0 - pal_sb_pad
             sc.rounded_rect(
-                cx + 6.0, ry + 1.0, pal_w - 12.0, row_h_p - 3.0, corner_radius=5.0,
+                cx + 6.0, ry + 1.0, row_w_p, row_h_p - 3.0, corner_radius=5.0,
                 fill=C.from_hex(0x131B2E if is_der_p else 0x111827),
                 border_width=0.9, border_color=C.from_hex(0x1E293B),
             )
@@ -1126,7 +1128,7 @@ class GessoLabMixin(GessoHarmonyLabMixin):
             lbl_p = ("ƒ " if is_der_p else "") + _display_name(pnode)
             sc.text(
                 cx + 11.0, ry + 4.0,
-                self._trunc(lbl_p, pal_w - 64.0, 9.2, bold=False),
+                self._trunc(lbl_p, max(24.0, row_w_p - 52.0), 9.2, bold=False),
                 font_size=9.2, color=C.from_hex(0xE2E8F0),
             )
             sc.text(
@@ -1134,18 +1136,27 @@ class GessoLabMixin(GessoHarmonyLabMixin):
                 f"{p_bars:g}b · {p_nc}n",
                 font_size=8.0, mono=True, color=C.from_hex(0x64748B),
             )
-            sc.hit_region(f"lab_pal_row:{pnode.id}", cx + 6.0, ry + 1.0, pal_w - 56.0, row_h_p - 3.0, capture_drag=False, cursor="pointer")
+            sc.hit_region(f"lab_pal_row:{pnode.id}", cx + 6.0, ry + 1.0, max(24.0, row_w_p - 44.0), row_h_p - 3.0, capture_drag=False, cursor="pointer")
 
-            pl_r = (cx + pal_w - 47.0, ry + 4.0, 18.0, 20.0)
+            pl_r = (cx + pal_w - 47.0 - pal_sb_pad, ry + 4.0, 18.0, 20.0)
             is_pl_p = self.is_playing and self.play_mode == "melody" and self.selected_phrase_id == pnode.id
             sc.rounded_rect(*pl_r, corner_radius=4.0, fill=C.from_hex(0xEF4444 if is_pl_p else 0x1E293B))
             sc.text(pl_r[0] + 5.0, pl_r[1] + 4.0, "■" if is_pl_p else "▶", font_size=8.5, color=C.from_hex(0xE2E8F0))
             sc.hit_region(f"lab_pal_play:{pnode.id}", *pl_r, capture_drag=False, cursor="pointer")
 
-            add_r = (cx + pal_w - 26.0, ry + 4.0, 18.0, 20.0)
+            add_r = (cx + pal_w - 26.0 - pal_sb_pad, ry + 4.0, 18.0, 20.0)
             sc.rounded_rect(*add_r, corner_radius=4.0, fill=C.from_hex(0x16A34A))
             sc.text(add_r[0] + 4.5, add_r[1] + 2.5, "+", font_size=11.5, bold=True, color=C.from_hex(0xF8FAFC))
             sc.hit_region(f"lab_pal_add:{pnode.id}", *add_r, capture_drag=False, cursor="pointer")
+
+        if max_sc_p > 0:
+            self._draw_list_vscroll(
+                sc, sc, "lab_pal_vscroll",
+                track_x=cx + pal_w - 9.0, track_y=list_y + 2.0, track_w=5.0, track_h=list_h - 4.0,
+                hit_x=cx + pal_w - 13.0, hit_w=13.0,
+                scroll_idx=self._lab_pal_scroll, vis_count=max_rows_p, total_count=len(pal_phrases),
+                max_scroll=max_sc_p, track_fill=0x0A101E,
+            )
 
         if not pal_phrases:
             sc.text(cx + 12.0, list_y + 12.0, "No matching phrases.", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
@@ -1399,7 +1410,7 @@ class GessoLabMixin(GessoHarmonyLabMixin):
             "transpose": ("± Transpose", 0x38BDF8),
         }
 
-        card_w = iw - (8.0 if needs_scroll else 0.0)
+        card_w = iw - (11.0 if needs_scroll else 0.0)
         cur_y = rack_y
         hw_f = (card_w - 14.0) / 2.0
         shown_n = 0
@@ -1620,14 +1631,14 @@ class GessoLabMixin(GessoHarmonyLabMixin):
             cur_y += card_h + 6.0
 
         if needs_scroll:
-            # Visual right-edge scroll track + thumb
-            tr_x = ix + card_w + 3.0
-            tr_h = max(24.0, avail_h)
-            sc.rounded_rect(tr_x, rack_y, 4.0, tr_h, corner_radius=2.0, fill=C.from_hex(0x1E293B))
-            th_h = max(18.0, tr_h * min(1.0, shown_n / max(1, len(fx_list))))
-            frac_s = self._lab_fx_scroll / max(1, max_fx_sc)
-            th_y = rack_y + frac_s * max(0.0, tr_h - th_h)
-            sc.rounded_rect(tr_x, th_y, 4.0, th_h, corner_radius=2.0, fill=C.from_hex(0x38BDF8))
+            # Draggable right-edge scroll track + thumb (`BUG-099`)
+            self._draw_list_vscroll(
+                sc, sc, "lab_fx_vscroll",
+                track_x=ix + card_w + 4.0, track_y=rack_y, track_w=5.5, track_h=max(24.0, avail_h),
+                hit_x=ix + card_w + 1.0, hit_w=11.0,
+                scroll_idx=self._lab_fx_scroll, vis_count=max(1, shown_n), total_count=len(fx_list),
+                max_scroll=max_fx_sc, track_fill=0x1E293B,
+            )
 
             # Explicit compact bottom scroll strip (`↑` | `1–4 / 6` | `↓`)
             sb_y = body_y + body_h - 26.0
