@@ -669,25 +669,55 @@ def analyze_finnish_prosody(
 
 
 # ---------------------------------------------------------------------------
-# 4. Automatic Key Detector (Duration-Weighted Krumhansl-Schmuckler)
+# 4. Automatic Key & Mode Detector (7-Mode Tonal + Structural Gravity, SPEC-087)
 # ---------------------------------------------------------------------------
 
-# Krumhansl-Kessler (1990) tonal hierarchy profiles
+# Krumhansl-Kessler (1990) tonal hierarchy profiles + mode-adapted profiles
 _MAJOR_PROFILE: tuple[float, ...] = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88)
 _MINOR_PROFILE: tuple[float, ...] = (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17)
+_DORIAN_PROFILE: tuple[float, ...] = (6.33, 2.55, 3.52, 5.38, 2.55, 3.53, 2.50, 4.85, 2.55, 4.05, 3.45, 2.55)
+_PHRYGIAN_PROFILE: tuple[float, ...] = (6.33, 4.15, 2.50, 5.38, 2.55, 3.53, 2.50, 4.85, 3.85, 2.55, 3.45, 2.55)
+_LYDIAN_PROFILE: tuple[float, ...] = (6.35, 2.23, 3.48, 2.33, 4.38, 2.45, 4.10, 5.19, 2.39, 3.66, 2.29, 2.95)
+_MIXOLYDIAN_PROFILE: tuple[float, ...] = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.45, 5.19, 2.39, 3.66, 3.85, 2.35)
+_LOCRIAN_PROFILE: tuple[float, ...] = (6.33, 4.10, 2.45, 5.20, 2.45, 3.65, 4.55, 2.45, 3.75, 2.45, 3.45, 2.45)
 
 _MAJOR_SCALE_PCS = frozenset({0, 2, 4, 5, 7, 9, 11})
 _MINOR_SCALE_PCS = frozenset({0, 2, 3, 5, 7, 8, 10})
+_DORIAN_SCALE_PCS = frozenset({0, 2, 3, 5, 7, 9, 10})
+_PHRYGIAN_SCALE_PCS = frozenset({0, 1, 3, 5, 7, 8, 10})
+_LYDIAN_SCALE_PCS = frozenset({0, 2, 4, 6, 7, 9, 11})
+_MIXOLYDIAN_SCALE_PCS = frozenset({0, 2, 4, 5, 7, 9, 10})
+_LOCRIAN_SCALE_PCS = frozenset({0, 1, 3, 5, 6, 8, 10})
 
 _MAJOR_NAMES: tuple[str, ...] = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 _MINOR_NAMES: tuple[str, ...] = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B")
 
+# (profile, scale_pcs, fifth_interval, prior, root_names)
+_MODE_SPECS: dict[str, tuple[tuple[float, ...], frozenset[int], int, float, tuple[str, ...]]] = {
+    "major": (_MAJOR_PROFILE, _MAJOR_SCALE_PCS, 7, 0.05, _MAJOR_NAMES),
+    "minor": (_MINOR_PROFILE, _MINOR_SCALE_PCS, 7, 0.05, _MINOR_NAMES),
+    "dorian": (_DORIAN_PROFILE, _DORIAN_SCALE_PCS, 7, 0.00, _MAJOR_NAMES),
+    "phrygian": (_PHRYGIAN_PROFILE, _PHRYGIAN_SCALE_PCS, 7, 0.00, _MAJOR_NAMES),
+    "lydian": (_LYDIAN_PROFILE, _LYDIAN_SCALE_PCS, 7, 0.00, _MAJOR_NAMES),
+    "mixolydian": (_MIXOLYDIAN_PROFILE, _MIXOLYDIAN_SCALE_PCS, 7, 0.00, _MAJOR_NAMES),
+    "locrian": (_LOCRIAN_PROFILE, _LOCRIAN_SCALE_PCS, 6, -0.06, _MAJOR_NAMES),
+}
+
+# Relative (major_offset, minor_offset) from modal tonic sharing the exact same 7-note diatonic collection
+_MODAL_RELATIVE_OFFSETS: dict[str, tuple[int, int]] = {
+    "dorian": (-2, 7),
+    "phrygian": (-4, 5),
+    "lydian": (-5, 4),
+    "mixolydian": (-7, 2),
+    "locrian": (1, 10),
+}
+
 
 @dataclass(frozen=True)
 class KeyEstimate:
-    key: str  # e.g. "C# major", "A minor"
-    root: str  # e.g. "C#"
-    mode: str  # "major" | "minor"
+    key: str  # e.g. "C# major", "A minor", "E phrygian", "D dorian"
+    root: str  # e.g. "C#", "E"
+    mode: str  # "major" | "minor" | "dorian" | "phrygian" | "lydian" | "mixolydian" | "locrian"
     tonic_pc: int  # 0..11
     correlation: float
     confidence: float  # margin over second-best candidate
@@ -695,11 +725,16 @@ class KeyEstimate:
     runners_up: tuple[tuple[str, float], ...]
 
 
-def _extract_pitch_duration(item: Any) -> tuple[int, float]:
+def _extract_pitch_duration_onset(item: Any, fallback_onset: float) -> tuple[int, float, float, bool]:
+    has_onset = False
+    onset = fallback_onset
     if isinstance(item, int) and not isinstance(item, bool):
         pitch, dur = item, 1.0
     elif isinstance(item, (tuple, list)) and len(item) >= 2:
         pitch, dur = int(item[0]), float(item[1])
+        if len(item) >= 3:
+            onset = float(item[2])
+            has_onset = True
     elif isinstance(item, Mapping):
         if "pitch" not in item:
             raise ValueError(f"Note mapping missing `pitch`: {item!r}")
@@ -710,10 +745,19 @@ def _extract_pitch_duration(item: Any) -> tuple[int, float]:
             else item.get("duration_ticks", item.get("duration_sec", item.get("duration", 1.0)))
         )
         dur = float(raw_dur)
+        if "start_beat" in item:
+            onset = float(item["start_beat"])
+            has_onset = True
+        elif "beat" in item:
+            onset = float(item["beat"])
+            has_onset = True
     elif hasattr(item, "pitch"):
         pitch = int(getattr(item, "pitch"))
         raw_dur = getattr(item, "dur_beats", getattr(item, "duration_sec", getattr(item, "duration_ticks", 1.0)))
         dur = float(raw_dur)
+        if hasattr(item, "start_beat"):
+            onset = float(getattr(item, "start_beat"))
+            has_onset = True
     else:
         raise ValueError(f"Unsupported note representation: {item!r}")
 
@@ -721,7 +765,10 @@ def _extract_pitch_duration(item: Any) -> tuple[int, float]:
         raise ValueError(f"MIDI pitch must be in [0, 127], got {pitch}")
     if not math.isfinite(dur) or dur <= 0:
         raise ValueError(f"Note duration must be finite and > 0, got {dur}")
-    return pitch, dur
+    if not math.isfinite(onset):
+        onset = fallback_onset
+        has_onset = False
+    return pitch, dur, onset, has_onset
 
 
 def _pearson(xs: Sequence[float], ys: Sequence[float]) -> float:
@@ -736,38 +783,118 @@ def _pearson(xs: Sequence[float], ys: Sequence[float]) -> float:
     return num / (dx * dy)
 
 
-def detect_key(notes: Sequence[Any]) -> KeyEstimate:
-    """Detect the most likely musical key (`"<Root> major|minor"`) from MIDI notes.
+def _modal_characteristic_gate(mode: str, rn: Sequence[float]) -> bool:
+    """Require clear presence of a mode's signature color tone over the contrasting major/minor degree."""
+    if mode == "dorian":
+        return rn[9] >= 0.04 and rn[9] > rn[8] * 1.5 and rn[3] >= 0.03 and rn[3] >= rn[4]
+    if mode == "phrygian":
+        return rn[1] >= 0.04 and rn[1] > rn[2] * 1.5 and rn[3] >= 0.03 and rn[3] >= rn[4] * 0.6
+    if mode == "lydian":
+        return rn[6] >= 0.04 and rn[6] > rn[5] * 1.5 and rn[4] >= 0.03 and rn[4] >= rn[3]
+    if mode == "mixolydian":
+        return rn[10] >= 0.04 and rn[10] > rn[11] * 1.5 and rn[4] >= 0.03 and rn[4] >= rn[3]
+    if mode == "locrian":
+        return rn[1] >= 0.04 and rn[6] >= 0.04 and rn[6] > rn[7] * 1.8 and rn[3] >= 0.03 and rn[3] >= rn[4]
+    return True
 
-    Uses duration-weighted 12-bin pitch-class histogram correlated against all 24
-    Krumhansl-Kessler major/minor tonal profiles, with a small diatonic coverage tie-breaker
-    so strictly diatonic melodies strongly prefer keys containing 100% of their notes.
+
+def detect_key(notes: Sequence[Any], *, include_modes: bool = True) -> KeyEstimate:
+    """Detect the most likely musical key and mode (`"<Root> <mode>"`) from MIDI notes (`SPEC-087`).
+
+    Combines duration-weighted pitch-class correlation across all 7 diatonic modes
+    (`major`, `minor`, `dorian`, `phrygian`, `lydian`, `mixolydian`, `locrian`) with
+    metric/bass/cadential tonic gravity and strict characteristic-tone evidence gates
+    so standard major/minor/pentatonic melodies never falsely flip to exotic modes.
     """
     if not notes:
         raise ValueError("Cannot detect key from an empty note sequence")
 
     hist = [0.0] * 12
     total_dur = 0.0
-    for item in notes:
-        pitch, dur = _extract_pitch_duration(item)
+    by_onset: dict[float, list[tuple[int, float]]] = {}
+    has_beats = False
+    for idx, item in enumerate(notes):
+        pitch, dur, onset, item_has_onset = _extract_pitch_duration_onset(item, float(idx))
+        has_beats = has_beats or item_has_onset
         hist[pitch % 12] += dur
         total_dur += dur
+        by_onset.setdefault(round(onset, 3), []).append((pitch, dur))
 
+    onsets = sorted(by_onset.keys())
+    is_poly = any(len(grp) >= 2 for grp in by_onset.values())
+    anchor = [0.0] * 12
+    bass_dur = [0.0] * 12
+    for k in onsets:
+        lo_p, lo_d = min(by_onset[k], key=lambda x: x[0])
+        w_dur = min(lo_d, 4.0)
+        bass_dur[lo_p % 12] += w_dur
+        if has_beats:
+            mod4 = k % 4.0
+            mod2 = k % 2.0
+            if min(mod4, 4.0 - mod4) < 0.08:
+                anchor[lo_p % 12] += 1.2 * w_dur
+            elif min(mod2, 2.0 - mod2) < 0.08:
+                anchor[lo_p % 12] += 0.45 * w_dur
+            else:
+                anchor[lo_p % 12] += 0.15 * w_dur
+        else:
+            anchor[lo_p % 12] += 0.35 * w_dur
+
+    first_pc = min(by_onset[onsets[0]], key=lambda x: x[0])[0] % 12
+    last_pc = min(by_onset[onsets[-1]], key=lambda x: x[0])[0] % 12
+    prev_pc = min(by_onset[onsets[-2]], key=lambda x: x[0])[0] % 12 if len(onsets) >= 2 else None
+    anchor[first_pc] += 2.2 if is_poly else 1.2
+    anchor[last_pc] += 1.0
+    if first_pc == last_pc and len(onsets) >= 2:
+        anchor[first_pc] += 1.4
+
+    a_sum = sum(anchor) or 1.0
+    anchor = [x / a_sum for x in anchor]
+    b_sum = sum(bass_dur) or 1.0
+    bass_norm = [x / b_sum for x in bass_dur]
+    h_norm = [x / total_dur for x in hist]
+
+    active_modes = tuple(_MODE_SPECS.keys()) if include_modes else ("major", "minor")
     candidates: list[tuple[float, float, float, int, str, str]] = []
     for tonic in range(12):
         rotated = [hist[(tonic + i) % 12] for i in range(12)]
+        rn = [h_norm[(tonic + i) % 12] for i in range(12)]
+        for mode in active_modes:
+            prof, scale_pcs, fifth_iv, prior, root_names = _MODE_SPECS[mode]
+            if mode in _MODAL_RELATIVE_OFFSETS:
+                strong_tonic = (rn[0] >= 0.15) or (is_poly and rn[0] >= 0.10 and bass_norm[tonic] >= 0.20)
+                if not strong_tonic or rn[fifth_iv] < 0.03:
+                    continue
+                if not _modal_characteristic_gate(mode, rn):
+                    continue
+                rel_maj = (tonic + _MODAL_RELATIVE_OFFSETS[mode][0]) % 12
+                rel_min = (tonic + _MODAL_RELATIVE_OFFSETS[mode][1]) % 12
+                rel_anchor = max(anchor[rel_maj], anchor[rel_min])
+                is_framed = (tonic == first_pc) or (tonic == last_pc)
+                if not (is_framed and anchor[tonic] >= rel_anchor * 0.90) and anchor[tonic] < max(0.24, rel_anchor * 1.25):
+                    continue
 
-        # Major
-        corr_maj = _pearson(rotated, _MAJOR_PROFILE)
-        in_maj = sum(rotated[i] for i in _MAJOR_SCALE_PCS) / total_dur
-        score_maj = corr_maj + 0.15 * in_maj
-        candidates.append((score_maj, corr_maj, in_maj, tonic, _MAJOR_NAMES[tonic], "major"))
+            corr = _pearson(rotated, prof)
+            in_sc = sum(rotated[i] for i in scale_pcs) / total_dur
+            anc = anchor[tonic] + 0.12 * anchor[(tonic + fifth_iv) % 12]
+            cad = 0.0
+            if tonic == first_pc and tonic == last_pc and len(onsets) >= 2:
+                cad += 0.06
+            elif tonic == first_pc and len(onsets) >= 2:
+                cad += 0.10 if is_poly else 0.05
+            elif tonic == last_pc and len(onsets) >= 2 and in_sc >= 0.99:
+                cad += 0.02
+            if tonic == last_pc and prev_pc is not None:
+                iv_prev = (prev_pc - tonic) % 12
+                if mode == "phrygian" and iv_prev == 1:
+                    cad += 0.05
+                elif mode in ("major", "lydian") and iv_prev == 11:
+                    cad += 0.02
+                elif mode in ("minor", "dorian", "mixolydian") and iv_prev == 10:
+                    cad += 0.02
 
-        # Minor
-        corr_min = _pearson(rotated, _MINOR_PROFILE)
-        in_min = sum(rotated[i] for i in _MINOR_SCALE_PCS) / total_dur
-        score_min = corr_min + 0.15 * in_min
-        candidates.append((score_min, corr_min, in_min, tonic, _MINOR_NAMES[tonic], "minor"))
+            score = corr + 0.28 * in_sc + (0.14 * anc + cad) * (in_sc ** 4) + prior
+            candidates.append((score, corr, in_sc, tonic, root_names[tonic], mode))
 
     candidates.sort(key=lambda row: row[0], reverse=True)
     best_score, best_corr, best_in, best_pc, best_root, best_mode = candidates[0]

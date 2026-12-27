@@ -183,3 +183,63 @@ def test_neg02_empty_or_tag_only_lyrics() -> None:
     assert rep.status == "empty"
     assert rep.syllable_count == 0
     assert rep.warnings
+
+
+# ---------------------------------------------------------------------------
+# WRK-095 / SPEC-087: 7-Mode Modal Key Detection & Anti-Hallucination Guards
+# ---------------------------------------------------------------------------
+
+
+def test_wrk095_modal_key_detection_all_seven_modes_and_major_minor_safety(tmp_path) -> None:
+    """Detect all 7 modes accurately without falsely flipping major/minor/pentatonic music."""
+    from core.procedural import generate_chord_phrase
+    from ui.gesso_app import GessoStudioApp
+
+    def _mel(pitches: list[int]) -> list[dict[str, int]]:
+        return [{"pitch": p, "start_beat": i, "dur_beats": 1} for i, p in enumerate(pitches)]
+
+    # 1. All 5 non-major/minor modes (melodies + close & smooth voice-led chord progressions)
+    assert detect_key(_mel([64, 65, 67, 71, 69, 67, 65, 64])).key == "E phrygian"
+    assert detect_key(_mel([64, 67, 71, 69, 67, 65, 64, 65])).key == "E phrygian"
+    assert detect_key(_mel([71, 69, 67, 65, 64, 65, 67, 64])).key == "E phrygian"
+    assert detect_key(generate_chord_phrase("i | II | vii | i | VI | II | vii | i", key="E phrygian")["notes"]).key == "E phrygian"
+    assert detect_key(generate_chord_phrase("i | II | vii | i", key="E phrygian", voicing="smooth")["notes"]).key == "E phrygian"
+    assert detect_key(generate_chord_phrase("i | II | I | II | vii | i", key="E phrygian")["notes"]).key == "E phrygian"
+
+    assert detect_key(_mel([62, 65, 69, 71, 69, 67, 65, 62])).key == "D dorian"
+    assert detect_key(generate_chord_phrase("i | IV | i | IV | vii | IV | i | i", key="D dorian")["notes"]).key == "D dorian"
+    assert detect_key(generate_chord_phrase("i | IV | i | IV", key="D dorian", voicing="smooth")["notes"]).key == "D dorian"
+    assert detect_key(_mel([60, 63, 67, 69, 67, 65, 63, 60])).key == "C dorian"
+
+    assert detect_key(_mel([65, 69, 71, 72, 71, 69, 67, 65])).key == "F lydian"
+    assert detect_key(generate_chord_phrase("I | II | I | II | vii | II | I | I", key="F lydian")["notes"]).key == "F lydian"
+    assert detect_key(_mel([60, 64, 66, 67, 66, 64, 62, 60])).key == "C lydian"
+
+    assert detect_key(_mel([67, 71, 74, 77, 76, 74, 77, 67])).key == "G mixolydian"
+    assert detect_key(generate_chord_phrase("I | VII | IV | I | I | VII | IV | I", key="G mixolydian")["notes"]).key == "G mixolydian"
+    assert detect_key(_mel([62, 66, 69, 72, 71, 69, 72, 62])).key == "D mixolydian"
+
+    assert detect_key(_mel([59, 60, 62, 65, 64, 62, 60, 59])).key == "B locrian"
+
+    # 2. Anti-hallucination traps: standard major, minor, and pentatonic stay major/minor!
+    assert detect_key(_mel([60, 64, 67, 65, 64, 62, 59, 60])).key == "C major"
+    assert detect_key(_mel([60, 64, 67, 65, 64, 62, 64, 67])).key == "C major"
+    assert detect_key(generate_chord_phrase("I | IV | V | I", key="C major")["notes"]).key == "C major"
+    assert detect_key(generate_chord_phrase("i | VI | III | VII", key="A minor")["notes"]).key == "A minor"
+    assert detect_key(_mel([64, 66, 67, 71, 69, 67, 66, 64])).key == "E minor"
+    assert detect_key(_mel([64, 67, 69, 71, 74, 71, 69, 64])).key == "E minor"
+
+    # 3. `include_modes=False` restricts cleanly to major/minor
+    assert detect_key(_mel([64, 65, 67, 71, 69, 67, 65, 64]), include_modes=False).mode in ("major", "minor")
+
+    # 4. End-to-end `key.detect` binds `#project.key` to `"E phrygian"` for Topbar & Harmony Studio
+    with GessoStudioApp(tmp_path / "proj_modal_key", enable_audio=False) as app:
+        phr = app.controller.graph.create_node(
+            "phrase",
+            {"name": "Phrygian Line", "length_bars": 2, "time_sig": "4/4", "notes": _mel([64, 65, 67, 71, 69, 67, 65, 64])},
+            name="Phrygian Line",
+        )
+        res = app.run_command(f"key.detect {phr.id} bind=true", toast=False)
+        assert res.ok
+        assert res.data["key"] == "E phrygian"
+        assert app._get_key() == "E phrygian"
