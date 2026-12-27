@@ -735,7 +735,43 @@ class GessoExtraEditorsMixin:
             f"ID: {real.id} · Engine: {eng} ({model}) · {dur_s:.2f}s @ {sr} Hz · {st_lbl}",
             font_size=11.5, mono=True, color=C.from_hex(st_col),
         )
-        by = py + 78.0
+        # Show source project & original BPM/Key for cross-project pulled takes (`SPEC-083` / `BUG-097`)
+        imp_o = real.metadata.get("imported_from") if isinstance(real.metadata, dict) else None
+        orig_bpm_s = ""
+        if isinstance(imp_o, dict) and imp_o.get("project"):
+            orig_bpm_s = str(imp_o.get("bpm") or "").strip()
+            if not orig_bpm_s:
+                # Infer recorded BPM from `core_duration_sec` + upstream phrase bars for takes pulled before `BUG-097`
+                try:
+                    core_s = float(real.payload.get("core_duration_sec") or 0.0)
+                    pid_o = (
+                        str(real.origin.inputs["phrase"][0])
+                        if (real.origin is not None and hasattr(real.origin, "inputs") and real.origin.inputs.get("phrase"))
+                        else str(real.metadata.get("source_phrase_id") or "")
+                    )
+                    if core_s > 0.2 and pid_o and pid_o in g and g.get(pid_o).kind == "phrase":
+                        pn_o = g.get(pid_o)
+                        lb_o = float(pn_o.payload.get("length_bars") or 0.0)
+                        ts_o = str(pn_o.payload.get("time_sig") or "4/4").split("/", 1)
+                        bpb_o = float(ts_o[0]) * (4.0 / float(ts_o[1])) if len(ts_o) == 2 else 4.0
+                        if lb_o > 0:
+                            est_bpm = round((lb_o * bpb_o * 60.0) / core_s, 1)
+                            if 30.0 <= est_bpm <= 260.0:
+                                orig_bpm_s = f"{int(est_bpm)}" if abs(est_bpm - round(est_bpm)) < 0.15 else f"{est_bpm:.1f}"
+                except Exception:
+                    pass
+            sp_disp = str(imp_o.get("project_name") or imp_o.get("project") or "")
+            ok_s = str(imp_o.get("key") or "").strip()
+            meta_bits = [b for b in (f"{orig_bpm_s} BPM" if orig_bpm_s else "", ok_s) if b]
+            meta_str = f" · {' · '.join(meta_bits)}" if meta_bits else ""
+            sc.text(
+                px + 18, py + 64,
+                self._trunc(f"↖ From: {sp_disp}{meta_str}", max(120.0, pw - 36.0), 10.5, mono=True, bold=True),
+                font_size=10.5, mono=True, bold=True, color=C.from_hex(0xC084FC),
+            )
+            by = py + 88.0
+        else:
+            by = py + 78.0
         bx = px + 18.0
         for wid, lbl, acc, bw in [
             ("btn_play_take", "■ Stop" if self.is_playing else "▶ Play Take", 0xEF4444 if self.is_playing else 0x22C55E, 116.0),
@@ -749,7 +785,7 @@ class GessoExtraEditorsMixin:
             bx += bw + 10.0
 
         # 1-Click Switch Voice row (`SPEC-043`): rewire `inputs["voice"]` & recompute in-place!
-        inp_y = py + 132.0
+        inp_y = by + 54.0
         cur_vid = ""
         if real.origin is not None and hasattr(real.origin, "inputs"):
             v_ids = real.origin.inputs.get("voice", ())
@@ -757,7 +793,7 @@ class GessoExtraEditorsMixin:
                 cur_vid = str(v_ids[0])
         all_voices = self._voices()
         if cur_vid and all_voices:
-            sw_y = py + 120.0
+            sw_y = by + 42.0
             sc.text(px + 18, sw_y + 7, "Switch Voice", font_size=11.0, bold=True, color=C.from_hex(0x7DD3FC))
             v_opts = [(vn.id, f"{_display_name(vn)} ({vn.payload.get('engine_id', '?')})") for vn in all_voices]
             nb.dropdown("take_voice_sel", "", v_opts, value=cur_vid, rect=(px + 116.0, sw_y, min(360.0, pw - 140.0), 28.0))
@@ -766,7 +802,7 @@ class GessoExtraEditorsMixin:
                 "Recomputes in-place (Track clips stay wired!)",
                 font_size=10.0, mono=True, color=C.from_hex(0x64748B),
             )
-            inp_y = py + 164.0
+            inp_y = sw_y + 44.0
 
         # Clickable Provenance Inputs Card
         sc.text(px + 18, inp_y, "Derivation Recipe Inputs (click to edit · right-click for DAG menu):", font_size=12.0, bold=True, color=C.from_hex(0xCBD5E1))

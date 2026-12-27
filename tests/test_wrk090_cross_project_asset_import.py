@@ -531,3 +531,84 @@ def test_wrk090_bpm_mismatch_marks_pulled_take_stale_and_syncs_cleanly(tmp_path:
     rep = dst_app.runner.recompute_node(dst_app.graph, tk.id)
     assert tk.id in rep.refreshed_ids
     assert dst_app.graph.is_stale(tk.id) is False
+
+
+def test_bug097_dangling_voice_caption_node_id_stripped_and_original_bpm_displayed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """BUG-097: Imported voices inline & strip source `caption_node_id`, runner tolerates legacy dangling refs, and Take Inspector shows original BPM."""
+    from engine.wasm_synth_engine import WasmSynthEngine
+
+    projs_root = tmp_path / "projects"
+    projs_root.mkdir(parents=True)
+    monkeypatch.setenv("SUPER_STUDIO_PROJECTS_DIR", str(projs_root))
+    monkeypatch.setenv("SUPER_STUDIO_RECENT_FILE", str(tmp_path / "recent.json"))
+
+    src_dir = projs_root / "kit_100bpm_cap"
+    ids = _seed_source_project(src_dir)
+    src_app = StudioApp(src_dir, engines={})
+    # Set source BPM = 100 and attach an external `caption_node_id` on the source voice (exact `BUG-097` setup!)
+    src_bpm = src_app.graph.get_tag_node("project.bpm")
+    sp = src_bpm.payload_copy()
+    sp["value"] = "100"
+    src_app.graph.update_node(src_bpm.id, sp)
+    cap_txt = src_app.graph.create_node("text", {"value": "Smoky noir Rhodes", "role": "caption"}, name="Voice Caption")
+    vp = src_app.graph.get(ids["voice"]).payload_copy()
+    vp["caption"] = ""
+    vp["caption_node_id"] = cap_txt.id
+    src_app.graph.update_node(ids["voice"], vp)
+    rz = src_app.graph.get(ids["realization"])
+    deriv_take = src_app.graph.derive(
+        "audio.render.wasm_synth",
+        {"phrase": ids["phrase"], "voice": ids["voice"], "bpm": src_bpm.id},
+        "realization",
+        dict(rz.payload),
+        output_key="audio",
+        params={"seed": 42, "sample_rate": 48000, "section_name": "Bossa 100"},
+        name="01 Rim Intro",
+    )
+    src_app._save()
+
+    # 1. `list_project_assets` exposes source BPM & Key
+    info = list_project_assets(src_dir)
+    assert info["bpm"] == "100"
+
+    # 2. Importing into a 110 BPM project strips `caption_node_id`, inlines `caption`, records `imported_from["bpm"] == "100"`, and recomputes cleanly!
+    dst_dir = projs_root / "song_110bpm"
+    dst_app = StudioApp(dst_dir, engines={"wasm_synth": WasmSynthEngine()})
+    dst_bpm = dst_app.graph.get_tag_node("project.bpm")
+    dp110 = dst_bpm.payload_copy()
+    dp110["value"] = "110"
+    dst_app.graph.update_node(dst_bpm.id, dp110)
+
+    imp = import_node_from_project(dst_app.graph, dst_dir, src_dir, deriv_take.id)
+    tk = imp["node"]
+    cv = imp["companion_voice"]
+    assert cv is not None
+    assert "caption_node_id" not in cv.payload
+    assert cv.payload.get("caption") == "Smoky noir Rhodes"
+    assert tk.metadata["imported_from"]["bpm"] == "100"
+    assert dst_app.graph.is_stale(tk.id) is True
+
+    rep = dst_app.runner.recompute_node(dst_app.graph, tk.id)
+    assert tk.id in rep.refreshed_ids
+    assert dst_app.graph.is_stale(tk.id) is False
+
+    # 3. Defensive runner check: even a legacy voice with a dangling `caption_node_id` recomputes without crashing!
+    cv_bad = cv.payload_copy()
+    cv_bad["caption_node_id"] = "text_9999_missing"
+    dst_app.graph.update_node(cv.id, cv_bad)
+    assert dst_app.graph.is_stale(tk.id) is True
+    rep2 = dst_app.runner.recompute_node(dst_app.graph, tk.id)
+    assert tk.id in rep2.refreshed_ids
+    dst_app._save()
+
+    # 4. Headless PNG capture of Take Inspector showing `↖ From: Noir Source Song · 100 BPM · ...` & amber `↻ Sync / Recompute`!
+    dp120 = dst_bpm.payload_copy()
+    dp120["value"] = "120"
+    dst_app.graph.update_node(dst_bpm.id, dp120)
+    dst_app._save()
+    with GessoStudioApp(dst_dir, enable_audio=False) as studio:
+        gesso = studio.gesso
+        studio.run_command(f"view.focus {tk.id} open_editor=true")
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/bug097_take_inspector_orig_bpm.png").write_bytes(ui.render_png())

@@ -582,7 +582,7 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
     @staticmethod
     def _resolve_voice_caption(graph: ProvenanceGraph, voice: Node) -> str:
         cap_nid = voice.payload.get("caption_node_id")
-        if cap_nid:
+        if cap_nid and str(cap_nid) in graph:
             cap_node = graph.get(str(cap_nid))
             if cap_node.kind != "text":
                 raise TypeError(f"caption_node_id must point to a `text` node, got `{cap_node.kind}`")
@@ -591,7 +591,7 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
 
     def _resolve_timbre_ref_path(self, graph: ProvenanceGraph, voice: Node) -> Path | None:
         ref_nid = voice.payload.get("timbre_ref_node_id")
-        if ref_nid:
+        if ref_nid and str(ref_nid) in graph:
             ref_node = graph.get(str(ref_nid))
             if ref_node.kind == "realization":
                 sha = str(ref_node.payload.get("audio_sha256", ""))

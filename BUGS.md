@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-097: Recomputing Cross-Project Imported Takes Fails with `MissingNodeError` on Source-Project `caption_node_id` & Original Source BPM Is Hidden in Take Inspector
+- **Status:** fixed (2026-12-27)
+- **Symptom:** Pulling a derived take (e.g. `01 Rim Intro` from `noir-bossa_nova_rakennussarja` at `100 BPM`) into a song at a different tempo (`110 BPM`) marked the take `STALE`, but clicking `↻ Sync / Recompute` failed with `MissingNodeError: Node 'text_0023' does not exist`, and the Take Inspector / Asset Crate did not display the source project's original BPM (`100 BPM`).
+- **Root cause:** `engine/project_import.py::_prepare_voice_payload_and_copy_files()` copied `voice` payloads verbatim without resolving/stripping source-project node references (`caption_node_id`, `timbre_ref_node_id`, and `lyrics_node_id` on phrases), and `engine/runner.py::_resolve_voice_caption()` & `_resolve_timbre_ref_path()` called `graph.get(...)` without checking membership. Inlined and stripped source-project `caption_node_id`, `timbre_ref_node_id`, and `lyrics_node_id` during import (`engine/project_import.py`), guarded `in graph` defensively in `engine/runner.py` so already-imported takes recompute cleanly without re-pulling, recorded source `bpm` & `key` in `imported_from` + `list_project_assets()`, and surfaced original BPM/Key in the Asset Crate header (`ui/gesso/projects_modal.py`), Take Inspector with `core_duration_sec` fallback (`ui/gesso/editors_extra.py`), and Node Inspector (`ui/gesso/chrome.py`).
+- **Verification:** Added `test_bug097_dangling_voice_caption_node_id_stripped_and_original_bpm_displayed` in `tests/test_wrk090_cross_project_asset_import.py` (`6 passed`), verified recompute directly on a copy of `~/super-studio-projects/luonnos_2026-12-27_01` at `110 BPM` (`realization_0056/58/60/63`: `9.6s -> 8.7273s`, `stale=False`), visually inspected `/tmp/bug097_take_inspector_orig_bpm.png` (`↖ From: Noir Source Song · 100 BPM · C major` + amber `↻ Sync / Recompute`, zero overlap/tofu), and ran `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
+
 ### BUG-096: `▶ Hear` Progression Preview in `♫ Chd` Raises `TypeError: Object of type Decimal is not JSON serializable` When Active Voice Is a WASM Synth
 - **Status:** fixed (2026-12-27)
 - **Symptom:** Clicking **`▶ Hear`** / **`▶ Hear Progression`** (`btn_lab_chd_hear`) in `♫ Chd` Harmony Studio raised `TypeError: Object of type Decimal is not JSON serializable` whenever the active chambered Voice was a `wasm_synth` cartridge (e.g. Rhodes, Piano, Pads).

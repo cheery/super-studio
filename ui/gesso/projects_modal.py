@@ -45,6 +45,7 @@ class GessoProjectsModalMixin:
         self._proj_modal_err: str = ""
         self._proj_import_src_path: str = ""
         self._proj_import_src_name: str = ""
+        self._proj_import_src_meta: str = ""
         self._proj_import_assets: list[dict[str, Any]] = []
         self._proj_imp_visible_ids: list[str] = []
         self._proj_imp_kind: str = "all"
@@ -444,6 +445,9 @@ class GessoProjectsModalMixin:
             info = list_project_assets(proj_path)
             self._proj_import_src_path = str(info["source_dir"])
             self._proj_import_src_name = f"{info['project_name']} ({info['project']})" if info["project_name"] != info["project"] else str(info["project"])
+            _sb = str(info.get("bpm") or "").strip()
+            _sk = str(info.get("key") or "").strip()
+            self._proj_import_src_meta = " · ".join(x for x in (f"{_sb} BPM" if _sb else "", _sk) if x)
             self._proj_import_assets = list(info["assets"])
             self._proj_imp_kind = "all"
             self._proj_imp_search = ""
@@ -544,10 +548,11 @@ class GessoProjectsModalMixin:
         C = self.gesso.Color
 
         nb.button("btn_proj_imp_back", "← Projects", accent=C.from_hex(0x334155), rect=(mx + 14.0, my + 43.0, 86.0, 26.0), layer=10)
+        _hdr_meta = f"  ({self._proj_import_src_meta})" if self._proj_import_src_meta else ""
         ov.text(
             mx + 108.0, my + 48.0,
-            self._trunc(f"↓ Pull into {self.controller.project_dir.name}  ←  {self._proj_import_src_name}", mw - 126.0, 10.6, bold=True),
-            font_size=10.6, bold=True, color=C.from_hex(0xDDD6FE),
+            self._trunc(f"↓ Pull into {self.controller.project_dir.name}  ←  {self._proj_import_src_name}{_hdr_meta}", mw - 126.0, 10.4, bold=True),
+            font_size=10.4, bold=True, color=C.from_hex(0xDDD6FE),
         )
 
         # Kind filter tabs + search

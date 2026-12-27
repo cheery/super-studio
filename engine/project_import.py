@@ -120,10 +120,13 @@ def list_project_assets(
             "is_derived": bool(n.is_derived),
         })
     items.sort(key=lambda it: (kind_order.get(it["kind"], 9), it["name"].lower(), it["id"]))
+    src_bpm, src_key = _read_source_bpm_key(g)
     return {
         "source_dir": str(src_dir),
         "project": src_dir.name,
         "project_name": proj_name,
+        "bpm": canonical_decimal_str(src_bpm),
+        "key": src_key,
         "assets": items,
     }
 
@@ -171,17 +174,28 @@ def _clone_phrase_into_target(
     *,
     proj_slug: str,
     proj_name: str,
+    src_bpm_str: str = "",
+    src_key_str: str = "",
     custom_name: str | None = None,
 ) -> tuple[Node, list[str]]:
     """Clone a `phrase` (+ its private `automations` curves) into `target_graph` without pushing Undo."""
     src_disp = src_phrase.name.strip() or src_phrase.label.strip() or src_phrase.id
-    imp_meta = {
+    imp_meta: dict[str, Any] = {
         "project": proj_slug,
         "project_name": proj_name,
         "node_id": src_phrase.id,
         "node_name": src_disp,
     }
+    if src_bpm_str:
+        imp_meta["bpm"] = src_bpm_str
+    if src_key_str:
+        imp_meta["key"] = src_key_str
     payload = deepcopy(src_phrase.payload)
+    # Inline external `lyrics_node_id` text and strip dangling source-project reference (`BUG-097`)
+    lyr_nid = str(payload.pop("lyrics_node_id", "") or "").strip()
+    if lyr_nid and lyr_nid in src_graph and src_graph.get(lyr_nid).kind == "text":
+        if not str(payload.get("lyrics") or "").strip():
+            payload["lyrics"] = src_graph.get(lyr_nid).as_text()
     new_name = _unique_import_name(target_graph, custom_name or src_disp, "phrase")
     if "name" in payload:
         payload["name"] = new_name
@@ -196,12 +210,16 @@ def _clone_phrase_into_target(
             cid = str(au_copy.get("curve_node_id") or "").strip()
             if cid and cid in src_graph and src_graph.get(cid).kind == "curve":
                 sc = src_graph.get(cid)
-                c_imp = {
+                c_imp: dict[str, Any] = {
                     "project": proj_slug,
                     "project_name": proj_name,
                     "node_id": sc.id,
                     "node_name": sc.name.strip() or sc.label.strip() or sc.id,
                 }
+                if src_bpm_str:
+                    c_imp["bpm"] = src_bpm_str
+                if src_key_str:
+                    c_imp["key"] = src_key_str
                 c_node = target_graph.create_node(
                     "curve",
                     deepcopy(sc.payload),
@@ -267,11 +285,48 @@ def _find_source_phrase_of_realization(src_graph: ProvenanceGraph, rz_node: Node
 
 
 def _prepare_voice_payload_and_copy_files(
-    src_voice: Node, src_dir: Path, target_project_dir: Path
+    src_graph: ProvenanceGraph, src_voice: Node, src_dir: Path, target_project_dir: Path
 ) -> tuple[dict[str, Any], list[str]]:
-    """Deep-copy `voice` payload and copy any project-local timbre/sampler/`.scl` files into target project."""
+    """Deep-copy `voice` payload, inline/strip source-project node refs (`BUG-097`), and copy local files."""
     payload = deepcopy(src_voice.payload)
     copied: list[str] = []
+
+    # Inline `caption_node_id` text into `caption` and remove source-project node ID (`BUG-097`)
+    cap_nid = str(payload.pop("caption_node_id", "") or "").strip()
+    if cap_nid and cap_nid in src_graph and src_graph.get(cap_nid).kind == "text":
+        if not str(payload.get("caption") or "").strip():
+            payload["caption"] = src_graph.get(cap_nid).as_text()
+
+    # Copy `timbre_ref_node_id` audio blob if present and remove source-project node ID (`BUG-097`)
+    tref_nid = str(payload.pop("timbre_ref_node_id", "") or "").strip()
+    if tref_nid and tref_nid in src_graph and src_graph.get(tref_nid).kind == "realization":
+        tref_wav = _resolve_realization_wav(src_dir, src_graph.get(tref_nid))
+        if tref_wav is not None:
+            dest_dir = target_project_dir / "audio"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            tsha = str(src_graph.get(tref_nid).payload.get("audio_sha256") or "").strip()
+            if tsha:
+                dest_wav = dest_dir / f"{tsha}.wav"
+                if not dest_wav.is_file():
+                    shutil.copy2(tref_wav, dest_wav)
+                payload["timbre_ref_sha"] = tsha
+                copied.append(f"audio/{dest_wav.name}")
+            else:
+                new_rel = _copy_asset_file(tref_wav, target_project_dir, subdir="audio")
+                payload["reference_audio_path"] = new_rel
+                copied.append(new_rel)
+
+    tref_sha = str(payload.get("timbre_ref_sha") or "").strip()
+    if tref_sha:
+        sf_sha = src_dir / "audio" / f"{tref_sha}.wav"
+        if sf_sha.is_file():
+            dest_dir = target_project_dir / "audio"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_wav = dest_dir / f"{tref_sha}.wav"
+            if not dest_wav.is_file():
+                shutil.copy2(sf_sha, dest_wav)
+            copied.append(f"audio/{dest_wav.name}")
+
     tref = str(payload.get("timbre_ref") or "").strip()
     if tref:
         sf = _resolve_existing_file(tref, src_dir)
@@ -353,12 +408,16 @@ def import_node_from_project(
 
     proj_slug = src_dir.name
     proj_name = _source_display_name(src_graph, src_dir)
+    src_bpm_val, src_key_str = _read_source_bpm_key(src_graph)
+    src_bpm_str = canonical_decimal_str(src_bpm_val)
     src_disp = src_node.name.strip() or src_node.label.strip() or src_node.id
     imp_meta = {
         "project": proj_slug,
         "project_name": proj_name,
         "node_id": src_node.id,
         "node_name": src_disp,
+        "bpm": src_bpm_str,
+        "key": src_key_str,
     }
 
     payload = deepcopy(src_node.payload)
@@ -382,7 +441,7 @@ def import_node_from_project(
         payload.pop("pending", None)
         copied_files.append(f"audio/{dest_wav.name}")
     elif src_node.kind == "voice":
-        payload, v_files = _prepare_voice_payload_and_copy_files(src_node, src_dir, target_project_dir)
+        payload, v_files = _prepare_voice_payload_and_copy_files(src_graph, src_node, src_dir, target_project_dir)
         copied_files.extend(v_files)
 
     # Pre-copy companion voice files before pushing Undo when pulling a derived `realization` take!
@@ -395,7 +454,7 @@ def import_node_from_project(
         src_comp_voice = _find_source_voice_of_realization(src_graph, src_node)
         src_comp_lyrics = _find_source_lyrics_of_realization(src_graph, src_node)
         if src_comp_voice is not None and _find_already_imported_node(target_graph, "voice", proj_slug, src_comp_voice.id) is None:
-            comp_voice_payload, cv_files = _prepare_voice_payload_and_copy_files(src_comp_voice, src_dir, target_project_dir)
+            comp_voice_payload, cv_files = _prepare_voice_payload_and_copy_files(src_graph, src_comp_voice, src_dir, target_project_dir)
             copied_files.extend(cv_files)
 
     new_name = _unique_import_name(target_graph, custom_name or src_disp, src_node.kind)
@@ -419,6 +478,8 @@ def import_node_from_project(
                 target_graph,
                 proj_slug=proj_slug,
                 proj_name=proj_name,
+                src_bpm_str=src_bpm_str,
+                src_key_str=src_key_str,
                 custom_name=custom_name,
             )
             cloned_aux_ids.extend(p_aux)
@@ -440,6 +501,8 @@ def import_node_from_project(
                             target_graph,
                             proj_slug=proj_slug,
                             proj_name=proj_name,
+                            src_bpm_str=src_bpm_str,
+                            src_key_str=src_key_str,
                         )
                         companion_phrase_created = True
                         cloned_aux_ids.append(companion_phrase.id)
@@ -461,6 +524,8 @@ def import_node_from_project(
                             "project_name": proj_name,
                             "node_id": src_comp_voice.id,
                             "node_name": v_disp,
+                            "bpm": src_bpm_str,
+                            "key": src_key_str,
                         }
                         v_meta = deepcopy(src_comp_voice.metadata) if isinstance(src_comp_voice.metadata, dict) else {}
                         v_meta["imported_from"] = v_imp

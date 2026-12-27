@@ -1584,9 +1584,11 @@ class GessoChromeMixin:
             if isinstance(sel_imp, dict) and sel_imp.get("project"):
                 sp = str(sel_imp.get("project_name") or sel_imp.get("project") or "")
                 sn = str(sel_imp.get("node_name") or sel_imp.get("node_id") or "")
+                sb = str(sel_imp.get("bpm") or "").strip()
+                sb_part = f" ({sb} BPM)" if sb else ""
                 sc.text(
                     ix + 12, iy + 108,
-                    self._trunc(f"↖ From: {sp} · {sn}", iw - 24, 10.0, mono=True, bold=True),
+                    self._trunc(f"↖ From: {sp}{sb_part} · {sn}", iw - 24, 10.0, mono=True, bold=True),
                     font_size=10.0, mono=True, bold=True, color=C.from_hex(0xC084FC),
                 )
                 by = iy + 132.0
