@@ -226,28 +226,35 @@ class AlsaSeqMidiBackend:
             time.sleep(min(0.05, max(0.005, timeout_sec)))
             return []
         lib = self._lib
-        n_fds = int(lib.snd_seq_poll_descriptors_count(self._seq, _POLLIN))
-        if n_fds <= 0:
-            time.sleep(min(0.05, max(0.005, timeout_sec)))
-            return []
-        arr = (_PollFD * n_fds)()
-        lib.snd_seq_poll_descriptors(self._seq, arr, n_fds, _POLLIN)
-        fds = [int(arr[i].fd) for i in range(n_fds) if int(arr[i].fd) >= 0]
-        if fds:
-            try:
-                ready, _, _ = select.select(fds, [], [], max(0.005, float(timeout_sec)))
-            except (OSError, ValueError):
+        # Check ALSA user-space queue BEFORE select(): already-buffered events must drain
+        # immediately without waiting for another kernel wakeup (`BUG-101`).
+        has_buffered = int(lib.snd_seq_event_input_pending(self._seq, 0)) > 0
+        if not has_buffered:
+            n_fds = int(lib.snd_seq_poll_descriptors_count(self._seq, _POLLIN))
+            if n_fds <= 0:
+                time.sleep(min(0.05, max(0.005, timeout_sec)))
                 return []
-            if not ready:
-                return []
+            arr = (_PollFD * n_fds)()
+            lib.snd_seq_poll_descriptors(self._seq, arr, n_fds, _POLLIN)
+            fds = [int(arr[i].fd) for i in range(n_fds) if int(arr[i].fd) >= 0]
+            if fds:
+                try:
+                    ready, _, _ = select.select(fds, [], [], max(0.005, float(timeout_sec)))
+                except (OSError, ValueError):
+                    return []
+                if not ready:
+                    return []
 
         events: list[MidiEvent] = []
         ev_ptr = ctypes.c_void_p()
-        now = time.monotonic()
-        while True:
+        # Drain ALL available non-blocking events until `-EAGAIN` (`rc < 0`); do NOT stop early on
+        # `snd_seq_event_input_pending(seq, 0) <= 0`, which misses still-ready kernel events (`BUG-101`).
+        for _ in range(512):
+            ev_ptr.value = None
             rc = int(lib.snd_seq_event_input(self._seq, ctypes.byref(ev_ptr)))
             if rc < 0 or not ev_ptr.value:
                 break
+            now = time.monotonic()
             raw = ctypes.string_at(ev_ptr.value, 28)
             ev_type = raw[0]
             if ev_type == _SND_SEQ_EVENT_NOTEON:
@@ -276,8 +283,6 @@ class AlsaSeqMidiBackend:
                 events.append(
                     MidiEvent(kind="aftertouch", channel=ch, cc=-2, value=max(0, min(127, val)), timestamp_sec=now)
                 )
-            if int(lib.snd_seq_event_input_pending(self._seq, 0)) <= 0:
-                break
         return events
 
     def close(self) -> None:

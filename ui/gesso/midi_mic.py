@@ -949,11 +949,35 @@ class GessoMidiMicMixin:
         self._apply_default_midi_cc(ev, beat)
 
     def _on_midi_event(self, ev: MidiEvent) -> None:
-        # 0. CC / Pitch Bend / Aftertouch routing (`SPEC-054`) + CC 64 live preview sustain hold
+        # 0. Capture into active recording session FIRST (`BUG-101`): never let synchronous WASM/audio
+        # auditioning delay, skew timestamps, or drop recorded notes/sustain events.
+        sess = self._midi_session
+        if sess is not None:
+            if getattr(self, "_midi_waiting_first_note", False):
+                if ev.kind == "note_on" and ev.velocity > 0:
+                    self._midi_waiting_first_note = False
+                    self._midi_rec_start_mono = time.monotonic()
+                    self._midi_rec_start_beat = 0.0
+                    sess.on_event(ev, 0.0)
+            else:
+                raw_b = self._current_midi_beat()
+                in_ci, _clk, phr_b = self._midi_rec_turnaround_state(raw_b)
+                if not in_ci:
+                    sess.on_event(ev, raw_b)
+                else:
+                    # During the 4-beat metronome count-in turnaround:
+                    # - Note-Off / Sustain release closes any held end-of-bar notes cleanly at `phr_b`
+                    # - Early human anticipation right before Beat 1 (last 1/4 beat) snaps cleanly to Beat 0!
+                    is_note_on = ev.kind == "note_on" and ev.velocity > 0
+                    if not is_note_on:
+                        sess.on_event(ev, phr_b)
+                    elif raw_b >= phr_b + max(1, int(self._midi_rec_count_in_beats)) - 0.25:
+                        sess.on_event(ev, 0.0)
+        self._midi_dirty_ui = True
+        # 1. CC / Pitch Bend / Aftertouch routing (`SPEC-054`) + CC 64 live preview sustain hold
         if ev.kind in ("cc", "pitch_bend", "aftertouch"):
             if ev.kind == "pitch_bend" and self.show_cartridge_browser and not self.midi.held_pitches:
                 if self._cb_handle_midi_pitch_bend(int(ev.value)):
-                    self._midi_dirty_ui = True
                     return
             if ev.kind == "cc" and int(ev.cc) == 64:
                 down = int(ev.value) >= 64
@@ -964,7 +988,7 @@ class GessoMidiMicMixin:
                     self._midi_sustain_live_held.clear()
                 self._midi_sustain_live_down = down
             self._handle_midi_cc_event(ev)
-        # 1. Instant zero-GIL live auditioning routed through Mixer `Key: preview` FX when present (< 10 ms!)
+        # 2. Instant zero-GIL live auditioning routed through Mixer `Key: preview` FX when present (< 10 ms!)
         elif self.audio is not None:
             if ev.kind == "note_on" and ev.velocity > 0:
                 self._midi_sustain_live_held.discard(int(ev.pitch))
@@ -1048,30 +1072,6 @@ class GessoMidiMicMixin:
                 else:
                     self.audio.audition_sample_off(p_int)
                     self.audio.audition_note_off(p_int)
-        # 2. Capture into active recording session if armed
-        sess = self._midi_session
-        if sess is not None:
-            if getattr(self, "_midi_waiting_first_note", False):
-                if ev.kind == "note_on" and ev.velocity > 0:
-                    self._midi_waiting_first_note = False
-                    self._midi_rec_start_mono = time.monotonic()
-                    self._midi_rec_start_beat = 0.0
-                    sess.on_event(ev, 0.0)
-            else:
-                raw_b = self._current_midi_beat()
-                in_ci, _clk, phr_b = self._midi_rec_turnaround_state(raw_b)
-                if not in_ci:
-                    sess.on_event(ev, raw_b)
-                else:
-                    # During the 4-beat metronome count-in turnaround:
-                    # - Note-Off / Sustain release closes any held end-of-bar notes cleanly at `phr_b`
-                    # - Early human anticipation right before Beat 1 (last 1/4 beat) snaps cleanly to Beat 0!
-                    is_note_on = ev.kind == "note_on" and ev.velocity > 0
-                    if not is_note_on:
-                        sess.on_event(ev, phr_b)
-                    elif raw_b >= phr_b + max(1, int(self._midi_rec_count_in_beats)) - 0.25:
-                        sess.on_event(ev, 0.0)
-        self._midi_dirty_ui = True
 
     def _poll_live_io_ui(self) -> None:
         self._ensure_midi_bindings_loaded()
