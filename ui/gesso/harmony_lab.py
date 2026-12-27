@@ -76,6 +76,29 @@ _CANON_ROOT_BY_PC: tuple[str, ...] = ("C", "C#", "D", "Eb", "E", "F", "F#", "G",
 _MAX_CHORD_CARDS_COMPACT = 8
 _MAX_CHORD_CARDS_WIDE = 16
 _MAX_SUB_BUTTONS = 6
+_MINI_KB_LO = 48  # C3
+_MINI_KB_HI = 71  # B4 (2 full octaves: 14 white keys)
+
+
+def _fit_pitches_to_mini_keyboard(pitches: Sequence[int]) -> set[int]:
+    """Map chord pitches into `[48, 71]` (`C3..B4`) by octave shifts, preserving inversion & bass."""
+    pts = sorted({int(p) for p in pitches})
+    if not pts:
+        return set()
+    shift = 0
+    while pts[0] + shift < _MINI_KB_LO:
+        shift += 12
+    while pts[0] + shift >= _MINI_KB_LO + 12 and pts[-1] + shift > _MINI_KB_HI:
+        shift -= 12
+    fitted: set[int] = set()
+    for p in pts:
+        q = p + shift
+        while q < _MINI_KB_LO:
+            q += 12
+        while q > _MINI_KB_HI:
+            q -= 12
+        fitted.add(q)
+    return fitted
 
 _CHORD_DUR_OPTS: tuple[tuple[str, float, str], ...] = (
     ("btn_lab_chd_dur_1", 1.0, "1b"),
@@ -246,9 +269,20 @@ class GessoHarmonyLabMixin:
                 return []
         return []
 
-    def _audition_harmony_slot(self, slot_idx: int) -> list[int]:
-        """Play the exact polyphonic voicing of chord `slot_idx` immediately through live audio (`WRK-085` / `WRK-087`)."""
+    def _sync_harmony_keys_from_slot(self, slot_idx: int) -> list[int]:
+        """Mirror `slot_idx`'s voiced pitches onto the interactive `♬ Keys` mini-keyboard."""
+        self._ensure_harmony_ui_state()
         pitches = self._harmony_slot_pitches(slot_idx)
+        if pitches:
+            self._lab_chd_keys_pitches = _fit_pitches_to_mini_keyboard(pitches)
+        return pitches
+
+    def _audition_harmony_slot(self, slot_idx: int, *, sync_keys: bool = True) -> list[int]:
+        """Play the exact polyphonic voicing of chord `slot_idx` and sync it to `♬ Keys` (`WRK-085` / `WRK-088`)."""
+        pitches = self._harmony_slot_pitches(slot_idx)
+        if sync_keys and pitches:
+            self._ensure_harmony_ui_state()
+            self._lab_chd_keys_pitches = _fit_pitches_to_mini_keyboard(pitches)
         if not pitches or self.audio is None:
             return pitches
         dur_sec = 0.85
@@ -590,6 +624,8 @@ class GessoHarmonyLabMixin:
                 self._lab_chd_keys_open = True
             else:
                 self._lab_chd_keys_open = not bool(self._lab_chd_keys_open)
+            if self._lab_chd_keys_open:
+                self._sync_harmony_keys_from_slot(int(self._lab_chd_sel_slot))
             self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_keys_play")
@@ -628,7 +664,7 @@ class GessoHarmonyLabMixin:
             new_slots = self._harmony_safe_analyze(self._lab_chd_prog, self._get_key())
             self._lab_chd_sel_slot = max(0, len(new_slots) - 1)
             self._lab_chd_bars = "auto"
-            self._audition_harmony_slot(self._lab_chd_sel_slot)
+            self._audition_harmony_slot(self._lab_chd_sel_slot, sync_keys=False)
             ctx.toast(f"Added {ident.roman} ({ident.symbol}) to progression")
             self._render_studio(ctx)
 
@@ -649,7 +685,7 @@ class GessoHarmonyLabMixin:
                 except Exception as exc:
                     ctx.toast(str(exc))
                     return
-            self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+            self._audition_harmony_slot(int(self._lab_chd_sel_slot), sync_keys=False)
             ctx.toast(f"Slot #{int(self._lab_chd_sel_slot) + 1} → {ident.roman} ({ident.symbol})")
             self._render_studio(ctx)
 
@@ -1538,7 +1574,7 @@ class GessoHarmonyLabMixin:
         return True
 
     def _render_harmony_mini_keyboard(self, ctx: Any, *, ix: float, iy: float, iw: float) -> float:
-        """Render interactive 1.5-octave chord-drawing mini-keyboard (`C3..G4`) inside Wide `♫ Chd` (`WRK-088`)."""
+        """Render interactive 2-octave chord-drawing mini-keyboard (`C3..B4`) inside Wide `♫ Chd` (`WRK-088`)."""
         nb = self.notebook
         sc = ctx.screen
         C = self.gesso.Color
@@ -1546,10 +1582,10 @@ class GessoHarmonyLabMixin:
         sc.rounded_rect(ix, iy, iw, kb_h, corner_radius=6.0, fill=C.from_hex(0x09101F), border_width=1.0, border_color=C.from_hex(0x1E293B))
 
         white_pcs = (0, 2, 4, 5, 7, 9, 11)
-        white_pitches = [p for p in range(48, 68) if (p % 12) in white_pcs]  # 12 white keys: C3..G4
+        white_pitches = [p for p in range(_MINI_KB_LO, _MINI_KB_HI + 1) if (p % 12) in white_pcs]  # 14 white keys: C3..B4
         kx0 = ix + 10.0
         ky0 = iy + 6.0
-        kw = 25.0
+        kw = 23.0
         kh = 62.0
         white_x: dict[int, float] = {}
         for wi, wp in enumerate(white_pitches):
@@ -1562,13 +1598,13 @@ class GessoHarmonyLabMixin:
                 border_width=1.0, border_color=C.from_hex(0x0284C7 if is_on else 0x475569),
             )
             if wp in (48, 60):
-                sc.text(wx + 4.0, ky0 + kh - 13.0, f"C{wp // 12 - 1}", font_size=8.0, mono=True, bold=True, color=C.from_hex(0x0F172A))
+                sc.text(wx + 3.0, ky0 + kh - 13.0, f"C{wp // 12 - 1}", font_size=8.0, mono=True, bold=True, color=C.from_hex(0x0F172A))
             sc.hit_region(f"chd_key:{wp}", wx, ky0, kw, kh, capture_drag=False, cursor="pointer")
 
         # Black keys drawn & hit-tested on top of white keys so black keys win clicks cleanly
-        bw = 16.0
+        bw = 15.0
         bh = 38.0
-        for bp in range(48, 68):
+        for bp in range(_MINI_KB_LO, _MINI_KB_HI + 1):
             if (bp % 12) in white_pcs:
                 continue
             left_wx = white_x.get(bp - 1)
@@ -1589,13 +1625,13 @@ class GessoHarmonyLabMixin:
         sel_pts = sorted(self._lab_chd_keys_pitches)
         ident = identify_chord_pitches(sel_pts, key=self._get_key()) if len(sel_pts) >= 2 else None
         if ident is not None:
-            name_lbl = f"♬ Drawn Chord:  {ident.symbol}" + (f"  ({ident.roman})" if ident.roman != ident.symbol else "")
+            name_lbl = f"♬ Keys Chord:  {ident.symbol}" + (f"  ({ident.roman})" if ident.roman != ident.symbol else "")
             col_h = 0x34D399
         elif len(sel_pts) == 1:
             name_lbl = "Click 1+ more keys to form a chord..."
             col_h = 0x94A3B8
         else:
-            name_lbl = "Click keys to draw any chord (C3–G4) and add it to the progression"
+            name_lbl = "Click a chord card to display it here, or click keys (C3–B4) to draw one"
             col_h = 0x94A3B8
         sc.text(rx, iy + 9.0, self._trunc(name_lbl, rw, 11.0, bold=True), font_size=11.0, bold=True, color=C.from_hex(col_h))
 

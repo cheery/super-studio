@@ -663,14 +663,25 @@ def test_wrk088_bidirectional_chords_keyboard_and_reorder(tmp_path: Path) -> Non
             _click(ui, "btn_pr_add_to_chd")
             assert studio._lab_chd_prog == "i | VII | IV7:1"
 
-            # B. Open `ƒ Lab` -> `♫ Chd` -> `⇄ Wide` -> `♬ Keys` mini-keyboard
+            # B. Open `ƒ Lab` -> `♫ Chd` -> `⇄ Wide` -> `♬ Keys` mini-keyboard (2 octaves C3..B4)
             assert studio.run_command("view.lab").ok
             studio._lab_right_tab = "chords"
             studio._lab_chd_wide = True
             _click(ui, "btn_lab_chd_keys")
             assert studio._lab_chd_keys_open is True
+            # Opening `♬ Keys` immediately draws the currently selected chord card (`IV7 · G7`) on the keyboard!
+            assert {p % 12 for p in studio._lab_chd_keys_pitches} == {7, 11, 2, 5}
 
-            # Click 4 keys on the mini-keyboard (`E3=52`, `G3=55`, `B3=59`, `D4=62` -> `Em7 / ii7`)
+            # Clicking chord card #0 (`i · Dm`) immediately mirrors Dm onto the mini-keyboard!
+            _click(ui, "btn_lab_chd_slot_0")
+            assert {p % 12 for p in studio._lab_chd_keys_pitches} == {2, 5, 9}
+            # Clicking chord card #2 (`IV7 · G7`) mirrors G7 onto the mini-keyboard!
+            _click(ui, "btn_lab_chd_slot_2")
+            assert {p % 12 for p in studio._lab_chd_keys_pitches} == {7, 11, 2, 5}
+
+            # Clear and click 4 keys on the mini-keyboard (`E3=52`, `G3=55`, `B3=59`, `D4=62` -> `Em7 / ii7`)
+            _click(ui, "btn_lab_chd_keys_clear")
+            assert studio._lab_chd_keys_pitches == set()
             for kp in (52, 55, 59, 62):
                 msgs_k = studio.notebook.build_update_messages()
                 ui.apply(msgs_k)
