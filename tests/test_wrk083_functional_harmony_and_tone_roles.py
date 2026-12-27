@@ -711,4 +711,111 @@ def test_wrk088_bidirectional_chords_keyboard_and_reorder(tmp_path: Path) -> Non
             assert [s.sounding_name for s in read_slots] == ["Dm", "G7", "Bb", "A7"]
 
 
+def test_wrk089_modulations_pivots_local_key_and_key_changes(tmp_path: Path) -> None:
+    """WRK-089: Inline `@Key` modulations, Pivot/Dom V7/Parallel/Direct bridges, Local Key lock, and auto `key_changes`."""
+    from core.harmony import replace_progression_slot, set_progression_slot_duration, suggest_substitutes
+    from core.modulation import build_modulation_progression, find_pivot_chords, set_slot_modulation_key
+    from core.procedural import generate_chord_phrase
+
+    # 1. Shared pivot chords between C dorian and Eb major (e.g. Gm, Bb, Cm, Fm/F)
+    pivs = find_pivot_chords("C dorian", "Eb major")
+    assert len(pivs) >= 2
+    assert any(p.sounding_name in ("Gm", "Bb", "Cm") for p in pivs)
+
+    # 2. All 4 modulation styles build valid progressions with exact `key_changes`
+    p_piv = build_modulation_progression(from_key="C dorian", to_key="Eb major", style="pivot", bars_a=4, bars_b=4)
+    assert "@Eb_major" in p_piv.progression
+    assert list(p_piv.key_changes) == [{"bar": 5, "key": "Eb major"}]
+    assert p_piv.slots[4].slot_key == "Eb major" and p_piv.slots[4].is_modulation is True
+
+    p_dom = build_modulation_progression(from_key="C dorian", to_key="Eb major", style="dominant", bars_a=4, bars_b=4)
+    assert "Bb7" in p_dom.progression and "@Eb_major" in p_dom.progression
+
+    p_par = build_modulation_progression(from_key="C dorian", to_key="C lydian", style="parallel", bars_a=4, bars_b=4)
+    assert "@C_lydian" in p_par.progression
+    assert any(s.sounding_name == "D" for s in p_par.slots[4:])  # Lydian II modal color!
+
+    p_dir = build_modulation_progression(from_key="C dorian", to_key="D dorian", style="direct", bars_a=4, bars_b=4)
+    assert "@D_dorian" in p_dir.progression and p_dir.slots[4].sounding_name == "Dm"
+
+    # 3. `generate_chord_phrase` preserves Smooth VL across modulation boundary & emits `key_changes`
+    pl = generate_chord_phrase("i | IV | VII | v | @Eb_major I | IV | V7 | I", key="C dorian", voicing="smooth")
+    assert pl.get("key_changes") == [{"bar": 5, "key": "Eb major"}]
+    b4_pts = [int(n["pitch"]) for n in pl["notes"] if float(n["start_beat"]) == 12.0]
+    b5_pts = [int(n["pitch"]) for n in pl["notes"] if float(n["start_beat"]) == 16.0]
+    assert abs((sum(b4_pts) / len(b4_pts)) - (sum(b5_pts) / len(b5_pts))) <= 5.5
+
+    # Substitutes on modulated slot #4 operate in `Eb major`, and edits preserve `@Eb_major`
+    subs_b5 = suggest_substitutes("i | IV | VII | v | @Eb_major I | IV | V7 | I", 4, key="C dorian")
+    assert any(s.sounding_name in ("Cm", "Gm", "Ebmaj7", "Ebadd9", "Ebsus2") for s in subs_b5)
+    rep_m = replace_progression_slot("i | @Eb_major I | V", 1, "vi")
+    assert rep_m == "i | @Eb_major vi | V"
+    dur_m = set_progression_slot_duration("i | @Eb_major I | V", 1, 2.0)
+    assert dur_m == "i | @Eb_major I:2 | V"
+    assert set_slot_modulation_key("i | IV | V", 1, "Eb lydian") == "i | @Eb_lydian IV | V"
+    assert set_slot_modulation_key("i | @Eb_lydian IV | V", 1, None) == "i | IV | V"
+
+    # 4. Headless Gesso UI + Local Key isolation + Wide Modulate Bar + Piano Roll auto `key_changes` PNGs
+    with GessoStudioApp(tmp_path / "proj_wrk089", enable_audio=True, start_audio_device=False) as studio:
+        gesso = studio.gesso
+        assert studio.run_command('node.set #project.key "C dorian"').ok
+
+        # Local Key (`key_override`) phrase stays untouched when `#project.key` changes!
+        r_lk = studio.run_command('phrase.chords "i | bII | i" key="F# phrygian" voicing=smooth')
+        assert r_lk.ok
+        lk_id = str(r_lk.data["node"]["id"])
+        assert studio.controller.graph.get(lk_id).payload.get("key_changes") == [{"bar": 1, "key": "F# phrygian"}]
+        lk_pitches_before = [int(n["pitch"]) for n in studio.controller.graph.get(lk_id).payload["notes"]]
+        assert studio.run_command('node.set #project.key "A major"').ok
+        assert not studio.controller.graph.is_stale(lk_id)
+        assert [int(n["pitch"]) for n in studio.controller.graph.get(lk_id).payload["notes"]] == lk_pitches_before
+        assert studio.run_command('node.set #project.key "C dorian"').ok
+
+        def _click(ui_sess, wid: str) -> dict:
+            msgs = studio.notebook.build_update_messages()
+            ui_sess.apply(msgs)
+            wm = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert wid in wm, f"Widget {wid} not found"
+            r = wm[wid]["rect"]
+            ui_sess.click(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            return wm
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            assert studio.run_command("view.lab").ok
+            studio._lab_right_tab = "chords"
+            studio._lab_chd_prog = "i | IV | VII | i"
+
+            # Click `→ Mod` in Compact sidebar -> opens Wide mode + Modulation Bar!
+            _click(ui, "btn_lab_chd_mod_open")
+            assert studio._lab_chd_wide is True and studio._lab_chd_mod_open is True
+
+            # Set target `Eb lydian` (`pivot`) & click `✦ Gen Mod` -> generates 8-bar modulating progression!
+            studio._lab_chd_mod_root = "Eb"
+            studio._lab_chd_mod_mode = "lydian"
+            studio._lab_chd_mod_style = "pivot"
+            _click(ui, "btn_lab_chd_gen_mod")
+            assert "@Eb_lydian" in studio._lab_chd_prog
+            assert studio._lab_chd_sel_slot == 4
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk089_harmony_modulation_wide.png").write_bytes(ui.render_png())
+
+            # Click `✦ Drop on Board` -> creates chord phrase with automatic `key_changes: [{"bar": 5, "key": "Eb lydian"}]`
+            _click(ui, "btn_lab_chd_create")
+            mod_nodes = [
+                n for n in studio.controller.graph.nodes(kind="phrase")
+                if n.is_derived and getattr(n.origin, "command", "") == "phrase.chords" and n.id != lk_id
+            ]
+            assert len(mod_nodes) == 1
+            mod_id = mod_nodes[0].id
+            assert mod_nodes[0].payload.get("key_changes") == [{"bar": 5, "key": "Eb lydian"}]
+
+            # Open the newly created modulated phrase in Piano Roll -> verify violet `B5 · Eb lydian` marker renders cleanly!
+            studio.view_mode = "editor"
+            studio.focal_node_id = mod_id
+            studio.selected_phrase_id = mod_id
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk089_piano_roll_auto_key_changes.png").write_bytes(ui.render_png())
+
+
+
 

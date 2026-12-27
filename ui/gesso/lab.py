@@ -1234,7 +1234,9 @@ class GessoLabMixin(GessoHarmonyLabMixin):
         nb.button("btn_lab_tab_chords", "♫ Chd", accent=C.from_hex(0x10B981 if self._lab_right_tab == "chords" else 0x1E293B), rect=(insp_x + 10.0 + tab_w, tab_y, tab_w, 24.0))
         nb.button("btn_lab_tab_euclid", "◎ Euc", accent=C.from_hex(0xA855F7 if self._lab_right_tab == "euclid" else 0x1E293B), rect=(insp_x + 14.0 + tab_w * 2.0, tab_y, tab_w, 24.0))
         if self._lab_right_tab == "chords" and is_chd_wide:
+            mod_on = bool(getattr(self, "_lab_chd_mod_open", False))
             keys_on = bool(getattr(self, "_lab_chd_keys_open", False))
+            nb.button("btn_lab_chd_mod_open", "→ Mod", accent=C.from_hex(0x7C3AED if mod_on else 0x1E293B), rect=(insp_x + insp_w - 246.0, tab_y, 70.0, 24.0))
             nb.button("btn_lab_chd_keys", "♬ Keys", accent=C.from_hex(0x0D9488 if keys_on else 0x1E293B), rect=(insp_x + insp_w - 170.0, tab_y, 70.0, 24.0))
             nb.button("btn_lab_chd_wide", "⇄ Side View", accent=C.from_hex(0x334155), rect=(insp_x + insp_w - 94.0, tab_y, 86.0, 24.0))
 

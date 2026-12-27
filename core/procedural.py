@@ -458,16 +458,39 @@ def _smooth_voice_next(
     return sorted(set(chosen))
 
 
-def resolve_progression_slot_timings(
+def parse_modulation_directive(token: str) -> str | None:
+    """Parse an inline `@Root_mode` modulation token (e.g. `'@Eb_lydian'` -> `'Eb lydian'`), or `None`."""
+    raw = (token or "").strip()
+    if not raw.startswith("@"):
+        return None
+    body = raw[1:].replace("_", " ").strip()
+    if not body:
+        raise ValueError(f"Empty modulation key in directive `{token}`")
+    parts = body.split()
+    root_s, mode_s = parts[0], (parts[1].lower() if len(parts) >= 2 else "major")
+    _rpc, canon_mode = parse_key_signature(f"{root_s} {mode_s}")
+    return f"{root_s[0].upper() + root_s[1:]} {canon_mode}"
+
+
+def format_modulation_directive(key: str) -> str:
+    """Format a key string like `'Eb lydian'` as inline directive `'@Eb_lydian'`."""
+    parts = (key or "C major").strip().split()
+    root_s, mode_s = (parts[0] if parts else "C"), (parts[1].lower() if len(parts) >= 2 else "major")
+    _rpc, canon_mode = parse_key_signature(f"{root_s} {mode_s}")
+    return f"@{root_s[0].upper() + root_s[1:]}_{canon_mode}"
+
+
+def resolve_progression_slot_timings_with_keys(
     progression: str,
     *,
+    key: str = "C major",
     time_sig: str = "4/4",
-) -> list[tuple[float, float, str, int]]:
-    """Resolve one cycle of `progression` into `(start_beat, dur_beats, symbol, bar_index)` slots.
+) -> list[tuple[float, float, str, int, str, bool]]:
+    """Resolve one cycle of `progression` into `(start_beat, dur_beats, symbol, bar_index, slot_key, is_mod)` slots.
 
-    Supports both classic equal-split bars (`'Am | F | C | G'`, `'Am F | C G'`) and explicit
-    per-chord beat durations (`'i:2 | IV:2 | VII:3 | V7:1'`, `'Am:3 F | C:2 G:2'`, `'i:1.5 IV:2.5'`).
-    When no `:beats` suffix is present, timing is bit-exact identical to classic bar division.
+    Supports classic equal-split bars (`'Am | F | C | G'`), explicit `:beats` durations
+    (`'i:3 | IV:1 | VII:2 | V7:2'`), and inline `@Root_mode` modulation directives
+    (`'i | IV | VII | v | @Eb_major I | IV | V7 | I'`, `WRK-089`).
     """
     raw = (progression or "").strip()
     if not raw:
@@ -477,30 +500,61 @@ def resolve_progression_slot_timings(
     if not raw_bars:
         raise ValueError("Chord progression contains no bars")
     if "|" not in raw:
+        # Group `@Key` directives with their following chord token when no `|` separator is used
         toks = raw.split()
-        if len(toks) > 1:
-            raw_bars = toks
+        grouped: list[str] = []
+        pending_dir: str | None = None
+        for tk in toks:
+            if tk.startswith("@"):
+                pending_dir = tk
+            elif pending_dir is not None:
+                grouped.append(f"{pending_dir} {tk}")
+                pending_dir = None
+            else:
+                grouped.append(tk)
+        if len(grouped) > 1:
+            raw_bars = grouped
 
     bpb = _beats_per_bar_local(time_sig)
     has_explicit = any(":" in seg for seg in raw_bars)
-    out: list[tuple[float, float, str, int]] = []
+    out: list[tuple[float, float, str, int, str, bool]] = []
+    cur_key = (key or "C major").strip() or "C major"
+    pending_key: str | None = None
+
+    # Parse each segment into `[(mod_key_or_None, chord_token), ...]`
+    bar_entries: list[list[tuple[str | None, str]]] = []
+    for seg in raw_bars:
+        entries: list[tuple[str | None, str]] = []
+        for tk in seg.split():
+            mk = parse_modulation_directive(tk)
+            if mk is not None:
+                pending_key = mk
+            else:
+                entries.append((pending_key, tk))
+                pending_key = None
+        if entries:
+            bar_entries.append(entries)
+    if not bar_entries:
+        raise ValueError("Chord progression contains no chord symbols")
 
     if not has_explicit:
         cur_beat = 0.0
-        for bar_idx, bar_str in enumerate(raw_bars):
-            bar_tokens = bar_str.split()
-            slot_dur = bpb / max(1, len(bar_tokens))
-            for i, tok in enumerate(bar_tokens):
-                out.append((cur_beat + i * slot_dur, slot_dur, tok, bar_idx))
+        for bar_idx, entries in enumerate(bar_entries):
+            slot_dur = bpb / max(1, len(entries))
+            for i, (mk, tok) in enumerate(entries):
+                is_mod = False
+                if mk is not None:
+                    is_mod = (mk.lower() != cur_key.lower())
+                    cur_key = mk
+                out.append((cur_beat + i * slot_dur, slot_dur, tok, bar_idx, cur_key, is_mod))
             cur_beat += bpb
         return out
 
     cur_beat = 0.0
-    for bar_str in raw_bars:
-        bar_tokens = bar_str.split()
-        parsed = [split_chord_duration(t) for t in bar_tokens]
-        explicit_sum = sum(d for _, d in parsed if d is not None)
-        n_auto = sum(1 for _, d in parsed if d is None)
+    for entries in bar_entries:
+        parsed = [(mk, *split_chord_duration(t)) for mk, t in entries]
+        explicit_sum = sum(d for _mk, _s, d in parsed if d is not None)
+        n_auto = sum(1 for _mk, _s, d in parsed if d is None)
         if n_auto == len(parsed):
             auto_dur = bpb / max(1, len(parsed))
         elif n_auto > 0:
@@ -508,12 +562,21 @@ def resolve_progression_slot_timings(
             auto_dur = (rem / n_auto) if rem > 1e-6 else (bpb / max(1, len(parsed)))
         else:
             auto_dur = bpb
-        for sym, d in parsed:
+        for mk, sym, d in parsed:
+            is_mod = False
+            if mk is not None:
+                is_mod = (mk.lower() != cur_key.lower())
+                cur_key = mk
             dur = float(d) if d is not None else float(auto_dur)
             b_idx = int(math.floor((cur_beat + 1e-6) / max(1e-6, bpb)))
-            out.append((cur_beat, dur, sym, b_idx))
+            out.append((cur_beat, dur, sym, b_idx, cur_key, is_mod))
             cur_beat += dur
     return out
+
+
+def resolve_progression_slot_timings(progression: str, *, time_sig: str = "4/4") -> list[tuple[float, float, str, int]]:
+    """Resolve one cycle of `progression` into `(start_beat, dur_beats, symbol, bar_index)` slots."""
+    return [(st, dur, sym, bi) for st, dur, sym, bi, _sk, _im in resolve_progression_slot_timings_with_keys(progression, key="C major", time_sig=time_sig)]
 
 
 def count_progression_beats(progression: str, *, time_sig: str = "4/4") -> float:
@@ -562,13 +625,13 @@ def parse_progression(
 def count_progression_bars(progression: str, *, time_sig: str = "4/4") -> int | float:
     """Count the natural bar length of a chord progression string (e.g. `'Am | F | G'` -> 3).
 
-    When explicit `:beats` durations are used (e.g. `'i:3 | IV:1 | VII:2 | V7:2'` -> `2`,
-    or `'i:2 | IV | VII | i'` -> `3.5`), returns exact `total_beats / beats_per_bar`.
+    When explicit `:beats` durations or `@Key` directives are used, returns exact
+    `total_beats / beats_per_bar`.
     """
     raw = (progression or "").strip()
     if not raw:
         return 1
-    if ":" in raw:
+    if ":" in raw or "@" in raw:
         try:
             bpb = _beats_per_bar_local(time_sig)
             bars_f = count_progression_beats(raw, time_sig=time_sig) / max(1e-6, bpb)
@@ -692,19 +755,29 @@ def resolve_chord_symbol_name(token: str, *, key: str = "C major") -> str:
 
 
 def format_progression_preview(progression: str, *, key: str = "C major") -> str:
-    """Resolve Roman numerals in a chord progression string into sounding chord names for `key`."""
+    """Resolve Roman numerals in a chord progression string (including `@Key` modulations) into sounding names."""
     raw = (progression or "").strip()
     if not raw:
         return ""
+    cur_key = key
 
     def _fmt_tok(tok: str) -> str:
+        nonlocal cur_key
+        if tok.startswith("@"):
+            try:
+                mk = parse_modulation_directive(tok)
+                if mk:
+                    cur_key = mk
+                    return f"→ {mk}"
+            except ValueError:
+                return tok
         if ":" in tok:
             try:
                 sym, dur = split_chord_duration(tok)
-                return format_chord_duration(resolve_chord_symbol_name(sym, key=key), dur)
+                return format_chord_duration(resolve_chord_symbol_name(sym, key=cur_key), dur)
             except ValueError:
                 return tok
-        return resolve_chord_symbol_name(tok, key=key)
+        return resolve_chord_symbol_name(tok, key=cur_key)
 
     if "|" in raw:
         bars = []
@@ -728,13 +801,13 @@ def generate_chord_phrase(
     gate: float = 0.95,
     time_sig: str = "4/4",
     name: str = "",
+    include_initial_key_change: bool = False,
 ) -> dict[str, Any]:
     """Generate a canonical block-chord `phrase` payload from a chord progression.
 
-    When `bars` is `None` or `"auto"`, matches the natural bar count of `progression`
-    (`count_progression_bars(progression, time_sig=...)`) instead of truncating or padding.
-    Supports `voicing="smooth"` for automatic minimal-motion voice leading (`SPEC-081`)
-    and per-chord `:beats` durations (`WRK-087`).
+    Supports `voicing="smooth"` minimal-motion voice leading (`SPEC-081`), per-chord `:beats`
+    durations (`WRK-087`), and inline `@Root_mode` modulations (`WRK-089`) which automatically
+    populate `key_changes` for Piano Roll & Sheet notation when modulations occur.
     """
     ts_clean = str(time_sig or "4/4").strip() or "4/4"
     if bars is None or (isinstance(bars, str) and bars.strip().lower() in ("", "auto", "none")):
@@ -747,28 +820,51 @@ def generate_chord_phrase(
     if v_norm not in VALID_VOICINGS:
         raise ValueError(f"Unsupported voicing `{voicing}` (expected one of {', '.join(VALID_VOICINGS)})")
     g_ratio = max(0.1, min(1.0, float(gate)))
-    slots = parse_progression(progression, total_bars, time_sig=ts_clean)
+    bpb = _beats_per_bar_local(ts_clean)
+    total_beats = total_bars * bpb
+    cycle = resolve_progression_slot_timings_with_keys(progression, key=key, time_sig=ts_clean)
+    cycle_beats = sum(d for _, d, _, _, _, _ in cycle)
+    if cycle_beats <= 1e-6:
+        raise ValueError("Chord progression has zero total duration")
+
     notes: list[dict[str, Any]] = []
     prev_voiced: list[int] = []
     key_pc, _ = parse_key_signature(key)
     center_midi = (int(octave) + 1) * 12 + key_pc
-    for st, dur, tok in slots:
-        raw_pitches = parse_chord_symbol(tok, key=key, octave=octave, voicing="close" if v_norm == "smooth" else v_norm)
-        if v_norm == "smooth" and raw_pitches:
-            pitches = _smooth_voice_next(
-                prev_voiced,
-                raw_pitches,
-                center_midi=center_midi,
-                has_slash_bass=("/" in tok),
-            )
-            prev_voiced = list(pitches)
-        else:
-            pitches = raw_pitches
-            if pitches:
+    key_changes_map: dict[int, str] = {}
+    if include_initial_key_change:
+        key_changes_map[1] = key
+
+    offset = 0.0
+    last_emitted_key = key
+    while offset < total_beats - 1e-6:
+        for st_rel, dur_rel, tok, _b_rel, slot_key, _is_mod in cycle:
+            st = offset + st_rel
+            if st >= total_beats - 1e-6:
+                break
+            dur = min(dur_rel, total_beats - st)
+            if slot_key.lower() != last_emitted_key.lower():
+                bar_1 = int(math.floor((st + 1e-6) / max(1e-6, bpb))) + 1
+                key_changes_map[bar_1] = slot_key
+                last_emitted_key = slot_key
+            raw_pitches = parse_chord_symbol(tok, key=slot_key, octave=octave, voicing="close" if v_norm == "smooth" else v_norm)
+            if v_norm == "smooth" and raw_pitches:
+                pitches = _smooth_voice_next(
+                    prev_voiced,
+                    raw_pitches,
+                    center_midi=center_midi,
+                    has_slash_bass=("/" in tok),
+                )
                 prev_voiced = list(pitches)
-        ndur = max(0.0625, dur * g_ratio)
-        for p in pitches:
-            notes.append(_make_note(p, st, ndur, velocity=velocity))
+            else:
+                pitches = raw_pitches
+                if pitches:
+                    prev_voiced = list(pitches)
+            ndur = max(0.0625, dur * g_ratio)
+            for p in pitches:
+                notes.append(_make_note(p, st, ndur, velocity=velocity))
+        offset += cycle_beats
+
     notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
     out: dict[str, Any] = {
         "name": name or f"Chords ({progression.strip()[:24]})",
@@ -779,6 +875,8 @@ def generate_chord_phrase(
     }
     if ts_clean != "4/4":
         out["time_sig"] = ts_clean
+    if key_changes_map:
+        out["key_changes"] = [{"bar": b, "key": k} for b, k in sorted(key_changes_map.items())]
     return out
 
 

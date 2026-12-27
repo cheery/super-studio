@@ -198,6 +198,7 @@ class RunnerProceduralMixin:
         velocity: int = 84,
         gate: float = 0.95,
         time_sig: str = "4/4",
+        key_override: str | None = None,
         name: str = "",
         label: str = "",
     ) -> Node:
@@ -218,7 +219,12 @@ class RunnerProceduralMixin:
                 label=f"Chords: {prog_text[:20]}",
             )
 
-        key_str, resolved_key_id = self._resolve_key_only(graph, key_node_id=key_node_id)
+        ko_clean = str(key_override or "").strip()
+        if ko_clean:
+            key_str = ko_clean
+            resolved_key_id = None
+        else:
+            key_str, resolved_key_id = self._resolve_key_only(graph, key_node_id=key_node_id)
         is_auto_bars = bars is None or (isinstance(bars, str) and bars.strip().lower() in ("", "auto", "none"))
         bars_param: float | str = "auto" if is_auto_bars else float(bars)
         ts_clean = str(time_sig or "4/4").strip() or "4/4"
@@ -232,6 +238,7 @@ class RunnerProceduralMixin:
             gate=float(gate),
             time_sig=ts_clean,
             name=name,
+            include_initial_key_change=bool(ko_clean),
         )
         inputs: dict[str, str] = {"progression": prog_node.id}
         if resolved_key_id is not None:
@@ -245,6 +252,8 @@ class RunnerProceduralMixin:
         }
         if ts_clean != "4/4":
             params["time_sig"] = ts_clean
+        if ko_clean:
+            params["key_override"] = ko_clean
         disp = name or payload["name"]
         return graph.derive(
             "phrase.chords",
@@ -938,8 +947,12 @@ class RunnerProceduralMixin:
             payload = self._compute_phrase_transpose_payload(src, int(params.get("semitones", 0)))
         elif command == "phrase.chords":
             prog_node = graph.get(inputs["progression"][0])
-            key_id = inputs["key"][0] if "key" in inputs else None
-            key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
+            ko_clean = str(params.get("key_override") or "").strip()
+            if ko_clean:
+                key_str = ko_clean
+            else:
+                key_id = inputs["key"][0] if "key" in inputs else None
+                key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
             raw_bars = params.get("bars", "auto")
             bars_eval: float | str = (
                 "auto"
@@ -956,6 +969,7 @@ class RunnerProceduralMixin:
                 gate=float(params.get("gate", 0.95)),
                 time_sig=str(params.get("time_sig") or "4/4"),
                 name=custom_name,
+                include_initial_key_change=bool(ko_clean),
             )
         elif command == "phrase.euclidean":
             k_val = int(graph.get(inputs["k"][0]).as_decimal()) if "k" in inputs else int(params.get("k", 5))

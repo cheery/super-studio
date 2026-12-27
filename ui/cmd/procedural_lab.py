@@ -231,10 +231,12 @@ class CmdProceduralLabMixin:
             gate = float(kw.get("gate", "0.95"))
             ts_val = str(kw.get("time_sig", "4/4") or "4/4").strip()
             key_nid = self._resolve_node_ref(kw["key_id"]) if kw.get("key_id") else None
+            key_ov = str(kw.get("key") or kw.get("key_override") or "").strip() or None
             res = c.command_procedural_phrase("chords", {
                 "progression": prog if not prog_nid else None,
                 "progression_node_id": prog_nid,
                 "key_node_id": key_nid,
+                "key_override": key_ov,
                 "bars": bars_val,
                 "voicing": voicing,
                 "octave": octave,
@@ -1041,8 +1043,8 @@ class CmdProceduralLabMixin:
             canon = format_command("key.detect", pid, bind=bind)
             return f"Detected key: {res['key']}", res, True, canon
 
-        # ---- Functional Harmony Chord Generator (`SPEC-081` / `WRK-083` / `WRK-088`) ----
-        if v in ("harmony.generate", "harmony.from_melody", "harmony.inpaint", "harmony.substitute", "harmony.analyze", "harmony.read_phrase"):
+        # ---- Functional Harmony Chord Generator (`SPEC-081` / `WRK-083` / `WRK-088` / `WRK-089`) ----
+        if v in ("harmony.generate", "harmony.from_melody", "harmony.inpaint", "harmony.substitute", "harmony.analyze", "harmony.read_phrase", "harmony.modulate"):
             from core.harmony import (
                 analyze_progression,
                 extract_progression_from_phrase,
@@ -1052,6 +1054,7 @@ class CmdProceduralLabMixin:
                 replace_progression_slot,
                 suggest_substitutes,
             )
+            from core.modulation import build_modulation_progression, find_pivot_chords
 
             key_str = str(kw.get("key") or "").strip()
             key_nid = self._resolve_node_ref(kw["key_id"]) if kw.get("key_id") else None
@@ -1071,10 +1074,72 @@ class CmdProceduralLabMixin:
                         "is_borrowed": s.is_borrowed,
                         "is_modal_color": s.is_modal_color,
                         "dur_beats": s.dur_beats,
+                        "slot_key": s.slot_key,
+                        "is_modulation": s.is_modulation,
                         "explanation": s.explanation,
                     }
                     for s in slots
                 ]
+
+            if v == "harmony.modulate":
+                to_key = str(kw.get("to") or (args[0] if args else "")).strip()
+                if not to_key:
+                    raise ValueError('Usage: harmony.modulate to="Eb lydian" [from="C dorian"] [style=pivot|dominant|parallel|direct] [bars_a=4] [bars_b=4] [spice=0.40] [seed=42] [create=false]')
+                from_key = str(kw.get("from") or key_str).strip() or key_str
+                style_v = str(kw.get("style", "pivot")).strip().lower()
+                ba = int(kw.get("bars_a", "4"))
+                bb = int(kw.get("bars_b", "4"))
+                sec_a = str(kw.get("section_a", "verse"))
+                sec_b = str(kw.get("section_b", "chorus"))
+                sp = float(kw.get("spice", "0.40"))
+                seed_v = int(kw.get("seed", "42"))
+                create_p = _as_bool(kw.get("create"), False)
+                plan = build_modulation_progression(
+                    from_key=from_key,
+                    to_key=to_key,
+                    style=style_v,
+                    bars_a=ba,
+                    bars_b=bb,
+                    section_a=sec_a,
+                    section_b=sec_b,
+                    spice=sp,
+                    seed=seed_v,
+                )
+                pivs = [
+                    {"sounding_name": p.sounding_name, "from_token": p.from_token, "to_token": p.to_token, "explanation": p.explanation}
+                    for p in find_pivot_chords(plan.from_key, plan.to_key, limit=4)
+                ]
+                data = {
+                    "progression": plan.progression,
+                    "sounding_progression": plan.sounding_progression,
+                    "from_key": plan.from_key,
+                    "to_key": plan.to_key,
+                    "style": plan.style,
+                    "bridge_chord": plan.bridge_chord,
+                    "bridge_explanation": plan.bridge_explanation,
+                    "key_changes": list(plan.key_changes),
+                    "pivots": pivs,
+                    "slots": _pack_slots(plan.slots),
+                }
+                changed = False
+                if create_p:
+                    use_ko = plan.from_key if plan.from_key.lower() != key_str.lower() else None
+                    res = c.command_procedural_phrase("chords", {
+                        "progression": plan.progression,
+                        "key_node_id": None if use_ko else key_nid,
+                        "key_override": use_ko,
+                        "bars": "auto",
+                        "voicing": str(kw.get("voicing", "smooth")),
+                        "octave": int(kw.get("octave", "3")),
+                        "gate": float(kw.get("gate", "0.95")),
+                        "time_sig": str(kw.get("time_sig", "4/4")),
+                        "name": kw.get("name", f"Mod {plan.from_key} -> {plan.to_key}"),
+                    })
+                    data["node"] = res["node"]
+                    self._call_hook("on_node_selected", str(res["node"]["id"]))
+                    changed = True
+                canon = format_command("harmony.modulate", to=plan.to_key, style=style_v, bars_a=ba, bars_b=bb, spice=sp, seed=seed_v, create=create_p if create_p else None)
+                return f"Modulated {plan.from_key} -> {plan.to_key} ({style_v}): {plan.progression}", data, changed, canon
 
             if v == "harmony.read_phrase":
                 if len(args) < 1 and not kw.get("phrase"):

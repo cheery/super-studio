@@ -83,6 +83,12 @@ Avaa yläpalkista **`ƒ Lab`** ja oikealta välilehti **`♫ Chd`**. Jos haluat 
 - **`⇄ Wide`-tilassa (`♬ Keys`):** Klikkaa yläoikealta **`♬ Keys`** → esiin aukeaa klikattava 1.5 oktaavin minikoskettimisto (`C3–G4`), jossa voit klikkailla oman soinnun, kuunnella sen **`▶ Hear`**-napilla ja lisätä sen suoraan **`+ Add Chord`** / **`↻ Replace #N`**!
 - **Järjestyksen vaihto (`◀` / `▶`):** Step 2:n **`◀`** ja **`▶`** -napit siirtävät valittua sointukorttia (kestoineen ja `★ Pin`-lukituksineen) vasemmalle tai oikealle.
 
+### Tapa F · Modulaatiot kesken kappaleen (`→ Mod`, Pivot/Dom V7/Parallel/Direct & `◆ Own Key`)
+1. Klikkaa **`→ Mod`** (sivupalkin yläreunasta tai Wide-tilasta) → aukeaa violetti modulaatiopalkki.
+2. Valitse kohdesävellaji **`→ To:`** (esim. `C dorian` → **`Eb lydian`**) ja katso alapuolelta reaaliaikaiset **yhteiset Pivot-soinnut** (`Shared Pivots: Gm (v→iii) · Bb (VII→V)`).
+3. Valitse modulaatiotyyli (**`Pivot`** = yhteinen kääntösointu, **`Dom V7`** = vetävä `ii–V7`-valmistelu, **`Parallel`** = sama pohjasävel & uusi moodi, **`Direct`** = suora nosto) ja paina **`✦ Gen Mod`** — tai aseta modulaatioraja itse valitulle kortille napilla **`→ Set @#N`** (`@Eb_lydian`).
+4. Haluatko tehdä kokonaisen B-osan toisessa sävellajissa rikkomatta A-osaa? Klikkaa **`◆ Own Key`** — tällöin `✦ Drop on Board` lukitsee fraasin omaan paikalliseen sävellajiinsa eikä sido sitä `#project.key`:hin! Kaikki modulaatiot kirjoittavat lisäksi **`key_changes`**-merkit automaattisesti, joten Piano Roll vaihtaa asteikkovärityksen juuri modulaatiotahdista eteenpäin.
+
 ---
 
 ## 5. Korvaavien sointujen (*Substitutes*) värikoodit
@@ -207,6 +213,12 @@ harmony.from_melody <melody_phrase_id> section=chorus spice=0.40
 
 # Ehdota korvaavia sointuja tiettyyn tahtiin (0-pohjainen indeksi)
 harmony.substitute "i | IV | VII | i" 1 spice=0.40
+
+# Generoi moduloiva sointukulku (esim. C dorian -> Eb lydian Pivot-sillalla)
+harmony.modulate to="Eb lydian" from="C dorian" style=pivot bars_a=4 bars_b=4
+
+# Luo erillinen sointufraasi omassa paikallisessa sävellajissaan (ei muutu #project.key:n mukana)
+phrase.chords "i | IV | VII | v | @Eb_lydian I | II | V | I" key="C dorian" voicing=smooth
 
 # Lue sointukulku & tarkat kestot käsin piirretystä tai MIDI:llä soitetusta fraasista
 harmony.read_phrase <chord_phrase_id>

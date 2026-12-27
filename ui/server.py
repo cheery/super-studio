@@ -1012,6 +1012,7 @@ class StudioApp:
                     velocity=int(body.get("velocity", 84)),
                     gate=float(body.get("gate", 0.95)),
                     time_sig=str(body.get("time_sig") or "4/4"),
+                    key_override=str(body["key_override"]) if body.get("key_override") else None,
                     name=name,
                     label=label,
                 )
