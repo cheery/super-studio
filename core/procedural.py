@@ -240,6 +240,53 @@ def _apply_voicing(pitches: list[int], voicing: str) -> list[int]:
     return sorted({_clamp_pitch(root - 12), *(_clamp_pitch(p) for p in upper)})
 
 
+def split_chord_duration(token: str) -> tuple[str, float | None]:
+    """Split an optional `:beats` suffix from a chord token (e.g. `'IV:2'` -> `('IV', 2.0)`).
+
+    Accepts integer or decimal beat lengths (`IV:1`, `IV:2`, `IV:3`, `IV:1.5`, `IV:2b`).
+    Returns `(symbol, None)` when no explicit duration is attached.
+    """
+    raw = (token or "").strip()
+    if ":" not in raw:
+        return raw, None
+    sym, dur_s = raw.rsplit(":", 1)
+    sym = sym.strip()
+    dur_clean = dur_s.strip().lower()
+    if dur_clean.endswith("b"):
+        dur_clean = dur_clean[:-1].strip()
+    if not dur_clean:
+        raise ValueError(f"Empty beat duration after `:` in chord token `{token}`")
+    try:
+        val = float(dur_clean)
+    except ValueError as exc:
+        raise ValueError(f"Invalid beat duration `{dur_s}` in chord token `{token}`") from exc
+    if not math.isfinite(val) or val <= 0.0 or val > 32.0:
+        raise ValueError(f"Chord beat duration must be in (0, 32], got {val} in `{token}`")
+    return sym, val
+
+
+def format_chord_duration(
+    symbol: str,
+    dur_beats: float | None,
+    *,
+    default_beats: float | None = None,
+) -> str:
+    """Attach a concise `:beats` suffix unless `dur_beats` is unset or matches `default_beats`."""
+    sym = (symbol or "").strip()
+    if dur_beats is None:
+        return sym
+    val = float(dur_beats)
+    if not math.isfinite(val) or val <= 0.0 or val > 32.0:
+        raise ValueError(f"Chord beat duration must be in (0, 32], got {dur_beats}")
+    if default_beats is not None and abs(val - float(default_beats)) < 1e-6:
+        return sym
+    if abs(val - round(val)) < 1e-6:
+        ds = str(int(round(val)))
+    else:
+        ds = f"{val:.3f}".rstrip("0").rstrip(".")
+    return f"{sym}:{ds}"
+
+
 def parse_chord_symbol(
     token: str,
     *,
@@ -247,8 +294,8 @@ def parse_chord_symbol(
     octave: int = 3,
     voicing: str = "close",
 ) -> list[int]:
-    """Parse a letter chord (`Am7`, `F#m`, `C/E`) or Roman numeral (`i`, `VI`, `V7`) into MIDI pitches."""
-    raw = token.strip()
+    """Parse a letter chord (`Am7`, `F#m`, `C/E`) or Roman numeral (`i`, `VI`, `V7`), with optional `:beats`."""
+    raw, _dur = split_chord_duration(token)
     if not raw or raw.lower() in ("_", ".", "-", "nc", "n.c.", "rest"):
         return []
     if not (0 <= int(octave) <= 8):
@@ -411,16 +458,17 @@ def _smooth_voice_next(
     return sorted(set(chosen))
 
 
-def parse_progression(
+def resolve_progression_slot_timings(
     progression: str,
-    total_bars: float,
     *,
     time_sig: str = "4/4",
-) -> list[tuple[float, float, str]]:
-    """Parse pipe-separated bar chords (`'Am | F | C | G'` or `'Am F | C G'`) tiled across `total_bars`."""
-    bars = float(total_bars)
-    if bars <= 0:
-        raise ValueError(f"total_bars must be > 0, got {total_bars}")
+) -> list[tuple[float, float, str, int]]:
+    """Resolve one cycle of `progression` into `(start_beat, dur_beats, symbol, bar_index)` slots.
+
+    Supports both classic equal-split bars (`'Am | F | C | G'`, `'Am F | C G'`) and explicit
+    per-chord beat durations (`'i:2 | IV:2 | VII:3 | V7:1'`, `'Am:3 F | C:2 G:2'`, `'i:1.5 IV:2.5'`).
+    When no `:beats` suffix is present, timing is bit-exact identical to classic bar division.
+    """
     raw = (progression or "").strip()
     if not raw:
         raise ValueError("Chord progression string must not be empty")
@@ -428,29 +476,81 @@ def parse_progression(
     raw_bars = [seg.strip() for seg in raw.split("|") if seg.strip()] if "|" in raw else [raw]
     if not raw_bars:
         raise ValueError("Chord progression contains no bars")
-
-    # If no pipe was given and there are multiple whitespace tokens, treat each token as 1 bar
     if "|" not in raw:
         toks = raw.split()
         if len(toks) > 1:
             raw_bars = toks
 
     bpb = _beats_per_bar_local(time_sig)
-    events: list[tuple[float, float, str]] = []
-    total_beats = bars * bpb
-    bar_idx = 0
+    has_explicit = any(":" in seg for seg in raw_bars)
+    out: list[tuple[float, float, str, int]] = []
+
+    if not has_explicit:
+        cur_beat = 0.0
+        for bar_idx, bar_str in enumerate(raw_bars):
+            bar_tokens = bar_str.split()
+            slot_dur = bpb / max(1, len(bar_tokens))
+            for i, tok in enumerate(bar_tokens):
+                out.append((cur_beat + i * slot_dur, slot_dur, tok, bar_idx))
+            cur_beat += bpb
+        return out
+
     cur_beat = 0.0
-    while cur_beat < total_beats - 1e-6:
-        bar_str = raw_bars[bar_idx % len(raw_bars)]
+    for bar_str in raw_bars:
         bar_tokens = bar_str.split()
-        bar_len = min(bpb, total_beats - cur_beat)
-        slot_dur = bar_len / max(1, len(bar_tokens))
-        for i, tok in enumerate(bar_tokens):
-            st = cur_beat + i * slot_dur
-            if st < total_beats - 1e-6:
-                events.append((st, min(slot_dur, total_beats - st), tok))
-        cur_beat += bpb
-        bar_idx += 1
+        parsed = [split_chord_duration(t) for t in bar_tokens]
+        explicit_sum = sum(d for _, d in parsed if d is not None)
+        n_auto = sum(1 for _, d in parsed if d is None)
+        if n_auto == len(parsed):
+            auto_dur = bpb / max(1, len(parsed))
+        elif n_auto > 0:
+            rem = bpb - explicit_sum
+            auto_dur = (rem / n_auto) if rem > 1e-6 else (bpb / max(1, len(parsed)))
+        else:
+            auto_dur = bpb
+        for sym, d in parsed:
+            dur = float(d) if d is not None else float(auto_dur)
+            b_idx = int(math.floor((cur_beat + 1e-6) / max(1e-6, bpb)))
+            out.append((cur_beat, dur, sym, b_idx))
+            cur_beat += dur
+    return out
+
+
+def count_progression_beats(progression: str, *, time_sig: str = "4/4") -> float:
+    """Return the exact total duration in beats of one cycle of `progression`."""
+    raw = (progression or "").strip()
+    if not raw:
+        return _beats_per_bar_local(time_sig)
+    cycle = resolve_progression_slot_timings(raw, time_sig=time_sig)
+    return sum(d for _, d, _, _ in cycle)
+
+
+def parse_progression(
+    progression: str,
+    total_bars: float,
+    *,
+    time_sig: str = "4/4",
+) -> list[tuple[float, float, str]]:
+    """Parse pipe-separated bar chords (including `:beats` durations) tiled across `total_bars`."""
+    bars = float(total_bars)
+    if bars <= 0:
+        raise ValueError(f"total_bars must be > 0, got {total_bars}")
+    bpb = _beats_per_bar_local(time_sig)
+    total_beats = bars * bpb
+    cycle = resolve_progression_slot_timings(progression, time_sig=time_sig)
+    cycle_beats = sum(d for _, d, _, _ in cycle)
+    if cycle_beats <= 1e-6:
+        raise ValueError("Chord progression has zero total duration")
+
+    events: list[tuple[float, float, str]] = []
+    offset = 0.0
+    while offset < total_beats - 1e-6:
+        for st_rel, dur, sym, _b_idx in cycle:
+            st = offset + st_rel
+            if st >= total_beats - 1e-6:
+                break
+            events.append((st, min(dur, total_beats - st), sym))
+        offset += cycle_beats
     return events
 
 
@@ -459,15 +559,24 @@ def parse_progression(
 # ---------------------------------------------------------------------------
 
 
-def count_progression_bars(progression: str) -> int:
+def count_progression_bars(progression: str, *, time_sig: str = "4/4") -> int | float:
     """Count the natural bar length of a chord progression string (e.g. `'Am | F | G'` -> 3).
 
-    Matches `parse_progression()` bar-splitting rules exactly so callers (`bars="auto"`)
-    never truncate odd-length (3, 5, 6, 7, 12...) progressions.
+    When explicit `:beats` durations are used (e.g. `'i:3 | IV:1 | VII:2 | V7:2'` -> `2`,
+    or `'i:2 | IV | VII | i'` -> `3.5`), returns exact `total_beats / beats_per_bar`.
     """
     raw = (progression or "").strip()
     if not raw:
         return 1
+    if ":" in raw:
+        try:
+            bpb = _beats_per_bar_local(time_sig)
+            bars_f = count_progression_beats(raw, time_sig=time_sig) / max(1e-6, bpb)
+            if abs(bars_f - round(bars_f)) < 1e-6:
+                return max(1, int(round(bars_f)))
+            return round(bars_f, 4)
+        except ValueError:
+            pass
     if "|" in raw:
         raw_bars = [seg.strip() for seg in raw.split("|") if seg.strip()]
         return max(1, len(raw_bars))
@@ -517,10 +626,15 @@ def chord_presets_for_key(key: str = "C major") -> list[tuple[str, str]]:
 def resolve_chord_symbol_name(token: str, *, key: str = "C major") -> str:
     """Resolve a Roman numeral chord token (e.g. `vi` in `F major` -> `'Dm'`) for live UI preview.
 
-    Literal letter chords (`Am7`, `G`, `C/E`), rests (`_`, `NC`), or incomplete mid-edit tokens
-    are returned unchanged so the preview never errors while the user is typing.
+    Literal letter chords (`Am7`, `G`, `C/E`), optional `:beats` suffixes (`IV:2`), rests (`_`, `NC`),
+    or incomplete mid-edit tokens are handled gracefully so live previews never error while typing.
     """
     raw = (token or "").strip()
+    if ":" in raw:
+        try:
+            raw, _dur = split_chord_duration(raw)
+        except ValueError:
+            return raw
     if not raw or raw.lower() in ("_", ".", "-", "nc", "n.c.", "rest"):
         return raw
 
@@ -582,15 +696,25 @@ def format_progression_preview(progression: str, *, key: str = "C major") -> str
     raw = (progression or "").strip()
     if not raw:
         return ""
+
+    def _fmt_tok(tok: str) -> str:
+        if ":" in tok:
+            try:
+                sym, dur = split_chord_duration(tok)
+                return format_chord_duration(resolve_chord_symbol_name(sym, key=key), dur)
+            except ValueError:
+                return tok
+        return resolve_chord_symbol_name(tok, key=key)
+
     if "|" in raw:
         bars = []
         for seg in raw.split("|"):
             s = seg.strip()
             if not s:
                 continue
-            bars.append(" ".join(resolve_chord_symbol_name(tok, key=key) for tok in s.split()))
+            bars.append(" ".join(_fmt_tok(tok) for tok in s.split()))
         return " | ".join(bars)
-    return " ".join(resolve_chord_symbol_name(tok, key=key) for tok in raw.split())
+    return " ".join(_fmt_tok(tok) for tok in raw.split())
 
 
 def generate_chord_phrase(
@@ -608,11 +732,13 @@ def generate_chord_phrase(
     """Generate a canonical block-chord `phrase` payload from a chord progression.
 
     When `bars` is `None` or `"auto"`, matches the natural bar count of `progression`
-    (`count_progression_bars(progression)`) instead of truncating or padding.
-    Supports `voicing="smooth"` for automatic minimal-motion voice leading (`SPEC-081`).
+    (`count_progression_bars(progression, time_sig=...)`) instead of truncating or padding.
+    Supports `voicing="smooth"` for automatic minimal-motion voice leading (`SPEC-081`)
+    and per-chord `:beats` durations (`WRK-087`).
     """
+    ts_clean = str(time_sig or "4/4").strip() or "4/4"
     if bars is None or (isinstance(bars, str) and bars.strip().lower() in ("", "auto", "none")):
-        total_bars = float(count_progression_bars(progression))
+        total_bars = float(count_progression_bars(progression, time_sig=ts_clean))
     else:
         total_bars = float(bars)
     if total_bars <= 0 or total_bars > 64:
@@ -621,7 +747,6 @@ def generate_chord_phrase(
     if v_norm not in VALID_VOICINGS:
         raise ValueError(f"Unsupported voicing `{voicing}` (expected one of {', '.join(VALID_VOICINGS)})")
     g_ratio = max(0.1, min(1.0, float(gate)))
-    ts_clean = str(time_sig or "4/4").strip() or "4/4"
     slots = parse_progression(progression, total_bars, time_sig=ts_clean)
     notes: list[dict[str, Any]] = []
     prev_voiced: list[int] = []

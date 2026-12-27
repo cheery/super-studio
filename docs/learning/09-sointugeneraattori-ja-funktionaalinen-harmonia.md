@@ -64,10 +64,10 @@ Avaa yläpalkista **`ƒ Lab`** ja oikealta välilehti **`♫ Chd`**. Jos haluat 
 2. Valitse `♫ Chd`:ssa osio (esim. `Verse`), mauste (`Rich`) ja halutessasi pituus alarivistä (`4`, `8`, `12` tai `16 bars`).
 3. Paina **`✦ Gen`** — kone luo toimivan kierron ja soittaa heti ensimmäisen soinnun. Paina **`▶ Hear Progression`** kuullaksesi koko kierron!
 
-### Tapa B · Pitkä kierto pala palalta (`+ Bar` / `− Bar`)
+### Tapa B · Pitkä kierto pala palalta (`+ Bar` / `− Bar`) & soinnun pituus (`Len: 1b..8b`)
 1. Aloita 4 tahdin ytimestä.
 2. Paina **`+ Bar`** — kone lisää uuden tahdin perään, **säilyttää kaikki aiemmat sointusi koskemattomina**, täyttää uuden tahdin harmonisesti jatkuvaksi ja soittaa sen heti korvillesi.
-3. Voit rakentaa näin jopa **16 tahdin** kiertoja (`B1..B16`) ja muokata mitä tahansa tahtia klikkaamalla sen korttia.
+3. Voit rakentaa näin jopa **16 soinnun** kiertoja ja säätää **minkä tahansa yksittäisen soinnun pituuden iskuina** valitsemalla kortin ja klikkaamalla **`Len: 1b · 2b · 3b · 4b · 6b · 8b`** (tai kirjoittamalla tekstikenttään esim. `i:3 | IV:1 | VII:2 | V7:2` tai `i:1.5 | IV:2.5`). Näin saat vaivatta 1 beatin etuiskusointuja, 3+1-synkooppeja tai 6–8 beatin pitkiä lepojaksoja!
 
 ### Tapa C · Pin & Inpaint (lukitse parhaat, arvo loput)
 1. Klikkaa lempisointuasi (esim. tahti 2 `IV`) ja paina selitelaatikon oikeasta reunasta **`☆ Pin Bar`** → muuttuu keltaiseksi **`★ Pinned`** -tähdeksi.
@@ -203,6 +203,6 @@ harmony.from_melody <melody_phrase_id> section=chorus spice=0.40
 # Ehdota korvaavia sointuja tiettyyn tahtiin (0-pohjainen indeksi)
 harmony.substitute "i | IV | VII | i" 1 spice=0.40
 
-# Luo varsinainen sointufraasi sulavalla äänenkuljetuksella
-phrase.chords "i | IV | VII | i" voicing=smooth octave=3 gate=0.95
+# Luo varsinainen sointufraasi sulavalla äänenkuljetuksella (myös omilla `:beats`-kestoilla!)
+phrase.chords "i:3 | IV:1 | VII:2 | V7:2" voicing=smooth octave=3 gate=0.95
 ```

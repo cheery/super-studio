@@ -17,12 +17,14 @@ from core.harmony import (
     modal_characteristic_pcs,
     mode_characteristic_summary,
     replace_progression_slot,
+    set_progression_slot_duration,
     split_progression_bars,
     suggest_substitutes,
 )
 from core.procedural import (
     chord_presets_for_key,
     count_progression_bars,
+    count_progression_beats,
     generate_chord_phrase,
     parse_chord_symbol,
     parse_key_signature,
@@ -70,6 +72,22 @@ _CANON_ROOT_BY_PC: tuple[str, ...] = ("C", "C#", "D", "Eb", "E", "F", "F#", "G",
 _MAX_CHORD_CARDS_COMPACT = 8
 _MAX_CHORD_CARDS_WIDE = 16
 _MAX_SUB_BUTTONS = 6
+
+_CHORD_DUR_OPTS: tuple[tuple[str, float, str], ...] = (
+    ("btn_lab_chd_dur_1", 1.0, "1b"),
+    ("btn_lab_chd_dur_2", 2.0, "2b"),
+    ("btn_lab_chd_dur_3", 3.0, "3b"),
+    ("btn_lab_chd_dur_4", 4.0, "4b"),
+    ("btn_lab_chd_dur_6", 6.0, "6b"),
+    ("btn_lab_chd_dur_8", 8.0, "8b"),
+)
+
+
+def _fmt_beats_short(val: float) -> str:
+    fv = float(val)
+    if abs(fv - round(fv)) < 1e-6:
+        return f"{int(round(fv))}b"
+    return f"{fv:.2f}".rstrip("0").rstrip(".") + "b"
 
 
 def _wrap_lines(text: str, max_chars: int, max_lines: int = 3) -> list[str]:
@@ -178,9 +196,13 @@ class GessoHarmonyLabMixin:
             return dict(g.get(mid).payload)
         return None
 
+    def _harmony_active_time_sig(self) -> str:
+        cur_p = self._active_phrase()
+        return str(cur_p.payload.get("time_sig") or "4/4") if cur_p is not None else "4/4"
+
     def _harmony_safe_analyze(self, prog: str, key: str) -> list[ChordSlotAnalysis]:
         try:
-            return analyze_progression(prog, key=key)
+            return analyze_progression(prog, key=key, time_sig=self._harmony_active_time_sig())
         except Exception:
             return []
 
@@ -200,8 +222,9 @@ class GessoHarmonyLabMixin:
         cur_key = self._get_key()
         oct_v = int(self._lab_chd_oct or "3")
         voicing = str(self._lab_chd_voicing or "smooth")
+        ts_v = self._harmony_active_time_sig()
         try:
-            pl = generate_chord_phrase(prog, key=cur_key, bars="auto", octave=oct_v, voicing=voicing, gate=0.95)
+            pl = generate_chord_phrase(prog, key=cur_key, bars="auto", octave=oct_v, voicing=voicing, gate=0.95, time_sig=ts_v)
             by_beat: dict[float, list[int]] = {}
             for nt in pl.get("notes") or ():
                 b = round(float(nt.get("start_beat", 0.0)), 4)
@@ -220,13 +243,18 @@ class GessoHarmonyLabMixin:
         return []
 
     def _audition_harmony_slot(self, slot_idx: int) -> list[int]:
-        """Play the exact polyphonic voicing of chord `slot_idx` immediately through live audio (`WRK-085`)."""
+        """Play the exact polyphonic voicing of chord `slot_idx` immediately through live audio (`WRK-085` / `WRK-087`)."""
         pitches = self._harmony_slot_pitches(slot_idx)
         if not pitches or self.audio is None:
             return pitches
+        dur_sec = 0.85
+        slots = self._harmony_safe_analyze(self._lab_chd_prog, self._get_key())
+        if 0 <= slot_idx < len(slots):
+            bpm = max(30.0, float(self._get_bpm()))
+            dur_sec = max(0.32, min(2.2, float(slots[slot_idx].dur_beats) * (60.0 / bpm) * 0.90))
         per_v = max(0.32, min(0.72, 1.85 / max(1, len(pitches))))
         for p in pitches:
-            self._audition_step_pitch(p, velocity=per_v, duration_sec=0.85)
+            self._audition_step_pitch(p, velocity=per_v, duration_sec=dur_sec)
         return pitches
 
     def _toggle_hear_harmony_progression(self, ctx: Any) -> None:
@@ -499,6 +527,29 @@ class GessoHarmonyLabMixin:
                 self._lab_chd_pins.add(si)
             self._render_studio(ctx)
 
+        for _dur_btn_id, _dur_val, _dur_lbl in _CHORD_DUR_OPTS:
+            def _make_dur_click(dur_beats: float, lbl: str) -> Any:
+                def _h(ctx: Any) -> None:
+                    self._ensure_harmony_ui_state()
+                    prog = self._lab_chd_prog.strip()
+                    if not prog:
+                        return
+                    try:
+                        self._lab_chd_prog = set_progression_slot_duration(
+                            prog,
+                            int(self._lab_chd_sel_slot),
+                            dur_beats,
+                            time_sig=self._harmony_active_time_sig(),
+                        )
+                    except Exception:
+                        return
+                    self._lab_chd_bars = "auto"
+                    self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+                    ctx.toast(f"Chord #{int(self._lab_chd_sel_slot) + 1} length → {lbl}")
+                    self._render_studio(ctx)
+                return _h
+            nb.on_click(_dur_btn_id)(_make_dur_click(_dur_val, _dur_lbl))
+
         for _si in range(_MAX_CHORD_CARDS_WIDE):
             def _make_slot_click(idx: int) -> Any:
                 def _h(ctx: Any) -> None:
@@ -615,9 +666,11 @@ class GessoHarmonyLabMixin:
         if not self._lab_chd_mel_id and mel_cands:
             self._lab_chd_mel_id = mel_cands[0].id
 
-        prog_n = count_progression_bars(self._lab_chd_prog)
+        ts_v = self._harmony_active_time_sig()
+        prog_n = count_progression_bars(self._lab_chd_prog, time_sig=ts_v)
+        prog_n_s = str(int(prog_n)) if isinstance(prog_n, int) or abs(float(prog_n) - round(float(prog_n))) < 1e-6 else f"{float(prog_n):.2f}".rstrip("0").rstrip(".")
         chd_bar_opts: list[tuple[str, str]] = [
-            ("auto", f"Auto ({prog_n}b)"),
+            ("auto", f"Auto ({prog_n_s}b)"),
             ("1", "1 bar"), ("2", "2 bars"), ("3", "3 bars"), ("4", "4 bars"),
             ("5", "5 bars"), ("6", "6 bars"), ("7", "7 bars"), ("8", "8 bars"),
             ("10", "10 bars"), ("12", "12 bars"), ("16", "16 bars"),
@@ -684,9 +737,14 @@ class GessoHarmonyLabMixin:
             self._lab_chd_sel_slot = 0
             self._lab_chd_pins.clear()
 
+        ts_v = self._harmony_active_time_sig()
+        tot_bt = count_progression_beats(raw_prog, time_sig=ts_v) if raw_prog else 0.0
+        tot_bars = count_progression_bars(raw_prog, time_sig=ts_v) if raw_prog else 0
+        bars_lbl = str(int(tot_bars)) if isinstance(tot_bars, int) or abs(float(tot_bars) - round(float(tot_bars))) < 1e-6 else f"{float(tot_bars):.2f}".rstrip("0").rstrip(".")
+        bt_lbl = str(int(round(tot_bt))) if abs(tot_bt - round(tot_bt)) < 1e-6 else f"{tot_bt:.2f}".rstrip("0").rstrip(".")
         sc.text(
             ix + 2.0, cur_y + 3.0,
-            f"2 · Chord Cards ({len(slots)} bars — click any card to hear, pin, or swap)",
+            f"2 · Chord Cards ({len(slots)} chords · {bt_lbl} beats / {bars_lbl} bars — click to hear, resize, pin or swap)",
             font_size=10.5, bold=True, color=C.from_hex(0x38BDF8),
         )
         nb.button("btn_lab_chd_del_bar", "− Bar", accent=C.from_hex(0x334155), rect=(ix + iw - 126.0, cur_y, 58.0, 22.0))
@@ -717,11 +775,18 @@ class GessoHarmonyLabMixin:
                 sc.rounded_rect(cx_c + 1.0, cy_c + 1.0, cw - 2.0, 3.5, corner_radius=1.5, fill=C.from_hex(fcol))
                 if is_sel:
                     sc.rounded_rect(cx_c, cy_c, cw, ch, corner_radius=5.0, fill=C(0, 0, 0, 0), border_width=1.8, border_color=C.from_hex(0xF8FAFC))
-                sc.text(cx_c + 6.0, cy_c + ch - 13.0, f"B{sl.bar_index + 1}", font_size=8.4, mono=True, color=C.from_hex(0x0F172A if is_sel else 0x64748B))
+                dur_tag = _fmt_beats_short(sl.dur_beats)
+                is_custom_dur = abs(float(sl.dur_beats) - beats_per_bar(ts_v)) > 1e-4
+                sc.text(
+                    cx_c + 6.0, cy_c + ch - 13.0,
+                    f"#{si + 1} · {dur_tag}",
+                    font_size=8.4, mono=True, bold=is_custom_dur or is_sel,
+                    color=C.from_hex((0xFDE68A if is_custom_dur else 0xF8FAFC) if is_sel else (0xFBBF24 if is_custom_dur else 0x64748B)),
+                )
                 sc.text(
                     cx_c + cw - 14.0, cy_c + ch - 13.0,
                     FUNCTION_SHORT.get(sl.function, "·"),
-                    font_size=8.8, mono=True, bold=True, color=C.from_hex(0x0F172A if is_sel else fcol),
+                    font_size=8.8, mono=True, bold=True, color=C.from_hex(0xF8FAFC if is_sel else fcol),
                 )
             rows_used = (len(vis_slots) + cols - 1) // cols
             cur_y += rows_used * (ch + 6.0) + 2.0
@@ -747,14 +812,30 @@ class GessoHarmonyLabMixin:
             sc.rounded_rect(ix, cur_y, iw, why_h, corner_radius=6.0, fill=C.from_hex(0x090F1C), border_width=1.1, border_color=C.from_hex(0x1E293B))
             sc.rounded_rect(ix, cur_y + 2.0, 4.5, why_h - 4.0, corner_radius=2.0, fill=C.from_hex(fcol))
             fit_tag = f"   ·   Melody fit {int(round(self._lab_chd_last_fit * 100))}%" if self._lab_chd_last_fit is not None else ""
-            hdr_s = f"Bar {sel_sl.bar_index + 1} (Slot #{self._lab_chd_sel_slot + 1}):  {sel_sl.token} → {sel_sl.sounding_name}   ·   {sel_sl.role_label}   (Tension {int(round(sel_sl.tension * 100))}%){fit_tag}"
-            sc.text(ix + 12.0, cur_y + 8.0, self._trunc(hdr_s, iw - 126.0, 12.2, bold=True), font_size=12.2, bold=True, color=C.from_hex(fcol))
+            dur_s = _fmt_beats_short(sel_sl.dur_beats)
+            hdr_s = f"Chord #{self._lab_chd_sel_slot + 1} ({dur_s}):  {sel_sl.token} → {sel_sl.sounding_name}   ·   {sel_sl.role_label}   (Tension {int(round(sel_sl.tension * 100))}%){fit_tag}"
+            # Right side: Beat-length selector (`Len: 1b 2b 3b 4b 6b 8b`) + Pin button
+            pin_x = ix + iw - 98.0
+            dur_bw = 32.0
+            dur_gap = 4.0
+            dur_row_w = len(_CHORD_DUR_OPTS) * (dur_bw + dur_gap) - dur_gap
+            dur_x0 = pin_x - dur_row_w - 14.0
+            sc.text(ix + 12.0, cur_y + 8.0, self._trunc(hdr_s, max(180.0, dur_x0 - ix - 52.0), 12.0, bold=True), font_size=12.0, bold=True, color=C.from_hex(fcol))
+            sc.text(dur_x0 - 34.0, cur_y + 12.0, "Len:", font_size=9.6, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+            for di, (dbtn_id, dval, dlbl) in enumerate(_CHORD_DUR_OPTS):
+                is_cur_d = abs(float(sel_sl.dur_beats) - dval) < 1e-4
+                nb.button(
+                    dbtn_id,
+                    dlbl,
+                    accent=C.from_hex(0x0284C7 if is_cur_d else 0x1E293B),
+                    rect=(dur_x0 + di * (dur_bw + dur_gap), cur_y + 7.0, dur_bw, 24.0),
+                )
             is_pinned = self._lab_chd_sel_slot in self._lab_chd_pins
             nb.button(
                 "btn_lab_chd_pin",
                 "★ Pinned" if is_pinned else "☆ Pin Bar",
                 accent=C.from_hex(0xD97706 if is_pinned else 0x1E293B),
-                rect=(ix + iw - 98.0, cur_y + 7.0, 88.0, 24.0),
+                rect=(pin_x, cur_y + 7.0, 88.0, 24.0),
             )
             w_lines = _wrap_lines(sel_sl.explanation, max(52, int((iw - 30.0) // 7.2)), max_lines=2)
             for li, ltxt in enumerate(w_lines):
@@ -890,7 +971,11 @@ class GessoHarmonyLabMixin:
             self._lab_chd_sel_slot = 0
             self._lab_chd_pins.clear()
 
-        sc.text(ix + 1.0, cur_y + 2.0, f"2 · Chords ({len(slots)}b · click=hear)", font_size=8.8, bold=True, color=C.from_hex(0x38BDF8))
+        ts_v = self._harmony_active_time_sig()
+        bpb_v = beats_per_bar(ts_v)
+        tot_bars_c = count_progression_bars(raw_prog, time_sig=ts_v) if raw_prog else 0
+        bars_c_s = str(int(tot_bars_c)) if isinstance(tot_bars_c, int) or abs(float(tot_bars_c) - round(float(tot_bars_c))) < 1e-6 else f"{float(tot_bars_c):.2f}".rstrip("0").rstrip(".")
+        sc.text(ix + 1.0, cur_y + 2.0, f"2 · Chords ({len(slots)} · {bars_c_s}b · click=hear)", font_size=8.6, bold=True, color=C.from_hex(0x38BDF8))
         nb.button("btn_lab_chd_del_bar", "−", accent=C.from_hex(0x334155), rect=(ix + iw - 44.0, cur_y, 20.0, 17.0))
         nb.button("btn_lab_chd_add_bar", "+", accent=C.from_hex(0x059669), rect=(ix + iw - 21.0, cur_y, 21.0, 17.0))
         cur_y += 20.0
@@ -920,7 +1005,10 @@ class GessoHarmonyLabMixin:
                 sc.rounded_rect(cx_c + 1.0, cy_c + 1.0, cw - 2.0, 3.0, corner_radius=1.5, fill=C.from_hex(fcol))
                 if is_sel:
                     sc.rounded_rect(cx_c, cy_c, cw, ch, corner_radius=4.0, fill=C(0, 0, 0, 0), border_width=1.4, border_color=C.from_hex(0xF8FAFC))
-                sc.text(cx_c + cw - 10.0, cy_c + ch - 11.0, f_pip, font_size=7.4, mono=True, bold=True, color=C.from_hex(0x0F172A if is_sel else fcol))
+                is_custom_d = abs(float(sl.dur_beats) - bpb_v) > 1e-4
+                if is_custom_d:
+                    sc.text(cx_c + 4.0, cy_c + ch - 11.0, _fmt_beats_short(sl.dur_beats), font_size=7.4, mono=True, bold=True, color=C.from_hex(0xFDE68A if is_sel else 0xFBBF24))
+                sc.text(cx_c + cw - 10.0, cy_c + ch - 11.0, f_pip, font_size=7.4, mono=True, bold=True, color=C.from_hex(0xF8FAFC if is_sel else fcol))
             rows_used = (len(vis_slots) + 3) // 4
             cur_y += rows_used * (ch + 3.0) + 2.0
             if len(slots) > _MAX_CHORD_CARDS_COMPACT:
@@ -953,7 +1041,22 @@ class GessoHarmonyLabMixin:
             )
             for li, ltxt in enumerate(w_lines):
                 sc.text(ix + 7.0, cur_y + 24.0 + li * 15.5, self._trunc(ltxt, iw - 12.0, 10.8), font_size=10.8, color=C.from_hex(0xF1F5F9 if li == 0 else 0xCBD5E1))
-            cur_y += why_h + 5.0
+            cur_y += why_h + 4.0
+
+            # 1-Click Beat Duration Row (`Len: 1b 2b 3b 4b 6b 8b`, `WRK-087`)
+            sc.text(ix + 1.0, cur_y + 4.0, "Len:", font_size=8.6, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+            d_x0 = ix + 28.0
+            d_gap = 3.0
+            d_bw = (iw - 28.0 - (len(_CHORD_DUR_OPTS) - 1) * d_gap) / float(len(_CHORD_DUR_OPTS))
+            for di, (dbtn_id, dval, dlbl) in enumerate(_CHORD_DUR_OPTS):
+                is_cur_d = abs(float(sel_sl.dur_beats) - dval) < 1e-4
+                nb.button(
+                    dbtn_id,
+                    dlbl,
+                    accent=C.from_hex(0x0284C7 if is_cur_d else 0x1E293B),
+                    rect=(d_x0 + di * (d_bw + d_gap), cur_y, d_bw, 18.0),
+                )
+            cur_y += 22.0
 
             # Explicit Substitute Color Legend + 1-Click Auditioned Substitutes
             subs = self._harmony_safe_subs(raw_prog, self._lab_chd_sel_slot, cur_key)

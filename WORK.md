@@ -17,6 +17,11 @@
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-069`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
 
+### WRK-087: [Local] Per-Chord Duration in Beats (`token:beats` + `1b / 2b / 3b / 4b / 6b / 8b` Controls in `♫ Chd`) (`SPEC-081`)
+- **Because:** Chord progressions previously forced uniform chord lengths inside each bar (e.g. always 4 beats per bar or equal splits), preventing asymmetric rhythmic chord changes such as 1-beat pickup chords, 3+1 push patterns, or 2-beat/6-beat holds directly inside `♫ Chd` Harmony Studio.
+- **Spec:** `specs/081-functional-harmony-chord-generator-and-tone-roles.md`
+- **Postcondition:** Shipped backward-compatible `:beats` duration syntax (`split_chord_duration`, `format_chord_duration`, `resolve_progression_slot_timings`, `count_progression_beats`, exact `count_progression_bars` & `parse_progression` with zero `v1` hash drift when `:beats` is absent) in `core/procedural.py`; preserved per-slot durations across `analyze_progression` (`ChordSlotAnalysis.dur_beats`), `replace_progression_slot`, `inpaint_progression`, `suggest_substitutes`, and `set_progression_slot_duration()` in `core/harmony.py`; and added 1-click `Len: 1b · 2b · 3b · 4b · 6b · 8b` controls, chord-card beat badges (`#1 · 3b`), beat-scaled live audition, and exact `Auto (2b)` bar calculation in `ui/gesso/harmony_lab.py` (plus updated [09-sointugeneraattori-ja-funktionaalinen-harmonia.md](docs/learning/09-sointugeneraattori-ja-funktionaalinen-harmonia.md)) — verified by `test_wrk087_per_chord_beat_durations` + compat/headless suites (`20 passed in 10.36s`), visually inspected `/tmp/wrk087_dur_compact.png` & `/tmp/wrk087_dur_wide.png` (zero overlap/clipping/tofu), and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
+
 ### WRK-086: [Local] Expandable Wide `♫ Chd` Harmony Studio (Up to 16 Bars, Readable `10.8–12.0 px` Text & Substitute Color Legend) (`SPEC-081`)
 - **Because:** In the narrow 252 px `♫ Chd` sidebar, the `"Why?"` explanation text (`7.9 px`) was too small to read comfortably, progressions beyond 8 bars were cut off with no `+ Bar`/`− Bar` controls, and the substitute buttons lacked a clear color legend explaining Functional / Modal Color / Borrowed / Extension categories.
 - **Spec:** `specs/081-functional-harmony-chord-generator-and-tone-roles.md`

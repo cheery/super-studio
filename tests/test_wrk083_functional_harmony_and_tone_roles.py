@@ -422,3 +422,134 @@ def test_wrk086_wide_harmony_studio_long_progressions_and_sub_legend(tmp_path: P
             assert len(chd_nodes) == 1
             assert float(chd_nodes[0].payload.get("length_bars", 0)) == 11.0
 
+
+def test_wrk087_per_chord_beat_durations(tmp_path: Path) -> None:
+    """WRK-087: Per-chord beat durations (`token:beats`, `1b/2b/3b/4b/6b/8b` UI buttons) across core, harmony & Gesso."""
+    from core.harmony import inpaint_progression, replace_progression_slot, set_progression_slot_duration
+    from core.procedural import (
+        count_progression_bars,
+        count_progression_beats,
+        format_chord_duration,
+        format_progression_preview,
+        generate_chord_phrase,
+        parse_progression,
+        resolve_progression_slot_timings,
+        split_chord_duration,
+    )
+
+    # 1. Pure parser & formatting invariants
+    assert split_chord_duration("IV:2") == ("IV", 2.0)
+    assert split_chord_duration("i:1.5b") == ("i", 1.5)
+    assert split_chord_duration("G/B:3") == ("G/B", 3.0)
+    assert split_chord_duration("Am7") == ("Am7", None)
+    assert format_chord_duration("IV", 2.0, default_beats=4.0) == "IV:2"
+    assert format_chord_duration("IV", 4.0, default_beats=4.0) == "IV"
+    assert format_chord_duration("IV", 1.5) == "IV:1.5"
+    with pytest.raises(ValueError):
+        split_chord_duration("IV:0")
+    with pytest.raises(ValueError):
+        split_chord_duration("IV:-1")
+    with pytest.raises(ValueError):
+        split_chord_duration("IV:xyz")
+
+    # 2. Asymmetric durations (`3+1+2+2 = 8 beats = 2 bars`, `2+4+4+4 = 14 beats = 3.5 bars`, mixed `Am:3 F`)
+    t1 = resolve_progression_slot_timings("i:3 | IV:1 | VII:2 | V7:2")
+    assert [(st, d, sym) for st, d, sym, _ in t1] == [
+        (0.0, 3.0, "i"),
+        (3.0, 1.0, "IV"),
+        (4.0, 2.0, "VII"),
+        (6.0, 2.0, "V7"),
+    ]
+    assert count_progression_beats("i:3 | IV:1 | VII:2 | V7:2") == 8.0
+    assert count_progression_bars("i:3 | IV:1 | VII:2 | V7:2") == 2
+
+    t2 = resolve_progression_slot_timings("i:2 | IV | VII | i")
+    assert [(st, d, sym) for st, d, sym, _ in t2] == [
+        (0.0, 2.0, "i"),
+        (2.0, 4.0, "IV"),
+        (6.0, 4.0, "VII"),
+        (10.0, 4.0, "i"),
+    ]
+    assert count_progression_beats("i:2 | IV | VII | i") == 14.0
+    assert count_progression_bars("i:2 | IV | VII | i") == 3.5
+
+    t3 = resolve_progression_slot_timings("Am:3 F | C:2 G:2")
+    assert [(st, d, sym) for st, d, sym, _ in t3] == [
+        (0.0, 3.0, "Am"),
+        (3.0, 1.0, "F"),
+        (4.0, 2.0, "C"),
+        (6.0, 2.0, "G"),
+    ]
+    assert format_progression_preview("i:3 | IV:1", key="D dorian") == "Dm:3 | G:1"
+
+    # Classic equal-split progressions stay bit-exact identical
+    assert parse_progression("Am F | C G", 2) == [(0.0, 2.0, "Am"), (2.0, 2.0, "F"), (4.0, 2.0, "C"), (6.0, 2.0, "G")]
+
+    # Generate phrase with exact starts & durations
+    pl = generate_chord_phrase("i:3 | IV:1 | VII:2 | V7:2", key="D dorian", bars="auto", voicing="smooth", gate=1.0)
+    assert float(pl["length_bars"]) == 2.0
+    by_start: dict[float, float] = {}
+    for nt in pl["notes"]:
+        by_start[float(nt["start_beat"])] = float(nt["dur_beats"])
+    assert by_start == {0.0: 3.0, 3.0: 1.0, 4.0: 2.0, 6.0: 2.0}
+
+    # 3. Harmony helpers preserve `:beats` across analyze, replace, inpaint & set_duration
+    ans = analyze_progression("i:3 | IV:1 | VII:2 | V7:2", key="D dorian")
+    assert [a.dur_beats for a in ans] == [3.0, 1.0, 2.0, 2.0]
+    assert replace_progression_slot("i:3 | IV:1 | VII:2 | V7:2", 1, "ii") == "i:3 | ii:1 | VII:2 | V7:2"
+    inp = inpaint_progression("i:3 | ?:1 | VII:2 | ?:2", key="D dorian", seed=19)
+    assert [a.dur_beats for a in inp.slots] == [3.0, 1.0, 2.0, 2.0]
+    assert set_progression_slot_duration("i | IV | VII | i", 1, 2.0) == "i | IV:2 | VII | i"
+    assert set_progression_slot_duration("i | IV:2 | VII | i", 1, 4.0) == "i | IV | VII | i"
+
+    # 4. Headless Gesso Compact + Wide UI beat-length clicks + PNG renders + Drop on Board
+    with GessoStudioApp(tmp_path / "proj_wrk087", enable_audio=True, start_audio_device=False) as studio:
+        gesso = studio.gesso
+        assert studio.run_command('node.set #project.key "D dorian"').ok
+        assert studio.run_command("view.lab").ok
+        studio._lab_right_tab = "chords"
+        studio._lab_chd_prog = "i | IV | VII | i"
+
+        def _click(ui_sess, wid: str) -> dict:
+            msgs = studio.notebook.build_update_messages()
+            ui_sess.apply(msgs)
+            wm = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert wid in wm, f"Widget {wid} not found"
+            r = wm[wid]["rect"]
+            ui_sess.click(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            return wm
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # Set slot 0 -> 3b, slot 1 -> 1b, slot 2 -> 2b, slot 3 -> 2b in Compact mode
+            _click(ui, "btn_lab_chd_slot_0")
+            _click(ui, "btn_lab_chd_dur_3")
+            _click(ui, "btn_lab_chd_slot_1")
+            _click(ui, "btn_lab_chd_dur_1")
+            _click(ui, "btn_lab_chd_slot_2")
+            _click(ui, "btn_lab_chd_dur_2")
+            _click(ui, "btn_lab_chd_slot_3")
+            _click(ui, "btn_lab_chd_dur_2")
+            assert studio._lab_chd_prog == "i:3 | IV:1 | VII:2 | i:2"
+
+            # Select slot 0 (`3b`) & capture Compact PNG
+            _click(ui, "btn_lab_chd_slot_0")
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk087_dur_compact.png").write_bytes(ui.render_png())
+
+            # Switch to Wide mode & capture Wide PNG showing `#1 · 3b`, `#2 · 1b`, `#3 · 2b`, `#4 · 2b` + `Len:` buttons
+            _click(ui, "btn_lab_chd_wide")
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk087_dur_wide.png").write_bytes(ui.render_png())
+
+            # Click `✦ Drop on Board` -> creates exact 2-bar (8-beat) phrase with 0, 3, 4, 6 starts!
+            _click(ui, "btn_lab_chd_create")
+            chd_nodes = [
+                n for n in studio.controller.graph.nodes(kind="phrase")
+                if n.is_derived and getattr(n.origin, "command", "") == "phrase.chords"
+            ]
+            assert len(chd_nodes) == 1
+            assert float(chd_nodes[0].payload["length_bars"]) == 2.0
+            starts = sorted({float(nt["start_beat"]) for nt in chd_nodes[0].payload["notes"]})
+            assert starts == [0.0, 3.0, 4.0, 6.0]
+
+

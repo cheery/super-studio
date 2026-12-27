@@ -27,9 +27,12 @@ from .procedural import (
     SCALE_INTERVALS,
     _beats_per_bar_local,
     _prefer_flats_for_key,
+    format_chord_duration,
     parse_chord_symbol,
     parse_key_signature,
     resolve_chord_symbol_name,
+    resolve_progression_slot_timings,
+    split_chord_duration,
 )
 
 VALID_FUNCTIONS: tuple[str, ...] = (
@@ -134,6 +137,7 @@ class ChordSlotAnalysis:
     tension_pcs: frozenset[int]
     modal_color_pcs: frozenset[int]
     explanation: str
+    dur_beats: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -492,9 +496,12 @@ def analyze_chord_token(
     key: str = "C major",
     slot_index: int = 0,
     bar_index: int = 0,
+    dur_beats: float = 4.0,
 ) -> ChordSlotAnalysis:
-    """Analyze a single chord token (Roman or letter) in `key` with function + `"Why?"` explanation."""
-    raw = (token or "").strip()
+    """Analyze a single chord token (Roman or letter, with optional `:beats`) in `key` with function + `"Why?"`."""
+    raw_in = (token or "").strip()
+    raw, exp_dur = split_chord_duration(raw_in)
+    eff_dur = float(exp_dur) if exp_dur is not None else float(dur_beats)
     key_pc, mode = parse_key_signature(key)
     scale_pcs = scale_pitch_classes(key)
     color_pcs = modal_characteristic_pcs(key)
@@ -515,6 +522,7 @@ def analyze_chord_token(
             tension_pcs=frozenset(),
             modal_color_pcs=color_pcs,
             explanation="Empty/wildcard slot — click Fill to solve functionally.",
+            dur_beats=round(eff_dur, 4),
         )
 
     pitches = parse_chord_symbol(raw, key=key, octave=3, voicing="close")
@@ -594,18 +602,24 @@ def analyze_chord_token(
         tension_pcs=tension_pcs,
         modal_color_pcs=color_pcs,
         explanation=expl,
+        dur_beats=round(eff_dur, 4),
     )
 
 
-def analyze_progression(progression: str, *, key: str = "C major") -> list[ChordSlotAnalysis]:
-    """Analyze every chord slot in `progression` relative to `key`."""
-    bars = split_progression_bars(progression)
+def analyze_progression(
+    progression: str,
+    *,
+    key: str = "C major",
+    time_sig: str = "4/4",
+) -> list[ChordSlotAnalysis]:
+    """Analyze every chord slot in `progression` relative to `key`, including exact `dur_beats`."""
+    raw = (progression or "").strip()
+    if not raw:
+        return []
+    timings = resolve_progression_slot_timings(raw, time_sig=time_sig)
     out: list[ChordSlotAnalysis] = []
-    slot_i = 0
-    for b_idx, bar_toks in enumerate(bars):
-        for tok in bar_toks:
-            out.append(analyze_chord_token(tok, key=key, slot_index=slot_i, bar_index=b_idx))
-            slot_i += 1
+    for slot_i, (_st, dur_b, sym, b_idx) in enumerate(timings):
+        out.append(analyze_chord_token(sym, key=key, slot_index=slot_i, bar_index=b_idx, dur_beats=dur_b))
     return out
 
 
@@ -1090,31 +1104,32 @@ def inpaint_progression(
         raise ValueError("Progression must contain at least one chord or wildcard slot")
 
     flat_toks = [tok for bar in bar_toks for tok in bar]
+    flat_parsed = [split_chord_duration(tok) for tok in flat_toks]
     total_slots = len(flat_toks)
     pinned_set: set[int] = set()
     for idx in pinned_indices:
         ii = int(idx)
         if not (0 <= ii < total_slots):
             raise ValueError(f"Pinned slot index {ii} out of range [0, {total_slots - 1}]")
-        if flat_toks[ii].strip().lower() not in _WILDCARD_TOKENS:
+        if flat_parsed[ii][0].strip().lower() not in _WILDCARD_TOKENS:
             pinned_set.add(ii)
 
     # If no explicit pins given, treat every non-wildcard token as pinned when any wildcard exists
-    if not pinned_set and any(t.strip().lower() in _WILDCARD_TOKENS for t in flat_toks):
-        pinned_set = {i for i, t in enumerate(flat_toks) if t.strip().lower() not in _WILDCARD_TOKENS}
+    if not pinned_set and any(sym.strip().lower() in _WILDCARD_TOKENS for sym, _d in flat_parsed):
+        pinned_set = {i for i, (sym, _d) in enumerate(flat_parsed) if sym.strip().lower() not in _WILDCARD_TOKENS}
 
     _key_pc, mode = parse_key_signature(key)
     palette = build_mode_palette(key)
     cands = _filter_candidates(palette, spice=sp, section=sec)
 
     slot_candidates: list[list[tuple[ChordCandidate, float]]] = []
-    for t, tok in enumerate(flat_toks):
+    for t, (sym, _dur) in enumerate(flat_parsed):
         if t in pinned_set:
             # Lock this exact token as a single-state Viterbi anchor
-            an = analyze_chord_token(tok, key=key, slot_index=t)
-            matched = next((c for c in palette if c.token == tok), None)
+            an = analyze_chord_token(sym, key=key, slot_index=t)
+            matched = next((c for c in palette if c.token == sym), None)
             locked = matched or ChordCandidate(
-                token=tok,
+                token=sym,
                 function=an.function,
                 tension=an.tension,
                 source="borrowed" if an.is_borrowed else "diatonic",
@@ -1139,12 +1154,16 @@ def inpaint_progression(
     jitter = 0.38 + 0.50 * sp
     chosen = _solve_viterbi_path(slot_candidates, spice=sp, seed=int(seed), jitter=jitter)
 
-    # Re-pack into original bar grouping structure
+    # Re-pack into original bar grouping structure while preserving any explicit `:beats` durations
     new_bars: list[list[str]] = []
     cursor = 0
     for bar in bar_toks:
         n_in_bar = len(bar)
-        new_bars.append([chosen[cursor + i].token for i in range(n_in_bar)])
+        repacked: list[str] = []
+        for i in range(n_in_bar):
+            _orig_sym, orig_dur = flat_parsed[cursor + i]
+            repacked.append(format_chord_duration(chosen[cursor + i].token, orig_dur))
+        new_bars.append(repacked)
         cursor += n_in_bar
 
     cpb = max((len(b) for b in new_bars), default=1)
@@ -1219,27 +1238,23 @@ def suggest_substitutes(
     if not (0 <= idx < len(flat)):
         raise ValueError(f"slot_index {idx} out of range [0, {len(flat) - 1}]")
 
-    cur_tok = flat[idx]
+    cur_raw = flat[idx]
+    cur_tok, _cur_dur = split_chord_duration(cur_raw)
     cur_an = analyze_chord_token(cur_tok, key=key, slot_index=idx)
     scale_pcs = scale_pitch_classes(key)
     palette = build_mode_palette(key)
 
-    # Optional melody compatibility weighting for this exact bar/slot
+    # Optional melody compatibility weighting for this exact slot timing
     mel_weights: dict[int, float] | None = None
     if melody_payload is not None and melody_payload.get("notes"):
         ts = str(melody_payload.get("time_sig") or "4/4")
         bpb = _beats_per_bar_local(ts)
-        # Find exact bar & sub-slot timing
-        cur_i = 0
-        slot_s = 0.0
-        slot_e = bpb
-        for b_idx, bar in enumerate(bars):
-            dur = bpb / max(1, len(bar))
-            for sub_i in range(len(bar)):
-                if cur_i == idx:
-                    slot_s = b_idx * bpb + sub_i * dur
-                    slot_e = slot_s + dur
-                cur_i += 1
+        timings = resolve_progression_slot_timings(progression, time_sig=ts)
+        if 0 <= idx < len(timings):
+            slot_s, dur_s, _sym, _bi = timings[idx]
+            slot_e = slot_s + dur_s
+        else:
+            slot_s, slot_e = 0.0, bpb
         mel_weights = _melody_slot_pc_weights(
             melody_payload.get("notes") or (),
             slot_start=slot_s,
@@ -1317,7 +1332,7 @@ def suggest_substitutes(
 
 
 def replace_progression_slot(progression: str, slot_index: int, new_token: str) -> str:
-    """Replace `slot_index` in `progression` with `new_token` while preserving bar separators."""
+    """Replace `slot_index` in `progression` with `new_token`, preserving bar separators & existing `:beats`."""
     bars = split_progression_bars(progression)
     flat_len = sum(len(b) for b in bars)
     idx = int(slot_index)
@@ -1326,13 +1341,48 @@ def replace_progression_slot(progression: str, slot_index: int, new_token: str) 
     tok = (new_token or "").strip()
     if not tok:
         raise ValueError("new_token must not be empty")
+    new_sym, new_dur = split_chord_duration(tok)
     cur = 0
     new_bars: list[list[str]] = []
     for b in bars:
         nb = list(b)
         for j in range(len(nb)):
             if cur == idx:
-                nb[j] = tok
+                _old_sym, old_dur = split_chord_duration(nb[j])
+                final_dur = new_dur if new_dur is not None else old_dur
+                nb[j] = format_chord_duration(new_sym, final_dur)
+            cur += 1
+        new_bars.append(nb)
+    return join_progression_bars(new_bars)
+
+
+def set_progression_slot_duration(
+    progression: str,
+    slot_index: int,
+    dur_beats: float,
+    *,
+    time_sig: str = "4/4",
+) -> str:
+    """Set the explicit beat duration (`1`, `2`, `3`, `4`, `1.5`, `6`, `8`...) of `slot_index` (`WRK-087`)."""
+    bars = split_progression_bars(progression)
+    flat_len = sum(len(b) for b in bars)
+    idx = int(slot_index)
+    if not (0 <= idx < flat_len):
+        raise ValueError(f"slot_index {idx} out of range [0, {flat_len - 1}]")
+    val = float(dur_beats)
+    if not math.isfinite(val) or val <= 0.0 or val > 32.0:
+        raise ValueError(f"dur_beats must be in (0, 32], got {dur_beats}")
+    bpb = _beats_per_bar_local(time_sig)
+    cur = 0
+    new_bars: list[list[str]] = []
+    for b in bars:
+        nb = list(b)
+        # Omit `:4` only when a single-chord bar returns to the default 1-bar length
+        default_b = bpb if len(nb) == 1 else None
+        for j in range(len(nb)):
+            if cur == idx:
+                sym, _old_d = split_chord_duration(nb[j])
+                nb[j] = format_chord_duration(sym, val, default_beats=default_b)
             cur += 1
         new_bars.append(nb)
     return join_progression_bars(new_bars)
