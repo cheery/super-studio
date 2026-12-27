@@ -74,9 +74,14 @@ Avaa yläpalkista **`ƒ Lab`** ja oikealta välilehti **`♫ Chd`**. Jos haluat 
 2. Paina **`✦ Fill`** → kone pitää lukitut soinnut täsmälleen paikoillaan ja keksii kaikki muut tahdit niiden ympärille uudelleen!
 3. *Pro-vinkki:* Voit myös kirjoittaa tekstikenttään itse jokereita, esim. `i | ? | ? | V7` ja painaa **`✦ Fill`**.
 
-### Tapa D · Bottom-Up: Melodia ensin (`♪ From Mel`)
-1. Jos olet jo soittanut tai klikannut melodiafraasin, valitse se `Melody:`-pudotusvalikosta ja paina **`♪ From Mel`**.
-2. Sisäinen **Viterbi-algoritmi** analysoi jokaisen tahdin melodiasävelet (painottaen vahvoja iskuja ja pitkiä säveliä) ja etsii sointukulun, joka sekä **istuu melodiaan** (`Melody fit %`) että **etenee harmonisesti sujuvasti** ilman jumittavaa saman soinnun toistoa.
+### Tapa D · Bottom-Up: Melodia ensin (`♪ From Mel`) TAI lue omat soinnut (`↓ Read Chords`)
+1. **Melodia → Soinnut (`♪ From Mel`):** Jos olet soittanut tai klikannut yksiäänisen melodian, valitse se pudotusvalikosta ja paina **`♪ From Mel`**. Sisäinen **Viterbi-algoritmi** etsii melodiaan parhaiten sopivan ja sujuvasti etenevän sointukulun (`Melody fit %`).
+2. **Omat piirretyt/siirrellyt soinnut → Sointukulku (`↓ Read Chords`):** Jos piirsit tai soitit omat soinnut Piano Rollissa (tai muokkasit ja siirtelit sointujen paikkoja ja kestoja), valitse fraasi ja paina **`↓ Read Chords`** — kone tunnistaa jokaisen soinnun nimen (`Dm9`, `C/E`, `Em7b5`, `IV7`…) **sekä tarkan keston iskuina** ja tuo koko kierron takaisin `♫ Chd` -kortteihin!
+
+### Tapa E · Piirrä yksittäinen sointu (Piano Roll `+Chd` tai `♬ Keys`) & siirtele kortteja (`◀` / `▶`)
+- **Piano Rollissa:** Maalaa/valitse 2+ nuottia → yläreunaan ilmestyy automaattinen tunnistepilleri (esim. **`♬ Dm9 (i9)`**). Paina **`+Chd`** lisätäksesi soinnun (ja sen keston!) suoraan `♫ Chd` -sointukulkuun, tai **`↻Slot`** korvataksesi valitun kortin!
+- **`⇄ Wide`-tilassa (`♬ Keys`):** Klikkaa yläoikealta **`♬ Keys`** → esiin aukeaa klikattava 1.5 oktaavin minikoskettimisto (`C3–G4`), jossa voit klikkailla oman soinnun, kuunnella sen **`▶ Hear`**-napilla ja lisätä sen suoraan **`+ Add Chord`** / **`↻ Replace #N`**!
+- **Järjestyksen vaihto (`◀` / `▶`):** Step 2:n **`◀`** ja **`▶`** -napit siirtävät valittua sointukorttia (kestoineen ja `★ Pin`-lukituksineen) vasemmalle tai oikealle.
 
 ---
 
@@ -202,6 +207,9 @@ harmony.from_melody <melody_phrase_id> section=chorus spice=0.40
 
 # Ehdota korvaavia sointuja tiettyyn tahtiin (0-pohjainen indeksi)
 harmony.substitute "i | IV | VII | i" 1 spice=0.40
+
+# Lue sointukulku & tarkat kestot käsin piirretystä tai MIDI:llä soitetusta fraasista
+harmony.read_phrase <chord_phrase_id>
 
 # Luo varsinainen sointufraasi sulavalla äänenkuljetuksella (myös omilla `:beats`-kestoilla!)
 phrase.chords "i:3 | IV:1 | VII:2 | V7:2" voicing=smooth octave=3 gate=0.95

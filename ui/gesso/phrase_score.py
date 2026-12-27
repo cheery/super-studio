@@ -1282,6 +1282,7 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             sc, C, px=px, py=py, pw=pw, grid_y0=grid_y0,
             mask_active=(mask_node is not None), key_str=self._get_key(),
         )
+        self._draw_pr_selected_chord_pill(sc, C, px=px, py=py, pw=pw, grid_y0=grid_y0, notes=notes, mask_active=(mask_node is not None), is_drum=bool(drum_map))
 
         hs_y = grid_y0 + grid_h
         sc.rounded_rect(px + 1, hs_y, pw - 2, PR_HSCROLL_H, fill=C.from_hex(0x0A101E))

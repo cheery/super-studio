@@ -51,6 +51,8 @@ class GessoInputHandlersMixin:
                 return
             if (rid == "sampler_wave_canvas" or rid.startswith("sampler_pad:")) and self._handle_sampler_pointer(rid, btn, sx, sy, ev, ctx):
                 return
+            if rid.startswith("chd_key:") and btn == "left" and self._handle_harmony_key_hit(rid, ctx):
+                return
 
             # Universal right-click on ANY node surface (`node:<id>`, `crumb:<id>`, `card:<id>`)
             if rid.startswith("node:"):

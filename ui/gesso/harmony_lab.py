@@ -10,12 +10,16 @@ from core.harmony import (
     FUNCTION_SHORT,
     ChordSlotAnalysis,
     ChordSubstitute,
+    IdentifiedChord,
     analyze_progression,
+    append_progression_chord,
     classify_pitch_tone_role,
+    identify_chord_pitches,
     infer_chord_root_pc,
     join_progression_bars,
     modal_characteristic_pcs,
     mode_characteristic_summary,
+    move_progression_slot,
     replace_progression_slot,
     set_progression_slot_duration,
     split_progression_bars,
@@ -178,13 +182,13 @@ class GessoHarmonyLabMixin:
             self._lab_chd_hearing: bool = False
         if not hasattr(self, "_lab_chd_wide"):
             self._lab_chd_wide: bool = False
+        if not hasattr(self, "_lab_chd_keys_open"):
+            self._lab_chd_keys_open: bool = False
+        if not hasattr(self, "_lab_chd_keys_pitches"):
+            self._lab_chd_keys_pitches: set[int] = set()
 
     def _harmony_melody_candidates(self) -> list[Node]:
-        cands = [
-            p for p in self._phrases()
-            if not (p.is_derived and getattr(p.origin, "command", "") in ("phrase.chords", "phrase.arrange"))
-            and bool(p.payload.get("notes"))
-        ]
+        cands = [p for p in self._phrases() if bool(p.payload.get("notes"))]
         cands.sort(key=lambda p: (0 if p.id == self.selected_phrase_id else 1, _display_name(p).lower(), p.id))
         return cands
 
@@ -490,7 +494,10 @@ class GessoHarmonyLabMixin:
             self._ensure_harmony_ui_state()
             mel_id = str(self._lab_chd_mel_id or "").strip()
             if not mel_id:
-                cands = self._harmony_melody_candidates()
+                cands = [
+                    p for p in self._harmony_melody_candidates()
+                    if not (p.is_derived and getattr(p.origin, "command", "") in ("phrase.chords", "phrase.arrange"))
+                ] or self._harmony_melody_candidates()
                 if not cands:
                     ctx.toast("No melody phrase with notes to harmonize")
                     return
@@ -516,6 +523,207 @@ class GessoHarmonyLabMixin:
                 self._lab_chd_last_fit = res.data.get("melody_fit")
                 self._audition_harmony_slot(0)
                 self._render_studio(ctx)
+
+        @nb.on_click("btn_lab_chd_read")
+        def _on_lab_chd_read(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            pid = str(self._lab_chd_mel_id or "").strip()
+            if not pid:
+                cands = self._harmony_melody_candidates()
+                if not cands:
+                    ctx.toast("No phrase with chords to read")
+                    return
+                pid = cands[0].id
+                self._lab_chd_mel_id = pid
+            res = self.run_command(format_command("harmony.read_phrase", pid), ctx=ctx, toast=True)
+            if res.ok and res.data.get("progression"):
+                self._lab_chd_prog = str(res.data["progression"])
+                self._lab_chd_bars = "auto"
+                self._lab_chd_pins.clear()
+                self._lab_chd_sel_slot = 0
+                self._lab_chd_last_fit = None
+                self._audition_harmony_slot(0)
+                self._render_studio(ctx)
+
+        def _move_sel_slot(ctx: Any, delta: int) -> None:
+            self._ensure_harmony_ui_state()
+            prog = self._lab_chd_prog.strip()
+            if not prog:
+                return
+            old_i = int(self._lab_chd_sel_slot)
+            try:
+                new_prog, new_i = move_progression_slot(prog, old_i, delta)
+            except Exception:
+                return
+            if new_i == old_i:
+                return
+            # Remap pins alongside moved chord
+            new_pins: set[int] = set()
+            for pi in self._lab_chd_pins:
+                if pi == old_i:
+                    new_pins.add(new_i)
+                elif delta < 0 and new_i <= pi < old_i:
+                    new_pins.add(pi + 1)
+                elif delta > 0 and old_i < pi <= new_i:
+                    new_pins.add(pi - 1)
+                else:
+                    new_pins.add(pi)
+            self._lab_chd_pins = new_pins
+            self._lab_chd_prog = new_prog
+            self._lab_chd_sel_slot = new_i
+            self._audition_harmony_slot(new_i)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_lab_chd_move_left")
+        def _on_lab_chd_move_left(ctx: Any) -> None:
+            _move_sel_slot(ctx, -1)
+
+        @nb.on_click("btn_lab_chd_move_right")
+        def _on_lab_chd_move_right(ctx: Any) -> None:
+            _move_sel_slot(ctx, 1)
+
+        @nb.on_click("btn_lab_chd_keys")
+        def _on_lab_chd_keys(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            if not self._lab_chd_wide:
+                self._lab_chd_wide = True
+                self._lab_chd_keys_open = True
+            else:
+                self._lab_chd_keys_open = not bool(self._lab_chd_keys_open)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_lab_chd_keys_play")
+        def _on_lab_chd_keys_play(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            pts = sorted(self._lab_chd_keys_pitches)
+            if not pts or self.audio is None:
+                return
+            per_v = max(0.32, min(0.72, 1.85 / max(1, len(pts))))
+            for p in pts:
+                self._audition_step_pitch(p, velocity=per_v, duration_sec=0.95)
+
+        @nb.on_click("btn_lab_chd_keys_clear")
+        def _on_lab_chd_keys_clear(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            self._lab_chd_keys_pitches.clear()
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_lab_chd_keys_add")
+        def _on_lab_chd_keys_add(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            ident = identify_chord_pitches(sorted(self._lab_chd_keys_pitches), key=self._get_key())
+            if ident is None:
+                ctx.toast("Click 2+ keys on the keyboard to form a chord first")
+                return
+            try:
+                self._lab_chd_prog = append_progression_chord(
+                    self._lab_chd_prog,
+                    ident.roman,
+                    time_sig=self._harmony_active_time_sig(),
+                    max_slots=_MAX_CHORD_CARDS_WIDE,
+                )
+            except Exception as exc:
+                ctx.toast(str(exc))
+                return
+            new_slots = self._harmony_safe_analyze(self._lab_chd_prog, self._get_key())
+            self._lab_chd_sel_slot = max(0, len(new_slots) - 1)
+            self._lab_chd_bars = "auto"
+            self._audition_harmony_slot(self._lab_chd_sel_slot)
+            ctx.toast(f"Added {ident.roman} ({ident.symbol}) to progression")
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_lab_chd_keys_rep")
+        def _on_lab_chd_keys_rep(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            ident = identify_chord_pitches(sorted(self._lab_chd_keys_pitches), key=self._get_key())
+            if ident is None:
+                ctx.toast("Click 2+ keys on the keyboard to form a chord first")
+                return
+            prog = self._lab_chd_prog.strip()
+            if not prog:
+                self._lab_chd_prog = ident.roman
+                self._lab_chd_sel_slot = 0
+            else:
+                try:
+                    self._lab_chd_prog = replace_progression_slot(prog, int(self._lab_chd_sel_slot), ident.roman)
+                except Exception as exc:
+                    ctx.toast(str(exc))
+                    return
+            self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+            ctx.toast(f"Slot #{int(self._lab_chd_sel_slot) + 1} → {ident.roman} ({ident.symbol})")
+            self._render_studio(ctx)
+
+        def _selected_pr_chord_and_dur() -> tuple[IdentifiedChord | None, float | None]:
+            p_node = self._active_phrase()
+            sel_idxs = getattr(self, "selected_note_indices", ())
+            if p_node is None or len(sel_idxs) < 2:
+                return None, None
+            notes = list(p_node.payload.get("notes") or ())
+            sel_notes = [notes[i] for i in sorted(sel_idxs) if 0 <= i < len(notes)]
+            if len(sel_notes) < 2:
+                return None, None
+            pitches = [int(n["pitch"]) for n in sel_notes]
+            ident = identify_chord_pitches(pitches, key=self._get_key())
+            if ident is None:
+                return None, None
+            durs = [max(0.25, float(Decimal(str(n.get("dur_beats", 1))))) for n in sel_notes]
+            med_d = sorted(durs)[len(durs) // 2]
+            snapped = max(0.5, min(8.0, round(med_d * 2.0) / 2.0))
+            return ident, snapped
+
+        @nb.on_click("btn_pr_add_to_chd")
+        def _on_pr_add_to_chd(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            ident, dur_b = _selected_pr_chord_and_dur()
+            if ident is None:
+                ctx.toast("Select 2+ notes in Piano Roll to capture a chord")
+                return
+            try:
+                self._lab_chd_prog = append_progression_chord(
+                    self._lab_chd_prog,
+                    ident.roman,
+                    dur_beats=dur_b,
+                    time_sig=self._harmony_active_time_sig(),
+                    max_slots=_MAX_CHORD_CARDS_WIDE,
+                )
+            except Exception as exc:
+                ctx.toast(str(exc))
+                return
+            new_slots = self._harmony_safe_analyze(self._lab_chd_prog, self._get_key())
+            self._lab_chd_sel_slot = max(0, len(new_slots) - 1)
+            self._lab_chd_bars = "auto"
+            self._audition_harmony_slot(self._lab_chd_sel_slot)
+            ctx.toast(f"Added {ident.roman} ({ident.symbol} · {_fmt_beats_short(dur_b or 4.0)}) → ♫ Chd")
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_pr_replace_chd_slot")
+        def _on_pr_replace_chd_slot(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            ident, dur_b = _selected_pr_chord_and_dur()
+            if ident is None:
+                ctx.toast("Select 2+ notes in Piano Roll to capture a chord")
+                return
+            prog = self._lab_chd_prog.strip()
+            if not prog:
+                self._lab_chd_prog = ident.roman
+                self._lab_chd_sel_slot = 0
+            else:
+                try:
+                    self._lab_chd_prog = replace_progression_slot(prog, int(self._lab_chd_sel_slot), ident.roman)
+                    if dur_b is not None:
+                        self._lab_chd_prog = set_progression_slot_duration(
+                            self._lab_chd_prog,
+                            int(self._lab_chd_sel_slot),
+                            dur_b,
+                            time_sig=self._harmony_active_time_sig(),
+                        )
+                except Exception as exc:
+                    ctx.toast(str(exc))
+                    return
+            self._lab_chd_bars = "auto"
+            self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+            ctx.toast(f"♫ Chd slot #{int(self._lab_chd_sel_slot) + 1} → {ident.roman} ({ident.symbol})")
+            self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_pin")
         def _on_lab_chd_pin(ctx: Any) -> None:
@@ -722,12 +930,19 @@ class GessoHarmonyLabMixin:
         nb.button("btn_lab_chd_fill", "✦ Fill", accent=C.from_hex(0x0284C7), rect=(bx, ry, 62.0, 28.0))
         bx += 70.0
         rem_m = (ix + iw - 10.0) - bx
-        if rem_m >= 165.0:
+        if rem_m >= 260.0:
+            nb.dropdown("lab_chd_mel_sel", "", mel_opts, value=self._lab_chd_mel_id, rect=(bx, ry, rem_m - 196.0, 28.0))
+            nb.button("btn_lab_chd_from_mel", "♪ From Mel", accent=C.from_hex(0x7C3AED), rect=(ix + iw - 200.0, ry, 88.0, 28.0))
+            nb.button("btn_lab_chd_read", "↓ Read Chords", accent=C.from_hex(0x0D9488), rect=(ix + iw - 108.0, ry, 98.0, 28.0))
+        elif rem_m >= 165.0:
             nb.dropdown("lab_chd_mel_sel", "", mel_opts, value=self._lab_chd_mel_id, rect=(bx, ry, rem_m - 94.0, 28.0))
             nb.button("btn_lab_chd_from_mel", "♪ From Mel", accent=C.from_hex(0x7C3AED), rect=(ix + iw - 100.0, ry, 90.0, 28.0))
 
-        # === STEP 2: Up to 16 Color-Coded Chord Cards + `+ Bar` / `− Bar` ===
         cur_y = iy + s1_h + 8.0
+        if bool(self._lab_chd_keys_open):
+            cur_y = self._render_harmony_mini_keyboard(ctx, ix=ix, iy=cur_y, iw=iw)
+
+        # === STEP 2: Up to 16 Color-Coded Chord Cards + `◀`/`▶` Reorder + `+ Bar` / `− Bar` ===
         raw_prog = self._lab_chd_prog.strip()
         slots = self._harmony_safe_analyze(raw_prog, cur_key)
         if slots:
@@ -744,9 +959,11 @@ class GessoHarmonyLabMixin:
         bt_lbl = str(int(round(tot_bt))) if abs(tot_bt - round(tot_bt)) < 1e-6 else f"{tot_bt:.2f}".rstrip("0").rstrip(".")
         sc.text(
             ix + 2.0, cur_y + 3.0,
-            f"2 · Chord Cards ({len(slots)} chords · {bt_lbl} beats / {bars_lbl} bars — click to hear, resize, pin or swap)",
+            f"2 · Chord Cards ({len(slots)} chords · {bt_lbl} beats / {bars_lbl} bars — click to hear, resize, reorder or swap)",
             font_size=10.5, bold=True, color=C.from_hex(0x38BDF8),
         )
+        nb.button("btn_lab_chd_move_left", "◀", accent=C.from_hex(0x334155), rect=(ix + iw - 194.0, cur_y, 28.0, 22.0))
+        nb.button("btn_lab_chd_move_right", "▶", accent=C.from_hex(0x334155), rect=(ix + iw - 162.0, cur_y, 28.0, 22.0))
         nb.button("btn_lab_chd_del_bar", "− Bar", accent=C.from_hex(0x334155), rect=(ix + iw - 126.0, cur_y, 58.0, 22.0))
         nb.button("btn_lab_chd_add_bar", "+ Bar", accent=C.from_hex(0x059669), rect=(ix + iw - 64.0, cur_y, 64.0, 22.0))
         cur_y += 26.0
@@ -957,10 +1174,11 @@ class GessoHarmonyLabMixin:
         nb.button("btn_lab_chd_fill", "✦ Fill", accent=C.from_hex(0x0284C7), rect=(ix + 185.0, ry1, iw - 187.0, 20.0))
 
         ry2 = iy + 65.0
-        nb.dropdown("lab_chd_mel_sel", "", mel_opts, value=self._lab_chd_mel_id, rect=(ix + 2.0, ry2, iw - 82.0, 20.0))
-        nb.button("btn_lab_chd_from_mel", "♪ From Mel", accent=C.from_hex(0x7C3AED), rect=(ix + iw - 77.0, ry2, 75.0, 20.0))
+        nb.dropdown("lab_chd_mel_sel", "", mel_opts, value=self._lab_chd_mel_id, rect=(ix + 2.0, ry2, iw - 118.0, 20.0))
+        nb.button("btn_lab_chd_from_mel", "♪ Mel", accent=C.from_hex(0x7C3AED), rect=(ix + iw - 113.0, ry2, 52.0, 20.0))
+        nb.button("btn_lab_chd_read", "↓ Read", accent=C.from_hex(0x0D9488), rect=(ix + iw - 58.0, ry2, 56.0, 20.0))
 
-        # === STEP 2: Click Chords to Hear, Pin & Swap + `+` / `−` Bar ===
+        # === STEP 2: Click Chords to Hear, Reorder, Pin & Swap + `+` / `−` Bar ===
         cur_y = iy + s1_h + 4.0
         raw_prog = self._lab_chd_prog.strip()
         slots = self._harmony_safe_analyze(raw_prog, cur_key)
@@ -975,8 +1193,10 @@ class GessoHarmonyLabMixin:
         bpb_v = beats_per_bar(ts_v)
         tot_bars_c = count_progression_bars(raw_prog, time_sig=ts_v) if raw_prog else 0
         bars_c_s = str(int(tot_bars_c)) if isinstance(tot_bars_c, int) or abs(float(tot_bars_c) - round(float(tot_bars_c))) < 1e-6 else f"{float(tot_bars_c):.2f}".rstrip("0").rstrip(".")
-        sc.text(ix + 1.0, cur_y + 2.0, f"2 · Chords ({len(slots)} · {bars_c_s}b · click=hear)", font_size=8.6, bold=True, color=C.from_hex(0x38BDF8))
-        nb.button("btn_lab_chd_del_bar", "−", accent=C.from_hex(0x334155), rect=(ix + iw - 44.0, cur_y, 20.0, 17.0))
+        sc.text(ix + 1.0, cur_y + 2.0, f"2 · Chords ({len(slots)} · {bars_c_s}b)", font_size=8.6, bold=True, color=C.from_hex(0x38BDF8))
+        nb.button("btn_lab_chd_move_left", "◀", accent=C.from_hex(0x334155), rect=(ix + iw - 86.0, cur_y, 19.0, 17.0))
+        nb.button("btn_lab_chd_move_right", "▶", accent=C.from_hex(0x334155), rect=(ix + iw - 65.0, cur_y, 19.0, 17.0))
+        nb.button("btn_lab_chd_del_bar", "−", accent=C.from_hex(0x334155), rect=(ix + iw - 43.0, cur_y, 19.0, 17.0))
         nb.button("btn_lab_chd_add_bar", "+", accent=C.from_hex(0x059669), rect=(ix + iw - 21.0, cur_y, 21.0, 17.0))
         cur_y += 20.0
 
@@ -1298,3 +1518,131 @@ class GessoHarmonyLabMixin:
                 fill=C(8, 22, 34, 210), border_width=0.8, border_color=C.from_hex(0x0E7490),
             )
             sc.text(lx + 6.0, ly + 2.5, self._trunc(lbl, leg_w - 10.0, 8.0, mono=True), font_size=8.0, mono=True, bold=True, color=C.from_hex(0x22D3EE))
+
+    # --- Interactive Wide Mini-Keyboard & Piano Roll Chord Capture (`WRK-088`) ---
+
+    def _handle_harmony_key_hit(self, rid: str, ctx: Any) -> bool:
+        """Toggle a key on the Wide `♫ Chd` mini-keyboard and audition it live (`WRK-088`)."""
+        self._ensure_harmony_ui_state()
+        try:
+            pitch = int(rid.split(":", 1)[1])
+        except Exception:
+            return False
+        if pitch in self._lab_chd_keys_pitches:
+            self._lab_chd_keys_pitches.discard(pitch)
+        else:
+            self._lab_chd_keys_pitches.add(pitch)
+            if self.audio is not None:
+                self._audition_step_pitch(pitch, velocity=0.65, duration_sec=0.65)
+        self._render_studio(ctx)
+        return True
+
+    def _render_harmony_mini_keyboard(self, ctx: Any, *, ix: float, iy: float, iw: float) -> float:
+        """Render interactive 1.5-octave chord-drawing mini-keyboard (`C3..G4`) inside Wide `♫ Chd` (`WRK-088`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        kb_h = 74.0
+        sc.rounded_rect(ix, iy, iw, kb_h, corner_radius=6.0, fill=C.from_hex(0x09101F), border_width=1.0, border_color=C.from_hex(0x1E293B))
+
+        white_pcs = (0, 2, 4, 5, 7, 9, 11)
+        white_pitches = [p for p in range(48, 68) if (p % 12) in white_pcs]  # 12 white keys: C3..G4
+        kx0 = ix + 10.0
+        ky0 = iy + 6.0
+        kw = 25.0
+        kh = 62.0
+        white_x: dict[int, float] = {}
+        for wi, wp in enumerate(white_pitches):
+            wx = kx0 + wi * (kw + 1.0)
+            white_x[wp] = wx
+            is_on = wp in self._lab_chd_keys_pitches
+            sc.rounded_rect(
+                wx, ky0, kw, kh, corner_radius=3.0,
+                fill=C.from_hex(0x38BDF8 if is_on else 0xE2E8F0),
+                border_width=1.0, border_color=C.from_hex(0x0284C7 if is_on else 0x475569),
+            )
+            if wp in (48, 60):
+                sc.text(wx + 4.0, ky0 + kh - 13.0, f"C{wp // 12 - 1}", font_size=8.0, mono=True, bold=True, color=C.from_hex(0x0F172A))
+            sc.hit_region(f"chd_key:{wp}", wx, ky0, kw, kh, capture_drag=False, cursor="pointer")
+
+        # Black keys drawn & hit-tested on top of white keys so black keys win clicks cleanly
+        bw = 16.0
+        bh = 38.0
+        for bp in range(48, 68):
+            if (bp % 12) in white_pcs:
+                continue
+            left_wx = white_x.get(bp - 1)
+            if left_wx is None:
+                continue
+            bx = left_wx + kw - bw * 0.5 + 0.5
+            is_on = bp in self._lab_chd_keys_pitches
+            sc.rounded_rect(
+                bx, ky0, bw, bh, corner_radius=2.5,
+                fill=C.from_hex(0x22D3EE if is_on else 0x0F172A),
+                border_width=1.0, border_color=C.from_hex(0xF8FAFC if is_on else 0x334155),
+            )
+            sc.hit_region(f"chd_key:{bp}", bx, ky0, bw, bh, capture_drag=False, cursor="pointer")
+
+        # Right side of mini-keyboard: live chord recognition readout + actions
+        rx = kx0 + len(white_pitches) * (kw + 1.0) + 16.0
+        rw = max(180.0, (ix + iw - 10.0) - rx)
+        sel_pts = sorted(self._lab_chd_keys_pitches)
+        ident = identify_chord_pitches(sel_pts, key=self._get_key()) if len(sel_pts) >= 2 else None
+        if ident is not None:
+            name_lbl = f"♬ Drawn Chord:  {ident.symbol}" + (f"  ({ident.roman})" if ident.roman != ident.symbol else "")
+            col_h = 0x34D399
+        elif len(sel_pts) == 1:
+            name_lbl = "Click 1+ more keys to form a chord..."
+            col_h = 0x94A3B8
+        else:
+            name_lbl = "Click keys to draw any chord (C3–G4) and add it to the progression"
+            col_h = 0x94A3B8
+        sc.text(rx, iy + 9.0, self._trunc(name_lbl, rw, 11.0, bold=True), font_size=11.0, bold=True, color=C.from_hex(col_h))
+
+        by = iy + 36.0
+        nb.button("btn_lab_chd_keys_play", "▶ Hear", accent=C.from_hex(0x0EA5E9), rect=(rx, by, 68.0, 26.0))
+        nb.button("btn_lab_chd_keys_add", "+ Add Chord", accent=C.from_hex(0x10B981), rect=(rx + 74.0, by, 98.0, 26.0))
+        nb.button("btn_lab_chd_keys_rep", f"↻ Replace #{int(self._lab_chd_sel_slot) + 1}", accent=C.from_hex(0x0284C7), rect=(rx + 178.0, by, 108.0, 26.0))
+        nb.button("btn_lab_chd_keys_clear", "× Clear", accent=C.from_hex(0x334155), rect=(rx + 292.0, by, 66.0, 26.0))
+        return iy + kb_h + 8.0
+
+    def _draw_pr_selected_chord_pill(
+        self,
+        sc: Any,
+        C: Any,
+        *,
+        px: float,
+        py: float,
+        pw: float,
+        grid_y0: float,
+        notes: Sequence[Mapping[str, Any]],
+        mask_active: bool,
+        is_drum: bool,
+    ) -> None:
+        """Show live chord recognition + `+ Chd` / `↻ Slot` buttons when 2+ notes are selected in Piano Roll (`WRK-088`)."""
+        sel_idxs = getattr(self, "selected_note_indices", ())
+        if is_drum or len(sel_idxs) < 2:
+            return
+        sel_notes = [notes[i] for i in sorted(sel_idxs) if 0 <= i < len(notes)]
+        if len(sel_notes) < 2:
+            return
+        ident = identify_chord_pitches([int(n["pitch"]) for n in sel_notes], key=self._get_key())
+        if ident is None:
+            return
+        lbl = f"♬ {ident.symbol}" if ident.roman == ident.symbol else f"♬ {ident.symbol} ({ident.roman})"
+        txt_w = max(72.0, min(140.0, len(lbl) * 5.8 + 14.0))
+        pill_w = txt_w + 96.0
+        # Position cleanly to the left of the tone-role legend pill (zero overlap!)
+        right_reserved = 198.0 if mask_active else (228.0 if mode_characteristic_summary(self._get_key()) else 6.0)
+        lx = px + pw - right_reserved - pill_w - 6.0
+        if lx < px + 96.0:
+            return
+        ly = grid_y0 - 18.0
+        sc.rounded_rect(
+            lx, ly, pill_w, 17.0, corner_radius=4.0,
+            fill=C(10, 26, 36, 232), border_width=0.9, border_color=C.from_hex(0x10B981),
+        )
+        sc.text(lx + 6.0, ly + 3.0, self._trunc(lbl, txt_w - 8.0, 8.6, bold=True), font_size=8.6, bold=True, color=C.from_hex(0x34D399))
+        nb = self.notebook
+        nb.button("btn_pr_add_to_chd", "+Chd", accent=C.from_hex(0x059669), rect=(lx + txt_w, ly + 1.0, 44.0, 15.0))
+        nb.button("btn_pr_replace_chd_slot", "↻Slot", accent=C.from_hex(0x0284C7), rect=(lx + txt_w + 46.0, ly + 1.0, 46.0, 15.0))

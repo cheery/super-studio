@@ -553,3 +553,135 @@ def test_wrk087_per_chord_beat_durations(tmp_path: Path) -> None:
             assert starts == [0.0, 3.0, 4.0, 6.0]
 
 
+def test_wrk088_bidirectional_chords_keyboard_and_reorder(tmp_path: Path) -> None:
+    """WRK-088: Bidirectional Piano Roll <-> `♫ Chd` (`↓ Read Chords`, PR `+Chd`, Wide `♬ Keys` mini-keyboard, `◀`/`▶` reorder)."""
+    import json
+    from core.harmony import (
+        append_progression_chord,
+        extract_progression_from_phrase,
+        identify_chord_pitches,
+        move_progression_slot,
+    )
+
+    # 1. Pure chord recognizer (root, extensions, inversions/slash bass, half-diminished)
+    id_dm9 = identify_chord_pitches([50, 53, 57, 60, 64], key="D dorian")
+    assert id_dm9 is not None and id_dm9.symbol == "Dm9" and id_dm9.roman == "i9"
+    id_g = identify_chord_pitches([55, 59, 62], key="D dorian")
+    assert id_g is not None and id_g.symbol == "G" and id_g.roman == "IV"
+    id_slash = identify_chord_pitches([52, 55, 60], key="C major")
+    assert id_slash is not None and id_slash.symbol == "C/E"
+    id_hd = identify_chord_pitches([52, 55, 58, 62], key="D minor")
+    assert id_hd is not None and id_hd.symbol == "Em7b5"
+
+    # 2. Extract progression + asymmetric beat durations from a hand-rearranged / rolled MIDI chord phrase
+    custom_phrase = {
+        "length_bars": "2",
+        "time_sig": "4/4",
+        "notes": [
+            # Bar 1 beat 0..3 (3 beats, slight human MIDI roll 0.0 / 0.04 / 0.08): Dm
+            {"pitch": 50, "start_beat": "0", "dur_beats": "2.8", "velocity": 84},
+            {"pitch": 53, "start_beat": "0.04", "dur_beats": "2.8", "velocity": 82},
+            {"pitch": 57, "start_beat": "0.08", "dur_beats": "2.8", "velocity": 80},
+            # Beat 3..4 (1 beat): G7
+            {"pitch": 55, "start_beat": "3", "dur_beats": "0.95", "velocity": 84},
+            {"pitch": 59, "start_beat": "3", "dur_beats": "0.95", "velocity": 84},
+            {"pitch": 62, "start_beat": "3", "dur_beats": "0.95", "velocity": 84},
+            {"pitch": 65, "start_beat": "3", "dur_beats": "0.95", "velocity": 84},
+            # Beat 4..6 (2 beats): Bb
+            {"pitch": 46, "start_beat": "4", "dur_beats": "1.9", "velocity": 84},
+            {"pitch": 50, "start_beat": "4", "dur_beats": "1.9", "velocity": 84},
+            {"pitch": 53, "start_beat": "4", "dur_beats": "1.9", "velocity": 84},
+            # Beat 6..8 (2 beats): A7
+            {"pitch": 45, "start_beat": "6", "dur_beats": "1.9", "velocity": 84},
+            {"pitch": 49, "start_beat": "6", "dur_beats": "1.9", "velocity": 84},
+            {"pitch": 52, "start_beat": "6", "dur_beats": "1.9", "velocity": 84},
+            {"pitch": 55, "start_beat": "6", "dur_beats": "1.9", "velocity": 84},
+        ],
+    }
+    ext = extract_progression_from_phrase(custom_phrase, key="D dorian")
+    assert [s.dur_beats for s in ext.slots] == [3.0, 1.0, 2.0, 2.0]
+    assert [s.sounding_name for s in ext.slots] == ["Dm", "G7", "Bb", "A7"]
+
+    # 3. Reorder & append preserve durations
+    moved, new_i = move_progression_slot("i:3 | IV7:1 | bVI:2 | V7:2", 1, -1)
+    assert new_i == 0 and moved == "IV7:1 | i:3 | bVI:2 | V7:2"
+    app = append_progression_chord("i | IV", "Em7", dur_beats=2.0)
+    assert app == "i | IV | Em7:2"
+
+    # 4. Headless Gesso UI: Piano Roll `+Chd` pill + Wide `♬ Keys` mini-keyboard + `◀`/`▶` reorder + `↓ Read Chords`
+    with GessoStudioApp(tmp_path / "proj_wrk088", enable_audio=True, start_audio_device=False) as studio:
+        gesso = studio.gesso
+        assert studio.run_command('node.set #project.key "D dorian"').ok
+        r_p = studio.run_command('phrase.create "Hand Chords" bars=2')
+        assert r_p.ok
+        hand_id = str(r_p.data["node"]["id"])
+        assert studio.run_command(f"phrase.set_notes {hand_id} notes='{json.dumps(custom_phrase['notes'])}'").ok
+
+        # Verify `harmony.read_phrase` CommandBus verb
+        r_read = studio.run_command(f"harmony.read_phrase {hand_id}")
+        assert r_read.ok and len(r_read.data["slots"]) == 4
+
+        def _click(ui_sess, wid: str) -> dict:
+            msgs = studio.notebook.build_update_messages()
+            ui_sess.apply(msgs)
+            wm = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert wid in wm, f"Widget {wid} not found"
+            r = wm[wid]["rect"]
+            ui_sess.click(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            return wm
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # A. Piano Roll: select the 4 notes of G7 (indices 3..6) -> live chord pill `♬ G7 (IV7)` + `+Chd`
+            studio.view_mode = "editor"
+            studio.focal_node_id = hand_id
+            studio.selected_phrase_id = hand_id
+            studio.selected_note_indices = {3, 4, 5, 6}
+            studio._lab_chd_prog = "i | VII"
+            msgs_pr = studio.notebook.build_update_messages()
+            ui.apply(msgs_pr)
+            wmap_pr = {w["id"]: w for w in msgs_pr[-1]["doc"]["widgets"]}
+            assert "btn_pr_add_to_chd" in wmap_pr and "btn_pr_replace_chd_slot" in wmap_pr
+            Path("/tmp/wrk088_piano_roll_chord_pill.png").write_bytes(ui.render_png())
+
+            # Click `+Chd` -> appends `IV7:1` directly to `♫ Chd` progression!
+            _click(ui, "btn_pr_add_to_chd")
+            assert studio._lab_chd_prog == "i | VII | IV7:1"
+
+            # B. Open `ƒ Lab` -> `♫ Chd` -> `⇄ Wide` -> `♬ Keys` mini-keyboard
+            assert studio.run_command("view.lab").ok
+            studio._lab_right_tab = "chords"
+            studio._lab_chd_wide = True
+            _click(ui, "btn_lab_chd_keys")
+            assert studio._lab_chd_keys_open is True
+
+            # Click 4 keys on the mini-keyboard (`E3=52`, `G3=55`, `B3=59`, `D4=62` -> `Em7 / ii7`)
+            for kp in (52, 55, 59, 62):
+                msgs_k = studio.notebook.build_update_messages()
+                ui.apply(msgs_k)
+                regions = msgs_k[-1]["doc"].get("hit_regions") or []
+                reg = next(rg for rg in regions if rg.get("id") == f"chd_key:{kp}")
+                rr = reg["rect"]
+                ui.click(rr[0] + rr[2] * 0.5, rr[1] + rr[3] * 0.5)
+            assert studio._lab_chd_keys_pitches == {52, 55, 59, 62}
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk088_wide_mini_keyboard.png").write_bytes(ui.render_png())
+
+            # Click `+ Add Chord` -> adds `ii7` to progression!
+            _click(ui, "btn_lab_chd_keys_add")
+            assert studio._lab_chd_prog.endswith("| ii7")
+            assert studio._lab_chd_sel_slot == 3
+
+            # C. Click `◀` -> moves `ii7` left (slot 3 -> slot 2)!
+            _click(ui, "btn_lab_chd_move_left")
+            assert studio._lab_chd_sel_slot == 2
+            assert studio._lab_chd_prog == "i | VII | ii7 | IV7:1"
+
+            # D. Select `Hand Chords` phrase and click `↓ Read Chords` -> extracts all 4 chords & exact durations!
+            studio._lab_chd_mel_id = hand_id
+            _click(ui, "btn_lab_chd_read")
+            read_slots = analyze_progression(studio._lab_chd_prog, key="D dorian")
+            assert [s.dur_beats for s in read_slots] == [3.0, 1.0, 2.0, 2.0]
+            assert [s.sounding_name for s in read_slots] == ["Dm", "G7", "Bb", "A7"]
+
+
+

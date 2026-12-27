@@ -1041,10 +1041,11 @@ class CmdProceduralLabMixin:
             canon = format_command("key.detect", pid, bind=bind)
             return f"Detected key: {res['key']}", res, True, canon
 
-        # ---- Functional Harmony Chord Generator (`SPEC-081` / `WRK-083`) ----
-        if v in ("harmony.generate", "harmony.from_melody", "harmony.inpaint", "harmony.substitute", "harmony.analyze"):
+        # ---- Functional Harmony Chord Generator (`SPEC-081` / `WRK-083` / `WRK-088`) ----
+        if v in ("harmony.generate", "harmony.from_melody", "harmony.inpaint", "harmony.substitute", "harmony.analyze", "harmony.read_phrase"):
             from core.harmony import (
                 analyze_progression,
+                extract_progression_from_phrase,
                 generate_section_progression,
                 harmonize_melody_viterbi,
                 inpaint_progression,
@@ -1069,10 +1070,30 @@ class CmdProceduralLabMixin:
                         "tension": s.tension,
                         "is_borrowed": s.is_borrowed,
                         "is_modal_color": s.is_modal_color,
+                        "dur_beats": s.dur_beats,
                         "explanation": s.explanation,
                     }
                     for s in slots
                 ]
+
+            if v == "harmony.read_phrase":
+                if len(args) < 1 and not kw.get("phrase"):
+                    raise ValueError("Usage: harmony.read_phrase <phrase_id> [roman=true|false]")
+                mpid = self._resolve_node_ref(kw.get("phrase") or args[0])
+                mnode = g.get(mpid)
+                if mnode.kind != "phrase":
+                    raise TypeError(f"Expected `phrase` node for chord extraction, got `{mnode.kind}`")
+                use_roman = _as_bool(kw.get("roman"), True)
+                hres = extract_progression_from_phrase(mnode.payload, key=key_str, roman=use_roman)
+                data = {
+                    "progression": hres.progression,
+                    "sounding_progression": hres.sounding_progression,
+                    "key": hres.key,
+                    "bars": hres.bars,
+                    "slots": _pack_slots(hres.slots),
+                }
+                canon = format_command("harmony.read_phrase", mpid, roman=use_roman if not use_roman else None)
+                return f"Read {len(hres.slots)} chords from {mpid}: {hres.progression} ({hres.sounding_progression})", data, False, canon
 
             if v == "harmony.analyze":
                 prog = kw.get("progression") or (" ".join(args) if args else "")
