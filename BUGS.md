@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-102: Phrase Lyrics `TextArea` Clips Short & Fails to Scroll Cursor or Bottom Lines Properly
+- **Status:** fixed (2026-12-27)
+- **Symptom:** Typing or scrolling multiline lyrics in Phrase Editor's `Finnish Lyrics & Guard` `lyrics_area` (e.g. 7+ lines) clipped the cursor below the bottom edge of the `92 px` box, wheel scrolling skipped lines or stopped short of the last line with no scrollbar indicator, and `lyrics_area` stayed capped at `92 px` even on tall viewports with ample free dock height.
+- **Root cause:** Two compounding issues: (1) upstream Gesso `TextArea` (`~/gesso` `BUG-004`, `crates/gesso-window/src/notebook.rs`) hardcoded `ensure_cursor_visible(6)` instead of actual box height, omitted padding from wheel visible-line math, ignored wheeling on unfocused `TextArea`s, and rendered no vertical scrollbar; (2) Super Studio capped `lyrics_area` at `min(92.0, ph * 0.18)` in `ui/gesso/phrase_score.py` and `val_editor_input` at `110.0` in `ui/gesso/editors_extra.py`. Fixed Gesso `BUG-004` with exact `text_area_visible_lines()`, smooth unfocused+focused wheel scrolling, `PageUp`/`PageDown` + full cursor visibility tracking, and a visible clickable/draggable scrollbar thumb (rebuilt release `gesso-ffi` + `gesso-window`), and expanded `lyrics_area` to `max(76.0, min(220.0, ph - 424.0))` (`1993 L <= 2000 L`) plus `val_editor_input` to `max(140.0, min(280.0, ph * 0.42))`.
+- **Verification:** Added `test_bug102_lyrics_textarea_expands_and_scrolls_cleanly` in `tests/test_revolver_and_editors.py`, visually inspected `/tmp/bug102_lyrics_720p_keydown.png` (crisp sky-blue scrollbar thumb + caret cleanly visible on scrolled bottom line, zero overlap) and `/tmp/bug102_lyrics_1080p.png` (generous `220 px` ~13-line lyrics editor, zero overlap), ran `pytest -q tests/test_revolver_and_editors.py -k "test_bug102 or test_wrk092 or test_bug100"` and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
+
 ### BUG-101: Live MIDI Recording Captures Notes After Synchronous Auditioning & ALSA Poller May Delay or Stop Draining Buffered Events
 - **Status:** fixed (2026-12-27)
 - **Symptom:** During fast live MIDI playing/recording, recorded notes could suffer timestamp lag, jitter, or dropped events when live auditioning ran synchronously ahead of recording capture (e.g., cold WASM synth render or audio lock contention), or when `AlsaSeqMidiBackend.poll_events()` blocked in `select()` while ALSA user-space events were already pending and exited its drain loop prematurely on `snd_seq_event_input_pending(seq, 0) <= 0`.

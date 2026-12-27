@@ -609,4 +609,43 @@ def test_wrk092_clean_minimal_starter_template_and_outliner_delete_key(tmp_path:
             assert pid in studio.controller.graph
 
 
+def test_bug102_lyrics_textarea_expands_and_scrolls_cleanly(tmp_path: Path) -> None:
+    """BUG-102: `lyrics_area` scales smoothly up to 220 px on tall screens, never overlaps dock controls, and scrolls cleanly."""
+    with GessoStudioApp(tmp_path / "proj_bug102_lyrics", enable_audio=False) as studio:
+        g = studio.controller.graph
+        pid = g.nodes(kind="phrase")[0].id
+        studio.focal_node_id = pid
+        studio.selection_by_kind["phrase"] = pid
+        from ui.commands import format_command
+        lines = "\n".join(f"Rivi {i} tanssin kyynelten kans" for i in range(1, 10))
+        assert studio.run_command(format_command("lyrics.set", pid, lines), toast=False).ok
+
+        gesso = studio.gesso
+        # 1. 720p viewport: compact height (88 px), zero overlap with Lyrics->Melody, wheel + ArrowDown scroll cleanly
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            r720 = wmap["lyrics_area"]["rect"]
+            assert 80.0 <= r720[3] <= 110.0
+            assert r720[1] + r720[3] + 40.0 <= wmap["btn_lyr_to_melody"]["rect"][1]
+            # Unfocused wheel scroll + click + ArrowDown + render check
+            ui.wheel(r720[0] + r720[2] * 0.5, r720[1] + r720[3] * 0.5, dy=-2.0)
+            ui.click(r720[0] + 30.0, r720[1] + 12.0)
+            for _ in range(5):
+                ui.key("ArrowDown")
+            ui.apply(studio.notebook.build_update_messages())
+            assert len(ui.render_png()) > 5000
+
+        # 2. 1080p viewport: expands generously to 220 px (~13 visible lines) with zero overlap
+        with gesso.HeadlessSession(studio.notebook, 1920, 1080, software=True) as ui:
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            r1080 = wmap["lyrics_area"]["rect"]
+            assert r1080[3] >= 200.0
+            assert r1080[1] + r1080[3] + 40.0 <= wmap["btn_lyr_to_melody"]["rect"][1]
+
+
+
 

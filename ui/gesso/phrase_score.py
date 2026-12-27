@@ -1724,7 +1724,7 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         cur_lnid = str(phrase.payload.get("lyrics_node_id") or "").strip() if phrase is not None else ""
         has_linked_lyr = bool(cur_lnid and cur_lnid in self.controller.graph)
         lyr_target_id = cur_lnid if has_linked_lyr else (phrase.id if phrase else "")
-        ta_h = max(60.0, min(92.0, ph * 0.18))
+        ta_h = max(76.0, min(220.0, ph - 424.0))
         # BUG-022 fix: cover BOTH header AND the full Lyrics TextArea so right-click works anywhere inside the box!
         if lyr_target_id and lyr_target_id in self.controller.graph:
             sc.hit_region(f"node:{lyr_target_id}", rx, py, rw, 60.0 + ta_h, capture_drag=False)

@@ -910,7 +910,7 @@ class GessoExtraEditorsMixin:
 
         y = py + 80.0
         if node.is_editable:
-            in_h = 28.0 if node.kind == "decimal" else 110.0
+            in_h = 28.0 if node.kind == "decimal" else max(140.0, min(280.0, ph * 0.42))
             in_r = (px + 18.0, y, min(420.0, pw - 130.0), in_h)
             if node.kind == "decimal":
                 nb.text_input("val_editor_input", "", value=self._val_edit_buf, placeholder="Value...", rect=in_r)
