@@ -1,0 +1,286 @@
+"""Tests for `WRK-083` (`SPEC-081`): Functional Harmony Chord Generator & Piano Roll Tone-Role Distinction."""
+from __future__ import annotations
+
+from pathlib import Path
+import pytest
+
+from core.harmony import (
+    FUNCTION_COLORS,
+    analyze_progression,
+    classify_pitch_tone_role,
+    generate_section_progression,
+    harmonize_melody_viterbi,
+    inpaint_progression,
+    modal_characteristic_pcs,
+    mode_characteristic_summary,
+    replace_progression_slot,
+    suggest_substitutes,
+)
+from core.procedural import generate_chord_phrase
+from ui.commands import CommandBus
+from ui.gesso_app import GessoStudioApp
+from ui.server import StudioApp
+
+
+def _mean_voice_motion(payload: dict) -> float:
+    by_beat: dict[float, list[int]] = {}
+    for nt in payload["notes"]:
+        b = round(float(nt["start_beat"]), 4)
+        by_beat.setdefault(b, []).append(int(nt["pitch"]))
+    chords = [sorted(by_beat[b]) for b in sorted(by_beat)]
+    total = 0.0
+    for a, b in zip(chords, chords[1:]):
+        total += sum(min(abs(x - y) for y in a) for x in b)
+    return total / max(1, len(chords) - 1)
+
+
+def test_wrk083_viterbi_melody_harmonization_and_section_profiles() -> None:
+    # POS-01: Melody -> Chords Viterbi
+    mel = {
+        "length_bars": 4,
+        "time_sig": "4/4",
+        "notes": [
+            {"pitch": 76, "start_beat": 0.0, "dur_beats": 2.0},  # E5
+            {"pitch": 72, "start_beat": 2.0, "dur_beats": 2.0},  # C5
+            {"pitch": 69, "start_beat": 4.0, "dur_beats": 2.0},  # A4
+            {"pitch": 72, "start_beat": 6.0, "dur_beats": 2.0},  # C5
+            {"pitch": 65, "start_beat": 8.0, "dur_beats": 2.0},  # F4
+            {"pitch": 69, "start_beat": 10.0, "dur_beats": 2.0},  # A4
+            {"pitch": 74, "start_beat": 12.0, "dur_beats": 2.0},  # D5
+            {"pitch": 71, "start_beat": 14.0, "dur_beats": 2.0},  # B4
+        ],
+    }
+    res = harmonize_melody_viterbi(mel, key="C major", section="chorus", spice=0.35, seed=42)
+    assert res.bars == 4
+    assert len(res.slots) == 4
+    assert res.melody_fit is not None and res.melody_fit >= 0.85
+    assert res.slots[0].function == "tonic"
+    assert res.slots[-1].function == "dominant"
+    assert res.progression == "I | vi | IV | V"
+
+    # POS-02: Modal color awareness (D dorian & C lydian floating / "Kielletty koti")
+    dor = generate_section_progression(key="D dorian", section="verse", bars=4, spice=0.35, seed=42)
+    assert any(s.function == "modal_color" for s in dor.slots)
+    assert any(s.token in ("IV", "IV7", "ii") for s in dor.slots)
+
+    lyd_float = generate_section_progression(key="C lydian", section="floating", bars=4, spice=0.35, seed=42)
+    assert all(s.token not in ("I", "Imaj7", "Imaj7#11") for s in lyd_float.slots)
+    assert any(s.function == "modal_color" for s in lyd_float.slots)
+
+    # Pre-chorus ends strongly on Dominant tension
+    pre = generate_section_progression(key="C major", section="pre_chorus", bars=4, spice=0.30, seed=42)
+    assert pre.slots[-1].function == "dominant"
+
+    # Odd bar lengths (3, 5) supported natively
+    odd5 = generate_section_progression(key="E phrygian", section="drone", bars=5, spice=0.35, seed=7)
+    assert odd5.bars == 5 and len(odd5.slots) == 5
+
+
+def test_wrk083_inpaint_substitutes_and_fail_closed_negatives() -> None:
+    # POS-03: Pin-locked inpainting keeps slot 0 & slot 3 locked
+    inp = inpaint_progression("vi | ? | ? | V", key="C major", spice=0.35, seed=42)
+    assert len(inp.slots) == 4
+    assert inp.slots[0].token == "vi"
+    assert inp.slots[3].token == "V"
+    assert inp.slots[1].token != "?" and inp.slots[2].token != "?"
+    assert inp.slots[1].token != inp.slots[2].token
+
+    # Explicit pins on a full progression lock only pinned indices
+    inp2 = inpaint_progression("I | V | vi | IV", key="C major", pinned_indices=(0, 3), spice=0.45, seed=99)
+    assert inp2.slots[0].token == "I"
+    assert inp2.slots[3].token == "IV"
+
+    # Substitutes return multi-category ranked choices with explanations
+    subs = suggest_substitutes("I | IV | V | I", 1, key="C major", spice=0.5, limit=8)
+    cats = {s.category for s in subs}
+    assert "functional" in cats
+    assert "borrowed" in cats
+    assert "extension" in cats
+    assert all(s.explanation and s.sounding_name for s in subs)
+    replaced = replace_progression_slot("I | IV | V | I", 1, subs[0].token)
+    assert replaced.startswith("I | ") and replaced.endswith(" | V | I")
+
+    # NEG-01: Fail-closed invalid inputs
+    with pytest.raises(ValueError):
+        generate_section_progression(section="bogus")
+    with pytest.raises(ValueError):
+        generate_section_progression(bars=0)
+    with pytest.raises(ValueError):
+        generate_section_progression(spice=2.5)
+    with pytest.raises(ValueError):
+        suggest_substitutes("I | V", slot_index=9)
+
+
+def test_wrk083_smooth_voice_leading_and_odd_time_sig() -> None:
+    # POS-04: Smooth voice leading strictly reduces inter-chord semitone motion while keeping exact PCs
+    p_close = generate_chord_phrase("I | IV | V | I", key="C major", octave=3, voicing="close")
+    p_smooth = generate_chord_phrase("I | IV | V | I", key="C major", octave=3, voicing="smooth")
+    assert _mean_voice_motion(p_smooth) < _mean_voice_motion(p_close) * 0.5
+
+    def _pcs_by_beat(pl: dict) -> dict[float, set[int]]:
+        out: dict[float, set[int]] = {}
+        for nt in pl["notes"]:
+            out.setdefault(round(float(nt["start_beat"]), 4), set()).add(int(nt["pitch"]) % 12)
+        return out
+
+    assert _pcs_by_beat(p_smooth) == _pcs_by_beat(p_close)
+
+    # NEG-02: Odd time signature (5/4) produces 5.0 beats/bar (onsets at 0, 5, 10)
+    p_54 = generate_chord_phrase("i | IV | v", key="D dorian", bars="auto", voicing="smooth", time_sig="5/4")
+    assert float(p_54["length_bars"]) == 3.0
+    assert p_54["time_sig"] == "5/4"
+    onsets = sorted({round(float(nt["start_beat"]), 4) for nt in p_54["notes"]})
+    assert onsets == [0.0, 5.0, 10.0]
+
+
+def test_wrk083_piano_roll_tone_role_classification() -> None:
+    # POS-05: D dorian over Dm chord (`{2, 5, 9}`): D=root, F/A=chord_tone, B=modal_color, E/G/C=tension, Eb/F#=outside
+    dm_pcs = frozenset({2, 5, 9})
+    assert modal_characteristic_pcs("D dorian") == frozenset({11})  # B
+    assert "B" in mode_characteristic_summary("D dorian")
+    assert classify_pitch_tone_role(62, key="D dorian", chord_pcs=dm_pcs, chord_root_pc=2) == "root"       # D4
+    assert classify_pitch_tone_role(65, key="D dorian", chord_pcs=dm_pcs, chord_root_pc=2) == "chord_tone" # F4
+    assert classify_pitch_tone_role(69, key="D dorian", chord_pcs=dm_pcs, chord_root_pc=2) == "chord_tone" # A4
+    assert classify_pitch_tone_role(71, key="D dorian", chord_pcs=dm_pcs, chord_root_pc=2) == "modal_color"  # B4!
+    assert classify_pitch_tone_role(64, key="D dorian", chord_pcs=dm_pcs, chord_root_pc=2) == "tension"    # E4 (9th)
+    assert classify_pitch_tone_role(67, key="D dorian", chord_pcs=dm_pcs, chord_root_pc=2) == "tension"    # G4 (11th)
+    assert classify_pitch_tone_role(72, key="D dorian", chord_pcs=dm_pcs, chord_root_pc=2) == "tension"    # C5 (b7)
+    assert classify_pitch_tone_role(63, key="D dorian", chord_pcs=dm_pcs, chord_root_pc=2) == "outside"    # Eb4
+    assert classify_pitch_tone_role(66, key="D dorian", chord_pcs=dm_pcs, chord_root_pc=2) == "outside"    # F#4
+
+    # Without Mask, mode still separates root / modal_color / scale / outside
+    assert classify_pitch_tone_role(60, key="C lydian") == "root"         # C4
+    assert classify_pitch_tone_role(66, key="C lydian") == "modal_color"  # F#4 (#4)
+    assert classify_pitch_tone_role(64, key="C lydian") == "scale"        # E4
+    assert classify_pitch_tone_role(65, key="C lydian") == "outside"      # F4
+
+
+def test_wrk083_commandbus_harmony_verbs_and_undo(tmp_path: Path) -> None:
+    app = StudioApp(tmp_path / "proj_harmony_cmd")
+    bus = CommandBus(app)
+
+    # Set key to D dorian
+    r_k = bus.execute('node.set #project.key "D dorian"')
+    assert r_k.ok
+
+    # Analyze progression
+    r_an = bus.execute('harmony.analyze "i | IV | VII | i"')
+    assert r_an.ok
+    assert r_an.data["slots"][1]["function"] == "modal_color"
+    assert r_an.data["slots"][1]["sounding_name"] == "G"
+
+    # Generate + create chord phrase with smooth voicing (1-step Undo)
+    n_before = len(list(app.graph.nodes(kind="phrase")))
+    r_gen = bus.execute("harmony.generate section=verse bars=4 spice=0.40 voicing=smooth create=true")
+    assert r_gen.ok and r_gen.data.get("node")
+    chd_id = str(r_gen.data["node"]["id"])
+    assert len(list(app.graph.nodes(kind="phrase"))) == n_before + 1
+    assert app.graph.get(chd_id).origin.params["voicing"] == "smooth"
+
+    # Create a melody and harmonize via `harmony.from_melody`
+    r_mp = bus.execute('phrase.create "Lead" bars=4')
+    assert r_mp.ok
+    mp_id = str(r_mp.data["node"]["id"])
+    r_sn1 = bus.execute(
+        f"phrase.set_notes {mp_id} "
+        "notes='[{\"pitch\":62,\"start_beat\":0,\"dur_beats\":2},{\"pitch\":71,\"start_beat\":4,\"dur_beats\":2},"
+        "{\"pitch\":60,\"start_beat\":8,\"dur_beats\":2},{\"pitch\":62,\"start_beat\":12,\"dur_beats\":2}]'"
+    )
+    assert r_sn1.ok
+    r_fm = bus.execute(f"harmony.from_melody {mp_id} spice=0.35 create=true")
+    assert r_fm.ok and r_fm.data.get("node")
+    assert r_fm.data["melody_fit"] >= 0.75
+
+    # Inpaint & substitute
+    r_inp = bus.execute('harmony.inpaint "i | ? | ? | v" pins=0,3')
+    assert r_inp.ok and len(r_inp.data["slots"]) == 4
+    assert r_inp.data["slots"][0]["token"] == "i"
+    assert r_inp.data["slots"][3]["token"] == "v"
+
+    r_sub = bus.execute('harmony.substitute "i | IV | VII | i" 1')
+    assert r_sub.ok and len(r_sub.data["substitutes"]) >= 3
+
+
+def test_wrk083_gesso_harmony_studio_and_piano_roll_mask_roles(tmp_path: Path) -> None:
+    studio = GessoStudioApp(tmp_path / "proj_harmony_ui", enable_audio=False)
+    gesso = studio.gesso
+    try:
+        assert studio.run_command('node.set #project.key "D dorian"').ok
+
+        # Create a D dorian melody with root (D), chord tone (F/A), modal color (B), tension (E/G), and chromatic outside (Eb)
+        r_m = studio.run_command('phrase.create "Dorian Lead" bars=4')
+        assert r_m.ok
+        mel_id = str(r_m.data["node"]["id"])
+        r_sn = studio.run_command(
+            f"phrase.set_notes {mel_id} "
+            "notes='[{\"pitch\":62,\"start_beat\":0,\"dur_beats\":1},{\"pitch\":65,\"start_beat\":1,\"dur_beats\":1},"
+            "{\"pitch\":71,\"start_beat\":2,\"dur_beats\":1},{\"pitch\":64,\"start_beat\":3,\"dur_beats\":1},"
+            "{\"pitch\":63,\"start_beat\":4,\"dur_beats\":1},{\"pitch\":67,\"start_beat\":5,\"dur_beats\":1},"
+            "{\"pitch\":69,\"start_beat\":6,\"dur_beats\":1},{\"pitch\":71,\"start_beat\":8,\"dur_beats\":2}]'"
+        )
+        assert r_sn.ok
+
+        def _click_widget(ui_sess: object, wid: str) -> dict:
+            msgs = studio.notebook.build_update_messages()
+            ui_sess.apply(msgs)  # type: ignore[attr-defined]
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert wid in wmap, f"Widget `{wid}` not found in {sorted(wmap)}"
+            r = wmap[wid]["rect"]
+            ui_sess.click(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)  # type: ignore[attr-defined]
+            msgs2 = studio.notebook.build_update_messages()
+            ui_sess.apply(msgs2)  # type: ignore[attr-defined]
+            return {w["id"]: w for w in msgs2[-1]["doc"]["widgets"]}
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as sess:
+            # 1. Open `ƒ Lab` -> `♫ Chd` Functional Harmony Studio
+            assert studio.run_command("view.lab").ok
+            studio._lab_right_tab = "chords"
+            studio._lab_chd_prog = "i | IV | VII | i"
+            studio._lab_chd_mel_id = mel_id
+            studio._lab_chd_voicing = "smooth"
+            msgs = studio.notebook.build_update_messages()
+            sess.apply(msgs)
+
+            # Click slot 1 (`IV · G`) to inspect its Modal Color explanation, pin it, and test `✦ Fill`
+            _click_widget(sess, "btn_lab_chd_slot_1")
+            assert studio._lab_chd_sel_slot == 1
+            assert len(studio._lab_chd_last_subs) >= 3
+
+            _click_widget(sess, "btn_lab_chd_pin")
+            assert 1 in studio._lab_chd_pins
+
+            # Click `✦ Fill` (inpaint around pinned slot 1 `IV`)
+            _click_widget(sess, "btn_lab_chd_fill")
+            filled_slots = analyze_progression(studio._lab_chd_prog, key="D dorian")
+            assert filled_slots[1].token == "IV"
+
+            # Click `♪ From Mel` (Viterbi Melody -> Chords)
+            _click_widget(sess, "btn_lab_chd_from_mel")
+            assert studio._lab_chd_last_fit is not None and studio._lab_chd_last_fit >= 0.7
+
+            # Click first substitute button to verify 1-click reharmonization
+            before_prog = studio._lab_chd_prog
+            _click_widget(sess, "btn_lab_chd_sub_0")
+            assert studio._lab_chd_prog != before_prog
+
+            # Create smooth chord phrase + drop on board
+            _click_widget(sess, "btn_lab_chd_create")
+            chd_nodes = [
+                n for n in studio.controller.graph.nodes(kind="phrase")
+                if n.is_derived and getattr(n.origin, "command", "") == "phrase.chords"
+            ]
+            assert len(chd_nodes) == 1
+            chd_id = chd_nodes[0].id
+            assert chd_nodes[0].origin.params["voicing"] == "smooth"
+
+            # 2. Switch back to Phrase Editor (`Dorian Lead`) with the new Chords as Mask -> render & verify zero errors
+            studio.view_mode = "editor"
+            studio.focal_node_id = mel_id
+            studio.selected_phrase_id = mel_id
+            studio._set_mask(chd_id)
+            msgs_pr = studio.notebook.build_update_messages()
+            sess.apply(msgs_pr)
+            assert studio.pr_mask_phrase_id == chd_id
+            assert FUNCTION_COLORS["modal_color"] == 0x06B6D4
+    finally:
+        studio.close()

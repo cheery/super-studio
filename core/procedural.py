@@ -103,6 +103,11 @@ CHORD_QUALITIES: dict[str, tuple[int, ...]] = {
     "9": (0, 4, 7, 10, 14),
     "maj9": (0, 4, 7, 11, 14),
     "m9": (0, 3, 7, 10, 14),
+    "11": (0, 4, 7, 10, 14, 17),
+    "m11": (0, 3, 7, 10, 14, 17),
+    "13": (0, 4, 7, 10, 14, 21),
+    "maj7#11": (0, 4, 7, 11, 18),
+    "7sus2": (0, 2, 7, 10),
 }
 
 ROMAN_DEGREE: dict[str, int] = {
@@ -115,7 +120,7 @@ ROMAN_DEGREE: dict[str, int] = {
     "VII": 6,
 }
 
-VALID_VOICINGS = ("close", "open", "drop2", "shell", "power", "spread")
+VALID_VOICINGS = ("close", "open", "drop2", "shell", "power", "spread", "smooth")
 VALID_ARP_PATTERNS = ("up", "down", "updown", "downup", "chord", "random")
 VALID_RHYTHM_MODES = ("chord", "arp_up", "arp_down", "arp_updown", "bass", "bass_oct")
 
@@ -207,7 +212,7 @@ def _apply_voicing(pitches: list[int], voicing: str) -> list[int]:
     if v not in VALID_VOICINGS:
         raise ValueError(f"Unsupported voicing `{voicing}` (expected one of {', '.join(VALID_VOICINGS)})")
     pts = sorted(pitches)
-    if v == "close":
+    if v in ("close", "smooth"):
         return [_clamp_pitch(p) for p in pts]
     if v == "open":
         if len(pts) >= 3:
@@ -322,7 +327,96 @@ def parse_chord_symbol(
     return pitches
 
 
-def parse_progression(progression: str, total_bars: float) -> list[tuple[float, float, str]]:
+def _smooth_voice_next(
+    prev_pitches: Sequence[int],
+    raw_pitches: Sequence[int],
+    *,
+    center_midi: int,
+    has_slash_bass: bool = False,
+) -> list[int]:
+    """Voice `raw_pitches` with minimal L1 semitone movement from `prev_pitches` (`SPEC-081`).
+
+    Preserves all pitch classes while keeping common tones stationary and avoiding
+    awkward parallel octave jumps across consecutive chords.
+    """
+    pts = sorted(int(p) for p in raw_pitches)
+    if not pts:
+        return []
+    slash_bass: int | None = None
+    upper = list(pts)
+    if has_slash_bass and len(upper) >= 2:
+        slash_bass = upper.pop(0)
+
+    pcs = list(dict.fromkeys(p % 12 for p in upper))
+    if not prev_pitches:
+        # Anchor first chord cleanly around `center_midi`
+        placed: list[int] = []
+        base = center_midi - (center_midi % 12) + pcs[0]
+        if base > center_midi + 5:
+            base -= 12
+        elif base < center_midi - 6:
+            base += 12
+        placed.append(_clamp_pitch(base))
+        for pc in pcs[1:]:
+            p = placed[-1] + ((pc - placed[-1]) % 12 or 12)
+            placed.append(_clamp_pitch(p))
+        if slash_bass is not None:
+            bpc = slash_bass % 12
+            bm = placed[0] - ((placed[0] - bpc) % 12 or 12)
+            return sorted({_clamp_pitch(bm), *placed})
+        return sorted(set(placed))
+
+    prev_ref = sorted(int(p) for p in prev_pitches)
+    if has_slash_bass and len(prev_ref) >= 3:
+        prev_upper = prev_ref[1:]
+    else:
+        prev_upper = prev_ref
+    prev_mean = sum(prev_upper) / max(1, len(prev_upper))
+    low_bound = max(36, center_midi - 7)
+    high_bound = min(84, center_midi + 17)
+
+    # Generate compact close-position inversions across neighboring octaves
+    best_voicing: list[int] | None = None
+    best_cost = float("inf")
+    n_pcs = len(pcs)
+    for rot in range(n_pcs):
+        ordered = pcs[rot:] + pcs[:rot]
+        for oct_start in range(max(1, (low_bound // 12) - 1), min(7, (high_bound // 12) + 1)):
+            cand: list[int] = []
+            cur = oct_start * 12 + ordered[0]
+            cand.append(cur)
+            for pc in ordered[1:]:
+                cur = cur + ((pc - cur) % 12 or 12)
+                cand.append(cur)
+            if cand[0] < low_bound - 4 or cand[-1] > high_bound + 4:
+                continue
+            # Voice-leading cost: minimal distance to previous chord + slight gravity to center
+            # Match each tone in `cand` to nearest tone in `prev_upper` and vice versa (symmetric)
+            d_fwd = sum(min(abs(c - p) for p in prev_upper) for c in cand)
+            d_bwd = sum(min(abs(p - c) for c in cand) for p in prev_upper)
+            cand_mean = sum(cand) / max(1, len(cand))
+            center_drift = abs(cand_mean - (center_midi + 4.0)) * 0.35
+            mean_jump = abs(cand_mean - prev_mean) * 0.25
+            common_bonus = -0.6 * sum(1 for c in cand if c in prev_upper)
+            cost = d_fwd + d_bwd + center_drift + mean_jump + common_bonus
+            if cost < best_cost:
+                best_cost = cost
+                best_voicing = cand
+
+    chosen = [_clamp_pitch(p) for p in (best_voicing or pts)]
+    if slash_bass is not None and chosen:
+        bpc = slash_bass % 12
+        bm = chosen[0] - ((chosen[0] - bpc) % 12 or 12)
+        chosen = sorted({_clamp_pitch(bm), *chosen})
+    return sorted(set(chosen))
+
+
+def parse_progression(
+    progression: str,
+    total_bars: float,
+    *,
+    time_sig: str = "4/4",
+) -> list[tuple[float, float, str]]:
     """Parse pipe-separated bar chords (`'Am | F | C | G'` or `'Am F | C G'`) tiled across `total_bars`."""
     bars = float(total_bars)
     if bars <= 0:
@@ -341,20 +435,21 @@ def parse_progression(progression: str, total_bars: float) -> list[tuple[float, 
         if len(toks) > 1:
             raw_bars = toks
 
+    bpb = _beats_per_bar_local(time_sig)
     events: list[tuple[float, float, str]] = []
-    total_beats = bars * 4.0
+    total_beats = bars * bpb
     bar_idx = 0
     cur_beat = 0.0
     while cur_beat < total_beats - 1e-6:
         bar_str = raw_bars[bar_idx % len(raw_bars)]
         bar_tokens = bar_str.split()
-        bar_len = min(4.0, total_beats - cur_beat)
+        bar_len = min(bpb, total_beats - cur_beat)
         slot_dur = bar_len / max(1, len(bar_tokens))
         for i, tok in enumerate(bar_tokens):
             st = cur_beat + i * slot_dur
             if st < total_beats - 1e-6:
                 events.append((st, min(slot_dur, total_beats - st), tok))
-        cur_beat += 4.0
+        cur_beat += bpb
         bar_idx += 1
     return events
 
@@ -507,12 +602,14 @@ def generate_chord_phrase(
     voicing: str = "close",
     velocity: int = 84,
     gate: float = 0.95,
+    time_sig: str = "4/4",
     name: str = "",
 ) -> dict[str, Any]:
     """Generate a canonical block-chord `phrase` payload from a chord progression.
 
     When `bars` is `None` or `"auto"`, matches the natural bar count of `progression`
     (`count_progression_bars(progression)`) instead of truncating or padding.
+    Supports `voicing="smooth"` for automatic minimal-motion voice leading (`SPEC-081`).
     """
     if bars is None or (isinstance(bars, str) and bars.strip().lower() in ("", "auto", "none")):
         total_bars = float(count_progression_bars(progression))
@@ -520,22 +617,44 @@ def generate_chord_phrase(
         total_bars = float(bars)
     if total_bars <= 0 or total_bars > 64:
         raise ValueError(f"bars must be in (0, 64], got {bars}")
+    v_norm = (voicing or "close").strip().lower()
+    if v_norm not in VALID_VOICINGS:
+        raise ValueError(f"Unsupported voicing `{voicing}` (expected one of {', '.join(VALID_VOICINGS)})")
     g_ratio = max(0.1, min(1.0, float(gate)))
-    slots = parse_progression(progression, total_bars)
+    ts_clean = str(time_sig or "4/4").strip() or "4/4"
+    slots = parse_progression(progression, total_bars, time_sig=ts_clean)
     notes: list[dict[str, Any]] = []
+    prev_voiced: list[int] = []
+    key_pc, _ = parse_key_signature(key)
+    center_midi = (int(octave) + 1) * 12 + key_pc
     for st, dur, tok in slots:
-        pitches = parse_chord_symbol(tok, key=key, octave=octave, voicing=voicing)
+        raw_pitches = parse_chord_symbol(tok, key=key, octave=octave, voicing="close" if v_norm == "smooth" else v_norm)
+        if v_norm == "smooth" and raw_pitches:
+            pitches = _smooth_voice_next(
+                prev_voiced,
+                raw_pitches,
+                center_midi=center_midi,
+                has_slash_bass=("/" in tok),
+            )
+            prev_voiced = list(pitches)
+        else:
+            pitches = raw_pitches
+            if pitches:
+                prev_voiced = list(pitches)
         ndur = max(0.0625, dur * g_ratio)
         for p in pitches:
             notes.append(_make_note(p, st, ndur, velocity=velocity))
     notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
-    return {
+    out: dict[str, Any] = {
         "name": name or f"Chords ({progression.strip()[:24]})",
         "length_bars": _dec(total_bars),
         "language": "",
         "lyrics_text": "",
         "notes": notes,
     }
+    if ts_clean != "4/4":
+        out["time_sig"] = ts_clean
+    return out
 
 
 def bjorklund_pattern(k: int, n: int, rotation: int = 0) -> list[int]:

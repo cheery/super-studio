@@ -1011,6 +1011,7 @@ class StudioApp:
                     voicing=str(body.get("voicing", "close")),
                     velocity=int(body.get("velocity", 84)),
                     gate=float(body.get("gate", 0.95)),
+                    time_sig=str(body.get("time_sig") or "4/4"),
                     name=name,
                     label=label,
                 )

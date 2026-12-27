@@ -211,6 +211,7 @@ class CmdProceduralLabMixin:
             octave = int(kw.get("octave", "3"))
             vel = int(kw.get("velocity", kw.get("vel", "84")))
             gate = float(kw.get("gate", "0.95"))
+            ts_val = str(kw.get("time_sig", "4/4") or "4/4").strip()
             key_nid = self._resolve_node_ref(kw["key_id"]) if kw.get("key_id") else None
             res = c.command_procedural_phrase("chords", {
                 "progression": prog if not prog_nid else None,
@@ -221,6 +222,7 @@ class CmdProceduralLabMixin:
                 "octave": octave,
                 "velocity": vel,
                 "gate": gate,
+                "time_sig": ts_val,
                 "name": kw.get("name", ""),
             })
             new_id = str(res["node"]["id"])
@@ -236,6 +238,7 @@ class CmdProceduralLabMixin:
                 bars=bars_fmt,
                 voicing=voicing,
                 octave=octave,
+                time_sig=ts_val if ts_val != "4/4" else None,
                 name=kw.get("name"),
             )
             return f"Chords `{prog or prog_nid}` -> {new_id}", res, True, canon
@@ -1019,5 +1022,187 @@ class CmdProceduralLabMixin:
             res = c.command_detect_key({"phrase_id": pid, "bind_project_key": bind})
             canon = format_command("key.detect", pid, bind=bind)
             return f"Detected key: {res['key']}", res, True, canon
+
+        # ---- Functional Harmony Chord Generator (`SPEC-081` / `WRK-083`) ----
+        if v in ("harmony.generate", "harmony.from_melody", "harmony.inpaint", "harmony.substitute", "harmony.analyze"):
+            from core.harmony import (
+                analyze_progression,
+                generate_section_progression,
+                harmonize_melody_viterbi,
+                inpaint_progression,
+                replace_progression_slot,
+                suggest_substitutes,
+            )
+
+            key_str = str(kw.get("key") or "").strip()
+            key_nid = self._resolve_node_ref(kw["key_id"]) if kw.get("key_id") else None
+            if not key_str:
+                key_str, key_nid = c.runner._resolve_key_only(g, key_node_id=key_nid)
+
+            def _pack_slots(slots: Any) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "slot_index": s.slot_index,
+                        "bar_index": s.bar_index,
+                        "token": s.token,
+                        "sounding_name": s.sounding_name,
+                        "function": s.function,
+                        "role_label": s.role_label,
+                        "tension": s.tension,
+                        "is_borrowed": s.is_borrowed,
+                        "is_modal_color": s.is_modal_color,
+                        "explanation": s.explanation,
+                    }
+                    for s in slots
+                ]
+
+            if v == "harmony.analyze":
+                prog = kw.get("progression") or (" ".join(args) if args else "")
+                if not prog:
+                    raise ValueError("Usage: harmony.analyze \"I | V | vi | IV\" [key=\"C major\"]")
+                slots = analyze_progression(prog, key=key_str)
+                summary = " | ".join(f"{s.token}({s.sounding_name}:{s.function[:3]})" for s in slots)
+                return summary, {"key": key_str, "progression": prog, "slots": _pack_slots(slots)}, False, format_command("harmony.analyze", prog, key=key_str)
+
+            if v == "harmony.substitute":
+                if len(args) < 2 and not (kw.get("progression") and "slot" in kw):
+                    raise ValueError("Usage: harmony.substitute \"I | IV | V | I\" <slot_index> [melody=<phrase_id>] [spice=0.5]")
+                prog = kw.get("progression") or args[0]
+                slot_i = int(kw.get("slot", args[1] if len(args) >= 2 else "0"))
+                mel_payload = None
+                if kw.get("melody"):
+                    mpid = self._resolve_node_ref(kw["melody"])
+                    mel_payload = g.get(mpid).payload
+                sp = float(kw.get("spice", "0.5"))
+                lim = int(kw.get("limit", "8"))
+                subs = suggest_substitutes(prog, slot_i, key=key_str, melody_payload=mel_payload, spice=sp, limit=lim)
+                sub_dicts = [
+                    {
+                        "token": s.token,
+                        "sounding_name": s.sounding_name,
+                        "category": s.category,
+                        "function": s.function,
+                        "tension": s.tension,
+                        "explanation": s.explanation,
+                        "melody_fit": s.melody_fit,
+                        "replaced_progression": replace_progression_slot(prog, slot_i, s.token),
+                    }
+                    for s in subs
+                ]
+                lbl = ", ".join(f"{s.token}({s.sounding_name})" for s in subs[:5])
+                return f"Substitutes @ slot {slot_i}: {lbl}", {"key": key_str, "slot": slot_i, "substitutes": sub_dicts}, False, format_command("harmony.substitute", prog, slot_i, spice=sp)
+
+            if v == "harmony.generate":
+                sec = str(kw.get("section", args[0] if args else "verse"))
+                bars_n = int(kw.get("bars", "4"))
+                sp = float(kw.get("spice", "0.35"))
+                cpb = int(kw.get("chords_per_bar", kw.get("rhythm", "1")))
+                seed_v = int(kw.get("seed", "42"))
+                create_p = _as_bool(kw.get("create"), False)
+                hres = generate_section_progression(key=key_str, section=sec, bars=bars_n, spice=sp, chords_per_bar=cpb, seed=seed_v)
+                data: dict[str, Any] = {
+                    "progression": hres.progression,
+                    "sounding_progression": hres.sounding_progression,
+                    "key": hres.key,
+                    "section": hres.section,
+                    "bars": hres.bars,
+                    "slots": _pack_slots(hres.slots),
+                }
+                changed = False
+                if create_p:
+                    res = c.command_procedural_phrase("chords", {
+                        "progression": hres.progression,
+                        "key_node_id": key_nid,
+                        "bars": "auto",
+                        "voicing": str(kw.get("voicing", "smooth")),
+                        "octave": int(kw.get("octave", "3")),
+                        "gate": float(kw.get("gate", "0.95")),
+                        "time_sig": str(kw.get("time_sig", "4/4")),
+                        "name": kw.get("name", f"Chords ({sec.title()})"),
+                    })
+                    data["node"] = res["node"]
+                    self._call_hook("on_node_selected", str(res["node"]["id"]))
+                    changed = True
+                canon = format_command("harmony.generate", section=sec, bars=bars_n, spice=sp, chords_per_bar=cpb, seed=seed_v, create=create_p if create_p else None)
+                return f"Harmony ({sec}, {key_str}): {hres.progression} ({hres.sounding_progression})", data, changed, canon
+
+            if v == "harmony.from_melody":
+                if len(args) < 1 and not kw.get("phrase"):
+                    raise ValueError("Usage: harmony.from_melody <phrase_id> [section=auto] [spice=0.35] [chords_per_bar=1] [seed=42] [create=false]")
+                mpid = self._resolve_node_ref(kw.get("phrase") or args[0])
+                mnode = g.get(mpid)
+                if mnode.kind != "phrase":
+                    raise TypeError(f"Expected `phrase` node for melody harmonization, got `{mnode.kind}`")
+                sec = str(kw.get("section", "auto"))
+                sp = float(kw.get("spice", "0.35"))
+                cpb = int(kw.get("chords_per_bar", kw.get("rhythm", "1")))
+                seed_v = int(kw.get("seed", "42"))
+                create_p = _as_bool(kw.get("create"), False)
+                hres = harmonize_melody_viterbi(mnode.payload, key=key_str, section=sec, spice=sp, chords_per_bar=cpb, seed=seed_v)
+                ts_mel = str(mnode.payload.get("time_sig") or "4/4")
+                data = {
+                    "progression": hres.progression,
+                    "sounding_progression": hres.sounding_progression,
+                    "key": hres.key,
+                    "section": hres.section,
+                    "bars": hres.bars,
+                    "melody_fit": hres.melody_fit,
+                    "slots": _pack_slots(hres.slots),
+                }
+                changed = False
+                if create_p:
+                    res = c.command_procedural_phrase("chords", {
+                        "progression": hres.progression,
+                        "key_node_id": key_nid,
+                        "bars": "auto",
+                        "voicing": str(kw.get("voicing", "smooth")),
+                        "octave": int(kw.get("octave", "3")),
+                        "gate": float(kw.get("gate", "0.95")),
+                        "time_sig": ts_mel,
+                        "name": kw.get("name", f"Chords for {mnode.name or mpid}"),
+                    })
+                    data["node"] = res["node"]
+                    self._call_hook("on_node_selected", str(res["node"]["id"]))
+                    changed = True
+                canon = format_command("harmony.from_melody", mpid, section=sec, spice=sp, chords_per_bar=cpb, seed=seed_v, create=create_p if create_p else None)
+                fit_pct = int(round((hres.melody_fit or 0.0) * 100))
+                return f"Harmonized {mpid} ({fit_pct}% fit): {hres.progression} ({hres.sounding_progression})", data, changed, canon
+
+            # harmony.inpaint
+            prog = kw.get("progression") or (args[0] if args else "")
+            if not prog:
+                raise ValueError("Usage: harmony.inpaint \"vi | ? | ? | V\" [pins=0,3] [section=auto] [spice=0.35] [seed=42]")
+            pins_raw = str(kw.get("pins", "")).strip()
+            pins = tuple(int(x.strip()) for x in pins_raw.split(",") if x.strip()) if pins_raw else ()
+            sec = str(kw.get("section", "auto"))
+            sp = float(kw.get("spice", "0.35"))
+            seed_v = int(kw.get("seed", "42"))
+            create_p = _as_bool(kw.get("create"), False)
+            hres = inpaint_progression(prog, key=key_str, pinned_indices=pins, section=sec, spice=sp, seed=seed_v)
+            data = {
+                "progression": hres.progression,
+                "sounding_progression": hres.sounding_progression,
+                "key": hres.key,
+                "section": hres.section,
+                "bars": hres.bars,
+                "slots": _pack_slots(hres.slots),
+            }
+            changed = False
+            if create_p:
+                res = c.command_procedural_phrase("chords", {
+                    "progression": hres.progression,
+                    "key_node_id": key_nid,
+                    "bars": "auto",
+                    "voicing": str(kw.get("voicing", "smooth")),
+                    "octave": int(kw.get("octave", "3")),
+                    "gate": float(kw.get("gate", "0.95")),
+                    "time_sig": str(kw.get("time_sig", "4/4")),
+                    "name": kw.get("name", "Chords (Inpainted)"),
+                })
+                data["node"] = res["node"]
+                self._call_hook("on_node_selected", str(res["node"]["id"]))
+                changed = True
+            canon = format_command("harmony.inpaint", prog, pins=pins_raw or None, section=sec, spice=sp, seed=seed_v, create=create_p if create_p else None)
+            return f"Inpainted ({key_str}): {hres.progression} ({hres.sounding_progression})", data, changed, canon
 
         return None

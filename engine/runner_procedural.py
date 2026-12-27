@@ -197,6 +197,7 @@ class RunnerProceduralMixin:
         voicing: str = "close",
         velocity: int = 84,
         gate: float = 0.95,
+        time_sig: str = "4/4",
         name: str = "",
         label: str = "",
     ) -> Node:
@@ -220,6 +221,7 @@ class RunnerProceduralMixin:
         key_str, resolved_key_id = self._resolve_key_only(graph, key_node_id=key_node_id)
         is_auto_bars = bars is None or (isinstance(bars, str) and bars.strip().lower() in ("", "auto", "none"))
         bars_param: float | str = "auto" if is_auto_bars else float(bars)
+        ts_clean = str(time_sig or "4/4").strip() or "4/4"
         payload = generate_chord_phrase(
             prog_text,
             key=key_str,
@@ -228,18 +230,21 @@ class RunnerProceduralMixin:
             voicing=str(voicing),
             velocity=int(velocity),
             gate=float(gate),
+            time_sig=ts_clean,
             name=name,
         )
         inputs: dict[str, str] = {"progression": prog_node.id}
         if resolved_key_id is not None:
             inputs["key"] = resolved_key_id
-        params = {
+        params: dict[str, Any] = {
             "bars": bars_param,
             "octave": int(octave),
             "voicing": str(voicing),
             "velocity": int(velocity),
             "gate": float(gate),
         }
+        if ts_clean != "4/4":
+            params["time_sig"] = ts_clean
         disp = name or payload["name"]
         return graph.derive(
             "phrase.chords",
@@ -949,6 +954,7 @@ class RunnerProceduralMixin:
                 voicing=str(params.get("voicing", "close")),
                 velocity=int(params.get("velocity", 84)),
                 gate=float(params.get("gate", 0.95)),
+                time_sig=str(params.get("time_sig") or "4/4"),
                 name=custom_name,
             )
         elif command == "phrase.euclidean":

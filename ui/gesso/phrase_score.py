@@ -898,6 +898,7 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                 px + 1, ry, KEY_RAIL_W - 2, row_h - 1,
                 fill=C.from_hex(key_fill),
             )
+            self._draw_pr_key_rail_modal_pip(sc, C, px=px, ry=ry, row_h=row_h, pitch=pitch, key_str=self._get_key(), drum_lbl=drum_lbl)
             if drum_lbl:
                 sc.text(
                     px + 4, ry + max(1.0, (row_h - 10.0) * 0.4),
@@ -969,45 +970,14 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                         cx0, grid_y0, cx1 - cx0, grid_h,
                         fill=C(245, 158, 11, 22 if gc.depth > 0 else 14),
                     )
+        mask_enriched_spans: list[dict[str, Any]] = []
+        mask_total_b = 0.0
         if mask_node is not None:
-            m_spans, m_total = compute_phrase_mask_spans(mask_node.payload)
-            if m_spans and m_total > 0.0:
-                vis_start_b = max(0.0, self.pr_left_beat)
-                vis_end_b = min(total_beats, self.pr_left_beat + grid_w / max(10.0, self.pr_px_per_beat) + 1.0)
-                k_start = max(0, int(math.floor(vis_start_b / m_total)))
-                k_end = int(math.ceil(vis_end_b / m_total))
-                oct_fill = C(16, 185, 129, 54)
-                exact_fill = C(52, 211, 153, 96)
-                exact_bdr = C(110, 231, 183, 130)
-                for k_rep in range(k_start, k_end + 1):
-                    off_b = k_rep * m_total
-                    if off_b >= total_beats - 1e-4:
-                        break
-                    for sp in m_spans:
-                        s_b = off_b + float(sp["start_beat"])
-                        e_b = min(total_beats, off_b + float(sp["end_beat"]))
-                        if e_b <= vis_start_b or s_b >= vis_end_b:
-                            continue
-                        mx0 = max(grid_x, grid_x + (s_b - self.pr_left_beat) * self.pr_px_per_beat)
-                        mx1 = min(px + pw, grid_x + (e_b - self.pr_left_beat) * self.pr_px_per_beat)
-                        mw_s = mx1 - mx0
-                        if mw_s <= 1.0:
-                            continue
-                        pcs_s = sp["pcs"]
-                        exact_ps = sp["pitches"]
-                        for r in range(VISIBLE_PITCH_ROWS):
-                            pitch = self.pr_top_pitch - r
-                            if (pitch % 12) not in pcs_s:
-                                continue
-                            ry = grid_y0 + r * row_h
-                            is_exact = pitch in exact_ps
-                            sc.rounded_rect(
-                                mx0 + 0.5, ry + 0.5, max(2.0, mw_s - 1.0), max(2.0, row_h - 2.0),
-                                corner_radius=2.0,
-                                fill=exact_fill if is_exact else oct_fill,
-                                border_width=0.8 if is_exact else 0.0,
-                                border_color=exact_bdr if is_exact else C(0, 0, 0, 0),
-                            )
+            mask_enriched_spans, mask_total_b = self._draw_pr_mask_tone_roles(
+                sc, C, mask_node=mask_node, key_str=self._get_key(),
+                grid_x=grid_x, grid_y0=grid_y0, grid_w=grid_w, row_h=row_h,
+                px=px, pw=pw, total_beats=total_beats, visible_rows=VISIBLE_PITCH_ROWS,
+            )
         # Hierarchical vertical grid lines from `core/rhythm_grid.py` (`SPEC-041` + `BUG-074` Front/Back Tails)
         if has_custom_grid and rg is not None:
             for gl in resolve_grid_lines(rg, total_beats, beats_per_bar=bpb, min_beat=pr_min_b):
@@ -1118,9 +1088,16 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             is_sel = idx in self.selected_note_indices
             shells = list(nt.get("shells") or [])
             badges = note_shell_badges(shells)
-            is_outside_mask = (
-                mask_node is not None
-                and not phrase_mask_is_allowed(mask_node.payload, float(nt.get("start_beat", 0.0)), pitch)
+            tone_role = (
+                self._pr_note_tone_role(
+                    enriched_spans=mask_enriched_spans,
+                    mask_total=mask_total_b,
+                    start_beat=float(nt.get("start_beat", 0.0)),
+                    pitch=pitch,
+                    key_str=self._get_key(),
+                )
+                if mask_node is not None
+                else None
             )
             play_sev = play_rep.note_severity.get(idx) if play_rep is not None else None
             if play_sev == "impossible":
@@ -1130,8 +1107,16 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             elif phrase is not None and phrase.is_derived:
                 base_col = 0xD97706
                 bdr_default = 0xFCD34D
-            elif is_outside_mask:
-                # Non-chord passing/tension tone: distinct warm violet (musical color, not an error!)
+            elif tone_role == "modal_color":
+                # Characteristic modal color tone (e.g. Dorian 6, Lydian #4, Phrygian b2)
+                base_col = 0x22D3EE if is_sel else 0x0891B2
+                bdr_default = 0xA5F3FC
+            elif tone_role == "tension":
+                # In-scale non-chord tension (9th / 11th / 13th)
+                base_col = 0xFBBF24 if is_sel else 0xD97706
+                bdr_default = 0xFDE68A
+            elif tone_role == "outside":
+                # Chromatic outside passing/blue tone
                 base_col = 0xA855F7 if is_sel else 0x9333EA
                 bdr_default = 0xE9D5FF
             elif float(nt.get("start_beat", 0.0)) < -1e-6:
@@ -1284,6 +1269,10 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             )
         sc.pop_clip()
         sc.pop_clip()
+        self._draw_pr_tone_role_legend(
+            sc, C, px=px, py=py, pw=pw, grid_y0=grid_y0,
+            mask_active=(mask_node is not None), key_str=self._get_key(),
+        )
 
         hs_y = grid_y0 + grid_h
         sc.rounded_rect(px + 1, hs_y, pw - 2, PR_HSCROLL_H, fill=C.from_hex(0x0A101E))
@@ -1529,7 +1518,12 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                 mask_opts.append((mp_n.id, self._trunc(mp_lbl, 118.0, 9.5)))
             cur_mask_val = active_mask_pr.id if active_mask_pr is not None else "off"
             mask_enforced = self._active_mask_enforced(phrase)
-            mask_w = 96.0 if (self._pr_grid_sel is not None and active_mask_pr is not None) else (108.0 if self._pr_grid_sel is not None else 134.0)
+            right_ctrl_x = px + pw - (
+                324.0 if self._pr_grid_sel is not None
+                else (336.0 if pw >= 690.0 else (256.0 if pw >= 560.0 else 152.0))
+            )
+            max_mask_w = max(72.0, right_ctrl_x - (px + 272.0 if active_mask_pr is not None else px + 232.0))
+            mask_w = min(max_mask_w, 96.0 if (self._pr_grid_sel is not None and active_mask_pr is not None) else (108.0 if self._pr_grid_sel is not None else 134.0))
             nb.dropdown("pr_mask_sel", "", mask_opts, value=cur_mask_val, rect=(px + 226.0, py + 3.0, mask_w, 22.0))
             hdr_info_x = px + 230.0 + mask_w
             if active_mask_pr is not None:
@@ -1540,10 +1534,6 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                     rect=(px + 229.0 + mask_w, py + 3.0, 36.0, 22.0),
                 )
                 hdr_info_x = px + 269.0 + mask_w
-            right_ctrl_x = px + pw - (
-                324.0 if self._pr_grid_sel is not None
-                else (336.0 if pw >= 690.0 else (256.0 if pw >= 560.0 else 152.0))
-            )
             rem_hdr_w = right_ctrl_x - hdr_info_x
             if rem_hdr_w >= 48.0:
                 if self._pr_grid_sel is not None:
