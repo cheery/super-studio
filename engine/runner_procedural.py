@@ -1117,6 +1117,13 @@ class RunnerProceduralMixin:
             )
         else:
             raise ValueError(f"Unsupported procedural phrase command `{command}`")
+        vel_mult = params.get("vel_mult")
+        if vel_mult is not None:
+            vm = max(0.05, min(4.0, float(vel_mult)))
+            if abs(vm - 1.0) > 1e-4:
+                for nt in payload.get("notes") or ():
+                    if isinstance(nt, dict):
+                        nt["velocity"] = max(1, min(127, int(round(int(nt.get("velocity", 90)) * vm))))
         return self._apply_attached_lyrics(graph, inputs, payload)
 
     def update_procedural_phrase(

@@ -673,6 +673,48 @@ class GessoEditorHandlersMixin:
         def _on_step_oct_up(_ctx: Any) -> None:
             self._step_shift_scale_octave(1)
 
+        @nb.on_click("btn_phr_vel_dec")
+        def _on_phr_vel_dec(ctx: Any) -> None:
+            phr = self._active_phrase()
+            if phr is None:
+                return
+            notes = list(phr.payload.get("notes") or [])
+            _avg, _lbl, sel_idxs, can_edit = self._phrase_velocity_target_info(phr, notes)
+            if not can_edit:
+                return
+            idx_s = ",".join(str(i) for i in sel_idxs) if sel_idxs else None
+            self.run_command(format_command("phrase.velocity", phr.id, delta=-8, indices=idx_s), ctx=ctx, toast=False)
+
+        @nb.on_click("btn_phr_vel_inc")
+        def _on_phr_vel_inc(ctx: Any) -> None:
+            phr = self._active_phrase()
+            if phr is None:
+                return
+            notes = list(phr.payload.get("notes") or [])
+            _avg, _lbl, sel_idxs, can_edit = self._phrase_velocity_target_info(phr, notes)
+            if not can_edit:
+                return
+            idx_s = ",".join(str(i) for i in sel_idxs) if sel_idxs else None
+            self.run_command(format_command("phrase.velocity", phr.id, delta=8, indices=idx_s), ctx=ctx, toast=False)
+
+        @nb.on_change("phrase_vel_slider")
+        def _on_phr_vel_slider(ctx: Any) -> None:
+            phr = self._active_phrase()
+            if phr is None:
+                return
+            notes = list(phr.payload.get("notes") or [])
+            cur_avg, _lbl, sel_idxs, can_edit = self._phrase_velocity_target_info(phr, notes)
+            if not can_edit:
+                return
+            try:
+                tgt = max(1, min(127, int(round(float(ctx.value("phrase_vel_slider"))))))
+            except Exception:
+                return
+            if tgt == cur_avg:
+                return
+            idx_s = ",".join(str(i) for i in sel_idxs) if sel_idxs else None
+            self.run_command(format_command("phrase.velocity", phr.id, target=tgt, indices=idx_s), ctx=ctx, toast=False)
+
         @nb.on_click("btn_close_compose")
         def _on_close_compose(_ctx: Any) -> None:
             self.show_compose = False

@@ -819,6 +819,69 @@ class GessoExtraEditorsMixin:
                     sc.hit_region(f"crumb:{un.id}", *row_r, capture_drag=False, cursor="pointer")
                     cy += 38.0
 
+    def _phrase_velocity_target_info(
+        self, phrase: Node | None, notes: Sequence[Mapping[str, Any]]
+    ) -> tuple[int, str, list[int] | None, bool]:
+        """Return `(avg_vel, scope_label, selected_indices_or_none, can_edit)` for the Phrase Velocity strip."""
+        if phrase is None or not notes:
+            return 84, "—", None, False
+        if phrase.is_editable:
+            sel = sorted(i for i in self.selected_note_indices if 0 <= i < len(notes))
+            if sel:
+                avg = int(round(sum(int(notes[i].get("velocity", 90)) for i in sel) / float(len(sel))))
+                return max(1, min(127, avg)), f"Sel({len(sel)})", sel, True
+            avg = int(round(sum(int(nt.get("velocity", 90)) for nt in notes) / float(len(notes))))
+            return max(1, min(127, avg)), "All", None, True
+        orig = phrase.origin
+        can_der = bool(phrase.is_derived and str(getattr(orig, "command", "") or "").startswith("phrase."))
+        avg = int(round(sum(int(nt.get("velocity", 84)) for nt in notes) / float(len(notes))))
+        return max(1, min(127, avg)), "ƒ All", None, can_der
+
+    def _render_phrase_velocity_strip(
+        self,
+        ctx: Any,
+        phrase: Node | None,
+        notes: Sequence[Mapping[str, Any]],
+        rx: float,
+        rw: float,
+        vel_y: float,
+    ) -> None:
+        """Render the compact `26 px` Phrase / Selection Velocity bar (works on BOTH mutable & derived phrases)."""
+        if phrase is None:
+            return
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+        avg_v, scope_lbl, sel_idxs, can_edit = self._phrase_velocity_target_info(phrase, notes)
+        is_sel = bool(sel_idxs)
+        is_der = not phrase.is_editable
+        bdr = 0x38BDF8 if is_sel else (0xA855F7 if (is_der and can_edit) else 0x1E293B)
+        lbl_col = 0x38BDF8 if is_sel else (0xC084FC if (is_der and can_edit) else (0xE2E8F0 if can_edit else 0x64748B))
+        sc.rounded_rect(
+            rx + 10.0, vel_y, rw - 20.0, 30.0, corner_radius=5,
+            fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(bdr),
+        )
+        sc.text(
+            rx + 16.0, vel_y + 9.0,
+            self._trunc(f"Vel {avg_v:>3d} · {scope_lbl}", 98.0, 9.4, mono=True, bold=True),
+            font_size=9.4, mono=True, bold=True, color=C.from_hex(lbl_col),
+        )
+        if not can_edit:
+            return
+        dec_x = rx + 114.0
+        inc_x = rx + rw - 36.0
+        sl_x = dec_x + 25.0
+        sl_w = max(56.0, inc_x - sl_x - 3.0)
+        nb.button("btn_phr_vel_dec", "−", accent=C.from_hex(0x334155), rect=(dec_x, vel_y + 4.0, 22.0, 22.0))
+        nb.slider(
+            "phrase_vel_slider", "",
+            10.0, 127.0,
+            value=float(avg_v),
+            step=1.0,
+            rect=(sl_x, vel_y + 2.0, sl_w, 26.0),
+        )
+        nb.button("btn_phr_vel_inc", "+", accent=C.from_hex(0x334155), rect=(inc_x, vel_y + 4.0, 22.0, 22.0))
+
     def _render_value_editor(self, ctx: Any, vw: float, vh: float, node: Node) -> None:
         """Kind Editor for `decimal` and `text` nodes (`SPEC-016` §2)."""
         nb = self.notebook

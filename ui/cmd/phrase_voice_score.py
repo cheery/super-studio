@@ -61,6 +61,96 @@ class CmdPhraseVoiceScoreMixin:
             canon = format_command("note.add", pid, beat=beat, dur=dur, pitch=pitch, vel=vel)
             return f"Added note pitch={pitch} @ beat {beat:g}", {"index": len(notes) - 1, **res}, True, canon
 
+        if v == "phrase.velocity":
+            if len(args) < 1:
+                raise ValueError("Usage: phrase.velocity <phrase_id> [target=N | set=N | delta=±N | scale=F] [indices=0,1,...]")
+            pid = self._resolve_node_ref(args[0])
+            phrase = g.get(pid)
+            if phrase.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
+            raw_set = kw.get("set")
+            raw_target = kw.get("target")
+            raw_delta = kw.get("delta")
+            raw_scale = kw.get("scale")
+            if raw_set is None and raw_target is None and raw_delta is None and raw_scale is None:
+                if len(args) >= 2:
+                    raw_target = args[1]
+                else:
+                    raise ValueError("Specify one of `target=`, `set=`, `delta=`, or `scale=`")
+
+            notes_cur = list(phrase.payload.get("notes") or [])
+            if not notes_cur:
+                raise ValueError(f"Phrase `{pid}` has no notes")
+
+            # Derived `phrase.*` nodes adjust velocity in-place while staying 100% live & derived!
+            if not phrase.is_editable:
+                orig = phrase.origin
+                if not isinstance(orig, Derivation) or not orig.command.startswith("phrase."):
+                    raise ValueError(f"Phrase `{pid}` is immutable and cannot adjust velocity in-place")
+                cur_vels = [max(1, min(127, int(nt.get("velocity", 84)))) for nt in notes_cur]
+                cur_avg = sum(cur_vels) / float(len(cur_vels))
+                if raw_set is not None:
+                    new_avg = float(int(round(float(raw_set))))
+                elif raw_target is not None:
+                    new_avg = float(int(round(float(raw_target))))
+                elif raw_delta is not None:
+                    new_avg = cur_avg + float(raw_delta)
+                else:
+                    new_avg = cur_avg * float(raw_scale)
+                new_avg_c = max(1, min(127, int(round(new_avg))))
+                with c._lock:
+                    if orig.command in ("phrase.chords", "phrase.euclidean"):
+                        updated, cascaded = c.runner.update_procedural_phrase(
+                            g, pid, params={"velocity": new_avg_c, "vel_mult": None}
+                        )
+                    else:
+                        cur_mult = float(orig.params.get("vel_mult", 1.0))
+                        base_avg = cur_avg / max(0.05, cur_mult)
+                        new_mult = max(0.08, min(4.0, round(float(new_avg_c) / max(1.0, base_avg), 4)))
+                        updated, cascaded = c.runner.update_procedural_phrase(
+                            g, pid, params={"vel_mult": None if abs(new_mult - 1.0) < 1e-3 else new_mult}
+                        )
+                    c._save()
+                    res = {"node": c._serialize_node(updated), "cascaded_ids": list(cascaded), "velocity": new_avg_c}
+                self._call_hook("on_graph_changed")
+                canon = format_command("phrase.velocity", pid, target=new_avg_c)
+                return f"Velocity ({updated.name or updated.id} · derived) -> {new_avg_c}", res, True, canon
+
+            # Editable phrase: adjust selected indices (if provided) or the entire phrase!
+            idx_raw = str(kw.get("indices") or "").strip()
+            if idx_raw:
+                idxs = sorted({int(x.strip()) for x in idx_raw.split(",") if x.strip() and 0 <= int(x.strip()) < len(notes_cur)})
+                if not idxs:
+                    raise ValueError(f"No valid note indices in `{idx_raw}`")
+            else:
+                idxs = list(range(len(notes_cur)))
+
+            p = phrase.payload_copy()
+            notes_out = list(p.get("notes") or [])
+            sel_vels = [max(1, min(127, int(notes_out[i].get("velocity", 90)))) for i in idxs]
+            cur_avg = sum(sel_vels) / float(len(sel_vels))
+            for i in idxs:
+                ov = max(1, min(127, int(notes_out[i].get("velocity", 90))))
+                if raw_set is not None:
+                    nv = int(round(float(raw_set)))
+                elif raw_target is not None:
+                    nv = int(round(ov * (float(raw_target) / max(1.0, cur_avg))))
+                elif raw_delta is not None:
+                    nv = int(round(ov + float(raw_delta)))
+                else:
+                    nv = int(round(ov * float(raw_scale)))
+                notes_out[i]["velocity"] = max(1, min(127, nv))
+            p["notes"] = notes_out
+            res = c.update_node(pid, {"payload": p})
+            new_avg_out = int(round(sum(int(notes_out[i]["velocity"]) for i in idxs) / float(len(idxs))))
+            scope_s = f"{len(idxs)} notes" if idx_raw else "all notes"
+            canon = format_command(
+                "phrase.velocity", pid,
+                set=raw_set, target=raw_target, delta=raw_delta, scale=raw_scale,
+                indices=idx_raw or None,
+            )
+            return f"Velocity ({scope_s}) -> {new_avg_out}", {"velocity": new_avg_out, **res}, True, canon
+
         if v == "step.toggle":
             if len(args) < 1:
                 raise ValueError("Usage: step.toggle <phrase_id> pitch=36 beat=0 [dur=0.25] [vel=104] [cycle=true]")

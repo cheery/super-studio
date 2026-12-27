@@ -1724,7 +1724,7 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         cur_lnid = str(phrase.payload.get("lyrics_node_id") or "").strip() if phrase is not None else ""
         has_linked_lyr = bool(cur_lnid and cur_lnid in self.controller.graph)
         lyr_target_id = cur_lnid if has_linked_lyr else (phrase.id if phrase else "")
-        ta_h = max(72.0, min(124.0, ph * 0.23))
+        ta_h = max(60.0, min(92.0, ph * 0.18))
         # BUG-022 fix: cover BOTH header AND the full Lyrics TextArea so right-click works anywhere inside the box!
         if lyr_target_id and lyr_target_id in self.controller.graph:
             sc.hit_region(f"node:{lyr_target_id}", rx, py, rw, 60.0 + ta_h, capture_drag=False)
@@ -1829,22 +1829,12 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                 font_size=9.5, mono=True, color=b_txt,
             )
 
-        # --- Phrase-Local Automation Curves Strip (`SPEC-057` / `WRK-064` + `SPEC-070` SVS v3) ---
+        # --- Phrase Velocity Strip + Phrase-Local Automation Curves Strip (`SPEC-057` / `WRK-064`) ---
         sh_h = 152.0
         sh_y = py + ph - 38.0 - sh_h
+        vel_y = sh_y - 34.0
+        self._render_phrase_velocity_strip(ctx, phrase, notes, rx, rw, vel_y)
         phr_autos = list(phrase.payload.get("automations") or ()) if phrase is not None else []
-        au_y = sh_y - 30.0
-        self._render_lyrics_melody_bar(
-            ctx,
-            phrase,
-            notes,
-            rx,
-            rw,
-            info_y=info_y,
-            au_y=au_y,
-            has_syls=bool(syls),
-            has_warn=bool(active_warn and (not is_inst_voice or syls)),
-        )
         _act_v = self._active_voice()
         _is_svs_v = (_act_v is not None and str(_act_v.payload.get("engine_id") or "") == "finnish_svs")
         _can_add_auto = (
@@ -1852,7 +1842,13 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             and phrase.is_editable
             and (self._active_wasm_voice() is not None or _is_svs_v)
         )
-        if phrase is not None and au_y >= info_y + 58.0 and (phr_autos or _can_add_auto):
+        _show_auto_strip = phrase is not None and (phr_autos or _can_add_auto)
+        au_y = (vel_y - 30.0) if _show_auto_strip else vel_y
+        self._render_lyrics_melody_bar(
+            ctx, phrase, notes, rx, rw,
+            info_y=info_y, au_y=au_y, has_syls=bool(syls), has_warn=bool(active_warn and (not is_inst_voice or syls)),
+        )
+        if _show_auto_strip and au_y >= info_y + 42.0:
             sc.rounded_rect(
                 rx + 10, au_y, rw - 20, 26.0, corner_radius=5,
                 fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(0x1E293B),

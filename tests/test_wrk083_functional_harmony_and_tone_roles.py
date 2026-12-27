@@ -843,5 +843,76 @@ def test_bug098_jazz_bossa_chord_qualities_and_no_orphan_text_on_error(tmp_path:
     assert len(app.graph.nodes(kind="text")) == before_texts
 
 
+def test_phrase_velocity_control_mutable_selection_and_derived_in_place(tmp_path: Path) -> None:
+    """Phrase Velocity (`phrase.velocity` + `Vel` strip): adjusts whole/selected mutable phrases AND derived phrases in-place with 1-step Undo."""
+    import json
+    with GessoStudioApp(tmp_path / "proj_vel", enable_audio=False) as studio:
+        gesso = studio.gesso
+        g = studio.controller.graph
+
+        # 1. Mutable phrase: whole-phrase proportional scaling + selected-notes-only adjustment + Undo
+        r_p = studio.run_command('phrase.create "Rhodes Comp" bars=2')
+        assert r_p.ok
+        pid = str(r_p.data["node"]["id"])
+        raw_notes = [
+            {"pitch": 60, "start_beat": "0", "dur_beats": "1", "velocity": 80},
+            {"pitch": 64, "start_beat": "0", "dur_beats": "1", "velocity": 100},
+            {"pitch": 67, "start_beat": "1.5", "dur_beats": "1", "velocity": 60},
+        ]
+        assert studio.run_command(f"phrase.set_notes {pid} notes='{json.dumps(raw_notes)}'").ok
+        # Scale whole phrase average from 80 -> 60 (preserves ratios: 60, 75, 45)
+        r_v1 = studio.run_command(f"phrase.velocity {pid} target=60")
+        assert r_v1.ok
+        vs1 = [int(n["velocity"]) for n in g.get(pid).payload["notes"]]
+        assert vs1 == [60, 75, 45]
+        # Selected notes only (index 2): delta=+20 -> [60, 75, 65]
+        r_v2 = studio.run_command(f"phrase.velocity {pid} delta=20 indices=2")
+        assert r_v2.ok
+        assert [int(n["velocity"]) for n in g.get(pid).payload["notes"]] == [60, 75, 65]
+        assert studio.run_command("history.undo").ok
+        assert [int(n["velocity"]) for n in g.get(pid).payload["notes"]] == [60, 75, 45]
+
+        # 2. Derived `phrase.chords`: stays live & derived while velocity changes in-place!
+        r_ch = studio.run_command('phrase.chords "Cmaj9 | D7#11 | Dm9 | Db7#11" voicing=smooth vel=84')
+        assert r_ch.ok
+        ch_id = str(r_ch.data["node"]["id"])
+        assert g.get(ch_id).is_derived is True
+        assert all(int(n["velocity"]) == 84 for n in g.get(ch_id).payload["notes"])
+        r_chv = studio.run_command(f"phrase.velocity {ch_id} target=66")
+        assert r_chv.ok
+        assert g.get(ch_id).is_derived is True
+        assert all(int(n["velocity"]) == 66 for n in g.get(ch_id).payload["notes"])
+        assert studio.run_command("history.undo").ok
+        assert all(int(n["velocity"]) == 84 for n in g.get(ch_id).payload["notes"])
+
+        # 3. Derived non-chord phrase (`phrase.transpose`): stays live & derived via `vel_mult`!
+        r_tr = studio.run_command(f"phrase.transpose {pid} semitones=12")
+        assert r_tr.ok
+        tr_id = str(r_tr.data["node"]["id"])
+        assert g.get(tr_id).is_derived is True
+        r_trv = studio.run_command(f"phrase.velocity {tr_id} delta=16")
+        assert r_trv.ok
+        assert g.get(tr_id).is_derived is True
+        assert int(round(sum(int(n["velocity"]) for n in g.get(tr_id).payload["notes"]) / 3.0)) >= 72
+
+        # 4. Headless UI verification: click `btn_phr_vel_dec` on derived chord phrase & capture PNG!
+        def _click(ui_sess, wid: str):
+            msgs = studio.notebook.build_update_messages()
+            ui_sess.apply(msgs)
+            wm = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert wid in wm, f"Widget `{wid}` not found"
+            r = wm[wid]["rect"]
+            ui_sess.click(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            return wm
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            studio.run_command(f"view.focus {ch_id} open_editor=true")
+            _click(ui, "btn_phr_vel_dec")  # 84 -> 76
+            _click(ui, "btn_phr_vel_dec")  # 76 -> 68
+            assert all(int(n["velocity"]) == 68 for n in g.get(ch_id).payload["notes"])
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/phrase_velocity_strip_derived.png").write_bytes(ui.render_png())
+
+
 
 
