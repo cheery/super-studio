@@ -5,6 +5,23 @@ from engine.project_io import default_projects_root, load_ui_prefs, save_ui_pref
 from .shared import *  # noqa: F401,F403
 
 _PROJ_VISIBLE_ROWS = 7
+_IMP_VISIBLE_ROWS = 9
+_IMP_KIND_TABS: tuple[tuple[str, str, int], ...] = (
+    ("all", "All", 0x38BDF8),
+    ("phrase", "♪ Phr", 0x10B981),
+    ("voice", "◈ Voi", 0xA855F7),
+    ("realization", "◎ Take", 0xF59E0B),
+    ("fx_chain", "ƒ FX", 0x0EA5E9),
+    ("curve", "∿ Crv", 0xEC4899),
+)
+_IMP_KIND_BADGE: dict[str, tuple[str, int]] = {
+    "phrase": ("♪ PHR", 0x10B981),
+    "voice": ("◈ VOI", 0xA855F7),
+    "realization": ("◎ WAV", 0xF59E0B),
+    "fx_chain": ("ƒ FX", 0x0EA5E9),
+    "curve": ("∿ CRV", 0xEC4899),
+    "text": ("¶ TXT", 0x94A3B8),
+}
 
 
 class GessoProjectsModalMixin:
@@ -15,6 +32,7 @@ class GessoProjectsModalMixin:
         self._proj_visible_paths: list[str] = []
         self._proj_search: str = ""
         self._proj_fav_only: bool = False
+        self._proj_seed_mode: str = "all"  # "all" | "songs" | "seeds"
         self._proj_favorites: set[str] = {
             str(p) for p in (load_ui_prefs().get("favorite_projects") or []) if isinstance(p, str) and p.strip()
         }
@@ -25,6 +43,14 @@ class GessoProjectsModalMixin:
         self._proj_new_key: str = "C major"
         self._proj_rename_buf: str = ""
         self._proj_modal_err: str = ""
+        self._proj_import_src_path: str = ""
+        self._proj_import_src_name: str = ""
+        self._proj_import_assets: list[dict[str, Any]] = []
+        self._proj_imp_visible_ids: list[str] = []
+        self._proj_imp_kind: str = "all"
+        self._proj_imp_search: str = ""
+        self._proj_imp_scroll: int = 0
+        self._proj_imp_status: str = ""
         self._export_modal_status: str = ""
         self._export_modal_err: str = ""
         self._export_busy_label: str = ""
@@ -110,6 +136,9 @@ class GessoProjectsModalMixin:
         self._fx_rack_scroll = 0
         self._context_menu = None
         self.show_projects_modal = False
+        self._proj_import_src_path = ""
+        self._proj_import_assets = []
+        self._proj_imp_status = ""
         self.show_export_modal = False
         self.show_cartridge_browser = False
         self._cb_entries_cache.clear()
@@ -144,7 +173,12 @@ class GessoProjectsModalMixin:
         for p in self._proj_catalog:
             pkey = str(Path(str(p.get("path", ""))).expanduser().resolve()) if p.get("path") else ""
             is_fav = pkey in self._proj_favorites
+            is_seed = bool(p.get("is_seed"))
             if self._proj_fav_only and not is_fav:
+                continue
+            if self._proj_seed_mode == "songs" and is_seed:
+                continue
+            if self._proj_seed_mode == "seeds" and not is_seed:
                 continue
             if q and not (
                 q in str(p.get("display_name", "")).lower()
@@ -188,6 +222,10 @@ class GessoProjectsModalMixin:
         )
         ov.rounded_rect(mx + 10.0, my + 36.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
 
+        if self._proj_import_src_path:
+            self._render_project_import_crate(ctx, ov, mx=mx, my=my, mw=mw, mh=mh)
+            return
+
         # Active folder readout + inline 1-click Rename (`SPEC-058` / `WRK-065`)
         cur_lbl = self._trunc(f"Current: {self.controller.project_dir.name}", 210.0, 10.0, mono=True)
         ov.text(mx + 14.0, my + 48.0, cur_lbl, font_size=10.0, mono=True, bold=True, color=C.from_hex(0x7DD3FC))
@@ -209,9 +247,9 @@ class GessoProjectsModalMixin:
             layer=10,
         )
 
-        # Search filter + Clear + ★ Favorites Filter + Refresh + 1-Click Quick Sketch (`SPEC-058` / `WRK-065`)
+        # Search filter + Clear + ★ Favorites + All/Songs/Seeds Filter + Refresh + Sketch (`SPEC-058` / `WRK-090`)
         has_q = bool(self._proj_search.strip())
-        srch_w = mw - (274.0 if has_q else 248.0)
+        srch_w = mw - (334.0 if has_q else 308.0)
         nb.text_input(
             "proj_search_in",
             "",
@@ -225,28 +263,40 @@ class GessoProjectsModalMixin:
                 "btn_proj_search_clr",
                 "×",
                 accent=C.from_hex(0x475569),
-                rect=(mx + mw - 256.0, my + 74.0, 22.0, 26.0),
+                rect=(mx + mw - 314.0, my + 74.0, 22.0, 26.0),
                 layer=10,
             )
         nb.button(
             "btn_proj_fav_only",
             "★",
             accent=C.from_hex(0xD97706 if self._proj_fav_only else 0x334155),
-            rect=(mx + mw - 230.0, my + 74.0, 32.0, 26.0),
+            rect=(mx + mw - 288.0, my + 74.0, 30.0, 26.0),
+            layer=10,
+        )
+        _sm_lbl, _sm_acc = {
+            "all": ("All", 0x334155),
+            "songs": ("♪ Songs", 0x0284C7),
+            "seeds": ("✦ Seeds", 0x0D9488),
+        }.get(self._proj_seed_mode, ("All", 0x334155))
+        nb.button(
+            "btn_proj_seed_mode",
+            _sm_lbl,
+            accent=C.from_hex(_sm_acc),
+            rect=(mx + mw - 252.0, my + 74.0, 66.0, 26.0),
             layer=10,
         )
         nb.button(
             "btn_proj_refresh",
             "↻ Refresh",
             accent=C.from_hex(0x334155),
-            rect=(mx + mw - 192.0, my + 74.0, 82.0, 26.0),
+            rect=(mx + mw - 180.0, my + 74.0, 76.0, 26.0),
             layer=10,
         )
         nb.button(
             "btn_proj_sketch",
             "✦ Sketch",
             accent=C.from_hex(0x0D9488),
-            rect=(mx + mw - 104.0, my + 74.0, 90.0, 26.0),
+            rect=(mx + mw - 98.0, my + 74.0, 84.0, 26.0),
             layer=10,
         )
 
@@ -285,27 +335,39 @@ class GessoProjectsModalMixin:
                 title_part = f"{name_s}  ({folder_s})" if name_s != folder_s else folder_s
                 meta_part = f"{it.get('bpm', '120')} BPM · {it.get('key') or '—'} · {it.get('clip_count', 0)} clips"
                 is_fav = bool(it.get("is_favorite"))
+                is_seed = bool(it.get("is_seed"))
+                txt_max_w = mw - (286.0 if is_seed else 230.0)
                 ov.text(
                     mx + 26.0, ry + 3.0,
-                    self._trunc(title_part, mw - 166.0, 10.5, bold=True),
+                    self._trunc(title_part, txt_max_w, 10.5, bold=True),
                     font_size=10.5, bold=True, color=C.from_hex(0xF8FAFC if is_cur else 0xE2E8F0),
                 )
                 ov.text(
                     mx + 26.0, ry + 17.0,
-                    self._trunc(meta_part, mw - 166.0, 9.0, mono=True),
+                    self._trunc(meta_part, txt_max_w, 9.0, mono=True),
                     font_size=9.0, mono=True, color=C.from_hex(0x7DD3FC if is_cur else 0x94A3B8),
                 )
+                if is_seed:
+                    ov.rounded_rect(mx + mw - 242.0, ry + 6.0, 50.0, 18.0, corner_radius=4.0, fill=C.from_hex(0x0F766E))
+                    ov.text(mx + mw - 237.0, ry + 9.5, "✦SEED", font_size=8.2, mono=True, bold=True, color=C.from_hex(0xCCFBF1))
                 nb.button(
                     f"btn_proj_fav_{slot_idx}",
                     "★" if is_fav else "☆",
                     accent=C.from_hex(0xD97706 if is_fav else 0x1E293B),
-                    rect=(mx + mw - 124.0, ry + 3.0, 26.0, 24.0),
+                    rect=(mx + mw - 188.0, ry + 3.0, 26.0, 24.0),
                     layer=10,
                 )
                 if is_cur:
-                    ov.rounded_rect(mx + mw - 94.0, ry + 5.0, 68.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x0284C7))
-                    ov.text(mx + mw - 82.0, ry + 9.0, "ACTIVE", font_size=9.0, mono=True, bold=True, color=C.from_hex(0xF8FAFC))
+                    ov.rounded_rect(mx + mw - 158.0, ry + 5.0, 132.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x0284C7))
+                    ov.text(mx + mw - 116.0, ry + 9.0, "ACTIVE", font_size=9.0, mono=True, bold=True, color=C.from_hex(0xF8FAFC))
                 else:
+                    nb.button(
+                        f"btn_proj_pull_{slot_idx}",
+                        "↓ Pull",
+                        accent=C.from_hex(0x7C3AED),
+                        rect=(mx + mw - 158.0, ry + 3.0, 60.0, 24.0),
+                        layer=10,
+                    )
                     nb.button(
                         f"btn_proj_open_{slot_idx}",
                         "Open",
@@ -367,6 +429,122 @@ class GessoProjectsModalMixin:
         else:
             cnt_s = f"{len(items)} project(s) · Wheel to scroll · Hot-swap keeps GPU engines warm"
             ov.text(mx + 14.0, status_y, self._trunc(cnt_s, mw - 28.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0x64748B))
+        ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
+
+    def _open_project_import_crate(self, proj_path: str) -> None:
+        from engine.project_import import list_project_assets
+        try:
+            info = list_project_assets(proj_path)
+            self._proj_import_src_path = str(info["source_dir"])
+            self._proj_import_src_name = f"{info['project_name']} ({info['project']})" if info["project_name"] != info["project"] else str(info["project"])
+            self._proj_import_assets = list(info["assets"])
+            self._proj_imp_kind = "all"
+            self._proj_imp_search = ""
+            self._proj_imp_scroll = 0
+            self._proj_imp_status = ""
+            self._proj_modal_err = ""
+        except Exception as exc:
+            self._proj_modal_err = f"Cannot inspect project: {exc}"
+
+    def _filtered_import_assets(self) -> list[dict[str, Any]]:
+        q = self._proj_imp_search.strip().lower()
+        kf = self._proj_imp_kind
+        out: list[dict[str, Any]] = []
+        for it in self._proj_import_assets:
+            if kf != "all" and it.get("kind") != kf:
+                continue
+            if q and not (q in str(it.get("name", "")).lower() or q in str(it.get("summary", "")).lower() or q in str(it.get("id", "")).lower()):
+                continue
+            out.append(it)
+        return out
+
+    def _render_project_import_crate(self, ctx: Any, ov: Any, *, mx: float, my: float, mw: float, mh: float) -> None:
+        """Render the Cross-Project Asset Crate inside the `Projects` modal (`SPEC-083` / `WRK-090`)."""
+        nb = self.notebook
+        sc = ctx.screen
+        C = self.gesso.Color
+
+        nb.button("btn_proj_imp_back", "← Projects", accent=C.from_hex(0x334155), rect=(mx + 14.0, my + 43.0, 86.0, 26.0), layer=10)
+        ov.text(
+            mx + 108.0, my + 48.0,
+            self._trunc(f"↓ Pull into {self.controller.project_dir.name}  ←  {self._proj_import_src_name}", mw - 126.0, 10.6, bold=True),
+            font_size=10.6, bold=True, color=C.from_hex(0xDDD6FE),
+        )
+
+        # Kind filter tabs + search
+        ty = my + 76.0
+        tx = mx + 14.0
+        for tk, tlbl, tcol in _IMP_KIND_TABS:
+            tw = 54.0 if tk != "all" else 42.0
+            is_act = self._proj_imp_kind == tk
+            nb.button(f"btn_proj_imp_kind_{tk}", tlbl, accent=C.from_hex(tcol if is_act else 0x1E293B), rect=(tx, ty, tw, 24.0), layer=10)
+            tx += tw + 4.0
+        srch_w = max(110.0, (mx + mw - 14.0) - tx - 4.0)
+        nb.text_input(
+            "proj_imp_search_in", "",
+            value=self._proj_imp_search,
+            placeholder="Filter assets...",
+            rect=(tx + 4.0, ty, srch_w, 24.0),
+            layer=10,
+        )
+
+        # Scrollable asset list
+        items = self._filtered_import_assets()
+        list_y = ty + 32.0
+        row_h = 36.0
+        vis_rows = min(_IMP_VISIBLE_ROWS, max(4, int((mh - 146.0) // row_h)))
+        list_h = vis_rows * row_h + 6.0
+        max_sc = max(0, len(items) - vis_rows)
+        self._proj_imp_scroll = max(0, min(self._proj_imp_scroll, max_sc))
+
+        ov.rounded_rect(
+            mx + 14.0, list_y, mw - 28.0, list_h, corner_radius=6.0,
+            fill=C.from_hex(0x090F1E), border_width=1.0, border_color=C.from_hex(0x1E293B),
+        )
+        sc.hit_region("projects_list_scroll", mx + 14.0, list_y, mw - 28.0, list_h, capture_drag=False, capture_wheel=True, layer=10)
+
+        self._proj_imp_visible_ids = []
+        if not items:
+            ov.text(mx + 26.0, list_y + 16.0, "No matching importable assets in this project.", font_size=10.5, mono=True, color=C.from_hex(0x64748B))
+        else:
+            ry = list_y + 3.0
+            for slot_i, it in enumerate(items[self._proj_imp_scroll : self._proj_imp_scroll + vis_rows]):
+                self._proj_imp_visible_ids.append(str(it["id"]))
+                ov.rounded_rect(
+                    mx + 18.0, ry, mw - 36.0, row_h - 4.0, corner_radius=5.0,
+                    fill=C.from_hex(0x0F172A), border_width=0.9, border_color=C.from_hex(0x1E293B),
+                )
+                blbl, bcol = _IMP_KIND_BADGE.get(str(it["kind"]), (str(it["kind"]).upper()[:5], 0x94A3B8))
+                ov.rounded_rect(mx + 24.0, ry + 6.0, 50.0, 19.0, corner_radius=3.5, fill=C.from_hex(0x162238), border_width=0.8, border_color=C.from_hex(bcol))
+                ov.text(mx + 29.0, ry + 10.0, blbl, font_size=8.2, mono=True, bold=True, color=C.from_hex(bcol))
+                ov.text(
+                    mx + 82.0, ry + 4.0,
+                    self._trunc(str(it["name"]), mw - 186.0, 10.4, bold=True),
+                    font_size=10.4, bold=True, color=C.from_hex(0xF1F5F9),
+                )
+                ov.text(
+                    mx + 82.0, ry + 18.0,
+                    self._trunc(f"{it['summary']}  ·  {it['id']}", mw - 186.0, 8.8, mono=True),
+                    font_size=8.8, mono=True, color=C.from_hex(0x94A3B8),
+                )
+                nb.button(
+                    f"btn_proj_imp_pull_{slot_i}",
+                    "+ Pull",
+                    accent=C.from_hex(0x10B981),
+                    rect=(mx + mw - 94.0, ry + 4.0, 68.0, 24.0),
+                    layer=10,
+                )
+                ry += row_h
+
+        # Footer status line
+        status_y = my + mh - 24.0
+        if self._proj_modal_err:
+            ov.text(mx + 14.0, status_y, self._trunc(self._proj_modal_err, mw - 28.0, 9.5, mono=True), font_size=9.5, mono=True, color=C.from_hex(0xF87171))
+        elif self._proj_imp_status:
+            ov.text(mx + 14.0, status_y, self._trunc(self._proj_imp_status, mw - 28.0, 9.6, mono=True, bold=True), font_size=9.6, mono=True, bold=True, color=C.from_hex(0x34D399))
+        else:
+            cnt_s = f"{len(items)} asset(s) · Copies files & stamps ↖ origin tag · 1-step Undo"
+            ov.text(mx + 14.0, status_y, self._trunc(cnt_s, mw - 28.0, 9.4, mono=True), font_size=9.4, mono=True, color=C.from_hex(0x64748B))
         ctx.patch_overlay("modal_popover", ov.commands, z_layer=10)
 
     def _sync_export_modal_selection(self, *, reset_name: bool = False) -> tuple[Node | None, Node | None, str]:
@@ -721,6 +899,9 @@ class GessoProjectsModalMixin:
         @nb.on_click("btn_close_projects")
         def _on_close_projects(_ctx: Any) -> None:
             self.show_projects_modal = False
+            self._proj_import_src_path = ""
+            self._proj_import_assets = []
+            self._proj_imp_status = ""
 
         @nb.on_click("btn_proj_refresh")
         def _on_proj_refresh(_ctx: Any) -> None:
@@ -740,6 +921,12 @@ class GessoProjectsModalMixin:
         @nb.on_click("btn_proj_fav_only")
         def _on_proj_fav_only(_ctx: Any) -> None:
             self._proj_fav_only = not self._proj_fav_only
+            self._proj_scroll = 0
+
+        @nb.on_click("btn_proj_seed_mode")
+        def _on_proj_seed_mode(_ctx: Any) -> None:
+            _nxt = {"all": "songs", "songs": "seeds", "seeds": "all"}
+            self._proj_seed_mode = _nxt.get(self._proj_seed_mode, "all")
             self._proj_scroll = 0
 
         @nb.on_change("proj_new_name_in")
@@ -839,9 +1026,51 @@ class GessoProjectsModalMixin:
                     self._toggle_project_favorite(self._proj_visible_paths[slot_idx])
             return _hf
 
+        def _make_pull_proj_handler(slot_idx: int) -> Any:
+            def _hp(_ctx: Any) -> None:
+                if 0 <= slot_idx < len(self._proj_visible_paths):
+                    self._open_project_import_crate(self._proj_visible_paths[slot_idx])
+            return _hp
+
         for _pi in range(_PROJ_VISIBLE_ROWS):
             nb.on_click(f"btn_proj_open_{_pi}")(_make_open_proj_handler(_pi))
             nb.on_click(f"btn_proj_fav_{_pi}")(_make_fav_proj_handler(_pi))
+            nb.on_click(f"btn_proj_pull_{_pi}")(_make_pull_proj_handler(_pi))
+
+        @nb.on_click("btn_proj_imp_back")
+        def _on_proj_imp_back(_ctx: Any) -> None:
+            self._proj_import_src_path = ""
+            self._proj_import_assets = []
+            self._proj_imp_status = ""
+            self._proj_modal_err = ""
+
+        @nb.on_change("proj_imp_search_in")
+        def _on_proj_imp_search(ctx: Any) -> None:
+            self._proj_imp_search = str(ctx.value("proj_imp_search_in") or "")
+            self._proj_imp_scroll = 0
+
+        for _tk, _tlbl, _tcol in _IMP_KIND_TABS:
+            def _make_imp_kind_h(k: str) -> Any:
+                def _hk(_ctx: Any) -> None:
+                    self._proj_imp_kind = k
+                    self._proj_imp_scroll = 0
+                return _hk
+            nb.on_click(f"btn_proj_imp_kind_{_tk}")(_make_imp_kind_h(_tk))
+
+        def _make_imp_pull_asset_h(slot_idx: int) -> Any:
+            def _ha(ctx: Any) -> None:
+                if 0 <= slot_idx < len(self._proj_imp_visible_ids) and self._proj_import_src_path:
+                    nid = self._proj_imp_visible_ids[slot_idx]
+                    self._proj_modal_err = ""
+                    res = self.run_command(format_command("project.import", self._proj_import_src_path, nid), ctx=ctx, toast=True)
+                    if res.ok:
+                        self._proj_imp_status = f"✓ {res.summary}"
+                    else:
+                        self._proj_modal_err = res.error or res.summary
+            return _ha
+
+        for _ii in range(_IMP_VISIBLE_ROWS):
+            nb.on_click(f"btn_proj_imp_pull_{_ii}")(_make_imp_pull_asset_h(_ii))
 
         # Export Modal handlers
         @nb.on_click("btn_open_export")
@@ -852,6 +1081,7 @@ class GessoProjectsModalMixin:
             self.show_song_info = False
             self.show_help = False
             self.show_projects_modal = False
+            self._proj_import_src_path = ""
             self.show_export_modal = not self.show_export_modal
             if self.show_export_modal:
                 self._export_modal_err = ""

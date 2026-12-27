@@ -181,6 +181,14 @@ class GessoChromeMixin:
         n = self._resolve_optional_tag("project.notes")
         return n.as_text() if (n is not None and n.kind == "text") else ""
 
+    def _is_seed_project(self) -> bool:
+        n = self._resolve_optional_tag("project.seed")
+        return bool(
+            n is not None
+            and n.kind == "text"
+            and n.as_text().strip().lower() in ("1", "true", "yes", "seed")
+        )
+
     def _load_song_info_drafts(self) -> None:
         self._song_title_draft = self._get_song_title()
         self._song_notes_draft = self._get_song_notes()
@@ -201,9 +209,9 @@ class GessoChromeMixin:
         ov = self.gesso.ScreenCanvas()
         C = self.gesso.Color
         mw = min(560.0, vw - 48.0)
-        mh = min(400.0, vh - 96.0)
+        mh = min(432.0, vh - 88.0)
         mx = max(24.0, (vw - mw) * 0.5)
-        my = max(58.0, (vh - mh) * 0.42)
+        my = max(54.0, (vh - mh) * 0.42)
 
         sc.hit_region("song_info_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
         ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(4, 8, 18, 155))
@@ -236,7 +244,7 @@ class GessoChromeMixin:
         )
 
         ov.text(mx + 16.0, my + 104.0, "Memories, Story & Liner Notes (#project.notes)", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
-        notes_h = max(120.0, mh - 188.0)
+        notes_h = max(112.0, mh - 224.0)
         nb.text_area(
             "song_notes_in",
             "",
@@ -246,10 +254,23 @@ class GessoChromeMixin:
             layer=10,
         )
 
+        is_seed = self._is_seed_project()
+        seed_y = my + 122.0 + notes_h + 10.0
+        nb.button(
+            "btn_song_info_seed",
+            "[✓]  Seed / Source project  (not an album song — excluded from catalog)"
+            if is_seed
+            else "[ ]  Seed / Source project  (check if template/kit, not an album song)",
+            accent=C.from_hex(0x0D9488 if is_seed else 0x1E293B),
+            rect=(mx + 16.0, seed_y, mw - 32.0, 28.0),
+            layer=10,
+        )
+
         t_node = self._resolve_optional_tag("project.title")
         n_node = self._resolve_optional_tag("project.notes")
         prov_s = (
             f"DAG: title={t_node.id if t_node else 'new'} · notes={n_node.id if n_node else 'new'}"
+            + (" · ✦ SEED" if is_seed else "")
         )
         fy = my + mh - 42.0
         ov.text(mx + 16.0, fy + 8.0, prov_s, font_size=9.2, mono=True, color=C.from_hex(0x64748B))
@@ -1166,12 +1187,29 @@ class GessoChromeMixin:
                 )
                 sc.text(ox + 10, ry + 5, prefix, font_size=10.0, mono=True, bold=True, color=C.from_hex(pre_col))
                 raw_n = _display_name(node)
-                shown = self._trunc(raw_n, body_w - 22.0, 10.0, mono=True, bold=(is_focal or is_chamber_voice_row or bool(q_st)))
-                sc.text(
-                    ox + 22, ry + 5, shown,
-                    font_size=10.0, mono=True, bold=(is_focal or is_chamber_voice_row or bool(q_st)),
-                    color=C.from_hex(0xE9D5FF if q_st == "rendering" else (0xBAE6FD if q_st == "queued" else (0xF8FAFC if (is_focal or is_chamber_voice_row) else 0xCBD5E1))),
-                )
+                imp_o = node.metadata.get("imported_from") if isinstance(node.metadata, dict) else None
+                imp_proj = str(imp_o.get("project") or "").strip() if isinstance(imp_o, dict) else ""
+                if imp_proj:
+                    imp_lbl = f"↖{imp_proj[:9]}"
+                    imp_w = min(66.0, len(imp_lbl) * 5.2 + 8.0)
+                    shown = self._trunc(raw_n, max(36.0, body_w - 26.0 - imp_w), 10.0, mono=True, bold=(is_focal or is_chamber_voice_row or bool(q_st)))
+                    sc.text(
+                        ox + 22, ry + 5, shown,
+                        font_size=10.0, mono=True, bold=(is_focal or is_chamber_voice_row or bool(q_st)),
+                        color=C.from_hex(0xE9D5FF if q_st == "rendering" else (0xBAE6FD if q_st == "queued" else (0xF8FAFC if (is_focal or is_chamber_voice_row) else 0xCBD5E1))),
+                    )
+                    sc.text(
+                        ox + 6 + body_w - imp_w - 2.0, ry + 6.0,
+                        self._trunc(imp_lbl, imp_w, 8.0, mono=True),
+                        font_size=8.0, mono=True, bold=True, color=C.from_hex(0xC084FC),
+                    )
+                else:
+                    shown = self._trunc(raw_n, body_w - 22.0, 10.0, mono=True, bold=(is_focal or is_chamber_voice_row or bool(q_st)))
+                    sc.text(
+                        ox + 22, ry + 5, shown,
+                        font_size=10.0, mono=True, bold=(is_focal or is_chamber_voice_row or bool(q_st)),
+                        color=C.from_hex(0xE9D5FF if q_st == "rendering" else (0xBAE6FD if q_st == "queued" else (0xF8FAFC if (is_focal or is_chamber_voice_row) else 0xCBD5E1))),
+                    )
                 sc.hit_region(f"outliner:{node.id}", ox + 6, ry + 1, body_w, row_h - 3, capture_drag=False, cursor="pointer")
                 if show_chamber_voice_btn:
                     ax = ox + 6 + body_w + 2.0
@@ -1395,6 +1433,9 @@ class GessoChromeMixin:
                     ws.add_badge(cidx, "derived")
                 if n.is_thawed:
                     ws.add_badge(cidx, "thawed")
+                imp_info = n.metadata.get("imported_from") if isinstance(n.metadata, dict) else None
+                if isinstance(imp_info, dict) and imp_info.get("project"):
+                    ws.add_badge(cidx, f"↖ {str(imp_info['project'])[:16]}")
                 if q_st == "rendering":
                     ws.add_badge(cidx, "◌ RENDERING")
                     queue_card_halos.append((x, y, 300.0, 225.0, "rendering", 0))
@@ -1408,6 +1449,9 @@ class GessoChromeMixin:
                 tags = g.tags_for_node(n.id)
                 if tags:
                     ws.add_metric(cidx, "TAG", ",".join(tags), C.from_hex(0x38BDF8))
+                if isinstance(imp_info, dict) and imp_info.get("project"):
+                    src_p = str(imp_info.get("project") or "")
+                    ws.add_metric(cidx, "FROM", f"↖ {src_p[:11]}", C.from_hex(0xC084FC))
                 if n.kind == "decimal":
                     ws.add_metric(cidx, "VAL", f"{n.payload.get('value')} {n.payload.get('unit', '')}".strip(), C.from_hex(0xFBBF24))
                 elif n.kind == "phrase":
@@ -1524,7 +1568,18 @@ class GessoChromeMixin:
                 f"Tags: {', '.join(tags) if tags else '—'}",
                 font_size=10.5, mono=True, color=C.from_hex(0xE2E8F0), max_width=iw - 24,
             )
-            by = iy + 116.0
+            sel_imp = sel.metadata.get("imported_from") if isinstance(sel.metadata, dict) else None
+            if isinstance(sel_imp, dict) and sel_imp.get("project"):
+                sp = str(sel_imp.get("project_name") or sel_imp.get("project") or "")
+                sn = str(sel_imp.get("node_name") or sel_imp.get("node_id") or "")
+                sc.text(
+                    ix + 12, iy + 108,
+                    self._trunc(f"↖ From: {sp} · {sn}", iw - 24, 10.0, mono=True, bold=True),
+                    font_size=10.0, mono=True, bold=True, color=C.from_hex(0xC084FC),
+                )
+                by = iy + 132.0
+            else:
+                by = iy + 116.0
             buttons: list[tuple[str, str, int]] = [
                 ("btn_insp_open_editor", f"▸ Open {sel.kind.replace('_', ' ').title()} Editor", 0x38BDF8),
                 ("btn_insp_ctx_menu", "⋮ Node Actions Menu", 0x818CF8),

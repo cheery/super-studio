@@ -210,6 +210,11 @@ class GessoEditorHandlersMixin:
             self._flush_song_info_drafts(ctx=ctx, toast=True)
             self.show_song_info = False
 
+        @nb.on_click("btn_song_info_seed")
+        def _on_song_info_seed(ctx: Any) -> None:
+            self._flush_song_info_drafts(ctx=ctx, toast=False)
+            self.run_command("project.set_seed toggle", ctx=ctx, toast=True)
+
         @nb.on_click("btn_song_notes_open_dag")
         def _on_song_notes_open_dag(ctx: Any) -> None:
             self._flush_song_info_drafts(ctx=ctx, toast=False)

@@ -1,0 +1,308 @@
+"""Tests for SPEC-083 / WRK-090: Cross-Project Asset Crate, Import & Origin Provenance Tag (`↖ <project>`)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import wave
+import numpy as np
+import pytest
+
+from engine.project_import import import_node_from_project, list_project_assets
+from ui.gesso_app import GessoStudioApp
+from ui.server import StudioApp
+
+
+def _write_tiny_wav(path: Path, sr: int = 24000, sec: float = 0.25) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = int(sr * sec)
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    sig = (0.25 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(sig.tobytes())
+
+
+def _seed_source_project(proj_dir: Path) -> dict[str, str]:
+    app = StudioApp(proj_dir, engines={})
+    g = app.graph
+    # Title
+    t_res = app.create_node({"kind": "text", "name": "Project Title", "payload": {"role": "title", "value": "Noir Source Song"}})
+    app.bind_tag({"tag": "project.title", "node_id": t_res["node"]["id"]})
+    # Phrase with private automation curve
+    c_res = app.create_node({
+        "kind": "curve",
+        "name": "Cutoff Sweep",
+        "payload": {
+            "name": "Cutoff Sweep",
+            "unit": "norm",
+            "points": [{"beat": "0", "value": "0.2"}, {"beat": "8", "value": "0.8"}],
+        },
+    })
+    cid = str(c_res["node"]["id"])
+    p_res = app.create_node({
+        "kind": "phrase",
+        "name": "Midnight Rhodes Motif",
+        "payload": {
+            "name": "Midnight Rhodes Motif",
+            "length_bars": "4",
+            "language": "",
+            "lyrics_text": "",
+            "notes": [
+                {"pitch": 60, "start_beat": "0", "dur_beats": "2", "velocity": 80},
+                {"pitch": 63, "start_beat": "0", "dur_beats": "2", "velocity": 78},
+                {"pitch": 67, "start_beat": "0", "dur_beats": "2", "velocity": 82},
+            ],
+            "automations": [{"param": "knob.cutoff", "curve_node_id": cid}],
+        },
+    })
+    pid = str(p_res["node"]["id"])
+    # Voice (WASM synth)
+    v_res = app.create_node({
+        "kind": "voice",
+        "name": "Smoky Rhodes",
+        "payload": {
+            "name": "Smoky Rhodes",
+            "role": "instrument",
+            "engine_id": "wasm_synth",
+            "model_ref": "gestate_epiano_v1",
+            "params": {"warmth": 0.8},
+        },
+    })
+    vid = str(v_res["node"]["id"])
+    # Realization (content-addressed WAV audio take `audio/<sha>.wav`)
+    import hashlib
+    tmp_wav = proj_dir / "audio" / "_tmp_seed.wav"
+    _write_tiny_wav(tmp_wav)
+    sha = hashlib.sha256(tmp_wav.read_bytes()).hexdigest()
+    tmp_wav.rename(proj_dir / "audio" / f"{sha}.wav")
+    r_res = app.create_node({
+        "kind": "realization",
+        "name": "Noir Rim Take",
+        "payload": {
+            "audio_sha256": sha,
+            "sample_rate": 24000,
+            "duration_sec": "0.25",
+        },
+    })
+    rid = str(r_res["node"]["id"])
+    # FX chain
+    fx_res = app.create_node({
+        "kind": "fx_chain",
+        "name": "Midnight Club FX",
+        "payload": {"modules": [{"enabled": True, "type": "hpf", "freq_hz": 120}, {"enabled": True, "type": "room", "wet": 0.35, "decay_sec": 2.2}], "preset": "club"},
+    })
+    fxid = str(fx_res["node"]["id"])
+    return {"phrase": pid, "voice": vid, "realization": rid, "fx_chain": fxid, "curve": cid}
+
+
+def test_wrk090_import_engine_files_curves_origin_tag_and_undo(tmp_path: Path) -> None:
+    """SPEC-083 POS/NEG: Importing phrases, voices, WAV takes & FX chains copies files, clones curves, stamps `imported_from` & undoes in 1 step."""
+    src_dir = tmp_path / "noir_source"
+    dst_dir = tmp_path / "target_song"
+    ids = _seed_source_project(src_dir)
+    dst_app = StudioApp(dst_dir, engines={})
+
+    # 1. Read-only inspection lists all importable assets cleanly
+    info = list_project_assets(src_dir)
+    assert info["project"] == "noir_source"
+    assert info["project_name"] == "Noir Source Song"
+    found_ids = {a["id"] for a in info["assets"]}
+    assert {ids["phrase"], ids["voice"], ids["realization"], ids["fx_chain"]} <= found_ids
+
+    # 2. Import phrase -> clones private automation curve & stamps `imported_from`
+    before_count = len(dst_app.graph.nodes())
+    imp_p = import_node_from_project(dst_app.graph, dst_dir, src_dir, ids["phrase"])
+    new_p = imp_p["node"]
+    assert new_p.kind == "phrase" and new_p.is_editable
+    assert new_p.metadata["imported_from"]["project"] == "noir_source"
+    assert new_p.metadata["imported_from"]["node_id"] == ids["phrase"]
+    assert len(imp_p["cloned_aux_ids"]) == 1
+    assert new_p.payload["automations"][0]["curve_node_id"] == imp_p["cloned_aux_ids"][0]
+    assert imp_p["cloned_aux_ids"][0] in dst_app.graph
+
+    # 1-step Undo removes both the imported phrase AND its cloned private curve!
+    assert dst_app.graph.undo()
+    assert len(dst_app.graph.nodes()) == before_count
+    assert new_p.id not in dst_app.graph
+
+    # 3. Import WAV realization -> copies `audio/<sha>.wav` into target `audio/` folder & stamps `imported_from`
+    imp_r = import_node_from_project(dst_app.graph, dst_dir, src_dir, ids["realization"])
+    new_r = imp_r["node"]
+    assert new_r.kind == "realization"
+    assert new_r.metadata["imported_from"]["project"] == "noir_source"
+    assert len(imp_r["copied_files"]) == 1
+    copied_p = dst_dir / "audio" / f"{new_r.payload['audio_sha256']}.wav"
+    assert copied_p.is_file() and copied_p.stat().st_size > 100
+
+    # 4. Import voice & FX chain
+    imp_v = import_node_from_project(dst_app.graph, dst_dir, src_dir, ids["voice"])
+    assert imp_v["node"].payload["model_ref"] == "gestate_epiano_v1"
+    assert imp_v["node"].metadata["imported_from"]["project"] == "noir_source"
+    imp_fx = import_node_from_project(dst_app.graph, dst_dir, src_dir, ids["fx_chain"])
+    assert len(imp_fx["node"].payload["modules"]) == 2
+
+    # 5. NEG: Missing project or missing node fails closed without mutating target graph
+    cnt_now = len(dst_app.graph.nodes())
+    with pytest.raises((FileNotFoundError, ValueError)):
+        import_node_from_project(dst_app.graph, dst_dir, tmp_path / "does_not_exist", "phrase_0001")
+    with pytest.raises(KeyError):
+        import_node_from_project(dst_app.graph, dst_dir, src_dir, "phrase_9999")
+    assert len(dst_app.graph.nodes()) == cnt_now
+
+
+def test_wrk090_gesso_projects_crate_modal_and_origin_badges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """WRK-090 UI: `Projects` modal `↓ Pull` Asset Crate pulls assets into active song & renders `↖` origin tags in Outliner + DAG cards."""
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    monkeypatch.setenv("SUPER_STUDIO_PROJECTS_DIR", str(projects_root))
+    monkeypatch.setenv("SUPER_STUDIO_RECENT_FILE", str(tmp_path / "recent.json"))
+
+    src_dir = projects_root / "noir_source"
+    cur_dir = projects_root / "active_song"
+    _seed_source_project(src_dir)
+
+    with GessoStudioApp(cur_dir, enable_audio=False) as studio:
+        gesso = studio.gesso
+
+        def _click(ui_sess, wid: str) -> dict:
+            msgs = studio.notebook.build_update_messages()
+            ui_sess.apply(msgs)
+            wm = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert wid in wm, f"Widget `{wid}` not found in {sorted(wm)}"
+            r = wm[wid]["rect"]
+            ui_sess.click(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            return wm
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # Open Projects modal
+            _click(ui, "btn_open_projects")
+            assert studio.show_projects_modal is True
+
+            # Find non-active `noir_source` row and click its `↓ Pull` button
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            pull_idx = next(i for i, p in enumerate(studio._proj_visible_paths) if Path(p).name == "noir_source")
+            _click(ui, f"btn_proj_pull_{pull_idx}")
+            assert Path(studio._proj_import_src_path).name == "noir_source"
+
+            # Filter to Phrases (`♪ Phr`) & capture Crate Modal PNG!
+            _click(ui, "btn_proj_imp_kind_phrase")
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk090_project_import_crate.png").write_bytes(ui.render_png())
+
+            # Click `+ Pull` on `Midnight Rhodes Motif`
+            target_idx = next(
+                i for i, nid in enumerate(studio._proj_imp_visible_ids)
+                if any(a["id"] == nid and a["name"] == "Midnight Rhodes Motif" for a in studio._proj_import_assets)
+            )
+            _click(ui, f"btn_proj_imp_pull_{target_idx}")
+            pulled = [n for n in studio.controller.graph.nodes(kind="phrase") if (n.metadata or {}).get("imported_from")]
+            assert len(pulled) == 1
+            assert pulled[0].metadata["imported_from"]["project"] == "noir_source"
+            assert "✓ Pulled" in studio._proj_imp_status
+
+            # Close modal and open Graph Canvas (`view.lineage`) to verify `↖ noir_source` badge in BOTH Outliner & DAG cards!
+            _click(ui, "btn_close_projects")
+            studio.run_command("view.lineage")
+            studio.show_outliner = True
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk090_origin_badge_dag.png").write_bytes(ui.render_png())
+
+
+def test_seed_project_flag_song_info_projects_modal_and_album_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seed / Source checkbox in Song Info (`#project.seed`), Projects modal filter/badge, and album catalog exclusion."""
+    from engine.project_io import list_projects
+    from tools.album_status import build_inventory
+    from ui.commands import CommandBus
+
+    projs_root = tmp_path / "projects"
+    albums_root = tmp_path / "albums"
+    projs_root.mkdir(parents=True)
+    albums_root.mkdir(parents=True)
+    monkeypatch.setenv("SUPER_STUDIO_PROJECTS_DIR", str(projs_root))
+    monkeypatch.setenv("SUPER_STUDIO_RECENT_FILE", str(tmp_path / "recent.json"))
+
+    seed_dir = projs_root / "noir_bossa_kit"
+    song_dir = projs_root / "midnight_bossa_song"
+    _seed_source_project(seed_dir)
+    _seed_source_project(song_dir)
+
+    # Add a clip to both so both would otherwise show up in `uncollected`
+    for d, title in ((seed_dir, "Noir Bossa Starter Kit"), (song_dir, "Midnight Bossa Song")):
+        c = StudioApp(d, engines={})
+        c.command_set_project_text("project.title", title, role="project_title", default_name="Song Title")
+        phr = c.graph.nodes(kind="phrase")[0]
+        tr = c.graph.nodes(kind="track")[0]
+        p = tr.payload_copy()
+        p["clips"] = [{"id": "c1", "source_node_id": phr.id, "start_beat": "0", "lane": 0}]
+        c.update_node(tr.id, {"payload": p})
+
+    # Before flagging: both appear in `uncollected`
+    inv_before = build_inventory(projs_root, albums_root)
+    assert {p["dir_name"] for p in inv_before["uncollected"]} == {"noir_bossa_kit", "midnight_bossa_song"}
+    assert inv_before["counts"]["seed_sources"] == 0
+
+    # Mark `noir_bossa_kit` via CommandBus `project.set_seed`
+    seed_ctrl = StudioApp(seed_dir, engines={})
+    bus = CommandBus(seed_ctrl)
+    r1 = bus.execute("project.set_seed true")
+    assert r1.ok and "Seed / Source" in r1.summary
+    assert seed_ctrl.graph.resolve_tag("project.seed").as_text() == "true"
+
+    # `list_projects` reports `is_seed=True` for `noir_bossa_kit`, `False` for `midnight_bossa_song`
+    listed = {p["dir_name"]: p for p in list_projects(projs_root, current_dir=seed_dir)}
+    assert listed["noir_bossa_kit"]["is_seed"] is True
+    assert listed["midnight_bossa_song"]["is_seed"] is False
+
+    # `tools/album_status.py` excludes `noir_bossa_kit` from `uncollected` and lists it in `seed_sources`
+    inv_after = build_inventory(projs_root, albums_root)
+    assert [p["dir_name"] for p in inv_after["uncollected"]] == ["midnight_bossa_song"]
+    assert [p["dir_name"] for p in inv_after["seed_sources"]] == ["noir_bossa_kit"]
+    assert inv_after["counts"]["seed_sources"] == 1
+
+    # Undo restores non-seed state cleanly
+    r_undo = bus.execute("history.undo")
+    assert r_undo.ok
+    assert seed_ctrl.graph.get_tag_node("project.seed") is None
+
+    # Headless Gesso verification: Song Info checkbox toggle + Projects modal `✦SEED` badge & filter
+    with GessoStudioApp(seed_dir, enable_audio=False) as studio:
+        gesso = studio.gesso
+
+        def _click(ui_sess, wid: str):
+            msgs = studio.notebook.build_update_messages()
+            ui_sess.apply(msgs)
+            wm = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert wid in wm, f"Widget `{wid}` not found in {sorted(wm)}"
+            r = wm[wid]["rect"]
+            ui_sess.click(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            return wm
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # Open Song Info (`¶`) modal and toggle the Seed/Source checkbox ON
+            _click(ui, "btn_toggle_song_info")
+            assert studio.show_song_info is True
+            assert studio._is_seed_project() is False
+            _click(ui, "btn_song_info_seed")
+            assert studio._is_seed_project() is True
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk090_song_info_seed_toggle.png").write_bytes(ui.render_png())
+
+            # Close Song Info and open Projects modal -> verify `✦SEED` badge + All/Songs/Seeds filter!
+            _click(ui, "btn_song_info_save")
+            _click(ui, "btn_open_projects")
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk090_projects_seed_badge.png").write_bytes(ui.render_png())
+
+            assert len(studio._filtered_projects()) == 2
+            _click(ui, "btn_proj_seed_mode")  # -> songs
+            assert studio._proj_seed_mode == "songs"
+            assert [p["dir_name"] for p in studio._filtered_projects()] == ["midnight_bossa_song"]
+            _click(ui, "btn_proj_seed_mode")  # -> seeds
+            assert studio._proj_seed_mode == "seeds"
+            assert [p["dir_name"] for p in studio._filtered_projects()] == ["noir_bossa_kit"]
+            _click(ui, "btn_proj_seed_mode")  # -> all
+            assert studio._proj_seed_mode == "all"
+            assert len(studio._filtered_projects()) == 2

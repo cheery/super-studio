@@ -774,6 +774,37 @@ class CommandBus(CmdTrackRecipesMixin, CmdTuningMixin, CmdStepElektronMixin, Cmd
             self._call_hook("on_graph_changed")
             return f"Saved song memories ({len(val)} chars)", res, bool(res.get("changed")), format_command("project.set_notes", val)
 
+        if v == "project.set_seed":
+            raw = str(kw.get("value", args[0] if args else "toggle")).strip().lower()
+            cur_n = c.graph.get_tag_node("project.seed")
+            cur_seed = bool(
+                cur_n is not None
+                and cur_n.kind == "text"
+                and cur_n.as_text().strip().lower() in ("1", "true", "yes", "seed")
+            )
+            if raw in ("", "toggle"):
+                new_seed = not cur_seed
+            elif raw in ("1", "true", "yes", "on", "seed"):
+                new_seed = True
+            elif raw in ("0", "false", "no", "off", "song"):
+                new_seed = False
+            else:
+                raise ValueError(f"Expected true, false, or toggle for project.set_seed, got {raw!r}")
+            res = c.command_set_project_text(
+                "project.seed",
+                "true" if new_seed else "",
+                role="project_seed",
+                default_name="Seed / Source Project Flag",
+                language="",
+            )
+            self._call_hook("on_graph_changed")
+            msg = (
+                "Marked as Seed / Source project (excluded from album catalog)"
+                if new_seed
+                else "Marked as Song project (included in album catalog)"
+            )
+            return msg, res, bool(res.get("changed")), format_command("project.set_seed", "true" if new_seed else "false")
+
         if v == "history.undo":
             res = c.undo()
             if res["changed"] and self._undo_labels:

@@ -814,6 +814,7 @@ class ProvenanceGraph:
         name: str = "",
         label: str = "",
         metadata: Mapping[str, Any] | None = None,
+        _record_undo: bool = True,
     ) -> Node:
         """Create a new editable source node (`origin=None`)."""
         norm_payload = self._registry.validate_and_normalize(kind, self._infer_missing_auto_durations(kind, payload))
@@ -835,7 +836,8 @@ class ProvenanceGraph:
             label=label,
             metadata=deepcopy(dict(metadata or {})),
         )
-        self._push_undo()
+        if _record_undo:
+            self._push_undo()
         self._nodes[nid] = node
         return node
 

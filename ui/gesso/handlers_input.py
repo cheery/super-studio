@@ -1453,7 +1453,10 @@ class GessoInputHandlersMixin:
                     steps += 1
                     self._proj_scroll_accum += 0.45
                 if steps != 0:
-                    self._proj_scroll = max(0, self._proj_scroll + steps)
+                    if getattr(self, "_proj_import_src_path", ""):
+                        self._proj_imp_scroll = max(0, int(getattr(self, "_proj_imp_scroll", 0)) + steps)
+                    else:
+                        self._proj_scroll = max(0, self._proj_scroll + steps)
                 return
             if rid == "outliner_scroll":
                 self._outliner_scroll_accum += dy

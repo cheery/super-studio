@@ -252,11 +252,20 @@ def _inspect_project(proj_dir: Path, album_key_map: dict[str, list[str]]) -> Pro
             if alb_name not in matched_albums:
                 matched_albums.append(alb_name)
 
+    seed_n = _tag_node("project.seed")
+    seed_val = ""
+    if isinstance(seed_n, dict):
+        sp_n = seed_n.get("payload") or {}
+        seed_val = str(sp_n.get("value") or sp_n.get("text") or "").strip().lower()
+    is_seed = seed_val in ("1", "true", "yes", "seed")
+
     is_container = proj_dir.name.lower().endswith("_album")
     if matched_albums:
         category = "in_album"
     elif is_container:
         category = "album_container"
+    elif is_seed:
+        category = "seed_source"
     elif clip_count <= 0:
         category = "sketch_empty"
     else:
@@ -303,6 +312,7 @@ def build_inventory(
 
     uncollected = [p for p in projects if p.category == "uncollected"]
     in_album = [p for p in projects if p.category == "in_album"]
+    seeds = [p for p in projects if p.category == "seed_source"]
     containers = [p for p in projects if p.category == "album_container"]
     empty = [p for p in projects if p.category == "sketch_empty"]
     uncollected.sort(key=lambda p: (p.modified_date, p.dir_name), reverse=True)
@@ -313,6 +323,7 @@ def build_inventory(
         "counts": {
             "uncollected": len(uncollected),
             "in_album": len(in_album),
+            "seed_sources": len(seeds),
             "album_containers": len(containers),
             "sketch_empty": len(empty),
             "total_projects": len(projects),
@@ -321,6 +332,7 @@ def build_inventory(
         "uncollected_duration_sec": round(sum(p.est_duration_sec for p in uncollected), 1),
         "uncollected": [asdict(p) for p in uncollected],
         "in_album": [asdict(p) for p in in_album],
+        "seed_sources": [asdict(p) for p in seeds],
         "album_containers": [asdict(p) for p in containers],
         "sketch_empty": [asdict(p) for p in empty],
         "albums": [asdict(a) for a in albums],
@@ -350,11 +362,15 @@ def format_report(inv: dict[str, Any], *, show_all: bool = False) -> str:
     else:
         lines.append("\nKaikki biisit ovat jo albumeissa!")
 
-    if c["sketch_empty"] or c["album_containers"]:
-        lines.append(
-            f"\nMuut projektit: {c['sketch_empty']} tyhjää/luonnosta (0 klippiä), "
-            f"{c['album_containers']} albumikansiota (*_album)  [näytä kaikki: --all]"
-        )
+    if c["seed_sources"] or c["sketch_empty"] or c["album_containers"]:
+        parts: list[str] = []
+        if c["seed_sources"]:
+            parts.append(f"{c['seed_sources']} siemen-/lähdeprojektia (ei albumikatalogissa)")
+        if c["sketch_empty"]:
+            parts.append(f"{c['sketch_empty']} tyhjää/luonnosta (0 klippiä)")
+        if c["album_containers"]:
+            parts.append(f"{c['album_containers']} albumikansiota (*_album)")
+        lines.append("\nMuut projektit: " + ", ".join(parts) + "  [näytä kaikki: --all]")
 
     lines.append("\nALBUMIT:")
     for a in inv["albums"]:
@@ -362,6 +378,10 @@ def format_report(inv: dict[str, Any], *, show_all: bool = False) -> str:
         lines.append(f"  • {a['title']:<26} {a['track_count']:>2d} biisiä  ({_fmt_mmss(a['duration_sec'])}){st_s}")
 
     if show_all:
+        if inv.get("seed_sources"):
+            lines.append("\nSIEMEN- / LÄHDEPROJEKTIT (#project.seed):")
+            for p in inv["seed_sources"]:
+                lines.append(f"  ✦ {p['dir_name']:<26} {p['title'][:28]:<28} ({p['phrase_count']} fraasia, {p['clip_count']} klippiä)")
         if inv["sketch_empty"]:
             lines.append("\nTYHJÄT / LUONNOKSET (0 klippiä):")
             for p in inv["sketch_empty"]:

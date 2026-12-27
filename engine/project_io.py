@@ -212,6 +212,7 @@ def _inspect_project_dir(pdir: Path, *, current_resolved: Path | None, recent_ra
     title = ""
     bpm = "120"
     key = ""
+    is_seed = False
     node_count = 0
     clip_count = 0
     try:
@@ -232,6 +233,7 @@ def _inspect_project_dir(pdir: Path, *, current_resolved: Path | None, recent_ra
         title = _tag_val("project.title")
         bpm = _tag_val("project.bpm") or bpm
         key = _tag_val("project.key")
+        is_seed = _tag_val("project.seed").lower() in ("1", "true", "yes", "seed")
         for n in nodes_list:
             if isinstance(n, dict) and n.get("kind") == "track":
                 clips = (n.get("payload") or {}).get("clips") or []
@@ -252,6 +254,7 @@ def _inspect_project_dir(pdir: Path, *, current_resolved: Path | None, recent_ra
         "display_name": title or resolved.name,
         "bpm": bpm,
         "key": key,
+        "is_seed": is_seed,
         "node_count": node_count,
         "clip_count": clip_count,
         "mtime": mtime,

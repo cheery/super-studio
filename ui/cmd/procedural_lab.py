@@ -86,6 +86,37 @@ class CmdProceduralLabMixin:
             canon = format_command("node.duplicate", nid, name=custom_name, open=True if open_ed else None)
             return f"Duplicated {nid} -> {new_id} ({dup.name or new_id})", res, True, canon
 
+        if v == "project.inspect":
+            if len(args) < 1:
+                raise ValueError("Usage: project.inspect <project_slug_or_path> [kind=phrase|voice|realization|fx_chain|curve|text]")
+            from engine.project_import import list_project_assets
+            info = list_project_assets(args[0], kind=kw.get("kind"))
+            return f"{info['project_name']}: {len(info['assets'])} importable asset(s)", info, False, format_command("project.inspect", args[0], kind=kw.get("kind"))
+
+        if v == "project.import":
+            if len(args) < 2:
+                raise ValueError('Usage: project.import <project_slug_or_path> <source_node_id> [name="..."]')
+            from engine.project_import import import_node_from_project
+            with c._lock:
+                imp = import_node_from_project(
+                    g,
+                    c.project_dir,
+                    args[0],
+                    args[1],
+                    custom_name=kw.get("name"),
+                )
+                c._save()
+                new_node = imp["node"]
+                res = {
+                    "node": c._serialize_node(new_node),
+                    "imported_from": imp["imported_from"],
+                    "copied_files": imp["copied_files"],
+                }
+            self._call_hook("on_node_selected", str(new_node.id))
+            src_p = imp["imported_from"]["project"]
+            canon = format_command("project.import", args[0], args[1], name=kw.get("name"))
+            return f"Pulled {new_node.kind} `{new_node.name or new_node.id}` ← {src_p}", res, True, canon
+
         if v == "node.thaw":
             if len(args) < 1:
                 raise ValueError("Usage: node.thaw <id> [bind_tag=<tag>]")
