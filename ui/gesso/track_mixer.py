@@ -154,7 +154,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
             + [float(au.get("start_beat", 0.0)) for au in sel_autos]
         )
         max_e = max(
-            [float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl) for cl in sel_clips]
+            [float(cl.get("start_beat", 0.0)) + self._clip_core_beats(cl) for cl in sel_clips]
             + [float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)) for au in sel_autos]
         )
         clip_entries = [

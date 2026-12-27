@@ -155,11 +155,16 @@ class GessoAutomationToolsMixin:
             else:
                 self._set_tr_left_beat(max(0.0, sb - vis_b * 0.10), track)
 
+    def _clip_core_beats(self, clip: Mapping[str, Any]) -> float:
+        """Return musical core span in beats (excluding reverb/release tail) so `Dup`/`Ctrl+D`/Paste lands on top of tails (`BUG-106`)."""
+        _lead_b, core_b, _tail_b = self._clip_timing_beats(clip)
+        return max(0.25, core_b)
+
     def _payload_span_beats(self, payload: Mapping[str, Any]) -> float:
         max_e = 0.0
         for cl in payload.get("clips") or ():
             try:
-                dur = self._clip_duration_beats(cl)
+                dur = self._clip_core_beats(cl)
             except Exception:
                 dur = 4.0
             max_e = max(max_e, float(cl.get("rel_beat", 0.0)) + dur)
@@ -239,7 +244,7 @@ class GessoAutomationToolsMixin:
             default=0.0,
         )
         sel_end = max(
-            [float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl) for cl in sel_clips]
+            [float(cl.get("start_beat", 0.0)) + self._clip_core_beats(cl) for cl in sel_clips]
             + [float(au.get("start_beat", 0.0)) + float(au.get("duration_beats", 4.0)) for au in sel_autos],
             default=0.0,
         )
@@ -956,7 +961,7 @@ class GessoAutomationToolsMixin:
         next_beat = 0.0
         for cl in track.payload.get("clips") or ():
             if cl.get("lane_id") == lane_id:
-                end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
+                end_b = float(cl.get("start_beat", 0.0)) + self._clip_core_beats(cl)
                 next_beat = max(next_beat, math.ceil(end_b))
         if self.tr_left_beat > 1e-4 and not self._tr_is_beat_visible(next_beat, track):
             return self._tr_screen_fallback_beat(track)

@@ -846,7 +846,7 @@ class GessoTrackComposeMixin(GessoTrackChordsMixin, GessoTrackRecipesMixin):
         next_beat = 0.0
         for cl in focal.payload.get("clips") or ():
             if cl.get("lane_id") == lane_id:
-                end_b = float(cl.get("start_beat", 0.0)) + self._clip_duration_beats(cl)
+                end_b = float(cl.get("start_beat", 0.0)) + self._clip_core_beats(cl)
                 next_beat = max(next_beat, math.ceil(end_b))
         existing = self.controller.runner.find_existing_phrase_voice_take(self.controller.graph, phrase.id, vo.id)
         v_lbl = _display_name(vo)[:16]

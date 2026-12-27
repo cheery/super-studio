@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-106: Track `Dup` / `Ctrl+D` and Sequential Paste/Insert Place Clips After Reverb Tails (`core + tail`) Instead of Overlapping the Tail on the Musical Bar Boundary
+- **Status:** fixed (2026-12-27)
+- **Symptom:** Pressing `Dup` or `Ctrl+D` (or pasting/inserting sequentially) on a rendered Track clip that has a reverb/release tail (`tail_sec > 0`, e.g., a 4-bar `16.0 b` EPiano take with a `3.0 b` tail) placed the duplicate at `19.0 b` (after the tail, off the bar grid) instead of at `16.0 b` directly overlapping the tail on the musical downbeat.
+- **Root cause:** `_track_collect_selected_payload()` (`ui/gesso/track_mixer.py`), `_payload_span_beats()`, `_resolve_track_paste_beat()`, `_resolve_track_insert_beat()` (`ui/gesso/auto_tools.py`), and `_build_phrase_track_context_items()` (`ui/gesso/track_compose.py`) computed clip end beats via `_clip_duration_beats()` (`core_b + tail_b`), pushing sequential duplicates/pastes past every reverb/release tail instead of chaining at the musical core boundary. Added `_clip_core_beats()` (`max(0.25, core_b)`) in `ui/gesso/auto_tools.py` and switched all five sequential placement/duplicate/paste call sites to `_clip_core_beats()`, while preserving `_clip_duration_beats()` (`core_b + tail_b`) for `_tr_total_beats()` and viewport framing so final song tails never truncate.
+- **Verification:** Added `test_bug106_track_duplicate_lands_on_musical_core_end_over_tail` in `tests/test_wrk096_track_chord_lane_and_roll_mask.py` verifying sequential `Dup`/`Ctrl+D` on a 4-bar (`16.0 b`) clip with a `1.5 s` (`3.0 b`) tail lands at exact bar boundaries `[0.0, 16.0, 32.0]` (overlapping the tails cleanly); ran `pytest -q tests/test_wrk096_track_chord_lane_and_roll_mask.py tests/test_wrk091_track_make_section.py` (`7 passed`) and `pytest -q tests -k "duplicate or paste or tail or bug089"` (`21 passed`) plus `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
+
 ### BUG-105: Deleting a `mix_channel` via `node.delete` / DAG Delete Key Leaves Dangling `mix_board.channel_ids` That Crash Offline Bounce (`MissingNodeError`)
 - **Status:** fixed (2026-12-27)
 - **Symptom:** Deleting a `mix_channel` node via DAG Outliner / Graph Canvas `Delete` (`node.delete` → `StudioApp.delete_node`) left its ID behind inside `mix_board.payload["channel_ids"]` (and `muted_channel_ids`), causing `runner_mix._synthesize_mix_node()` (`render_track_against_mixer` / `bounce_mix_board` / export) to crash with `MissingNodeError: Node '<ch_id>' does not exist`.

@@ -342,3 +342,53 @@ def test_wrk096_phrase_editor_context_mask_and_narrow_add_chords(tmp_path: Path)
     with gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
         ui.apply(app.notebook.build_update_messages())
         Path("/tmp/wrk096_phrase_context_mask.png").write_bytes(ui.render_png())
+
+
+def test_bug106_track_duplicate_lands_on_musical_core_end_over_tail(tmp_path: Path) -> None:
+    """BUG-106: Dup / Ctrl+D on a clip with a reverb tail places the duplicate at core end (overlapping tail), not after tail."""
+    app = GessoStudioApp(tmp_path / "dup_tail_proj", clean_starter=False, enable_audio=False, auto_sync_external=False)
+    g = app.controller.graph
+    tr = g.nodes(kind="track")[0]
+    app.run_command(f"view.focus {tr.id} open_editor=true")
+
+    # Create a realization with 4 bars (16 beats = 8.0s @ 120 BPM) core + 1.5s (3.0 beats) reverb tail = 9.5s total
+    rn = g.create_node(
+        "realization",
+        {
+            "engine_id": "guide_synth",
+            "audio_sha256": "0" * 64,
+            "sample_rate": 44100,
+            "duration_sec": "9.5",
+            "core_duration_sec": "8.0",
+            "lead_in_sec": "0",
+            "tail_sec": "1.5",
+        },
+        name="EPiano With Tail",
+    )
+    lid = tr.payload["lanes"][0]["lane_id"]
+    r_add = app.run_command(f"track.add_clip {tr.id} {rn.id} lane={lid} beat=0")
+    assert r_add.ok
+    cid = str(r_add.data["clip_id"])
+
+    # Select clip and press Dup / Ctrl+D -> MUST land at beat 16.0 (overlapping the 3-beat tail), NOT 19.0!
+    app._tr_rect = (0.0, 0.0, 1200.0, 500.0)
+    app.tr_left_beat = 0.0
+    app.tr_px_per_beat = 24.0
+    app._tr_selected_clip_ids = {cid}
+    app._tr_selected_auto_ids.clear()
+    app._mark_track_selection_changed()
+
+    class _DummyCtx:
+        def toast(self, _msg: str) -> None:
+            pass
+
+    app._track_duplicate_selected(_DummyCtx(), from_keyboard=True)
+    clips = [cl for cl in g.get(tr.id).payload["clips"] if str(cl.get("source_node_id")) == rn.id]
+    assert len(clips) == 2
+    starts = sorted(float(cl["start_beat"]) for cl in clips)
+    assert starts == [0.0, 16.0]
+
+    # Duplicate a second time -> lands at beat 32.0 (exact bar-locked chain!)
+    app._track_duplicate_selected(_DummyCtx(), from_keyboard=True)
+    clips2 = [cl for cl in g.get(tr.id).payload["clips"] if str(cl.get("source_node_id")) == rn.id]
+    assert sorted(float(cl["start_beat"]) for cl in clips2) == [0.0, 16.0, 32.0]
