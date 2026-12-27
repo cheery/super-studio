@@ -458,6 +458,13 @@ class GessoInputHandlersMixin:
                     self._step_hscroll_from_local_x(float(loc[0]), self._active_phrase())
                 return
 
+            if rid == "step_vscroll":
+                loc = ev.get("local")
+                if btn == "left" and isinstance(loc, list) and len(loc) >= 2:
+                    self._step_vscroll_drag = True
+                    self._step_vscroll_from_local_y(float(loc[1]))
+                return
+
             if rid == "step_grid":
                 self._context_menu = None
                 loc = ev.get("local")
@@ -476,7 +483,7 @@ class GessoInputHandlersMixin:
                 n_steps = steps_per_bar(ts)
                 sub_steps = max(1, int(round(beat_subdivision(ts) / 0.25)))
                 step_idx = int(lx // col_w)
-                row_idx = int(ly // row_h)
+                row_idx = int(getattr(self, "_step_scroll_row", 0)) + int(ly // row_h)
                 if not (0 <= step_idx < n_steps and 0 <= row_idx < len(lanes)):
                     return
                 pitch = int(lanes[row_idx][0])
@@ -1154,6 +1161,14 @@ class GessoInputHandlersMixin:
                     self._lab_cut_hover_block_id = None
                     self._render_studio(ctx)
                 return
+            if getattr(self, "_step_vscroll_drag", False) and ev.get("dragging"):
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 2:
+                    if not self._step_vscroll_from_local_y(float(loc[1])) and hasattr(ctx, "suppress_full_render"):
+                        ctx.suppress_full_render()
+                elif hasattr(ctx, "suppress_full_render"):
+                    ctx.suppress_full_render()
+                return
             if getattr(self, "_step_hscroll_drag", False) and ev.get("dragging"):
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 1:
@@ -1355,6 +1370,7 @@ class GessoInputHandlersMixin:
                 or getattr(self, "_curve_drag", None)
                 or getattr(self, "_curve_hscroll_drag", False)
                 or getattr(self, "_step_hscroll_drag", False)
+                or getattr(self, "_step_vscroll_drag", False)
                 or getattr(self, "_lab_drag", None)
                 or getattr(self, "_lab_vscroll_drag", False)
                 or getattr(self, "_lab_hscroll_drag", False)
@@ -1391,6 +1407,7 @@ class GessoInputHandlersMixin:
             self._curve_drag = None
             self._curve_hscroll_drag = False
             self._step_hscroll_drag = False
+            self._step_vscroll_drag = False
             self._lab_drag = None
             self._lab_vscroll_drag = False
             self._lab_hscroll_drag = False
@@ -1536,10 +1553,9 @@ class GessoInputHandlersMixin:
                 else:
                     self._set_sc_left_beat(self.sc_left_beat - dy * 1.5)
                 return
-            if rid in ("step_grid", "step_hscroll") or rid.startswith(("step_row:", "step_len:", "step_clear:")):
+            if rid in ("step_grid", "step_hscroll", "step_vscroll") or rid.startswith(("step_row:", "step_len:", "step_clear:")):
                 mods = ev.get("modifiers") or {}
                 phrase = self._active_phrase()
-                voice = self._active_voice()
                 w_delta = dx if abs(dx) > 1e-6 else dy
                 self._step_wheel_accum += w_delta
                 steps = 0
@@ -1550,9 +1566,14 @@ class GessoInputHandlersMixin:
                     steps += 1
                     self._step_wheel_accum += 0.55
                 if steps != 0:
-                    eff_mode = self._resolve_step_lane_mode(phrase, voice)
-                    if mods.get("shift") and eff_mode == "scale":
-                        self.step_scale_octave = max(2, min(6, self.step_scale_octave - steps))
+                    max_row_sc = int(getattr(self, "_step_max_scroll_row", 0))
+                    want_vscroll = (
+                        rid == "step_vscroll"
+                        or (rid != "step_hscroll" and max_row_sc > 0 and not mods.get("shift") and abs(dx) <= 1e-6)
+                    )
+                    if want_vscroll:
+                        if not self._step_scroll_rows_by(steps) and hasattr(ctx, "suppress_full_render"):
+                            ctx.suppress_full_render()
                     else:
                         max_bars = max(1, int(math.ceil(float(phrase.payload.get("length_bars", 4.0))))) if phrase else 4
                         self.step_bar_idx = max(0, min(max_bars - 1, self.step_bar_idx + steps))

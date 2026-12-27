@@ -644,11 +644,11 @@ class GessoEditorHandlersMixin:
 
         @nb.on_click("btn_step_oct_down")
         def _on_step_oct_down(_ctx: Any) -> None:
-            self.step_scale_octave = max(2, self.step_scale_octave - 1)
+            self._step_shift_scale_octave(-1)
 
         @nb.on_click("btn_step_oct_up")
         def _on_step_oct_up(_ctx: Any) -> None:
-            self.step_scale_octave = min(6, self.step_scale_octave + 1)
+            self._step_shift_scale_octave(1)
 
         @nb.on_click("btn_close_compose")
         def _on_close_compose(_ctx: Any) -> None:

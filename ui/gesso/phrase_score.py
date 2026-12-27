@@ -85,7 +85,7 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                 elif eng_id == "sampler":
                     scfg = (voice.payload.get("default_params") or {}).get("sampler")
                     if isinstance(scfg, Mapping) and str(scfg.get("play_mode", "slices")).strip().lower() == "slices":
-                        raw_sl = list(scfg.get("slices") or ())[:16]
+                        raw_sl = list(scfg.get("slices") or ())[:64]
                         if raw_sl:
                             base_p = int(scfg.get("base_pitch", 36))
                             lanes_s = [
@@ -115,11 +115,20 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         except Exception:
             root_pc, mode_name = 0, "major"
         ivs = SCALE_INTERVALS.get(mode_name, SCALE_INTERVALS["major"])
-        base_midi = 12 * (self.step_scale_octave + 1) + root_pc
-        pitches = [min(108, max(24, base_midi + iv)) for iv in ivs] + [min(108, max(24, base_midi + 12))]
         palette = [0x38BDF8, 0x0EA5E9, 0x818CF8, 0xA855F7, 0x22C55E, 0x14B8A6, 0xF59E0B, 0x38BDF8]
-        lanes = [(p, f"{midi_name(p)}", palette[i % len(palette)]) for i, p in enumerate(pitches)]
-        lanes.reverse()  # Highest pitch on top, matching Piano Roll
+        lanes: list[tuple[int, str, int]] = []
+        seen_p: set[int] = set()
+        for oct_n in range(2, 7):
+            bm = 12 * (oct_n + 1) + root_pc
+            for i, iv in enumerate(ivs):
+                p = min(108, max(24, bm + iv))
+                if p not in seen_p:
+                    seen_p.add(p)
+                    lanes.append((p, f"{midi_name(p)}", palette[i % len(palette)]))
+        top_p = min(108, max(24, 12 * 8 + root_pc))
+        if top_p not in seen_p:
+            lanes.append((top_p, f"{midi_name(top_p)}", palette[0]))
+        lanes.reverse()  # Highest pitch on top, matching Piano Roll (`BUG-094`)
         return lanes
 
     def _render_score_editor(self, ctx: Any, vw: float, vh: float, score: Node) -> None:

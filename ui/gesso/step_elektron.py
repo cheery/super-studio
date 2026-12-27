@@ -172,11 +172,37 @@ class GessoStepElektronMixin:
         lock_bar_h = 34.0
         gx = px + rail_w
         gy = py + PR_HEADER_H + col_hdr_h
-        gw = max(160.0, pw - rail_w - 8.0)
         gh = max(120.0, ph - PR_HEADER_H - col_hdr_h - hscroll_h - lock_bar_h - 8.0)
         n_rows = max(1, len(lanes))
+        min_row_h = 36.0 if eff_mode == "scale" else 30.0
+        vis_rows = min(n_rows, max(1, int(gh // min_row_h)))
+        max_scroll = max(0, n_rows - vis_rows)
+        need_vscroll = max_scroll > 0
+        vscroll_w = 12.0 if need_vscroll else 0.0
+        gw = max(160.0, pw - rail_w - (vscroll_w + 4.0 if need_vscroll else 0.0) - 8.0)
+
+        # Initialize / clamp vertical row scroll cleanly per mode (`BUG-094`)
+        prev_mode = getattr(self, "_step_vscroll_mode", None)
+        if prev_mode != eff_mode or not hasattr(self, "_step_scroll_row"):
+            self._step_vscroll_mode = eff_mode
+            if eff_mode == "scale" and max_scroll > 0:
+                try:
+                    r_pc, _ = parse_key_signature(self._get_key())
+                except Exception:
+                    r_pc = 0
+                target_top = 12 * (int(self.step_scale_octave) + 2) + r_pc
+                init_row = min(range(n_rows), key=lambda i: abs(lanes[i][0] - target_top))
+                self._step_scroll_row = max(0, min(max_scroll, init_row))
+            else:
+                self._step_scroll_row = 0
+        scroll_row = max(0, min(max_scroll, int(getattr(self, "_step_scroll_row", 0))))
+        self._step_scroll_row = scroll_row
+        self._step_vis_rows = vis_rows
+        self._step_total_rows = n_rows
+        self._step_max_scroll_row = max_scroll
+
         col_w = gw / float(n_steps)
-        row_h = gh / n_rows
+        row_h = gh / float(max(1, vis_rows))
         self._step_grid_rect = (gx, gy, gw, gh)
         self._step_col_w = col_w
         self._step_row_h = row_h
@@ -225,9 +251,10 @@ class GessoStepElektronMixin:
                 color=C.from_hex(0xE2E8F0 if is_beat else 0x475569),
             )
 
-        # Rows & Elektron Step Pads
-        for r_idx, (pitch, label, accent_hex) in enumerate(lanes):
-            ry = gy + r_idx * row_h
+        # Rows & Elektron Step Pads (windowed by `_step_scroll_row`, `BUG-094`)
+        for vis_i, (pitch, label, accent_hex) in enumerate(lanes[scroll_row : scroll_row + vis_rows]):
+            r_idx = scroll_row + vis_i
+            ry = gy + vis_i * row_h
             sc.rounded_rect(
                 px + 4.0, ry + 2.0, rail_w - 8.0, max(12.0, row_h - 4.0), corner_radius=4.0,
                 fill=C.from_hex(0x111B2E), border_width=1.0, border_color=C.from_hex(0x1E293B),
@@ -314,6 +341,19 @@ class GessoStepElektronMixin:
                         )
 
         sc.hit_region("step_grid", gx, gy, gw, gh, capture_drag=False, capture_wheel=True, cursor="pointer")
+
+        # Right-edge vertical scrollbar (`step_vscroll`, `BUG-094`) when lanes exceed viewport
+        if need_vscroll:
+            vs_x = gx + gw + 4.0
+            self._step_vscroll_rect = (vs_x, gy, vscroll_w, gh)
+            sc.rounded_rect(vs_x, gy, vscroll_w, gh, corner_radius=5.0, fill=C.from_hex(0x0D1526), border_width=1.0, border_color=C.from_hex(0x1E293B))
+            th_h = max(26.0, (gh - 4.0) * (float(vis_rows) / float(max(1, n_rows))))
+            travel = max(0.0, (gh - 4.0) - th_h)
+            th_y = gy + 2.0 + (float(scroll_row) / float(max(1, max_scroll))) * travel
+            sc.rounded_rect(vs_x + 1.5, th_y, max(6.0, vscroll_w - 3.0), th_h, corner_radius=4.0, fill=C.from_hex(0x38BDF8))
+            sc.hit_region("step_vscroll", vs_x - 2.0, gy, vscroll_w + 4.0, gh, capture_drag=True, capture_wheel=True, cursor="pointer")
+        else:
+            self._step_vscroll_rect = None
 
         # Whole-bar horizontal scrollbar strip (`step_hscroll`) — click, drag, or wheel-scroll locked to whole bars!
         hs_y = gy + gh + 3.0
@@ -407,3 +447,39 @@ class GessoStepElektronMixin:
             self.step_bar_idx = new_idx
             return True
         return False
+
+    def _step_vscroll_from_local_y(self, ly: float) -> bool:
+        """Map local Y click/drag on `step_vscroll` to `_step_scroll_row` (`BUG-094`)."""
+        vs = getattr(self, "_step_vscroll_rect", None)
+        max_sc = int(getattr(self, "_step_max_scroll_row", 0))
+        if not vs or max_sc <= 0:
+            return False
+        gh = max(1.0, float(vs[3]))
+        vis_r = max(1, int(getattr(self, "_step_vis_rows", 8)))
+        tot_r = max(vis_r, int(getattr(self, "_step_total_rows", vis_r)))
+        th_h = max(26.0, (gh - 4.0) * (float(vis_r) / float(tot_r)))
+        travel = max(1.0, (gh - 4.0) - th_h)
+        frac = max(0.0, min(1.0, (ly - 2.0 - th_h * 0.5) / travel))
+        new_row = max(0, min(max_sc, int(round(frac * max_sc))))
+        if new_row != int(getattr(self, "_step_scroll_row", 0)):
+            self._step_scroll_row = new_row
+            return True
+        return False
+
+    def _step_scroll_rows_by(self, delta_rows: int) -> bool:
+        """Scroll Step Sequencer vertically by `delta_rows` (`+` down, `-` up, `BUG-094`)."""
+        max_sc = int(getattr(self, "_step_max_scroll_row", 0))
+        if max_sc <= 0 or delta_rows == 0:
+            return False
+        cur = int(getattr(self, "_step_scroll_row", 0))
+        nxt = max(0, min(max_sc, cur + int(delta_rows)))
+        if nxt != cur:
+            self._step_scroll_row = nxt
+            return True
+        return False
+
+    def _step_shift_scale_octave(self, delta_oct: int) -> None:
+        """Shift Scale-mode octave (`-8`/`+8`) and smoothly jump `_step_scroll_row` by 1 octave (`BUG-094`)."""
+        self.step_scale_octave = max(2, min(6, int(self.step_scale_octave) + int(delta_oct)))
+        # Moving up 1 octave = scrolling UP (decreasing row index by 7 scale degrees)
+        self._step_scroll_rows_by(-7 * int(delta_oct))

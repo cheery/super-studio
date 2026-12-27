@@ -159,11 +159,22 @@ def test_bug028_fast_render_loop_and_step_wheel_bar_paging(tmp_path: Path) -> No
         ms_per_frame = (time.perf_counter() - t0) * 1000.0 / 20.0
         assert ms_per_frame < 12.0, f"Frame build too slow ({ms_per_frame:.2f} ms/frame)"
 
-        # Verify wheel scrolling over `step_grid` pages bars cleanly (`B1 -> B2 -> B1`)
+        # Verify wheel scrolling over `step_hscroll` (and `step_grid` in compact Kit mode) pages bars cleanly (`B1 -> B2 -> B1`)
         with gesso.HeadlessSession(app.notebook, 1280, 780, software=True) as ui:
             ui.apply(app.notebook.build_update_messages())
-            gx, gy, gw, gh = app._step_grid_rect
+            hx, hy, hw, hh = app._step_hscroll_rect
             assert app.step_bar_idx == 0
+            ui.wheel(hx + hw * 0.5, hy + hh * 0.5, dy=-1.0)
+            ui.apply(app.notebook.build_update_messages())
+            assert app.step_bar_idx == 1
+            ui.wheel(hx + hw * 0.5, hy + hh * 0.5, dy=1.0)
+            ui.apply(app.notebook.build_update_messages())
+            assert app.step_bar_idx == 0
+
+            # In compact 8-row Kit mode (no vertical overflow), wheel on `step_grid` also pages bars cleanly
+            app.step_lane_mode = "kit"
+            ui.apply(app.notebook.build_update_messages())
+            gx, gy, gw, gh = app._step_grid_rect
             ui.wheel(gx + gw * 0.5, gy + gh * 0.5, dy=-1.0)
             ui.apply(app.notebook.build_update_messages())
             assert app.step_bar_idx == 1
@@ -322,3 +333,87 @@ def test_bug084_step_sequencer_suppresses_idle_renders_caches_cartridges_and_gua
         app._step_manual_nav_at = time.monotonic() - 5.0
         assert app._follow_playhead_scroll({"position_sec": 0.0}) is True
         assert app.step_bar_idx == 0
+
+
+def test_bug094_step_sequencer_vertical_scroll_scale_and_kit(tmp_path: Path) -> None:
+    """BUG-094: Step Sequencer supports smooth vertical wheel + `step_vscroll` scrollbar in both Scale (5-octave) and large Kit/Sampler modes."""
+    gesso = _import_gesso()
+    with GessoStudioApp(tmp_path / "proj_bug094", enable_audio=False) as app:
+        rp = app.run_command('phrase.create name="Scroll Mel" bars=2')
+        assert rp.ok
+        pid = str(rp.data["node"]["id"])
+        assert app.run_command(f"focus {pid} open_editor=true").ok
+        app.phrase_view_mode = "steps"
+        app.step_lane_mode = "scale"
+
+        with gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+            ui.apply(app.notebook.build_update_messages())
+            lanes_sc = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
+            assert len(lanes_sc) >= 35  # 5 octaves of diatonic scale degrees
+            assert app._step_vscroll_rect is not None
+            assert app._step_max_scroll_row > 0
+            start_row = int(app._step_scroll_row)
+
+            # Vertical wheel down (`dy=-1.0`) scrolls rows down (higher index = lower pitches), NOT bar index!
+            gx, gy, gw, gh = app._step_grid_rect
+            ui.wheel(gx + gw * 0.5, gy + gh * 0.5, dy=-1.0)
+            ui.apply(app.notebook.build_update_messages())
+            assert app._step_scroll_row > start_row
+            assert app.step_bar_idx == 0
+
+            # Click top visible row after scrolling -> toggles the EXACT scrolled pitch!
+            scrolled_top_pitch = lanes_sc[app._step_scroll_row][0]
+            ui.click(gx + 0.5 * app._step_col_w, gy + 0.5 * app._step_row_h)
+            ui.apply(app.notebook.build_update_messages())
+            pitches = [int(n["pitch"]) for n in app.controller.graph.get(pid).payload["notes"]]
+            assert scrolled_top_pitch in pitches
+
+            # Horizontal scrollbar (`step_hscroll`) wheel still pages bars cleanly (`B1 -> B2`)
+            hx, hy, hw, hh = app._step_hscroll_rect
+            ui.wheel(hx + hw * 0.5, hy + hh * 0.5, dy=-1.0)
+            ui.apply(app.notebook.build_update_messages())
+            assert app.step_bar_idx == 1
+            app.step_bar_idx = 0
+            ui.apply(app.notebook.build_update_messages())
+            Path("/tmp/bug094_step_scale_vscroll.png").write_bytes(ui.render_png())
+
+            # Large 20-slice Sampler kit: all 20 slices available & scrollable via `step_vscroll`
+            v_big = app.controller.graph.create_node(
+                "voice",
+                {
+                    "name": "Big Slicer",
+                    "role": "instrument",
+                    "engine_id": "sampler",
+                    "model_ref": "sampler_v1",
+                    "default_params": {
+                        "sampler": {
+                            "play_mode": "slices",
+                            "base_pitch": 36,
+                            "slices": [
+                                {"slice_id": f"s{i}", "start_sec": i * 0.1, "end_sec": (i + 1) * 0.1, "label": f"Slice {i + 1}"}
+                                for i in range(20)
+                            ],
+                        }
+                    },
+                },
+                name="Big Slicer",
+            )
+            app.selection_by_kind["voice"] = v_big.id
+            app.step_lane_mode = "kit"
+            ui.apply(app.notebook.build_update_messages())
+            lanes_k = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
+            assert len(lanes_k) == 20
+            assert app._step_vscroll_rect is not None
+            assert app._step_max_scroll_row > 0
+
+            # Click bottom of `step_vscroll` track -> jumps straight to bottom slices (`Slice 1` = pitch 36)
+            vx, vy, vw, vh = app._step_vscroll_rect
+            ui.click(vx + vw * 0.5, vy + vh - 6.0)
+            ui.apply(app.notebook.build_update_messages())
+            assert app._step_scroll_row == app._step_max_scroll_row
+            gx2, gy2, _gw2, _gh2 = app._step_grid_rect
+            ui.click(gx2 + 2.5 * app._step_col_w, gy2 + (app._step_vis_rows - 0.5) * app._step_row_h)
+            ui.apply(app.notebook.build_update_messages())
+            pitches_k = [int(n["pitch"]) for n in app.controller.graph.get(pid).payload["notes"]]
+            assert 36 in pitches_k
+            Path("/tmp/bug094_step_kit_vscroll.png").write_bytes(ui.render_png())
