@@ -15,8 +15,10 @@ from core.track_context import (
     find_phrase_contexts_in_track,
     project_track_staves,
 )
+from core.track_harmony import chord_lane_ids, find_chord_lane
 from .score_roll import SCORE_ROLL_MAX_PITCH, SCORE_ROLL_MIN_PITCH, SCORE_ROLL_VISIBLE_ROWS, SCORE_STAFF_PALETTE
 from .shared import *  # noqa: F401,F403
+from .track_chords import GessoTrackChordsMixin, TR_ROLL_CHORD_STRIP_H
 from .track_recipes import GessoTrackRecipesMixin
 
 TR_ROLL_RAIL_W = 184.0
@@ -28,8 +30,9 @@ def _rgb(h: int) -> tuple[int, int, int]:
     return ((h >> 16) & 0xFF, (h >> 8) & 0xFF, h & 0xFF)
 
 
-class GessoTrackComposeMixin(GessoTrackRecipesMixin):
+class GessoTrackComposeMixin(GessoTrackChordsMixin, GessoTrackRecipesMixin):
     def _init_track_compose_state(self) -> None:
+        self._init_track_chords_state()
         self._init_track_recipes_state()
         self.track_view_mode: str = "timeline"  # "timeline" | "roll" | "sheet"
         self._tr_roll_staff_idx: int = 0
@@ -209,8 +212,11 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
         if track is None or track.kind != "track":
             return 0
         g = self.controller.graph
+        c_lids = chord_lane_ids(track)
         cnt = 0
         for cl in track.payload.get("clips") or ():
+            if str(cl.get("lane_id") or "") in c_lids:
+                continue
             sid = str(cl.get("source_node_id") or cl.get("realization_id") or "")
             if sid in g and g.get(sid).kind == "phrase":
                 cnt += 1
@@ -408,17 +414,42 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
         self._tr_roll_ghost_boxes = []
 
         rail_w = TR_ROLL_RAIL_W
+        strip_y = ty + TR_ROLL_HEADER_H
         grid_x = tx + rail_w + TR_ROLL_KEY_W
-        grid_y = ty + TR_ROLL_HEADER_H
+        grid_y = strip_y + TR_ROLL_CHORD_STRIP_H
         grid_w = max(80.0, tw - rail_w - TR_ROLL_KEY_W - 14.0)
-        grid_h = max(80.0, th - TR_ROLL_HEADER_H - TR_HSCROLL_H - 22.0)
+        grid_h = max(80.0, th - TR_ROLL_HEADER_H - TR_ROLL_CHORD_STRIP_H - TR_HSCROLL_H - 22.0)
         self._tr_roll_grid_rect = (grid_x, grid_y, grid_w, grid_h)
         row_h = max(10.0, grid_h / float(SCORE_ROLL_VISIBLE_ROWS))
         self._tr_roll_row_h = row_h
 
-        # Left Lane Rail background
-        sc.rounded_rect(tx + 2.0, ty + 2.0, rail_w - 4.0, th - 4.0, corner_radius=6.0, fill=C.from_hex(0x0B1325), border_width=1.0, border_color=C.from_hex(0x1E293B))
-        nb.button("btn_tr_add_draft", "+ Draft Lane", accent=C.from_hex(0x0D9488), rect=(tx + 8.0, ty + 6.0, rail_w - 16.0, 24.0))
+        # Bar Ruler along top of grid (using `tr_left_beat` & `tr_px_per_beat`!)
+        ts = str(track.payload.get("time_sig") or "4/4")
+        bpb = max(0.25, beats_per_bar(ts))
+        tot_b = self._tr_total_beats(track)
+        sc.rounded_rect(tx + 2.0, ty + 2.0, tw - 4.0, TR_ROLL_HEADER_H - 2.0, fill=C.from_hex(0x0D1526))
+        sc.text(tx + 10.0, ty + 8.0, "TRACK ROLL · HARMONY", font_size=8.6, mono=True, bold=True, color=C.from_hex(0x38BDF8))
+        sc.push_clip(grid_x, ty, grid_w, TR_ROLL_HEADER_H)
+        n_bars = max(1, int(math.ceil(tot_b / bpb)))
+        for bi in range(n_bars + 1):
+            bx = grid_x + (bi * bpb - self.tr_left_beat) * self.tr_px_per_beat
+            if bx < grid_x - 40.0 or bx > grid_x + grid_w + 10.0:
+                continue
+            sc.rounded_rect(bx, ty + 4.0, 1.0, TR_ROLL_HEADER_H - 4.0, fill=C.from_hex(0x334155))
+            if bi < n_bars:
+                sc.text(bx + 4.0, ty + 7.0, f"B{bi + 1}", font_size=9.2, mono=True, color=C.from_hex(0x94A3B8))
+        sc.pop_clip()
+
+        # Song-Wide Harmony Strip + Mask/Lock/Audition controls (`SPEC-088`)
+        harmony_spans = self._render_track_roll_harmony_strip(
+            ctx, track, tx=tx, strip_y=strip_y, rail_w=rail_w, key_w=TR_ROLL_KEY_W, grid_x=grid_x, grid_w=grid_w
+        )
+
+        # Left Lane Rail background (strictly below the top Harmony Strip!)
+        rail_top = grid_y
+        rail_h = max(40.0, th - (rail_top - ty) - 4.0)
+        sc.rounded_rect(tx + 2.0, rail_top, rail_w - 4.0, rail_h, corner_radius=6.0, fill=C.from_hex(0x0B1325), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        nb.button("btn_tr_add_draft", "+ Draft Lane", accent=C.from_hex(0x0D9488), rect=(tx + 8.0, rail_top + 6.0, rail_w - 16.0, 24.0))
 
         if not staves:
             sc.text(
@@ -432,7 +463,7 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
         active_st = staves[self._tr_roll_staff_idx]
 
         # Render Left Lane Rail Cards
-        cy = ty + 36.0
+        cy = rail_top + 36.0
         for idx, st in enumerate(staves):
             if cy + 44.0 > ty + th - 6.0:
                 break
@@ -461,24 +492,6 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
             sc.hit_region(f"tr_roll_staff:{idx}", tx + 6.0, cy, rail_w - 40.0, 42.0, capture_drag=False, cursor="pointer")
             cy += 46.0
 
-        # Bar Ruler along top of grid (using `tr_left_beat` & `tr_px_per_beat`!)
-        ts = str(track.payload.get("time_sig") or "4/4")
-        bpb = max(0.25, beats_per_bar(ts))
-        tot_b = self._tr_total_beats(track)
-        sc.rounded_rect(tx + rail_w, ty + 2.0, tw - rail_w - 2.0, TR_ROLL_HEADER_H - 2.0, fill=C.from_hex(0x0D1526))
-        sc.text(tx + rail_w + 5.0, ty + 8.0, "ROLL", font_size=8.5, mono=True, bold=True, color=C.from_hex(0x38BDF8))
-
-        sc.push_clip(grid_x, ty, grid_w, TR_ROLL_HEADER_H)
-        n_bars = max(1, int(math.ceil(tot_b / bpb)))
-        for bi in range(n_bars + 1):
-            bx = grid_x + (bi * bpb - self.tr_left_beat) * self.tr_px_per_beat
-            if bx < grid_x - 40.0 or bx > grid_x + grid_w + 10.0:
-                continue
-            sc.rounded_rect(bx, ty + 4.0, 1.0, TR_ROLL_HEADER_H - 4.0, fill=C.from_hex(0x334155))
-            if bi < n_bars:
-                sc.text(bx + 4.0, ty + 7.0, f"B{bi + 1}", font_size=9.2, mono=True, color=C.from_hex(0x94A3B8))
-        sc.pop_clip()
-
         # Piano Key Rail + Grid Rows
         self._tr_roll_top_pitch = max(
             SCORE_ROLL_MIN_PITCH + SCORE_ROLL_VISIBLE_ROWS - 1,
@@ -490,6 +503,7 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
             root_pc, _mode_k = parse_key_signature(eff_key)
         except Exception:
             root_pc = 0
+        has_hmask = bool(harmony_spans)
         for row_i in range(SCORE_ROLL_VISIBLE_ROWS):
             p = self._tr_roll_top_pitch - row_i
             if p < SCORE_ROLL_MIN_PITCH or p > SCORE_ROLL_MAX_PITCH:
@@ -506,11 +520,18 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
                     midi_name(p), font_size=8.2, mono=True,
                     color=C.from_hex(0x38BDF8 if (p % 12 == 0) else (0x93C5FD if is_root else 0x64748B)),
                 )
-            row_col = 0x091121 if is_blk else (0x0F1C33 if is_root else (0x0C1629 if in_sc else 0x080D18))
+            if has_hmask:
+                row_col = 0x060A14 if is_blk else 0x080D1A
+            else:
+                row_col = 0x091121 if is_blk else (0x0F1C33 if is_root else (0x0C1629 if in_sc else 0x080D18))
             sc.rounded_rect(grid_x, ry, grid_w, max(1.0, row_h - 0.5), fill=C.from_hex(row_col))
 
-        # Beat & Bar Gridlines + Ghost Notes + Active Editable Notes
+        # Beat & Bar Gridlines + Full-Track 5-Color Tone-Role Shading + Ghost Notes + Active Editable Notes
         sc.push_clip(grid_x, grid_y, grid_w, grid_h)
+        if has_hmask:
+            self._draw_track_roll_tone_roles(
+                sc, C, spans=harmony_spans, grid_x=grid_x, grid_y=grid_y, grid_w=grid_w, row_h=row_h
+            )
         vis_b = grid_w / max(8.0, self.tr_px_per_beat)
         b_start = max(0, int(math.floor(self.tr_left_beat)))
         b_end = int(math.ceil(self.tr_left_beat + vis_b)) + 1
@@ -577,24 +598,36 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
                     continue
                 ny = grid_y + row * row_h + 1.0
                 nh = max(6.0, row_h - 2.0)
-                sc.rounded_rect(nx, ny, nw, nh, corner_radius=3.0, fill=C.from_hex(act_col), border_width=1.0, border_color=C.from_hex(0xF8FAFC))
+                t_role = self._track_roll_note_tone_role(harmony_spans, nb_abs, pitch) if has_hmask else None
+                bdr_hex = (
+                    0x22D3EE if t_role == "modal_color"
+                    else (0xFBBF24 if t_role == "tension" else (0xC084FC if t_role == "outside" else 0xF8FAFC))
+                )
+                sc.rounded_rect(nx, ny, nw, nh, corner_radius=3.0, fill=C.from_hex(act_col), border_width=1.3 if t_role in ("modal_color", "tension", "outside") else 1.0, border_color=C.from_hex(bdr_hex))
                 if nw >= 22.0 and nh >= 10.0:
-                    sc.text(nx + 4.0, ny + 1.5, midi_name(pitch), font_size=8.0, mono=True, bold=True, color=C.from_hex(0x0B1020))
+                    badge = "◆" if t_role == "modal_color" else ("▲" if t_role == "tension" else ("○" if t_role == "outside" else ""))
+                    lbl_n = f"{midi_name(pitch)}{badge}" if (badge and nw >= 30.0) else midi_name(pitch)
+                    sc.text(nx + 4.0, ny + 1.5, lbl_n, font_size=8.0, mono=True, bold=True, color=C.from_hex(0x0B1020))
         sc.pop_clip()
 
         sc.hit_region("track_roll_grid", grid_x, grid_y, grid_w, grid_h, capture_drag=False, capture_wheel=True, cursor="pointer")
 
-        # Footer Status Strip + Horizontal Scrollbar (shared with Track Timeline!)
+        # Footer Status Strip + Tone-Role Legend + Horizontal Scrollbar (shared with Track Timeline!)
         hs_y = ty + th - TR_HSCROLL_H
         sc.rounded_rect(grid_x, hs_y - 20.0, grid_w, 18.0, fill=C.from_hex(0x0B1324))
+        leg_reserve = 196.0 if has_hmask else 0.0
         sc.text(
             grid_x + 6.0, hs_y - 16.0,
             self._trunc(
                 f"Track Roll ({len(staves)} lanes · Editing: {active_st.label})  ·  Click: Add · R-Click: Delete · Alt+Click ghost: Switch · Wheel: Pitch",
-                grid_w - 12.0, 9.0, mono=True,
+                max(60.0, grid_w - 14.0 - leg_reserve), 9.0, mono=True,
             ),
             font_size=9.0, mono=True, color=C.from_hex(0x94A3B8),
         )
+        if has_hmask and grid_w >= 260.0:
+            lx = grid_x + grid_w - 190.0
+            for idx_l, (l_txt, l_col) in enumerate((("●Chd", 0x34D399), ("◆Col", 0x22D3EE), ("▲Ten", 0xFBBF24), ("○Out", 0xC084FC))):
+                sc.text(lx + idx_l * 46.0, hs_y - 16.0, l_txt, font_size=8.6, mono=True, bold=True, color=C.from_hex(l_col))
         sc.rounded_rect(grid_x, hs_y, grid_w, TR_HSCROLL_H, fill=C.from_hex(0x0A101E))
         max_l = max(0.0, tot_b - vis_b)
         frac_w = min(1.0, vis_b / max(1.0, tot_b))
@@ -653,6 +686,9 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
         if btn == "left":
             snapped = round(local_b / max(0.125, self.snap_beats)) * max(0.125, self.snap_beats)
             dur = max(self.snap_beats, 0.5)
+            ok_lock, dur = self._check_track_roll_harmony_lock(ctx, ev_hit.start_beat + snapped, pitch, dur)
+            if not ok_lock:
+                return
             self.run_command(
                 format_command("note.add", pn.id, beat=round(snapped, 4), dur=round(dur, 4), pitch=pitch, vel=100),
                 ctx=ctx,
@@ -832,6 +868,7 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
     # --- Widget Handlers ---
 
     def _wire_track_compose_handlers(self, nb: Any) -> None:
+        self._wire_track_chords_handlers(nb)
         self._wire_track_recipes_handlers(nb)
         @nb.on_change("tr_view_tabs")
         def _on_tr_view_tabs(ctx: Any) -> None:
@@ -916,6 +953,11 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
                 rect=(bx, 87.0, tabs_w, 28.0),
             )
             bx += tabs_w + 5.0
+        if track.is_editable and find_chord_lane(track) is None:
+            ch_w = 60.0 if compact else 72.0
+            if bx + ch_w <= limit_x:
+                nb.button("btn_tr_add_chords", "+ Chd" if compact else "+ Chords", accent=C.from_hex(0x0D9488), rect=(bx, 87.0, ch_w, 28.0))
+                bx += ch_w + 5.0
         n_drafts = self._track_draft_clip_count(track)
         if n_drafts > 0 and track.is_editable:
             fr_w = 80.0 if compact else 92.0
@@ -1006,6 +1048,7 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
     def _inject_live_draft_buffers(
         self,
         *,
+        track: Node | None = None,
         draft_plan: Mapping[str, Any] | None,
         ph_plan: Mapping[str, Any] | None,
         ch_bufs: dict[str, np.ndarray],
@@ -1063,4 +1106,15 @@ class GessoTrackComposeMixin(GessoTrackRecipesMixin):
                 ch_bufs[ev.channel] = buf
                 ch_clip_sigs.setdefault(ev.channel, []).append((*d_sig, ab_f, len(d_buf)))
 
+        max_end_frame, total_frames = self._inject_chord_audition_buffer(
+            track=track,
+            ch_bufs=ch_bufs,
+            ch_clip_sigs=ch_clip_sigs,
+            bpm=bpm,
+            sr=sr,
+            sec_per_beat=sec_per_beat,
+            tempo_map=tempo_map,
+            max_end_frame=max_end_frame,
+            total_frames=total_frames,
+        )
         return max_end_frame, total_frames

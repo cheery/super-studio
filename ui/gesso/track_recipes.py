@@ -22,6 +22,7 @@ from core.instrument_recipes import (
     slugify_channel_key,
 )
 
+from core.track_harmony import is_chord_lane
 from .shared import *  # noqa: F401,F403
 
 _INST_MODAL_ROW_H = 38.0
@@ -170,6 +171,12 @@ class GessoTrackRecipesMixin:
         nb = self.notebook
         sc = ctx.screen
         C = self.gesso.Color
+        if is_chord_lane(sel_lane_obj):
+            aud_on = bool(sel_lane_obj.get("audition", False)) and not bool(sel_lane_obj.get("mute", False))
+            sc.text(lx_b, bar_y + 9.0, "♫ Guide (silent bounce)", font_size=9.2, mono=True, color=C.from_hex(0x22D3EE))
+            lx_b += 140.0
+            nb.button("btn_tr_chord_audition", "♪ Preview" if aud_on else "♪ Off", accent=C.from_hex(0x059669 if aud_on else 0x334155), rect=(lx_b, bar_y + 3.0, 74.0, 26.0))
+            return lx_b + 80.0
         cur_ch = str(sel_lane_obj.get("default_channel") or "").strip()
         ch_opts, matched_cid = self._lane_mixer_channel_options(cur_ch)
         is_master = cur_ch.lower() == "master"

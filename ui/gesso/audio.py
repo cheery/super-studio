@@ -606,7 +606,7 @@ class GessoAudioMixin:
             if ph_plan is not None
             else ()
         )
-        return (track.id, track.content_hash, bpm, tuple(clip_shas), tuple(curve_hashes), board_sig, draft_sig, ph_sig)
+        return (track.id, track.content_hash, bpm, tuple(clip_shas), tuple(curve_hashes), board_sig, draft_sig, ph_sig, self._chord_audition_live_sig(track))
 
     def _push_mixer_controls_to_live_audio(self) -> None:
         """Push current board master + per-channel gain/pan/mute/solo straight to C control block (`< 1 ms`)."""
@@ -1064,8 +1064,9 @@ class GessoAudioMixin:
                 sha, start_f, len(seg), round(trim_start_s, 4), round(fade_in_s, 4), round(fade_out_s, 4), round(clip_gdb, 3)
             ))
 
-        # Inject live Score draft staves & Phrase-in-Track stale-take substitutions (`SPEC-062` / `SPEC-063`)
+        # Inject live Score draft staves, Phrase-in-Track substitutions & Chord Lane audition (`SPEC-062` / `SPEC-063` / `SPEC-088`)
         max_end_frame, total_frames = self._inject_live_draft_buffers(
+            track=track,
             draft_plan=draft_plan,
             ph_plan=ph_plan,
             ch_bufs=ch_bufs,

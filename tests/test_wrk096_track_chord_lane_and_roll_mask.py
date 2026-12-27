@@ -1,0 +1,288 @@
+"""Tests for WRK-096 / SPEC-088:
+Collapsible Top Track Chord Lane (`♫ Chords`), Live Harmony Audition & Full-Track Roll Mask + Lock.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import numpy as np
+import pytest
+
+from core import (
+    PayloadValidationError,
+    ProvenanceGraph,
+    extract_clip_chord_labels,
+    extract_track_harmony_spans,
+    find_chord_lane,
+    is_chord_lane,
+    resolve_track_harmony_at_beat,
+    track_harmony_is_allowed,
+    track_harmony_max_dur,
+    track_harmony_nearest_pitch,
+)
+from core.track_context import project_track_staves
+from engine.project_io import build_clean_starter_graph
+from ui.gesso_app import GessoStudioApp
+
+
+def _make_chord_phrase(g: ProvenanceGraph, name: str, chords: list[tuple[float, float, list[int]]], *, bars: int = 2, key_changes=None) -> str:
+    notes = []
+    for sb, dur, pitches in chords:
+        for p in pitches:
+            notes.append({"start_beat": str(sb), "dur_beats": str(dur), "pitch": int(p), "velocity": 84})
+    payload = {"name": name, "time_sig": "4/4", "length_bars": str(bars), "notes": notes}
+    if key_changes:
+        payload["key_changes"] = key_changes
+    n = g.create_node("phrase", payload, name=name)
+    return n.id
+
+
+def test_wrk096_core_track_harmony_spans_modulations_and_lock() -> None:
+    """POS-1 & NEG-1: Pure-stdlib chord lane validation, modal span extraction, gap freedom, and lock/max_dur."""
+    g = build_clean_starter_graph()
+    tr = g.nodes(kind="track")[0]
+
+    # Zero v1 hash drift when optional chord fields are absent
+    orig_hash = tr.content_hash
+    g.update_node(tr.id, tr.payload_copy())
+    assert g.get(tr.id).content_hash == orig_hash
+
+    # NEG-1: invalid lane role fails closed
+    bad = tr.payload_copy()
+    bad["lanes"] = [{"lane_id": "lane_bad", "label": "Bad", "default_channel": "chords", "role": "banana"}]
+    with pytest.raises(PayloadValidationError):
+        g.update_node(tr.id, bad)
+
+    # Create 2 modal harmony phrases:
+    # Phrase A (bars 1-2 @ beat 0): Em (E3-G3-B3) [0..4), F (F3-A3-C4) [4..8)
+    # Phrase B (bars 3-4 @ beat 8): Dm (D3-F3-A3) [0..4), G (G3-B3-D4) [4..8) with local key D dorian
+    pid_a = _make_chord_phrase(g, "00 Phryg", [(0.0, 4.0, [52, 55, 59]), (4.0, 4.0, [53, 57, 60])], bars=2)
+    pid_b = _make_chord_phrase(
+        g, "01 Dorian", [(0.0, 4.0, [50, 53, 57]), (4.0, 4.0, [55, 59, 62])], bars=2,
+        key_changes=[{"bar": 1, "key": "D dorian"}],
+    )
+
+    labels_a = extract_clip_chord_labels(g.get(pid_a), default_key="E phrygian")
+    assert [sym for _, _, sym in labels_a] == ["Em", "F"]
+
+    tp = tr.payload_copy()
+    tp["lanes"] = [
+        {"lane_id": "lane_chords", "label": "Chords", "default_channel": "chords", "role": "chords", "audition": True},
+        *list(tp["lanes"]),
+    ]
+    tp["clips"] = [
+        {"clip_id": "c_ch1", "source_node_id": pid_a, "lane_id": "lane_chords", "start_beat": "0", "channel": "chords"},
+        {"clip_id": "c_ch2", "source_node_id": pid_b, "lane_id": "lane_chords", "start_beat": "8", "channel": "chords"},
+    ]
+    g.update_node(tr.id, tp)
+    tr = g.get(tr.id)
+
+    cln = find_chord_lane(tr)
+    assert cln is not None and is_chord_lane(cln)
+    assert cln["role"] == "chords" and cln["audition"] is True
+
+    # Chord lane is excluded from normal instrument staves in Track Roll/Sheet
+    assert project_track_staves(g, tr.id) == []
+
+    spans = extract_track_harmony_spans(g, tr.id, default_key="E phrygian")
+    assert [(s.start_beat, s.end_beat, s.chord_symbol, s.key_str) for s in spans] == [
+        (0.0, 4.0, "Em", "E phrygian"),
+        (4.0, 8.0, "F", "E phrygian"),
+        (8.0, 12.0, "Dm", "D dorian"),
+        (12.0, 16.0, "G", "D dorian"),
+    ]
+
+    # Lock checks inside spans & free in empty gap after beat 16
+    assert track_harmony_is_allowed(spans, 1.0, 64) is True   # E4 in Em
+    assert track_harmony_is_allowed(spans, 1.0, 65) is False  # F4 outside Em
+    assert track_harmony_is_allowed(spans, 5.0, 65) is True   # F4 in F
+    assert track_harmony_is_allowed(spans, 20.0, 66) is True  # gap after beat 16 is free!
+
+    # Duration clamp at chord change boundary: E4 (64) at beat 3.0 is NOT in F [4..8) -> clamps to 1.0 beat!
+    assert track_harmony_max_dur(spans, 3.0, 64, 4.0) == pytest.approx(1.0)
+    # A4 (69) at beat 6.0 IS in both F [4..8) and Dm [8..12) -> keeps 4.0 beats!
+    assert track_harmony_max_dur(spans, 6.0, 69, 4.0) == pytest.approx(4.0)
+    # Nearest pitch snap: F4 (65) in Em -> E4 (64)
+    assert track_harmony_nearest_pitch(spans, 1.0, 65) == 64
+    assert resolve_track_harmony_at_beat(spans, 10.0).chord_symbol == "Dm"
+
+
+def test_wrk096_commandbus_offline_silence_freeze_skip_and_live_audition(tmp_path: Path) -> None:
+    """POS-2 & POS-3: CommandBus idempotency, 1-step Undo, offline bounce 0.0 peak / 0 unmapped, live audition > 0.01."""
+    app = GessoStudioApp(tmp_path / "proj", clean_starter=True, enable_audio=False, auto_sync_external=False)
+    g = app.controller.graph
+    tr = g.nodes(kind="track")[0]
+    bd = g.nodes(kind="mix_board")[0]
+    orig_ch_cnt = len(bd.payload.get("channel_ids") or ())
+
+    # 1. track.add_chord_lane is idempotent, creates 0 mixer channels, 1-step Undo
+    r1 = app.run_command(f"track.add_chord_lane {tr.id} audition=true")
+    assert r1.ok and r1.data["created"] is True and r1.data["lane_id"] == "lane_chords"
+    assert len(g.get(bd.id).payload.get("channel_ids") or ()) == orig_ch_cnt
+    assert is_chord_lane(g.get(tr.id).payload["lanes"][0])
+
+    r2 = app.run_command(f"track.add_chord_lane {tr.id} collapsed=true")
+    assert r2.ok and r2.data["created"] is False
+    assert sum(1 for ln in g.get(tr.id).payload["lanes"] if is_chord_lane(ln)) == 1
+    assert g.get(tr.id).payload["lanes"][0].get("collapsed") is True
+
+    # Undo restores expanded state, second Undo removes chord lane cleanly
+    assert app.run_command("undo").ok
+    assert not g.get(tr.id).payload["lanes"][0].get("collapsed", False)
+    assert app.run_command("undo").ok
+    assert find_chord_lane(g.get(tr.id)) is None
+
+    # Re-add chord lane and paste a harmony phrase onto it
+    assert app.run_command(f"track.add_chord_lane {tr.id} audition=true").ok
+    pid = _make_chord_phrase(g, "00 Harmony", [(0.0, 4.0, [52, 55, 59]), (4.0, 4.0, [53, 57, 60])], bars=2)
+    r_add = app.run_command(f"track.add_clip {tr.id} {pid} lane=lane_chords beat=0")
+    assert r_add.ok
+    cl_added = g.get(tr.id).payload["clips"][-1]
+    assert cl_added["channel"] == "chords"
+    assert not cl_added.get("voice_node_id")
+
+    # 2. Offline flatten_track & _synthesize_arrangement: Chord Lane clips skipped cleanly (0 unmapped warnings)!
+    flat_clips, _flat_autos = app.controller.runner.flatten_track(g, tr.id)
+    assert flat_clips == []
+    with pytest.raises(ValueError, match="no clips to render"):
+        app.controller.runner._synthesize_arrangement(g, tr.id, bd.id, bpm=120.0, sample_rate=44100)
+    # With a real instrument clip alongside the Chord Lane, offline bounce renders ONLY the instrument with 0 'chords' unmapped!
+    assert app.run_command(f"track.add_instrument {tr.id} name=Piano channel=piano").ok
+    pid_inst = _make_chord_phrase(g, "Solo Note", [(0.0, 2.0, [72])], bars=1)
+    inst_lid = next(ln["lane_id"] for ln in g.get(tr.id).payload["lanes"] if not is_chord_lane(ln) and ln["lane_id"] != "lane_auto")
+    assert app.run_command(f"track.add_clip {tr.id} {pid_inst} lane={inst_lid} beat=0").ok
+    audio_with_ch, _lead, _tail, unmapped, warnings = app.controller.runner._synthesize_arrangement(
+        g, tr.id, bd.id, bpm=120.0, sample_rate=44100
+    )
+    assert float(np.max(np.abs(audio_with_ch))) > 0.01
+    assert "chords" not in unmapped
+    assert not any("chords" in w.lower() for w in warnings)
+    # Remove instrument clip to verify Chord Lane alone is skipped by freeze_draft_clips & draft count
+    assert app.run_command("undo").ok
+    assert app.run_command("undo").ok
+
+    # 3. freeze_track_drafts & draft badge count both skip Chord Lane clips!
+    assert app._track_draft_clip_count(g.get(tr.id)) == 0
+    fr_res = app.controller.runner.freeze_track_drafts(g, tr.id)
+    assert list(fr_res["frozen_ids"]) == []
+    assert g.get(tr.id).payload["clips"][-1]["source_node_id"] == pid
+
+    # 4. Live Chord Audition injects warm audible stereo bed when audition=True, silent when audition=False!
+    from core.tempo_map import TempoMap
+    ch_bufs: dict[str, np.ndarray] = {}
+    ch_sigs: dict[str, list] = {}
+    app._inject_live_draft_buffers(
+        track=g.get(tr.id),
+        draft_plan=None,
+        ph_plan=None,
+        ch_bufs=ch_bufs,
+        ch_clip_sigs=ch_sigs,
+        bpm=120.0,
+        sr=44100,
+        sec_per_beat=0.5,
+        tempo_map=TempoMap.from_automation_segments(120.0, ()),
+        max_end_frame=44100,
+        total_frames=44100,
+    )
+    assert "__chord_audition__" in ch_bufs
+    peak = float(np.max(np.abs(ch_bufs["__chord_audition__"])))
+    assert 0.01 < peak < 0.55
+
+    # Toggle audition OFF -> live buffer not injected & live sig changes!
+    sig_on = app._chord_audition_live_sig(g.get(tr.id))
+    assert app.run_command(f"track.update_lane {tr.id} lane_id=lane_chords audition=false").ok
+    sig_off = app._chord_audition_live_sig(g.get(tr.id))
+    assert sig_on != sig_off and sig_off == ()
+    ch_bufs2: dict[str, np.ndarray] = {}
+    app._inject_live_draft_buffers(
+        track=g.get(tr.id),
+        draft_plan=None,
+        ph_plan=None,
+        ch_bufs=ch_bufs2,
+        ch_clip_sigs={},
+        bpm=120.0,
+        sr=44100,
+        sec_per_beat=0.5,
+        tempo_map=TempoMap.from_automation_segments(120.0, ()),
+        max_end_frame=44100,
+        total_frames=44100,
+    )
+    assert "__chord_audition__" not in ch_bufs2
+
+
+def test_wrk096_headless_ui_pinned_chord_lane_collapse_and_track_roll_lock(tmp_path: Path) -> None:
+    """POS-1..3 & NEG-2: Headless Gesso render of expanded/collapsed Chord Lane + Track Roll Harmony Strip & Lock."""
+    gesso = pytest.importorskip("gesso")
+    app = GessoStudioApp(tmp_path / "ui_proj", clean_starter=False, enable_audio=False, auto_sync_external=False)
+    g = app.controller.graph
+    app.run_command('key "E phrygian"')
+    tr = g.nodes(kind="track")[0]
+    app.run_command(f"view.focus {tr.id} open_editor=true")
+
+    # Add Chord Lane + paste 2 modal chord phrases
+    pid_a = _make_chord_phrase(g, "00 Phryg Chords", [(0.0, 4.0, [52, 55, 59]), (4.0, 4.0, [53, 57, 60])], bars=2)
+    pid_b = _make_chord_phrase(
+        g, "01 Dorian Chords", [(0.0, 4.0, [50, 53, 57]), (4.0, 4.0, [55, 59, 62])], bars=2,
+        key_changes=[{"bar": 1, "key": "D dorian"}],
+    )
+    # Add a melody draft clip so Track Roll has an editable staff
+    pid_mel = _make_chord_phrase(g, "Lead Melody", [(0.0, 1.0, [64]), (2.0, 1.0, [67]), (4.0, 2.0, [65])], bars=4)
+    l_inst = tr.payload["lanes"][0]["lane_id"]
+    assert app.run_command(f"track.add_clip {tr.id} {pid_mel} lane={l_inst} beat=0").ok
+    assert app.run_command(f"track.add_chord_lane {tr.id} audition=true").ok
+    assert app.run_command(f"track.add_clip {tr.id} {pid_a} lane=lane_chords beat=0").ok
+    assert app.run_command(f"track.add_clip {tr.id} {pid_b} lane=lane_chords beat=8").ok
+
+    with gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+        # 1. Expanded Track Timeline with pinned top Chord Lane
+        ui.apply(app.notebook.build_update_messages())
+        assert app._tr_chord_lane_rect[3] == pytest.approx(54.0)
+        Path("/tmp/wrk096_timeline_chords_expanded.png").write_bytes(ui.render_png())
+
+        # 2. Collapsed Track Timeline Chord Ribbon
+        assert app.run_command(f"track.update_lane {tr.id} lane_id=lane_chords collapsed=true").ok
+        ui.apply(app.notebook.build_update_messages())
+        assert app._tr_chord_lane_rect[3] == pytest.approx(26.0)
+        Path("/tmp/wrk096_timeline_chords_collapsed.png").write_bytes(ui.render_png())
+
+        # 3. Track Roll with top Harmony Strip + 5-color Tone-Role shading + Lock enforcement
+        assert app.run_command("view.track_mode roll").ok
+        app._tr_roll_top_pitch = 76
+        ui.apply(app.notebook.build_update_messages())
+        assert len(app._tr_roll_harmony_spans_cache) == 4
+        Path("/tmp/wrk096_track_roll_harmony_mask.png").write_bytes(ui.render_png())
+
+        # Verify NEG-2: Track Roll Lock blocks F4 (65) at beat 1.0 (in Em), allows G4 (67) at beat 1.0!
+        gx, gy, _gw, _gh = app._tr_roll_grid_rect
+        row_h = app._tr_roll_row_h
+        n_before = len(g.get(pid_mel).payload["notes"])
+        click_x = gx + (1.0 - app.tr_left_beat) * app.tr_px_per_beat + 2.0
+        click_y_f4 = gy + (app._tr_roll_top_pitch - 65) * row_h + row_h * 0.5
+        click_y_g4 = gy + (app._tr_roll_top_pitch - 67) * row_h + row_h * 0.5
+
+        class _DummyCtx:
+            def __init__(self) -> None:
+                self.toasts: list[str] = []
+            def toast(self, msg: str) -> None:
+                self.toasts.append(msg)
+
+        dctx = _DummyCtx()
+        app._handle_track_roll_pointer_down(dctx, click_x, click_y_f4, "left", {})
+        assert len(g.get(pid_mel).payload["notes"]) == n_before
+        assert any("Harmony Lock" in t for t in dctx.toasts)
+
+        # Click G4 (67) at beat 1.0 -> ALLOWED!
+        app._handle_track_roll_pointer_down(dctx, click_x, click_y_g4, "left", {})
+        assert len(g.get(pid_mel).payload["notes"]) == n_before + 1
+
+        # Toggle to Free via CommandBus -> F4 (65) is now ALLOWED!
+        assert app.run_command("view.track_harmony lock=false").ok
+        app._handle_track_roll_pointer_down(dctx, click_x, click_y_f4, "left", {})
+        assert len(g.get(pid_mel).payload["notes"]) == n_before + 2
+
+        # Fallback: view.track_harmony source=nonexistent fails closed
+        r_bad = app.run_command("view.track_harmony source=nonexistent_lane")
+        assert not r_bad.ok
+        # Fallback: mask from an instrument lane works when chosen
+        assert app.run_command(f"view.track_harmony source={l_inst}").ok
+        ui.apply(app.notebook.build_update_messages())
+        assert len(app._tr_roll_harmony_spans_cache) >= 1

@@ -390,6 +390,7 @@ class GessoStudioApp(
                 "view_draft_inject": self._set_draft_inject,
                 "view_score_mode": self._set_score_view_mode,
                 "view_track_mode": self._set_track_view_mode,
+                "view_track_harmony": self._set_track_harmony,
                 "view_phrase_context": self._set_phrase_context,
                 "view_pin_track": self._set_pinned_track,
                 "track_resync": self._resync_pinned_track,

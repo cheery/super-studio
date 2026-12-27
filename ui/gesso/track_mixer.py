@@ -74,13 +74,14 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                     total += extra_bars * last_bpb
         return total
 
-    def _tr_grid_h(self) -> float:
+    def _tr_grid_h(self, track: Node | None = None) -> float:
         _tx, _ty, _tw, th = self._tr_rect
-        return max(60.0, th - TR_HEADER_H - TR_RULER_H - TR_HSCROLL_H)
+        tr = track if track is not None else self._active_track()
+        return max(60.0, th - TR_HEADER_H - TR_RULER_H - self._tr_chord_lane_h(tr) - TR_HSCROLL_H)
 
     def _tr_lane_h(self, track: Node) -> float:
-        grid_h = self._tr_grid_h()
-        n_lanes = max(1, len(track.payload.get("lanes") or []))
+        grid_h = self._tr_grid_h(track)
+        n_lanes = max(1, len(self._tr_scroll_lanes(track)))
         return max(54.0, min(96.0, grid_h / n_lanes))
 
     def _tr_lane_mute_solo(self, track: Node, lane_obj: Mapping[str, Any]) -> tuple[bool, bool]:
@@ -96,8 +97,8 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         tr = track if track is not None else self._active_track()
         if tr is None:
             return 0.0
-        n_lanes = max(1, len(tr.payload.get("lanes") or []))
-        return max(0.0, n_lanes * self._tr_lane_h(tr) - self._tr_grid_h())
+        n_lanes = max(1, len(self._tr_scroll_lanes(tr)))
+        return max(0.0, n_lanes * self._tr_lane_h(tr) - self._tr_grid_h(tr))
 
     def _set_tr_scroll_y(self, val: float, track: Node | None = None) -> None:
         max_y = self._tr_max_scroll_y(track)
@@ -105,12 +106,12 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
 
     def _tr_vscroll_from_local_y(self, ly: float) -> None:
         tr = self._active_track()
-        grid_h = self._tr_grid_h()
+        grid_h = self._tr_grid_h(tr)
         max_y = self._tr_max_scroll_y(tr)
         if max_y <= 1e-6 or tr is None:
             self.tr_scroll_y = 0.0
             return
-        total_h = max(grid_h, max(1, len(tr.payload.get("lanes") or [])) * self._tr_lane_h(tr))
+        total_h = max(grid_h, max(1, len(self._tr_scroll_lanes(tr))) * self._tr_lane_h(tr))
         thumb_h = max(24.0, (grid_h - 4.0) * min(1.0, grid_h / max(1.0, total_h)))
         max_travel = max(1.0, (grid_h - 4.0) - thumb_h)
         ratio = max(0.0, min(1.0, (ly - 2.0 - thumb_h * 0.5) / max_travel))
@@ -247,7 +248,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         tr = self._active_track()
         if m is None or tr is None:
             return
-        lanes = list(tr.payload.get("lanes") or [])
+        lanes = self._tr_scroll_lanes(tr)
         if not lanes:
             return
         lane_h = self._tr_lane_h(tr)
@@ -372,7 +373,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         tr = self._active_track()
         if tr is None:
             return
-        lanes = list(tr.payload.get("lanes") or [])
+        lanes = self._tr_scroll_lanes(tr)
         if not lanes:
             return
         lane_h = self._tr_lane_h(tr)
@@ -546,7 +547,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         tr = self._active_track()
         if tr is None or not tr.is_editable or not self._tr_drag:
             return
-        lanes = list(tr.payload.get("lanes") or [])
+        lanes = self._tr_scroll_lanes(tr)
         if not lanes:
             return
         lane_h = self._tr_lane_h(tr)
@@ -843,7 +844,8 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         ]:
             nb.button(wid, lbl, accent=C.from_hex(0x475569), rect=rect)
 
-        grid_h = self._tr_grid_h()
+        grid_h = self._tr_grid_h(track)
+        scroll_lanes = self._tr_scroll_lanes(track)
         lane_h = self._tr_lane_h(track)
         max_scroll_y = self._tr_max_scroll_y(track)
         has_vscroll = max_scroll_y > 1e-6
@@ -852,8 +854,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         grid_w = max(40.0, tw - TR_LANE_W - vscroll_w)
         grid_right = grid_x + grid_w
         ruler_top = ty + TR_HEADER_H
-        view_top = ruler_top + TR_RULER_H
-        view_bot = view_top + grid_h
+        chord_top = ruler_top + TR_RULER_H
 
         # Compute variable-meter bar grid once for BOTH the dedicated top Bar/Meter Ruler (`BUG-031`) and lanes
         min_bpb = min(
@@ -864,7 +865,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
 
         # Dedicated top Bar & Meter Ruler strip (`TR_RULER_H = 18 px`) — ALWAYS above lanes & clips (`BUG-031`)!
         sc.rounded_rect(tx + 1, ruler_top, tw - 2, TR_RULER_H, corner_radius=0, fill=C.from_hex(0x0D1526))
-        sc.rounded_rect(tx + 1, view_top - 1.0, tw - 2, 1.0, fill=C.from_hex(0x334155))
+        sc.rounded_rect(tx + 1, chord_top - 1.0, tw - 2, 1.0, fill=C.from_hex(0x334155))
         sc.text(tx + 9, ruler_top + 4.0, f"Lanes · {base_ts}", font_size=9.0, mono=True, color=C.from_hex(0x64748B))
         sc.push_clip(grid_x, ruler_top, grid_w - 1, TR_RULER_H)
         for bg in bar_grid:
@@ -937,18 +938,14 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
             )
         sc.pop_clip()
         sc.hit_region("track_ruler", grid_x, ruler_top, grid_w, TR_RULER_H, capture_drag=True, cursor="ew-resize")
-
+        chord_h = self._render_pinned_chord_lane(ctx, track, tx=tx, chord_top=chord_top, tw=tw, vscroll_w=vscroll_w, grid_x=grid_x, grid_w=grid_w, grid_right=grid_right, bar_grid=bar_grid, total_beats=total_beats)
+        view_top, view_bot = chord_top + chord_h, chord_top + chord_h + grid_h
         sc.push_clip(tx + 1, view_top, tw - 2 - vscroll_w, grid_h)
-        # Lane rows & left headers (culled to vertical viewport, strictly below Bar/Meter Ruler)
-        lane_ms_map: dict[str, tuple[bool, bool]] = {
-            str(ln["lane_id"]): self._tr_lane_mute_solo(track, ln) for ln in lanes
-        }
+        lane_ms_map: dict[str, tuple[bool, bool]] = {str(ln["lane_id"]): self._tr_lane_mute_solo(track, ln) for ln in scroll_lanes}
         any_lane_solo = any(s for _m, s in lane_ms_map.values())
-        silenced_lanes: set[str] = {
-            lid for lid, (m_f, s_f) in lane_ms_map.items() if m_f or (any_lane_solo and not s_f)
-        }
+        silenced_lanes: set[str] = {lid for lid, (m_f, s_f) in lane_ms_map.items() if m_f or (any_lane_solo and not s_f)}
         lane_y_map: dict[str, float] = {}
-        for idx, ln in enumerate(lanes):
+        for idx, ln in enumerate(scroll_lanes):
             lid = str(ln["lane_id"])
             ly = view_top + idx * lane_h - self.tr_scroll_y
             if ly + lane_h < view_top or ly > view_bot:
@@ -1243,7 +1240,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         if has_vscroll:
             vs_x = tx + tw - TR_VSCROLL_W - 1.0
             sc.rounded_rect(vs_x, view_top, TR_VSCROLL_W, grid_h, fill=C.from_hex(0x0A101E))
-            total_h = max(grid_h, len(lanes) * lane_h)
+            total_h = max(grid_h, len(scroll_lanes) * lane_h)
             thumb_h = max(24.0, (grid_h - 4.0) * min(1.0, grid_h / max(1.0, total_h)))
             max_v_travel = max(0.0, (grid_h - 4.0) - thumb_h)
             thumb_y = view_top + 2.0 + (self.tr_scroll_y / max_scroll_y) * max_v_travel

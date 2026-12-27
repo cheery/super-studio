@@ -220,22 +220,15 @@ class GessoInputHandlersMixin:
             if rid == "track_ruler":
                 self._context_menu = None
                 loc = ev.get("local")
-                if not isinstance(loc, list) or len(loc) < 2:
-                    return
-                shift_h = bool((ev.get("modifiers") or {}).get("shift"))
-                self._handle_track_ruler_pointer_down(ctx, float(loc[0]), float(loc[1]), btn, shift_held=shift_h)
+                if isinstance(loc, list) and len(loc) >= 2:
+                    self._handle_track_ruler_pointer_down(ctx, float(loc[0]), float(loc[1]), btn, shift_held=bool((ev.get("modifiers") or {}).get("shift")))
                 return
 
-            if rid == "track_roll_grid":
-                mods = ev.get("modifiers") or {}
-                if mods.get("ctrl"):
-                    self.tr_px_per_beat = max(TR_ZOOM_MIN, min(TR_ZOOM_MAX, round(self.tr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
-                    self._set_tr_left_beat(self.tr_left_beat)
-                elif mods.get("shift") or abs(dx) > 1e-6:
-                    delta_h = -dx if abs(dx) > 1e-6 else -dy
-                    self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
-                else:
-                    self._tr_roll_top_pitch = max(48, min(108, self._tr_roll_top_pitch + (2 if dy > 0 else -2)))
+            if rid == "track_chord_lane":
+                self._context_menu = None
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 2:
+                    self._handle_track_chord_pointer_down(ctx, float(loc[0]), float(loc[1]), btn, sx, sy, shift_held=bool((ev.get("modifiers") or {}).get("shift")), clicks=int(ev.get("clicks", 1) or 1))
                 return
             if rid == "track_timeline":
                 self._context_menu = None
@@ -1210,6 +1203,11 @@ class GessoInputHandlersMixin:
                     self._tr_marquee["y1"] = float(loc[1])
                     self._update_track_marquee_selection()
                 return
+            if self._tr_drag and ev.get("dragging") and ev.get("region_id") == "track_chord_lane":
+                loc = ev.get("local")
+                if isinstance(loc, list) and len(loc) >= 1:
+                    self._handle_track_chord_pointer_move(ctx, float(loc[0]))
+                return
             if self._tr_drag and ev.get("dragging") and ev.get("region_id") == "track_timeline":
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 2:
@@ -1487,7 +1485,7 @@ class GessoInputHandlersMixin:
                 else:
                     self._tr_roll_top_pitch = max(48, min(108, self._tr_roll_top_pitch + (2 if dy > 0 else -2)))
                 return
-            if rid == "track_timeline":
+            if rid in ("track_timeline", "track_chord_lane"):
                 mods = ev.get("modifiers") or {}
                 if mods.get("ctrl"):
                     self.tr_px_per_beat = max(TR_ZOOM_MIN, min(TR_ZOOM_MAX, round(self.tr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))

@@ -15,6 +15,7 @@ from typing import Any, Mapping
 from .graph import Derivation, Node, ProvenanceGraph
 from .kinds import track_total_beats_from_grid
 from .notation import beats_per_bar
+from .track_harmony import is_chord_lane
 
 
 @dataclass(frozen=True)
@@ -244,6 +245,7 @@ def extract_track_phrase_events(
     *,
     bpm: float = 120.0,
     include_muted: bool = False,
+    include_chord_lanes: bool = True,
     lane_overrides: Mapping[str, Mapping[str, tuple[bool, bool]]] | None = None,
 ) -> list[TrackPhraseEvent]:
     """Recursively flatten `track_id` into ordered `TrackPhraseEvent`s (drafts, rendered takes, nested tracks)."""
@@ -263,22 +265,31 @@ def extract_track_phrase_events(
         ov_for_tr = (lane_overrides or {}).get(tr.id) or {}
         lane_ms: dict[str, tuple[bool, bool]] = {}
         lane_def_ch: dict[str, str] = {}
+        chord_lids: set[str] = set()
         for ln in tr.payload.get("lanes") or ():
             lid = str(ln.get("lane_id") or "")
             lane_def_ch[lid] = str(ln.get("default_channel") or "").strip()
+            if is_chord_lane(ln):
+                chord_lids.add(lid)
+                lane_ms[lid] = (bool(ln.get("mute", False)), False)
+                continue
             if lid in ov_for_tr:
                 m_f, s_f = ov_for_tr[lid]
                 lane_ms[lid] = (bool(m_f), bool(s_f))
             else:
                 lane_ms[lid] = (bool(ln.get("mute", False)), bool(ln.get("solo", False)))
-        any_solo = any(s for _m, s in lane_ms.values())
+        any_solo = any(s for lid_k, (_m, s) in lane_ms.items() if lid_k not in chord_lids)
 
         for cl in tr.payload.get("clips") or ():
             clid = str(cl.get("lane_id") or "")
+            if clid in chord_lids and not include_chord_lanes:
+                continue
             is_muted = False
             if clid in lane_ms:
                 l_mut, l_sol = lane_ms[clid]
-                if l_mut or (any_solo and not l_sol):
+                if clid in chord_lids:
+                    is_muted = l_mut
+                elif l_mut or (any_solo and not l_sol):
                     is_muted = True
             if is_muted and not include_muted:
                 continue
@@ -434,11 +445,17 @@ def project_track_staves(
     *,
     bpm: float = 120.0,
     include_muted: bool = True,
+    include_chord_lanes: bool = False,
     lane_overrides: Mapping[str, Mapping[str, tuple[bool, bool]]] | None = None,
 ) -> list[ProjectedTrackStaff]:
     """Group phrase-bearing Track events into clean instrument staves for Track `Roll`, `Sheet`, and MusicXML/PDF."""
     events = extract_track_phrase_events(
-        graph, track_id, bpm=bpm, include_muted=include_muted, lane_overrides=lane_overrides
+        graph,
+        track_id,
+        bpm=bpm,
+        include_muted=include_muted,
+        include_chord_lanes=include_chord_lanes,
+        lane_overrides=lane_overrides,
     )
     phrase_evs = [ev for ev in events if ev.phrase_id and ev.phrase_id in graph]
     if not phrase_evs:

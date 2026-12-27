@@ -14,6 +14,7 @@ from decimal import Decimal
 from typing import Any
 
 from core.graph import ImmutableNodeError
+from core.track_harmony import find_chord_lane, is_chord_lane
 from core.instrument_recipes import (
     INSTRUMENT_RECIPE_BY_ID,
     ROUTING_RECIPE_BY_ID,
@@ -707,6 +708,73 @@ class CmdTrackRecipesMixin:
             bid = str(r_bd["node"]["id"])
             canon = format_command("mixer.create_board", name=name)
             return f"Created mix board `{name}` ({bid})", {"board_id": bid, "node": r_bd["node"]}, True, canon
+
+        if v == "track.add_chord_lane":
+            if len(args) < 1:
+                raise ValueError("Usage: track.add_chord_lane <track_id> [audition=true|false] [collapsed=true|false]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ImmutableNodeError(f"Track `{tid}` is derived/immutable — thaw it first")
+            tp = tr.payload_copy()
+            lanes = [dict(ln) for ln in (tp.get("lanes") or [])]
+            existing = next((ln for ln in lanes if is_chord_lane(ln)), None)
+            aud_on = _as_bool(kw.get("audition"), True) if "audition" in kw else (
+                bool(existing.get("audition", False)) if existing is not None else True
+            )
+            col_on = _as_bool(kw.get("collapsed"), False) if "collapsed" in kw else (
+                bool(existing.get("collapsed", False)) if existing is not None else False
+            )
+            created = existing is None
+            if existing is None:
+                entry: dict[str, Any] = {
+                    "lane_id": "lane_chords",
+                    "label": "Chords",
+                    "default_channel": "chords",
+                    "role": "chords",
+                }
+                if aud_on:
+                    entry["audition"] = True
+                if col_on:
+                    entry["collapsed"] = True
+                lanes.insert(0, entry)
+                lid = "lane_chords"
+            else:
+                existing["role"] = "chords"
+                if aud_on:
+                    existing["audition"] = True
+                else:
+                    existing.pop("audition", None)
+                if col_on:
+                    existing["collapsed"] = True
+                else:
+                    existing.pop("collapsed", None)
+                lid = str(existing.get("lane_id") or "lane_chords")
+            tp["lanes"] = lanes
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.add_chord_lane", tid, audition=aud_on, collapsed=col_on)
+            msg = f"Pinned ♫ Chords lane on {tr.name or tid}" if created else f"Updated ♫ Chords lane on {tr.name or tid}"
+            return msg, {"lane_id": lid, "created": created, "audition": aud_on, "collapsed": col_on, **res}, True, canon
+
+        if v == "view.track_harmony":
+            src_arg = str(kw.get("source") or "").strip() or None
+            lock_arg = kw.get("lock")
+            st = self._call_hook("view_track_harmony", source=src_arg, lock=lock_arg)
+            if not isinstance(st, dict):
+                st = {"source": src_arg or "auto", "lock": bool(_as_bool(lock_arg, False))}
+            canon_kw: dict[str, Any] = {}
+            if src_arg is not None:
+                canon_kw["source"] = st.get("source", src_arg)
+            if lock_arg is not None:
+                canon_kw["lock"] = bool(st.get("lock", False))
+            return (
+                f"Track Harmony: src={st.get('source', 'auto')} lock={'ON' if st.get('lock') else 'OFF'}",
+                st,
+                False,
+                format_command("view.track_harmony", **canon_kw),
+            )
 
         if v == "recipe.delete":
             if len(args) < 1:

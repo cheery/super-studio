@@ -1,0 +1,384 @@
+"""Pure-Python Full-Track Chord Lane & Harmony Mask Engine (`core/track_harmony.py`, `SPEC-088`).
+
+Zero third-party, UI, engine, or GPU/ML imports (`G06-core-boundary` clean).
+Powers:
+  1. Dedicated pinned & collapsible top Chord Lane (`role="chords"` / `lane_id="lane_chords"`)
+  2. Inline detected chord labels on Track Timeline clips & collapsed Chord Ribbon
+  3. Song-wide Track Roll Harmony Strip, 5-color Tone-Role shading, and `Lock`/`Free` enforcement
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+import math
+from typing import Any, Mapping, Sequence
+
+from .graph import Derivation, Node, ProvenanceGraph
+from .harmony import identify_chord_pitches, infer_chord_root_pc
+from .notation import beats_per_bar, resolve_key_at_bar
+from .procedural import (
+    _prefer_flats_for_key,
+    compute_phrase_mask_spans,
+)
+
+VALID_TRACK_LANE_ROLES: frozenset[str] = frozenset({"chords"})
+
+
+@dataclass(frozen=True)
+class TrackChordSpan:
+    """Single contiguous harmonic span on a Track's timeline (`SPEC-088`)."""
+
+    start_beat: float
+    end_beat: float
+    pitches: frozenset[int]
+    pcs: frozenset[int]
+    root_pc: int | None
+    chord_symbol: str
+    key_str: str
+    clip_id: str = ""
+    phrase_id: str = ""
+
+
+def is_chord_lane(lane: Mapping[str, Any] | None) -> bool:
+    """Return True if a Track lane entry is a dedicated Chord Lane (`SPEC-088`)."""
+    if not isinstance(lane, Mapping):
+        return False
+    role = str(lane.get("role") or "").strip().lower()
+    if role == "chords":
+        return True
+    lid = str(lane.get("lane_id") or "").strip().lower()
+    if lid == "lane_chords":
+        return True
+    dch = str(lane.get("default_channel") or "").strip().lower()
+    return dch == "chords"
+
+
+def find_chord_lane(track: Node | None) -> dict[str, Any] | None:
+    """Return the first Chord Lane dict on `track`, or `None` if absent."""
+    if track is None or track.kind != "track":
+        return None
+    for ln in track.payload.get("lanes") or ():
+        if is_chord_lane(ln):
+            return dict(ln)
+    return None
+
+
+def chord_lane_ids(track: Node | None) -> frozenset[str]:
+    """Return the set of `lane_id`s on `track` that are Chord Lanes."""
+    if track is None or track.kind != "track":
+        return frozenset()
+    return frozenset(
+        str(ln.get("lane_id") or "")
+        for ln in (track.payload.get("lanes") or ())
+        if is_chord_lane(ln) and str(ln.get("lane_id") or "")
+    )
+
+
+def _pc_note_name(pc: int, key_str: str) -> str:
+    names = (
+        ("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
+        if _prefer_flats_for_key(key_str)
+        else ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+    )
+    return names[int(pc) % 12]
+
+
+def _resolve_phrase_base_key(phrase: Node, default_key: str) -> str:
+    orig = phrase.origin
+    if isinstance(orig, Derivation):
+        ko = str(orig.params.get("key_override") or "").strip()
+        if ko:
+            return ko
+    return str(default_key or "C major").strip() or "C major"
+
+
+def _resolve_phrase_key_at_beat(phrase: Node, local_beat: float, default_key: str) -> str:
+    base_key = _resolve_phrase_base_key(phrase, default_key)
+    kcs = phrase.payload.get("key_changes") or ()
+    if not kcs:
+        return base_key
+    bpb = max(0.25, beats_per_bar(str(phrase.payload.get("time_sig") or "4/4")))
+    bar_idx_0 = max(0, int(math.floor((max(0.0, float(local_beat)) + 1e-4) / bpb)))
+    try:
+        return resolve_key_at_bar(bar_idx_0, base_key, kcs)
+    except Exception:
+        return base_key
+
+
+def _symbol_and_root_for_pitches(
+    pitches: Sequence[int],
+    *,
+    key_str: str,
+) -> tuple[str, int | None]:
+    clean = sorted({int(p) for p in pitches if 0 <= int(p) <= 127})
+    if not clean:
+        return "", None
+    ident = identify_chord_pitches(clean, key=key_str)
+    if ident is not None:
+        return ident.symbol, ident.root_pc
+    rpc = infer_chord_root_pc(clean)
+    if rpc is None:
+        rpc = clean[0] % 12
+    return _pc_note_name(rpc, key_str), rpc
+
+
+def extract_clip_chord_labels(
+    phrase: Node,
+    *,
+    default_key: str = "C major",
+) -> list[tuple[float, float, str]]:
+    """Return `[(local_start_beat, local_end_beat, chord_symbol), ...]` for a harmony phrase clip."""
+    if phrase.kind != "phrase":
+        return []
+    m_spans, _m_total = compute_phrase_mask_spans(phrase.payload)
+    if not m_spans:
+        return []
+    out: list[tuple[float, float, str]] = []
+    for sp in m_spans:
+        sb = float(sp["start_beat"])
+        eb = float(sp["end_beat"])
+        if eb <= sb + 1e-4:
+            continue
+        k_str = _resolve_phrase_key_at_beat(phrase, sb, default_key)
+        sym, _rpc = _symbol_and_root_for_pitches(sorted(sp.get("pitches") or ()), key_str=k_str)
+        if not sym:
+            continue
+        if out and abs(out[-1][1] - sb) <= 1e-3 and out[-1][2] == sym:
+            out[-1] = (out[-1][0], eb, sym)
+        else:
+            out.append((round(sb, 4), round(eb, 4), sym))
+    return out
+
+
+def _resolve_clip_phrase(graph: ProvenanceGraph, src: Node) -> Node | None:
+    if src.kind == "phrase":
+        return src
+    if src.kind == "realization" and isinstance(src.origin, Derivation):
+        p_in = src.origin.inputs.get("phrase", ())
+        if p_in:
+            pid = str(p_in[0])
+            if pid in graph and graph.get(pid).kind == "phrase":
+                return graph.get(pid)
+    return None
+
+
+def _clip_musical_span_beats(phrase: Node) -> float:
+    bpb = max(0.25, beats_per_bar(str(phrase.payload.get("time_sig") or "4/4")))
+    bars = float(Decimal(str(phrase.payload.get("length_bars", "4"))))
+    dur = max(bpb * 0.25, bars * bpb)
+    for nt in phrase.payload.get("notes") or ():
+        if isinstance(nt, Mapping):
+            sb = float(Decimal(str(nt.get("start_beat", "0"))))
+            db = float(Decimal(str(nt.get("dur_beats", nt.get("duration_beats", "0.5")))))
+            if sb + db > dur:
+                dur = math.ceil((sb + db) / bpb) * bpb
+    return dur
+
+
+def extract_track_harmony_spans(
+    graph: ProvenanceGraph,
+    track_id: str,
+    *,
+    source_lane_id: str = "",
+    default_key: str = "C major",
+    bpm: float = 120.0,
+) -> list[TrackChordSpan]:
+    """Extract sorted, non-overlapping full-track `TrackChordSpan`s from the Chord Lane or a chosen lane (`SPEC-088`)."""
+    del bpm  # reserved for future time-trimmed realization spans
+    if track_id not in graph:
+        return []
+    tr = graph.get(track_id)
+    if tr.kind != "track":
+        return []
+
+    target_lid = str(source_lane_id or "").strip()
+    if not target_lid:
+        cln = find_chord_lane(tr)
+        if cln is None:
+            return []
+        target_lid = str(cln.get("lane_id") or "")
+    if not target_lid:
+        return []
+
+    raw_segs: list[tuple[float, float, frozenset[int], str, str, str]] = []
+
+    def _collect_from_track(cur_tr: Node, beat_off: float, filter_lid: str | None, visiting: set[str]) -> None:
+        if cur_tr.id in visiting:
+            return
+        vis = visiting | {cur_tr.id}
+        for cl in cur_tr.payload.get("clips") or ():
+            if not isinstance(cl, Mapping):
+                continue
+            if filter_lid is not None and str(cl.get("lane_id") or "") != filter_lid:
+                continue
+            src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+            if not src_id or src_id not in graph:
+                continue
+            src = graph.get(src_id)
+            cl_start = beat_off + float(Decimal(str(cl.get("start_beat", "0")))) + float(
+                Decimal(str(cl.get("offset_beats", "0") or "0"))
+            )
+            if src.kind == "track":
+                _collect_from_track(src, cl_start, None, vis)
+                continue
+            pnode = _resolve_clip_phrase(graph, src)
+            if pnode is None:
+                continue
+            m_spans, _m_tot = compute_phrase_mask_spans(pnode.payload)
+            if not m_spans:
+                continue
+            max_dur = _clip_musical_span_beats(pnode)
+            cid = str(cl.get("clip_id") or "")
+            for sp in m_spans:
+                ls = float(sp["start_beat"])
+                le = min(max_dur, float(sp["end_beat"]))
+                if le <= ls + 1e-4:
+                    continue
+                abs_s = max(0.0, round(cl_start + ls, 4))
+                abs_e = round(cl_start + le, 4)
+                if abs_e <= abs_s + 1e-4:
+                    continue
+                pitches = frozenset(int(p) for p in (sp.get("pitches") or ()))
+                if not pitches:
+                    continue
+                k_str = _resolve_phrase_key_at_beat(pnode, ls, default_key)
+                raw_segs.append((abs_s, abs_e, pitches, k_str, cid, pnode.id))
+
+    _collect_from_track(tr, 0.0, target_lid, set())
+    if not raw_segs:
+        return []
+
+    bounds = sorted({pt for s, e, *_ in raw_segs for pt in (s, e)})
+    out: list[TrackChordSpan] = []
+    for i in range(len(bounds) - 1):
+        b0, b1 = bounds[i], bounds[i + 1]
+        if b1 - b0 <= 1e-4:
+            continue
+        mid = 0.5 * (b0 + b1)
+        pitches_acc: set[int] = set()
+        span_key = str(default_key or "C major")
+        span_cid = ""
+        span_pid = ""
+        for rs, re_, rp, rk, rcid, rpid in raw_segs:
+            if rs - 1e-4 <= mid < re_ - 1e-4:
+                pitches_acc.update(rp)
+                span_key = rk
+                span_cid = rcid
+                span_pid = rpid
+        if not pitches_acc:
+            continue
+        pcs = frozenset(p % 12 for p in pitches_acc)
+        sym, rpc = _symbol_and_root_for_pitches(sorted(pitches_acc), key_str=span_key)
+        p_frozen = frozenset(pitches_acc)
+        if (
+            out
+            and abs(out[-1].end_beat - b0) <= 1e-3
+            and out[-1].pcs == pcs
+            and out[-1].key_str == span_key
+            and out[-1].chord_symbol == sym
+        ):
+            prev = out[-1]
+            out[-1] = TrackChordSpan(
+                start_beat=prev.start_beat,
+                end_beat=round(b1, 4),
+                pitches=prev.pitches | p_frozen,
+                pcs=prev.pcs,
+                root_pc=prev.root_pc,
+                chord_symbol=prev.chord_symbol,
+                key_str=prev.key_str,
+                clip_id=prev.clip_id,
+                phrase_id=prev.phrase_id,
+            )
+        else:
+            out.append(
+                TrackChordSpan(
+                    start_beat=round(b0, 4),
+                    end_beat=round(b1, 4),
+                    pitches=p_frozen,
+                    pcs=pcs,
+                    root_pc=rpc,
+                    chord_symbol=sym,
+                    key_str=span_key,
+                    clip_id=span_cid,
+                    phrase_id=span_pid,
+                )
+            )
+    return out
+
+
+def resolve_track_harmony_at_beat(
+    spans: Sequence[TrackChordSpan],
+    beat: float,
+) -> TrackChordSpan | None:
+    """Return the active `TrackChordSpan` covering `beat`, or `None` in unannotated gaps."""
+    t = float(beat)
+    for sp in spans:
+        if sp.start_beat - 1e-4 <= t < sp.end_beat - 1e-4:
+            return sp
+    return None
+
+
+def track_harmony_is_allowed(
+    spans: Sequence[TrackChordSpan],
+    beat: float,
+    pitch: int,
+) -> bool:
+    """Return True if `pitch` is allowed at `beat` under full-track harmony `Lock` (`SPEC-088`).
+
+    Empty gaps outside all chord spans remain freely editable so partial chord tracks never deadlock.
+    """
+    if not spans:
+        return True
+    sp = resolve_track_harmony_at_beat(spans, beat)
+    if sp is None:
+        return True
+    return (int(pitch) % 12) in sp.pcs
+
+
+def track_harmony_max_dur(
+    spans: Sequence[TrackChordSpan],
+    beat: float,
+    pitch: int,
+    desired_dur: float,
+) -> float:
+    """Clamp `desired_dur` cleanly before the first subsequent chord span forbidding `pitch % 12`."""
+    d_want = max(0.125, float(desired_dur))
+    if not spans:
+        return d_want
+    t0 = float(beat)
+    t_end = t0 + d_want
+    pc = int(pitch) % 12
+    for sp in spans:
+        if sp.end_beat <= t0 + 1e-4:
+            continue
+        if sp.start_beat >= t_end - 1e-4:
+            break
+        if pc not in sp.pcs:
+            if sp.start_beat <= t0 + 1e-4:
+                return 0.0
+            return max(0.25, round(sp.start_beat - t0, 4))
+    return d_want
+
+
+def track_harmony_nearest_pitch(
+    spans: Sequence[TrackChordSpan],
+    beat: float,
+    pitch: int,
+    *,
+    lo: int = 24,
+    hi: int = 108,
+) -> int:
+    """Snap `pitch` to the nearest allowed chord pitch at `beat` (or unchanged if in gap)."""
+    p_int = max(lo, min(hi, int(pitch)))
+    sp = resolve_track_harmony_at_beat(spans, beat)
+    if sp is None or (p_int % 12) in sp.pcs:
+        return p_int
+    best_p = p_int
+    best_d = 999
+    for cand in range(lo, hi + 1):
+        if (cand % 12) in sp.pcs:
+            d = abs(cand - p_int)
+            if d < best_d:
+                best_d = d
+                best_p = cand
+    return best_p

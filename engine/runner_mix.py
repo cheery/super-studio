@@ -9,6 +9,7 @@ import os
 import threading
 
 from core.tempo_map import TempoMap
+from core.track_harmony import chord_lane_ids, is_chord_lane
 from .audio_io import ensure_stereo_f32
 from .runner_shared import *  # noqa: F401,F403
 
@@ -123,8 +124,12 @@ class RunnerMixMixin:
 
         ov_for_tr = (lane_overrides or {}).get(track_id) or {}
         lane_ms: dict[str, tuple[bool, bool]] = {}
+        chord_lids: set[str] = set()
         for ln in tr.payload.get("lanes") or ():
             lid = str(ln.get("lane_id") or "")
+            if is_chord_lane(ln):
+                chord_lids.add(lid)
+                continue
             if lid in ov_for_tr:
                 m_f, s_f = ov_for_tr[lid]
                 lane_ms[lid] = (bool(m_f), bool(s_f))
@@ -137,6 +142,8 @@ class RunnerMixMixin:
 
         for clip in tr.payload.get("clips") or ():
             clid = str(clip.get("lane_id") or "")
+            if clid in chord_lids:
+                continue
             if clid in lane_ms:
                 l_mut, l_sol = lane_ms[clid]
                 if l_mut or (any_lane_solo and not l_sol):
@@ -1830,6 +1837,7 @@ class RunnerMixMixin:
             raise ValueError(f"Track `{track_id}` is derived; thaw it before freezing drafts.")
 
         clips = [dict(c) for c in (tr.payload.get("clips") or ())]
+        chord_lids = chord_lane_ids(tr)
         voices = graph.nodes(kind="voice")
         default_vid = voices[0].id if voices else ""
         frozen_ids: list[str] = []
@@ -1838,6 +1846,8 @@ class RunnerMixMixin:
         changed = False
 
         for cl in clips:
+            if str(cl.get("lane_id") or "") in chord_lids:
+                continue
             src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "")
             if not src_id or src_id not in graph:
                 continue

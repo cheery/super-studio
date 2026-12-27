@@ -706,6 +706,18 @@ def _normalize_track(payload: Any) -> dict[str, Any]:
             lane_entry["mute"] = True
         if bool(ln.get("solo", False)):
             lane_entry["solo"] = True
+        raw_role = ln.get("role")
+        if raw_role is not None and str(raw_role).strip():
+            role_s = _require_str("track", f"lanes[{idx}].role", raw_role, allow_empty=False).strip().lower()
+            if role_s != "chords":
+                raise PayloadValidationError(
+                    f"`track.lanes[{idx}].role` must be 'chords', got `{role_s}`"
+                )
+            lane_entry["role"] = role_s
+        if bool(ln.get("collapsed", False)):
+            lane_entry["collapsed"] = True
+        if bool(ln.get("audition", False)):
+            lane_entry["audition"] = True
         lanes.append(lane_entry)
 
     raw_clips = d.get("clips", [])

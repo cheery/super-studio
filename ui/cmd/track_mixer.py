@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 
+from core.track_harmony import is_chord_lane
 from .shared import *  # noqa: F401,F403
 
 
@@ -95,6 +96,16 @@ class CmdTrackMixerMixin:
                     target["solo"] = True
                 else:
                     target.pop("solo", None)
+            if "collapsed" in kw:
+                if _as_bool(kw.get("collapsed"), False):
+                    target["collapsed"] = True
+                else:
+                    target.pop("collapsed", None)
+            if "audition" in kw:
+                if _as_bool(kw.get("audition"), False):
+                    target["audition"] = True
+                else:
+                    target.pop("audition", None)
             upd_clips = _as_bool(kw.get("update_clips"), True)
             if upd_clips and new_ch != old_ch:
                 clips = [dict(cl) for cl in (tp.get("clips") or [])]
@@ -105,19 +116,14 @@ class CmdTrackMixerMixin:
             tp["lanes"] = lanes
             res = c.update_node(tid, {"payload": tp})
             canon_kw: dict[str, Any] = {"lane_id": lid, "label": target["label"], "channel": new_ch}
-            if "voice" in kw:
-                v_raw = str(kw.get("voice") or "").strip()
-                if v_raw:
-                    vid_r = self._resolve_node_ref(v_raw)
-                    if g.get(vid_r).kind != "voice":
-                        raise TypeError(f"Expected `voice` node, got `{g.get(vid_r).kind}` ({vid_r})")
-                    target["default_voice_id"] = vid_r
-                else:
-                    target.pop("default_voice_id", None)
             if "mute" in kw:
                 canon_kw["mute"] = bool(target.get("mute", False))
             if "solo" in kw:
                 canon_kw["solo"] = bool(target.get("solo", False))
+            if "collapsed" in kw:
+                canon_kw["collapsed"] = bool(target.get("collapsed", False))
+            if "audition" in kw:
+                canon_kw["audition"] = bool(target.get("audition", False))
             canon = format_command("track.update_lane", tid, **canon_kw)
             ms_bits: list[str] = []
             if target.get("mute"):
@@ -220,12 +226,17 @@ class CmdTrackMixerMixin:
                 raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
             if src.kind not in ("realization", "track", "phrase"):
                 raise TypeError(f"Clip source must be `realization`, `phrase`, or `track`, got `{src.kind}` ({src_id})")
-            render_take = _as_bool(kw.get("render"), False)
+            tp = tr.payload_copy()
+            lanes = list(tp.get("lanes") or [])
+            lane_id = kw.get("lane") or (lanes[0]["lane_id"] if lanes else "lane_1")
+            lane_obj = next((ln for ln in lanes if ln.get("lane_id") == lane_id), None)
+            on_chord_lane = is_chord_lane(lane_obj)
+            render_take = False if on_chord_lane else _as_bool(kw.get("render"), False)
             voice_nid = ""
             reused_take: bool | None = None
             queued_take_ids: list[str] = []
             resolved_take_id: str | None = None
-            if src.kind == "phrase":
+            if src.kind == "phrase" and not on_chord_lane:
                 raw_v = str(kw.get("voice") or "").strip()
                 if raw_v:
                     voice_nid = self._resolve_node_ref(raw_v)
@@ -257,13 +268,11 @@ class CmdTrackMixerMixin:
                     src = take_node
                     src_id = take_node.id
                     voice_nid = ""
-            tp = tr.payload_copy()
-            lanes = list(tp.get("lanes") or [])
-            lane_id = kw.get("lane") or (lanes[0]["lane_id"] if lanes else "lane_1")
-            lane_obj = next((ln for ln in lanes if ln.get("lane_id") == lane_id), None)
             # Nested `track` clips default to `channel=""` so they preserve all inner Mixer channels!
             if "channel" in kw:
                 channel = str(kw["channel"]).strip()
+            elif on_chord_lane:
+                channel = "chords"
             elif src.kind == "track":
                 channel = ""
             else:
