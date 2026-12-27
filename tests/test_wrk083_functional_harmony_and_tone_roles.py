@@ -284,3 +284,60 @@ def test_wrk083_gesso_harmony_studio_and_piano_roll_mask_roles(tmp_path: Path) -
             assert FUNCTION_COLORS["modal_color"] == 0x06B6D4
     finally:
         studio.close()
+
+
+def test_wrk085_split_topbar_root_mode_and_instant_harmony_audition(tmp_path: Path) -> None:
+    """WRK-085: Topbar `#key` splits into Root + all 7 Modes, chord cards/substitutes audition live, and `▶ Hear` plays progression."""
+    with GessoStudioApp(tmp_path / "proj_wrk085", enable_audio=True, start_audio_device=False) as studio:
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert "top_key_sel" in wmap and "top_mode_sel" in wmap
+
+            # Select Root `D` + Mode `dorian` -> `#project.key == "D dorian"`
+            studio.notebook.handle_event({"type": "widget_event", "id": "top_key_sel", "kind": "dropdown", "value": "D"})
+            studio.notebook.handle_event({"type": "widget_event", "id": "top_mode_sel", "kind": "dropdown", "value": "dorian"})
+            assert studio._get_key() == "D dorian"
+
+            # Switch Mode alone to `lydian` -> `#project.key == "D lydian"`
+            studio.notebook.handle_event({"type": "widget_event", "id": "top_mode_sel", "kind": "dropdown", "value": "lydian"})
+            assert studio._get_key() == "D lydian"
+
+            # Backward-compatible full-string event on `top_key_sel` still works
+            studio.notebook.handle_event({"type": "widget_event", "id": "top_key_sel", "kind": "dropdown", "value": "D dorian"})
+            assert studio._get_key() == "D dorian"
+
+            # Open `ƒ Lab` -> `♫ Chd`, click a chord card -> triggers live polyphonic audition!
+            assert studio.run_command("view.lab").ok
+            studio._lab_right_tab = "chords"
+            studio._lab_chd_prog = "i | IV | VII | i"
+            studio._lab_chd_voicing = "smooth"
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert "btn_lab_chd_hear" in wmap
+            Path("/tmp/wrk085_split_key_and_3step_harmony.png").write_bytes(ui.render_png())
+
+            r_slot = wmap["btn_lab_chd_slot_1"]["rect"]
+            ui.click(r_slot[0] + r_slot[2] * 0.5, r_slot[1] + r_slot[3] * 0.5)
+            m_aud = studio.step_playback_headless(4096)
+            aud_p = m_aud.get("audition_peak") or (0.0, 0.0)
+            assert max(float(aud_p[0]), float(aud_p[1])) > 0.01
+
+            # Click `▶ Hear` -> plays full progression through live audio BEFORE creating a board block!
+            r_hr = wmap["btn_lab_chd_hear"]["rect"]
+            ui.click(r_hr[0] + r_hr[2] * 0.5, r_hr[1] + r_hr[3] * 0.5)
+            assert studio.is_playing and studio._lab_chd_hearing
+            m_play = studio.step_playback_headless(12000)
+            assert float(m_play.get("master_peak", 0.0)) > 0.01
+
+            # Click `■ Stop` -> stops preview cleanly
+            msgs2 = studio.notebook.build_update_messages()
+            ui.apply(msgs2)
+            wmap2 = {w["id"]: w for w in msgs2[-1]["doc"]["widgets"]}
+            assert wmap2["btn_lab_chd_hear"]["label"] == "■ Stop"
+            r_st = wmap2["btn_lab_chd_hear"]["rect"]
+            ui.click(r_st[0] + r_st[2] * 0.5, r_st[1] + r_st[3] * 0.5)
+            assert not studio.is_playing and not studio._lab_chd_hearing

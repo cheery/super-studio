@@ -217,6 +217,22 @@ SCORE_DUR_OPTIONS: list[tuple[str, str]] = [
     ("0.5", "1/8"),
     ("0.25", "1/16"),
 ]
+KEY_ROOT_OPTIONS: list[tuple[str, str]] = [
+    ("C", "C"), ("C#", "C#"), ("D", "D"), ("Eb", "Eb"),
+    ("E", "E"), ("F", "F"), ("F#", "F#"), ("G", "G"),
+    ("Ab", "Ab"), ("A", "A"), ("Bb", "Bb"), ("B", "B"),
+]
+
+KEY_MODE_OPTIONS: list[tuple[str, str]] = [
+    ("major", "Major"),
+    ("minor", "Minor"),
+    ("dorian", "Dorian"),
+    ("lydian", "Lydian"),
+    ("mixolydian", "Mixol."),
+    ("phrygian", "Phryg."),
+    ("locrian", "Locrian"),
+]
+
 SCORE_KEY_OPTIONS: list[tuple[str, str]] = [
     ("", "#key"),
     ("C major", "C maj"),
@@ -394,6 +410,8 @@ __all__ = [
     "SCALE_INTERVALS",
     "SCORE_CLEF_OPTIONS",
     "SCORE_DUR_OPTIONS",
+    "KEY_ROOT_OPTIONS",
+    "KEY_MODE_OPTIONS",
     "SCORE_KEY_OPTIONS",
     "SC_HSCROLL_H",
     "SC_RAIL_W",

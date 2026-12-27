@@ -17,6 +17,11 @@
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-067`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
 
+### WRK-085: [Local] Split Topbar `#key` (Root + All 7 Modes) & Instant-Audition 3-Step Harmony Studio (`SPEC-081`)
+- **Because:** Topbar `#key` previously offered only Major/Minor keys (leaving Dorian, Lydian, Mixolydian, Phrygian, and Locrian inaccessible from the UI menu), and `♫ Chd` Harmony Studio required dropping a block onto the Motif Board before hearing chord cards or substitutes.
+- **Spec:** `specs/081-functional-harmony-chord-generator-and-tone-roles.md`
+- **Postcondition:** Split Topbar `#key` into 12-root `top_key_sel` (backward-compatible with full `"F major"` events) + 7-mode `top_mode_sel` (`Major/Minor/Dorian/Lydian/Mixol./Phryg./Locrian`) via `KEY_ROOT_OPTIONS`/`KEY_MODE_OPTIONS` (`ui/gesso/shared.py`), `_render_topbar_key_controls()` (`ui/gesso/harmony_lab.py`, shrinking `ui/gesso_app.py` to `1975 L`), and `_on_top_key_sel`/`_on_top_mode_sel` (`ui/gesso/handlers_editors.py`); added instant polyphonic chord audition on every chord card, substitute pill, octave, and voicing change plus a **`▶ Hear` / `■ Stop`** live progression preview button and 3-step visual grouping (`1 · Generate / From Melody` · `2 · Click Card = Hear · Pin · Swap` · `3 · Voicing, Hear & Drop`) in `ui/gesso/harmony_lab.py` — verified by `test_wrk085_split_topbar_root_mode_and_instant_harmony_audition` + harmony/lab/headless suites (`18 passed`), visually inspected `/tmp/wrk085_split_key_and_3step_harmony.png` (zero overlap/tofu), and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
+
 ### WRK-084: [Local] Universal Node Duplication (`node.duplicate` & DAG Right-Click `✦ Duplicate as New`) (`SPEC-082`)
 - **Because:** Right-clicking a `phrase`, `voice`, `track`, `mix_board`, `mix_channel`, `fx_chain`, `curve`, `score`, `decimal`, `text`, or `realization` on the DAG Canvas or Outliner offered no universal `"Duplicate as New"` action to clone any node cleanly into an independent editable copy.
 - **Spec:** `specs/082-universal-node-duplicate.md`

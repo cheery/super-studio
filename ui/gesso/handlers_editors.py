@@ -96,9 +96,8 @@ class GessoEditorHandlersMixin:
                 return
             self.run_command(format_command("node.set", "#project.bpm", raw), ctx=ctx)
 
-        @nb.on_change("top_key_sel")
-        def _on_top_key_sel(ctx: Any) -> None:
-            val = str(ctx.value("top_key_sel")).strip()
+        def _apply_top_key_str(ctx: Any, new_key: str) -> None:
+            val = (new_key or "").strip()
             if not val or val == self._get_key():
                 return
             kn = self._key_node()
@@ -109,6 +108,25 @@ class GessoEditorHandlersMixin:
                 if new_id:
                     self.run_command(format_command("node.replace", kn.id, new_id), ctx=ctx, toast=False)
             self.run_command(format_command("node.set", "#project.key", val), ctx=ctx)
+
+        @nb.on_change("top_key_sel")
+        def _on_top_key_sel(ctx: Any) -> None:
+            val = str(ctx.value("top_key_sel")).strip()
+            if not val:
+                return
+            if " " in val:
+                _apply_top_key_str(ctx, val)
+                return
+            _r_cur, mode_cur = self._split_key_root_mode(self._get_key())
+            _apply_top_key_str(ctx, f"{val} {mode_cur}")
+
+        @nb.on_change("top_mode_sel")
+        def _on_top_mode_sel(ctx: Any) -> None:
+            mode_v = str(ctx.value("top_mode_sel")).strip().lower()
+            if not mode_v:
+                return
+            root_cur, _m_cur = self._split_key_root_mode(self._get_key())
+            _apply_top_key_str(ctx, f"{root_cur} {mode_v}")
 
         @nb.on_click("btn_play")
         def _on_btn_play(_ctx: Any) -> None:

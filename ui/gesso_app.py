@@ -1816,30 +1816,8 @@ class GessoStudioApp(
         if bpm_node is not None:
             sc.hit_region(f"node:{bpm_node.id}", *bpm_box, capture_drag=False, cursor="pointer")
 
-        # #key chip: 1-click key dropdown + right-clickable badge -> NodeContextMenu (`BUG-044`)
-        key_node = self._key_node()
-        key_derived = key_node is not None and key_node.is_derived
-        key_box = (576.0, 9.0, 136.0, 32.0)
-        sc.rounded_rect(
-            *key_box, corner_radius=5,
-            fill=C.from_hex(0x131B2E if key_derived else 0x0F172A),
-            border_width=1.1,
-            border_color=C.from_hex(0x818CF8 if key_derived else 0x334155),
-        )
-        prefix_k = "ƒ#" if key_derived else "#key"
-        sc.text(
-            581, 18,
-            prefix_k,
-            font_size=10.0, mono=True, bold=key_derived,
-            color=C.from_hex(0xC7D2FE if key_derived else 0x94A3B8),
-        )
-        cur_k = self._get_key()
-        top_key_opts = [(k, lbl) for k, lbl in SCORE_KEY_OPTIONS if k]
-        if cur_k and not any(k == cur_k for k, _ in top_key_opts):
-            top_key_opts.insert(0, (cur_k, cur_k[:9]))
-        nb.dropdown("top_key_sel", "", top_key_opts, value=cur_k or "C major", rect=(612.0, 11.0, 96.0, 28.0))
-        if key_node is not None:
-            sc.hit_region(f"node:{key_node.id}", 576.0, 9.0, 36.0, 32.0, capture_drag=False, cursor="pointer")
+        # #key chip: split Root (`top_key_sel`) + Mode (`top_mode_sel`) selector (`WRK-085`)
+        self._render_topbar_key_controls(ctx, C)
 
         play_rect = (720.0, 11.0, 86.0, 28.0)
         nb.button(
