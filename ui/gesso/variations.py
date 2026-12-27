@@ -32,6 +32,39 @@ class GessoVariationsMixin:
             self._focus_node(pid, open_editor=True)
             self._sync_render_anchor()
 
+    def _hook_track_section(self, data: Mapping[str, Any]) -> None:
+        """Select newly packed Section clip (or unpacked clips) and optionally open the Section Track (`WRK-091`)."""
+        cids = [str(x) for x in (data.get("clip_ids") or ()) if str(x)]
+        aids = [str(x) for x in (data.get("auto_ids") or ()) if str(x)]
+        self._tr_selected_clip_ids = set(cids)
+        self._tr_selected_auto_ids = set(aids)
+        self._mark_track_selection_changed()
+        if data.get("open") and data.get("section_track_id") and str(data["section_track_id"]) in self.controller.graph:
+            self._focus_node(str(data["section_track_id"]), open_editor=True)
+
+    def _track_make_section_from_selection(self, ctx: Any) -> None:
+        tr = self._active_track()
+        cids = sorted(self._tr_selected_clip_ids)
+        if tr is None or not tr.is_editable or not cids:
+            return
+        aids = sorted(self._tr_selected_auto_ids)
+        self.run_command(
+            format_command(
+                "track.make_section",
+                tr.id,
+                clips=",".join(cids),
+                autos=",".join(aids) if aids else None,
+            ),
+            ctx=ctx,
+        )
+
+    def _track_unpack_selected_section(self, ctx: Any) -> None:
+        tr = self._active_track()
+        cid = self._tr_selected_clip_id
+        if tr is None or not tr.is_editable or not cid:
+            return
+        self.run_command(format_command("track.unpack_section", tr.id, clip_id=cid), ctx=ctx)
+
     def _wire_variation_handlers(self, nb: Any) -> None:
         self._wire_step_elektron_handlers(nb)
 
@@ -49,6 +82,14 @@ class GessoVariationsMixin:
         @nb.on_click("btn_tr_split")
         def _on_tr_split(ctx: Any) -> None:
             self._track_split_selected(ctx)
+
+        @nb.on_click("btn_tr_make_section")
+        def _on_tr_make_section(ctx: Any) -> None:
+            self._track_make_section_from_selection(ctx)
+
+        @nb.on_click("btn_tr_unpack_section")
+        def _on_tr_unpack_section(ctx: Any) -> None:
+            self._track_unpack_selected_section(ctx)
 
         @nb.on_click("btn_tr_fade_in")
         def _on_tr_fade_in(ctx: Any) -> None:
@@ -266,17 +307,41 @@ class GessoVariationsMixin:
             self._tr_selected_clip_ids = {str(res.data["right_clip_id"])}
 
     def _build_track_clip_context_items(self, node: Node) -> list[tuple[str, str, int]]:
-        """Return Track clip-scoped variation/split items when right-clicking a selected Track clip."""
+        """Return Track clip-scoped section/variation/split items when right-clicking selected Track clip(s)."""
         focal = self._focal_node()
         if self.view_mode != "editor" or focal is None or focal.kind != "track" or not focal.is_editable:
             return []
-        cid = self._tr_selected_clip_id
-        if not cid:
+        sel_cids = sorted(self._tr_selected_clip_ids)
+        if not sel_cids:
             return []
-        cl = next((c for c in (focal.payload.get("clips") or ()) if str(c.get("clip_id")) == cid), None)
-        if cl is None or str(cl.get("source_node_id") or cl.get("realization_id") or "") != node.id:
+        clips_map = {str(c.get("clip_id")): c for c in (focal.payload.get("clips") or ())}
+        sel_clips = [clips_map[c] for c in sel_cids if c in clips_map]
+        if not sel_clips or not any(str(c.get("source_node_id") or c.get("realization_id") or "") == node.id for c in sel_clips):
             return []
+
         out: list[tuple[str, str, int]] = []
+        sel_aids = sorted(self._tr_selected_auto_ids)
+        if len(sel_clips) > 1 or node.kind != "track":
+            lbl_sec = f"⊞ Make Section ({len(sel_clips)} clips)" if len(sel_clips) > 1 else "⊞ Make Section from Clip"
+            out.append(
+                (
+                    lbl_sec,
+                    format_command(
+                        "track.make_section",
+                        focal.id,
+                        clips=",".join(sel_cids),
+                        autos=",".join(sel_aids) if sel_aids else None,
+                    ),
+                    0x0D9488,
+                )
+            )
+        if len(sel_clips) == 1 and node.kind == "track":
+            out.append(("⊟ Unpack Section to Track", format_command("track.unpack_section", focal.id, clip_id=sel_cids[0]), 0x0D9488))
+        if len(sel_clips) != 1:
+            return out
+
+        cid = sel_cids[0]
+        cl = sel_clips[0]
         has_phrase_origin = (
             node.kind == "realization"
             and node.is_derived
@@ -342,6 +407,10 @@ class GessoVariationsMixin:
             and bool((src_n.origin.inputs or {}).get("phrase"))
         )
         btns: list[tuple[str, str, int, float]] = []
+        if src_n is not None and src_n.kind == "track":
+            btns.append(("btn_tr_unpack_section", "⊟ Unpack", 0x0D9488, 68.0))
+        else:
+            btns.append(("btn_tr_make_section", "⊞ Section", 0x0D9488, 70.0))
         if can_fork:
             btns.append(("btn_tr_fork_var", "✦ Fork", 0x10B981, 56.0))
             btns.append(("btn_tr_cont", "→ Cont", 0x0EA5E9, 56.0))

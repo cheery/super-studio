@@ -111,6 +111,45 @@ def _unique_clip_id(clips: Sequence[Mapping[str, Any]], suffix: str) -> str:
         idx += 1
 
 
+def _next_section_track_name(graph: Any, base_name: str = "Section") -> str:
+    root = str(base_name or "Section").strip() or "Section"
+    existing = {str(n.name or n.payload.get("name") or "") for n in graph.nodes(kind="track")}
+    idx = 1
+    while True:
+        cand = f"{root} {idx}"
+        if cand not in existing:
+            return cand
+        idx += 1
+
+
+def _clip_span_beats(graph: Any, clip: Mapping[str, Any], bpm: float, fallback_bpb: float = 4.0) -> float:
+    src_id = str(clip.get("source_node_id") or clip.get("realization_id") or "")
+    if not src_id or src_id not in graph:
+        return fallback_bpb
+    node = graph.get(src_id)
+    if node.kind == "realization":
+        return _clip_core_beats(clip, node, bpm)
+    if node.kind == "phrase":
+        bars = max(0.25, float(Decimal(str(node.payload.get("length_bars", 4)))))
+        return bars * beats_per_bar(str(node.payload.get("time_sig") or "4/4"))
+    if node.kind == "track":
+        bpb = beats_per_bar(str(node.payload.get("time_sig") or "4/4"))
+        bars = max(1.0, float(Decimal(str(node.payload.get("length_bars", 4)))))
+        max_b = bars * bpb
+        for sub_cl in node.payload.get("clips") or ():
+            sb = float(Decimal(str(sub_cl.get("start_beat", 0))))
+            sub_id = str(sub_cl.get("source_node_id") or sub_cl.get("realization_id") or "")
+            if sub_id and sub_id in graph and sub_id != node.id:
+                sub_n = graph.get(sub_id)
+                if sub_n.kind == "realization":
+                    max_b = max(max_b, sb + _clip_core_beats(sub_cl, sub_n, bpm))
+                elif sub_n.kind == "phrase":
+                    sb_bars = max(0.25, float(Decimal(str(sub_n.payload.get("length_bars", 4)))))
+                    max_b = max(max_b, sb + sb_bars * beats_per_bar(str(sub_n.payload.get("time_sig") or "4/4")))
+        return max(0.25, max_b)
+    return fallback_bpb
+
+
 class CmdVariationsMixin:
     def _dispatch_variations(
         self,
@@ -663,5 +702,237 @@ class CmdVariationsMixin:
             }
             canon = format_command("track.quick_var_clip", tid, cid, mode=mode, **({"async": True} if async_m else {}))
             return f"Quick variation `{tag_lbl}` -> {new_take.id}", data, True, canon
+
+        if v == "track.make_section":
+            if len(args) < 1:
+                raise ValueError("Usage: track.make_section <track_id> clips=c1,c2,... [autos=a1,...] [name=<str>] [lane=<lane_id>] [open=true|false]")
+            tid = args[0]
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise ValueError(f"`{tid}` is a `{tr.kind}`, expected `track`")
+            if not tr.is_editable:
+                raise ImmutableNodeError(f"Track `{tid}` is immutable; thaw it first.")
+            req_cids = [x.strip() for x in str(kw.get("clips", "")).split(",") if x.strip()]
+            req_aids = [x.strip() for x in str(kw.get("autos", "")).split(",") if x.strip()]
+            if not req_cids:
+                raise ValueError("`track.make_section` requires at least one clip in `clips=c1,c2,...`")
+            tp = copy.deepcopy(tr.payload)
+            all_clips = list(tp.get("clips") or [])
+            all_autos = list(tp.get("automations") or [])
+            all_lanes = list(tp.get("lanes") or [])
+            clip_by_id = {str(cl.get("clip_id")): cl for cl in all_clips}
+            auto_by_id = {str(au.get("auto_id")): au for au in all_autos}
+            missing_c = [cid for cid in req_cids if cid not in clip_by_id]
+            if missing_c:
+                raise ValueError(f"Clip(s) not found on `{tid}`: {', '.join(missing_c)}")
+            missing_a = [aid for aid in req_aids if aid not in auto_by_id]
+            if missing_a:
+                raise ValueError(f"Automation(s) not found on `{tid}`: {', '.join(missing_a)}")
+
+            sel_cset = set(req_cids)
+            sel_aset = set(req_aids)
+            sel_clips = [copy.deepcopy(cl) for cl in all_clips if str(cl.get("clip_id")) in sel_cset]
+            sel_autos = [copy.deepcopy(au) for au in all_autos if str(au.get("auto_id")) in sel_aset]
+            bpm = _project_bpm(g)
+            ts = str(tp.get("time_sig") or "4/4")
+            bpb = beats_per_bar(ts)
+
+            starts = [Decimal(str(cl.get("start_beat", "0"))) for cl in sel_clips]
+            starts.extend(Decimal(str(au.get("start_beat", "0"))) for au in sel_autos)
+            min_beat = min(starts)
+
+            max_end = float(min_beat) + bpb
+            for cl in sel_clips:
+                sb_f = float(Decimal(str(cl.get("start_beat", "0"))))
+                max_end = max(max_end, sb_f + _clip_span_beats(g, cl, bpm, fallback_bpb=bpb))
+            for au in sel_autos:
+                sb_f = float(Decimal(str(au.get("start_beat", "0"))))
+                dur_f = max(0.25, float(Decimal(str(au.get("dur_beats", "4")))))
+                max_end = max(max_end, sb_f + dur_f)
+
+            span_beats = max(bpb, max_end - float(min_beat))
+            sec_bars = Decimal(str(max(1, int(math.ceil((span_beats - 1e-6) / bpb)))))
+
+            used_lids = {str(cl.get("lane_id") or "") for cl in sel_clips} | {str(au.get("lane_id") or "") for au in sel_autos}
+            sec_lanes = [copy.deepcopy(ln) for ln in all_lanes if str(ln.get("lane_id") or "") in used_lids]
+            if not sec_lanes:
+                sec_lanes = [copy.deepcopy(all_lanes[0])] if all_lanes else [{"lane_id": "lane_1", "label": "Lane 1", "default_channel": "piano"}]
+
+            for cl in sel_clips:
+                shifted = max(Decimal("0"), Decimal(str(cl.get("start_beat", "0"))) - min_beat)
+                cl["start_beat"] = shifted
+            for au in sel_autos:
+                shifted = max(Decimal("0"), Decimal(str(au.get("start_beat", "0"))) - min_beat)
+                au["start_beat"] = shifted
+
+            req_name = str(kw.get("name", "")).strip()
+            sec_name = req_name or _next_section_track_name(g, "Section")
+            target_lane = str(kw.get("lane", "")).strip()
+            if not target_lane or not any(str(ln.get("lane_id")) == target_lane for ln in all_lanes):
+                # Place the section clip on the topmost lane referenced by selected clips
+                lane_order = {str(ln.get("lane_id")): i for i, ln in enumerate(all_lanes)}
+                target_lane = min(
+                    (str(cl.get("lane_id") or "") for cl in sel_clips),
+                    key=lambda lid: lane_order.get(lid, 9999),
+                )
+                if not target_lane and all_lanes:
+                    target_lane = str(all_lanes[0].get("lane_id") or "lane_1")
+
+            undo_before = len(g._undo_stack)
+            sec_node = g.create_node(
+                "track",
+                {
+                    "name": sec_name,
+                    "length_bars": sec_bars,
+                    "time_sig": ts,
+                    "lanes": sec_lanes,
+                    "clips": sel_clips,
+                    "automations": sel_autos,
+                },
+                name=sec_name,
+            )
+
+            rem_clips = [cl for cl in all_clips if str(cl.get("clip_id")) not in sel_cset]
+            rem_autos = [au for au in all_autos if str(au.get("auto_id")) not in sel_aset]
+            new_cid = _unique_clip_id(rem_clips, sec_node.id.split("_")[-1])
+            rem_clips.append(
+                {
+                    "clip_id": new_cid,
+                    "source_node_id": sec_node.id,
+                    "realization_id": sec_node.id,
+                    "lane_id": target_lane,
+                    "channel": "",
+                    "start_beat": min_beat,
+                    "gain_db": Decimal("0"),
+                    "trim_start_sec": Decimal("0"),
+                    "label": sec_name,
+                }
+            )
+            tp["clips"] = rem_clips
+            tp["automations"] = rem_autos
+            g.update_node(tid, payload=tp)
+            _collapse_undo(g, undo_before)
+            c._save()
+
+            open_sec = str(kw.get("open", "false")).strip().lower() in ("1", "true", "yes", "on")
+            data = {
+                "action": "make_section",
+                "track_id": tid,
+                "section_track_id": sec_node.id,
+                "section_name": sec_name,
+                "clip_id": new_cid,
+                "clip_ids": [new_cid],
+                "clip_count": len(sel_clips),
+                "auto_count": len(sel_autos),
+                "length_bars": str(sec_bars),
+                "start_beat": str(min_beat),
+                "open": open_sec,
+                "node": sec_node.to_dict(),
+            }
+            self._call_hook("on_track_section", data)
+            canon = format_command(
+                "track.make_section",
+                tid,
+                clips=",".join(req_cids),
+                autos=",".join(req_aids) if req_aids else None,
+                name=sec_name,
+                lane=target_lane,
+                open=open_sec if open_sec else None,
+            )
+            return f"Created section `{sec_name}` ({len(sel_clips)} clips, {sec_bars} bars) -> {sec_node.id}", data, True, canon
+
+        if v == "track.unpack_section":
+            if len(args) < 1:
+                raise ValueError("Usage: track.unpack_section <track_id> clip_id=<cid>")
+            tid = args[0]
+            cid = str(kw.get("clip_id", "")).strip() or (args[1] if len(args) >= 2 else "")
+            if not cid:
+                raise ValueError("Usage: track.unpack_section <track_id> clip_id=<cid>")
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise ValueError(f"`{tid}` is a `{tr.kind}`, expected `track`")
+            if not tr.is_editable:
+                raise ImmutableNodeError(f"Track `{tid}` is immutable; thaw it first.")
+            tp = copy.deepcopy(tr.payload)
+            all_clips = list(tp.get("clips") or [])
+            all_autos = list(tp.get("automations") or [])
+            all_lanes = list(tp.get("lanes") or [])
+            parent_cl = next((cl for cl in all_clips if str(cl.get("clip_id")) == cid), None)
+            if parent_cl is None:
+                raise ValueError(f"Clip `{cid}` not found on track `{tid}`")
+            src_id = str(parent_cl.get("source_node_id") or parent_cl.get("realization_id") or "")
+            if not src_id or src_id not in g or g.get(src_id).kind != "track":
+                raise ValueError(f"Clip `{cid}` is not a nested track section (source `{src_id}`)")
+            child_tr = g.get(src_id)
+            child_pl = copy.deepcopy(child_tr.payload)
+            base_beat = Decimal(str(parent_cl.get("start_beat", "0")))
+
+            # Map child lanes onto parent track (match by lane_id, else default_channel, else append)
+            lane_by_id = {str(ln.get("lane_id")): ln for ln in all_lanes}
+            lane_by_ch = {str(ln.get("default_channel") or ""): str(ln.get("lane_id")) for ln in all_lanes if ln.get("default_channel")}
+            child_lane_map: dict[str, str] = {}
+            for cln in child_pl.get("lanes") or []:
+                clid = str(cln.get("lane_id") or "")
+                cch = str(cln.get("default_channel") or "")
+                if clid in lane_by_id:
+                    child_lane_map[clid] = clid
+                elif cch and cch in lane_by_ch:
+                    child_lane_map[clid] = lane_by_ch[cch]
+                else:
+                    new_lid = clid or f"lane_{len(all_lanes) + 1}"
+                    while new_lid in lane_by_id:
+                        new_lid = f"{clid}_{len(all_lanes) + 1}"
+                    ln_copy = copy.deepcopy(cln)
+                    ln_copy["lane_id"] = new_lid
+                    all_lanes.append(ln_copy)
+                    lane_by_id[new_lid] = ln_copy
+                    if cch:
+                        lane_by_ch[cch] = new_lid
+                    child_lane_map[clid] = new_lid
+
+            rem_clips = [cl for cl in all_clips if str(cl.get("clip_id")) != cid]
+            new_cids: list[str] = []
+            for scl in child_pl.get("clips") or []:
+                nc = copy.deepcopy(scl)
+                s_src = str(nc.get("source_node_id") or nc.get("realization_id") or "item")
+                nc_id = _unique_clip_id(rem_clips, s_src.split("_")[-1])
+                nc["clip_id"] = nc_id
+                nc["start_beat"] = Decimal(str(nc.get("start_beat", "0"))) + base_beat
+                nc["lane_id"] = child_lane_map.get(str(nc.get("lane_id") or ""), str(parent_cl.get("lane_id") or all_lanes[0]["lane_id"]))
+                rem_clips.append(nc)
+                new_cids.append(nc_id)
+
+            ex_aids = {str(a.get("auto_id", "")) for a in all_autos}
+            new_aids: list[str] = []
+            for sau in child_pl.get("automations") or []:
+                na = copy.deepcopy(sau)
+                idx_a = len(all_autos) + 1
+                while f"auto_{idx_a}" in ex_aids:
+                    idx_a += 1
+                na_id = f"auto_{idx_a}"
+                ex_aids.add(na_id)
+                na["auto_id"] = na_id
+                na["start_beat"] = Decimal(str(na.get("start_beat", "0"))) + base_beat
+                na["lane_id"] = child_lane_map.get(str(na.get("lane_id") or ""), str(parent_cl.get("lane_id") or all_lanes[0]["lane_id"]))
+                all_autos.append(na)
+                new_aids.append(na_id)
+
+            tp["lanes"] = all_lanes
+            tp["clips"] = rem_clips
+            tp["automations"] = all_autos
+            g.update_node(tid, payload=tp)
+            c._save()
+
+            data = {
+                "action": "unpack_section",
+                "track_id": tid,
+                "source_track_id": child_tr.id,
+                "clip_ids": new_cids,
+                "auto_ids": new_aids,
+                "node": g.get(tid).to_dict(),
+            }
+            self._call_hook("on_track_section", data)
+            canon = format_command("track.unpack_section", tid, clip_id=cid)
+            return f"Unpacked `{child_tr.name or child_tr.id}` ({len(new_cids)} clips) onto `{tid}`", data, True, canon
 
         return None

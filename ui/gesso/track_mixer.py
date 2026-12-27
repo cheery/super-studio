@@ -489,6 +489,10 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                     src_id = str(cl.get("source_node_id", ""))
                     self.open_context_menu(src_id if src_id in self.controller.graph else tr.id, sx, sy)
                 elif btn == "left" and tr.is_editable:
+                    src_click = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+                    if clicks >= 2 and not shift_held and src_click in self.controller.graph and self.controller.graph.get(src_click).kind == "track":
+                        self.run_command(format_command("view.focus", src_click, open_editor=True), ctx=ctx, toast=False)
+                        return
                     if self._try_track_cut_clip_at(ctx, tr, cl, beat, fine=shift_held):
                         return
                     total_sel = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)

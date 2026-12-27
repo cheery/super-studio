@@ -1,0 +1,198 @@
+"""Tests for WRK-091 / SPEC-084: Track Selection -> Reusable Nested Section (`track.make_section` & `track.unpack_section`)."""
+from __future__ import annotations
+
+from decimal import Decimal
+from pathlib import Path
+import wave
+
+import numpy as np
+
+from core.graph import ProvenanceGraph
+from ui.commands import CommandBus, StudioApp, format_command
+from ui.gesso_app import GessoStudioApp
+
+
+def _read_wav_f32(path: Path) -> np.ndarray:
+    with wave.open(str(path), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+        nch = wf.getnchannels()
+    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    return arr.reshape(-1, nch)
+
+
+def test_wrk091_make_and_unpack_section_command_undo_and_audio_parity(tmp_path: Path) -> None:
+    """POS-1/POS-2/NEG-1: Grouping multi-lane clips + automation into a nested Section preserves exact audio, 1-step Undo, and clean Unpack."""
+    proj = tmp_path / "proj_sec"
+    app = StudioApp(proj)
+    bus = CommandBus(app)
+    g = app.graph
+
+    # Render two quick guide-synth takes and place them across two lanes starting at beat 16
+    r1 = app.command_render({"phrase_id": "phrase_piano", "voice_id": "voice_piano", "engine_id": "guide_synth", "seed": 1})
+    r2 = app.command_render({"phrase_id": "phrase_vocal", "voice_id": "voice_piano", "engine_id": "guide_synth", "seed": 2})
+    tk1 = str(r1["node"]["id"])
+    tk2 = str(r2["node"]["id"])
+
+    tr = g.get("track_song")
+    tp = dict(tr.payload)
+    tp["length_bars"] = Decimal("12")
+    tp["clips"] = [
+        {
+            "clip_id": "c_intro",
+            "source_node_id": tk1,
+            "realization_id": tk1,
+            "lane_id": "lane_piano",
+            "channel": "piano",
+            "start_beat": Decimal("0"),
+            "gain_db": Decimal("0"),
+            "trim_start_sec": Decimal("0"),
+            "label": "Intro",
+        },
+        {
+            "clip_id": "c_a_pno",
+            "source_node_id": tk1,
+            "realization_id": tk1,
+            "lane_id": "lane_piano",
+            "channel": "piano",
+            "start_beat": Decimal("16"),
+            "gain_db": Decimal("0"),
+            "trim_start_sec": Decimal("0"),
+            "label": "A Piano",
+        },
+        {
+            "clip_id": "c_a_voc",
+            "source_node_id": tk2,
+            "realization_id": tk2,
+            "lane_id": "lane_vocal",
+            "channel": "lead_vocal",
+            "start_beat": Decimal("20"),
+            "gain_db": Decimal("-1"),
+            "trim_start_sec": Decimal("0"),
+            "label": "A Lead",
+        },
+    ]
+    g.update_node(tr.id, payload=tp)
+    ra = bus.execute("track.add_auto track_song channel=piano param=gain_db beat=16 dur=4 from=-6 to=0")
+    assert ra.ok
+    auto_id = str(ra.data["auto_id"])
+
+    # Baseline offline mixdown BEFORE grouping into Section (on cloned graph so undo stack stays pure!)
+    mix_before = app.runner.render_track_against_mixer(ProvenanceGraph.from_dict(g.to_dict()), "track_song", "mix_master")
+    wav_before = _read_wav_f32(Path(mix_before.audio_path))
+
+    # NEG-1: Fail-closed validation checks
+    assert not bus.execute("track.make_section track_song clips=").ok
+    assert not bus.execute("track.make_section track_song clips=does_not_exist").ok
+    assert not bus.execute("track.unpack_section track_song clip_id=c_intro").ok
+
+    # POS-1: Pack `c_a_pno` + `c_a_voc` + `auto_id` into a reusable nested Section!
+    res = bus.execute(f"track.make_section track_song clips=c_a_pno,c_a_voc autos={auto_id}")
+    assert res.ok, res.error
+    sec_id = str(res.data["section_track_id"])
+    sec_cid = str(res.data["clip_id"])
+    assert res.data["section_name"] == "Section 1"
+    assert res.data["start_beat"] == "16"
+
+    sec = g.get(sec_id)
+    assert sec.kind == "track"
+    assert sec.name == "Section 1"
+    assert len(sec.payload["clips"]) == 2
+    assert len(sec.payload["automations"]) == 1
+    # Inner beats shifted cleanly relative to beat 16 -> 0 and 4!
+    inner_starts = sorted(float(c["start_beat"]) for c in sec.payload["clips"])
+    assert inner_starts == [0.0, 4.0]
+    assert float(sec.payload["automations"][0]["start_beat"]) == 0.0
+
+    # Parent track now has `c_intro` + 1 nested `Section 1` clip at beat 16, and 0 top-level automations
+    tr_after = g.get("track_song")
+    assert len(tr_after.payload["clips"]) == 2
+    assert len(tr_after.payload.get("automations") or ()) == 0
+    sec_clip = next(c for c in tr_after.payload["clips"] if c["clip_id"] == sec_cid)
+    assert sec_clip["source_node_id"] == sec_id
+    assert float(sec_clip["start_beat"]) == 16.0
+    assert sec_clip["channel"] == ""
+
+    # Sample-exact audio parity before vs after grouping (on cloned graph so undo stack stays pure!)
+    mix_after = app.runner.render_track_against_mixer(ProvenanceGraph.from_dict(g.to_dict()), "track_song", "mix_master")
+    wav_after = _read_wav_f32(Path(mix_after.audio_path))
+    n_cmp = min(len(wav_before), len(wav_after))
+    assert float(np.max(np.abs(wav_before[:n_cmp] - wav_after[:n_cmp]))) < 1e-4
+
+    # 1-step Undo restores all 3 original clips + 1 auto AND deletes `Section 1` atomically!
+    assert bus.execute("undo").ok
+    assert sec_id not in g
+    assert len(g.get("track_song").payload["clips"]) == 3
+    assert len(g.get("track_song").payload["automations"]) == 1
+
+    # Redo restores `Section 1`, then POS-2 `track.unpack_section` expands clips back at beat 16
+    assert bus.execute("redo").ok
+    assert sec_id in g
+    unp = bus.execute(f"track.unpack_section track_song clip_id={sec_cid}")
+    assert unp.ok, unp.error
+    assert len(unp.data["clip_ids"]) == 2
+    assert len(unp.data["auto_ids"]) == 1
+    assert sec_id in g  # Original section track stays reusable in DAG!
+    tr_unp = g.get("track_song")
+    assert len(tr_unp.payload["clips"]) == 3
+    unp_starts = sorted(float(c["start_beat"]) for c in tr_unp.payload["clips"] if c["clip_id"] != "c_intro")
+    assert unp_starts == [16.0, 20.0]
+
+
+def test_wrk091_gesso_track_bulk_section_button_context_menu_and_pngs(tmp_path: Path) -> None:
+    """Verify `⊞ Section` in Track Bulk Bar, right-click context menu `⊞ Make Section`, `⊟ Unpack`, and clean PNG renders."""
+    with GessoStudioApp(tmp_path / "proj_sec_ui", enable_audio=False) as studio:
+        r1 = studio.controller.command_render({"phrase_id": "phrase_piano", "voice_id": "voice_piano", "engine_id": "guide_synth", "seed": 1})
+        tk1 = str(r1["node"]["id"])
+        r2 = studio.controller.command_render({"phrase_id": "phrase_vocal", "voice_id": "voice_piano", "engine_id": "guide_synth", "seed": 2})
+        tk2 = str(r2["node"]["id"])
+        assert studio.run_command(f"track.add_clip track_song {tk1} lane=lane_piano beat=8").ok
+        assert studio.run_command(f"track.add_clip track_song {tk2} lane=lane_vocal beat=8").ok
+        assert studio.run_command("focus track_song open_editor=true").ok
+
+        tr = studio.controller.graph.get("track_song")
+        cids = [str(c["clip_id"]) for c in tr.payload["clips"]]
+        assert len(cids) >= 2
+
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            # 1. Multi-select 2 clips -> `⊞ Section` appears in Bulk Selection Bar!
+            studio._tr_selected_clip_ids = set(cids[:2])
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert "btn_tr_make_section" in wmap
+            assert wmap["btn_tr_make_section"]["label"] == "⊞ Section"
+            Path("/tmp/wrk091_track_bulk_make_section.png").write_bytes(ui.render_png())
+
+            # 2. Right-click context menu on selected clip offers `⊞ Make Section (2 clips)`
+            first_src = str(tr.payload["clips"][0]["source_node_id"])
+            ctx_items = studio._build_track_clip_context_items(studio.controller.graph.get(first_src))
+            assert any("Make Section (2 clips)" in lbl for lbl, _cmd, _col in ctx_items)
+            studio.open_context_menu(first_src, 360.0, 240.0)
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/wrk091_track_ctx_make_section.png").write_bytes(ui.render_png())
+            studio._context_menu = None
+            ui.apply(studio.notebook.build_update_messages())
+
+            # 3. Click `⊞ Section` -> creates nested Section 1, selects it, and switches single-clip bar to `⊟ Unpack`!
+            r_btn = wmap["btn_tr_make_section"]["rect"]
+            ui.click(r_btn[0] + r_btn[2] * 0.5, r_btn[1] + r_btn[3] * 0.5)
+            msgs2 = studio.notebook.build_update_messages()
+            ui.apply(msgs2)
+            assert len(studio._tr_selected_clip_ids) == 1
+            sec_tr = next((t for t in studio.controller.graph.nodes(kind="track") if t.name == "Section 1"), None)
+            assert sec_tr is not None
+            wmap2 = {w["id"]: w for w in msgs2[-1]["doc"]["widgets"]}
+            assert "btn_tr_unpack_section" in wmap2
+            Path("/tmp/wrk091_track_section_selected_unpack.png").write_bytes(ui.render_png())
+
+            # 4. Context menu on nested section clip offers `⊟ Unpack Section to Track`
+            ctx_sec = studio._build_track_clip_context_items(sec_tr)
+            assert any("Unpack Section" in lbl for lbl, _cmd, _col in ctx_sec)
+
+            # 5. Click `⊟ Unpack` -> expands clips back cleanly!
+            r_unp = wmap2["btn_tr_unpack_section"]["rect"]
+            ui.click(r_unp[0] + r_unp[2] * 0.5, r_unp[1] + r_unp[3] * 0.5)
+            ui.apply(studio.notebook.build_update_messages())
+            assert len(studio.controller.graph.get("track_song").payload["clips"]) == len(cids)
+            assert len(studio._tr_selected_clip_ids) == 2

@@ -795,8 +795,8 @@ class GessoAutomationToolsMixin:
         sc.text(lx + 7.0, bar_y + 9.0, pill_txt, font_size=9.2, mono=True, bold=True, color=C.from_hex(0xF0F9FF))
         lx += pill_w + 6.0
 
-        # Nudge buttons (`←4b`, `←1b`, `1b→`, `4b→`) + `Sel →` (extend to end of track) + Copy/Paste/Dup
-        for wid, lbl, acc, bw in [
+        # Nudge buttons (`←4b`, `←1b`, `1b→`, `4b→`) + `Sel →` + Copy/Dup + `⊞ Section` (`WRK-091`)
+        bulk_btns: list[tuple[str, str, int, float]] = [
             ("btn_tr_nudge_m4", "←4b", 0x334155, 38.0),
             ("btn_tr_nudge_m1", "←1b", 0x334155, 38.0),
             ("btn_tr_nudge_p1", "1b→", 0x334155, 38.0),
@@ -804,7 +804,10 @@ class GessoAutomationToolsMixin:
             ("btn_tr_sel_from_here", "Sel →", 0x0369A1, 50.0),
             ("btn_tr_copy", "Copy", 0x334155, 44.0),
             ("btn_tr_dup", "Dup", 0x4F46E5, 38.0),
-        ]:
+        ]
+        if sel_c > 0:
+            bulk_btns.append(("btn_tr_make_section", "⊞ Section", 0x0D9488, 76.0))
+        for wid, lbl, acc, bw in bulk_btns:
             if lx + bw < max_x - 140.0:
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=(lx, bar_y + 3.0, bw, 26.0))
                 lx += bw + 4.0
