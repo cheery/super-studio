@@ -342,6 +342,22 @@ def test_wrk085_split_topbar_root_mode_and_instant_harmony_audition(tmp_path: Pa
             ui.click(r_st[0] + r_st[2] * 0.5, r_st[1] + r_st[3] * 0.5)
             assert not studio.is_playing and not studio._lab_chd_hearing
 
+            # BUG-096 regression: `▶ Hear` with an active `wasm_synth` cartridge (Decimal note timings!) must not crash!
+            r_wv = studio.run_command("voice.create Rhodes engine=wasm_synth model_ref=gestate_rhodes_v1")
+            assert r_wv.ok
+            studio.selected_voice_id = str(r_wv.data["node"]["id"])
+            studio._lab_chd_prog = "i:3 | IV:1 | VII:2 | i:2"
+            msgs3 = studio.notebook.build_update_messages()
+            ui.apply(msgs3)
+            wmap3 = {w["id"]: w for w in msgs3[-1]["doc"]["widgets"]}
+            r_hr3 = wmap3["btn_lab_chd_hear"]["rect"]
+            ui.click(r_hr3[0] + r_hr3[2] * 0.5, r_hr3[1] + r_hr3[3] * 0.5)
+            assert studio.is_playing and studio._lab_chd_hearing
+            m_wasm = studio.step_playback_headless(12000)
+            assert float(m_wasm.get("master_peak", 0.0)) > 0.01
+            studio._toggle_hear_harmony_progression(studio.notebook.ctx)
+            assert not studio.is_playing and not studio._lab_chd_hearing
+
 
 def test_wrk086_wide_harmony_studio_long_progressions_and_sub_legend(tmp_path: Path) -> None:
     """WRK-086: Readable Harmony explanation, `⇄ Wide` Studio mode, `+ Bar`/`− Bar` up to 16 bars, and Substitute color legend."""

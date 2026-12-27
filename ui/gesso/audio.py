@@ -256,7 +256,7 @@ class GessoAudioMixin:
             voice.content_hash,
             cart.wasm_sha256,
             t_sig,
-            json.dumps(notes_list, sort_keys=True),
+            json.dumps(notes_list, sort_keys=True, default=str),
             round(float(length_bars), 4),
             round(float(bpm), 4),
             round(float(bpb), 4),

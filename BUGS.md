@@ -1,13 +1,19 @@
 # Defect Ledger (`BUGS.md`)
 
 > Rule: Register every non-trivial defect with a permanent `BUG-NNN` ID **before** fixing it. A bug may only be marked `fixed` / `fixed (YYYY-MM-DD)` once `Root cause:` and `Verification:` cite concrete evidence (fail-closed in `tools/gate.py`).
-> Older fixed defects (`BUG-001` – `BUG-079`) are archived verbatim in [BUGS-fixed-2026-12.md](docs/archive/BUGS-fixed-2026-12.md).
+> Older fixed defects (`BUG-001` – `BUG-080`) are archived verbatim in [BUGS-fixed-2026-12.md](docs/archive/BUGS-fixed-2026-12.md).
 
 ## Open
 
 *(No open bugs)*
 
 ## Fixed
+
+### BUG-096: `▶ Hear` Progression Preview in `♫ Chd` Raises `TypeError: Object of type Decimal is not JSON serializable` When Active Voice Is a WASM Synth
+- **Status:** fixed (2026-12-27)
+- **Symptom:** Clicking **`▶ Hear`** / **`▶ Hear Progression`** (`btn_lab_chd_hear`) in `♫ Chd` Harmony Studio raised `TypeError: Object of type Decimal is not JSON serializable` whenever the active chambered Voice was a `wasm_synth` cartridge (e.g. Rhodes, Piano, Pads).
+- **Root cause:** `core/procedural.py::generate_chord_phrase()` emits exact `Decimal` values for `start_beat` and `dur_beats`, whereas `ui/gesso/audio.py::_render_wasm_preview_pcm()` computed its LRU cache key via `json.dumps(notes_list, sort_keys=True)` without `default=str`, failing on `Decimal` note dicts that had not round-tripped through canonical JSON graph serialization. Added `default=str` to `json.dumps(notes_list, sort_keys=True, default=str)` in `ui/gesso/audio.py::_render_wasm_preview_pcm()`.
+- **Verification:** Added a `gestate_rhodes_v1` `wasm_synth` regression check with `:beats` chord durations (`i:3 | IV:1 | VII:2 | i:2`) inside `test_wrk085_split_topbar_root_mode_and_instant_harmony_audition` (`tests/test_wrk083_functional_harmony_and_tone_roles.py`), confirmed `master_peak=0.2334` and clean Start/Stop toggle, ran `pytest -q tests/test_wrk083_functional_harmony_and_tone_roles.py` (`10 passed in 5.91s`), and ran `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
 
 ### BUG-095: Mixer Send Return Channels Show Zero VU Meter Activity During Preview Playback & Live MIDI Audition
 - **Status:** fixed (2026-12-27)
@@ -98,9 +104,3 @@
 - **Symptom:** Launching Super Studio from Ubuntu's desktop icon or Applications menu spawned a separate generic gear icon ("ratas") in the Ubuntu dock instead of grouping the window under `super-studio.desktop`'s icon.
 - **Root cause:** On Ubuntu Wayland (`XDG_SESSION_TYPE=wayland`), `/home/henri/gesso/crates/gesso-window/src/lib.rs` created its `winit 0.30.13` window via `Window::default_attributes().with_title(...)` without ever calling `WindowAttributesExtWayland::with_name` or `WindowAttributesExtX11::with_name`, leaving Wayland `xdg_toplevel.app_id` unset so GNOME Shell could not match the window to `super-studio.desktop` (`StartupWMClass=gesso_watch`). Updated `gesso-window/src/lib.rs` to read `GESSO_APP_ID` (defaulting to `"gesso_watch"`) and set both Wayland `app_id` and X11 `WM_CLASS`, set `GESSO_APP_ID=super-studio` in `tools/launch_super_studio.sh` and `ui/__main__.py`, updated `assets/super-studio.desktop` to `StartupWMClass=super-studio`, rebuilt `/home/henri/gesso/target/release/gesso_watch`, and reinstalled `~/.local/share/applications/super-studio.desktop` + `~/Desktop/super-studio.desktop`.
 - **Verification:** Confirmed `gesso.live.find_watch_binary()` resolves to the rebuilt `/home/henri/gesso/target/release/gesso_watch` containing `GESSO_APP_ID`, reinstalled desktop launcher via `tools/install_desktop_icon.sh`, and ran `pytest -q tests/test_gesso_studio_headless.py` (`6 passed`) + `tools/gate.py` `7/7 PASS` (`0` lamps).
-
-### BUG-080: `Stem Synth v2` Band Context Ignores Specific `target_realization_id`, `draft_phrase` Clip Placement, and Nested Sub-Track Siblings
-- **Status:** fixed (2026-12-25)
-- **Symptom:** Placing two separate takes of the same phrase (e.g. `seed=42` at Bar 1 Verse and `seed=43` at Bar 5 Chorus) on a Track caused both takes to receive Bar 1's band context during `recompute_node` / `render_realization`; draft `(phrase_id, voice_id)` placements (`source_node_id`) and sibling clips inside nested sub-tracks were also ignored.
-- **Root cause:** `engine/runner.py::_collect_sibling_context_clips()` scanned only direct `chosen.payload["clips"]` `realization_id` entries, stopped at the first `(phrase.id, voice.id)` match without accepting `target_realization_id` or `seed`, and did not recurse into nested sub-tracks or inspect draft `source_node_id -> phrase` clips. Upgraded `_collect_sibling_context_clips()` & `_build_sibling_context_wav()` to recursively flatten nested sub-tracks (honoring clip/lane mute, solo, and cumulative beat/gain offsets), read canonical `source_node_id` (realizations, draft phrases, and sub-tracks), and resolve `target_beat` by priority: (1) exact `target_realization_id`, (2) matching `(phrase, voice, seed)` realization, (3) draft `(phrase_id, voice_id)` clip, (4) first `(phrase, voice)` realization; wired `seed=resolved_seed` in `render_realization()` and `target_realization_id=node.id, seed=seed` in `recompute_node()`.
-- **Verification:** Added `test_bug080_band_context_per_take_draft_and_subtrack_resolution` in `tests/test_wrk007_stem_synth_v2.py` verifying two takes of the same phrase at Beat 0 (220 Hz Verse) vs Beat 16 (880 Hz Chorus inside a nested sub-track) each build the exact section's context WAV (`880 Hz` verified via FFT), plus Beat 16 draft-clip resolution before any realization exists; ran `pytest` (`11 passed`) and `tools/gate.py` 7/7 + `--self-test` (`0` lamps).
