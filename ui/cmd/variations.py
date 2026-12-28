@@ -25,6 +25,7 @@ from core.phrase_paint import (
     parse_paint_spans,
 )
 from core.phrase_split import next_split_part_names, split_phrase_payload
+from core.voice_separation import VoiceSeparationConfig, split_phrase_into_voices
 from core.step_seq import transpose_lane_lengths
 from .shared import *  # noqa: F401,F403
 
@@ -1024,6 +1025,98 @@ class CmdVariationsMixin:
                 f' + "{right_name}" ({data["right_bars"]}b, {data["right_notes"]}n)'
             )
             return msg, data, True, canon
+
+        if v == "phrase.split_voices":
+            if not args:
+                raise ValueError(
+                    "Usage: phrase.split_voices <phrase_id> [max_voices=6] [seed=0] [chord_spread=0.0] [keep_orig=true|false]"
+                )
+            pid = self._resolve_node_ref(args[0])
+            if pid not in g:
+                raise ValueError(f"Unknown phrase `{pid}`")
+            pnode = g.get(pid)
+            if pnode.kind != "phrase":
+                raise ValueError(f"`{pid}` is a `{pnode.kind}`, expected `phrase`")
+            raw_notes = list(pnode.payload.get("notes") or [])
+            if not raw_notes:
+                raise ValueError(f"Phrase `{pid}` has no notes to split into voices")
+
+            try:
+                max_voices = int(kw.get("max_voices", 6))
+                seed = int(kw.get("seed", 0))
+                chord_spread = float(kw.get("chord_spread", 0.0))
+                restarts = int(kw.get("restarts", 1))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid voice-separation parameter: {exc}") from exc
+            if max_voices < 1 or max_voices > 16:
+                raise ValueError("`max_voices` must be between 1 and 16")
+            if chord_spread < 0.0:
+                raise ValueError("`chord_spread` must be >= 0.0")
+
+            keep_mode = str(kw.get("keep_orig", "true") or "true").strip().lower()
+            if keep_mode not in ("true", "false"):
+                raise ValueError(f"Invalid keep_orig `{keep_mode}` (expected true|false)")
+            keep_orig = keep_mode == "true"
+            if not keep_orig and (not pnode.is_editable or bool(g.downstream(pid, recursive=False))):
+                raise ValueError(
+                    f"Phrase `{pid}` is derived or referenced downstream; use keep_orig=true"
+                )
+
+            existing_names = [
+                str(n.name or n.payload.get("name") or "").strip()
+                for n in g.nodes(kind="phrase")
+            ]
+            base_lbl = str(pnode.name or pnode.payload.get("name") or pid).strip() or pid
+            cfg = VoiceSeparationConfig(
+                max_voices=max_voices,
+                chord_spread=chord_spread,
+                seed=seed,
+                restarts=max(1, min(8, restarts)),
+            )
+            voice_specs = split_phrase_into_voices(
+                pnode.payload,
+                base_name=base_lbl,
+                existing_names=existing_names,
+                config=cfg,
+            )
+            if not voice_specs:
+                raise ValueError(f"No voice layers extracted from `{pid}`")
+
+            undo_before = len(g._undo_stack)
+            created_ids: list[str] = []
+            created_labels: list[str] = []
+            note_counts: list[int] = []
+            for idx, (v_name, v_payload) in enumerate(voice_specs):
+                if idx == 0 and not keep_orig:
+                    g.update_node(pid, payload=v_payload, name=v_name)
+                    created_ids.append(pid)
+                else:
+                    vn = g.create_node("phrase", v_payload, name=v_name)
+                    created_ids.append(vn.id)
+                created_labels.append(v_name)
+                note_counts.append(len(v_payload.get("notes") or ()))
+            _collapse_undo(g, undo_before)
+            c._save()
+
+            data = {
+                "action": "phrase_split_voices",
+                "source_phrase_id": pid,
+                "voice_phrase_ids": created_ids,
+                "voice_labels": created_labels,
+                "voice_count": len(created_ids),
+                "note_counts": note_counts,
+                "kept_original": keep_orig,
+            }
+            canon = format_command(
+                "phrase.split_voices",
+                pid,
+                max_voices=max_voices if max_voices != 6 else None,
+                seed=seed if seed != 0 else None,
+                chord_spread=chord_spread if chord_spread > 0.0 else None,
+                keep_orig="false" if not keep_orig else None,
+            )
+            parts = ", ".join(f'"{lbl}" ({cnt}n)' for lbl, cnt in zip(created_labels, note_counts))
+            return f"≡ Split {len(created_ids)} voices → {parts}", data, True, canon
 
         if v == "phrase.paint":
             if not args:

@@ -133,6 +133,12 @@ class GessoVariationsMixin:
         def _on_pr_cut_mode(ctx: Any) -> None:
             self._toggle_phrase_cut_mode(ctx)
 
+        @nb.on_click("btn_pr_split_voices")
+        def _on_pr_split_voices(ctx: Any) -> None:
+            phr = self._active_phrase()
+            if phr is not None and len(phr.payload.get("notes") or ()) >= 2:
+                self.run_command(format_command("phrase.split_voices", phr.id), ctx=ctx)
+
         @nb.on_click("btn_pr_lead_tail")
         def _on_pr_lead_tail(ctx: Any) -> None:
             phr = self._active_phrase()
@@ -966,8 +972,26 @@ class GessoVariationsMixin:
         paint_on = bool(getattr(self, "_pr_paint_mode", False))
         cut_on = bool(getattr(self, "_pr_cut_mode", False))
         x_cur = cut_x
+        can_split = len(phrase.payload.get("notes") or ()) >= 2
         if self.phrase_view_mode == "piano" and avail >= 60.0:
-            if avail >= 114.0:
+            vw_b = 0.0
+            vlbl = ""
+            gap = 4.0
+            if can_split and avail >= 178.0:
+                pw_b, plbl = 58.0, "✎ Paint"
+                cw_b, clbl = 52.0, "✂ Cut"
+                vw_b, vlbl = 60.0, "≡ Voices"
+            elif can_split and avail >= 132.0:
+                gap = 3.0
+                pw_b, plbl = 48.0, "✎ Drw"
+                cw_b, clbl = 42.0, "✂ Cut"
+                vw_b, vlbl = 42.0, "≡ Voi"
+            elif can_split and avail >= 96.0:
+                gap = 3.0
+                pw_b, plbl = 30.0, "✎"
+                cw_b, clbl = 30.0, "✂"
+                vw_b, vlbl = 30.0, "≡"
+            elif avail >= 114.0:
                 pw_b, plbl = 58.0, "✎ Paint"
                 cw_b, clbl = 52.0, "✂ Cut"
             elif avail >= 86.0:
@@ -982,13 +1006,21 @@ class GessoVariationsMixin:
                 accent=C.from_hex(0x0D9488 if paint_on else 0x334155),
                 rect=(x_cur, y, pw_b, 28.0),
             )
-            x_cur += pw_b + 4.0
+            x_cur += pw_b + gap
             nb.button(
                 "btn_pr_cut_mode",
                 clbl,
                 accent=C.from_hex(0xD97706 if cut_on else 0x334155),
                 rect=(x_cur, y, cw_b, 28.0),
             )
+            if vw_b > 0.0:
+                x_cur += cw_b + gap
+                nb.button(
+                    "btn_pr_split_voices",
+                    vlbl,
+                    accent=C.from_hex(0x4F46E5),
+                    rect=(x_cur, y, vw_b, 28.0),
+                )
             return
         w = 54.0 if avail >= 54.0 else 32.0
         lbl = "✂ Cut" if w >= 50.0 else "✂"

@@ -1588,6 +1588,7 @@ class GessoStudioApp(
                 format_command("phrase.harmonize", nid, degree=3, include_source=True),
                 0x22C55E,
             ))
+            items.append(("≡ Split Voices", format_command("phrase.split_voices", nid), 0x6366F1))
             items.append(("Repeat ×2", format_command("phrase.repeat", nid, times=2), 0x6366F1))
             items.append(("Detect Key → #key", format_command("key.detect", nid, bind=True), 0x818CF8))
             items.extend(self._build_phrase_track_context_items(node))
