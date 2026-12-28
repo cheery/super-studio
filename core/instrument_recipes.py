@@ -351,7 +351,7 @@ def infer_routing_recipe_for_voice(voice: Node | None) -> RoutingRecipe:
         return ROUTING_RECIPE_BY_ID["tight_bass"]
     if any(k in blob for k in ("drum", "rumpu", "perc", "taiko", "cymbal", "shaker", "guiro", "guira", "membrane", "anvil")):
         return ROUTING_RECIPE_BY_ID["dry"]
-    if any(k in blob for k in ("brass", "djent", "guitar", "kitara", "sword", "hull", "monolith")):
+    if any(k in blob for k in ("brass", "djent", "guitar", "kitara", "sword", "hull", "monolith", "whoosh", "riser")):
         return ROUTING_RECIPE_BY_ID["heavy_action"]
     if any(k in blob for k in ("violin", "viulu", "erhu", "theremin", "lead", "solo", "flute", "huilu", "harmonica", "huuliharppu", "ocarina", "okariina")):
         return ROUTING_RECIPE_BY_ID["lead_space"]

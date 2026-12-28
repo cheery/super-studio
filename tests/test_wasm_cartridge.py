@@ -459,3 +459,54 @@ def test_ocarina_and_guiro_cartridges_load_route_and_render(tmp_path: Path) -> N
             assert 0.12 < float(np.max(np.abs(arr))) < 0.96
     finally:
         eng.close()
+
+
+def test_whoosh_cartridge_loads_routes_and_renders(tmp_path: Path) -> None:
+    """Verify Gestate Hyperspace Whoosh & Cyber Swell loads, routes, zip-imports & renders cleanly."""
+    from core.instrument_recipes import infer_routing_recipe_for_voice
+    from engine.cartridge_library import infer_family
+
+    carts = {c.id: c for c in discover_cartridges()}
+    assert "gestate_whoosh_v1" in carts
+    c = carts["gestate_whoosh_v1"]
+    assert c.channels == 2
+    assert c.polyphony_mode == "voice_bank"
+    assert len(c.knobs) == 5
+    assert len(c.presets) == 5
+    assert infer_family("synth", c.id, c.name) == "experimental"
+    zpath = WASM_LIB_DIR / "gestate_whoosh_v1.sswasm.zip"
+    assert zpath.is_file()
+    imported = import_sswasm_archive(zpath, dest_root=tmp_path / "imp_whoosh")
+    assert imported.wasm_sha256 == c.wasm_sha256
+
+    g = ProvenanceGraph()
+    store = AudioBlobStore(tmp_path / "blobs")
+    eng = WasmSynthEngine(persistent=True)
+    try:
+        runner = StudioRunner(store, engines={"wasm_synth": eng})
+        g.create_node("song_map", {"bpm": 125.0, "key": "C minor", "time_sig": "4/4"})
+        v_wh = g.create_node(
+            "voice",
+            {"name": "Hyperspace Whoosh", "role": "instrument", "engine_id": "wasm_synth", "model_ref": "gestate_whoosh_v1", "default_params": {}},
+        )
+        assert infer_routing_recipe_for_voice(v_wh).id == "heavy_action"
+
+        p_empty = g.create_node("phrase", {"name": "Idle", "length_bars": 1.0, "notes": []})
+        ex_idle = runner.render_realization(g, p_empty.id, v_wh.id, seed=1)
+        arr_idle, _ = store.get_audio(ex_idle.node.payload["audio_sha256"])
+        assert float(np.sqrt(np.mean(arr_idle**2))) == 0.0
+
+        p_wh = g.create_node(
+            "phrase",
+            {
+                "name": "Whoosh Flyby",
+                "length_bars": 2.0,
+                "notes": [{"start_beat": 0.0, "dur_beats": 3.0, "pitch": 48, "velocity": 118}],
+            },
+        )
+        ex = runner.render_realization(g, p_wh.id, v_wh.id, seed=42)
+        arr, _ = store.get_audio(ex.node.payload["audio_sha256"])
+        assert ex.node.payload["metrics"]["wasm_nonfinite_samples"] == 0
+        assert 0.25 < float(np.max(np.abs(arr))) < 0.96
+    finally:
+        eng.close()
