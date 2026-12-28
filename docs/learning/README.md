@@ -19,6 +19,7 @@ Tänne kerätään tiiviitä, pysyviä oppaita musiikintekoon, luovaan prosessii
 | 09 | [Sointugeneraattori ja funktionaalinen harmonia Super Studiossa](09-sointugeneraattori-ja-funktionaalinen-harmonia.md) | 5 harmonista roolia, 7 kirkkosävellajia (`#k` Root + Mode), 6 osiotyyppiä, 4 sävellystapaa (`✦ Gen`, `+ Bar`, `Pin & Fill`, `♪ From Mel`), korvaavien sointujen värikoodit, `Smooth VL`, Piano Rollin `Mask`-sävelroolit ja 20–30 min harjoitus koko kappaleen sointukuluille. |
 | 10 | [Motiivi, kantava harmonia ja hengittävä orkestrointi](10-motiivi-harmonia-ja-hengittava-orkestrointi.md) | Harmonia painovoimana, yhden 3–4 nuotin motiivin muuntelu sointujen yli, miksi kuoroharmonia ei tarvitse jatkuvaa melodiaa, raskaat soittimet peräkkäin vs. päällekkäin, Morricone-kaksikerrostempo & `Ritardando`-lopetus (*Tähtipölykanjoni* & *Robottipreeria*). |
 | 11 | [Hoketti, vuoropuhelu ja syntetisoiva kertaus](11-hoketti-vuoropuhelu-ja-synteesi.md) | Hoketti (*hocket*), *Klangfarbenmelodie* ja antifoninen kysymys–vastaus, syntetisoiva `A1 → B → A2 → Outro` -kaari (*Kromaattiset portaat*), vastakkainen stereopanorointi, elävä basso, milloin instrumentaali ei kaipaa sanoja ja 10 min hoketti-harjoitus Super Studiossa. |
+| 12 | [Tahtilajit, painovoima ja rytminen liike](12-tahtilajit-painovoima-ja-rytminen-liike.md) | Miksi `3/4`, `6/8`, `5/4` ja `7/8` jäävät helposti 4/4-tuntuisiksi (5 ansaa), sisäinen ryhmitys (`3+3`, `3+2` vs. `2+3`, `2+2+3`), harmoniset sointuvaihdot ryhmän rajoilla (`♫ Chd` `3b+2b`), velocity-aallot, kohotahti, `album_status.py`-seuranta ja 10 min harjoitus. |
 
 Katso myös [README.md](../../README.md) (*Muusikon kenttäopas Super Studioon*) — siellä on Super Studion mallikohtaiset niksit (rekisterit, 3D-huone, syvä baritoni / basso profundo ja suomenkielinen lyriikka).
 
@@ -28,6 +29,6 @@ Kun haluat kehittää taitoja järjestelmällisesti, etene tässä järjestykses
 
 1. **Rakenne ja sovitus** — [opas 02](02-vanhat-projektit-ja-rakenne.md) & [opas 03](03-vahentava-sovittaminen.md)
 2. **Soundivalinta ja sound design** — [opas 04](04-soundivalinta-ja-sound-design.md)
-3. **Rytmi, groove ja basson suhde rumpuihin** — [opas 05](05-rytmi-groove-ja-basso.md)
+3. **Rytmi, groove ja basson suhde rumpuihin** — [opas 05](05-rytmi-groove-ja-basso.md) & [opas 12](12-tahtilajit-painovoima-ja-rytminen-liike.md)
 4. **Miksaus ja tilantuntu** — [opas 06](06-miksaus-ja-tilantuntu.md) *(+ perusniksit [README.md](../../README.md):ssä)*
 5. **Viimeistely ja masterointi** — [opas 07](07-viimeistely-ja-masterointi.md)
