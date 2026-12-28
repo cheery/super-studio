@@ -8,6 +8,11 @@
 
 ## Next (Ordered Roadmap)
 
+### WRK-099: [Local / Research] Neural Vocals (`finnish_svs`) Clarity & Intelligibility Investigation (Why Singing Turns Mushy/Slurred & How to Get Reliable Crisp Results)
+- **Because:** Finnish neural SVS vocal renders (`finnish_svs`) sometimes produce crystal-clear, moving singing and other times degrade into slurred, "drunk", or mushy/unintelligible audio (e.g. observed on *Vanha laulu* before register & phrasing adjustments); musicians lack a systematic understanding of which exact factors — pitch register/sweet spot, syllable-to-note 1:1 alignment & note speed, phrase length & breath gaps, meter (`3/4`, `6/8`, `4/4`), caption wording, `guidance_scale`/`steps`/`shift`/`decoder_scale`, and backing-track bleed — trigger degradation vs. crisp articulation.
+- **Spec:** `docs/learning/14-neuro-vokaalit-ja-selkea-laulu.md` *(plus optional engine/UI pre-flight guardrails spec if code fixes are warranted)*
+- **Postcondition:** Controlled ear-checked A/B sweep across the `finnish_svs` parameters (register, syllable density/rhythm, phrase bar length, guidance/steps/shift, caption style, rests/breaths) documenting concrete failure thresholds and reliable sweet-spot recipes in a dedicated musician guide (`docs/learning/14-neuro-vokaalit-ja-selkea-laulu.md`), plus actionable engine/UI diagnostics (e.g. syllable-vs-note mismatch, out-of-range pitch, or overly fast note-density warnings before burning GPU render time).
+
 ### WRK-048: [Optional / Future] Out-of-Process CLAP / LV2 / VST3 Plugin Worker Bridge (`SPEC-040`)
 - **Because:** External musicians/collaborators occasionally want existing CLAP, LV2, or VST3/VSTi synths and effects, yet loading binary plugins in-process or embedding native plugin GUIs inside Gesso would compromise Super Studio's crash isolation, zero-GIL C audio engine, clean GPU UI, and provenance-first portability.
 - **Spec:** `specs/040-optional-out-of-process-plugin-host.md`
