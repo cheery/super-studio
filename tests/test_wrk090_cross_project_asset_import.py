@@ -612,3 +612,74 @@ def test_bug097_dangling_voice_caption_node_id_stripped_and_original_bpm_display
         with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
             ui.apply(studio.notebook.build_update_messages())
             Path("/tmp/bug097_take_inspector_orig_bpm.png").write_bytes(ui.render_png())
+
+
+def test_bug112_import_preserves_derived_chord_and_arrange_phrases(tmp_path: Path) -> None:
+    """BUG-112: Pulling derived `phrase.chords` and `phrase.arrange` preserves live derivations, upstream text/phrases & 3/4 recompute."""
+    from ui.commands import CommandBus
+
+    src_dir = tmp_path / "src_chords"
+    dst_dir = tmp_path / "dst_waltz"
+    src_app = StudioApp(src_dir, engines={})
+    src_bus = CommandBus(src_app)
+    assert src_bus.execute('node.set #project.key "A minor"').ok
+    r_ch = src_bus.execute('phrase.chords "Am | E7 | G | D | F | C | Dm7 | E7" voicing=smooth')
+    assert r_ch.ok
+    ch_src_id = str(r_ch.data["node"]["id"])
+    r_base = src_bus.execute('phrase.create "Bass Pulse" bars=1')
+    assert r_base.ok
+    base_src_id = str(r_base.data["node"]["id"])
+    assert src_bus.execute(
+        f"phrase.set_notes {base_src_id} bars=1 notes='[{{\"pitch\":45,\"start_beat\":0,\"dur_beats\":2,\"velocity\":90}}]'"
+    ).ok
+    r_arr = src_bus.execute('phrase.arrange name="Bass Follow" bars=8')
+    assert r_arr.ok
+    arr_src_id = str(r_arr.data["node"]["id"])
+    assert src_bus.execute(f"lab.add_block {arr_src_id} phrase={base_src_id} beat=0").ok
+    arr_node = src_app.graph.get(arr_src_id)
+    blks = list(arr_node.origin.params["blocks"])
+    blks[0]["fx"] = [{"id": "fx1", "kind": "follow_chords", "enabled": True, "params": {"mode": "snap_tones", "phrase_id": ch_src_id}}]
+    src_app.command_update_procedural_phrase({"node_id": arr_src_id, "params": {"blocks": blks}})
+
+    # Target project in C major
+    dst_app = StudioApp(dst_dir, engines={})
+    dst_bus = CommandBus(dst_app)
+    before_cnt = len(dst_app.graph.nodes())
+
+    # 1. Pull derived `phrase.chords` -> stays live `phrase.chords` with cloned progression text & target `#project.key`!
+    imp_ch = import_node_from_project(dst_app.graph, dst_dir, src_dir, ch_src_id)
+    ch_dst = imp_ch["node"]
+    assert ch_dst.is_derived and ch_dst.origin.command == "phrase.chords"
+    prog_ids = ch_dst.origin.inputs.get("progression", ())
+    assert len(prog_ids) == 1 and prog_ids[0] in dst_app.graph
+    assert dst_app.graph.get(prog_ids[0]).as_text() == "Am | E7 | G | D | F | C | Dm7 | E7"
+    assert ch_dst.origin.inputs.get("key") == (dst_app.graph.get_tag_node("project.key").id,)
+    # Source key (`A minor`) != target key (`C major`) -> honestly marked STALE until recomputed or meter-switched!
+    assert dst_app.graph.is_stale(ch_dst.id) is True
+
+    # Switching imported derived chord phrase to 3/4 immediately recomputes all 8 chords to 3/4 bar starts!
+    r_34 = dst_bus.execute(f"phrase.set_meter {ch_dst.id} 3/4")
+    assert r_34.ok
+    ch_34 = dst_app.graph.get(ch_dst.id)
+    assert ch_34.payload.get("time_sig") == "3/4"
+    assert sorted({float(n["start_beat"]) for n in ch_34.payload["notes"]}) == [0.0, 3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0]
+    assert dst_app.graph.is_stale(ch_dst.id) is False
+
+    # 2. Undo meter change + Undo import -> restores exact original node count cleanly!
+    assert dst_app.graph.undo()
+    assert dst_app.graph.undo()
+    assert len(dst_app.graph.nodes()) == before_cnt
+
+    # 3. Pull derived `phrase.arrange` referencing BOTH `Bass Pulse` AND `phrase.chords` -> remaps all block & FX IDs cleanly!
+    imp_arr = import_node_from_project(dst_app.graph, dst_dir, src_dir, arr_src_id)
+    arr_dst = imp_arr["node"]
+    assert arr_dst.is_derived and arr_dst.origin.command == "phrase.arrange"
+    blk0 = arr_dst.origin.params["blocks"][0]
+    assert blk0["phrase_id"] in dst_app.graph and blk0["phrase_id"] != base_src_id or dst_app.graph.get(blk0["phrase_id"]).name.startswith("Bass Pulse")
+    fx_ch_id = blk0["fx"][0]["params"]["phrase_id"]
+    assert fx_ch_id in dst_app.graph
+    assert dst_app.graph.get(fx_ch_id).is_derived and dst_app.graph.get(fx_ch_id).origin.command == "phrase.chords"
+    # Recomputing the imported `phrase.arrange` succeeds with zero MissingNodeError!
+    rep = dst_app.runner.recompute_node(dst_app.graph, arr_dst.id)
+    assert arr_dst.id in rep.refreshed_ids
+

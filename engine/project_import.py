@@ -177,8 +177,16 @@ def _clone_phrase_into_target(
     src_bpm_str: str = "",
     src_key_str: str = "",
     custom_name: str | None = None,
+    _memo: dict[str, Node] | None = None,
+    _visiting: set[str] | None = None,
+    _is_dependency: bool = False,
 ) -> tuple[Node, list[str]]:
-    """Clone a `phrase` (+ its private `automations` curves) into `target_graph` without pushing Undo."""
+    """Clone a `phrase` (+ private `automations` curves & live `phrase.*` derivation subgraph, `BUG-112`) without pushing Undo."""
+    memo = _memo if _memo is not None else {}
+    visiting = _visiting if _visiting is not None else set()
+    if _is_dependency and src_phrase.id in memo:
+        return memo[src_phrase.id], []
+
     src_disp = src_phrase.name.strip() or src_phrase.label.strip() or src_phrase.id
     imp_meta: dict[str, Any] = {
         "project": proj_slug,
@@ -236,6 +244,145 @@ def _clone_phrase_into_target(
     meta_new = deepcopy(src_phrase.metadata) if isinstance(src_phrase.metadata, dict) else {}
     meta_new.pop("mask_phrase_id", None)
     meta_new["imported_from"] = dict(imp_meta)
+
+    # Preserve live `phrase.*` derivations (e.g. `phrase.chords`, `phrase.arrange`, `phrase.euclidean`, `BUG-112`)
+    # by cloning upstream `text`/`decimal`/`phrase` inputs & remapping `#project.key` and `blocks` IDs atomically!
+    orig = src_phrase.origin
+    if (
+        isinstance(orig, Derivation)
+        and str(orig.command or "").startswith("phrase.")
+        and src_phrase.id not in visiting
+    ):
+        visiting.add(src_phrase.id)
+        try:
+            src_key_tag = src_graph.get_tag_node("project.key")
+            src_key_tag_id = src_key_tag.id if src_key_tag is not None else ""
+            dst_key_tag = target_graph.get_tag_node("project.key")
+            remapped: dict[str, list[str]] = {}
+            bound_dst_key = False
+            can_derive = True
+
+            for slot, raw_ids in orig.inputs.items():
+                id_list = [str(x).strip() for x in (raw_ids if isinstance(raw_ids, (list, tuple)) else (raw_ids,)) if str(x).strip()]
+                mapped_ids: list[str] = []
+                for uid in id_list:
+                    if slot == "key" and (uid == src_key_tag_id or uid == "key") and dst_key_tag is not None:
+                        mapped_ids.append(dst_key_tag.id)
+                        bound_dst_key = True
+                        continue
+                    if uid in memo:
+                        mapped_ids.append(memo[uid].id)
+                        continue
+                    if uid not in src_graph:
+                        can_derive = False
+                        break
+                    up = src_graph.get(uid)
+                    if up.kind == "phrase":
+                        if uid in visiting:
+                            can_derive = False
+                            break
+                        existing_up = _find_already_imported_phrase(target_graph, proj_slug, uid)
+                        if existing_up is not None:
+                            memo[uid] = existing_up
+                            mapped_ids.append(existing_up.id)
+                        else:
+                            sub_node, sub_aux = _clone_phrase_into_target(
+                                src_graph,
+                                up,
+                                target_graph,
+                                proj_slug=proj_slug,
+                                proj_name=proj_name,
+                                src_bpm_str=src_bpm_str,
+                                src_key_str=src_key_str,
+                                _memo=memo,
+                                _visiting=visiting,
+                                _is_dependency=True,
+                            )
+                            memo[uid] = sub_node
+                            cloned_aux.append(sub_node.id)
+                            cloned_aux.extend(sub_aux)
+                            mapped_ids.append(sub_node.id)
+                    elif up.kind in ("text", "decimal"):
+                        up_disp = up.name.strip() or up.label.strip() or up.id
+                        up_imp: dict[str, Any] = {
+                            "project": proj_slug,
+                            "project_name": proj_name,
+                            "node_id": up.id,
+                            "node_name": up_disp,
+                        }
+                        if src_bpm_str:
+                            up_imp["bpm"] = src_bpm_str
+                        if src_key_str:
+                            up_imp["key"] = src_key_str
+                        up_name = _unique_import_name(target_graph, up.name, up.kind) if up.name.strip() else ""
+                        up_meta = deepcopy(up.metadata) if isinstance(up.metadata, dict) else {}
+                        up_meta["imported_from"] = up_imp
+                        up_clone = target_graph.create_node(
+                            up.kind,
+                            deepcopy(up.payload),
+                            name=up_name,
+                            label=up.label or up_disp,
+                            metadata=up_meta,
+                            _record_undo=False,
+                        )
+                        memo[uid] = up_clone
+                        cloned_aux.append(up_clone.id)
+                        mapped_ids.append(up_clone.id)
+                    else:
+                        can_derive = False
+                        break
+                if not can_derive:
+                    break
+                if mapped_ids:
+                    remapped[slot] = mapped_ids
+
+            if can_derive:
+                new_params = deepcopy(orig.params)
+                if orig.command == "phrase.arrange" and isinstance(new_params.get("blocks"), list):
+                    for blk in new_params["blocks"]:
+                        if not isinstance(blk, dict):
+                            continue
+                        bpid = str(blk.get("phrase_id") or "").strip()
+                        if bpid in memo:
+                            blk["phrase_id"] = memo[bpid].id
+                        for fx_m in blk.get("fx") or ():
+                            if isinstance(fx_m, dict) and isinstance(fx_m.get("params"), dict):
+                                fpid = str(fx_m["params"].get("phrase_id") or "").strip()
+                                if fpid in memo:
+                                    fx_m["params"]["phrase_id"] = memo[fpid].id
+
+                # Record source key hash if target `#project.key` differs so Roman-numeral derivations show honest `STALE`
+                rec_hashes: dict[str, tuple[str, ...]] | None = None
+                if bound_dst_key and dst_key_tag is not None and src_key_str:
+                    dst_key_val = str(dst_key_tag.payload.get("value") or "").strip()
+                    if dst_key_val and src_key_str.strip().lower() != dst_key_val.lower():
+                        rec_hashes = target_graph._resolve_input_hashes(normalize_inputs(remapped))
+                        src_key_pl = dst_key_tag.payload_copy()
+                        src_key_pl["value"] = src_key_str.strip()
+                        rec_hashes["key"] = (compute_content_hash("text", src_key_pl),)
+
+                dup_match = target_graph.find_derived(
+                    orig.command, remapped, output_key=orig.output_key, params=new_params
+                )
+                if dup_match is None:
+                    created = target_graph.derive(
+                        orig.command,
+                        inputs=remapped,
+                        kind="phrase",
+                        payload=payload,
+                        output_key=orig.output_key,
+                        params=new_params,
+                        name=new_name,
+                        label=f"↖ {proj_slug} · {new_name}",
+                        metadata=meta_new,
+                        _record_undo=False,
+                        _recorded_input_hashes=rec_hashes,
+                    )
+                    memo[src_phrase.id] = created
+                    return created, cloned_aux
+        finally:
+            visiting.discard(src_phrase.id)
+
     created = target_graph.create_node(
         "phrase",
         payload,
@@ -244,6 +391,7 @@ def _clone_phrase_into_target(
         metadata=meta_new,
         _record_undo=False,
     )
+    memo[src_phrase.id] = created
     return created, cloned_aux
 
 
