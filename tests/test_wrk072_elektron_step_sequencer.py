@@ -275,3 +275,59 @@ def test_neg01_fail_closed_validation(tmp_path: Path) -> None:
         assert not app.run_command(f"step.set_prob {p_id} pitch=60 beat=2 prob=0.5", toast=False).ok
     finally:
         app.close()
+
+
+def test_bug110_transpose_shifts_polymetric_lane_lengths(tmp_path: Path) -> None:
+    """BUG-110: `+1 Oct`/`−1 Oct` quick variations, `note.transpose`, `note.move_many`, and `phrase.transpose` shift `lane_lengths` with pitches."""
+    from core.step_seq import expand_polymetric_notes
+
+    app = GessoStudioApp(tmp_path / "proj_bug110", enable_audio=False)
+    try:
+        g = app.controller.graph
+        p_id = str(app.run_command('phrase.create name="Poly Mel" bars=4', toast=False).data["node"]["id"])
+        assert app.run_command(f"note.add {p_id} pitch=50 beat=0 dur=0.25 vel=100", toast=False).ok
+        assert app.run_command(f"note.add {p_id} pitch=55 beat=0.5 dur=0.25 vel=100", toast=False).ok
+        assert app.run_command(f"step.set_lane_len {p_id} pitch=50 steps=12", toast=False).ok
+        assert app.run_command(f"step.set_lane_len {p_id} pitch=55 steps=16", toast=False).ok
+
+        orig_exp_count = len(
+            expand_polymetric_notes(g.get(p_id).payload["notes"], core_beats=16.0, lane_lengths=g.get(p_id).payload.get("lane_lengths"))
+        )
+        assert orig_exp_count >= 9  # 50 loops every 3b (6 hits) + 55 loops every 4b (4 hits) = 10 hits!
+
+        # 1. `phrase.transpose` (+12st) shifts both notes AND `lane_lengths`!
+        r_pt = app.run_command(f"phrase.transpose {p_id} semitones=12", toast=False)
+        assert r_pt.ok
+        pt_node = g.get(str(r_pt.data["node"]["id"]))
+        assert pt_node.payload.get("lane_lengths") == {"62": 12, "67": 16}
+        assert len(expand_polymetric_notes(pt_node.payload["notes"], core_beats=16.0, lane_lengths=pt_node.payload.get("lane_lengths"))) == orig_exp_count
+
+        # 2. `track.quick_var_clip` (`oct_up` twice & `oct_down`) preserves polymetric loops across all 4 bars!
+        r_ren = app.run_command(f"render.run {p_id} voice_piano seed=7 engine=guide_synth", toast=False)
+        assert r_ren.ok
+        take_id = str(r_ren.data["node"]["id"])
+        r_add = app.run_command(f"track.add_clip track_song {take_id} lane=lane_piano beat=0", toast=False)
+        assert r_add.ok
+        cid = str(r_add.data["clip_id"])
+        r_v1 = app.run_command(f"track.quick_var_clip track_song {cid} mode=oct_up async=false", toast=False)
+        assert r_v1.ok
+        p_v1 = g.get(str(r_v1.data["phrase_id"]))
+        assert p_v1.payload.get("lane_lengths") == {"62": 12, "67": 16}
+        assert len(expand_polymetric_notes(p_v1.payload["notes"], core_beats=16.0, lane_lengths=p_v1.payload.get("lane_lengths"))) == orig_exp_count
+
+        # Second `+1 Oct` -> 74 & 79 still expand to all 10 hits across bars 1..4 (zero dropped bars!)
+        r_v2 = app.run_command(f"track.quick_var_clip track_song {cid} mode=oct_up async=false", toast=False)
+        assert r_v2.ok
+        p_v2 = g.get(str(r_v2.data["phrase_id"]))
+        assert p_v2.payload.get("lane_lengths") == {"74": 12, "79": 16}
+        assert len(expand_polymetric_notes(p_v2.payload["notes"], core_beats=16.0, lane_lengths=p_v2.payload.get("lane_lengths"))) == orig_exp_count
+
+        # 3. `note.transpose` (full phrase +12, then partial index 0 +2) + `note.move_many` (dpitch=-2)
+        assert app.run_command(f"note.transpose {p_id} semitones=12", toast=False).ok
+        assert g.get(p_id).payload.get("lane_lengths") == {"62": 12, "67": 16}
+        assert app.run_command(f"note.transpose {p_id} semitones=2 indices=0", toast=False).ok
+        assert g.get(p_id).payload.get("lane_lengths") == {"64": 12, "67": 16}
+        assert app.run_command(f"note.move_many {p_id} indices=0,1 dbeat=0 dpitch=-2", toast=False).ok
+        assert g.get(p_id).payload.get("lane_lengths") == {"62": 12, "65": 16}
+    finally:
+        app.close()

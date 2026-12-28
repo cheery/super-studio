@@ -221,3 +221,41 @@ def evaluate_step_sequencer_phrase(
         lead_in_beats=lb,
     )
     return fired, plock_curves
+
+
+def transpose_lane_lengths(
+    lane_lengths: Mapping[str, Any] | None,
+    semitones: int,
+    *,
+    min_pitch: int = 0,
+    max_pitch: int = 127,
+    only_pitches: set[int] | None = None,
+    remaining_pitches: set[int] | None = None,
+) -> dict[str, int]:
+    """Shift polymetric `phrase.lane_lengths` keys by `semitones` alongside transposed notes (`BUG-110`).
+
+    - When `only_pitches is None` (whole-phrase transpose), shifts every `{pitch: steps}` key by `semitones`
+      clamped to `[min_pitch, max_pitch]`.
+    - When `only_pitches` is given (partial selection transpose/move), shifts only moved pitch keys and
+      retains an old key if `remaining_pitches` still contains unmoved notes on that pitch.
+    """
+    if not lane_lengths:
+        return {}
+    semi = int(semitones)
+    if semi == 0:
+        return {str(k): int(v) for k, v in lane_lengths.items()}
+    out: dict[str, int] = {}
+    for rk, rv in lane_lengths.items():
+        try:
+            p_old = int(str(rk))
+            steps = int(rv)
+        except (TypeError, ValueError):
+            continue
+        if only_pitches is None or p_old in only_pitches:
+            p_new = max(min_pitch, min(max_pitch, p_old + semi))
+            out[str(p_new)] = steps
+            if only_pitches is not None and remaining_pitches and p_old in remaining_pitches:
+                out.setdefault(str(p_old), steps)
+        else:
+            out.setdefault(str(p_old), steps)
+    return out

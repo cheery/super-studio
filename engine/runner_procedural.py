@@ -1,6 +1,7 @@
 """Procedural phrase algebra & decimal transform derivations for `StudioRunner`."""
 from __future__ import annotations
 
+from core.step_seq import transpose_lane_lengths
 from .runner_shared import *  # noqa: F401,F403
 
 
@@ -136,6 +137,10 @@ class RunnerProceduralMixin:
             nd["pitch"] = max(24, min(108, int(nd.get("pitch", 60)) + semi))
             new_notes.append(nd)
         out["notes"] = new_notes
+        if out.get("lane_lengths"):
+            out["lane_lengths"] = transpose_lane_lengths(
+                out.get("lane_lengths"), semi, min_pitch=24, max_pitch=108
+            )
         return out
 
     def derive_phrase_transpose(

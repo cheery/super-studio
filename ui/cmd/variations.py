@@ -25,6 +25,7 @@ from core.phrase_paint import (
     parse_paint_spans,
 )
 from core.phrase_split import next_split_part_names, split_phrase_payload
+from core.step_seq import transpose_lane_lengths
 from .shared import *  # noqa: F401,F403
 
 _VAR_SUFFIX_RE = re.compile(r"\s*\((?:var|cont)\s+\d+\)\s*$", re.IGNORECASE)
@@ -630,10 +631,14 @@ class CmdVariationsMixin:
             if mode == "oct_up":
                 for nt_d in orig_notes:
                     nt_d["pitch"] = min(127, int(nt_d["pitch"]) + 12)
+                if p_pl.get("lane_lengths"):
+                    p_pl["lane_lengths"] = transpose_lane_lengths(p_pl.get("lane_lengths"), 12)
                 tag_lbl = "+1 Oct"
             elif mode == "oct_down":
                 for nt_d in orig_notes:
                     nt_d["pitch"] = max(0, int(nt_d["pitch"]) - 12)
+                if p_pl.get("lane_lengths"):
+                    p_pl["lane_lengths"] = transpose_lane_lengths(p_pl.get("lane_lengths"), -12)
                 tag_lbl = "−1 Oct"
             else:
                 orig_notes = thin_phrase_notes(orig_notes, keep_ratio=0.5)

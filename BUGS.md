@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-110: Transposing a Polymetric Step-Sequencer Phrase (`+1 Oct` / `−1 Oct` Quick Variation, `note.transpose`, `phrase.transpose`) Orphans `phrase.lane_lengths` on Old Pitches and Drops Looped Notes
+- **Status:** fixed (2026-12-28)
+- **Symptom:** When a phrase created in Step Sequencer with polymetric `lane_lengths` (e.g. `{50: 12, 52: 16, ...}`) is transposed by `+1 Oct` / `−1 Oct` (`track.quick_var_clip`), `+8va`/`-8va` (`note.transpose`), `note.move_many` (`dpitch != 0`), or `phrase.transpose`, the notes shifted to the new octave while `phrase.lane_lengths` remained pinned to the old MIDI pitch keys — causing notes in bars 2–4 to silently drop out (and turning bars 2 & 4 completely silent after a second `+1 Oct`, reproduced directly on `~/super-studio-projects/default` `phrase_0054` & `phrase_0057`).
+- **Root cause:** `ui/cmd/variations.py` (`track.quick_var_clip` `oct_up`/`oct_down`), `ui/cmd/phrase_voice_score.py` (`note.transpose` & `note.move_many`), and `engine/runner_procedural.py` (`_compute_phrase_transpose_payload`) mutated note pitches without remapping the pitch keys of `phrase.lane_lengths`. Added pure-stdlib `transpose_lane_lengths()` in `core/step_seq.py` (`G06` clean, supporting both whole-phrase and partial-selection pitch shifts) and wired it into all four pitch-transposing paths.
+- **Verification:** Added `test_bug110_transpose_shifts_polymetric_lane_lengths` in `tests/test_wrk072_elektron_step_sequencer.py` verifying `phrase.transpose`, chained `track.quick_var_clip mode=oct_up` (`+1 Oct` and `+2 Oct` preserving all 10 expanded polymetric hits across 4 bars), `note.transpose` (full & partial), and `note.move_many` (`dpitch`); ran `pytest -q tests/test_wrk072_elektron_step_sequencer.py tests/test_step_sequencer.py` (`12 passed`) + `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
+
 ### BUG-109: Step Sequencer `Kit` Mode Omits Tuned Toms / Full GM Pieces (`gestate_chip_drums_v1`, `gestate_drums_v1`, GM Fallback) & Any Out-of-Map Phrase Notes Without Vertical Scrolling
 - **Status:** fixed (2026-12-28)
 - **Symptom:** In Step Sequencer `Kit` mode, drum kits felt truncated to 8–10 rows without vertical scrolling: `gestate_chip_drums_v1` and `gestate_drums_v1` hid 5 of their 15 playable pieces (tuned toms `41, 43, 47, 48, 50`) from `drum_map`, the GM/`stem_synth` fallback kit only exposed 8 rows (omitting Ride, Tambourine, Cowbell, Pedal Hat, and Low/High Toms), and any existing phrase notes outside the GM fallback's listed pitches vanished instead of appearing in the scrollable kit list.

@@ -1,6 +1,7 @@
 """CommandBus handlers for phrase.create, note.*, step.*, lyrics.*, voice.*, wasm.import, and score.*."""
 from __future__ import annotations
 
+from core.step_seq import transpose_lane_lengths
 from .shared import *  # noqa: F401,F403
 
 
@@ -490,10 +491,20 @@ class CmdPhraseVoiceScoreMixin:
                 raise ValueError("No note indices specified")
             min_b = min(float(notes[i].get("start_beat", 0.0)) for i in idxs if 0 <= i < len(notes))
             eff_db = max(min_allowed - min_b, dbeat)
+            idx_set = {i for i in idxs if 0 <= i < len(notes)}
+            moved_old_p = {int(notes[i].get("pitch", 60)) for i in idx_set}
+            rem_old_p = {int(notes[i].get("pitch", 60)) for i in range(len(notes)) if i not in idx_set}
             for i in idxs:
                 if 0 <= i < len(notes):
                     notes[i]["start_beat"] = max(min_allowed, round((float(notes[i].get("start_beat", 0.0)) + eff_db) * 16.0) / 16.0)
                     notes[i]["pitch"] = max(0, min(127, int(notes[i].get("pitch", 60)) + dpitch))
+            if dpitch != 0 and p.get("lane_lengths"):
+                p["lane_lengths"] = transpose_lane_lengths(
+                    p.get("lane_lengths"),
+                    dpitch,
+                    only_pitches=None if len(idx_set) == len(notes) else moved_old_p,
+                    remaining_pitches=rem_old_p,
+                )
             p["notes"] = notes
             res = c.update_node(pid, {"payload": p})
             canon = format_command("note.move_many", pid, indices=",".join(str(i) for i in idxs), dbeat=eff_db, dpitch=dpitch)
@@ -524,9 +535,19 @@ class CmdPhraseVoiceScoreMixin:
             p = phrase.payload_copy()
             notes = [dict(n) for n in (p.get("notes") or [])]
             target_idxs = _parse_indices(kw["indices"]) if kw.get("indices") else list(range(len(notes)))
+            idx_set = {i for i in target_idxs if 0 <= i < len(notes)}
+            moved_old_p = {int(notes[i].get("pitch", 60)) for i in idx_set}
+            rem_old_p = {int(notes[i].get("pitch", 60)) for i in range(len(notes)) if i not in idx_set}
             for i in target_idxs:
                 if 0 <= i < len(notes):
                     notes[i]["pitch"] = max(0, min(127, int(notes[i].get("pitch", 60)) + semi))
+            if semi != 0 and p.get("lane_lengths"):
+                p["lane_lengths"] = transpose_lane_lengths(
+                    p.get("lane_lengths"),
+                    semi,
+                    only_pitches=None if not kw.get("indices") else moved_old_p,
+                    remaining_pitches=rem_old_p,
+                )
             p["notes"] = notes
             res = c.update_node(pid, {"payload": p})
             sign = "+" if semi >= 0 else ""
