@@ -324,6 +324,13 @@ class ProvenanceGraph:
                 deg = int(params.get("degree", 3))
                 sign = "+" if deg > 0 else ""
                 return f"{s_disp} (Harm {sign}{deg})"
+        elif cmd == "phrase.split_voice":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                role = str(params.get("voice_role") or "").strip()
+                if not role:
+                    role = f"Voice {int(params.get('voice_index', 0)) + 1}"
+                return f"{s_disp} ({role})"
         elif cmd == "phrase.humanize":
             s_disp = _first_disp("phrase")
             if s_disp:

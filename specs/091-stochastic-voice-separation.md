@@ -38,15 +38,18 @@ Port and fix Henri's stochastic local-search MIDI voice-separation algorithm (`v
 - `split_phrase_into_voices(payload, *, base_name, existing_names=(), config=...) -> list[tuple[str, dict]]`
   - Preserves `time_sig`, `length_bars`, `key_changes`, `shells` (omitting empty optional fields for zero `v1` hash drift), and produces collision-free names like `"Varjo (Soprano)"`, `"Varjo (Inner)"`, `"Varjo (Bass)"`.
 
-## 4. CommandBus & Gesso UI Contract
+## 4. CommandBus, Live Provenance DAG & Gesso UI Contract
 
-- **Command:** `phrase.split_voices <phrase_id> [max_voices=6] [seed=0] [chord_spread=0.0] [keep_orig=true|false]`
+- **Command:** `phrase.split_voices <phrase_id> [max_voices=6] [seed=0] [chord_spread=0.0] [derived=true|false] [keep_orig=true|false]`
   - Fail-closed if `<phrase_id>` is not a `phrase` or has `0` notes.
-  - Creates 1 new `phrase` node per non-empty separated voice in **1 atomic Undo step** (single `graph.push_undo_snapshot()` before batch creation).
-  - Keeps original phrase untouched by default (`keep_orig=true`).
-  - Returns `data={"source_id": ..., "voice_phrase_ids": [...], "voice_count": K, "note_counts": [...]}`.
+  - By default (`derived=true`), creates 1 **live provenance-derived `phrase` node** per non-empty voice via `graph.derive("phrase.split_voice", inputs={"phrase": pid}, ...)` in **1 atomic Undo step** (matching `phrase.harmonize` / `phrase.arpeggiate` / `render`):
+    - Editing the source phrase automatically marks all derived voice phrases (and any downstream `Realization` takes) **stale** (`↻`).
+    - Recomputing (`node.recompute` / `↻ Recompute`) re-runs `extract_single_voice_phrase()` on the updated source notes and refreshes every voice cleanly without crashing even if the voice count shrinks.
+    - `node.thaw` lets the musician detach any single voice into a standalone editable copy at any time.
+  - Keeps original phrase untouched by default (`keep_orig=true`); passing `derived=false` creates detached editable copies instead.
+  - Returns `data={"source_phrase_id": ..., "voice_phrase_ids": [...], "voice_count": K, "note_counts": [...], "derived": bool}`.
 - **Gesso UI:**
-  - **Phrase Editor Toolbar (`ui/gesso/variations.py`):** Compact `≡ Voices` button (`btn_pr_split_voices`) right beside `✎ Paint` / `✂ Cut` (uses verified DejaVuSans glyph `≡`, zero tofu boxes).
+  - **Phrase Editor Toolbar (`ui/gesso/variations.py`):** Compact `≡ Voi` / `≡ Voices` button (`btn_pr_split_voices`) right beside `✎ Paint` / `✂ Cut` (uses verified DejaVuSans glyph `≡`, zero tofu boxes).
   - **DAG Right-Click Context Menu (`ui/gesso_app.py`):** `≡ Split Voices` action on any `phrase` node.
 
 ## 5. Worked Examples (`POS` / `NEG`)

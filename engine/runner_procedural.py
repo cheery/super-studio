@@ -2,6 +2,12 @@
 from __future__ import annotations
 
 from core.step_seq import transpose_lane_lengths
+from core.voice_separation import (
+    VoiceSeparationConfig,
+    extract_single_voice_phrase,
+    split_phrase_into_voices,
+    voice_role_labels,
+)
 from .runner_shared import *  # noqa: F401,F403
 
 
@@ -578,6 +584,63 @@ class RunnerProceduralMixin:
             graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
         return graph.get(derived.id)
 
+    def derive_phrase_split_voices(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        max_voices: int = 6,
+        seed: int = 0,
+        chord_spread: float = 0.0,
+        restarts: int = 1,
+    ) -> list[Node]:
+        """Derive live provenance-linked voice `phrase` nodes (`phrase.split_voice`) from a polyphonic phrase."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        cfg = VoiceSeparationConfig(
+            max_voices=int(max_voices),
+            seed=int(seed),
+            chord_spread=float(chord_spread),
+            restarts=max(1, min(8, int(restarts))),
+        )
+        existing_names = [
+            str(n.name or n.payload.get("name") or "").strip()
+            for n in graph.nodes(kind="phrase")
+        ]
+        base_lbl = str(src.name or src.payload.get("name") or src.id).strip() or src.id
+        voice_specs = split_phrase_into_voices(
+            self._named_payload(src, graph),
+            base_name=base_lbl,
+            existing_names=existing_names,
+            config=cfg,
+        )
+        if not voice_specs:
+            raise ValueError(f"Phrase `{phrase_id}` has no notes to split into voices")
+        roles = voice_role_labels(len(voice_specs))
+        created: list[Node] = []
+        for idx, ((v_name, v_payload), role) in enumerate(zip(voice_specs, roles)):
+            params: dict[str, Any] = {
+                "voice_index": idx,
+                "voice_role": role,
+                "max_voices": int(cfg.max_voices),
+                "seed": int(cfg.seed),
+                "chord_spread": float(cfg.chord_spread),
+                "restarts": int(cfg.restarts),
+            }
+            derived = graph.derive(
+                "phrase.split_voice",
+                inputs={"phrase": src.id},
+                kind="phrase",
+                payload=v_payload,
+                output_key=f"voice_{idx}",
+                params=params,
+                name=v_name,
+                label=v_name,
+            )
+            created.append(graph.get(derived.id))
+        return created
+
     def derive_phrase_humanize(
         self,
         graph: ProvenanceGraph,
@@ -1042,6 +1105,22 @@ class RunnerProceduralMixin:
                 key=key_str,
                 include_source=bool(params.get("include_source", False)),
                 velocity_scale=float(params.get("velocity_scale", 0.88)),
+                name=custom_name,
+            )
+        elif command == "phrase.split_voice":
+            src = graph.get(inputs["phrase"][0])
+            cfg = VoiceSeparationConfig(
+                max_voices=int(params.get("max_voices", 6)),
+                seed=int(params.get("seed", 0)),
+                chord_spread=float(params.get("chord_spread", 0.0)),
+                restarts=max(1, min(8, int(params.get("restarts", 1)))),
+            )
+            payload = extract_single_voice_phrase(
+                self._named_payload(src, graph),
+                voice_index=int(params.get("voice_index", 0)),
+                base_name=str(src.name or src.payload.get("name") or src.id),
+                voice_role=str(params.get("voice_role", "")),
+                config=cfg,
                 name=custom_name,
             )
         elif command == "phrase.humanize":

@@ -1029,7 +1029,7 @@ class CmdVariationsMixin:
         if v == "phrase.split_voices":
             if not args:
                 raise ValueError(
-                    "Usage: phrase.split_voices <phrase_id> [max_voices=6] [seed=0] [chord_spread=0.0] [keep_orig=true|false]"
+                    "Usage: phrase.split_voices <phrase_id> [max_voices=6] [seed=0] [chord_spread=0.0] [derived=true|false]"
                 )
             pid = self._resolve_node_ref(args[0])
             if pid not in g:
@@ -1053,48 +1053,68 @@ class CmdVariationsMixin:
             if chord_spread < 0.0:
                 raise ValueError("`chord_spread` must be >= 0.0")
 
+            derived_raw = str(kw.get("derived", "true") or "true").strip().lower()
+            if derived_raw not in ("true", "false"):
+                raise ValueError(f"Invalid derived `{derived_raw}` (expected true|false)")
+            derived_mode = derived_raw == "true"
+
             keep_mode = str(kw.get("keep_orig", "true") or "true").strip().lower()
             if keep_mode not in ("true", "false"):
                 raise ValueError(f"Invalid keep_orig `{keep_mode}` (expected true|false)")
             keep_orig = keep_mode == "true"
-            if not keep_orig and (not pnode.is_editable or bool(g.downstream(pid, recursive=False))):
-                raise ValueError(
-                    f"Phrase `{pid}` is derived or referenced downstream; use keep_orig=true"
-                )
-
-            existing_names = [
-                str(n.name or n.payload.get("name") or "").strip()
-                for n in g.nodes(kind="phrase")
-            ]
-            base_lbl = str(pnode.name or pnode.payload.get("name") or pid).strip() or pid
-            cfg = VoiceSeparationConfig(
-                max_voices=max_voices,
-                chord_spread=chord_spread,
-                seed=seed,
-                restarts=max(1, min(8, restarts)),
-            )
-            voice_specs = split_phrase_into_voices(
-                pnode.payload,
-                base_name=base_lbl,
-                existing_names=existing_names,
-                config=cfg,
-            )
-            if not voice_specs:
-                raise ValueError(f"No voice layers extracted from `{pid}`")
+            if not keep_orig:
+                derived_mode = False
+                if not pnode.is_editable or bool(g.downstream(pid, recursive=False)):
+                    raise ValueError(
+                        f"Phrase `{pid}` is derived or referenced downstream; use keep_orig=true"
+                    )
 
             undo_before = len(g._undo_stack)
             created_ids: list[str] = []
             created_labels: list[str] = []
             note_counts: list[int] = []
-            for idx, (v_name, v_payload) in enumerate(voice_specs):
-                if idx == 0 and not keep_orig:
-                    g.update_node(pid, payload=v_payload, name=v_name)
-                    created_ids.append(pid)
-                else:
-                    vn = g.create_node("phrase", v_payload, name=v_name)
+            if derived_mode:
+                created_nodes = c.runner.derive_phrase_split_voices(
+                    g,
+                    pid,
+                    max_voices=max_voices,
+                    seed=seed,
+                    chord_spread=chord_spread,
+                    restarts=max(1, min(8, restarts)),
+                )
+                for vn in created_nodes:
                     created_ids.append(vn.id)
-                created_labels.append(v_name)
-                note_counts.append(len(v_payload.get("notes") or ()))
+                    created_labels.append(str(vn.name or vn.payload.get("name") or vn.id))
+                    note_counts.append(len(vn.payload.get("notes") or ()))
+            else:
+                existing_names = [
+                    str(n.name or n.payload.get("name") or "").strip()
+                    for n in g.nodes(kind="phrase")
+                ]
+                base_lbl = str(pnode.name or pnode.payload.get("name") or pid).strip() or pid
+                cfg = VoiceSeparationConfig(
+                    max_voices=max_voices,
+                    chord_spread=chord_spread,
+                    seed=seed,
+                    restarts=max(1, min(8, restarts)),
+                )
+                voice_specs = split_phrase_into_voices(
+                    pnode.payload,
+                    base_name=base_lbl,
+                    existing_names=existing_names,
+                    config=cfg,
+                )
+                if not voice_specs:
+                    raise ValueError(f"No voice layers extracted from `{pid}`")
+                for idx, (v_name, v_payload) in enumerate(voice_specs):
+                    if idx == 0 and not keep_orig:
+                        g.update_node(pid, payload=v_payload, name=v_name)
+                        created_ids.append(pid)
+                    else:
+                        vn = g.create_node("phrase", v_payload, name=v_name)
+                        created_ids.append(vn.id)
+                    created_labels.append(v_name)
+                    note_counts.append(len(v_payload.get("notes") or ()))
             _collapse_undo(g, undo_before)
             c._save()
 
@@ -1106,6 +1126,7 @@ class CmdVariationsMixin:
                 "voice_count": len(created_ids),
                 "note_counts": note_counts,
                 "kept_original": keep_orig,
+                "derived": derived_mode,
             }
             canon = format_command(
                 "phrase.split_voices",
@@ -1113,6 +1134,7 @@ class CmdVariationsMixin:
                 max_voices=max_voices if max_voices != 6 else None,
                 seed=seed if seed != 0 else None,
                 chord_spread=chord_spread if chord_spread > 0.0 else None,
+                derived="false" if not derived_mode else None,
                 keep_orig="false" if not keep_orig else None,
             )
             parts = ", ".join(f'"{lbl}" ({cnt}n)' for lbl, cnt in zip(created_labels, note_counts))

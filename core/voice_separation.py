@@ -627,3 +627,58 @@ def split_phrase_into_voices(
             pl["key_override"] = str(payload["key_override"])
         out.append((v_name, pl))
     return out
+
+
+def extract_single_voice_phrase(
+    payload: Mapping[str, Any],
+    *,
+    voice_index: int,
+    base_name: str = "",
+    voice_role: str = "",
+    config: VoiceSeparationConfig | None = None,
+    name: str = "",
+) -> dict[str, Any]:
+    """Recompute a single derived voice phrase (`phrase.split_voice`) from a source phrase.
+
+    If edits to the source phrase reduce the active voice count below
+    ``voice_index + 1``, returns a valid empty-note phrase carrying the source's
+    meter/bar/key metadata so DAG recomputation never crashes.
+    """
+    raw_notes = list(payload.get("notes") or [])
+    clean_base = str(base_name or payload.get("name") or "Phrase").strip() or "Phrase"
+    idx = max(0, int(voice_index))
+
+    v_notes: list[dict[str, Any]] = []
+    inferred_role = str(voice_role or "").strip()
+    if raw_notes:
+        onsets: list[float] = []
+        offsets: list[float] = []
+        pitches: list[int] = []
+        for n in raw_notes:
+            sb = _to_float_beat(n.get("start_beat", 0))
+            db = max(0.0, _to_float_beat(n.get("dur_beats", 0.25)))
+            onsets.append(sb)
+            offsets.append(sb + db)
+            pitches.append(int(n.get("pitch", 60)))
+        groups = separate_voices(onsets, offsets, pitches, config=config)
+        labels = voice_role_labels(len(groups))
+        if idx < len(groups):
+            v_notes = [dict(raw_notes[i]) for i in groups[idx]]
+            if not inferred_role and idx < len(labels):
+                inferred_role = labels[idx]
+
+    role_lbl = inferred_role or f"Voice {idx + 1}"
+    disp = str(name or "").strip() or f"{clean_base} ({role_lbl})"
+    pl: dict[str, Any] = {
+        "name": disp,
+        "time_sig": str(payload.get("time_sig") or "4/4"),
+        "length_bars": int(payload.get("length_bars") or 1),
+        "notes": v_notes,
+    }
+    if payload.get("key_changes"):
+        pl["key_changes"] = [dict(kc) for kc in payload["key_changes"]]
+    if payload.get("shells"):
+        pl["shells"] = [dict(sh) for sh in payload["shells"]]
+    if payload.get("key_override"):
+        pl["key_override"] = str(payload["key_override"])
+    return pl

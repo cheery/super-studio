@@ -170,6 +170,79 @@ def test_command_phrase_split_voices_atomic_undo_and_fail_closed(tmp_path: Path)
     assert len(g.nodes(kind="phrase")) == count_before + 3
 
 
+def test_phrase_split_voices_live_provenance_staleness_recompute_and_thaw(tmp_path: Path) -> None:
+    app = StudioApp(tmp_path / "prov_proj", clean_starter=True)
+    bus = CommandBus(app)
+    g = app.graph
+
+    p_poly = g.create_node(
+        "phrase",
+        {
+            "name": "Varjo",
+            "time_sig": "4/4",
+            "length_bars": 4,
+            "notes": _gothic_three_voice_notes(),
+        },
+        name="Varjo",
+    )
+
+    res = bus.execute(f"phrase.split_voices {p_poly.id} max_voices=6")
+    assert res.ok, res.summary
+    assert res.data["derived"] is True
+    sop_id, inner_id, bass_id = res.data["voice_phrase_ids"]
+
+    # All 3 outputs are derived from p_poly with live provenance links!
+    for vid in (sop_id, inner_id, bass_id):
+        vn = g.get(vid)
+        assert vn.is_derived
+        assert vn.origin is not None
+        assert vn.origin.command == "phrase.split_voice"
+        assert vn.origin.inputs == {"phrase": (p_poly.id,)}
+        assert not g.is_stale(vid)
+
+    # Edit source phrase: raise bar 1 soprano D5(74) -> F5(77) and lower bass D3(50) -> C3(48)
+    edited_notes = [dict(n) for n in g.get(p_poly.id).payload["notes"]]
+    for n in edited_notes:
+        if float(n["start_beat"]) == 0.0 and int(n["pitch"]) == 74:
+            n["pitch"] = 77
+        elif float(n["start_beat"]) == 0.0 and int(n["pitch"]) == 50:
+            n["pitch"] = 48
+    pl_edit = g.get(p_poly.id).payload_copy()
+    pl_edit["notes"] = edited_notes
+    g.update_node(p_poly.id, payload=pl_edit)
+
+    # All 3 derived voice phrases automatically become STALE!
+    assert g.is_stale(sop_id)
+    assert g.is_stale(inner_id)
+    assert g.is_stale(bass_id)
+
+    # Recomputing refreshes Soprano (F5) and Bass (C3) cleanly and clears staleness!
+    for vid in (sop_id, inner_id, bass_id):
+        r_rec = bus.execute(f"node.recompute {vid}")
+        assert r_rec.ok, r_rec.summary
+        assert not g.is_stale(vid)
+
+    sop_first_pitch = int(g.get(sop_id).payload["notes"][0]["pitch"])
+    bass_first_pitch = int(g.get(bass_id).payload["notes"][0]["pitch"])
+    assert sop_first_pitch == 77
+    assert bass_first_pitch == 48
+
+    # Edge case: edit source down to 1 solo voice -> recomputing bass_id yields valid empty phrase (no crash!)
+    pl_solo = g.get(p_poly.id).payload_copy()
+    pl_solo["notes"] = [{"start_beat": Decimal("0"), "dur_beats": Decimal("1"), "pitch": 72, "velocity": 96}]
+    g.update_node(p_poly.id, payload=pl_solo)
+    assert g.is_stale(bass_id)
+    r_empty = bus.execute(f"node.recompute {bass_id}")
+    assert r_empty.ok, r_empty.summary
+    assert g.get(bass_id).payload["notes"] == []
+
+    # Thaw detaches a derived voice cleanly into a new editable copy
+    r_thaw = bus.execute(f"node.thaw {sop_id}")
+    assert r_thaw.ok, r_thaw.summary
+    thawed_id = r_thaw.data["node"]["id"]
+    assert g.get(thawed_id).is_editable
+
+
 def test_gesso_phrase_split_voices_button_and_context_menu(tmp_path: Path) -> None:
     from ui.gesso_app import GessoStudioApp
 
