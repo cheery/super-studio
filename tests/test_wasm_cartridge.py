@@ -381,3 +381,81 @@ def test_polyphonic_midi_playable_epiano_and_stereopad_cartridges(tmp_path: Path
     finally:
         cache.close()
         eng.close()
+
+
+def test_ocarina_and_guiro_cartridges_load_route_and_render(tmp_path: Path) -> None:
+    """Verify Gestate Ceramic Ocarina & Güiro/Comb Scraper cartridges load, route, zip-import & render cleanly."""
+    from core.instrument_recipes import infer_routing_recipe_for_voice
+    from engine.cartridge_library import infer_family
+
+    carts = {c.id: c for c in discover_cartridges()}
+    for cid, exp_family in (("gestate_ocarina_v1", "winds"), ("gestate_guiro_v1", "percussion")):
+        assert cid in carts, f"Missing cartridge {cid}"
+        c = carts[cid]
+        assert c.channels == 2
+        assert c.polyphony_mode == "voice_bank"
+        assert len(c.knobs) == 5
+        assert len(c.presets) == 4
+        assert infer_family("synth", c.id, c.name) == exp_family
+        zpath = WASM_LIB_DIR / f"{cid}.sswasm.zip"
+        assert zpath.is_file()
+        imported = import_sswasm_archive(zpath, dest_root=tmp_path / f"imp_{cid}")
+        assert imported.wasm_sha256 == c.wasm_sha256
+
+    assert carts["gestate_guiro_v1"].drum_map.get(73) == "Short Guiro"
+    assert carts["gestate_guiro_v1"].drum_map.get(74) == "Long Guiro"
+    assert carts["gestate_guiro_v1"].drum_map.get(80) == "Comb Flick"
+
+    g = ProvenanceGraph()
+    store = AudioBlobStore(tmp_path / "blobs")
+    eng = WasmSynthEngine(persistent=True)
+    try:
+        runner = StudioRunner(store, engines={"wasm_synth": eng})
+        g.create_node("song_map", {"bpm": 108.0, "key": "D dorian", "time_sig": "4/4"})
+        v_oca = g.create_node(
+            "voice",
+            {"name": "Okariina", "role": "instrument", "engine_id": "wasm_synth", "model_ref": "gestate_ocarina_v1", "default_params": {}},
+        )
+        v_guiro = g.create_node(
+            "voice",
+            {"name": "Güiro", "role": "instrument", "engine_id": "wasm_synth", "model_ref": "gestate_guiro_v1", "default_params": {}},
+        )
+        assert infer_routing_recipe_for_voice(v_oca).id == "lead_space"
+        assert infer_routing_recipe_for_voice(v_guiro).id == "dry"
+
+        p_empty = g.create_node("phrase", {"name": "Idle", "length_bars": 1.0, "notes": []})
+        p_oca = g.create_node(
+            "phrase",
+            {
+                "name": "Ocarina Motif",
+                "length_bars": 2.0,
+                "notes": [
+                    {"start_beat": 0.0, "dur_beats": 1.5, "pitch": 74, "velocity": 92},
+                    {"start_beat": 2.0, "dur_beats": 1.8, "pitch": 81, "velocity": 102},
+                ],
+            },
+        )
+        p_guiro = g.create_node(
+            "phrase",
+            {
+                "name": "Guiro Groove",
+                "length_bars": 2.0,
+                "notes": [
+                    {"start_beat": 0.0, "dur_beats": 0.8, "pitch": 74, "velocity": 112},
+                    {"start_beat": 1.5, "dur_beats": 0.4, "pitch": 73, "velocity": 100},
+                    {"start_beat": 2.0, "dur_beats": 0.4, "pitch": 76, "velocity": 108},
+                    {"start_beat": 3.0, "dur_beats": 0.5, "pitch": 80, "velocity": 110},
+                ],
+            },
+        )
+        for v_node, ph_node in ((v_oca, p_oca), (v_guiro, p_guiro)):
+            ex_idle = runner.render_realization(g, p_empty.id, v_node.id, seed=1)
+            arr_idle, _ = store.get_audio(ex_idle.node.payload["audio_sha256"])
+            assert float(np.sqrt(np.mean(arr_idle**2))) == 0.0
+
+            ex = runner.render_realization(g, ph_node.id, v_node.id, seed=42)
+            arr, _ = store.get_audio(ex.node.payload["audio_sha256"])
+            assert ex.node.payload["metrics"]["wasm_nonfinite_samples"] == 0
+            assert 0.12 < float(np.max(np.abs(arr))) < 0.96
+    finally:
+        eng.close()

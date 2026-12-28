@@ -211,13 +211,13 @@ def infer_family(kind: str, cid: str, name: str, category: str = "", tags: Seque
     blob = f"{cid} {name} {' '.join(tags)}".lower()
     if any(k in blob for k in ("bell", "monolith", "gamelan", "chime", "triangle", "marimba", "gong", "anvil")):
         return "bells"
-    if any(k in blob for k in ("drum", "membrane", "cymbal", "timpani", "perc", "kit")):
+    if any(k in blob for k in ("drum", "membrane", "cymbal", "timpani", "perc", "kit", "guiro", "guira", "shaker")):
         return "percussion"
     if any(k in blob for k in ("violin", "erhu", "cello", "bottleneck", "guitar", "string", "bow")):
         return "strings"
     if any(k in blob for k in ("tuba", "horn", "brass", "trumpet")):
         return "brass"
-    if any(k in blob for k in ("wind", "flute", "pipe", "clarinet", "sax")):
+    if any(k in blob for k in ("wind", "flute", "pipe", "clarinet", "sax", "ocarina", "okariina", "harmonica")):
         return "winds"
     if any(k in blob for k in ("epiano", "rhodes", "piano", "polysaw", "organ", "keys")):
         return "keys"
