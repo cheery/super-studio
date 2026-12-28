@@ -804,20 +804,23 @@ class GessoExtraEditorsMixin:
             )
             inp_y = sw_y + 44.0
 
-        # Clickable Provenance Inputs Card
-        sc.text(px + 18, inp_y, "Derivation Recipe Inputs (click to edit · right-click for DAG menu):", font_size=12.0, bold=True, color=C.from_hex(0xCBD5E1))
-        cy = inp_y + 30.0
-        if real.origin is not None and hasattr(real.origin, "inputs"):
+        # Interactive Waveform Trimmer & Chopper (`SPEC-090` / `WRK-098`)
+        inp_y = self._render_take_waveform_chopper(ctx, real, px, inp_y, pw, py + ph - 12.0)
+
+        # Clickable Provenance Inputs Card (when derived)
+        if real.origin is not None and hasattr(real.origin, "inputs") and inp_y + 52.0 < py + ph:
+            sc.text(px + 18, inp_y, "Derivation Recipe Inputs (click to edit · right-click for DAG menu):", font_size=12.0, bold=True, color=C.from_hex(0xCBD5E1))
+            cy = inp_y + 26.0
             for slot, ids in sorted(real.origin.inputs.items()):
                 for uid in ids:
-                    if uid not in g:
+                    if uid not in g or cy + 32.0 > py + ph - 6.0:
                         continue
                     un = g.get(uid)
-                    row_r = (px + 18.0, cy, min(520.0, pw - 36.0), 30.0)
+                    row_r = (px + 18.0, cy, min(520.0, pw - 36.0), 28.0)
                     sc.rounded_rect(*row_r, corner_radius=6, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155))
-                    sc.text(px + 28, cy + 8, f"{slot:<10} ->  {_display_name(un)} ({un.kind} · {un.id})", font_size=11.0, mono=True, color=C.from_hex(0xE2E8F0))
+                    sc.text(px + 28, cy + 7, f"{slot:<10} ->  {_display_name(un)} ({un.kind} · {un.id})", font_size=11.0, mono=True, color=C.from_hex(0xE2E8F0))
                     sc.hit_region(f"crumb:{un.id}", *row_r, capture_drag=False, cursor="pointer")
-                    cy += 38.0
+                    cy += 34.0
 
     def _phrase_velocity_target_info(
         self, phrase: Node | None, notes: Sequence[Mapping[str, Any]]

@@ -700,7 +700,7 @@ class GessoAudioMixin:
         """Execute any deferred live Track/Score/WASM audio rebuild off the UI thread once drag settles (`BUG-045`)."""
         if not self._live_audio_sync_dirty or not self.is_playing or self.audio is None:
             return False
-        if getattr(self, "_lab_chd_hearing", False):
+        if getattr(self, "_lab_chd_hearing", False) or getattr(self, "_take_ed_playing_sel", False):
             return False
         if self._live_audio_sync_in_flight:
             return False

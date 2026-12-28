@@ -26,7 +26,13 @@ from core.sampler import (
     sampler_slices_to_phrase_notes,
     split_sampler_slice_at,
 )
-from engine.audio_io import read_audio_file
+from engine.audio_io import (
+    MIN_TAKE_SLICE_SEC,
+    detect_silence_bounds,
+    normalize_audio_buffer,
+    read_audio_file,
+    trim_audio_buffer,
+)
 from engine.sampler_engine import slice_audio_by_transients
 
 from .shared import *  # noqa: F401,F403
@@ -63,6 +69,8 @@ class CmdSamplerMixin:
         c: StudioApp,
         g: Any,
     ) -> tuple[str, dict[str, Any], bool, str] | None:
+        if v.startswith("take."):
+            return self._dispatch_take_ops(cmd, v, args, kw, c, g)
         if not v.startswith("sampler."):
             return None
 
@@ -490,5 +498,173 @@ class CmdSamplerMixin:
             self._call_hook("on_node_selected", pid)
             canon = format_command("sampler.to_phrase", vid, name=pname, quantize=quant if quant > 0 else None, node_id=pid)
             return f"Created slice phrase {pname} ({len(notes)} notes)", res, True, canon
+
+        return None
+
+    # --- Take Editor Sample Chopper Verbs (`SPEC-090` / `WRK-098`) ---
+
+    @staticmethod
+    def _next_take_slice_name(g: Any, base_name: str, suffix: str = "Slice") -> str:
+        clean = (base_name or "Take").strip() or "Take"
+        existing = {(n.name or "").strip().lower() for n in g.nodes(kind="realization") if n.name}
+        i = 1
+        while f"{clean} ({suffix} {i})".lower() in existing:
+            i += 1
+        return f"{clean} ({suffix} {i})"
+
+    @staticmethod
+    def _load_take_pcm(c: StudioApp, g: Any, tid: str) -> tuple[Any, Any, int, float]:
+        take = g.get(tid)
+        if take.kind != "realization":
+            raise TypeError(f"Expected `realization` node, got `{take.kind}` ({tid})")
+        sha = str(take.payload.get("audio_sha256") or "").strip()
+        if not sha or not c.blob_store.has(sha):
+            raise ValueError(f"Take `{tid}` has no audio blob in AudioBlobStore")
+        pcm, sr = read_audio_file(c.blob_store.path_for(sha))
+        dur_s = float(pcm.shape[0]) / float(max(1, sr))
+        return take, pcm, int(sr), dur_s
+
+    @staticmethod
+    def _build_take_payload(src_payload: Mapping[str, Any], sha: str, sr: int, dur_s: float, *, section_name: str | None = None) -> dict[str, Any]:
+        dur_d = Decimal(str(round(max(0.001, dur_s), 4)))
+        out = dict(src_payload)
+        out["audio_sha256"] = sha
+        out["sample_rate"] = int(sr)
+        out["duration_sec"] = dur_d
+        out["lead_in_sec"] = Decimal("0")
+        out["core_duration_sec"] = dur_d
+        out["tail_sec"] = Decimal("0")
+        out.pop("pending", None)
+        if section_name is not None:
+            out["section_name"] = section_name
+        return out
+
+    def _dispatch_take_ops(
+        self,
+        cmd: ParsedCommand,
+        v: str,
+        args: tuple[str, ...],
+        kw: dict[str, str],
+        c: StudioApp,
+        g: Any,
+    ) -> tuple[str, dict[str, Any], bool, str] | None:
+        if v in ("take.trim", "take.trim_silence"):
+            if len(args) < 1:
+                raise ValueError(
+                    "Usage: take.trim <take_id> start=<sec> end=<sec> [fade_ms=5] [as_new=auto|true|false]"
+                    if v == "take.trim"
+                    else "Usage: take.trim_silence <take_id> [threshold_db=-42] [pad_ms=15] [fade_ms=5] [as_new=auto|true|false]"
+                )
+            tid = self._resolve_node_ref(args[0])
+            take, pcm, sr, dur_s = self._load_take_pcm(c, g, tid)
+            fade_ms = max(0.0, float(kw.get("fade_ms", "5")))
+            if v == "take.trim_silence":
+                thresh_db = float(kw.get("threshold_db", "-42"))
+                pad_ms = float(kw.get("pad_ms", "15"))
+                s0, s1 = detect_silence_bounds(pcm, sr, threshold_db=thresh_db, pad_ms=pad_ms)
+            else:
+                s0 = float(kw.get("start", args[1] if len(args) >= 2 else "0"))
+                s1 = float(kw.get("end", args[2] if len(args) >= 3 else str(dur_s)))
+            raw_new = str(kw.get("as_new", "auto")).strip().lower()
+            if raw_new == "auto":
+                make_new = not take.is_editable
+            else:
+                make_new = _as_bool(raw_new, False)
+                if not make_new and not take.is_editable:
+                    raise ValueError(f"Take `{tid}` is derived/immutable — use `as_new=true` or `as_new=auto`")
+            sliced = trim_audio_buffer(pcm, sr, start_sec=s0, end_sec=s1, fade_ms=fade_ms)
+            new_dur = float(sliced.shape[0]) / float(sr)
+            new_sha, _ = c.blob_store.put_audio(sliced, sr)
+            base_name = str(take.name or take.label or take.id).strip()
+            if make_new:
+                sname = str(kw.get("name") or self._next_take_slice_name(g, base_name, "Slice")).strip()
+                pl = self._build_take_payload(take.payload, new_sha, sr, new_dur, section_name=sname)
+                meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "cropped_from": take.id}
+                res = c.create_node({"kind": "realization", "name": sname, "label": sname, "payload": pl, "metadata": meta})
+                nid = str(res["node"]["id"])
+                self._call_hook("on_node_selected", nid)
+                canon = format_command("take.trim", tid, start=round(s0, 4), end=round(s1, 4), fade_ms=fade_ms, as_new=True, name=sname)
+                return f"Saved slice `{sname}` ({new_dur:.2f}s)", res, True, canon
+            pl = self._build_take_payload(take.payload, new_sha, sr, new_dur)
+            res = c.update_node(tid, {"payload": pl})
+            canon = format_command("take.trim", tid, start=round(s0, 4), end=round(s1, 4), fade_ms=fade_ms)
+            return f"Cropped `{base_name}` to {s0:.2f}s–{s1:.2f}s ({new_dur:.2f}s)", res, True, canon
+
+        if v == "take.split":
+            if len(args) < 1:
+                raise ValueError("Usage: take.split <take_id> at=<sec> [fade_ms=5]")
+            tid = self._resolve_node_ref(args[0])
+            take, pcm, sr, dur_s = self._load_take_pcm(c, g, tid)
+            at_sec = float(kw.get("at", args[1] if len(args) >= 2 else str(dur_s * 0.5)))
+            fade_ms = max(0.0, float(kw.get("fade_ms", "5")))
+            if not (MIN_TAKE_SLICE_SEC <= at_sec <= dur_s - MIN_TAKE_SLICE_SEC):
+                raise ValueError(
+                    f"Split point {at_sec:.3f}s must lie inside [{MIN_TAKE_SLICE_SEC:.2f}s .. {dur_s - MIN_TAKE_SLICE_SEC:.2f}s]"
+                )
+            left_pcm = trim_audio_buffer(pcm, sr, start_sec=0.0, end_sec=at_sec, fade_ms=fade_ms)
+            right_pcm = trim_audio_buffer(pcm, sr, start_sec=at_sec, end_sec=dur_s, fade_ms=fade_ms)
+            l_sha, _ = c.blob_store.put_audio(left_pcm, sr)
+            r_sha, _ = c.blob_store.put_audio(right_pcm, sr)
+            l_dur = float(left_pcm.shape[0]) / float(sr)
+            r_dur = float(right_pcm.shape[0]) / float(sr)
+            base_name = str(take.name or take.label or take.id).strip()
+            l_name = self._next_take_slice_name(g, base_name, "Pt")
+            with c._lock:
+                g._push_undo()
+                try:
+                    l_meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "cropped_from": take.id}
+                    l_node = g.create_node(
+                        "realization",
+                        self._build_take_payload(take.payload, l_sha, sr, l_dur, section_name=l_name),
+                        name=l_name,
+                        label=l_name,
+                        metadata=l_meta,
+                        _record_undo=False,
+                    )
+                    r_name = self._next_take_slice_name(g, base_name, "Pt")
+                    r_node = g.create_node(
+                        "realization",
+                        self._build_take_payload(take.payload, r_sha, sr, r_dur, section_name=r_name),
+                        name=r_name,
+                        label=r_name,
+                        metadata=dict(l_meta),
+                        _record_undo=False,
+                    )
+                except Exception:
+                    g.undo()
+                    raise
+                c._save()
+                res = {
+                    "left_node": c._serialize_node(l_node),
+                    "right_node": c._serialize_node(r_node),
+                    "node": c._serialize_node(r_node),
+                }
+            self._call_hook("on_node_selected", r_node.id)
+            canon = format_command("take.split", tid, at=round(at_sec, 4), fade_ms=fade_ms)
+            return f"Split `{base_name}` @ {at_sec:.2f}s → `{l_name}` ({l_dur:.2f}s) + `{r_name}` ({r_dur:.2f}s)", res, True, canon
+
+        if v == "take.normalize":
+            if len(args) < 1:
+                raise ValueError("Usage: take.normalize <take_id> [peak_db=-1.0] [as_new=auto|true|false]")
+            tid = self._resolve_node_ref(args[0])
+            take, pcm, sr, dur_s = self._load_take_pcm(c, g, tid)
+            peak_db = float(kw.get("peak_db", "-1.0"))
+            raw_new = str(kw.get("as_new", "auto")).strip().lower()
+            make_new = (not take.is_editable) if raw_new == "auto" else _as_bool(raw_new, False)
+            if not make_new and not take.is_editable:
+                raise ValueError(f"Take `{tid}` is derived/immutable — use `as_new=true` or `as_new=auto`")
+            norm_pcm = normalize_audio_buffer(pcm, target_peak_db=peak_db)
+            new_sha, _ = c.blob_store.put_audio(norm_pcm, sr)
+            base_name = str(take.name or take.label or take.id).strip()
+            if make_new:
+                nname = str(kw.get("name") or self._next_take_slice_name(g, base_name, "Norm")).strip()
+                pl = self._build_take_payload(take.payload, new_sha, sr, dur_s, section_name=nname)
+                meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "cropped_from": take.id}
+                res = c.create_node({"kind": "realization", "name": nname, "label": nname, "payload": pl, "metadata": meta})
+                self._call_hook("on_node_selected", str(res["node"]["id"]))
+                return f"Normalized copy `{nname}` to {peak_db:g} dBFS", res, True, format_command("take.normalize", tid, peak_db=peak_db, as_new=True)
+            pl = self._build_take_payload(take.payload, new_sha, sr, dur_s)
+            res = c.update_node(tid, {"payload": pl})
+            return f"Normalized `{base_name}` to {peak_db:g} dBFS", res, True, format_command("take.normalize", tid, peak_db=peak_db)
 
         return None

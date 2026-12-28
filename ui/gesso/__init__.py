@@ -13,6 +13,7 @@ from .phrase_score import GessoPhraseScoreMixin
 from .projects_modal import GessoProjectsModalMixin
 from .sampler_editor import GessoSamplerEditorMixin
 from .score_roll import GessoScoreRollMixin
+from .take_editor import GessoTakeEditorMixin
 from .track_compose import GessoTrackComposeMixin
 from .track_mixer import GessoTrackMixerMixin
 from .track_recipes import GessoTrackRecipesMixin
@@ -34,6 +35,7 @@ __all__ = [
     "GessoProjectsModalMixin",
     "GessoSamplerEditorMixin",
     "GessoScoreRollMixin",
+    "GessoTakeEditorMixin",
     "GessoTrackComposeMixin",
     "GessoTrackMixerMixin",
     "GessoTrackRecipesMixin",

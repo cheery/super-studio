@@ -55,6 +55,8 @@ class GessoInputHandlersMixin:
                 return
             if (rid == "sampler_wave_canvas" or rid.startswith("sampler_pad:")) and self._handle_sampler_pointer(rid, btn, sx, sy, ev, ctx):
                 return
+            if rid == "take_wave_canvas" and self._handle_take_wave_pointer_down(btn, sx, sy, ctx):
+                return
             if rid.startswith("chd_key:") and btn == "left" and self._handle_harmony_key_hit(rid, ctx):
                 return
 
@@ -1186,6 +1188,10 @@ class GessoInputHandlersMixin:
                 if isinstance(loc, list) and len(loc) >= 1:
                     self._curve_hscroll_from_local_x(float(loc[0]))
                 return
+            if getattr(self, "_take_ed_drag", None) and ev.get("dragging") and ev.get("region_id") == "take_wave_canvas":
+                scr_t = ev.get("screen")
+                if isinstance(scr_t, list) and len(scr_t) >= 1 and self._handle_take_wave_pointer_move(float(scr_t[0]), ctx):
+                    return
             if self._curve_drag and ev.get("dragging") and ev.get("region_id") == "curve_canvas":
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 2:
@@ -1385,7 +1391,7 @@ class GessoInputHandlersMixin:
                 or getattr(self, "_step_vscroll_drag", False)
                 or getattr(self, "_lab_drag", None)
                 or getattr(self, "_lab_vscroll_drag", False)
-                or getattr(self, "_lab_hscroll_drag", False)
+                or getattr(self, "_lab_hscroll_drag", False) or getattr(self, "_take_ed_drag", None)
                 or bool(getattr(self, "_list_vscroll_drag", ""))
             )
             was_fx_drag = bool(self._mixer_drag and self._mixer_drag.get("kind") == "fx_bar")
@@ -1423,9 +1429,8 @@ class GessoInputHandlersMixin:
             self._curve_hscroll_drag = False
             self._step_hscroll_drag = False
             self._step_vscroll_drag = False
-            self._lab_drag = None
-            self._lab_vscroll_drag = False
-            self._lab_hscroll_drag = False
+            self._lab_drag = None; self._lab_vscroll_drag = False; self._lab_hscroll_drag = False
+            self._handle_take_wave_pointer_up(_ctx)
             self._handle_list_vscroll_pointer("up", "", _ev)
             if was_fx_drag and self._fx_pending_edits:
                 self._fx_dirty_at = 0.0
@@ -1443,16 +1448,14 @@ class GessoInputHandlersMixin:
             rid = str(ev.get("region_id") or "")
             dx = float(ev.get("dx", 0.0))
             dy = float(ev.get("dy", 0.0))
+            if rid == "take_wave_canvas" and self._handle_take_wave_wheel(dx, dy, ev, ctx):
+                return
             if self._handle_list_vscroll_wheel(rid, dy, ctx):
                 return
             if rid == "piano_roll_hscroll":
-                delta_h = -dx if abs(dx) > 1e-6 else -dy
-                self._set_pr_left_beat(self.pr_left_beat + delta_h * 1.5)
-                return
+                self._set_pr_left_beat(self.pr_left_beat + (-dx if abs(dx) > 1e-6 else -dy) * 1.5); return
             if rid == "track_hscroll":
-                delta_h = -dx if abs(dx) > 1e-6 else -dy
-                self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
-                return
+                self._set_tr_left_beat(self.tr_left_beat + (-dx if abs(dx) > 1e-6 else -dy) * 2.0); return
             if rid == "track_vscroll":
                 self._set_tr_scroll_y(self.tr_scroll_y - dy * 48.0)
                 return

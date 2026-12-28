@@ -1492,7 +1492,8 @@ class GessoEditorHandlersMixin:
                 self.toast = f"Queued {len(targets)} take(s) for `{_display_name(v)}` in place"
                 self._render_studio(ctx)
 
-        # --- Value / Take / Generic Editor Handlers (`SPEC-016` + `SPEC-043`) ---
+        # --- Value / Take / Generic Editor Handlers (`SPEC-016` + `SPEC-043` + `SPEC-090`) ---
+        self._wire_take_editor_handlers(nb)
 
         @nb.on_change("take_voice_sel")
         def _on_take_voice_sel(ctx: Any) -> None:

@@ -193,3 +193,109 @@ def read_audio_peaks(path: Path | str, *, bins: int = 48) -> list[float]:
     mx_per_bin = np.maximum(np.abs(trimmed.max(axis=(1, 2))), np.abs(trimmed.min(axis=(1, 2))))
     mx = float(np.max(mx_per_bin)) or 1.0
     return [max(0.08, min(1.0, float(v) / mx)) for v in mx_per_bin]
+
+
+# ---------------------------------------------------------------------------
+# Sample Trimming, Slicing, Silence Detection & Normalization (`SPEC-090`)
+# ---------------------------------------------------------------------------
+
+MIN_TAKE_SLICE_SEC: float = 0.02
+
+
+def apply_raised_cosine_fades(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    fade_in_ms: float = 5.0,
+    fade_out_ms: float = 5.0,
+) -> np.ndarray:
+    """Apply click-free `C¹` raised-cosine edge fades (`0.5*(1-cos(pi*t))`, `T03`) to stereo float32 audio."""
+    out = ensure_stereo_f32(audio).copy()
+    n = int(out.shape[0])
+    if n <= 1:
+        return out
+    sr = max(1, int(sample_rate))
+    fi = min(n // 2, max(0, int(round(max(0.0, float(fade_in_ms)) * 0.001 * sr))))
+    fo = min(n // 2, max(0, int(round(max(0.0, float(fade_out_ms)) * 0.001 * sr))))
+    if fi > 1:
+        t = np.linspace(0.0, np.pi, fi, dtype=np.float32)
+        env = 0.5 * (1.0 - np.cos(t))
+        out[:fi] *= env[:, None]
+    if fo > 1:
+        t = np.linspace(0.0, np.pi, fo, dtype=np.float32)
+        env = 0.5 * (1.0 + np.cos(t))
+        out[-fo:] *= env[:, None]
+    return out
+
+
+def trim_audio_buffer(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    start_sec: float,
+    end_sec: float,
+    fade_ms: float = 5.0,
+) -> np.ndarray:
+    """Slice `[start_sec, end_sec)` from `audio` with raised-cosine edge fades; fails closed on invalid bounds."""
+    buf = ensure_stereo_f32(audio)
+    sr = max(1, int(sample_rate))
+    total_sec = float(buf.shape[0]) / float(sr)
+    if total_sec < MIN_TAKE_SLICE_SEC:
+        raise ValueError(f"Audio buffer is too short to trim ({total_sec:.4f}s)")
+    s0 = max(0.0, float(start_sec))
+    s1 = min(total_sec, float(end_sec))
+    if s1 - s0 < MIN_TAKE_SLICE_SEC - 1e-6:
+        raise ValueError(
+            f"Trim range [{s0:.3f}s .. {s1:.3f}s] is too short (min {MIN_TAKE_SLICE_SEC:.2f}s)"
+        )
+    i0 = max(0, min(buf.shape[0] - 1, int(round(s0 * sr))))
+    i1 = max(i0 + 1, min(buf.shape[0], int(round(s1 * sr))))
+    sliced = buf[i0:i1].copy()
+    fm = max(0.0, float(fade_ms))
+    if fm > 0.0:
+        sliced = apply_raised_cosine_fades(sliced, sr, fade_in_ms=fm, fade_out_ms=fm)
+    return sliced
+
+
+def detect_silence_bounds(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    threshold_db: float = -42.0,
+    pad_ms: float = 15.0,
+    min_dur_sec: float = MIN_TAKE_SLICE_SEC,
+) -> tuple[float, float]:
+    """Detect `(start_sec, end_sec)` tightly framing non-silent audio with `pad_ms` margin (`SPEC-090`)."""
+    buf = ensure_stereo_f32(audio)
+    sr = max(1, int(sample_rate))
+    n = int(buf.shape[0])
+    total_sec = float(n) / float(sr)
+    if n == 0 or total_sec <= min_dur_sec:
+        return 0.0, total_sec
+    peak_env = np.max(np.abs(buf), axis=1)
+    thresh = float(10.0 ** (float(threshold_db) / 20.0))
+    idx = np.flatnonzero(peak_env >= thresh)
+    if idx.size == 0:
+        return 0.0, total_sec
+    pad_f = max(0, int(round(max(0.0, float(pad_ms)) * 0.001 * sr)))
+    i0 = max(0, int(idx[0]) - pad_f)
+    i1 = min(n, int(idx[-1]) + 1 + pad_f)
+    s0 = float(i0) / float(sr)
+    s1 = float(i1) / float(sr)
+    if s1 - s0 < float(min_dur_sec):
+        mid = 0.5 * (s0 + s1)
+        s0 = max(0.0, mid - 0.5 * float(min_dur_sec))
+        s1 = min(total_sec, s0 + float(min_dur_sec))
+    return round(s0, 4), round(s1, 4)
+
+
+def normalize_audio_buffer(audio: np.ndarray, *, target_peak_db: float = -1.0) -> np.ndarray:
+    """Peak-normalize stereo float32 audio to `target_peak_db`; fails closed on silent buffers."""
+    buf = ensure_stereo_f32(audio)
+    if buf.shape[0] == 0:
+        raise ValueError("Cannot normalize an empty audio buffer")
+    peak = float(np.max(np.abs(buf)))
+    if not np.isfinite(peak) or peak < 1e-6:
+        raise ValueError("Audio is completely silent — cannot normalize")
+    target_lin = float(10.0 ** (max(-24.0, min(-0.1, float(target_peak_db))) / 20.0))
+    return (buf * np.float32(target_lin / peak)).astype(np.float32)
