@@ -84,15 +84,16 @@ class GessoSamplerEditorMixin:
             lbl = ref_p.name
         return hit[0], hit[1], lbl
 
-    def _sampler_config_for(self, voice: Node, *, dur_sec: float = 1.0) -> dict[str, Any]:
+    def _sampler_config_for(self, voice: Node, *, dur_sec: float | None = None) -> dict[str, Any]:
         dp = voice.payload.get("default_params") or {}
         raw = dp.get("sampler")
+        max_dur = (max(float(dur_sec), 0.05) + 0.05) if (dur_sec is not None and float(dur_sec) > 0.0) else None
         if isinstance(raw, Mapping):
             try:
-                return normalize_sampler_config(raw, max_dur_sec=max(dur_sec, 0.05) + 0.05)
+                return normalize_sampler_config(raw, max_dur_sec=max_dur)
             except Exception:
                 pass
-        return default_sampler_config(duration_sec=max(dur_sec, 0.05))
+        return default_sampler_config(duration_sec=max(float(dur_sec or 1.0), 0.05))
 
     def _render_sampler_preview_pcm(
         self,
@@ -361,17 +362,27 @@ class GessoSamplerEditorMixin:
         play_mode = str(cfg.get("play_mode", "slices"))
         base_p = int(cfg.get("base_pitch", 36))
 
-        btn_aud_r = (rx + rw - 88.0, ly + 8.0, 76.0, 24.0)
+        split_mode = bool(getattr(self, "_sampler_split_mode", False))
+        btn_aud_r = (rx + rw - 82.0, ly + 8.0, 70.0, 24.0)
+        btn_mrg_r = (btn_aud_r[0] - 68.0, ly + 8.0, 62.0, 24.0)
+        btn_spl_r = (btn_mrg_r[0] - 68.0, ly + 8.0, 62.0, 24.0)
         sc.text(
             rx + 14.0, ly + 12.0,
-            self._trunc(f"Transient Slicer · {len(slices)} Slice{'s' if len(slices) != 1 else ''}", max(80.0, btn_aud_r[0] - (rx + 14.0) - 8.0), 12.0, bold=True),
+            self._trunc(f"Transient Slicer · {len(slices)} Slice{'s' if len(slices) != 1 else ''}", max(70.0, btn_spl_r[0] - (rx + 14.0) - 8.0), 12.0, bold=True),
             font_size=12.0, bold=True, color=C.from_hex(0xF8FAFC),
         )
-        nb.button("btn_sampler_audition", "♪ Audition", accent=C.from_hex(0x0284C7), rect=btn_aud_r)
+        nb.button("btn_sampler_split_mode", "✂ Split", accent=C.from_hex(0xD97706 if split_mode else 0x334155), rect=btn_spl_r)
+        nb.button("btn_sampler_merge_slice", "⊖ Merge", accent=C.from_hex(0x475569 if len(slices) > 1 else 0x1E293B), rect=btn_mrg_r)
+        nb.button("btn_sampler_audition", "♪ Play", accent=C.from_hex(0x0284C7), rect=btn_aud_r)
+        hint_txt = (
+            "SPLIT MODE ON · Click waveform to add slice marker (click ✂ Split to exit)"
+            if split_mode
+            else "Click: audition · Shift+Click / ✂ Split: split · Right-click / ⊖ Merge: merge"
+        )
         sc.text(
             rx + 14.0, ly + 31.0,
-            self._trunc("Click: audition · Alt+Click: split · Right-click: merge", rw - 28.0, 9.5, mono=True),
-            font_size=9.5, mono=True, color=C.from_hex(0x64748B),
+            self._trunc(hint_txt, rw - 28.0, 9.5, mono=True),
+            font_size=9.5, mono=True, color=C.from_hex(0xF59E0B if split_mode else 0x64748B),
         )
 
         # 1. Interactive Waveform + Slice Marker Canvas
@@ -630,6 +641,26 @@ class GessoSamplerEditorMixin:
                 cur = bool(cfg["slices"][idx].get("reverse", False))
                 self.run_command(format_command("sampler.update_slice", v.id, idx, reverse=(not cur)), ctx=ctx)
 
+        @nb.on_click("btn_sampler_split_mode")
+        def _on_sampler_split_mode(ctx: Any) -> None:
+            cur = bool(getattr(self, "_sampler_split_mode", False))
+            self._sampler_split_mode = not cur
+            ctx.toast("Split mode ON — click waveform to add slice markers" if self._sampler_split_mode else "Split mode OFF")
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_sampler_merge_slice")
+        def _on_sampler_merge_slice(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is None or not v.is_editable:
+                return
+            cfg = self._sampler_config_for(v)
+            slices = cfg.get("slices") or ()
+            if len(slices) <= 1:
+                ctx.toast("Only 1 slice left — use Shift+Click or ✂ Split to add a slice first")
+                return
+            idx = int(cfg.get("active_slice", 0))
+            self.run_command(format_command("sampler.remove_slice", v.id, idx), ctx=ctx)
+
         @nb.on_click("btn_sampler_loop_toggle")
         def _on_sampler_loop_sl(ctx: Any) -> None:
             v = self._active_voice()
@@ -672,23 +703,36 @@ class GessoSamplerEditorMixin:
             _peaks, dur_sec, _lbl = self._sampler_waveform_peaks(v)
             if dur_sec <= 0.0 or ww <= 1.0:
                 return True
-            frac = max(0.0, min(1.0, (sx - wx) / ww))
+            loc = ev.get("local")
+            local_x = float(loc[0]) if (isinstance(loc, (list, tuple)) and len(loc) >= 1) else (sx - wx)
+            frac = max(0.0, min(1.0, local_x / ww))
             click_sec = frac * dur_sec
             mods = ev.get("modifiers") or {}
             alt_or_shift = bool(mods.get("alt") or mods.get("shift"))
+            split_mode = bool(getattr(self, "_sampler_split_mode", False))
+            clicks = int(ev.get("clicks", 1) or 1)
             cfg = self._sampler_config_for(v, dur_sec=dur_sec)
             slices = cfg.get("slices") or ()
-            if btn == "left" and alt_or_shift:
+            if btn == "left" and (split_mode or alt_or_shift or clicks >= 2):
                 self.run_command(format_command("sampler.add_slice", v.id, round(click_sec, 4)), ctx=ctx)
                 return True
-            hit_idx = 0
+            hit_idx = -1
             for i, sl in enumerate(slices):
                 if float(sl["start_sec"]) <= click_sec <= float(sl["end_sec"]) + 1e-4:
                     hit_idx = i
                     break
-            if btn == "right" and len(slices) > 1:
-                self.run_command(format_command("sampler.remove_slice", v.id, hit_idx), ctx=ctx)
-            else:
+            if hit_idx < 0 and slices:
+                # Click landed in an uncovered gap before/after/between slices -> pick nearest slice
+                hit_idx = min(
+                    range(len(slices)),
+                    key=lambda i: min(abs(click_sec - float(slices[i]["start_sec"])), abs(click_sec - float(slices[i]["end_sec"]))),
+                )
+            if btn == "right":
+                if len(slices) <= 1:
+                    ctx.toast("Only 1 slice — use Shift+Click or ✂ Split to add a marker first")
+                else:
+                    self.run_command(format_command("sampler.remove_slice", v.id, hit_idx), ctx=ctx)
+            elif hit_idx >= 0:
                 self.run_command(format_command("sampler.update_config", v.id, active_slice=hit_idx), ctx=ctx, toast=False)
                 self._audition_sampler_slice(v, hit_idx)
             return True

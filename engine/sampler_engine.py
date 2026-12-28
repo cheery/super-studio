@@ -115,18 +115,36 @@ def detect_transients(
     frames = mono[idx]
     hann = np.hanning(win)[None, :]
     spec = np.abs(np.fft.rfft(frames * hann, axis=1))
-    log_spec = np.log1p(12.0 * spec)
+    # Reject sub-150 Hz room/refrigerator hum during onset analysis (`BUG-116`)
+    freqs = np.fft.rfftfreq(win, d=1.0 / float(sr))
+    hp_mask = np.clip((freqs - 110.0) / 80.0, 0.0, 1.0)[None, :]
+    spec_hp = spec * hp_mask
+
+    # Use adaptive log compression relative to the quietest 20% noise-floor frames so a single
+    # loud tap spike cannot crush quieter acoustic scrapes/hits (`BUG-116`), while keeping a
+    # physical `-48 dB` floor so digital-zero tails on clean loops never trigger false peaks.
+    hp_energy = np.sqrt(np.mean(spec_hp * spec_hp, axis=1) + 1e-12)
+    raw_floor = float(np.percentile(hp_energy, 20))
+    noise_floor = max(raw_floor, 0.006)
+    snr_db = 20.0 * np.log10((hp_energy + 1e-8) / (noise_floor + 1e-8))
+
+    # Noise-floor-normalized log spectrum -> equalized sensitivity across loud & soft hits
+    spec_floor = np.percentile(spec_hp, 20, axis=0, keepdims=True)
+    spec_excess = np.maximum(0.0, spec_hp - 1.20 * spec_floor)
+    log_spec = np.log1p(16.0 * spec_excess / max(noise_floor, 0.02))
 
     spec_diff = np.diff(log_spec, axis=0, prepend=log_spec[:1])
     flux = np.sum(np.maximum(0.0, spec_diff), axis=1)
-    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
-    log_rms = np.log1p(25.0 * rms)
-    rms_diff = np.maximum(0.0, np.diff(log_rms, prepend=log_rms[:1]))
 
-    flux_max = float(np.max(flux))
-    rms_d_max = float(np.max(rms_diff))
-    flux_n = flux / flux_max if flux_max > 1e-9 else flux
-    rms_dn = rms_diff / rms_d_max if rms_d_max > 1e-9 else rms_diff
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    log_hp = np.log1p(16.0 * np.maximum(0.0, hp_energy - raw_floor) / max(noise_floor, 0.02))
+    rms_diff = np.maximum(0.0, np.diff(log_hp, prepend=log_hp[:1]))
+
+    # Robust 98th-percentile scale prevents a single outlier spike from hiding quieter hits
+    flux_scale = max(float(np.percentile(flux, 98)), 0.45 * float(np.max(flux)))
+    rms_d_scale = max(float(np.percentile(rms_diff, 98)), 0.45 * float(np.max(rms_diff)))
+    flux_n = np.minimum(1.35, flux / flux_scale) if flux_scale > 1e-9 else flux
+    rms_dn = np.minimum(1.35, rms_diff / rms_d_scale) if rms_d_scale > 1e-9 else rms_diff
     odf = 0.72 * flux_n + 0.28 * rms_dn
 
     # Adaptive local threshold via sliding mean (radius ~90 ms)
@@ -140,6 +158,7 @@ def detect_transients(
     mult = 1.05 + (1.0 - sens) * 1.45
     thresh = local_mean * mult + delta
     energy_floor = 0.015
+    snr_gate_db = 7.5 + (1.0 - sens) * 6.5
 
     min_hop_gap = max(1, int(round((min_ms / 1000.0) * sr / hop)))
     candidates: list[tuple[int, float]] = []
@@ -147,7 +166,11 @@ def detect_transients(
         val = float(odf[h_i])
         if val < float(thresh[h_i]):
             continue
-        if float(rms[h_i]) < energy_floor:
+        onset_rms = max(float(rms[h_i]), float(rms[min(n_hops - 1, h_i + 1)]))
+        if onset_rms < energy_floor:
+            continue
+        # Reject stationary room/fridge hum while keeping both sparse high-SNR hits & dense loops
+        if float(snr_db[h_i]) < snr_gate_db and onset_rms < 0.08:
             continue
         left_v = float(odf[h_i - 1]) if h_i > 0 else -1.0
         right_v = float(odf[h_i + 1]) if h_i + 1 < n_hops else -1.0
@@ -160,7 +183,8 @@ def detect_transients(
 
     # Check if frame 0 itself starts immediately with a strong transient (onset at t=0 has diff=0!)
     head_rms = float(np.sqrt(np.mean(mono[: min(n_frames, win)] ** 2)))
-    if head_rms >= max(energy_floor * 2.0, 0.04):
+    head_snr = float(np.max(snr_db[: min(n_hops, 3)])) if n_hops > 0 else 0.0
+    if head_rms >= max(energy_floor * 2.0, 0.04) or head_snr >= snr_gate_db + 3.0:
         if not candidates or candidates[0][0] >= min_hop_gap:
             candidates.insert(0, (0, float(max(1.0, head_rms))))
         elif candidates[0][0] <= 2:

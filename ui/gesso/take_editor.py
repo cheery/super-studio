@@ -288,20 +288,21 @@ class GessoTakeEditorMixin:
         is_psel = bool(self.is_playing and self._take_ed_playing_sel)
         crop_lbl = "✂ Crop" if real.is_editable else "✂ Crop Copy"
         btns = [
-            ("btn_take_play_sel", "■ Stop Sel" if is_psel else "▶ Play Sel", 0xEF4444 if is_psel else 0x10B981, 92.0),
-            ("btn_take_auto_trim", "⟿ Auto-Trim", 0x0D9488, 96.0),
-            ("btn_take_crop", crop_lbl, 0xD97706, 86.0 if real.is_editable else 104.0),
-            ("btn_take_save_slice", "✂ Save Slice", 0x0284C7, 98.0),
-            ("btn_take_split", "✂ Split Here", 0x7C3AED, 98.0),
-            ("btn_take_norm", "⇪ Norm", 0x475569, 70.0),
+            ("btn_take_play_sel", "■ Stop Sel" if is_psel else "▶ Play Sel", 0xEF4444 if is_psel else 0x10B981, 86.0),
+            ("btn_take_auto_trim", "⟿ Auto-Trim", 0x0D9488, 92.0),
+            ("btn_take_crop", crop_lbl, 0xD97706, 78.0 if real.is_editable else 96.0),
+            ("btn_take_save_slice", "✂ Save Slice", 0x0284C7, 92.0),
+            ("btn_take_split", "✂ Split Here", 0x7C3AED, 92.0),
+            ("btn_take_denoise", "✦ Denoise", 0x0891B2, 82.0),
+            ("btn_take_norm", "⇪ Norm", 0x475569, 64.0),
         ]
         for wid, lbl, acc, bw in btns:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=(ax, ay, bw, 28.0))
-            ax += bw + 6.0
-        nb.dropdown("take_fade_sel", "", _TAKE_FADE_OPTS, value=self._take_ed_fade_ms, rect=(ax, ay, 86.0, 28.0))
-        ax += 92.0
-        if ax + 108.0 <= card_x + card_w - 6.0:
-            nb.button("btn_take_to_sampler", "◎ → Sampler", accent=C.from_hex(0x9333EA), rect=(card_x + card_w - 118.0, ay, 108.0, 28.0))
+            ax += bw + 5.0
+        nb.dropdown("take_fade_sel", "", _TAKE_FADE_OPTS, value=self._take_ed_fade_ms, rect=(ax, ay, 82.0, 28.0))
+        ax += 87.0
+        if ax + 104.0 <= card_x + card_w - 6.0:
+            nb.button("btn_take_to_sampler", "◎ → Sampler", accent=C.from_hex(0x9333EA), rect=(card_x + card_w - 114.0, ay, 104.0, 28.0))
 
         return cy + card_h + 14.0
 
@@ -481,6 +482,15 @@ class GessoTakeEditorMixin:
                 ),
                 ctx=ctx,
             )
+
+        @nb.on_click("btn_take_denoise")
+        def _on_take_denoise(ctx: Any) -> None:
+            self._ensure_take_editor_state()
+            real = self._focal_node()
+            if real is None or real.kind != "realization":
+                return
+            self._take_ed_playing_sel = False
+            self.run_command(format_command("take.denoise", real.id, hpf_hz=140, strength=0.80), ctx=ctx)
 
         @nb.on_click("btn_take_norm")
         def _on_take_norm(ctx: Any) -> None:

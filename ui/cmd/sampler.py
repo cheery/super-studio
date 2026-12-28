@@ -28,6 +28,7 @@ from core.sampler import (
 )
 from engine.audio_io import (
     MIN_TAKE_SLICE_SEC,
+    denoise_audio_buffer,
     detect_silence_bounds,
     normalize_audio_buffer,
     read_audio_file,
@@ -666,5 +667,40 @@ class CmdSamplerMixin:
             pl = self._build_take_payload(take.payload, new_sha, sr, dur_s)
             res = c.update_node(tid, {"payload": pl})
             return f"Normalized `{base_name}` to {peak_db:g} dBFS", res, True, format_command("take.normalize", tid, peak_db=peak_db)
+
+        if v == "take.denoise":
+            if len(args) < 1:
+                raise ValueError("Usage: take.denoise <take_id> [hpf_hz=140] [strength=0.80] [as_new=auto|true|false]")
+            tid = self._resolve_node_ref(args[0])
+            take, pcm, sr, dur_s = self._load_take_pcm(c, g, tid)
+            hpf_hz = float(kw.get("hpf_hz", kw.get("hpf", "140")))
+            strength = float(kw.get("strength", kw.get("amount", "0.80")))
+            raw_new = str(kw.get("as_new", "auto")).strip().lower()
+            make_new = (not take.is_editable) if raw_new == "auto" else _as_bool(raw_new, False)
+            if not make_new and not take.is_editable:
+                raise ValueError(f"Take `{tid}` is derived/immutable — use `as_new=true` or `as_new=auto`")
+            clean_pcm = denoise_audio_buffer(pcm, sr, hpf_hz=hpf_hz, strength=strength)
+            new_sha, _ = c.blob_store.put_audio(clean_pcm, sr)
+            base_name = str(take.name or take.label or take.id).strip()
+            if make_new:
+                nname = str(kw.get("name") or self._next_take_slice_name(g, base_name, "Clean")).strip()
+                pl = self._build_take_payload(take.payload, new_sha, sr, dur_s, section_name=nname)
+                meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "cropped_from": take.id}
+                res = c.create_node({"kind": "realization", "name": nname, "label": nname, "payload": pl, "metadata": meta})
+                self._call_hook("on_node_selected", str(res["node"]["id"]))
+                return (
+                    f"Denoised copy `{nname}` (HPF {hpf_hz:g} Hz, {int(round(strength * 100))}%)",
+                    res,
+                    True,
+                    format_command("take.denoise", tid, hpf_hz=hpf_hz, strength=strength, as_new=True),
+                )
+            pl = self._build_take_payload(take.payload, new_sha, sr, dur_s)
+            res = c.update_node(tid, {"payload": pl})
+            return (
+                f"Denoised `{base_name}` (HPF {hpf_hz:g} Hz, {int(round(strength * 100))}%)",
+                res,
+                True,
+                format_command("take.denoise", tid, hpf_hz=hpf_hz, strength=strength),
+            )
 
         return None

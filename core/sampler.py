@@ -240,26 +240,58 @@ def split_sampler_slice_at(
         if s0 + 0.01 <= t <= s1 - 0.01:
             target_idx = i
             break
-    if target_idx is None:
-        raise PayloadValidationError(
-            f"Split timestamp {t:.3f}s is too close to an existing slice boundary (min 10 ms margin)"
-        )
-    orig = slices[target_idx]
-    orig_end = float(orig["end_sec"])
-    orig["end_sec"] = t
+
     used_ids = {str(s["slice_id"]) for s in slices}
     nxt_n = len(slices) + 1
     while f"s_{nxt_n}" in used_ids:
         nxt_n += 1
-    new_sl = dict(orig)
-    new_sl["slice_id"] = f"s_{nxt_n}"
-    new_sl["start_sec"] = t
-    new_sl["end_sec"] = orig_end
-    new_sl["label"] = f"Slice {target_idx + 2}"
-    slices.insert(target_idx + 1, new_sl)
+    new_sid = f"s_{nxt_n}"
+
+    if target_idx is not None:
+        orig = slices[target_idx]
+        orig_end = float(orig["end_sec"])
+        orig["end_sec"] = t
+        new_sl = dict(orig)
+        new_sl["slice_id"] = new_sid
+        new_sl["start_sec"] = t
+        new_sl["end_sec"] = orig_end
+        new_sl["label"] = f"Slice {target_idx + 2}"
+        slices.insert(target_idx + 1, new_sl)
+        active_idx = target_idx + 1
+    elif slices and t <= float(slices[0]["start_sec"]) - 0.01:
+        # Uncovered leading region before first slice (e.g. auto-slice started after 0.0s)
+        first_start = float(slices[0]["start_sec"])
+        new_sl = default_sampler_slice(0, t, first_start, label="Slice 1")
+        new_sl["slice_id"] = new_sid
+        slices.insert(0, new_sl)
+        active_idx = 0
+    elif slices and t >= float(slices[-1]["end_sec"]) + 0.01 and t <= max_t - 0.01:
+        # Uncovered trailing region after last slice
+        new_sl = default_sampler_slice(len(slices), t, max_t, label=f"Slice {len(slices) + 1}")
+        new_sl["slice_id"] = new_sid
+        slices.append(new_sl)
+        active_idx = len(slices) - 1
+    else:
+        # Check uncovered gap between consecutive slices
+        gap_idx: int | None = None
+        for i in range(len(slices) - 1):
+            if float(slices[i]["end_sec"]) + 0.01 <= t <= float(slices[i + 1]["start_sec"]) - 0.01:
+                gap_idx = i + 1
+                break
+        if gap_idx is None:
+            raise PayloadValidationError(
+                f"Split timestamp {t:.3f}s is too close to an existing slice boundary (min 10 ms margin)"
+            )
+        new_sl = default_sampler_slice(
+            gap_idx, t, float(slices[gap_idx]["start_sec"]), label=f"Slice {gap_idx + 1}"
+        )
+        new_sl["slice_id"] = new_sid
+        slices.insert(gap_idx, new_sl)
+        active_idx = gap_idx
+
     out = dict(norm)
     out["slices"] = slices
-    out["active_slice"] = target_idx + 1
+    out["active_slice"] = active_idx
     return normalize_sampler_config(out, max_dur_sec=total_dur_sec)
 
 

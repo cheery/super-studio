@@ -234,3 +234,142 @@ def test_wrk098_gesso_take_editor_waveform_drag_audition_crop_and_png(tmp_path: 
                 with s2.gesso.HeadlessSession(s2.notebook, 1280, 800, software=True) as ui2:
                     ui2.apply(s2.notebook.build_update_messages())
                     Path("/tmp/wrk098_default_mic_take_chopper.png").write_bytes(ui2.render_png())
+
+
+def test_bug115_sampler_split_in_uncovered_gap_split_mode_and_merge(tmp_path: Path) -> None:
+    """BUG-115: split_sampler_slice_at inserts into uncovered leading/gap/trailing spans + UI Split/Merge works."""
+    from core.sampler import split_sampler_slice_at
+    from engine.audio_io import write_audio_file
+    from ui.gesso_app import GessoStudioApp
+
+    def _click_w(app_obj: Any, ui: Any, wid: str) -> None:
+        msgs = app_obj.notebook.build_update_messages()
+        ui.apply(msgs)
+        wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+        r = wmap[wid]["rect"]
+        ui.click(float(r[0]) + float(r[2]) * 0.5, float(r[1]) + float(r[3]) * 0.5)
+
+    # 1. Pure core check: single slice starting late at [2.93..3.86] (reproducing Kampa!)
+    cfg = {
+        "play_mode": "slices",
+        "base_pitch": 36,
+        "slices": [{"slice_id": "s_1", "start_sec": 2.93, "end_sec": 3.86}],
+    }
+    cfg2 = split_sampler_slice_at(cfg, 0.50, total_dur_sec=3.86)
+    assert len(cfg2["slices"]) == 2
+    assert cfg2["slices"][0]["start_sec"] == 0.50 and cfg2["slices"][0]["end_sec"] == 2.93
+    # Split inside the newly created slice
+    cfg3 = split_sampler_slice_at(cfg2, 1.75, total_dur_sec=3.86)
+    assert len(cfg3["slices"]) == 3
+    assert [round(s["start_sec"], 2) for s in cfg3["slices"]] == [0.50, 1.75, 2.93]
+
+    # 2. Headless Gesso check: ✂ Split toggle + Left-Click + Right-Click + ⊖ Merge
+    sr = 48000
+    t = np.arange(sr * 2, dtype=np.float32) / sr
+    sig = 0.01 * np.sin(2 * np.pi * 100.0 * t)
+    rng = np.random.default_rng(11)
+    i0, i1 = int(1.5 * sr), int(1.6 * sr)
+    sig[i0:i1] += 0.6 * rng.standard_normal(i1 - i0)
+    wav_p = tmp_path / "late_hit.wav"
+    write_audio_file(wav_p, np.stack([sig, sig], axis=1), sr)
+
+    with GessoStudioApp(tmp_path / "proj", enable_audio=False) as app:
+        r = app.run_command(f'sampler.from_file "{wav_p}" name="LateHit" mode=slices')
+        assert r.ok
+        vid = str(r.data["node"]["id"])
+        assert app.run_command(f"focus {vid} open_editor=true").ok
+        with app.gesso.HeadlessSession(app.notebook, 1280, 800, software=True) as ui:
+            ui.apply(app.notebook.build_update_messages())
+            n0 = len(app.controller.graph.get(vid).payload["default_params"]["sampler"]["slices"])
+            # Toggle ✂ Split mode on and left-click early in the waveform (before 1.5s)
+            _click_w(app, ui, "btn_sampler_split_mode")
+            ui.apply(app.notebook.build_update_messages())
+            assert app._sampler_split_mode is True
+            wx, wy, ww, wh = app._sampler_wave_rect
+            ui.click(wx + ww * 0.25, wy + wh * 0.5)
+            ui.apply(app.notebook.build_update_messages())
+            n1 = len(app.controller.graph.get(vid).payload["default_params"]["sampler"]["slices"])
+            assert n1 == n0 + 1
+            Path("/tmp/bug115_sampler_split_merge.png").write_bytes(ui.render_png())
+
+            # Exit split mode, then right-click waveform to merge back down
+            _click_w(app, ui, "btn_sampler_split_mode")
+            ui.apply(app.notebook.build_update_messages())
+            assert app._sampler_split_mode is False
+            ui.click(wx + ww * 0.25, wy + wh * 0.5, button="right")
+            ui.apply(app.notebook.build_update_messages())
+            n2 = len(app.controller.graph.get(vid).payload["default_params"]["sampler"]["slices"])
+            assert n2 == n0
+
+            # Also verify Double-Click split + ⊖ Merge button works when >= 2 slices
+            ui.click(wx + ww * 0.35, wy + wh * 0.5, clicks=2)
+            ui.apply(app.notebook.build_update_messages())
+            assert len(app.controller.graph.get(vid).payload["default_params"]["sampler"]["slices"]) == n0 + 1
+            _click_w(app, ui, "btn_sampler_merge_slice")
+            ui.apply(app.notebook.build_update_messages())
+            assert len(app.controller.graph.get(vid).payload["default_params"]["sampler"]["slices"]) == n0
+
+
+def test_bug116_fridge_hum_transient_detection_and_take_denoise(tmp_path: Path) -> None:
+    """BUG-116: detect_transients catches quiet comb hits under fridge hum + take.denoise suppresses hum cleanly."""
+    from engine.audio_io import denoise_audio_buffer
+    from engine.sampler_engine import detect_transients
+    from ui.gesso_app import GessoStudioApp
+
+    sr = 48000
+    dur = 4.0
+    n = int(sr * dur)
+    t = np.arange(n, dtype=np.float32) / sr
+    rng = np.random.default_rng(42)
+    # Continuous 100 Hz fridge hum + faint broadband hiss (-42 dB)
+    sig = 0.015 * np.sin(2.0 * np.pi * 100.0 * t) + 0.008 * np.sin(2.0 * np.pi * 50.0 * t)
+    sig += 0.003 * rng.standard_normal(n).astype(np.float32)
+    # Two quiet comb scrapes (-24 dB, high-frequency) + one LOUD wood tap (-1 dB!)
+    for st in (0.35, 1.80):
+        i0, i1 = int(st * sr), int((st + 0.14) * sr)
+        burst = rng.standard_normal(i1 - i0).astype(np.float32)
+        burst = np.diff(burst, prepend=burst[0])  # crisp high-freq comb teeth
+        sig[i0:i1] += 0.055 * burst
+    t0, t1 = int(2.95 * sr), int(3.03 * sr)
+    sig[t0:t1] += 0.85 * np.exp(-np.linspace(0.0, 9.0, t1 - t0, dtype=np.float32)) * np.sin(2.0 * np.pi * 900.0 * t[: t1 - t0])
+    stereo = np.stack([sig, sig], axis=1)
+
+    onsets = detect_transients(stereo, sr, sensitivity=0.45)
+    assert any(abs(o - 0.35) < 0.06 for o in onsets), f"Missed 0.35s quiet comb scrape: {onsets}"
+    assert any(abs(o - 1.80) < 0.06 for o in onsets), f"Missed 1.80s quiet comb scrape: {onsets}"
+    assert any(abs(o - 2.95) < 0.06 for o in onsets), f"Missed 2.95s loud tap: {onsets}"
+
+    # Verify denoise_audio_buffer drops quiet fridge-hum floor by >= 14 dB while keeping hits strong
+    clean = denoise_audio_buffer(stereo, sr, hpf_hz=140.0, strength=0.82)
+    q_raw = float(np.sqrt(np.mean(stereo[int(0.8 * sr) : int(1.5 * sr)] ** 2)))
+    q_cln = float(np.sqrt(np.mean(clean[int(0.8 * sr) : int(1.5 * sr)] ** 2)))
+    assert q_raw / max(q_cln, 1e-9) >= 5.0  # >= 14 dB noise floor reduction
+
+    # Verify `take.denoise` CommandBus verb + Take Editor `✦ Denoise` button + 1-step Undo
+    with GessoStudioApp(tmp_path / "proj_d", enable_audio=False) as app:
+        pcm, r_sr = stereo, sr
+        sha0, _ = app.controller.blob_store.put_audio(pcm, r_sr)
+        created = app.controller.create_node(
+            {
+                "kind": "realization",
+                "name": "Kampa Mic",
+                "label": "Kampa Mic",
+                "payload": {"audio_sha256": sha0, "sample_rate": r_sr, "duration_sec": dur, "section_name": "Kampa Mic"},
+            }
+        )
+        tid = str(created["node"]["id"])
+        assert app.run_command(f"focus {tid} open_editor=true").ok
+        with app.gesso.HeadlessSession(app.notebook, 1280, 800, software=True) as ui:
+            msgs = app.notebook.build_update_messages()
+            ui.apply(msgs)
+            Path("/tmp/bug116_take_editor_denoise.png").write_bytes(ui.render_png())
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            wr = wmap["btn_take_denoise"]["rect"]
+            ui.click(float(wr[0]) + float(wr[2]) * 0.5, float(wr[1]) + float(wr[3]) * 0.5)
+            ui.apply(app.notebook.build_update_messages())
+            sha1 = app.controller.graph.get(tid).payload["audio_sha256"]
+            assert sha1 != sha0
+            assert app.controller.blob_store.has(sha0) and app.controller.blob_store.has(sha1)
+            # 1-step Undo restores exact original sha
+            assert app.run_command("undo").ok
+            assert app.controller.graph.get(tid).payload["audio_sha256"] == sha0
