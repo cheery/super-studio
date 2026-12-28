@@ -1834,7 +1834,7 @@ class StudioApp:
                 raise TypeError(f"Expected `track` node, got `{tr.kind}` ({track_id})")
             param = str(body.get("param", "gain_db")).strip() or "gain_db"
             channel = str(body.get("channel", "master")).strip() or "master"
-            unit = "dB" if param == "gain_db" else ("pan" if param == "pan" else str(body.get("unit", "")))
+            unit = "dB" if param == "gain_db" else ("pan" if param == "pan" else ("send" if param.lower().startswith("send.") else str(body.get("unit", ""))))
             dur_beats = Decimal(str(body.get("duration_beats", 4)))
             raw_points = body.get("points") or [{"beat": 0, "value": -12}, {"beat": dur_beats, "value": 0}]
             interpolation = str(body.get("interpolation", "linear"))

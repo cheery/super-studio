@@ -1185,8 +1185,8 @@ class GessoAudioMixin:
                     max_end_frame = max(max_end_frame, len(j_out))
 
         board_muted = {str(c).strip() for c in (board.payload.get("muted_channel_ids") or ()) if str(c).strip()} if board is not None else set()
-        # Plan channel Sends (check `send_key` in `_live_fx_cache` BEFORE allocating `post_sig`/`raw_send`!)
-        send_plans: dict[str, list[tuple[str, bool, float, float, float, tuple[Any, ...]]]] = {}
+        # Plan channel Sends (including `send.<id>` + post-fader `gain_db`/`pan` automation, `SPEC-089`)
+        send_plans: dict[str, list[tuple[str, bool, float, float, float, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], tuple[Any, ...]]]] = {}
         for ck in ch_bufs:
             cn = ch_nodes_by_key.get(ck)
             if cn is None or bool(cn.payload.get("mute", False)) or (cn.id in board_muted):
@@ -1198,23 +1198,22 @@ class GessoAudioMixin:
             base_pan = self._channel_pan(cn)
             fx_json = ch_fx_json.get(ck, "")
             clip_sig_t = tuple(ch_clip_sigs.get(ck, ()))
+            ck_low = ck.strip().lower()
+            ch_g_segs = auto_segs.get((ck_low, "gain_db"), [])
+            ch_p_segs = auto_segs.get((ck_low, "pan"), [])
             for s in sends:
                 tgt_id = str(s.get("target_channel_id") or "")
                 if not tgt_id or tgt_id not in ch_nodes_by_id:
                     continue
                 lvl_nid = s.get("level_node_id")
-                if lvl_nid and str(lvl_nid) in g and g.get(str(lvl_nid)).kind == "decimal":
-                    lvl = float(g.get(str(lvl_nid)).as_decimal())
-                else:
-                    lvl = float(Decimal(str(s.get("level", "0"))))
-                if lvl <= 1e-4:
+                lvl = float(g.get(str(lvl_nid)).as_decimal()) if (lvl_nid and str(lvl_nid) in g and g.get(str(lvl_nid)).kind == "decimal") else float(Decimal(str(s.get("level", "0"))))
+                tgt_ck_s = str(ch_nodes_by_id[tgt_id].payload.get("channel_key") or tgt_id)
+                s_segs = resolve_send_auto_segments(auto_segs, ck_low, str(s.get("send_id") or ""), tgt_ck_s)
+                if lvl <= 1e-4 and not s_segs:
                     continue
                 pre = bool(s.get("pre_fader"))
-                if pre:
-                    s_sig = (ck, clip_sig_t, fx_json, "pre", round(lvl, 4))
-                else:
-                    s_sig = (ck, clip_sig_t, fx_json, round(base_db, 2), round(base_pan, 3), round(lvl, 4))
-                send_plans.setdefault(tgt_id, []).append((ck, pre, base_db, base_pan, lvl, s_sig))
+                s_sig = (ck, clip_sig_t, fx_json, "pre" if pre else (round(base_db, 2), round(base_pan, 3), send_auto_cache_sig(ch_g_segs), send_auto_cache_sig(ch_p_segs)), round(lvl, 4), send_auto_cache_sig(s_segs))
+                send_plans.setdefault(tgt_id, []).append((ck, pre, base_db, base_pan, lvl, s_segs, ch_g_segs, ch_p_segs, s_sig))
 
         # Render Send-return channels (e.g. `ch_room`) through their own FX chain and expose as live channels
         for tgt_id, plan_items in send_plans.items():
@@ -1225,11 +1224,11 @@ class GessoAudioMixin:
             if tgt_ck in proc_bufs:
                 continue
             tgt_mods = self._channel_fx_modules(tgt_cn)
-            s_len = max(total_frames, max(len(proc_bufs[ck]) for ck, _, _, _, _, _ in plan_items))
+            s_len = max(total_frames, max(len(proc_bufs[it[0]]) for it in plan_items))
             s_cid = str(tgt_cn.payload.get("fx_chain_node_id") or "")
             has_s_kc = has_fx_knob_curves(auto_segs, fx_chain_id=s_cid, channel_key=tgt_ck, modules=tgt_mods)
             has_s_wasm = any(m.get("enabled", True) and str(m.get("type", "")).lower() == "wasm_fx" for m in tgt_mods)
-            send_key = ("send", tgt_id, s_len, tuple(sig for _, _, _, _, _, sig in plan_items), json.dumps(tgt_mods, sort_keys=True), auto_sig if has_s_kc else (), sr)
+            send_key = ("send", tgt_id, s_len, tuple(it[-1] for it in plan_items), json.dumps(tgt_mods, sort_keys=True), auto_sig if has_s_kc else (), sr)
             send_dkey = hashlib.sha256(repr(("live_fx_v1", send_key)).encode("utf-8")).hexdigest() if has_s_wasm else ""
             cached_send = self._live_fx_cache.get(send_key)
             if cached_send is None and send_dkey:
@@ -1243,10 +1242,10 @@ class GessoAudioMixin:
             else:
                 s_kc = collect_fx_knob_curves(auto_segs, fx_chain_id=s_cid, channel_key=tgt_ck, modules=tgt_mods, num_samples=s_len, sample_rate=sr, bpm=bpm, tempo_map=tempo_map) if has_s_kc else {}
                 raw_send = np.zeros((s_len, 2), dtype=np.float32)
-                for ck, pre, base_db, base_pan, lvl, _ in plan_items:
-                    p_buf = proc_bufs[ck]
-                    src_sig = p_buf if pre else apply_gain_and_pan(p_buf, base_db, base_pan)
-                    raw_send[: len(src_sig)] += src_sig * np.float32(lvl)
+                for ck, pre, base_db, base_pan, lvl, s_segs, ch_g_segs, ch_p_segs, _ in plan_items:
+                    fed = render_send_feed(proc_bufs[ck], base_level=lvl, send_segs=s_segs, sample_rate=sr, bpm=bpm, tempo_map=tempo_map, apply_post_fader=not pre, base_gain_db=base_db, base_pan=base_pan, gain_segs=ch_g_segs, pan_segs=ch_p_segs)
+                    if fed is not None:
+                        raw_send[: len(fed)] += fed
                 s_proc = process_fx_chain(raw_send, sr, tgt_mods, extend_tail=True, fx_knob_curves=s_kc or None)[0] if tgt_mods else raw_send
                 if send_dkey:
                     _auto_wasm_cache_put(send_dkey, s_proc)

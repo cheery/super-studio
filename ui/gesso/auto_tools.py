@@ -52,8 +52,32 @@ class GessoAutomationToolsMixin:
                 "hi": 0.0 if pspec["param"] == "gain_db" else 0.8,
             })
 
-        # 2. All enabled WASM FX knobs on this lane's Mixer channel (and Master bus if master)
+        # 2. All Mixer Sends on this lane's channel (`send.<send_id>` dub-throw automation, `SPEC-089`)
         ch_node = self._find_mixer_channel_by_key(ch_clean)
+        send_owner = ch_node if ch_node is not None else (self._active_mix_board() if ch_clean.lower() == "master" else None)
+        if send_owner is not None:
+            for s_item in send_owner.payload.get("sends") or ():
+                sid = str(s_item.get("send_id") or "").strip()
+                if not sid:
+                    continue
+                tgt_id = str(s_item.get("target_channel_id") or "")
+                tgt_lbl = (
+                    _display_name(g.get(tgt_id)).replace("Mix: ", "").replace(" (Send)", "").strip()[:14]
+                    if (tgt_id and tgt_id in g)
+                    else sid[:14]
+                )
+                p_str = f"send.{sid}"
+                targets.append({
+                    "key": f"param:{p_str}",
+                    "label": f"↗ Send · {tgt_lbl}",
+                    "kind": "custom",
+                    "channel": ch_clean,
+                    "param": p_str,
+                    "lo": 0.0,
+                    "hi": 0.85,
+                })
+
+        # 3. All enabled WASM FX knobs on this lane's Mixer channel (and Master bus if master)
         if ch_node is not None:
             fx_id = str(ch_node.payload.get("fx_chain_node_id") or "")
             if fx_id and fx_id in g:
@@ -312,6 +336,9 @@ class GessoAutomationToolsMixin:
             lo = round(float(target.get("lo", 0.0)), 4)
             hi = round(float(target.get("hi", 1.0)), 4)
             lbl = str(target.get("label") or f"{ch} · {param}")
+            auto_kw: dict[str, Any] = {"from": lo, "to": hi}
+            if param.lower().startswith("send."):
+                auto_kw["shape"] = "throw"
             res = self.run_command(
                 format_command(
                     "track.add_auto",
@@ -322,7 +349,7 @@ class GessoAutomationToolsMixin:
                     beat=beat,
                     dur=dur,
                     label=lbl,
-                    **{"from": lo, "to": hi},
+                    **auto_kw,
                 ),
                 ctx=ctx,
             )
@@ -368,6 +395,45 @@ class GessoAutomationToolsMixin:
         if res.ok:
             self._tr_selected_lane_id = lane_id
             self.run_command(format_command("view.focus", tr.id), ctx=ctx, toast=False)
+
+    def _automate_send_on_track(self, owner_id: str, send_id: str, ctx: Any) -> None:
+        """1-click `∿` from Mixer Send bar: create a Track `send.<id>` dub-throw automation block and focus Track (`SPEC-089`)."""
+        g = self.controller.graph
+        tr = self._active_track()
+        if tr is None or not tr.is_editable:
+            if ctx is not None:
+                ctx.toast("No editable Track found for automation")
+            return
+        if owner_id not in g:
+            return
+        owner = g.get(owner_id)
+        ch_key = (
+            "master"
+            if owner.kind == "mix_board"
+            else (str(owner.payload.get("channel_key") or owner.id).strip() or "master")
+        )
+        s_obj = next((s for s in (owner.payload.get("sends") or ()) if str(s.get("send_id") or "") == send_id), None)
+        tgt_id = str(s_obj.get("target_channel_id") or "") if s_obj else ""
+        tgt_lbl = (
+            _display_name(g.get(tgt_id)).replace("Mix: ", "").replace(" (Send)", "").strip()[:14]
+            if (tgt_id and tgt_id in g)
+            else send_id[:14]
+        )
+        lanes = list(tr.payload.get("lanes") or [])
+        match_lane = next((ln for ln in lanes if str(ln.get("default_channel", "")).strip().lower() == ch_key.lower()), None)
+        lane_id = str(match_lane["lane_id"]) if match_lane is not None else (str(lanes[-1]["lane_id"]) if lanes else "lane_1")
+        bpb = max(1.0, beats_per_bar(str(tr.payload.get("time_sig") or "4/4")))
+        dur = round(bpb * 2.0, 4)
+        res = self._add_track_auto_from_target(
+            tr,
+            {"kind": "custom", "channel": ch_key, "param": f"send.{send_id}", "lo": 0.0, "hi": 0.85, "label": f"↗ {ch_key} → {tgt_lbl}"},
+            lane_id=lane_id,
+            dur=dur,
+            ctx=ctx,
+        )
+        if res.ok:
+            self._tr_selected_lane_id = lane_id
+            self.run_command(format_command("view.focus", tr.id, open_editor=True), ctx=ctx, toast=False)
 
     def _render_selected_auto_inspector_bar(
         self,

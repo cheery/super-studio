@@ -1723,18 +1723,17 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 lvl = float(g.get(lnid).as_decimal()) if (lnid and lnid in g and g.get(lnid).kind == "decimal") else float(s_item.get("level", 0.0))
                 is_pre = bool(s_item.get("pre_fader", False))
 
-                # Draggable send bar
-                sb_x, sb_w = ix + 10.0, insp_w - 92.0
+                # Draggable send bar + 1-click `∿` Send Automation button (`SPEC-089`)
+                sb_x, sb_w = ix + 10.0, max(60.0, insp_w - 114.0)
                 sc.rounded_rect(sb_x, ry, sb_w, 20.0, corner_radius=4.0, fill=C.from_hex(0x090F1C), border_width=1.0, border_color=C.from_hex(0x334155))
                 sc.rounded_rect(sb_x + 1.0, ry + 1.0, max(2.0, (sb_w - 2.0) * max(0.0, min(1.0, lvl))), 18.0, corner_radius=3.0, fill=C(124, 58, 237, 175))
-                sc.text(sb_x + 5.0, ry + 4.0, f"→{tgt_lbl} {lvl:.2f}", font_size=9.0, mono=True, color=C.from_hex(0xF8FAFC))
+                sc.text(sb_x + 5.0, ry + 4.0, self._trunc(f"→{tgt_lbl} {lvl:.2f}", sb_w - 8.0, 9.0, mono=True), font_size=9.0, mono=True, color=C.from_hex(0xF8FAFC))
                 self._mixer_send_rects[(owner_node.id, sid)] = (sb_x, ry, sb_w, 20.0)
                 sc.hit_region(f"send:{owner_node.id}:{sid}", sb_x, ry, sb_w, 20.0, capture_drag=True, cursor="pointer")
 
-                pre_r = (sb_x + sb_w + 4.0, ry, 42.0, 20.0)
-                rm_sr = (sb_x + sb_w + 50.0, ry, 24.0, 20.0)
-                nb.button(f"btn_send_pre_{si}", "PRE" if is_pre else "PST", accent=C.from_hex(0x0284C7 if is_pre else 0x334155), rect=pre_r)
-                nb.button(f"btn_send_rm_{si}", "×", accent=C.from_hex(0x64748B), rect=rm_sr)
+                nb.button(f"btn_send_auto_{si}", "∿", accent=C.from_hex(0x0D9488), rect=(sb_x + sb_w + 3.0, ry, 22.0, 20.0))
+                nb.button(f"btn_send_pre_{si}", "PRE" if is_pre else "PST", accent=C.from_hex(0x0284C7 if is_pre else 0x334155), rect=(sb_x + sb_w + 28.0, ry, 38.0, 20.0))
+                nb.button(f"btn_send_rm_{si}", "×", accent=C.from_hex(0x64748B), rect=(sb_x + sb_w + 69.0, ry, 22.0, 20.0))
                 ry += 24.0
 
             # Add Send row at bottom of Inspector

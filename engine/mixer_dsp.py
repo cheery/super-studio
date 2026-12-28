@@ -1151,3 +1151,97 @@ def extract_trimmed_faded_clip_segment(
         t_out = np.linspace(0.0, np.pi, fo_n, dtype=np.float64)
         seg[-fo_n:] *= (0.5 * (1.0 + np.cos(t_out)))[:, None]
     return np.ascontiguousarray(seg, dtype=np.float32), fi_s, fo_s
+
+
+def resolve_send_auto_segments(
+    auto_by_target: Mapping[tuple[str, str], list[dict[str, Any]]] | None,
+    channel_key: str,
+    send_id: str,
+    target_channel_key: str = "",
+) -> list[dict[str, Any]]:
+    """Resolve Track automation segments targeting a channel Send (`send.<send_id>` or alias `send.<target_key>`, `SPEC-089`)."""
+    if not auto_by_target:
+        return []
+    ck = str(channel_key or "").strip().lower()
+    sid = str(send_id or "").strip().lower()
+    if sid:
+        segs = auto_by_target.get((ck, f"send.{sid}"))
+        if segs:
+            return list(segs)
+    tck = str(target_channel_key or "").strip().lower()
+    if tck:
+        segs_t = auto_by_target.get((ck, f"send.{tck}"))
+        if segs_t:
+            return list(segs_t)
+    return []
+
+
+def send_auto_cache_sig(segs: Sequence[tuple[float, float, Sequence[Mapping[str, Any]]]] | None) -> tuple[Any, ...]:
+    """Compact hashable signature for `(start_beat, duration_beats, points)` automation tuples (`SPEC-089`)."""
+    if not segs:
+        return ()
+    return tuple(
+        (
+            round(float(sb), 4),
+            round(float(dur), 4),
+            tuple((round(float(pt.get("beat", 0.0)), 4), round(float(pt.get("value", 0.0)), 4), str(pt.get("interp", "linear"))) for pt in (pts or ())),
+        )
+        for sb, dur, pts in segs
+    )
+
+
+def render_send_feed(
+    src_buf: np.ndarray,
+    *,
+    base_level: float,
+    send_segs: Sequence[Mapping[str, Any]] | None = None,
+    sample_rate: int = 48000,
+    bpm: float = 120.0,
+    lead_in_sec: float = 0.0,
+    tempo_map: Any | None = None,
+    apply_post_fader: bool = False,
+    base_gain_db: float = 0.0,
+    base_pan: float = 0.0,
+    gain_segs: Sequence[Mapping[str, Any]] | None = None,
+    pan_segs: Sequence[Mapping[str, Any]] | None = None,
+) -> np.ndarray | None:
+    """Render a stereo send feed buffer with sample-exact send, gain, and pan automation (`SPEC-089` / `WRK-097`).
+
+    Shared identically across offline bounce (`engine/runner_mix.py`) and live Track playback (`ui/gesso/audio.py`).
+    Clamps evaluated send levels strictly to `[0.0, 1.5]` (zero negative phase inversion) and returns `None` when silent.
+    """
+    lvl_base = max(0.0, min(1.5, float(base_level)))
+    has_send = bool(send_segs)
+    if not has_send and lvl_base <= 1e-4:
+        return None
+    buf = ensure_stereo_f32(src_buf)
+    n = int(buf.shape[0])
+    if n <= 0:
+        return None
+    if apply_post_fader:
+        g_param: float | np.ndarray = (
+            evaluate_automation_samples(gain_segs, num_samples=n, sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead_in_sec, default_value=base_gain_db, tempo_map=tempo_map)
+            if gain_segs
+            else float(base_gain_db)
+        )
+        p_param: float | np.ndarray = (
+            evaluate_automation_samples(pan_segs, num_samples=n, sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead_in_sec, default_value=base_pan, tempo_map=tempo_map)
+            if pan_segs
+            else float(base_pan)
+        )
+        buf = apply_gain_and_pan(buf, g_param, p_param)
+    if has_send:
+        lvl_vec = evaluate_automation_samples(
+            send_segs,
+            num_samples=n,
+            sample_rate=sample_rate,
+            bpm=bpm,
+            lead_in_sec=lead_in_sec,
+            default_value=lvl_base,
+            tempo_map=tempo_map,
+        )
+        np.clip(lvl_vec, 0.0, 1.5, out=lvl_vec)
+        if float(np.max(lvl_vec)) <= 1e-4:
+            return None
+        return (buf.astype(np.float64) * lvl_vec[:, None]).astype(np.float32)
+    return (buf.astype(np.float64) * lvl_base).astype(np.float32)

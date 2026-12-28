@@ -821,16 +821,22 @@ class CmdTrackMixerMixin:
             param = kw.get("param", "gain_db")
             beat = max(0.0, float(kw.get("beat", "0")))
             dur = max(0.5, float(kw.get("dur", "4")))
-            v0 = float(kw.get("from", "-12" if param == "gain_db" else "-0.5"))
-            v1 = float(kw.get("to", "0" if param == "gain_db" else "0.5"))
+            v0 = float(kw.get("from", "0" if param.lower().startswith("send.") else ("-12" if param == "gain_db" else "-0.5")))
+            v1 = float(kw.get("to", "0.85" if param.lower().startswith("send.") else ("0" if param == "gain_db" else "0.5")))
             lbl = str(kw.get("label") or f"{channel}.{param} ({v0:g}→{v1:g})").strip()
+            shape = str(kw.get("shape") or ("throw" if param.lower().startswith("send.") and "from" not in kw and "to" not in kw else "")).strip().lower()
+            pts_auto = (
+                [{"beat": 0, "value": v0}, {"beat": round(dur * 0.12, 4), "value": v1}, {"beat": round(dur * 0.88, 4), "value": v1}, {"beat": dur, "value": v0}]
+                if shape == "throw"
+                else [{"beat": 0, "value": v0}, {"beat": dur, "value": v1}]
+            )
             body: dict[str, Any] = {
                 "track_id": tid,
                 "channel": channel,
                 "param": param,
                 "start_beat": beat,
                 "duration_beats": dur,
-                "points": [{"beat": 0, "value": v0}, {"beat": dur, "value": v1}],
+                "points": pts_auto,
                 "label": lbl,
             }
             if kw.get("lane"):
@@ -895,7 +901,7 @@ class CmdTrackMixerMixin:
                             pt["value"] = round(rv, 4)
                 cp["points"] = pts
                 cp["target_param"] = new_param
-                cp["unit"] = "dB" if new_param == "gain_db" else ("pan" if new_param == "pan" else ("bpm" if new_param == "bpm" else ""))
+                cp["unit"] = "dB" if new_param == "gain_db" else ("pan" if new_param == "pan" else ("bpm" if new_param == "bpm" else ("send" if new_param.lower().startswith("send.") else "")))
                 c.update_node(cnid, {"payload": cp, "label": new_lbl}, include_state=False)
 
             tp["automations"] = autos

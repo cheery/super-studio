@@ -86,7 +86,7 @@ from engine.guide_synth import render_notes_to_guide
 from engine.live_audio import LiveAudioEngine
 from engine.recorder import StudioSessionRecorder
 from core.tempo_map import TempoMap
-from engine.mixer_dsp import FX_ROLE_PRESETS, apply_gain_and_pan, collect_fx_knob_curves, evaluate_automation_samples, process_fx_chain
+from engine.mixer_dsp import FX_ROLE_PRESETS, apply_gain_and_pan, collect_fx_knob_curves, evaluate_automation_samples, process_fx_chain, render_send_feed, resolve_send_auto_segments, send_auto_cache_sig
 from engine.protocol import AudioEngine, RenderRequest, phrase_notes_to_guide_notes
 from engine.stem_engine import DEFAULT_STEM_MODEL_REF
 from engine.stem_planner import STEM_INSTRUMENTS, resolve_stem_instrument
@@ -489,6 +489,9 @@ __all__ = [
     "phrase_mask_nearest_pitch",
     "phrase_notes_to_guide_notes",
     "process_fx_chain",
+    "render_send_feed",
+    "resolve_send_auto_segments",
+    "send_auto_cache_sig",
     "queue",
     "random",
     "read_audio_file",

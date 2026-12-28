@@ -995,6 +995,8 @@ class GessoExtraEditorsMixin:
             return 0.0, 1.0, "MIN 0.0 (Puhdas)", "MAX 1.0 (Henkäily)", True
         if tp.startswith("vocal.") or tp.startswith("knob.") or "knob." in tp or unit in ("norm", "prob", "ratio"):
             return 0.0, 1.0, "MIN 0.0", "MAX 1.0", True
+        if unit == "send" or tp.startswith("send."):
+            return 0.0, 1.5, "MIN 0.0 (Off)", "MAX 1.5 (Throw)", True
         if unit == "pan" or tp == "pan":
             return -1.0, 1.0, "MIN -1.0 (L)", "MAX +1.0 (R)", True
         if unit == "db" or tp in ("gain", "gain_db"):

@@ -40,7 +40,7 @@ from core import (
 )
 
 from .finnish import AlignmentReport, align_lyrics_to_notes, detect_key
-from .mixer_dsp import apply_gain_and_pan, collect_fx_knob_curves, evaluate_automation_samples, extract_trimmed_faded_clip_segment, process_fx_chain
+from .mixer_dsp import apply_gain_and_pan, collect_fx_knob_curves, evaluate_automation_samples, extract_trimmed_faded_clip_segment, process_fx_chain, render_send_feed, resolve_send_auto_segments
 from .protocol import AudioEngine, GuideSynthEngine, RenderRequest
 from .store import AudioBlobStore
 from .voice_designer import VoiceDesignSpec, synthesize_voice_sample
@@ -131,6 +131,8 @@ __all__ = [
     "normalize_arrange_block",
     "np",
     "process_fx_chain",
+    "render_send_feed",
+    "resolve_send_auto_segments",
     "repeat_phrase",
     "retrograde_phrase",
     "scale_time_phrase",

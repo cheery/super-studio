@@ -996,6 +996,14 @@ class GessoMixHandlersMixin:
                         self.run_command(format_command("mixer.remove_send", ch_id, send_id=sid), ctx=ctx)
                 return _h
 
+            def _make_send_auto(s_idx: int) -> Any:
+                def _h(ctx: Any) -> None:
+                    if 0 <= s_idx < len(self._mix_insp_sends):
+                        ch_id, sid = self._mix_insp_sends[s_idx]
+                        self._automate_send_on_track(ch_id, sid, ctx)
+                return _h
+
+            nb.on_click(f"btn_send_auto_{_si}")(_make_send_auto(_si))
             nb.on_click(f"btn_send_pre_{_si}")(_make_send_pre(_si))
             nb.on_click(f"btn_send_rm_{_si}")(_make_send_rm(_si))
 

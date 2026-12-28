@@ -1289,15 +1289,15 @@ class RunnerMixMixin:
                 )
                 out_buf = apply_gain_and_pan(proc_buf, gain_param, pan_param)
 
-                # Dispatch dynamic channel-targeted Sends!
-                sends = p.get("sends")
-                if isinstance(sends, list):
-                    for s in sends:
-                        tgt = str(s["target_channel_id"])
-                        lvl = self._resolve_decimal_param(graph, s, "level_node_id", "level", 0.0)
-                        if lvl > 1e-4:
-                            src_sig = proc_buf if s.get("pre_fader") else out_buf
-                            send_inbox.setdefault(tgt, []).append(((src_sig.astype(np.float64) * lvl).astype(np.float32), lead, tail))
+                # Dispatch dynamic channel-targeted Sends (including `send.<id>` automation, `SPEC-089`)!
+                for s in (p.get("sends") if isinstance(p.get("sends"), list) else ()):
+                    tgt = str(s["target_channel_id"])
+                    lvl = self._resolve_decimal_param(graph, s, "level_node_id", "level", 0.0)
+                    t_ck = self._norm_ch_key(str(graph.get(tgt).payload.get("channel_key") or tgt)) if tgt in graph else ""
+                    s_segs = resolve_send_auto_segments(autos, ch_key, str(s.get("send_id") or ""), t_ck)
+                    fed = render_send_feed(proc_buf if s.get("pre_fader") else out_buf, base_level=lvl, send_segs=s_segs, sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, tempo_map=tempo_map)
+                    if fed is not None:
+                        send_inbox.setdefault(tgt, []).append((fed, lead, tail))
 
                 return out_buf, lead, tail
 
@@ -1409,14 +1409,14 @@ class RunnerMixMixin:
                 )
                 out_buf = apply_gain_and_pan(proc_buf, gain_param, pan_param)
 
-                sends = p.get("sends")
-                if isinstance(sends, list):
-                    for s in sends:
-                        tgt = str(s["target_channel_id"])
-                        lvl = self._resolve_decimal_param(graph, s, "level_node_id", "level", 0.0)
-                        if lvl > 1e-4:
-                            src_sig = proc_buf if s.get("pre_fader") else out_buf
-                            send_inbox.setdefault(tgt, []).append(((src_sig.astype(np.float64) * lvl).astype(np.float32), lead, tail))
+                for s in (p.get("sends") if isinstance(p.get("sends"), list) else ()):
+                    tgt = str(s["target_channel_id"])
+                    lvl = self._resolve_decimal_param(graph, s, "level_node_id", "level", 0.0)
+                    t_ck = self._norm_ch_key(str(graph.get(tgt).payload.get("channel_key") or tgt)) if tgt in graph else ""
+                    s_segs = resolve_send_auto_segments(autos, board_key, str(s.get("send_id") or ""), t_ck)
+                    fed = render_send_feed(proc_buf if s.get("pre_fader") else out_buf, base_level=lvl, send_segs=s_segs, sample_rate=sample_rate, bpm=bpm, lead_in_sec=lead, tempo_map=tempo_map)
+                    if fed is not None:
+                        send_inbox.setdefault(tgt, []).append((fed, lead, tail))
                 return out_buf, lead, tail
 
             raise TypeError(f"Unsupported node kind `{node.kind}` inside mix graph (`{node_id}`)")
