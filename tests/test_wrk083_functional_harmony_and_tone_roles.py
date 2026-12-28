@@ -974,11 +974,18 @@ def test_bug111_harmony_studio_3_4_meter_inheritance_picker_and_derived_set_mete
 
         gesso = studio.gesso
         with gesso.HeadlessSession(studio.notebook, 1280, 800, software=True) as ui:
-            # Compact view: verify `lab_chd_meter` exists and renders cleanly with zero overlap
+            # Compact view: verify `lab_meter_sel` (on f Lab top bar) & `lab_chd_meter` render cleanly with zero overlap
             msgs_c = studio.notebook.build_update_messages()
             ui.apply(msgs_c)
             wmap_c = {w["id"]: w for w in msgs_c[-1]["doc"]["widgets"]}
+            assert "lab_meter_sel" in wmap_c
             assert "lab_chd_meter" in wmap_c
+            rz = wmap_c["btn_lab_zoom_in"]["rect"]
+            rlm = wmap_c["lab_meter_sel"]["rect"]
+            rpl = wmap_c["btn_lab_play_board"]["rect"]
+            assert rz[0] + rz[2] <= rlm[0] + 0.5
+            assert rlm[0] + rlm[2] < rpl[0] - 100.0
+            assert studio._lab_board_out is not None and abs(studio._lab_board_out.bpb - 3.0) < 1e-4
             Path("/tmp/bug111_harmony_34_compact.png").write_bytes(ui.render_png())
 
             # Wide view: verify `lab_chd_meter` exists beside `lab_chd_bars`, zero overlap
@@ -1032,6 +1039,12 @@ def test_bug111_harmony_studio_3_4_meter_inheritance_picker_and_derived_set_mete
         assert studio._harmony_active_time_sig() == "6/8"
         assert studio.run_command(f"phrase.edit_derivation {chd.id} time_sig=3/4").ok
         assert g.get(chd.id).payload.get("time_sig") == "3/4"
+
+        # 5. Switching `lab_meter_sel` on the `ƒ Lab` toolbar updates active Motif Board meter + syncs Harmony Studio!
+        studio._lab_board_id = brd.id
+        studio.notebook.handle_event({"type": "widget_event", "kind": "dropdown", "id": "lab_meter_sel", "value": "6/8"})
+        assert g.get(brd.id).payload.get("time_sig") == "6/8"
+        assert studio._lab_chd_meter == "6/8"
 
 
 

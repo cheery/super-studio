@@ -68,6 +68,15 @@ class GessoLabMixin(GessoHarmonyLabMixin):
             return out
         return [{"block_id": "prev_1", "phrase_id": node.id, "start_beat": 0.0}]
 
+    def _lab_effective_time_sig(self, board: Node | None) -> str:
+        """Resolve displayed meter for `ƒ Lab` board toolbar & grid (`BUG-111` follow-up)."""
+        if board is not None:
+            bts = str(board.payload.get("time_sig") or "").strip()
+            if bts:
+                return bts
+            return "4/4"
+        return self._harmony_active_time_sig()
+
     def _ensure_editable_lab_board(self, ctx: Any) -> Node | None:
         """Ensure the active `ƒ Lab` target is a canonical `phrase.arrange` board (auto-promoting preview if needed)."""
         bd = self._active_lab_board()
@@ -517,7 +526,9 @@ class GessoLabMixin(GessoHarmonyLabMixin):
 
         @nb.on_click("btn_lab_new_board")
         def _on_lab_new_board(ctx: Any) -> None:
-            res = self.run_command(format_command("phrase.arrange", bars=8), ctx=ctx)
+            ts_v = self._lab_effective_time_sig(None)
+            ts_arg = ts_v if (ts_v and ts_v != "4/4") else None
+            res = self.run_command(format_command("phrase.arrange", bars=8, time_sig=ts_arg), ctx=ctx)
             if res.ok and res.data.get("node"):
                 nid = str(res.data["node"]["id"])
                 self._lab_board_id = nid
@@ -575,6 +586,48 @@ class GessoLabMixin(GessoHarmonyLabMixin):
         def _on_lab_zoom_in(ctx: Any) -> None:
             self._lab_px_per_beat = min(96.0, round(self._lab_px_per_beat * 1.22, 1))
             self._render_studio(ctx)
+
+        def _apply_lab_meter(ctx: Any, raw_ts: str) -> None:
+            ts = str(raw_ts or "").strip()
+            if not ts:
+                return
+            bd = self._active_lab_board()
+            if bd is None:
+                self._ensure_harmony_ui_state()
+                self._lab_chd_meter = ts
+                self._render_studio(ctx)
+                return
+            can_m = bd.is_editable or (bd.is_derived and getattr(bd.origin, "command", "") in ("phrase.chords", "phrase.arrange"))
+            target_bd = bd if can_m else self._ensure_editable_lab_board(ctx)
+            if target_bd is not None:
+                r = self.run_command(format_command("phrase.set_meter", target_bd.id, ts), ctx=ctx)
+                if r.ok:
+                    self._ensure_harmony_ui_state()
+                    self._lab_chd_meter = ts
+
+        @nb.on_change("lab_meter_sel")
+        def _on_lab_meter_sel(ctx: Any) -> None:
+            ts = str(ctx.value("lab_meter_sel") or "").strip()
+            if ts == "__custom__":
+                self._lab_meter_custom_mode = True
+                self._lab_meter_custom_str = self._lab_effective_time_sig(self._active_lab_board())
+                ctx.toast("Type any meter (e.g. 11/8, 13/8, 17/16) + Enter")
+                self._render_studio(ctx)
+                return
+            if ts and ts != self._lab_effective_time_sig(self._active_lab_board()):
+                _apply_lab_meter(ctx, ts)
+
+        @nb.on_change("lab_meter_custom_in")
+        def _on_lab_meter_custom_in(ctx: Any, ev: dict[str, Any]) -> None:
+            val = str(ev.get("value", "")).strip()
+            self._lab_meter_custom_str = val
+            if not ev.get("submitted"):
+                return
+            self._lab_meter_custom_mode = False
+            if val:
+                _apply_lab_meter(ctx, val)
+            else:
+                self._render_studio(ctx)
 
         @nb.on_click("btn_lab_play_board")
         def _on_lab_play_board(ctx: Any) -> None:
@@ -1054,6 +1107,22 @@ class GessoLabMixin(GessoHarmonyLabMixin):
 
         nb.button("btn_lab_zoom_out", "−", accent=C.from_hex(0x334155), rect=(bx, by, 24.0, bh))
         nb.button("btn_lab_zoom_in", "+", accent=C.from_hex(0x334155), rect=(bx + 27.0, by, 24.0, bh))
+        bx += 58.0
+
+        lab_ts = self._lab_effective_time_sig(board)
+        if bool(getattr(self, "_lab_meter_custom_mode", False)):
+            nb.text_input(
+                "lab_meter_custom_in", "",
+                value=str(getattr(self, "_lab_meter_custom_str", lab_ts) or lab_ts),
+                placeholder="11/8",
+                rect=(bx, by, 62.0, bh),
+            )
+        else:
+            lm_opts = [(ts, ts) for ts in TIME_SIG_PRESETS]
+            if lab_ts not in TIME_SIG_PRESETS:
+                lm_opts.insert(0, (lab_ts, lab_ts))
+            lm_opts.append(("__custom__", "Custom…"))
+            nb.dropdown("lab_meter_sel", "", lm_opts, value=lab_ts, rect=(bx, by, 62.0, bh))
 
         is_pl_bd = self.is_playing and self.play_mode == "melody" and board is not None and self.selected_phrase_id == board.id
         nb.button(
@@ -1172,7 +1241,7 @@ class GessoLabMixin(GessoHarmonyLabMixin):
         if not is_chd_wide:
             strip_h = 34.0
             board_h = max(180.0, body_h - strip_h - 6.0)
-            ts_str = str(board.payload.get("time_sig") or "4/4") if board is not None else "4/4"
+            ts_str = self._lab_effective_time_sig(board)
 
             self._lab_board_out = draw_motif_board(
                 sc,
