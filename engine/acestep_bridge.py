@@ -233,7 +233,10 @@ class AceStepEngine:
     def render(self, request: RenderRequest) -> RenderResult:
         """Render a `RenderRequest` via ACE-Step 1.5 (serialized behind T06 GPU lock)."""
         guide_notes, core_duration_sec = phrase_notes_to_guide_notes(
-            request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
+            request.phrase_notes,
+            bpm=request.bpm,
+            length_bars=request.length_bars,
+            beats_per_bar=request.beats_per_bar,
         )
         tail_sec = max(0.0, float((request.params or {}).get("tail_sec", 0.0)))
         duration_sec = core_duration_sec + tail_sec

@@ -271,7 +271,10 @@ class FinnishSVSEngine:
         """Build a validated SVS worker JSON job from a canonical `RenderRequest`."""
         ckpt_path, model_name = resolve_svs_checkpoint(request.model_ref, search_roots=self.search_roots)
         guide_notes, _ = phrase_notes_to_guide_notes(
-            request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
+            request.phrase_notes,
+            bpm=request.bpm,
+            length_bars=request.length_bars,
+            beats_per_bar=request.beats_per_bar,
         )
         warnings: list[str] = []
         if request.lyrics_text.strip():
@@ -394,7 +397,10 @@ class FinnishSVSEngine:
 
     def render(self, request: RenderRequest) -> RenderResult:
         guide_notes, duration_sec = phrase_notes_to_guide_notes(
-            request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars
+            request.phrase_notes,
+            bpm=request.bpm,
+            length_bars=request.length_bars,
+            beats_per_bar=request.beats_per_bar,
         )
         guide_arr = render_notes_to_guide(guide_notes, duration_sec, sample_rate=request.sample_rate)
 

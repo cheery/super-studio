@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-114: `FinnishSVSEngine` (`engine/svs_engine.py`) & `AceStepBridge` (`engine/acestep_bridge.py`) Omit `beats_per_bar=request.beats_per_bar`, Rendering `3/4` & `6/8` Vocal Takes at `4/4` Duration
+- **Status:** fixed (2026-12-28)
+- **Symptom:** Rendering a 4-bar `6/8` (or `3/4`) Finnish vocal phrase at `120 BPM` (`4 × 3 = 12 beats = 6.0 s`) via `finnish_svs` produced an `8.0 s` WAV (`4 × 4 = 16 beats`), causing consecutive 4-bar vocal clips on a `6/8` or `3/4` Track (`start_beat = 24, 36, 48, ...`) to bleed `2.0 s` into each other and misreport `core_duration_sec = 8`.
+- **Root cause:** `engine/svs_engine.py` (`build_worker_job` & `render`) and `engine/acestep_bridge.py` (`render`) called `phrase_notes_to_guide_notes(request.phrase_notes, bpm=request.bpm, length_bars=request.length_bars)` without forwarding `beats_per_bar=request.beats_per_bar`, defaulting every non-`4/4` take to `4.0` beats/bar. Forwarded `beats_per_bar=request.beats_per_bar` at all three call sites.
+- **Verification:** Added `test_bug114_svs_engine_honors_beats_per_bar_for_3_4_and_6_8` in `tests/test_svs_engine.py` verifying a 4-bar `6/8` (`beats_per_bar=3.0`) request at `120 BPM` produces exact `duration_sec == 6.0` (`288,000` samples @ 48 kHz); ran `pytest -q tests/test_svs_engine.py` + `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
+
 ### BUG-113: Procedural Phrase Transforms (`repeat`, `concat`, `arpeggiate`, `apply_rhythm`, `merge`, `harmonize`, `humanize`) Hardcode `4.0` Beats/Bar and Drop `time_sig`, Causing `3/4` & `6/8` Phrases to Drift Out of Time
 - **Status:** fixed (2026-12-28)
 - **Symptom:** Repeating a 1-bar `6/8` (or `3/4`) phrase (e.g. `Ommpahpah` tuba motif `0, 1, 2` in `~/super-studio-projects/default` `Tuba lane` with `repeat(4) -> repeat(2) -> follow_chords`) placed repetitions every `4.0` beats (`0, 4, 8, 12, ...`) instead of every `3.0` beats (`0, 3, 6, 9, ...`), causing the tuba to drift 1 beat late on every bar against the `6/8` chords and overflow the 64-bar (`192 b` / `96 s`) board to `198.5 b` (`99.25 s`).

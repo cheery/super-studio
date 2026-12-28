@@ -238,3 +238,50 @@ def test_bug016_prepare_reference_mono_peak_normalizes_quiet_and_loud_refs() -> 
     silence = np.zeros(4410, dtype=np.float32)
     out_s = prepare_reference_mono(silence, sr, 44100, max_sec=6.0, target_peak=0.89)
     assert float(np.max(np.abs(out_s))) == 0.0
+
+
+def test_bug114_svs_engine_honors_beats_per_bar_for_3_4_and_6_8(tmp_path: Path) -> None:
+    """BUG-114: 4-bar 6/8 or 3/4 phrase at 120 BPM must render 6.0 s (`4 * 3 * 0.5 s`), NOT 8.0 s (`4 * 4`)."""
+    import wave
+    from engine.protocol import RenderRequest
+    from engine.svs_engine import FinnishSVSEngine
+
+    fake_ckpt = tmp_path / "finnish_svs_v3.pt"
+    fake_ckpt.write_bytes(b"stub")
+    captured: dict[str, object] = {}
+
+    def fake_exec(job: dict) -> dict:
+        captured.update(job)
+        sr = int(job["sample_rate"])
+        n = int(round(float(job["duration_sec"]) * sr))
+        t = np.arange(n, dtype=np.float32) / float(sr)
+        wav = (0.25 * np.sin(2.0 * np.pi * 220.0 * t) * 32767.0).astype(np.int16)
+        with wave.open(job["output_path"], "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(wav.tobytes())
+        return {"ok": True, "output_path": job["output_path"], "device": "cpu", "gen_sec": 0.01}
+
+    eng = FinnishSVSEngine(search_roots=(tmp_path,), executor=fake_exec)
+    req = RenderRequest(
+        model_ref="finnish_svs_v3",
+        voice_name="Singer",
+        voice_role="vocal",
+        caption="",
+        phrase_notes=[
+            {"start_beat": 0.0, "dur_beats": 1.5, "pitch": 57, "velocity": 96},
+            {"start_beat": 1.5, "dur_beats": 1.5, "pitch": 60, "velocity": 92},
+        ],
+        lyrics_text="Lau-lan",
+        bpm=120.0,
+        key="A minor",
+        length_bars=4.0,
+        beats_per_bar=3.0,
+        sample_rate=48000,
+    )
+    res = eng.render(req)
+    assert float(captured["duration_sec"]) == pytest.approx(6.0, abs=1e-3)
+    assert float(res.duration_sec) == pytest.approx(6.0, abs=1e-3)
+    assert len(res.audio) == int(round(6.0 * 48000))
+
