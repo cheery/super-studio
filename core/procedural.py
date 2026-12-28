@@ -15,6 +15,13 @@ import re
 from typing import Any, Mapping, Sequence
 
 
+def _with_time_sig(out: dict[str, Any], ts: str | None) -> dict[str, Any]:
+    s = str(ts or "").strip()
+    if s and s != "4/4":
+        out["time_sig"] = s
+    return out
+
+
 def _beats_per_bar_local(time_sig: str | None) -> float:
     s = str(time_sig or "4/4").strip()
     if "/" not in s:
@@ -1064,7 +1071,8 @@ def arpeggiate_phrase(
         raise ValueError(f"rate_beats must be in (0, 4.0], got {rate_beats}")
     g_ratio = max(0.1, min(1.0, float(gate)))
     bars = _phrase_bars(src_payload)
-    total_beats = bars * 4.0
+    ts = str(src_payload.get("time_sig") or "4/4")
+    total_beats = bars * _beats_per_bar_local(ts)
     src_notes = list(src_payload.get("notes") or ())
     rng = random.Random(int(seed))
 
@@ -1089,13 +1097,13 @@ def arpeggiate_phrase(
             arp_idx += 1
 
     base_name = str(src_payload.get("name") or "Phrase")
-    return {
+    return _with_time_sig({
         "name": name or f"{base_name} (Arp {pat})",
         "length_bars": _dec(bars),
         "language": "",
         "lyrics_text": "",
         "notes": notes,
-    }
+    }, ts)
 
 
 def apply_rhythm_to_phrase(
@@ -1117,20 +1125,23 @@ def apply_rhythm_to_phrase(
     h_bars = _phrase_bars(harmony_payload)
     r_bars = _phrase_bars(rhythm_payload)
     out_bars = max(h_bars, r_bars)
-    h_period = h_bars * 4.0
-    r_period = r_bars * 4.0
-    total_beats = out_bars * 4.0
+    h_ts = str(harmony_payload.get("time_sig") or "4/4")
+    r_ts = str(rhythm_payload.get("time_sig") or "4/4")
+    out_ts = h_ts if h_ts != "4/4" else r_ts
+    h_period = h_bars * _beats_per_bar_local(h_ts)
+    r_period = r_bars * _beats_per_bar_local(r_ts)
+    total_beats = out_bars * _beats_per_bar_local(out_ts)
 
     h_notes = list(harmony_payload.get("notes") or ())
     r_notes = list(rhythm_payload.get("notes") or ())
     if not r_notes or not h_notes:
-        return {
+        return _with_time_sig({
             "name": name or f"{harmony_payload.get('name', 'Harmony')} × Rhythm",
             "length_bars": _dec(out_bars),
             "language": "",
             "lyrics_text": "",
             "notes": [],
-        }
+        }, out_ts)
 
     # Collapse simultaneous rhythm hits into distinct rhythmic onset slots (max velocity, max dur)
     slot_map: dict[int, tuple[float, float, int]] = {}
@@ -1178,13 +1189,13 @@ def apply_rhythm_to_phrase(
 
     notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
     h_name = str(harmony_payload.get("name") or "Harmony")
-    return {
+    return _with_time_sig({
         "name": name or f"{h_name} × {m}",
         "length_bars": _dec(out_bars),
         "language": "",
         "lyrics_text": "",
         "notes": notes,
-    }
+    }, out_ts)
 
 
 def merge_phrases(
@@ -1200,7 +1211,8 @@ def merge_phrases(
     out_bars = float(bars) if bars is not None else max(_phrase_bars(p) for p in payloads)
     if out_bars <= 0 or out_bars > 64:
         raise ValueError(f"bars must be in (0, 64], got {out_bars}")
-    total_beats = out_bars * 4.0
+    out_ts = next((str(p.get("time_sig") or "") for p in payloads if str(p.get("time_sig") or "") not in ("", "4/4")), "4/4")
+    total_beats = out_bars * _beats_per_bar_local(out_ts)
 
     merged: list[dict[str, Any]] = []
     for pl in payloads:
@@ -1243,13 +1255,13 @@ def merge_phrases(
             break
 
     first_name = str(payloads[0].get("name") or "Phrase")
-    return {
+    return _with_time_sig({
         "name": name or f"{first_name} + {len(payloads) - 1} merged",
         "length_bars": _dec(out_bars),
         "language": lang,
         "lyrics_text": lyrics,
         "notes": merged,
-    }
+    }, out_ts)
 
 
 def _format_concat_name(names: Sequence[str]) -> str:
@@ -1310,17 +1322,18 @@ def concat_phrases(
             if not lang:
                 lang = str(pl.get("language", ""))
         total_bars += pb
-        beat_offset += pb * 4.0
+        beat_offset += pb * _beats_per_bar_local(str(pl.get("time_sig") or "4/4"))
 
     notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
     auto_name = _format_concat_name([str(pl.get("name") or "Phrase") for pl in payloads])
-    return {
+    out_ts = next((str(p.get("time_sig") or "") for p in payloads if str(p.get("time_sig") or "") not in ("", "4/4")), "4/4")
+    return _with_time_sig({
         "name": name or auto_name,
         "length_bars": _dec(total_bars),
         "language": lang,
         "lyrics_text": "\n".join(lyrics_parts),
         "notes": notes,
-    }
+    }, out_ts)
 
 
 def _diatonic_shift(pitch: int, degree: int, root_pc: int, scale: tuple[int, ...]) -> int:
@@ -1371,13 +1384,13 @@ def harmonize_phrase(
 
     sign = "+" if deg > 0 else ""
     base_name = str(src_payload.get("name") or "Phrase")
-    out_payload = {
+    out_payload = _with_time_sig({
         "name": name or f"{base_name} (Harm {sign}{deg})",
         "length_bars": _dec(bars),
         "language": str(src_payload.get("language", "")),
         "lyrics_text": str(src_payload.get("lyrics_text", "")),
         "notes": harm_notes,
-    }
+    }, str(src_payload.get("time_sig") or "4/4"))
     if include_source:
         return merge_phrases([src_payload, out_payload], bars=bars, name=out_payload["name"])
     return out_payload
@@ -1395,7 +1408,8 @@ def humanize_phrase(
     tb = max(0.0, min(0.25, float(timing_beats)))
     vj = max(0, min(40, int(vel_jitter)))
     bars = _phrase_bars(src_payload)
-    total_beats = bars * 4.0
+    ts = str(src_payload.get("time_sig") or "4/4")
+    total_beats = bars * _beats_per_bar_local(ts)
     rng = random.Random(int(seed))
 
     notes: list[dict[str, Any]] = []
@@ -1416,13 +1430,13 @@ def humanize_phrase(
 
     notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
     base_name = str(src_payload.get("name") or "Phrase")
-    return {
+    return _with_time_sig({
         "name": name or f"{base_name} (Humanized)",
         "length_bars": _dec(bars),
         "language": str(src_payload.get("language", "")),
         "lyrics_text": str(src_payload.get("lyrics_text", "")),
         "notes": notes,
-    }
+    }, ts)
 
 
 def repeat_phrase(
@@ -1485,16 +1499,13 @@ def slice_phrase(
         )
     notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
     base_name = str(src_payload.get("name") or "Phrase")
-    out: dict[str, Any] = {
+    return _with_time_sig({
         "name": name or f"{base_name} (Slice {sb:g}-{eb:g})",
         "length_bars": _dec(eb - sb),
         "language": str(src_payload.get("language", "")),
         "lyrics_text": "",
         "notes": notes,
-    }
-    if ts and ts != "4/4":
-        out["time_sig"] = ts
-    return out
+    }, ts)
 
 
 def invert_phrase(
@@ -1546,16 +1557,13 @@ def invert_phrase(
     notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
     base_name = str(src_payload.get("name") or "Phrase")
     ts = str(src_payload.get("time_sig") or "4/4")
-    out: dict[str, Any] = {
+    return _with_time_sig({
         "name": name or f"{base_name} (Invert{' dia' if diatonic else ' chr'})",
         "length_bars": _dec(_phrase_bars(src_payload)),
         "language": str(src_payload.get("language", "")),
         "lyrics_text": str(src_payload.get("lyrics_text", "")),
         "notes": notes,
-    }
-    if ts and ts != "4/4":
-        out["time_sig"] = ts
-    return out
+    }, ts)
 
 
 def retrograde_phrase(
@@ -1741,17 +1749,13 @@ def follow_chords_phrase(
     base_name = str(src_payload.get("name") or "Phrase")
     chd_name = str(chord_payload.get("name") or "Chords")
     out_bars = max(src_bars, target_beats / max(0.25, bpb))
-    out: dict[str, Any] = {
+    return _with_time_sig({
         "name": name or f"{base_name} → {chd_name}",
         "length_bars": _dec(out_bars),
         "language": str(src_payload.get("language", "")),
         "lyrics_text": str(src_payload.get("lyrics_text", "")),
         "notes": out_notes,
-    }
-    ts = str(src_payload.get("time_sig", "") or "")
-    if ts and ts != "4/4":
-        out["time_sig"] = ts
-    return out
+    }, str(src_payload.get("time_sig", "") or ""))
 
 
 def swing_phrase(
@@ -1798,17 +1802,13 @@ def swing_phrase(
         )
     notes.sort(key=lambda n: (_note_start(n), int(n["pitch"])))
     base_name = str(src_payload.get("name") or "Phrase")
-    out: dict[str, Any] = {
+    return _with_time_sig({
         "name": name or f"{base_name} (Sw{int(round(amt * 100))})",
         "length_bars": _dec(_phrase_bars(src_payload)),
         "language": str(src_payload.get("language", "")),
         "lyrics_text": str(src_payload.get("lyrics_text", "")),
         "notes": notes,
-    }
-    ts = str(src_payload.get("time_sig", "") or "")
-    if ts and ts != "4/4":
-        out["time_sig"] = ts
-    return out
+    }, str(src_payload.get("time_sig", "") or ""))
 
 
 def _parse_octaves_list(raw: Any) -> list[int]:

@@ -1047,6 +1047,91 @@ def test_bug111_harmony_studio_3_4_meter_inheritance_picker_and_derived_set_mete
         assert studio._lab_chd_meter == "6/8"
 
 
+def test_bug113_procedural_transforms_honor_3_4_and_6_8_time_sig() -> None:
+    """BUG-113: `repeat`, `concat`, `arpeggiate`, `apply_rhythm`, `merge`, `harmonize`, `humanize` & `arrange_phrases` honor `3/4` & `6/8` beats/bar and preserve `time_sig`."""
+    from core.arrange import arrange_phrases
+    from core.procedural import (
+        apply_rhythm_to_phrase,
+        arpeggiate_phrase,
+        concat_phrases,
+        generate_chord_phrase,
+        harmonize_phrase,
+        humanize_phrase,
+        merge_phrases,
+        repeat_phrase,
+    )
+
+    oompah = {
+        "name": "Ommpahpah",
+        "length_bars": "1",
+        "time_sig": "6/8",
+        "notes": [
+            {"pitch": 53, "start_beat": "0", "dur_beats": "1", "velocity": 96},
+            {"pitch": 48, "start_beat": "1", "dur_beats": "0.5", "velocity": 84},
+            {"pitch": 48, "start_beat": "2", "dur_beats": "0.5", "velocity": 84},
+        ],
+    }
+    chords_68 = generate_chord_phrase("Am | E7 | G | D", key="A minor", bars="auto", time_sig="6/8")
+    assert chords_68["time_sig"] == "6/8"
+
+    # 1. `repeat_phrase` (x4 -> x2 = 8 bars in 6/8 = 24 beats, zero 4-beat drift!)
+    r4 = repeat_phrase(oompah, times=4)
+    assert r4.get("time_sig") == "6/8"
+    assert [float(n["start_beat"]) for n in r4["notes"]] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+    r8 = repeat_phrase(r4, times=2)
+    assert r8.get("time_sig") == "6/8"
+    assert max(float(n["start_beat"]) for n in r8["notes"]) == 23.0
+
+    # 2. `concat_phrases` in 3/4
+    waltz_a = {**oompah, "time_sig": "3/4"}
+    cat = concat_phrases([waltz_a, waltz_a])
+    assert cat.get("time_sig") == "3/4"
+    assert [float(n["start_beat"]) for n in cat["notes"]] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+
+    # 3. `arpeggiate_phrase` in 6/8 -> 4 bars * 3 beats = 12 beats (24 eighth-notes, NOT 32!)
+    arp = arpeggiate_phrase(chords_68, pattern="up", rate_beats=0.5)
+    assert arp.get("time_sig") == "6/8"
+    assert len(arp["notes"]) == 24
+    assert max(float(n["start_beat"]) for n in arp["notes"]) == 11.5
+
+    # 4. `apply_rhythm_to_phrase` in 6/8 -> tiles 1-bar (3-beat) rhythm cleanly across 4-bar (12-beat) chords
+    rg = apply_rhythm_to_phrase(chords_68, oompah, mode="bass")
+    assert rg.get("time_sig") == "6/8"
+    assert [float(n["start_beat"]) for n in rg["notes"]] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+
+    # 5. `merge_phrases`, `harmonize_phrase`, `humanize_phrase` all preserve `6/8` and respect 3 beats/bar
+    mg = merge_phrases([oompah, chords_68])
+    assert mg.get("time_sig") == "6/8"
+    assert max(float(n["start_beat"]) for n in mg["notes"]) < 12.0
+    hm = harmonize_phrase(oompah, degree=3, key="A minor")
+    assert hm.get("time_sig") == "6/8"
+    hu = humanize_phrase(oompah, timing_beats=0.02, vel_jitter=5)
+    assert hu.get("time_sig") == "6/8"
+    assert max(float(n["start_beat"]) + float(n["dur_beats"]) for n in hu["notes"]) <= 3.0
+
+    # 6. `arrange_phrases` with stacked `repeat(4) -> repeat(2) -> follow_chords` in 6/8!
+    arr = arrange_phrases(
+        {"p_tuba": oompah, "p_chd": chords_68},
+        [{
+            "block_id": "b1",
+            "phrase_id": "p_tuba",
+            "start_beat": 0.0,
+            "fx": [
+                {"id": "fx1", "kind": "repeat", "enabled": True, "params": {"times": 4}},
+                {"id": "fx2", "kind": "repeat", "enabled": True, "params": {"times": 2}},
+                {"id": "fx3", "kind": "follow_chords", "enabled": True, "params": {"mode": "root", "phrase_id": "p_chd"}},
+            ],
+        }],
+        key="A minor",
+        length_bars=8.0,
+        time_sig="6/8",
+    )
+    assert arr["time_sig"] == "6/8"
+    assert len(arr["notes"]) == 24
+    assert [float(n["start_beat"]) for n in arr["notes"][:9]] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+
+
+
 
 
 
