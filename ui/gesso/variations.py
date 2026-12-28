@@ -846,14 +846,100 @@ class GessoVariationsMixin:
             return True
         return False
 
+    def _track_add_chambered_phrase_at_cursor(self, ctx: Any) -> bool:
+        """Hotkey `A` in Track View: render (or reuse) chambered Phrase+Voice and drop under the yellow cursor."""
+        tr = self._active_track()
+        if tr is None or not tr.is_editable:
+            return False
+        ph = self._active_phrase()
+        if ph is None:
+            ctx.toast("No phrase chambered in Revolver — pick or create a Phrase first")
+            return True
+        vn = self._active_voice()
+        if vn is None:
+            ctx.toast("No voice chambered in Revolver — pick a Voice first")
+            return True
+        from core.track_harmony import is_chord_lane
+
+        lanes = list(tr.payload.get("lanes") or [])
+        def _is_playable_lane(ln: Mapping[str, Any] | None) -> bool:
+            if not isinstance(ln, Mapping):
+                return False
+            lid_s = str(ln.get("lane_id") or "")
+            if lid_s == "lane_auto" or is_chord_lane(ln):
+                return False
+            return True
+
+        sel_ln = next((ln for ln in lanes if ln.get("lane_id") == self._tr_selected_lane_id), None)
+        if _is_playable_lane(sel_ln):
+            lane_id = str(sel_ln["lane_id"])
+        else:
+            v_ln = next((ln for ln in lanes if _is_playable_lane(ln) and str(ln.get("default_voice_id") or "") == vn.id), None)
+            if v_ln is not None:
+                lane_id = str(v_ln["lane_id"])
+            else:
+                any_ln = next((ln for ln in lanes if _is_playable_lane(ln)), None)
+                lane_id = str(any_ln["lane_id"]) if any_ln is not None else (str(lanes[0]["lane_id"]) if lanes else "lane_1")
+
+        cur_c = getattr(self, "_tr_cursor_beat", None)
+        if cur_c is not None:
+            insert_beat = round(max(0.0, float(cur_c)) * 4.0) / 4.0
+        else:
+            insert_beat = self._resolve_track_insert_beat(tr, lane_id)
+
+        res = self.run_command(
+            format_command(
+                "track.add_clip",
+                tr.id,
+                ph.id,
+                lane=lane_id,
+                beat=insert_beat,
+                voice=vn.id,
+                render=True,
+                seed=self.seed_value,
+                **{"async": True},
+            ),
+            ctx=ctx,
+        )
+        if res.ok and res.data.get("clip_id"):
+            self._tr_selected_clip_id = str(res.data["clip_id"])
+            self._tr_selected_clip_ids = {str(res.data["clip_id"])}
+            self._tr_selected_auto_ids.clear()
+            self._tr_selected_lane_id = lane_id
+            self._mark_track_selection_changed()
+            tr_now = self._active_track()
+            cl_new = next(
+                (c for c in ((tr_now.payload.get("clips") or ()) if tr_now else ()) if str(c.get("clip_id")) == str(res.data["clip_id"])),
+                None,
+            )
+            dur_b = self._clip_duration_beats(cl_new) if cl_new is not None else 4.0
+            self._ensure_track_range_visible(tr_now, insert_beat, insert_beat + dur_b)
+        return True
+
     def _handle_phrase_tool_key(self, ctx: Any, key: str, ctrl: bool, mods: Mapping[str, Any]) -> bool:
-        if self.view_mode != "editor" or ctrl or bool(mods.get("alt")):
+        if self.view_mode != "editor" or ctrl or bool(mods.get("alt")) or bool(mods.get("shift")):
+            return False
+        if (
+            self._context_menu
+            or self.show_compose
+            or self.show_voice_designer
+            or self.show_projects_modal
+            or self.show_inst_modal
+            or self.show_export_modal
+            or self.show_midi_modal
+            or self.show_mic_modal
+            or self.show_song_info
+            or self.show_help
+            or self.show_cartridge_browser
+        ):
             return False
         kl = key.lower()
-        if kl not in ("c", "b"):
-            return False
         f_n = self._focal_node()
-        if f_n is None or f_n.kind != "phrase":
+        if f_n is None:
+            return False
+        if kl == "a" and f_n.kind == "track" and f_n.is_editable:
+            return self._track_add_chambered_phrase_at_cursor(ctx)
+        if kl not in ("c", "b") or f_n.kind != "phrase":
             return False
         if kl == "c":
             self._toggle_phrase_cut_mode(ctx)

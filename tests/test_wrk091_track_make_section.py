@@ -259,3 +259,48 @@ def test_track_swap_clip_live_cycle_buttons_context_menu_and_undo(tmp_path: Path
             assert studio.run_command("undo").ok
             cl_undone = next(c for c in studio.controller.graph.get("track_song").payload["clips"] if c["clip_id"] == cid)
             assert cl_undone["source_node_id"] == t1_id
+
+
+def test_track_hotkey_a_drops_rendered_revolver_phrase_at_yellow_cursor(tmp_path: Path) -> None:
+    """Pressing `A` in Track View renders/reuses chambered Revolver Phrase+Voice right under the yellow cursor."""
+    from ui.gesso_app import GessoStudioApp
+
+    with GessoStudioApp(tmp_path / "proj_key_a", enable_audio=False) as studio:
+        ph = studio.controller.graph.nodes(kind="phrase")[0]
+        vn = studio.controller.graph.nodes(kind="voice")[0]
+        # Pre-render take so reuse is immediate and deterministic without waiting on background thread
+        r_tk = studio.controller.command_render({"phrase_id": ph.id, "voice_id": vn.id, "seed": studio.seed_value})
+        tk_id = str(r_tk["node"]["id"])
+
+        studio.selected_phrase_id = ph.id
+        studio.selected_voice_id = vn.id
+        assert studio.run_command("view.focus track_song open_editor=true").ok
+        tr = studio.controller.graph.get("track_song")
+        # Even if Automation lane is selected, `A` avoids `lane_auto` and picks a playable lane!
+        studio._tr_selected_lane_id = "lane_auto"
+        studio._tr_cursor_beat = 10.0
+        before_n = len(tr.payload.get("clips") or ())
+
+        with studio.gesso.HeadlessSession(studio.notebook, 1280, 800, software=True) as ui:
+            ui.apply(studio.notebook.build_update_messages())
+            # Press `A` while Help modal is open -> must NOT drop a clip
+            studio.show_help = True
+            ui.key("a")
+            ui.apply(studio.notebook.build_update_messages())
+            assert len(studio.controller.graph.get("track_song").payload["clips"]) == before_n
+            studio.show_help = False
+
+            # Press `A` normally -> drops rendered Take right at beat 10.0 on a playable lane!
+            ui.key("a")
+            ui.apply(studio.notebook.build_update_messages())
+            clips_after = studio.controller.graph.get("track_song").payload["clips"]
+            assert len(clips_after) == before_n + 1
+            dropped = clips_after[-1]
+            assert float(dropped["start_beat"]) == 10.0
+            assert dropped["source_node_id"] == tk_id
+            assert dropped["lane_id"] != "lane_auto"
+            assert studio._tr_selected_clip_id == dropped["clip_id"]
+
+            # 1-step Undo removes the dropped clip cleanly
+            assert studio.run_command("undo").ok
+            assert len(studio.controller.graph.get("track_song").payload["clips"]) == before_n
