@@ -565,7 +565,11 @@ class GessoSamplerEditorMixin:
             v = self._active_voice()
             if v is not None and v.is_editable:
                 val = round(float(ctx.value("voice_sampler_sens_sl")), 2)
-                self.run_command(format_command("sampler.update_config", v.id, sensitivity=val), ctx=ctx, toast=False)
+                # Live-reslice when source audio is bound so dragging Sens immediately previews slice markers!
+                if self.controller.runner._resolve_timbre_ref_path(self.controller.graph, v) is not None:
+                    self.run_command(format_command("sampler.slice", v.id, sensitivity=val), ctx=ctx, toast=False)
+                else:
+                    self.run_command(format_command("sampler.update_config", v.id, sensitivity=val), ctx=ctx, toast=False)
 
         @nb.on_click("btn_sampler_audition")
         def _on_sampler_audition(ctx: Any) -> None:

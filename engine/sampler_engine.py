@@ -134,11 +134,14 @@ def detect_transients(
     log_spec = np.log1p(16.0 * spec_excess / max(noise_floor, 0.02))
 
     spec_diff = np.diff(log_spec, axis=0, prepend=log_spec[:1])
-    flux = np.sum(np.maximum(0.0, spec_diff), axis=1)
+    flux_raw = np.sum(np.maximum(0.0, spec_diff), axis=1)
+    # Subtract stationary median room-noise flux so broadband background hiss cannot inflate `local_mean` > 1.0 (`BUG-117`)
+    flux = np.maximum(0.0, flux_raw - float(np.median(flux_raw)))
 
     rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
     log_hp = np.log1p(16.0 * np.maximum(0.0, hp_energy - raw_floor) / max(noise_floor, 0.02))
-    rms_diff = np.maximum(0.0, np.diff(log_hp, prepend=log_hp[:1]))
+    rms_diff_raw = np.maximum(0.0, np.diff(log_hp, prepend=log_hp[:1]))
+    rms_diff = np.maximum(0.0, rms_diff_raw - float(np.median(rms_diff_raw)))
 
     # Robust 98th-percentile scale prevents a single outlier spike from hiding quieter hits
     flux_scale = max(float(np.percentile(flux, 98)), 0.45 * float(np.max(flux)))
@@ -147,8 +150,8 @@ def detect_transients(
     rms_dn = np.minimum(1.35, rms_diff / rms_d_scale) if rms_d_scale > 1e-9 else rms_diff
     odf = 0.72 * flux_n + 0.28 * rms_dn
 
-    # Adaptive local threshold via sliding mean (radius ~90 ms)
-    rad = max(3, int(round((0.090 * sr) / hop)))
+    # Adaptive local threshold via sliding mean (radius ~140 ms so 80-120 ms scrapes don't raise their own floor)
+    rad = max(4, int(round((0.140 * sr) / hop)))
     k_len = 2 * rad + 1
     padded = np.pad(odf, (rad, rad), mode="edge")
     csum = np.cumsum(np.insert(padded, 0, 0.0))
@@ -166,11 +169,13 @@ def detect_transients(
         val = float(odf[h_i])
         if val < float(thresh[h_i]):
             continue
-        onset_rms = max(float(rms[h_i]), float(rms[min(n_hops - 1, h_i + 1)]))
+        hi_end = min(n_hops, h_i + 3)
+        onset_rms = float(np.max(rms[h_i : min(n_hops, h_i + 2)]))
+        onset_snr = float(np.max(snr_db[h_i:hi_end]))
         if onset_rms < energy_floor:
             continue
         # Reject stationary room/fridge hum while keeping both sparse high-SNR hits & dense loops
-        if float(snr_db[h_i]) < snr_gate_db and onset_rms < 0.08:
+        if onset_snr < snr_gate_db and onset_rms < 0.08:
             continue
         left_v = float(odf[h_i - 1]) if h_i > 0 else -1.0
         right_v = float(odf[h_i + 1]) if h_i + 1 < n_hops else -1.0

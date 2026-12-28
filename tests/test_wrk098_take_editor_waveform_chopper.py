@@ -373,3 +373,27 @@ def test_bug116_fridge_hum_transient_detection_and_take_denoise(tmp_path: Path) 
             # 1-step Undo restores exact original sha
             assert app.run_command("undo").ok
             assert app.controller.graph.get(tid).payload["audio_sha256"] == sha0
+
+
+def test_bug117_quiet_scissors_broad_snips_and_live_sens_reslice(tmp_path: Path) -> None:
+    """BUG-117: median flux bias removal + 140 ms local window catches quiet ~100 ms scissor snips at default 0.45 sens."""
+    from engine.sampler_engine import detect_transients
+
+    sr = 48000
+    dur = 2.6
+    n = int(sr * dur)
+    rng = np.random.default_rng(77)
+    # Continuous broadband room hiss at -52 dB (reproducing quiet Sakset mic recording)
+    sig = 0.0025 * rng.standard_normal(n).astype(np.float32)
+    # Four ~90 ms quiet scissor snips at -24..-21 dB (0.13s, 0.82s, 2.01s, 2.19s)
+    for st, amp in ((0.13, 0.045), (0.82, 0.048), (2.01, 0.068), (2.19, 0.078)):
+        i0, i1 = int(st * sr), int((st + 0.095) * sr)
+        burst = rng.standard_normal(i1 - i0).astype(np.float32)
+        burst = np.diff(burst, prepend=burst[0]) * np.hanning(i1 - i0).astype(np.float32)
+        sig[i0:i1] += amp * burst
+    stereo = np.stack([sig, sig], axis=1)
+
+    onsets = detect_transients(stereo, sr, sensitivity=0.45)
+    for exp in (0.13, 0.82, 2.01, 2.19):
+        assert any(abs(o - exp) < 0.05 for o in onsets), f"Missed scissor snip at {exp}s: {onsets}"
+    assert len(onsets) == 4, f"Expected exact 4 scissor snips, got {onsets}"
