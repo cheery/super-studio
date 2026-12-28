@@ -633,6 +633,9 @@ class CmdProceduralLabMixin:
                         params_d[k] = None if s_low in ("none", "") else float(val)
                 elif k in ("diatonic", "include_source", "dedupe"):
                     params_d[k] = _as_bool(val, True)
+                elif k == "time_sig":
+                    s_ts = str(val).strip()
+                    params_d[k] = None if (not s_ts or s_ts.lower() == "none" or canonical_time_sig(s_ts) == "4/4") else canonical_time_sig(s_ts)
                 else:
                     params_d[k] = val
             res = c.command_update_procedural_phrase({

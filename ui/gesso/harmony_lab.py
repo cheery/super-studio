@@ -236,6 +236,8 @@ class GessoHarmonyLabMixin:
             r0, m0 = self._split_key_root_mode(self._get_key())
             self._lab_chd_local_root: str = r0
             self._lab_chd_local_mode: str = m0
+        if not hasattr(self, "_lab_chd_meter"):
+            self._lab_chd_meter: str = "auto"
 
     def _harmony_effective_key(self) -> str:
         """Return the active base key for `♫ Chd` (either Local Key lock or `#project.key`, `WRK-089`)."""
@@ -257,9 +259,27 @@ class GessoHarmonyLabMixin:
             return dict(g.get(mid).payload)
         return None
 
-    def _harmony_active_time_sig(self) -> str:
+    def _harmony_inherited_time_sig(self) -> str:
+        """Resolve inherited meter from active Phrase (when non-4/4) else active Track (`BUG-111`)."""
         cur_p = self._active_phrase()
-        return str(cur_p.payload.get("time_sig") or "4/4") if cur_p is not None else "4/4"
+        p_ts = str(cur_p.payload.get("time_sig") or "").strip() if cur_p is not None else ""
+        if p_ts and p_ts != "4/4":
+            return p_ts
+        tr = self._active_track()
+        if tr is None:
+            trs = self._tracks()
+            tr = trs[0] if trs else None
+        tr_ts = str(tr.payload.get("time_sig") or "").strip() if tr is not None else ""
+        if tr_ts:
+            return tr_ts
+        return p_ts or "4/4"
+
+    def _harmony_active_time_sig(self) -> str:
+        self._ensure_harmony_ui_state()
+        raw = str(self._lab_chd_meter or "auto").strip()
+        if raw and raw.lower() != "auto":
+            return raw
+        return self._harmony_inherited_time_sig()
 
     def _harmony_safe_analyze(self, prog: str, key: str) -> list[ChordSlotAnalysis]:
         try:
@@ -349,8 +369,7 @@ class GessoHarmonyLabMixin:
         bars_v: float | str = "auto" if raw_b in ("", "auto", "none") else float(raw_b)
         oct_v = int(self._lab_chd_oct or "3")
         gate_v = float(self._lab_chd_gate or "0.95")
-        cur_p = self._active_phrase()
-        ts_v = str(cur_p.payload.get("time_sig") or "4/4") if cur_p is not None else "4/4"
+        ts_v = self._harmony_active_time_sig()
         try:
             pl = generate_chord_phrase(
                 prog,
@@ -419,6 +438,13 @@ class GessoHarmonyLabMixin:
         @nb.on_change("lab_chd_bars")
         def _on_lab_chd_bars(ctx: Any) -> None:
             self._lab_chd_bars = str(ctx.value("lab_chd_bars"))
+            self._render_studio(ctx)
+
+        @nb.on_change("lab_chd_meter")
+        def _on_lab_chd_meter(ctx: Any) -> None:
+            self._ensure_harmony_ui_state()
+            self._lab_chd_meter = str(ctx.value("lab_chd_meter") or "auto").strip() or "auto"
+            self._lab_chd_bars = "auto"
             self._render_studio(ctx)
 
         @nb.on_change("lab_chd_oct")
@@ -516,8 +542,8 @@ class GessoHarmonyLabMixin:
             self._ensure_harmony_ui_state()
             self._lab_chd_seed = (int(self._lab_chd_seed) + 17) % 997 + 1
             raw_b = (self._lab_chd_bars or "auto").strip().lower()
-            cur_n = count_progression_bars(self._lab_chd_prog)
-            bars_n = max(1, min(16, cur_n if raw_b in ("", "auto", "none") else int(round(float(raw_b)))))
+            cur_n = count_progression_bars(self._lab_chd_prog, time_sig=self._harmony_active_time_sig())
+            bars_n = max(1, min(16, int(round(float(cur_n))) if raw_b in ("", "auto", "none") else int(round(float(raw_b)))))
             res = self.run_command(
                 format_command(
                     "harmony.generate",
@@ -1005,8 +1031,7 @@ class GessoHarmonyLabMixin:
             bars_v: float | str = "auto" if raw_b in ("", "auto", "none") else float(raw_b)
             oct_v = int(self._lab_chd_oct or "3")
             gate_v = float(self._lab_chd_gate or "0.95")
-            cur_p = self._active_phrase()
-            ts_v = str(cur_p.payload.get("time_sig") or "4/4") if cur_p is not None else "4/4"
+            ts_v = self._harmony_active_time_sig()
             res = self.run_command(
                 format_command(
                     "phrase.chords",
@@ -1047,6 +1072,7 @@ class GessoHarmonyLabMixin:
             prog = self._lab_chd_prog.strip() or chord_presets_for_key(self._get_key())[0][1]
             raw_b = (self._lab_chd_bars or "auto").strip().lower()
             bars_v: float | str = "auto" if raw_b in ("", "auto", "none") else float(raw_b)
+            ts_v = self._harmony_active_time_sig()
             self.run_command(
                 format_command(
                     "phrase.edit_derivation",
@@ -1056,9 +1082,20 @@ class GessoHarmonyLabMixin:
                     octave=int(self._lab_chd_oct or "3"),
                     voicing=self._lab_chd_voicing,
                     gate=float(self._lab_chd_gate or "0.95"),
+                    time_sig=ts_v,
                 ),
                 ctx=ctx,
             )
+
+    def _harmony_meter_options(self) -> list[tuple[str, str]]:
+        inh = self._harmony_inherited_time_sig()
+        opts: list[tuple[str, str]] = [("auto", f"Auto {inh}")]
+        for ts in TIME_SIG_PRESETS:
+            opts.append((ts, ts))
+        cur_m = str(self._lab_chd_meter or "auto").strip()
+        if cur_m and cur_m != "auto" and not any(k == cur_m for k, _ in opts):
+            opts.insert(1, (cur_m, cur_m))
+        return opts
 
     def _harmony_common_dropdowns(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
         mel_cands = self._harmony_melody_candidates()
@@ -1106,7 +1143,7 @@ class GessoHarmonyLabMixin:
         sc.rounded_rect(ix, iy, iw, s1_h, corner_radius=6.0, fill=C.from_hex(0x0B1222), border_width=1.0, border_color=C.from_hex(0x1E293B))
         mc_sum = mode_characteristic_summary(cur_key)
         lk_tag = " [Own Key]" if self._lab_chd_use_local_key else ""
-        hdr1 = f"1 · Harmony Studio   ·   Key: {cur_key}{lk_tag}" + (f"   ·   ◆ {mc_sum}" if mc_sum else "")
+        hdr1 = f"1 · Harmony Studio   ·   Key: {cur_key}{lk_tag}   ·   Meter: {self._harmony_active_time_sig()}" + (f"   ·   ◆ {mc_sum}" if mc_sum else "")
         sc.text(ix + 10.0, iy + 6.0, self._trunc(hdr1, iw - 20.0, 10.5, bold=True), font_size=10.5, bold=True, color=C.from_hex(0x34D399))
 
         ry = iy + 28.0
@@ -1309,37 +1346,48 @@ class GessoHarmonyLabMixin:
         else:
             self._lab_chd_last_subs = []
 
-        # === STEP 3: Bottom Voicing, Hear & Drop Strip ===
+        # === STEP 3: Bottom Meter, Voicing, Hear & Drop Strip ===
         fy = max(cur_y + 4.0, max_y - 36.0)
         sc.rounded_rect(ix, fy - 4.0, iw, 38.0, corner_radius=6.0, fill=C.from_hex(0x0B1222), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        tight_f = iw < 860.0
+        mw_f = 68.0 if tight_f else 78.0
+        bw_f = 74.0 if tight_f else 88.0
+        ow_f = 58.0 if tight_f else 66.0
+        vw_f = 82.0 if tight_f else 94.0
+        gw_f = 74.0 if tight_f else 84.0
         fx = ix + 8.0
-        nb.dropdown("lab_chd_bars", "", chd_bar_opts, value=self._lab_chd_bars, rect=(fx, fy + 2.0, 96.0, 26.0))
-        fx += 102.0
-        nb.dropdown("lab_chd_oct", "", [("2", "Oct 2"), ("3", "Oct 3"), ("4", "Oct 4"), ("5", "Oct 5")], value=self._lab_chd_oct, rect=(fx, fy + 2.0, 74.0, 26.0))
-        fx += 80.0
+        nb.dropdown("lab_chd_meter", "", self._harmony_meter_options(), value=self._lab_chd_meter, rect=(fx, fy + 2.0, mw_f, 26.0))
+        fx += mw_f + 5.0
+        nb.dropdown("lab_chd_bars", "", chd_bar_opts, value=self._lab_chd_bars, rect=(fx, fy + 2.0, bw_f, 26.0))
+        fx += bw_f + 5.0
+        nb.dropdown("lab_chd_oct", "", [("2", "Oct 2"), ("3", "Oct 3"), ("4", "Oct 4"), ("5", "Oct 5")], value=self._lab_chd_oct, rect=(fx, fy + 2.0, ow_f, 26.0))
+        fx += ow_f + 5.0
         nb.dropdown(
             "lab_chd_voicing", "",
             [("smooth", "Smooth VL"), ("close", "Close"), ("open", "Open"), ("drop2", "Drop2"), ("shell", "Shell"), ("power", "Power"), ("spread", "Spread")],
             value=self._lab_chd_voicing,
-            rect=(fx, fy + 2.0, 102.0, 26.0),
+            rect=(fx, fy + 2.0, vw_f, 26.0),
         )
-        fx += 108.0
+        fx += vw_f + 5.0
         nb.dropdown(
             "lab_chd_gate", "",
             [("0.5", "Gate 0.50"), ("0.8", "Gate 0.80"), ("0.95", "Gate 0.95"), ("1", "Gate 1.00")],
             value=self._lab_chd_gate,
-            rect=(fx, fy + 2.0, 92.0, 26.0),
+            rect=(fx, fy + 2.0, gw_f, 26.0),
         )
         is_hr = bool(self.is_playing and self._lab_chd_hearing)
         sel_src = g.get(str(sel_blk["phrase_id"])) if (sel_blk and str(sel_blk.get("phrase_id")) in g) else None
         can_upd = sel_src is not None and sel_src.is_derived and getattr(sel_src.origin, "command", "") == "phrase.chords"
+        upd_w = 104.0 if tight_f else 118.0
+        drp_w = 112.0 if tight_f else 128.0
+        hr_w = 114.0 if tight_f else 132.0
         rx_f = ix + iw - 8.0
         if can_upd:
-            nb.button("btn_lab_chd_update", "↻ Update Chords", accent=C.from_hex(0x0284C7), rect=(rx_f - 124.0, fy + 2.0, 124.0, 26.0))
-            rx_f -= 130.0
-        nb.button("btn_lab_chd_create", "✦ Drop on Board", accent=C.from_hex(0x10B981), rect=(rx_f - 134.0, fy + 2.0, 134.0, 26.0))
-        rx_f -= 140.0
-        nb.button("btn_lab_chd_hear", "■ Stop" if is_hr else "▶ Hear Progression", accent=C.from_hex(0xEF4444 if is_hr else 0x0EA5E9), rect=(rx_f - 138.0, fy + 2.0, 138.0, 26.0))
+            nb.button("btn_lab_chd_update", "↻ Update Chords", accent=C.from_hex(0x0284C7), rect=(rx_f - upd_w, fy + 2.0, upd_w, 26.0))
+            rx_f -= upd_w + 5.0
+        nb.button("btn_lab_chd_create", "✦ Drop on Board", accent=C.from_hex(0x10B981), rect=(rx_f - drp_w, fy + 2.0, drp_w, 26.0))
+        rx_f -= drp_w + 5.0
+        nb.button("btn_lab_chd_hear", "■ Stop" if is_hr else "▶ Hear Progression", accent=C.from_hex(0xEF4444 if is_hr else 0x0EA5E9), rect=(rx_f - hr_w, fy + 2.0, hr_w, 26.0))
 
     def _render_lab_harmony_tab(
         self,
@@ -1517,10 +1565,14 @@ class GessoHarmonyLabMixin:
         else:
             self._lab_chd_last_subs = []
 
-        # === STEP 3: Voicing, Instant `▶ Hear` & Drop on Board ===
+        # === STEP 3: Meter, Voicing, Instant `▶ Hear` & Drop on Board ===
         hw = (iw - 6.0) / 2.0
-        nb.dropdown("lab_chd_bars", "", chd_bar_opts, value=self._lab_chd_bars, rect=(ix, cur_y, hw, 21.0))
-        nb.dropdown("lab_chd_oct", "", [("2", "Oct 2"), ("3", "Oct 3"), ("4", "Oct 4"), ("5", "Oct 5")], value=self._lab_chd_oct, rect=(ix + hw + 6.0, cur_y, hw, 21.0))
+        mw_c = 76.0
+        ow_c = 62.0
+        bw_c = max(62.0, iw - mw_c - ow_c - 8.0)
+        nb.dropdown("lab_chd_meter", "", self._harmony_meter_options(), value=self._lab_chd_meter, rect=(ix, cur_y, mw_c, 21.0))
+        nb.dropdown("lab_chd_bars", "", chd_bar_opts, value=self._lab_chd_bars, rect=(ix + mw_c + 4.0, cur_y, bw_c, 21.0))
+        nb.dropdown("lab_chd_oct", "", [("2", "Oct 2"), ("3", "Oct 3"), ("4", "Oct 4"), ("5", "Oct 5")], value=self._lab_chd_oct, rect=(ix + mw_c + bw_c + 8.0, cur_y, ow_c, 21.0))
         cur_y += 24.0
         nb.dropdown(
             "lab_chd_voicing", "",

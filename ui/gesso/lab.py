@@ -75,10 +75,15 @@ class GessoLabMixin(GessoHarmonyLabMixin):
             return bd
         seed_id = bd.id if bd is not None else None
         base_name = f"{_display_name(bd)} (Board)" if bd is not None else f"Motif Board {len(self._lab_boards()) + 1}"
+        # Inherit meter from seed phrase or Harmony Studio / active Track (`BUG-111`)
+        ts_bd = str(bd.payload.get("time_sig") or "").strip() if bd is not None else ""
+        if not ts_bd or ts_bd == "4/4":
+            ts_bd = self._harmony_active_time_sig()
+        ts_arg = ts_bd if (ts_bd and ts_bd != "4/4") else None
         # If previewing a nested concat, expand all leaf blocks into the newly created `phrase.arrange` board
         prev_blocks = self._lab_blocks_for_node(bd)
         if bd is not None and len(prev_blocks) > 1:
-            res = self.run_command(format_command("phrase.arrange", name=base_name, bars=8), ctx=ctx, toast=False)
+            res = self.run_command(format_command("phrase.arrange", name=base_name, bars=8, time_sig=ts_arg), ctx=ctx, toast=False)
             if not res.ok or not res.data.get("node"):
                 return None
             new_id = str(res.data["node"]["id"])
@@ -89,7 +94,7 @@ class GessoLabMixin(GessoHarmonyLabMixin):
             self.controller.command_update_procedural_phrase({"node_id": new_id, "params": {"blocks": clean_blks}})
         else:
             res = self.run_command(
-                format_command("phrase.arrange", name=base_name, bars=8, seed_phrase=seed_id),
+                format_command("phrase.arrange", name=base_name, bars=8, seed_phrase=seed_id, time_sig=ts_arg),
                 ctx=ctx,
                 toast=False,
             )
@@ -138,6 +143,8 @@ class GessoLabMixin(GessoHarmonyLabMixin):
             self._lab_chd_oct = str(int(src.origin.params.get("octave", 3)))
             self._lab_chd_voicing = str(src.origin.params.get("voicing", "close"))
             self._lab_chd_gate = f"{float(src.origin.params.get('gate', 0.95)):g}"
+            src_ts = str(src.origin.params.get("time_sig") or src.payload.get("time_sig") or "").strip()
+            self._lab_chd_meter = src_ts if src_ts else "auto"
         elif cmd == "phrase.euclidean":
             for ek, attr in (("k", "_lab_euc_k"), ("n", "_lab_euc_n"), ("rot", "_lab_euc_rot")):
                 nid = src.origin.inputs.get(ek, ("",))[0]

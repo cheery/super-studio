@@ -333,6 +333,14 @@ class CmdPhraseVoiceScoreMixin:
             if phrase.kind != "phrase":
                 raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
             if not phrase.is_editable:
+                orig = phrase.origin
+                if isinstance(orig, Derivation) and orig.command in ("phrase.chords", "phrase.arrange"):
+                    res = c.command_update_procedural_phrase({
+                        "node_id": pid,
+                        "params": {"time_sig": None if ts == "4/4" else ts},
+                    })
+                    self._call_hook("on_graph_changed")
+                    return f"Phrase meter = {ts}", res, True, format_command("phrase.set_meter", pid, ts)
                 raise ValueError(f"Phrase `{pid}` is derived/immutable — thaw it first")
             p = phrase.payload_copy()
             if ts == "4/4":

@@ -958,6 +958,83 @@ def test_bug103_clean_default_startup_and_bug104_hear_progression_audio_gates(tm
             assert studio.flush_live_audio_sync(force=True) is False
 
 
+def test_bug111_harmony_studio_3_4_meter_inheritance_picker_and_derived_set_meter(tmp_path: Path) -> None:
+    """BUG-111: Harmony Studio inherits Track 3/4 meter, offers Meter dropdown, propagates 3/4 to new Lab Boards, and supports `phrase.set_meter` on derived chord phrases."""
+    with GessoStudioApp(tmp_path / "proj_bug111", clean_starter=True, enable_audio=False) as studio:
+        g = studio.controller.graph
+        # 1. Set Main Arrangement Track to 3/4 on a clean 0-phrase project
+        assert studio.run_command("track.set_meter track_song 3/4").ok
+        assert g.get("track_song").payload.get("time_sig") == "3/4"
+
+        assert studio.run_command("view.lab").ok
+        studio._lab_right_tab = "chords"
+        studio._lab_chd_prog = "Am | E7 | G | D | F | C"
+        studio._lab_chd_voicing = "smooth"
+        assert studio._harmony_active_time_sig() == "3/4"
+
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 800, software=True) as ui:
+            # Compact view: verify `lab_chd_meter` exists and renders cleanly with zero overlap
+            msgs_c = studio.notebook.build_update_messages()
+            ui.apply(msgs_c)
+            wmap_c = {w["id"]: w for w in msgs_c[-1]["doc"]["widgets"]}
+            assert "lab_chd_meter" in wmap_c
+            Path("/tmp/bug111_harmony_34_compact.png").write_bytes(ui.render_png())
+
+            # Wide view: verify `lab_chd_meter` exists beside `lab_chd_bars`, zero overlap
+            studio._lab_chd_wide = True
+            msgs_w = studio.notebook.build_update_messages()
+            ui.apply(msgs_w)
+            wmap_w = {w["id"]: w for w in msgs_w[-1]["doc"]["widgets"]}
+            assert "lab_chd_meter" in wmap_w
+            rm = wmap_w["lab_chd_meter"]["rect"]
+            rb = wmap_w["lab_chd_bars"]["rect"]
+            assert rm[0] + rm[2] <= rb[0] + 0.5
+            Path("/tmp/bug111_harmony_34_wide.png").write_bytes(ui.render_png())
+
+            # Click `✦ Drop on Board` -> MUST create 3/4 chord phrase (0, 3, 6, 9, 12, 15; dur=2.85) AND 3/4 Motif Board!
+            r_drop = wmap_w["btn_lab_chd_create"]["rect"]
+            ui.click(r_drop[0] + r_drop[2] * 0.5, r_drop[1] + r_drop[3] * 0.5)
+
+        chd_nodes = [p for p in g.nodes(kind="phrase") if p.is_derived and getattr(p.origin, "command", "") == "phrase.chords"]
+        brd_nodes = [p for p in g.nodes(kind="phrase") if p.is_derived and getattr(p.origin, "command", "") == "phrase.arrange"]
+        assert len(chd_nodes) == 1
+        assert len(brd_nodes) == 1
+        chd = chd_nodes[0]
+        brd = brd_nodes[0]
+        assert chd.payload.get("time_sig") == "3/4"
+        assert brd.payload.get("time_sig") == "3/4"
+        starts = sorted({float(n["start_beat"]) for n in chd.payload["notes"]})
+        assert starts == [0.0, 3.0, 6.0, 9.0, 12.0, 15.0], f"Expected 3/4 bar starts, got {starts}"
+        durs = {round(float(n["dur_beats"]), 3) for n in chd.payload["notes"]}
+        assert durs == {2.85}, f"Expected 3/4 gate=0.95 dur=2.85, got {durs}"
+
+        # 2. Switch derived `phrase.chords` meter via `phrase.set_meter` to 4/4 and back to 6/8 (recomputes timings + Undo!)
+        assert studio.run_command(f"phrase.set_meter {chd.id} 4/4").ok
+        chd_44 = g.get(chd.id)
+        assert chd_44.payload.get("time_sig") is None
+        starts_44 = sorted({float(n["start_beat"]) for n in chd_44.payload["notes"]})
+        assert starts_44 == [0.0, 4.0, 8.0, 12.0, 16.0, 20.0]
+
+        assert studio.run_command(f"phrase.set_meter {chd.id} 3/4").ok
+        chd_34 = g.get(chd.id)
+        assert chd_34.payload.get("time_sig") == "3/4"
+        starts_34 = sorted({float(n["start_beat"]) for n in chd_34.payload["notes"]})
+        assert starts_34 == [0.0, 3.0, 6.0, 9.0, 12.0, 15.0]
+
+        # 3. Undo restores 4/4 in 1 step!
+        assert studio.controller.undo()["changed"] is True
+        assert g.get(chd.id).payload.get("time_sig") is None
+
+        # 4. Explicit `_lab_chd_meter` picker overrides Auto even when Track is 4/4!
+        assert studio.run_command("track.set_meter track_song 4/4").ok
+        studio._lab_chd_meter = "6/8"
+        assert studio._harmony_active_time_sig() == "6/8"
+        assert studio.run_command(f"phrase.edit_derivation {chd.id} time_sig=3/4").ok
+        assert g.get(chd.id).payload.get("time_sig") == "3/4"
+
+
+
 
 
 
