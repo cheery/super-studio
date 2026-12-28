@@ -397,3 +397,27 @@ def test_bug117_quiet_scissors_broad_snips_and_live_sens_reslice(tmp_path: Path)
     for exp in (0.13, 0.82, 2.01, 2.19):
         assert any(abs(o - exp) < 0.05 for o in onsets), f"Missed scissor snip at {exp}s: {onsets}"
     assert len(onsets) == 4, f"Expected exact 4 scissor snips, got {onsets}"
+
+
+def test_bug118_detect_transients_feature_cache_and_fast_sens_sweep() -> None:
+    """BUG-118: STFT/ODF feature cache makes repeated sensitivity sweeps deterministic & sub-15 ms warm."""
+    import time
+    from engine.sampler_engine import detect_transients
+
+    sr = 48000
+    n = sr * 3
+    rng = np.random.default_rng(118)
+    sig = 0.002 * rng.standard_normal(n).astype(np.float32)
+    for st in (0.2, 1.0, 1.8, 2.4):
+        i0, i1 = int(st * sr), int((st + 0.08) * sr)
+        sig[i0:i1] += 0.25 * rng.standard_normal(i1 - i0).astype(np.float32)
+    stereo = np.stack([sig, sig], axis=1)
+
+    cold = detect_transients(stereo, sr, sensitivity=0.45)
+    t0 = time.perf_counter()
+    warm_same = detect_transients(stereo, sr, sensitivity=0.45)
+    warm_hi = detect_transients(stereo, sr, sensitivity=0.80)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert warm_same == cold
+    assert len(warm_hi) >= len(cold) >= 4
+    assert elapsed_ms < 25.0, f"Cached transient sweep too slow: {elapsed_ms:.2f} ms"

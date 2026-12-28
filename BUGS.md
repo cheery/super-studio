@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-118: Dragging Sampler `Sens` Slider Lags UI (`~77–153 ms/tick`) Due to Uncached Per-Tick STFT & Redundant Disk Saves
+- **Status:** fixed (2026-12-28)
+- **Symptom:** Dragging the Sampler Editor `Sens` slider (`voice_sampler_sens_sl`) live-updated slice markers accurately but lagged the UI (`~75–153 ms` per drag event on a 2.5 s take: `43 ms` full STFT/percentile recomputation + `16 ms` `studio.json` write + undo graph deep-copy on every mouse-move tick, even when detected slices did not change).
+- **Root cause:** `engine/sampler_engine.py::detect_transients()` recomputed the sensitivity-independent STFT, spectral flux, SNR, and sliding local-mean arrays from scratch on every call, and `ui/gesso/sampler_editor.py::_on_sampler_sens()` invoked full `sampler.slice` (disk WAV load + Undo push + `studio.json` save) on every slider tick. Extracted `_compute_transient_features()` with an 8-entry LRU cache (`_TRANSIENT_FEATURE_CACHE`, dropping warm `detect_transients` from `71 ms` to `2.9–3.3 ms`, `24×` faster) and upgraded `_on_sampler_sens()` with in-memory PCM caching, `65 ms` drag throttling, 1-step Undo burst coalescing, and skip-save when slice boundaries are unchanged during rapid drags.
+- **Verification:** Benchmarked directly on Henri's real `Sakset` take (`71.3 ms` cold -> `2.93–3.36 ms` warm across `sens=0.30..0.85`); added `test_bug118_detect_transients_feature_cache_and_fast_sens_sweep` in `tests/test_wrk098_take_editor_waveform_chopper.py`; ran `pytest -q tests -k "sampler or take_editor or bug115 or bug116 or bug117 or bug118"` (`13 passed`) + `tools/gate.py` `7/7 PASS` + `--self-test`.
+
 ### BUG-117: `detect_transients` Room-Noise Flux Bias & Narrow `90 ms` Window Push Adaptive Threshold > 1.0 on Quiet High-Crest Mic Takes (`Sakset`), Missing `+14..+25 dB SNR` Snips
 - **Status:** fixed (2026-12-28)
 - **Symptom:** On quiet, crisp ~100 ms acoustic snips recorded over moderate room hiss (reproduced on Henri's real `Sakset` scissors take: `peak=-21.1 dB`, 4 clear snips at `0.127s`, `0.822s`, `2.014s`, `2.193s` at `+14..+25 dB` above the `-53 dB` floor), `detect_transients(sensitivity=0.45)` and `0.65` detected only `[2.193s]`; additionally dragging the Sampler `Sens` slider did not live-reslice until clicking `⚡ Slice`.

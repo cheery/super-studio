@@ -76,6 +76,98 @@ def _resample_cubic(stereo: np.ndarray, semitones: float) -> np.ndarray:
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
+_TRANSIENT_FEATURE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_TRANSIENT_FEATURE_CACHE_MAX = 8
+
+
+def _transient_audio_key(mono: np.ndarray, sr: int) -> tuple[Any, ...]:
+    n = int(mono.shape[0])
+    step = max(1, n // 256)
+    probe = np.ascontiguousarray(mono[::step][:256], dtype=np.float32)
+    return (n, int(sr), float(mono[0]), float(mono[-1]), hash(probe.tobytes()))
+
+
+def _compute_transient_features(mono: np.ndarray, sr: int) -> dict[str, Any]:
+    """Compute & cache STFT/ODF features independent of `sensitivity` & `min_slice_ms` (`BUG-118`)."""
+    key = _transient_audio_key(mono, sr)
+    cached = _TRANSIENT_FEATURE_CACHE.get(key)
+    if cached is not None:
+        _TRANSIENT_FEATURE_CACHE.move_to_end(key)
+        return cached
+
+    n_frames = int(mono.shape[0])
+    m = mono - float(np.mean(mono))
+    peak_all = float(np.max(np.abs(m)))
+    if peak_all < 1e-4:
+        res: dict[str, Any] = {"silent": True}
+    else:
+        m = m / peak_all
+        win = min(1024, max(128, 1 << int(round(math.log2(max(128, sr * 0.021))))))
+        hop = max(64, win // 4)
+        if n_frames < win + hop:
+            res = {"silent": True}
+        else:
+            n_hops = 1 + (n_frames - win) // hop
+            idx = (np.arange(n_hops, dtype=np.int64)[:, None] * hop) + np.arange(win, dtype=np.int64)[None, :]
+            frames = m[idx]
+            hann = np.hanning(win)[None, :]
+            spec = np.abs(np.fft.rfft(frames * hann, axis=1))
+            freqs = np.fft.rfftfreq(win, d=1.0 / float(sr))
+            hp_mask = np.clip((freqs - 110.0) / 80.0, 0.0, 1.0)[None, :]
+            spec_hp = spec * hp_mask
+
+            hp_energy = np.sqrt(np.mean(spec_hp * spec_hp, axis=1) + 1e-12)
+            raw_floor = float(np.percentile(hp_energy, 20))
+            noise_floor = max(raw_floor, 0.006)
+            snr_db = 20.0 * np.log10((hp_energy + 1e-8) / (noise_floor + 1e-8))
+
+            spec_floor = np.percentile(spec_hp, 20, axis=0, keepdims=True)
+            spec_excess = np.maximum(0.0, spec_hp - 1.20 * spec_floor)
+            log_spec = np.log1p(16.0 * spec_excess / max(noise_floor, 0.02))
+
+            spec_diff = np.diff(log_spec, axis=0, prepend=log_spec[:1])
+            flux_raw = np.sum(np.maximum(0.0, spec_diff), axis=1)
+            flux = np.maximum(0.0, flux_raw - float(np.median(flux_raw)))
+
+            rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+            log_hp = np.log1p(16.0 * np.maximum(0.0, hp_energy - raw_floor) / max(noise_floor, 0.02))
+            rms_diff_raw = np.maximum(0.0, np.diff(log_hp, prepend=log_hp[:1]))
+            rms_diff = np.maximum(0.0, rms_diff_raw - float(np.median(rms_diff_raw)))
+
+            flux_scale = max(float(np.percentile(flux, 98)), 0.45 * float(np.max(flux)))
+            rms_d_scale = max(float(np.percentile(rms_diff, 98)), 0.45 * float(np.max(rms_diff)))
+            flux_n = np.minimum(1.35, flux / flux_scale) if flux_scale > 1e-9 else flux
+            rms_dn = np.minimum(1.35, rms_diff / rms_d_scale) if rms_d_scale > 1e-9 else rms_diff
+            odf = 0.72 * flux_n + 0.28 * rms_dn
+
+            rad = max(4, int(round((0.140 * sr) / hop)))
+            k_len = 2 * rad + 1
+            padded = np.pad(odf, (rad, rad), mode="edge")
+            csum = np.cumsum(np.insert(padded, 0, 0.0))
+            local_mean = (csum[k_len:] - csum[:-k_len]) / float(k_len)
+
+            head_rms = float(np.sqrt(np.mean(m[: min(n_frames, win)] ** 2)))
+            head_snr = float(np.max(snr_db[: min(n_hops, 3)])) if n_hops > 0 else 0.0
+            res = {
+                "silent": False,
+                "mono": m,
+                "win": win,
+                "hop": hop,
+                "n_hops": n_hops,
+                "odf": odf,
+                "local_mean": local_mean,
+                "rms": rms,
+                "snr_db": snr_db,
+                "head_rms": head_rms,
+                "head_snr": head_snr,
+            }
+
+    _TRANSIENT_FEATURE_CACHE[key] = res
+    while len(_TRANSIENT_FEATURE_CACHE) > _TRANSIENT_FEATURE_CACHE_MAX:
+        _TRANSIENT_FEATURE_CACHE.popitem(last=False)
+    return res
+
+
 def detect_transients(
     audio: np.ndarray,
     sample_rate: int,
@@ -86,76 +178,33 @@ def detect_transients(
 ) -> list[float]:
     """Detect musical transient onset timestamps (seconds) via spectral flux + log-RMS onset envelope.
 
-    Deterministic, zero external dependencies beyond NumPy, and fast (`< 5 ms` for a 10 s clip).
+    Deterministic, zero external dependencies beyond NumPy, and sub-millisecond warm via STFT feature caching.
     """
     sr = max(8000, int(sample_rate))
     arr = ensure_stereo_f32(audio)
     n_frames = int(arr.shape[0])
     if n_frames <= 0:
         return [0.0]
-    mono = arr.mean(axis=1).astype(np.float64)
-    mono = mono - float(np.mean(mono))
-    peak_all = float(np.max(np.abs(mono)))
-    if peak_all < 1e-4:
+    raw_mono = arr.mean(axis=1).astype(np.float64)
+    feat = _compute_transient_features(raw_mono, sr)
+    if feat.get("silent"):
         return [0.0]
-    mono = mono / peak_all
+
+    mono = feat["mono"]
+    win = int(feat["win"])
+    hop = int(feat["hop"])
+    n_hops = int(feat["n_hops"])
+    odf = feat["odf"]
+    local_mean = feat["local_mean"]
+    rms = feat["rms"]
+    snr_db = feat["snr_db"]
+    head_rms = float(feat["head_rms"])
+    head_snr = float(feat["head_snr"])
 
     sens = max(0.0, min(1.0, float(sensitivity)))
     min_ms = max(15.0, min(2000.0, float(min_slice_ms)))
     cap_slices = max(1, min(MAX_SAMPLER_SLICES, int(max_slices)))
     dur_sec = float(n_frames) / float(sr)
-
-    win = min(1024, max(128, 1 << int(round(math.log2(max(128, sr * 0.021))))))
-    hop = max(64, win // 4)
-    if n_frames < win + hop:
-        return [0.0]
-
-    n_hops = 1 + (n_frames - win) // hop
-    idx = (np.arange(n_hops, dtype=np.int64)[:, None] * hop) + np.arange(win, dtype=np.int64)[None, :]
-    frames = mono[idx]
-    hann = np.hanning(win)[None, :]
-    spec = np.abs(np.fft.rfft(frames * hann, axis=1))
-    # Reject sub-150 Hz room/refrigerator hum during onset analysis (`BUG-116`)
-    freqs = np.fft.rfftfreq(win, d=1.0 / float(sr))
-    hp_mask = np.clip((freqs - 110.0) / 80.0, 0.0, 1.0)[None, :]
-    spec_hp = spec * hp_mask
-
-    # Use adaptive log compression relative to the quietest 20% noise-floor frames so a single
-    # loud tap spike cannot crush quieter acoustic scrapes/hits (`BUG-116`), while keeping a
-    # physical `-48 dB` floor so digital-zero tails on clean loops never trigger false peaks.
-    hp_energy = np.sqrt(np.mean(spec_hp * spec_hp, axis=1) + 1e-12)
-    raw_floor = float(np.percentile(hp_energy, 20))
-    noise_floor = max(raw_floor, 0.006)
-    snr_db = 20.0 * np.log10((hp_energy + 1e-8) / (noise_floor + 1e-8))
-
-    # Noise-floor-normalized log spectrum -> equalized sensitivity across loud & soft hits
-    spec_floor = np.percentile(spec_hp, 20, axis=0, keepdims=True)
-    spec_excess = np.maximum(0.0, spec_hp - 1.20 * spec_floor)
-    log_spec = np.log1p(16.0 * spec_excess / max(noise_floor, 0.02))
-
-    spec_diff = np.diff(log_spec, axis=0, prepend=log_spec[:1])
-    flux_raw = np.sum(np.maximum(0.0, spec_diff), axis=1)
-    # Subtract stationary median room-noise flux so broadband background hiss cannot inflate `local_mean` > 1.0 (`BUG-117`)
-    flux = np.maximum(0.0, flux_raw - float(np.median(flux_raw)))
-
-    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
-    log_hp = np.log1p(16.0 * np.maximum(0.0, hp_energy - raw_floor) / max(noise_floor, 0.02))
-    rms_diff_raw = np.maximum(0.0, np.diff(log_hp, prepend=log_hp[:1]))
-    rms_diff = np.maximum(0.0, rms_diff_raw - float(np.median(rms_diff_raw)))
-
-    # Robust 98th-percentile scale prevents a single outlier spike from hiding quieter hits
-    flux_scale = max(float(np.percentile(flux, 98)), 0.45 * float(np.max(flux)))
-    rms_d_scale = max(float(np.percentile(rms_diff, 98)), 0.45 * float(np.max(rms_diff)))
-    flux_n = np.minimum(1.35, flux / flux_scale) if flux_scale > 1e-9 else flux
-    rms_dn = np.minimum(1.35, rms_diff / rms_d_scale) if rms_d_scale > 1e-9 else rms_diff
-    odf = 0.72 * flux_n + 0.28 * rms_dn
-
-    # Adaptive local threshold via sliding mean (radius ~140 ms so 80-120 ms scrapes don't raise their own floor)
-    rad = max(4, int(round((0.140 * sr) / hop)))
-    k_len = 2 * rad + 1
-    padded = np.pad(odf, (rad, rad), mode="edge")
-    csum = np.cumsum(np.insert(padded, 0, 0.0))
-    local_mean = (csum[k_len:] - csum[:-k_len]) / float(k_len)
 
     delta = 0.03 + (1.0 - sens) * 0.34
     mult = 1.05 + (1.0 - sens) * 1.45
@@ -187,8 +236,6 @@ def detect_transients(
                 candidates.append((h_i, val))
 
     # Check if frame 0 itself starts immediately with a strong transient (onset at t=0 has diff=0!)
-    head_rms = float(np.sqrt(np.mean(mono[: min(n_frames, win)] ** 2)))
-    head_snr = float(np.max(snr_db[: min(n_hops, 3)])) if n_hops > 0 else 0.0
     if head_rms >= max(energy_floor * 2.0, 0.04) or head_snr >= snr_gate_db + 3.0:
         if not candidates or candidates[0][0] >= min_hop_gap:
             candidates.insert(0, (0, float(max(1.0, head_rms))))

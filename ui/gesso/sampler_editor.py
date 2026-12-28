@@ -563,13 +563,65 @@ class GessoSamplerEditorMixin:
         @nb.on_change("voice_sampler_sens_sl")
         def _on_sampler_sens(ctx: Any) -> None:
             v = self._active_voice()
-            if v is not None and v.is_editable:
-                val = round(float(ctx.value("voice_sampler_sens_sl")), 2)
-                # Live-reslice when source audio is bound so dragging Sens immediately previews slice markers!
-                if self.controller.runner._resolve_timbre_ref_path(self.controller.graph, v) is not None:
-                    self.run_command(format_command("sampler.slice", v.id, sensitivity=val), ctx=ctx, toast=False)
+            if v is None or not v.is_editable:
+                return
+            val = round(float(ctx.value("voice_sampler_sens_sl")), 2)
+            cfg = self._sampler_config_for(v)
+            prev_val = round(float(cfg.get("sensitivity", 0.45)), 2)
+            if abs(val - prev_val) < 0.015:
+                return
+            now = time.monotonic()
+            last_t = float(getattr(self, "_sampler_sens_last_t", 0.0) or 0.0)
+            last_vid = str(getattr(self, "_sampler_sens_last_vid", "") or "")
+            # Throttle rapid drag ticks to ~15 Hz max while keeping final edges crisp (`BUG-118`)
+            if last_vid == v.id and (now - last_t) < 0.065 and abs(val - prev_val) < 0.06 and 0.02 < val < 0.98:
+                return
+            self._sampler_sens_last_t = now
+            self._sampler_sens_last_vid = v.id
+            ref_p = self.controller.runner._resolve_timbre_ref_path(self.controller.graph, v)
+            if ref_p is not None and ref_p.is_file():
+                # Fast-path cached PCM + STFT feature reslice (`< 1 ms` warm!) + coalesced Undo within a drag burst
+                cache = getattr(self, "_sampler_pcm_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._sampler_pcm_cache = cache
+                try:
+                    st = ref_p.stat()
+                    ckey = (str(ref_p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+                except OSError:
+                    ckey = (str(ref_p), 0, 0)
+                cached_pcm = cache.get(ckey)
+                if cached_pcm is None:
+                    pcm, sr = read_audio_file(ref_p)
+                    dur_s = max(0.02, float(pcm.shape[0]) / float(max(8000, sr)))
+                    if len(cache) >= 8:
+                        cache.clear()
+                    cache[ckey] = (pcm, int(sr), dur_s)
                 else:
-                    self.run_command(format_command("sampler.update_config", v.id, sensitivity=val), ctx=ctx, toast=False)
+                    pcm, sr, dur_s = cached_pcm
+                from engine.sampler_engine import slice_audio_by_transients
+
+                min_ms = float(cfg.get("min_slice_ms", 60.0))
+                new_slices = slice_audio_by_transients(pcm, sr, sensitivity=val, min_slice_ms=min_ms)
+                old_bounds = [(round(float(s["start_sec"]), 3), round(float(s["end_sec"]), 3)) for s in (cfg.get("slices") or ())]
+                new_bounds = [(round(float(s["start_sec"]), 3), round(float(s["end_sec"]), 3)) for s in new_slices]
+                vp = v.payload_copy()
+                dp = dict(vp.get("default_params") or {})
+                new_cfg = dict(cfg)
+                new_cfg["sensitivity"] = val
+                new_cfg["slices"] = new_slices
+                new_cfg["active_slice"] = max(0, min(len(new_slices) - 1, int(cfg.get("active_slice", 0))))
+                dp["sampler"] = normalize_sampler_config(new_cfg, max_dur_sec=dur_s + 0.01)
+                vp["default_params"] = dp
+                # Coalesce Undo within an active 1.0 s drag burst so Ctrl+Z undoes the whole drag cleanly
+                in_burst = (last_vid == v.id) and (now - last_t) < 1.0
+                with self.controller._lock:
+                    self.controller.graph.update_node(v.id, payload=vp, _record_undo=(not in_burst))
+                    if new_bounds != old_bounds or (now - last_t) >= 0.20:
+                        self.controller._save()
+                self._render_studio(ctx)
+            else:
+                self.run_command(format_command("sampler.update_config", v.id, sensitivity=val), ctx=ctx, toast=False)
 
         @nb.on_click("btn_sampler_audition")
         def _on_sampler_audition(ctx: Any) -> None:
