@@ -196,3 +196,66 @@ def test_wrk091_gesso_track_bulk_section_button_context_menu_and_pngs(tmp_path: 
             ui.apply(studio.notebook.build_update_messages())
             assert len(studio.controller.graph.get("track_song").payload["clips"]) == len(cids)
             assert len(studio._tr_selected_clip_ids) == 2
+
+
+def test_track_swap_clip_live_cycle_buttons_context_menu_and_undo(tmp_path: Path) -> None:
+    """Verify `track.swap_clip`, compact `◀`/`▶` cycle buttons next to `✂ Split`, context menu `⇄ Swap:`, and 1-step Undo."""
+    from ui.gesso_app import GessoStudioApp
+
+    with GessoStudioApp(tmp_path / "proj_swap", enable_audio=False) as studio:
+        # Render two distinct sibling takes for the same voice on `track_song`
+        ph1 = studio.controller.graph.nodes(kind="phrase")[0]
+        v1 = studio.controller.graph.nodes(kind="voice")[0]
+        r1 = studio.controller.command_render({"phrase_id": ph1.id, "voice_id": v1.id, "seed": 42})
+        t1_id = str(r1["node"]["id"])
+
+        r_ph2 = studio.run_command(f'phrase.transpose {ph1.id} 5 name="Variation B"')
+        assert r_ph2.ok
+        ph2_id = str(r_ph2.data["node"]["id"])
+        r2 = studio.controller.command_render({"phrase_id": ph2_id, "voice_id": v1.id, "seed": 42})
+        t2_id = str(r2["node"]["id"])
+
+        tr = studio.controller.graph.get("track_song")
+        ln_id = str(tr.payload["lanes"][0]["lane_id"])
+        rc = studio.run_command(f"track.add_clip track_song {t1_id} lane={ln_id} beat=4")
+        assert rc.ok
+        cid = str(studio.controller.graph.get("track_song").payload["clips"][-1]["clip_id"])
+        assert studio.run_command("view.focus track_song open_editor=true").ok
+
+        with studio.gesso.HeadlessSession(studio.notebook, 1280, 800, software=True) as ui:
+            studio._tr_selected_clip_id = cid
+            studio._tr_selected_clip_ids = {cid}
+            studio.selected_realization_id = t1_id
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert "btn_tr_swap_prev" in wmap and "btn_tr_swap_next" in wmap
+            # Verify zero overlap with `▶ Play Take`
+            if "btn_play_take" in wmap:
+                rn_rect = wmap["btn_tr_swap_next"]["rect"]
+                pt_rect = wmap["btn_play_take"]["rect"]
+                assert rn_rect[0] + rn_rect[2] <= pt_rect[0] + 0.5
+            Path("/tmp/track_swap_clip_bar.png").write_bytes(ui.render_png())
+
+            # Right-click context menu lists `⇄ Swap: ...` for sibling take `t2_id`
+            ctx_items = studio._build_track_clip_context_items(studio.controller.graph.get(t1_id))
+            assert any("⇄ Swap:" in lbl and t2_id in cmd for lbl, cmd, _col in ctx_items)
+            studio.open_context_menu(t1_id, 380.0, 220.0)
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/track_swap_clip_ctx.png").write_bytes(ui.render_png())
+            studio._context_menu = None
+            ui.apply(studio.notebook.build_update_messages())
+
+            # Click `▶` -> swaps clip in-place to `t2_id` preserving exact start_beat=4 and lane!
+            r_nxt = wmap["btn_tr_swap_next"]["rect"]
+            ui.click(r_nxt[0] + r_nxt[2] * 0.5, r_nxt[1] + r_nxt[3] * 0.5)
+            ui.apply(studio.notebook.build_update_messages())
+            cl_after = next(c for c in studio.controller.graph.get("track_song").payload["clips"] if c["clip_id"] == cid)
+            assert cl_after["source_node_id"] == t2_id
+            assert float(cl_after["start_beat"]) == 4.0
+            assert cl_after["lane_id"] == ln_id
+
+            # 1-step Undo restores `t1_id` cleanly!
+            assert studio.run_command("undo").ok
+            cl_undone = next(c for c in studio.controller.graph.get("track_song").payload["clips"] if c["clip_id"] == cid)
+            assert cl_undone["source_node_id"] == t1_id

@@ -1117,4 +1117,66 @@ class CmdVariationsMixin:
             msg = f"✎ Painted {len(affected_indices)} note(s) on `{pid}`"
             return msg, data, True, canon
 
+        if v == "track.swap_clip":
+            if len(args) < 3:
+                raise ValueError("Usage: track.swap_clip <track_id> <clip_id> <new_source_id>")
+            tid = self._resolve_node_ref(args[0])
+            cid = str(args[1]).strip()
+            new_sid = self._resolve_node_ref(args[2])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ImmutableNodeError(f"Track `{tid}` is derived/immutable — thaw it first")
+            new_src = g.get(new_sid)
+            if new_src.kind not in ("realization", "phrase", "track"):
+                raise TypeError(f"Swap target must be `realization`, `phrase`, or `track`, got `{new_src.kind}` ({new_sid})")
+            if new_src.kind == "track":
+                if new_sid == tid or tid in g.downstream(new_sid):
+                    raise ValueError(f"Cannot swap clip to track `{new_sid}` — would create a cycle")
+            tp = tr.payload_copy()
+            clips = [dict(x) for x in (tp.get("clips") or ())]
+            target_idx = next((i for i, x in enumerate(clips) if str(x.get("clip_id")) == cid), None)
+            if target_idx is None:
+                raise KeyError(f"Clip `{cid}` not found on track `{tid}`")
+            cl = clips[target_idx]
+            old_sid = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+            if old_sid == new_sid:
+                return (
+                    f"Clip `{cid}` already uses `{new_sid}`",
+                    {"track": tr.to_dict(), "clip_id": cid, "source_node_id": new_sid, "changed": False},
+                    False,
+                    format_command("track.swap_clip", tid, cid, new_sid),
+                )
+            cl["source_node_id"] = new_sid
+            if new_src.kind == "realization":
+                cl["realization_id"] = new_sid
+                new_dur = float(Decimal(str(new_src.payload.get("duration_sec", "0"))))
+                if cl.get("trim_end_sec") is not None and new_dur > 0.0:
+                    if float(Decimal(str(cl["trim_end_sec"]))) > new_dur + 1e-4:
+                        cl.pop("trim_end_sec", None)
+                if cl.get("trim_start_sec") is not None and new_dur > 0.0:
+                    if float(Decimal(str(cl["trim_start_sec"]))) >= max(0.0, new_dur - 0.05):
+                        cl["trim_start_sec"] = "0"
+            else:
+                cl.pop("realization_id", None)
+                cl.pop("trim_end_sec", None)
+                cl["trim_start_sec"] = "0"
+            clips[target_idx] = cl
+            tp["clips"] = clips
+            res = c.update_node(tid, {"payload": tp})
+            res["clip_id"] = cid
+            res["old_source_id"] = old_sid
+            res["source_node_id"] = new_sid
+            res["changed"] = True
+            if new_src.kind == "realization":
+                self._call_hook("on_realization_selected", new_sid)
+            new_lbl = str(new_src.name or new_src.label or new_sid)
+            return (
+                f"⇄ Swapped clip `{cid}` → {new_lbl}",
+                res,
+                True,
+                format_command("track.swap_clip", tid, cid, new_sid),
+            )
+
         return None

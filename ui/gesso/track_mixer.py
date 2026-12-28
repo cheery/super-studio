@@ -1381,13 +1381,13 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         take_rem_w = (tx + tw - 110.0) - lx_b
         if self.selected_realization_id and self.selected_realization_id in g:
             rn = g.get(self.selected_realization_id)
-            dur_s = float(rn.payload.get("duration_sec", 0.0))
-            take_txt = self._trunc(f"Take: {_display_name(rn)} ({dur_s:.1f}s)", max(60.0, take_rem_w), 10.0, mono=True)
-            sc.text(lx_b, bar_y + 9.0, take_txt, font_size=10.0, mono=True, color=C.from_hex(0xE2E8F0))
+            if take_rem_w >= 64.0:
+                dur_s = float(rn.payload.get("duration_sec", 0.0))
+                take_txt = self._trunc(f"Take: {_display_name(rn)} ({dur_s:.1f}s)", take_rem_w - 6.0, 10.0, mono=True)
+                sc.text(lx_b, bar_y + 9.0, take_txt, font_size=10.0, mono=True, color=C.from_hex(0xE2E8F0))
+                sc.hit_region(f"node:{rn.id}", lx_b, bar_y, take_rem_w, 32.0, capture_drag=False)
             pt_r = (tx + tw - 102.0, bar_y + 3.0, 94.0, 26.0)
             nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
-            if take_rem_w > 20.0:
-                sc.hit_region(f"node:{rn.id}", lx_b, bar_y, take_rem_w, 32.0, capture_drag=False)
         elif take_rem_w > 80.0:
             tip_txt = self._trunc("Drag ruler: Loop selection · Right-click ruler: Marker · Click Marker: Rename/Loop", take_rem_w + 90.0, 10.0, mono=True)
             sc.text(lx_b, bar_y + 9.0, tip_txt, font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))

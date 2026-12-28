@@ -88,6 +88,14 @@ class GessoVariationsMixin:
         def _on_tr_split(ctx: Any) -> None:
             self._track_split_selected(ctx)
 
+        @nb.on_click("btn_tr_swap_prev")
+        def _on_tr_swap_prev(ctx: Any) -> None:
+            self._cycle_selected_clip_take(ctx, step=-1)
+
+        @nb.on_click("btn_tr_swap_next")
+        def _on_tr_swap_next(ctx: Any) -> None:
+            self._cycle_selected_clip_take(ctx, step=1)
+
         @nb.on_click("btn_tr_make_section")
         def _on_tr_make_section(ctx: Any) -> None:
             self._track_make_section_from_selection(ctx)
@@ -381,7 +389,108 @@ class GessoVariationsMixin:
         out.append(("» Micro-Shift +¼b (+1/16)", format_command("track.trim_clip", focal.id, cid, nudge_offset=0.25), 0x06B6D4))
         if abs(ob_cur) > 1e-4:
             out.append((f"↺ Reset Micro-Shift ({ob_cur:+g}b)", format_command("track.trim_clip", focal.id, cid, offset="none"), 0x475569))
+
+        # On-the-fly Take / Variation Swap list (right-click context menu — unlimited room!)
+        swap_cands = self._clip_swap_candidates(focal, cl)
+        cur_sid = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+        other_cands = [cn for cn in swap_cands if cn.id != cur_sid][:6]
+        for cn in other_cands:
+            c_lbl = _display_name(cn)
+            # Prefer concise phrase name when derived take label is `"Voice (Phrase)"`
+            if cn.kind == "realization" and cn.is_derived and cn.origin is not None and isinstance(getattr(cn.origin, "inputs", None), Mapping):
+                p_in = cn.origin.inputs.get("phrase") or ()
+                if p_in and p_in[0] in self.controller.graph:
+                    c_lbl = _display_name(self.controller.graph.get(p_in[0]))
+            if len(c_lbl) > 26:
+                c_lbl = c_lbl[:25] + "…"
+            out.append((f"⇄ Swap: {c_lbl}", format_command("track.swap_clip", focal.id, cid, cn.id), 0x6366F1))
         return out
+
+    def _clip_swap_candidates(self, track: Node, clip: Mapping[str, Any]) -> list[Node]:
+        """Return ordered sibling/alternative Takes (or Sections) compatible with `clip` for live swapping."""
+        g = self.controller.graph
+        src_id = str(clip.get("source_node_id") or clip.get("realization_id") or "")
+        if not src_id or src_id not in g:
+            return []
+        src = g.get(src_id)
+        if src.kind == "track":
+            # Nested section clip -> other non-cyclic sub-tracks
+            out_tr = [
+                n for n in g.nodes(kind="track")
+                if n.id != track.id and track.id not in g.downstream(n.id)
+            ]
+            out_tr.sort(key=lambda n: n.id)
+            return out_tr
+        if src.kind != "realization":
+            return []
+
+        def _is_mix_bounce(rn: Node) -> bool:
+            if not rn.is_derived or rn.origin is None:
+                return False
+            cmd = str(getattr(rn.origin, "command", "") or "")
+            return cmd.startswith("mix.") or cmd.startswith("track.") or cmd.startswith("export.")
+
+        # Infer clip's target Voice ID from take origin or lane default
+        voice_id = ""
+        if src.is_derived and src.origin is not None and isinstance(getattr(src.origin, "inputs", None), Mapping):
+            v_in = src.origin.inputs.get("voice") or ()
+            if v_in:
+                voice_id = str(v_in[0])
+        if not voice_id:
+            lid = str(clip.get("lane_id") or "")
+            for ln in (track.payload.get("lanes") or ()):
+                if isinstance(ln, Mapping) and str(ln.get("lane_id") or "") == lid:
+                    voice_id = str(ln.get("default_voice_id") or "")
+                    break
+
+        same_voice: list[Node] = []
+        raw_takes: list[Node] = []
+        other_takes: list[Node] = []
+        for rn in sorted(g.nodes(kind="realization"), key=lambda n: n.id):
+            if _is_mix_bounce(rn):
+                continue
+            r_vid = ""
+            if rn.is_derived and rn.origin is not None and isinstance(getattr(rn.origin, "inputs", None), Mapping):
+                v_in = rn.origin.inputs.get("voice") or ()
+                if v_in:
+                    r_vid = str(v_in[0])
+            if voice_id and r_vid == voice_id:
+                same_voice.append(rn)
+            elif not rn.is_derived:
+                raw_takes.append(rn)
+            else:
+                other_takes.append(rn)
+
+        if len(same_voice) >= 2:
+            return same_voice
+        if not src.is_derived and len(raw_takes) >= 2:
+            return raw_takes
+        merged: list[Node] = []
+        seen: set[str] = set()
+        for grp in (same_voice, [src], raw_takes, other_takes):
+            for rn in grp:
+                if rn.id not in seen:
+                    seen.add(rn.id)
+                    merged.append(rn)
+        return merged
+
+    def _cycle_selected_clip_take(self, ctx: Any, *, step: int = 1) -> None:
+        """Cycle the selected Track clip to the next/previous sibling Take in-place (hot-swaps live playback!)."""
+        tr = self._active_track()
+        cid = self._tr_selected_clip_id
+        if tr is None or not tr.is_editable or not cid:
+            return
+        cl = next((c for c in (tr.payload.get("clips") or ()) if str(c.get("clip_id")) == cid), None)
+        if cl is None:
+            return
+        cands = self._clip_swap_candidates(tr, cl)
+        if len(cands) < 2:
+            ctx.toast("No other takes to swap with — use ✦ Fork to create a variation")
+            return
+        cur_sid = str(cl.get("source_node_id") or cl.get("realization_id") or "")
+        cur_i = next((i for i, n in enumerate(cands) if n.id == cur_sid), 0)
+        nxt = cands[(cur_i + step) % len(cands)]
+        self.run_command(format_command("track.swap_clip", tr.id, cid, nxt.id), ctx=ctx)
 
     def _draw_clip_repeat_badge(
         self, sc: Any, C: Any, cx_core: float, ly: float, cw_core: float, repeat_n: int
@@ -428,6 +537,9 @@ class GessoVariationsMixin:
             btns.append(("btn_tr_fork_var", "✦ Fork", 0x10B981, 56.0))
             btns.append(("btn_tr_cont", "→ Cont", 0x0EA5E9, 56.0))
         btns.append(("btn_tr_split", "✂ Split", 0xD97706, 56.0))
+        if len(self._clip_swap_candidates(track, cl)) >= 2:
+            btns.append(("btn_tr_swap_prev", "◀", 0x6366F1, 24.0))
+            btns.append(("btn_tr_swap_next", "▶", 0x6366F1, 24.0))
         ob_v = float(cl.get("offset_beats", 0.0) or 0.0)
         ob_lbl = f"{ob_v:+g}b" if abs(ob_v) > 1e-4 else "±0b"
         btns.append(("btn_tr_offset_dec", "«¼", 0x0891B2 if abs(ob_v) > 1e-4 else 0x334155, 28.0))
