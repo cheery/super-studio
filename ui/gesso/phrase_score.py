@@ -59,55 +59,32 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         """Return `(midi_pitch, label, accent_hex)` lanes top-to-bottom for the Step Sequencer (`BUG-083`)."""
         mode = self._resolve_step_lane_mode(phrase, voice)
         if mode == "kit":
-            gm_colors = {
-                36: 0xEF4444,
-                38: 0xF97316,
-                37: 0xA855F7,
-                39: 0xEC4899,
-                45: 0x38BDF8,
-                42: 0xFDE047,
-                46: 0xFBBF24,
-                49: 0xF59E0B,
-                51: 0x22D3EE,
-                54: 0x34D399,
-            }
+            gm_colors = {36: 0xEF4444, 38: 0xF97316, 37: 0xA855F7, 39: 0xEC4899, 41: 0x0EA5E9, 43: 0x38BDF8, 45: 0x38BDF8, 47: 0x60A5FA, 48: 0x818CF8, 50: 0xA78BFA, 42: 0xFDE047, 44: 0xFACC15, 46: 0xFBBF24, 49: 0xF59E0B, 51: 0x22D3EE, 54: 0x34D399, 56: 0x2DD4BF}
             kit_palette = [0xF59E0B, 0xFBBF24, 0xFDE047, 0x34D399, 0x38BDF8, 0x818CF8, 0xA855F7, 0xEC4899, 0xF97316, 0xEF4444]
+            base_kit: list[tuple[int, str, int]] | None = None
             if voice is not None:
                 eng_id = str(voice.payload.get("engine_id", ""))
                 if eng_id == "wasm_synth":
                     cart = self._active_wasm_cartridge(voice)
                     if cart is not None and cart.drum_map:
                         entries = sorted(((int(p), str(lbl).strip()) for p, lbl in cart.drum_map.items()), reverse=True)
-                        return [
-                            (p, lbl or midi_name(p), gm_colors.get(p, kit_palette[i % len(kit_palette)]))
-                            for i, (p, lbl) in enumerate(entries)
-                        ]
+                        base_kit = [(p, lbl or midi_name(p), gm_colors.get(p, kit_palette[i % len(kit_palette)])) for i, (p, lbl) in enumerate(entries)]
                 elif eng_id == "sampler":
                     scfg = (voice.payload.get("default_params") or {}).get("sampler")
                     if isinstance(scfg, Mapping) and str(scfg.get("play_mode", "slices")).strip().lower() == "slices":
                         raw_sl = list(scfg.get("slices") or ())[:64]
                         if raw_sl:
                             base_p = int(scfg.get("base_pitch", 36))
-                            lanes_s = [
-                                (
-                                    min(127, max(0, base_p + i)),
-                                    str(sl.get("label") or f"Slice {i + 1}").strip(),
-                                    kit_palette[i % len(kit_palette)],
-                                )
-                                for i, sl in enumerate(raw_sl)
-                            ]
-                            lanes_s.reverse()
-                            return lanes_s
-            return [
-                (49, "Crash", 0xF59E0B),
-                (46, "Open Hat", 0xFBBF24),
-                (42, "Closed Hat", 0xFDE047),
-                (45, "Mid Tom", 0x38BDF8),
-                (39, "Clap", 0xEC4899),
-                (37, "Rim", 0xA855F7),
-                (38, "Snare", 0xF97316),
-                (36, "Kick", 0xEF4444),
-            ]
+                            base_kit = list(reversed([(min(127, max(0, base_p + i)), str(sl.get("label") or f"Slice {i + 1}").strip(), kit_palette[i % len(kit_palette)]) for i, sl in enumerate(raw_sl)]))
+            if base_kit is None:
+                gm_std = [(56, "Cowbell"), (54, "Tambourine"), (51, "Ride"), (50, "Top Tom"), (49, "Crash"), (48, "High Tom"), (47, "Hi-Mid Tom"), (46, "Open Hat"), (45, "Mid Tom"), (44, "Pedal Hat"), (43, "Low Tom"), (42, "Closed Hat"), (41, "Floor Tom"), (39, "Clap"), (38, "Snare"), (37, "Rim"), (36, "Kick")]
+                base_kit = [(p, lbl, gm_colors.get(p, kit_palette[i % len(kit_palette)])) for i, (p, lbl) in enumerate(gm_std)]
+                if phrase is not None and phrase.payload.get("notes"):
+                    have_p = {p for p, _, _ in base_kit}
+                    extras = sorted({int(nt.get("pitch", 36)) for nt in phrase.payload.get("notes") or () if 27 <= int(nt.get("pitch", 36)) <= 87 and int(nt.get("pitch", 36)) not in have_p}, reverse=True)
+                    if extras:
+                        base_kit = sorted(base_kit + [(p, midi_name(p), gm_colors.get(p, kit_palette[p % len(kit_palette)])) for p in extras], key=lambda x: x[0], reverse=True)
+            return base_kit
 
         key_str = self._get_key()
         try:

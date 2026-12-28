@@ -103,12 +103,15 @@ def test_gesso_step_sequencer_kit_and_scale_views_and_screenshots(tmp_path: Path
 
             # Verify live step click through `step_grid` hit region mutates canonical phrase notes!
             lanes = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
-            assert len(lanes) == 10 and lanes[-1][0] == 36
+            assert len(lanes) == 15 and lanes[-1][0] == 36
+            assert app._step_vscroll_rect is not None and app._step_max_scroll_row > 0
+            # Kit opens bottom-anchored so Kick (36) is immediately visible at the bottom row!
+            assert app._step_scroll_row == app._step_max_scroll_row
             n_before = len(app.controller.graph.get(pid).payload["notes"])
             gx, gy, gw, gh = app._step_grid_rect
-            # Click Kick (last row), step 12 (beat 3.0)
+            # Click Kick (bottom visible row), step 12 (beat 3.0)
             cx_click = gx + (12.5 * app._step_col_w)
-            cy_click = gy + ((len(lanes) - 0.5) * app._step_row_h)
+            cy_click = gy + ((app._step_vis_rows - 0.5) * app._step_row_h)
             ui.click(cx_click, cy_click)
             ui.apply(app.notebook.build_update_messages())
             n_after = len(app.controller.graph.get(pid).payload["notes"])
@@ -171,7 +174,12 @@ def test_bug028_fast_render_loop_and_step_wheel_bar_paging(tmp_path: Path) -> No
             ui.apply(app.notebook.build_update_messages())
             assert app.step_bar_idx == 0
 
-            # In compact 8-row Kit mode (no vertical overflow), wheel on `step_grid` also pages bars cleanly
+            # In compact 4-row Kit mode (no vertical overflow), wheel on `step_grid` also pages bars cleanly
+            rv_tri = app.run_command('voice.create name="Compact Tri" engine=wasm_synth model=gestate_triangle_v1')
+            assert rv_tri.ok
+            app.selection_by_kind["voice"] = str(rv_tri.data["node"]["id"])
+            assert app.run_command(f"focus {pid} open_editor=true").ok
+            app.phrase_view_mode = "steps"
             app.step_lane_mode = "kit"
             ui.apply(app.notebook.build_update_messages())
             gx, gy, gw, gh = app._step_grid_rect
@@ -417,3 +425,51 @@ def test_bug094_step_sequencer_vertical_scroll_scale_and_kit(tmp_path: Path) -> 
             pitches_k = [int(n["pitch"]) for n in app.controller.graph.get(pid).payload["notes"]]
             assert 36 in pitches_k
             Path("/tmp/bug094_step_kit_vscroll.png").write_bytes(ui.render_png())
+
+
+def test_bug109_step_sequencer_full_kit_scroll_for_chip_drums_and_gm(tmp_path: Path) -> None:
+    """BUG-109: `gestate_chip_drums_v1` (15 pieces) and GM fallback (17 pieces) expose all drum pieces with bottom-anchored vertical scrolling."""
+    gesso = _import_gesso()
+    with GessoStudioApp(tmp_path / "proj_bug109", enable_audio=False) as app:
+        rp = app.run_command('phrase.create name="8Bit Drums" bars=2')
+        assert rp.ok
+        pid = str(rp.data["node"]["id"])
+        rv = app.run_command('voice.create name="Chip Drums" engine=wasm_synth model=gestate_chip_drums_v1')
+        assert rv.ok
+        app.selection_by_kind["voice"] = str(rv.data["node"]["id"])
+        assert app.run_command(f"focus {pid} open_editor=true").ok
+        app.phrase_view_mode = "steps"
+        app.step_lane_mode = "kit"
+
+        with gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+            ui.apply(app.notebook.build_update_messages())
+            lanes = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
+            pitches_all = [p for p, _, _ in lanes]
+            assert len(lanes) == 15
+            for want_p in (36, 37, 38, 39, 41, 42, 43, 45, 46, 47, 48, 49, 50, 51, 54):
+                assert want_p in pitches_all
+            # Scrollbar active & bottom-anchored so 8-Bit Kick (36) is visible on initial open!
+            assert app._step_vscroll_rect is not None and app._step_max_scroll_row > 0
+            assert app._step_scroll_row == app._step_max_scroll_row
+            Path("/tmp/bug109_chip_drums_kit_bottom.png").write_bytes(ui.render_png())
+
+            # Scroll UP with mouse wheel (`dy=+1.0`) -> reveals top pieces (GB Tick 54, Metal Ping 51, Top Tom 50)!
+            gx, gy, gw, gh = app._step_grid_rect
+            for _ in range(5):
+                ui.wheel(gx + gw * 0.5, gy + gh * 0.5, dy=1.0)
+                ui.apply(app.notebook.build_update_messages())
+            assert app._step_scroll_row == 0
+            # Clicking top visible row toggles GB Tick (54)!
+            ui.click(gx + 0.5 * app._step_col_w, gy + 0.5 * app._step_row_h)
+            ui.apply(app.notebook.build_update_messages())
+            assert 54 in [int(n["pitch"]) for n in app.controller.graph.get(pid).payload["notes"]]
+            Path("/tmp/bug109_chip_drums_kit_top.png").write_bytes(ui.render_png())
+
+            # GM fallback (non-drum-map voice in Kit mode) exposes full 17-piece scrollable GM kit!
+            rv_gm = app.run_command('voice.create name="Neural Drums" engine=stem_synth model=stem_synth_v2')
+            assert rv_gm.ok
+            app.selection_by_kind["voice"] = str(rv_gm.data["node"]["id"])
+            ui.apply(app.notebook.build_update_messages())
+            lanes_gm = app._step_sequencer_lanes(app._active_phrase(), app._active_voice())
+            assert len(lanes_gm) >= 17
+            assert app._step_vscroll_rect is not None and app._step_max_scroll_row > 0

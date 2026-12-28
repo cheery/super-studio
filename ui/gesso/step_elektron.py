@@ -174,14 +174,14 @@ class GessoStepElektronMixin:
         gy = py + PR_HEADER_H + col_hdr_h
         gh = max(120.0, ph - PR_HEADER_H - col_hdr_h - hscroll_h - lock_bar_h - 8.0)
         n_rows = max(1, len(lanes))
-        min_row_h = 36.0 if eff_mode == "scale" else 30.0
+        min_row_h = 36.0 if eff_mode == "scale" else 34.0
         vis_rows = min(n_rows, max(1, int(gh // min_row_h)))
         max_scroll = max(0, n_rows - vis_rows)
         need_vscroll = max_scroll > 0
         vscroll_w = 12.0 if need_vscroll else 0.0
         gw = max(160.0, pw - rail_w - (vscroll_w + 4.0 if need_vscroll else 0.0) - 8.0)
 
-        # Initialize / clamp vertical row scroll cleanly per mode (`BUG-094`)
+        # Initialize / clamp vertical row scroll cleanly per mode (`BUG-094` / `BUG-109`)
         prev_mode = getattr(self, "_step_vscroll_mode", None)
         if prev_mode != eff_mode or not hasattr(self, "_step_scroll_row"):
             self._step_vscroll_mode = eff_mode
@@ -194,7 +194,8 @@ class GessoStepElektronMixin:
                 init_row = min(range(n_rows), key=lambda i: abs(lanes[i][0] - target_top))
                 self._step_scroll_row = max(0, min(max_scroll, init_row))
             else:
-                self._step_scroll_row = 0
+                # Kit mode: anchor bottom so Kick/Rim/Snare/Hats are immediately visible & scroll UP for High Toms/Cymbals
+                self._step_scroll_row = max_scroll
         scroll_row = max(0, min(max_scroll, int(getattr(self, "_step_scroll_row", 0))))
         self._step_scroll_row = scroll_row
         self._step_vis_rows = vis_rows
