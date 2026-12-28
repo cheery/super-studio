@@ -423,3 +423,69 @@ def test_bug107_chord_lane_hidden_from_piano_roll_ghosts_and_caches_warm(tmp_pat
     cached_node_1 = app._active_mask_phrase(g.get(pid_mel))
     cached_node_2 = app._active_mask_phrase(g.get(pid_mel))
     assert cached_node_1 is cached_node_2
+
+
+def test_bug108_lane_drag_and_move_many_with_pinned_chord_lane(tmp_path: Path) -> None:
+    """BUG-108: Lane drag, ▲/▼ buttons, and multi-clip vertical drag stay aligned 1:1 with scrollable lanes when ♫ Chords is pinned."""
+    app = GessoStudioApp(tmp_path / "bug108_proj", clean_starter=True, enable_audio=False, auto_sync_external=False)
+    g = app.controller.graph
+    tr = g.nodes(kind="track")[0]
+    assert app.run_command(f"track.add_chord_lane {tr.id} audition=true").ok
+    assert app.run_command(f'track.add_lane {tr.id} label="Piano" channel=piano').ok
+    assert app.run_command(f'track.add_lane {tr.id} label="Drums" channel=drums').ok
+    assert app.run_command(f'track.add_lane {tr.id} label="Bass" channel=bass').ok
+    assert app.run_command(f'track.add_lane {tr.id} label="Pad" channel=pad').ok
+
+    # Initial order: lane_chords pinned at raw[0], 5 scrollable lanes below it
+    raw_ids = [ln["lane_id"] for ln in g.get(tr.id).payload["lanes"]]
+    scroll_ids = [ln["lane_id"] for ln in app._tr_scroll_lanes(g.get(tr.id))]
+    assert raw_ids[0] == "lane_chords"
+    assert len(scroll_ids) == 5
+    l0, l1, l2, l3, l4 = scroll_ids
+
+    # Moving top normal lane UP or moving lane_chords itself is a clean no-op (never swaps above lane_chords!)
+    r_top = app.run_command(f"track.move_lane {tr.id} lane_id={l0} dir=up")
+    assert r_top.ok and "already at" in r_top.summary
+    r_ch = app.run_command(f"track.move_lane {tr.id} lane_id=lane_chords dir=down")
+    assert r_ch.ok and "already at" in r_ch.summary
+    assert [ln["lane_id"] for ln in g.get(tr.id).payload["lanes"]] == ["lane_chords", l0, l1, l2, l3, l4]
+
+    # Moving top normal lane DOWN moves visibly on the very first click!
+    r_dn = app.run_command(f"track.move_lane {tr.id} lane_id={l0} dir=down")
+    assert r_dn.ok and "Moved lane" in r_dn.summary
+    assert [ln["lane_id"] for ln in app._tr_scroll_lanes(g.get(tr.id))] == [l1, l0, l2, l3, l4]
+    assert app.run_command("undo").ok
+    assert [ln["lane_id"] for ln in app._tr_scroll_lanes(g.get(tr.id))] == [l0, l1, l2, l3, l4]
+
+    # Headless Gesso vertical lane-header drag tracks the mouse 1:1 both DOWN and UP
+    assert app.run_command(f"view.focus {tr.id} open_editor=true").ok
+    with app.gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+        ui.apply(app.notebook.build_update_messages())
+        tx, ty, _tw, _th = app._tr_rect
+        tr_now = g.get(tr.id)
+        view_top = ty + 28.0 + 18.0 + app._tr_chord_lane_h(tr_now)
+        lh = app._tr_lane_h(tr_now)
+        x0 = tx + 40.0
+
+        # Drag scroll[0] (l0) down 1 lane -> lands at scroll[1], NOT stuck at scroll[0]!
+        ui.drag((x0, view_top + lh * 0.5), (x0, view_top + lh * 1.5), steps=6)
+        ui.apply(app.notebook.build_update_messages())
+        assert [ln["lane_id"] for ln in app._tr_scroll_lanes(g.get(tr.id))] == [l1, l0, l2, l3, l4]
+        assert g.get(tr.id).payload["lanes"][0]["lane_id"] == "lane_chords"
+
+        # Drag scroll[3] (l3) up 1 lane -> lands at scroll[2], NOT jumping 2 rows to scroll[1]!
+        ui.drag((x0, view_top + lh * 3.5), (x0, view_top + lh * 2.5), steps=6)
+        ui.apply(app.notebook.build_update_messages())
+        assert [ln["lane_id"] for ln in app._tr_scroll_lanes(g.get(tr.id))] == [l1, l0, l3, l2, l4]
+        assert g.get(tr.id).payload["lanes"][0]["lane_id"] == "lane_chords"
+
+    # track.move_many dlane=-5 NEVER shifts audio/draft clips onto lane_chords!
+    pid = _make_chord_phrase(g, "Clip", [(0.0, 2.0, [60])], bars=1)
+    r_c1 = app.run_command(f"track.add_clip {tr.id} {pid} lane={l1} beat=0")
+    r_c2 = app.run_command(f"track.add_clip {tr.id} {pid} lane={l0} beat=4")
+    assert r_c1.ok and r_c2.ok
+    c1, c2 = str(r_c1.data["clip_id"]), str(r_c2.data["clip_id"])
+    assert app.run_command(f"track.move_many {tr.id} clips={c1},{c2} dbeat=0 dlane=-5").ok
+    moved = {cl["clip_id"]: cl["lane_id"] for cl in g.get(tr.id).payload["clips"]}
+    assert moved[c1] == l1 and moved[c2] == l1
+    assert "lane_chords" not in moved.values()

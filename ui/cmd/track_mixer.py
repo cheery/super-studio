@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import copy
 
-from core.track_harmony import is_chord_lane
+from core.track_harmony import is_chord_lane, reorder_track_lanes_preserving_chords
 from .shared import *  # noqa: F401,F403
 
 
@@ -144,28 +144,18 @@ class CmdTrackMixerMixin:
                 raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
             lid = str(kw["lane_id"])
             tp = tr.payload_copy()
-            lanes = [dict(ln) for ln in (tp.get("lanes") or [])]
-            cur_idx = next((i for i, ln in enumerate(lanes) if str(ln.get("lane_id")) == lid), -1)
-            if cur_idx < 0:
-                raise LookupError(f"Lane `{lid}` not found on track `{tid}`")
-            if "index" in kw:
-                new_idx = max(0, min(len(lanes) - 1, int(kw["index"])))
-            else:
-                direction = str(kw.get("dir", "")).strip().lower()
-                if direction in ("up", "-1", "left"):
-                    new_idx = max(0, cur_idx - 1)
-                elif direction in ("down", "1", "+1", "right"):
-                    new_idx = min(len(lanes) - 1, cur_idx + 1)
-                else:
-                    raise ValueError("Specify dir=up|down or index=<int>")
-            if new_idx == cur_idx:
-                return f"Lane {lid} already at position {cur_idx + 1}", {"node": {"id": tid}}, False, format_command("track.move_lane", tid, lane_id=lid, index=new_idx)
-            item = lanes.pop(cur_idx)
-            lanes.insert(new_idx, item)
-            tp["lanes"] = lanes
+            new_lanes, new_idx, changed, lbl = reorder_track_lanes_preserving_chords(
+                tp.get("lanes") or (),
+                lid,
+                index=int(kw["index"]) if "index" in kw else None,
+                direction=str(kw.get("dir", "")),
+            )
+            if not changed:
+                return f"Lane {lid} already at position {new_idx + 1}", {"node": {"id": tid}}, False, format_command("track.move_lane", tid, lane_id=lid, index=new_idx)
+            tp["lanes"] = new_lanes
             res = c.update_node(tid, {"payload": tp})
             canon = format_command("track.move_lane", tid, lane_id=lid, index=new_idx)
-            return f"Moved lane {item.get('label', lid)} -> #{new_idx + 1}", res, True, canon
+            return f"Moved lane {lbl} -> #{new_idx + 1}", res, True, canon
 
         if v == "track.delete_lane":
             if len(args) < 1 or "lane_id" not in kw:
@@ -432,7 +422,7 @@ class CmdTrackMixerMixin:
             dlane = int(kw.get("dlane", "0"))
             tp = tr.payload_copy()
             lanes = list(tp.get("lanes") or [])
-            lane_order = [str(ln["lane_id"]) for ln in lanes]
+            lane_order = [str(ln["lane_id"]) for ln in lanes if not is_chord_lane(ln)]
             lane_ch = {str(ln["lane_id"]): str(ln.get("default_channel") or "") for ln in lanes}
             clips = [dict(cl) for cl in (tp.get("clips") or [])]
             autos = [dict(a) for a in (tp.get("automations") or [])]

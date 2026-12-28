@@ -481,3 +481,44 @@ def build_track_context_mask_for_phrase(
     return build_track_context_mask_payload(
         spans, start_beat=start_b, length_bars=bars_f, time_sig=ts, default_key=default_key
     )
+
+
+def reorder_track_lanes_preserving_chords(
+    lanes: Sequence[Mapping[str, Any]],
+    lane_id: str,
+    *,
+    index: int | None = None,
+    direction: str = "",
+) -> tuple[list[dict[str, Any]], int, bool, str]:
+    """Reorder normal scrollable lanes while keeping pinned Chord Lane(s) at index 0 (`BUG-108`).
+
+    Returns `(new_lanes, target_scroll_idx, changed, moved_label)`.
+    - `index` and `direction` (`up`|`down`) operate strictly in scrollable-lane coordinates
+      (identical to full-list coordinates whenever no Chord Lane is present).
+    - Moving a Chord Lane itself is a clean no-op so it stays pinned at the top.
+    """
+    all_lanes = [dict(ln) for ln in lanes]
+    target = next((ln for ln in all_lanes if str(ln.get("lane_id") or "") == lane_id), None)
+    if target is None:
+        raise LookupError(f"Lane `{lane_id}` not found")
+    if is_chord_lane(target):
+        return all_lanes, 0, False, str(target.get("label") or lane_id)
+    chord_lanes = [ln for ln in all_lanes if is_chord_lane(ln)]
+    normal_lanes = [ln for ln in all_lanes if not is_chord_lane(ln)]
+    cur_idx = next(i for i, ln in enumerate(normal_lanes) if str(ln.get("lane_id") or "") == lane_id)
+    if index is not None:
+        new_idx = max(0, min(len(normal_lanes) - 1, int(index)))
+    else:
+        d = str(direction or "").strip().lower()
+        if d in ("up", "-1", "left"):
+            new_idx = max(0, cur_idx - 1)
+        elif d in ("down", "1", "+1", "right"):
+            new_idx = min(len(normal_lanes) - 1, cur_idx + 1)
+        else:
+            raise ValueError("Specify dir=up|down or index=<int>")
+    reordered = list(normal_lanes)
+    item = reordered.pop(cur_idx)
+    reordered.insert(new_idx, item)
+    new_lanes = chord_lanes + reordered
+    changed = [str(ln.get("lane_id") or "") for ln in new_lanes] != [str(ln.get("lane_id") or "") for ln in all_lanes]
+    return new_lanes, new_idx, changed, str(item.get("label") or lane_id)
