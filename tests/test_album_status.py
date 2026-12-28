@@ -7,12 +7,24 @@ from pathlib import Path
 from tools.album_status import build_inventory, format_report
 
 
-def _write_project(proj_dir: Path, *, title: str, bpm: float = 120.0, key: str = "A minor", clips: int = 2) -> None:
+def _write_project(
+    proj_dir: Path,
+    *,
+    title: str,
+    bpm: float = 120.0,
+    key: str = "A minor",
+    clips: int = 2,
+    time_sig: str = "4/4",
+    meter_changes: list[dict[str, object]] | None = None,
+) -> None:
     proj_dir.mkdir(parents=True, exist_ok=True)
     clip_list = [
         {"clip_id": f"c{i}", "source_node_id": "p1", "start_beat": str(i * 16), "lane_id": "l1"}
         for i in range(clips)
     ]
+    tr_payload: dict[str, object] = {"length_bars": 8 if clips else 0, "time_sig": time_sig, "clips": clip_list}
+    if meter_changes:
+        tr_payload["meter_changes"] = meter_changes
     data = {
         "nodes": {
             "bpm": {"id": "bpm", "kind": "decimal", "payload": {"value": str(bpm)}},
@@ -22,7 +34,7 @@ def _write_project(proj_dir: Path, *, title: str, bpm: float = 120.0, key: str =
             "track_song": {
                 "id": "track_song",
                 "kind": "track",
-                "payload": {"length_bars": 8 if clips else 0, "time_sig": "4/4", "clips": clip_list},
+                "payload": tr_payload,
             },
         },
         "tags": {"project.bpm": "bpm", "project.key": "key", "project.title": "title"},
@@ -95,3 +107,36 @@ def test_album_status_classifies_uncollected_in_album_empty_and_containers(tmp_p
     assert "2 biisiä ilman albumia" in txt
     assert "etanatahti" in txt and "lyijysumu" in txt
     assert "alien_tekno" in txt and "Aikaportti" in txt
+    assert "Tahtilajit: 4/4 (2)  <- kaikki 4/4:ssä!" in txt
+
+
+def test_album_status_reports_time_signatures_and_meter_changes(tmp_path: Path) -> None:
+    projs = tmp_path / "projects"
+    albs = tmp_path / "albums"
+    projs.mkdir()
+    albs.mkdir()
+
+    _write_project(projs / "valssi", title="Valssi", bpm=108, time_sig="3/4", clips=4)
+    _write_project(projs / "balladi", title="Balladi", bpm=120, time_sig="6/8", clips=4)
+    _write_project(
+        projs / "vaihtuva",
+        title="Vaihtuva",
+        bpm=128,
+        time_sig="4/4",
+        meter_changes=[{"bar": 9, "time_sig": "7/8"}],
+        clips=4,
+    )
+    _write_project(projs / "perus", title="Perus", bpm=114, time_sig="4/4", clips=4)
+
+    inv = build_inventory(projs, albs)
+    by_dir = {p["dir_name"]: p for p in inv["uncollected"]}
+    assert by_dir["valssi"]["time_sig"] == "3/4"
+    assert by_dir["balladi"]["time_sig"] == "6/8"
+    assert by_dir["vaihtuva"]["time_sig"] == "4/4"
+    assert by_dir["vaihtuva"]["meters"] == ("4/4", "7/8") or by_dir["vaihtuva"]["meters"] == ["4/4", "7/8"]
+    assert inv["meter_counts"] == {"3/4": 1, "4/4": 1, "4/4→7/8": 1, "6/8": 1}
+
+    txt = format_report(inv)
+    assert "Tahti" in txt
+    assert "3/4" in txt and "6/8" in txt and "4/4→7/8" in txt
+    assert "kaikki 4/4:ssä" not in txt

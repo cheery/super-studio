@@ -3,7 +3,7 @@
 
 Scans `~/super-studio-projects/` and `<repo>/albums/` using pure stdlib JSON
 (< 100 ms) to report which finished/active songs are NOT yet on any album,
-along with their BPM, key, bar count, estimated duration, and combined runtime.
+along with their BPM, time signature, key, bar count, estimated duration, and combined runtime.
 
 Usage:
     python3 tools/album_status.py
@@ -51,6 +51,44 @@ def _beats_per_bar(ts: str) -> float:
     return 4.0
 
 
+def _extract_track_meters(tp: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+    """Return `(primary_time_sig, ordered_unique_meters)` from a Track payload."""
+    base_ts = str(tp.get("time_sig") or "4/4").strip() or "4/4"
+    ordered: list[str] = [base_ts]
+    raw_mcs = tp.get("meter_changes")
+    if isinstance(raw_mcs, list):
+        parsed_mcs: list[tuple[int, str]] = []
+        for item in raw_mcs:
+            if not isinstance(item, dict):
+                continue
+            ts = str(item.get("time_sig") or "").strip()
+            if not ts or "/" not in ts:
+                continue
+            try:
+                bar_no = int(item.get("bar") or 1)
+            except Exception:
+                bar_no = 1
+            parsed_mcs.append((bar_no, ts))
+        parsed_mcs.sort(key=lambda x: x[0])
+        for bar_no, ts in parsed_mcs:
+            if bar_no <= 1 and len(ordered) == 1:
+                ordered[0] = ts
+            elif ts not in ordered:
+                ordered.append(ts)
+    return ordered[0], tuple(ordered)
+
+
+def _fmt_meter(time_sig: str, meters: tuple[str, ...] | list[str]) -> str:
+    seq = list(meters or ()) or [str(time_sig or "4/4")]
+    if len(seq) == 1:
+        return seq[0]
+    if len(seq) == 2:
+        joined = f"{seq[0]}→{seq[1]}"
+        if len(joined) <= 8:
+            return joined
+    return f"{seq[0]}+"
+
+
 @dataclass(frozen=True)
 class AlbumSummary:
     dir_name: str
@@ -67,6 +105,8 @@ class ProjectStatus:
     dir_name: str
     title: str
     bpm: float
+    time_sig: str
+    meters: tuple[str, ...]
     key: str
     bars: int
     clip_count: int
@@ -205,11 +245,14 @@ def _inspect_project(proj_dir: Path, album_key_map: dict[str, list[str]]) -> Pro
     clip_count = 0
     bars = 0
     est_sec = 0.0
+    time_sig = "4/4"
+    meters: tuple[str, ...] = ("4/4",)
     if isinstance(active_tr, dict):
         tp = active_tr.get("payload") or {}
         clips = list(tp.get("clips") or ())
         clip_count = len(clips)
-        bpb = _beats_per_bar(str(tp.get("time_sig") or "4/4"))
+        time_sig, meters = _extract_track_meters(tp)
+        bpb = _beats_per_bar(time_sig)
         try:
             bars = max(0, int(round(float(tp.get("length_bars") or 0))))
         except Exception:
@@ -276,6 +319,8 @@ def _inspect_project(proj_dir: Path, album_key_map: dict[str, list[str]]) -> Pro
         dir_name=proj_dir.name,
         title=title_s,
         bpm=round(bpm, 1),
+        time_sig=time_sig,
+        meters=meters,
         key=key_s or "—",
         bars=bars,
         clip_count=clip_count,
@@ -317,6 +362,12 @@ def build_inventory(
     empty = [p for p in projects if p.category == "sketch_empty"]
     uncollected.sort(key=lambda p: (p.modified_date, p.dir_name), reverse=True)
 
+    meter_counts: dict[str, int] = {}
+    for p in uncollected:
+        m_lbl = _fmt_meter(p.time_sig, p.meters)
+        meter_counts[m_lbl] = meter_counts.get(m_lbl, 0) + 1
+    meter_counts = dict(sorted(meter_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
     return {
         "projects_dir": str(projects_dir),
         "albums_dir": str(albums_dir),
@@ -329,6 +380,7 @@ def build_inventory(
             "total_projects": len(projects),
             "albums": len(albums),
         },
+        "meter_counts": meter_counts,
         "uncollected_duration_sec": round(sum(p.est_duration_sec for p in uncollected), 1),
         "uncollected": [asdict(p) for p in uncollected],
         "in_album": [asdict(p) for p in in_album],
@@ -351,14 +403,22 @@ def format_report(inv: dict[str, Any], *, show_all: bool = False) -> str:
     if uncol:
         lines.append("")
         lines.append("BIISIT ILMAN ALBUMIA (uusin ensin):")
-        lines.append(f"  {'Kansio':<26} {'Nimi':<26} {'BPM':>5} {'Key':<10} {'Tahdit':>6} {'Kesto':>6} {'Klipit':>6} {'Muokattu':<10}")
-        lines.append("  " + "-" * 102)
+        lines.append(
+            f"  {'Kansio':<26} {'Nimi':<26} {'BPM':>5} {'Tahti':<8} {'Key':<10} {'Tahdit':>6} {'Kesto':>6} {'Klipit':>6} {'Muokattu':<10}"
+        )
+        lines.append("  " + "-" * 111)
         for p in uncol:
+            m_str = _fmt_meter(p.get("time_sig", "4/4"), p.get("meters") or ())
             lines.append(
                 f"  {p['dir_name'][:26]:<26} {p['title'][:26]:<26} {p['bpm']:>5.0f} "
-                f"{p['key'][:10]:<10} {p['bars']:>6d} {_fmt_mmss(p['est_duration_sec']):>6} "
+                f"{m_str[:8]:<8} {p['key'][:10]:<10} {p['bars']:>6d} {_fmt_mmss(p['est_duration_sec']):>6} "
                 f"{p['clip_count']:>6d} {p['modified_date']:<10}"
             )
+        mc = inv.get("meter_counts") or {}
+        if mc:
+            m_summary = ", ".join(f"{k} ({v})" for k, v in mc.items())
+            note = "  <- kaikki 4/4:ssä!" if (len(uncol) >= 2 and list(mc.keys()) == ["4/4"]) else ""
+            lines.append(f"  Tahtilajit: {m_summary}{note}")
     else:
         lines.append("\nKaikki biisit ovat jo albumeissa!")
 
@@ -393,7 +453,8 @@ def format_report(inv: dict[str, Any], *, show_all: bool = False) -> str:
         if inv["in_album"]:
             lines.append("\nJO ALBUMISSA:")
             for p in inv["in_album"]:
-                lines.append(f"  ✓ {p['dir_name']:<26} -> {', '.join(p['albums'])}")
+                m_str = _fmt_meter(p.get("time_sig", "4/4"), p.get("meters") or ())
+                lines.append(f"  ✓ {p['dir_name']:<26} [{m_str:<7}] -> {', '.join(p['albums'])}")
 
     return "\n".join(lines)
 
