@@ -1454,10 +1454,10 @@ class GessoInputHandlersMixin:
                 return
             if rid == "piano_roll_hscroll":
                 self._set_pr_left_beat(self.pr_left_beat + (-dx if abs(dx) > 1e-6 else -dy) * 1.5); return
-            if rid == "track_hscroll":
-                self._set_tr_left_beat(self.tr_left_beat + (-dx if abs(dx) > 1e-6 else -dy) * 2.0); return
             if rid == "track_vscroll":
                 self._set_tr_scroll_y(self.tr_scroll_y - dy * 48.0)
+                return
+            if self._handle_track_wheel(ctx, rid, dx, dy, ev):
                 return
             if rid in ("curve_canvas", "curve_hscroll"):
                 focal = self._focal_node()
@@ -1487,23 +1487,6 @@ class GessoInputHandlersMixin:
                     self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
                 else:
                     self._tr_roll_top_pitch = max(48, min(108, self._tr_roll_top_pitch + (2 if dy > 0 else -2)))
-                return
-            if rid in ("track_timeline", "track_chord_lane"):
-                mods = ev.get("modifiers") or {}
-                if mods.get("ctrl"):
-                    self.tr_px_per_beat = max(TR_ZOOM_MIN, min(TR_ZOOM_MAX, round(self.tr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
-                    self._set_tr_left_beat(self.tr_left_beat)
-                else:
-                    scr = ev.get("screen")
-                    on_lane_rail = isinstance(scr, list) and len(scr) >= 1 and float(scr[0]) < (self._tr_rect[0] + TR_LANE_W)
-                    if on_lane_rail or mods.get("shift"):
-                        self._set_tr_scroll_y(self.tr_scroll_y - dy * 48.0)
-                    elif abs(dx) > 1e-6:
-                        self._set_tr_left_beat(self.tr_left_beat - dx * 2.0)
-                        if abs(dy) > 1e-6 and self._tr_max_scroll_y() > 1e-6:
-                            self._set_tr_scroll_y(self.tr_scroll_y - dy * 36.0)
-                    else:
-                        self._set_tr_left_beat(self.tr_left_beat - dy * 2.0)
                 return
             if rid == "phrase_score_canvas":
                 mods = ev.get("modifiers") or {}

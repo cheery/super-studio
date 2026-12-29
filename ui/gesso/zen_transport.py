@@ -946,6 +946,231 @@ class GessoZenTransportMixin:
             return True
         return False
 
+    # --- Track Loop Ruler: Wheel Scroll, Edge Auto-Scroll, Resize Handles & Shift-Extend (`BUG-123`) ---
+
+    def _tr_ruler_grid_w(self, track: Node | None = None) -> float:
+        _tx, _ty, tw, _th = self._tr_rect
+        vscroll_w = TR_VSCROLL_W if self._tr_max_scroll_y(track) > 1e-6 else 0.0
+        return max(40.0, tw - TR_LANE_W - vscroll_w)
+
+    def _update_track_ruler_loop_from_drag(self, ctx: Any = None, *, render: bool = True) -> bool:
+        tr = self._active_track()
+        rd = self._tr_ruler_drag
+        if tr is None or rd is None:
+            return False
+        px_per_b = max(10.0, self.tr_px_per_beat)
+        total_b = self._tr_total_beats(tr)
+        lx = float(rd.get("last_lx", rd.get("anchor_lx", 0.0)))
+        cur_b = max(0.0, min(total_b, self.tr_left_beat + lx / px_per_b))
+        anc_b = float(rd["anchor_beat"])
+        bpb = beats_per_bar(str(tr.payload.get("time_sig") or "4/4"))
+        step = 1.0 if rd.get("shift") else max(1.0, bpb)
+        lo_raw, hi_raw = min(anc_b, cur_b), max(anc_b, cur_b)
+        s0 = max(0.0, math.floor(lo_raw / step) * step)
+        e0 = min(total_b, math.ceil(max(hi_raw, s0 + step * 0.5) / step) * step)
+        if e0 <= s0 + 0.25:
+            e0 = min(total_b, s0 + step)
+        if e0 > s0 + 0.25:
+            self._tr_loop_range = (round(s0, 4), round(e0, 4))
+            self._tr_loop_enabled = True
+            self._apply_track_loop_to_audio(seek_if_outside=False)
+            if render and ctx is not None:
+                self._render_studio(ctx)
+            return True
+        return False
+
+    def _step_track_ruler_auto_scroll(self, ctx: Any = None, *, force: bool = False) -> bool:
+        """Continuously auto-scroll Track timeline horizontally when dragging near/past ruler edges (`BUG-123`)."""
+        tr = self._active_track()
+        rd = self._tr_ruler_drag
+        if tr is None or rd is None:
+            return False
+        grid_w = self._tr_ruler_grid_w(tr)
+        edge_px = min(44.0, max(18.0, grid_w * 0.14))
+        lx = float(rd.get("last_lx", rd.get("anchor_lx", 0.0)))
+        near_right = lx > (grid_w - edge_px)
+        near_left = lx < edge_px
+        if not (near_right or near_left):
+            return False
+        if not rd.get("moved") and 0.0 <= lx <= grid_w and abs(lx - float(rd.get("anchor_lx", lx))) < 6.0:
+            return False
+        now = time.monotonic()
+        if not force and (now - float(rd.get("last_scroll_t", 0.0))) < 0.028:
+            return False
+        vis_b = max(1.0, self._tr_visible_beats(tr))
+        old_l = self.tr_left_beat
+        if near_right:
+            overshoot = lx - (grid_w - edge_px)
+            ratio = max(0.15, min(3.0, overshoot / max(8.0, edge_px)))
+            step_b = max(0.35, min(6.0, vis_b * 0.045 * ratio))
+            self._set_tr_left_beat(old_l + step_b, tr)
+        else:
+            overshoot = edge_px - lx
+            ratio = max(0.15, min(3.0, overshoot / max(8.0, edge_px)))
+            step_b = max(0.35, min(6.0, vis_b * 0.045 * ratio))
+            self._set_tr_left_beat(old_l - step_b, tr)
+        if abs(self.tr_left_beat - old_l) <= 1e-4:
+            return False
+        rd["moved"] = True
+        rd["last_scroll_t"] = now
+        self._update_track_ruler_loop_from_drag(ctx, render=(ctx is not None))
+        return True
+
+    def _handle_track_ruler_pointer_down(
+        self, ctx: Any, lx: float, _ly: float, btn: str, *, shift_held: bool = False
+    ) -> None:
+        """Click/drag/right-click on the Track Timeline Ruler (`WRK-047`, `WRK-049`, `BUG-123`):
+        - Left-drag on empty ruler: set Loop Selection range `[start_beat, end_beat)` (bar-snapped, Shift = 1-beat)
+        - Left-drag on cyan `[` / `]` loop bracket handle (`±10 px`): resize start or end of existing loop
+        - Shift+Click on ruler with existing loop: extend/adjust loop boundary straight to clicked position
+        - Left-click on Marker pill: open inline Marker Editor
+        - Left-click on empty ruler (no drag): seek playhead
+        - Right-click: add/remove Section Marker
+        """
+        tr = self._active_track()
+        if tr is None:
+            return
+        px_per_b = max(10.0, self.tr_px_per_beat)
+        beat = max(0.0, min(self._tr_total_beats(tr), self.tr_left_beat + lx / px_per_b))
+        markers = list(tr.payload.get("markers") or [])
+
+        def _hit_marker() -> dict[str, Any] | None:
+            for mk in reversed(markers):
+                mb = float(mk.get("beat", 0.0))
+                mx = (mb - self.tr_left_beat) * px_per_b
+                mlbl = f"▶ {str(mk.get('label', 'Sec'))}"
+                pill_w = max(34.0, min(110.0, len(mlbl) * 5.8 + 8.0))
+                if mx - 4.0 <= lx <= mx + pill_w + 4.0:
+                    return mk
+            return None
+
+        hit_mk = _hit_marker()
+        if btn == "right":
+            if not tr.is_editable:
+                ctx.toast("Thaw derived track to edit markers")
+                return
+            if hit_mk is not None:
+                hb = round(float(hit_mk.get("beat", 0.0)), 4)
+                self.run_command(format_command("track.remove_marker", tr.id, beat=hb), ctx=ctx)
+                if self._tr_selected_marker_beat is not None and abs(self._tr_selected_marker_beat - hb) <= 0.05:
+                    self._tr_selected_marker_beat = None
+            else:
+                bpb = beats_per_bar(str(tr.payload.get("time_sig") or "4/4"))
+                snap_b = round(round(beat / max(1.0, bpb)) * max(1.0, bpb), 4)
+                used_lbls = {str(m.get("label", "")) for m in markers}
+                presets = ("Intro", "Verse", "Chorus", "Solo", "Bridge", "Outro")
+                lbl = next((p for p in presets if p not in used_lbls), f"Section {len(markers) + 1}")
+                res = self.run_command(format_command("track.add_marker", tr.id, beat=snap_b, label=lbl), ctx=ctx)
+                if res.ok:
+                    self._tr_selected_marker_beat = snap_b
+                    self._render_studio(ctx)
+            return
+        if btn == "left":
+            if hit_mk is not None and tr.is_editable and not shift_held:
+                self._tr_selected_marker_beat = round(float(hit_mk.get("beat", 0.0)), 4)
+                self._render_studio(ctx)
+                return
+            if self._tr_loop_range is not None:
+                lb0, lb1 = float(self._tr_loop_range[0]), float(self._tr_loop_range[1])
+                lx0 = (lb0 - self.tr_left_beat) * px_per_b
+                lx1 = (lb1 - self.tr_left_beat) * px_per_b
+                hit_l = abs(lx - lx0) <= 10.0
+                hit_r = abs(lx - lx1) <= 10.0
+                if hit_l and (not hit_r or abs(lx - lx0) <= abs(lx - lx1)):
+                    self._tr_ruler_drag = {
+                        "anchor_lx": lx,
+                        "last_lx": lx,
+                        "anchor_beat": lb1,
+                        "moved": True,
+                        "shift": shift_held,
+                        "mode": "resize_start",
+                        "last_scroll_t": 0.0,
+                    }
+                    return
+                if hit_r:
+                    self._tr_ruler_drag = {
+                        "anchor_lx": lx,
+                        "last_lx": lx,
+                        "anchor_beat": lb0,
+                        "moved": True,
+                        "shift": shift_held,
+                        "mode": "resize_end",
+                        "last_scroll_t": 0.0,
+                    }
+                    return
+                if shift_held:
+                    # Scroll + Shift+Click extends/adjusts existing loop without needing a long drag!
+                    anc = lb0 if abs(beat - lb1) <= abs(beat - lb0) else lb1
+                    self._tr_ruler_drag = {
+                        "anchor_lx": lx,
+                        "last_lx": lx,
+                        "anchor_beat": anc,
+                        "moved": True,
+                        "shift": False,
+                        "mode": "extend",
+                        "last_scroll_t": 0.0,
+                    }
+                    self._update_track_ruler_loop_from_drag(ctx, render=True)
+                    return
+            self._tr_ruler_drag = {
+                "anchor_lx": lx,
+                "last_lx": lx,
+                "anchor_beat": beat,
+                "moved": False,
+                "shift": shift_held,
+                "mode": "new",
+                "last_scroll_t": 0.0,
+            }
+
+    def _handle_track_ruler_pointer_move(self, ctx: Any, lx: float) -> None:
+        rd = self._tr_ruler_drag
+        if self._active_track() is None or rd is None:
+            return
+        rd["last_lx"] = lx
+        if not rd.get("moved") and abs(lx - float(rd["anchor_lx"])) < 6.0:
+            return
+        rd["moved"] = True
+        self._step_track_ruler_auto_scroll(ctx, force=False)
+        self._update_track_ruler_loop_from_drag(ctx, render=True)
+
+    def _handle_track_wheel(self, ctx: Any, rid: str, dx: float, dy: float, ev: dict[str, Any]) -> bool:
+        """Unified Track wheel handler supporting `track_ruler`, `track_hscroll`, `track_timeline`, `track_chord_lane` (`BUG-123`)."""
+        is_ruler_drag = self._tr_ruler_drag is not None
+        if rid not in ("track_ruler", "track_hscroll", "track_timeline", "track_chord_lane"):
+            if not is_ruler_drag:
+                return False
+            rid = "track_ruler"
+        mods = ev.get("modifiers") or {}
+        if rid in ("track_ruler", "track_hscroll"):
+            if mods.get("ctrl") and rid == "track_ruler":
+                self.tr_px_per_beat = max(TR_ZOOM_MIN, min(TR_ZOOM_MAX, round(self.tr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
+                self._set_tr_left_beat(self.tr_left_beat)
+            else:
+                delta_h = -dx if abs(dx) > 1e-6 else -dy
+                self._set_tr_left_beat(self.tr_left_beat + delta_h * 2.0)
+        else:
+            if mods.get("ctrl"):
+                self.tr_px_per_beat = max(TR_ZOOM_MIN, min(TR_ZOOM_MAX, round(self.tr_px_per_beat * (1.12 if dy > 0 else 0.89), 1)))
+                self._set_tr_left_beat(self.tr_left_beat)
+            else:
+                scr = ev.get("screen")
+                on_lane_rail = isinstance(scr, list) and len(scr) >= 1 and float(scr[0]) < (self._tr_rect[0] + TR_LANE_W)
+                if on_lane_rail or mods.get("shift"):
+                    self._set_tr_scroll_y(self.tr_scroll_y - dy * 48.0)
+                elif abs(dx) > 1e-6:
+                    self._set_tr_left_beat(self.tr_left_beat - dx * 2.0)
+                    if abs(dy) > 1e-6 and self._tr_max_scroll_y() > 1e-6:
+                        self._set_tr_scroll_y(self.tr_scroll_y - dy * 36.0)
+                else:
+                    self._set_tr_left_beat(self.tr_left_beat - dy * 2.0)
+        if self._tr_ruler_drag is not None:
+            loc = ev.get("local")
+            if rid == "track_ruler" and isinstance(loc, list) and len(loc) >= 1:
+                self._tr_ruler_drag["last_lx"] = float(loc[0])
+            self._tr_ruler_drag["moved"] = True
+            self._update_track_ruler_loop_from_drag(ctx, render=False)
+        return True
+
     # --- 30 Hz Live Meter, Debounce & External-Sync Background Loop ---
 
     def _meter_push_loop(self) -> None:
@@ -989,6 +1214,14 @@ class GessoZenTransportMixin:
                         self.notebook.push_overlay("live_export_modal", self._build_export_modal_progress_overlay(), z_layer=11)
                 except Exception as exc:
                     print(f"[super-studio] Render overlay error: {exc}", file=sys.stderr, flush=True)
+            if self._tr_ruler_drag is not None:
+                try:
+                    with self._ui_lock:
+                        scrolled = self._step_track_ruler_auto_scroll(ctx=None, force=False)
+                    if scrolled:
+                        self._push_notebook_update()
+                except Exception:
+                    pass
             if self._wasm_live_dirty_voice_id is not None:
                 try:
                     self.flush_wasm_live_recompute()

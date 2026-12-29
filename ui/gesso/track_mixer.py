@@ -282,90 +282,6 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         self._tr_selected_clip_ids = sel_c
         self._tr_selected_auto_ids = sel_a
 
-    def _handle_track_ruler_pointer_down(
-        self, ctx: Any, lx: float, _ly: float, btn: str, *, shift_held: bool = False
-    ) -> None:
-        """Click/drag/right-click on the Track Timeline Ruler (`WRK-047` + `WRK-049`):
-        - Left-drag: set Loop Selection range `[start_beat, end_beat)` (bar-snapped, Shift = 1-beat snap)
-        - Left-click on Marker pill: open inline Marker Editor
-        - Left-click on empty ruler: seek playhead
-        - Right-click: add/remove Section Marker
-        """
-        tr = self._active_track()
-        if tr is None:
-            return
-        px_per_b = max(10.0, self.tr_px_per_beat)
-        beat = max(0.0, min(self._tr_total_beats(tr), self.tr_left_beat + lx / px_per_b))
-        markers = list(tr.payload.get("markers") or [])
-
-        def _hit_marker() -> dict[str, Any] | None:
-            for mk in reversed(markers):
-                mb = float(mk.get("beat", 0.0))
-                mx = (mb - self.tr_left_beat) * px_per_b
-                mlbl = f"▶ {str(mk.get('label', 'Sec'))}"
-                pill_w = max(34.0, min(110.0, len(mlbl) * 5.8 + 8.0))
-                if mx - 4.0 <= lx <= mx + pill_w + 4.0:
-                    return mk
-            return None
-
-        hit_mk = _hit_marker()
-        if btn == "right":
-            if not tr.is_editable:
-                ctx.toast("Thaw derived track to edit markers")
-                return
-            if hit_mk is not None:
-                hb = round(float(hit_mk.get("beat", 0.0)), 4)
-                self.run_command(format_command("track.remove_marker", tr.id, beat=hb), ctx=ctx)
-                if self._tr_selected_marker_beat is not None and abs(self._tr_selected_marker_beat - hb) <= 0.05:
-                    self._tr_selected_marker_beat = None
-            else:
-                bpb = beats_per_bar(str(tr.payload.get("time_sig") or "4/4"))
-                snap_b = round(round(beat / max(1.0, bpb)) * max(1.0, bpb), 4)
-                used_lbls = {str(m.get("label", "")) for m in markers}
-                presets = ("Intro", "Verse", "Chorus", "Solo", "Bridge", "Outro")
-                lbl = next((p for p in presets if p not in used_lbls), f"Section {len(markers) + 1}")
-                res = self.run_command(format_command("track.add_marker", tr.id, beat=snap_b, label=lbl), ctx=ctx)
-                if res.ok:
-                    self._tr_selected_marker_beat = snap_b
-                    self._render_studio(ctx)
-            return
-        if btn == "left":
-            if hit_mk is not None and tr.is_editable and not shift_held:
-                self._tr_selected_marker_beat = round(float(hit_mk.get("beat", 0.0)), 4)
-                self._render_studio(ctx)
-                return
-            self._tr_ruler_drag = {
-                "anchor_lx": lx,
-                "anchor_beat": beat,
-                "moved": False,
-                "shift": shift_held,
-            }
-
-    def _handle_track_ruler_pointer_move(self, ctx: Any, lx: float) -> None:
-        tr = self._active_track()
-        rd = self._tr_ruler_drag
-        if tr is None or rd is None:
-            return
-        if not rd.get("moved") and abs(lx - float(rd["anchor_lx"])) < 6.0:
-            return
-        rd["moved"] = True
-        px_per_b = max(10.0, self.tr_px_per_beat)
-        total_b = self._tr_total_beats(tr)
-        cur_b = max(0.0, min(total_b, self.tr_left_beat + lx / px_per_b))
-        anc_b = float(rd["anchor_beat"])
-        bpb = beats_per_bar(str(tr.payload.get("time_sig") or "4/4"))
-        step = 1.0 if rd.get("shift") else max(1.0, bpb)
-        lo_raw, hi_raw = min(anc_b, cur_b), max(anc_b, cur_b)
-        s0 = max(0.0, math.floor(lo_raw / step) * step)
-        e0 = min(total_b, math.ceil(max(hi_raw, s0 + step * 0.5) / step) * step)
-        if e0 <= s0 + 0.25:
-            e0 = min(total_b, s0 + step)
-        if e0 > s0 + 0.25:
-            self._tr_loop_range = (round(s0, 4), round(e0, 4))
-            self._tr_loop_enabled = True
-            self._apply_track_loop_to_audio(seek_if_outside=False)
-            self._render_studio(ctx)
-
     def _handle_track_pointer_down(
         self, ctx: Any, lx: float, ly: float, btn: str, sx: float, sy: float, *, shift_held: bool = False, clicks: int = 1
     ) -> None:
@@ -907,10 +823,13 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                     cap_lp = C.from_hex(0x22D3EE if self._tr_loop_enabled else 0x64748B)
                     sc.rounded_rect(cx0, ruler_top, cx1 - cx0, TR_RULER_H, fill=fill_lp)
                     sc.rounded_rect(cx0, ruler_top, cx1 - cx0, 2.5, fill=cap_lp)
+                    grip_c = C.from_hex(0xE0F2FE if self._tr_loop_enabled else 0xCBD5E1)
                     if grid_x <= lx0 <= grid_right:
-                        sc.rounded_rect(lx0, ruler_top, 2.5, TR_RULER_H, fill=cap_lp)
+                        sc.rounded_rect(lx0, ruler_top, 5.0, TR_RULER_H, corner_radius=1.5, fill=cap_lp)
+                        sc.rounded_rect(lx0 + 1.8, ruler_top + 4.0, 1.4, TR_RULER_H - 8.0, fill=grip_c)
                     if grid_x <= lx1 <= grid_right:
-                        sc.rounded_rect(lx1 - 2.5, ruler_top, 2.5, TR_RULER_H, fill=cap_lp)
+                        sc.rounded_rect(lx1 - 5.0, ruler_top, 5.0, TR_RULER_H, corner_radius=1.5, fill=cap_lp)
+                        sc.rounded_rect(lx1 - 3.2, ruler_top + 4.0, 1.4, TR_RULER_H - 8.0, fill=grip_c)
         # Section Marker flags on Track Ruler (`WRK-047`)
         tr_markers = list(track.payload.get("markers") or ())
         mk_palette = (0xF59E0B, 0x10B981, 0x38BDF8, 0xEC4899, 0xA855F7, 0xF97316)
@@ -941,7 +860,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 font_size=8.8, bold=True, color=C.from_hex(0x0B1120),
             )
         sc.pop_clip()
-        sc.hit_region("track_ruler", grid_x, ruler_top, grid_w, TR_RULER_H, capture_drag=True, cursor="ew-resize")
+        sc.hit_region("track_ruler", grid_x, ruler_top, grid_w, TR_RULER_H, capture_drag=True, capture_wheel=True, cursor="ew-resize")
         chord_h = self._render_pinned_chord_lane(ctx, track, tx=tx, chord_top=chord_top, tw=tw, vscroll_w=vscroll_w, grid_x=grid_x, grid_w=grid_w, grid_right=grid_right, bar_grid=bar_grid, total_beats=total_beats)
         view_top, view_bot = chord_top + chord_h, chord_top + chord_h + grid_h
         sc.push_clip(tx + 1, view_top, tw - 2 - vscroll_w, grid_h)
