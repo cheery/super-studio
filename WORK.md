@@ -8,6 +8,11 @@
 
 ## Next (Ordered Roadmap)
 
+### WRK-112: [Local] Direct DAG-Click Live Editors for Procedural Chord (`phrase.chords`) & Rhythm (`phrase.euclidean`) Nodes (Shared with `ƒ Lab`)
+- **Because:** Clicking a live procedural `phrase.chords` or `phrase.euclidean` node in the Left DAG Outliner (or Canvas) currently opens a read-only derived Piano Roll rather than its dedicated Harmony (`♫ Chd`) or Rhythm (`◎ Rhy`) editor, forcing musicians to detour through `ƒ Lab` to edit chords, modulations, voicings, or Euclidean rhythm parameters in-place.
+- **Spec:** `specs/098-direct-dag-procedural-chord-and-rhythm-editors.md` *(to be written before coding)*
+- **Postcondition:** Clicking a `phrase.chords` node in the DAG Outliner/Canvas opens the unified `♫ Chd` Harmony/Chord Editor directly bound to that node (updating its progression, durations, `@Key` modulations, voicings, and octave live in-place via `update_procedural_phrase` with 1-step Undo and downstream `STALE` propagation), while clicking a `phrase.euclidean` node opens the unified `◎ Rhy` Euclidean Rhythm Editor directly bound to that node — reusing the exact same editor components as `ƒ Lab` (which stays intact for multi-block motif sketching) with 1-click view switching to inspect Piano Roll / Sheet / Steps or `☀ Thaw`.
+
 ### WRK-048: [Optional / Future] Out-of-Process CLAP / LV2 / VST3 Plugin Worker Bridge (`SPEC-040`)
 - **Because:** External musicians/collaborators occasionally want existing CLAP, LV2, or VST3/VSTi synths and effects, yet loading binary plugins in-process or embedding native plugin GUIs inside Gesso would compromise Super Studio's crash isolation, zero-GIL C audio engine, clean GPU UI, and provenance-first portability.
 - **Spec:** `specs/040-optional-out-of-process-plugin-host.md`
