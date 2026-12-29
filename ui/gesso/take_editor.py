@@ -282,27 +282,32 @@ class GessoTakeEditorMixin:
         sc.pop_clip()
         sc.hit_region("take_wave_canvas", wx, wy, ww, wh, capture_drag=True, capture_wheel=True, cursor="col-resize")
 
-        # Bottom Action Toolbar
+        # Bottom Action Toolbar (responsive compact fit so `⇄ Rev` & `◎ → Sampler` never clip)
         ay = wy + wh + 8.0
         ax = card_x + 10.0
         is_psel = bool(self.is_playing and self._take_ed_playing_sel)
-        crop_lbl = "✂ Crop" if real.is_editable else "✂ Crop Copy"
+        compact = card_w < 860.0
+        crop_lbl = ("✂ Crop" if real.is_editable else ("✂ Copy" if compact else "✂ Crop Copy"))
         btns = [
-            ("btn_take_play_sel", "■ Stop Sel" if is_psel else "▶ Play Sel", 0xEF4444 if is_psel else 0x10B981, 86.0),
-            ("btn_take_auto_trim", "⟿ Auto-Trim", 0x0D9488, 92.0),
-            ("btn_take_crop", crop_lbl, 0xD97706, 78.0 if real.is_editable else 96.0),
-            ("btn_take_save_slice", "✂ Save Slice", 0x0284C7, 92.0),
-            ("btn_take_split", "✂ Split Here", 0x7C3AED, 92.0),
-            ("btn_take_denoise", "✦ Denoise", 0x0891B2, 82.0),
-            ("btn_take_norm", "⇪ Norm", 0x475569, 64.0),
+            ("btn_take_play_sel", ("■ Stop" if compact else "■ Stop Sel") if is_psel else ("▶ Sel" if compact else "▶ Play Sel"), 0xEF4444 if is_psel else 0x10B981, 66.0 if compact else 86.0),
+            ("btn_take_auto_trim", "⟿ Trim" if compact else "⟿ Auto-Trim", 0x0D9488, 70.0 if compact else 92.0),
+            ("btn_take_crop", crop_lbl, 0xD97706, (64.0 if compact else 78.0) if real.is_editable else (70.0 if compact else 96.0)),
+            ("btn_take_save_slice", "✂ Slice" if compact else "✂ Save Slice", 0x0284C7, 68.0 if compact else 92.0),
+            ("btn_take_split", "✂ Split" if compact else "✂ Split Here", 0x7C3AED, 68.0 if compact else 92.0),
+            ("btn_take_denoise", "✦ Clean" if compact else "✦ Denoise", 0x0891B2, 68.0 if compact else 82.0),
+            ("btn_take_norm", "⇪ Norm", 0x475569, 58.0 if compact else 64.0),
+            ("btn_take_reverse", "⇄ Rev", 0x6366F1, 56.0 if compact else 64.0),
         ]
+        gap_b = 4.0 if compact else 5.0
         for wid, lbl, acc, bw in btns:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=(ax, ay, bw, 28.0))
-            ax += bw + 5.0
-        nb.dropdown("take_fade_sel", "", _TAKE_FADE_OPTS, value=self._take_ed_fade_ms, rect=(ax, ay, 82.0, 28.0))
-        ax += 87.0
-        if ax + 104.0 <= card_x + card_w - 6.0:
-            nb.button("btn_take_to_sampler", "◎ → Sampler", accent=C.from_hex(0x9333EA), rect=(card_x + card_w - 114.0, ay, 104.0, 28.0))
+            ax += bw + gap_b
+        fade_w = 72.0 if compact else 82.0
+        nb.dropdown("take_fade_sel", "", _TAKE_FADE_OPTS, value=self._take_ed_fade_ms, rect=(ax, ay, fade_w, 28.0))
+        ax += fade_w + gap_b
+        samp_w = 88.0 if compact else 104.0
+        if ax + samp_w <= card_x + card_w - 6.0:
+            nb.button("btn_take_to_sampler", "◎ Sampler" if compact else "◎ → Sampler", accent=C.from_hex(0x9333EA), rect=(card_x + card_w - samp_w - 10.0, ay, samp_w, 28.0))
 
         return cy + card_h + 14.0
 
@@ -500,6 +505,18 @@ class GessoTakeEditorMixin:
                 return
             self._take_ed_playing_sel = False
             self.run_command(format_command("take.normalize", real.id, peak_db=-1.0), ctx=ctx)
+
+        @nb.on_click("btn_take_reverse")
+        def _on_take_reverse(ctx: Any) -> None:
+            self._ensure_take_editor_state()
+            real = self._focal_node()
+            if real is None or real.kind != "realization":
+                return
+            self._take_ed_playing_sel = False
+            self.run_command(
+                format_command("take.reverse", real.id, fade_ms=float(self._take_ed_fade_ms or "5")),
+                ctx=ctx,
+            )
 
         @nb.on_click("btn_take_to_sampler")
         def _on_take_to_sampler(ctx: Any) -> None:

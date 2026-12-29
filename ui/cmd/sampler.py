@@ -32,6 +32,7 @@ from engine.audio_io import (
     detect_silence_bounds,
     normalize_audio_buffer,
     read_audio_file,
+    reverse_audio_buffer,
     trim_audio_buffer,
 )
 from engine.sampler_engine import slice_audio_by_transients
@@ -701,6 +702,40 @@ class CmdSamplerMixin:
                 res,
                 True,
                 format_command("take.denoise", tid, hpf_hz=hpf_hz, strength=strength),
+            )
+
+        if v == "take.reverse":
+            if len(args) < 1:
+                raise ValueError("Usage: take.reverse <take_id> [fade_ms=5] [as_new=auto|true|false] [name=...]")
+            tid = self._resolve_node_ref(args[0])
+            take, pcm, sr, dur_s = self._load_take_pcm(c, g, tid)
+            fade_ms = max(0.0, float(kw.get("fade_ms", "5")))
+            raw_new = str(kw.get("as_new", "auto")).strip().lower()
+            make_new = (not take.is_editable) if raw_new == "auto" else _as_bool(raw_new, False)
+            if not make_new and not take.is_editable:
+                raise ValueError(f"Take `{tid}` is derived/immutable — thaw first or use `as_new=true` / `as_new=auto`")
+            rev_pcm = reverse_audio_buffer(pcm, sr, fade_ms=fade_ms)
+            new_sha, _ = c.blob_store.put_audio(rev_pcm, sr)
+            base_name = str(take.name or take.label or take.id).strip()
+            if make_new:
+                rname = str(kw.get("name") or self._next_take_slice_name(g, base_name, "Rev")).strip()
+                pl = self._build_take_payload(take.payload, new_sha, sr, dur_s, section_name=rname)
+                meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "reversed_from": take.id}
+                res = c.create_node({"kind": "realization", "name": rname, "label": rname, "payload": pl, "metadata": meta})
+                self._call_hook("on_node_selected", str(res["node"]["id"]))
+                return (
+                    f"Reversed copy `{rname}` ({dur_s:.2f}s)",
+                    res,
+                    True,
+                    format_command("take.reverse", tid, fade_ms=fade_ms, as_new=True, name=rname),
+                )
+            pl = self._build_take_payload(take.payload, new_sha, sr, dur_s)
+            res = c.update_node(tid, {"payload": pl})
+            return (
+                f"Reversed `{base_name}` ({dur_s:.2f}s)",
+                res,
+                True,
+                format_command("take.reverse", tid, fade_ms=fade_ms),
             )
 
         return None

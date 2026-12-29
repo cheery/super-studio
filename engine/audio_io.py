@@ -340,6 +340,23 @@ def normalize_audio_buffer(audio: np.ndarray, *, target_peak_db: float = -1.0) -
     return (buf * np.float32(target_lin / peak)).astype(np.float32)
 
 
+def reverse_audio_buffer(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    fade_ms: float = 5.0,
+) -> np.ndarray:
+    """Reverse stereo float32 audio chronologically with `C¹` edge micro-fades (`WRK-103`)."""
+    buf = ensure_stereo_f32(audio)
+    if buf.shape[0] == 0:
+        raise ValueError("Cannot reverse an empty audio buffer")
+    rev = np.ascontiguousarray(buf[::-1], dtype=np.float32)
+    fm = max(0.0, float(fade_ms))
+    if fm > 0.0:
+        return apply_raised_cosine_fades(rev, max(1, int(sample_rate)), fade_in_ms=fm, fade_out_ms=fm)
+    return rev
+
+
 def denoise_audio_buffer(
     audio: np.ndarray,
     sample_rate: int,

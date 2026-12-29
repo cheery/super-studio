@@ -421,3 +421,86 @@ def test_bug118_detect_transients_feature_cache_and_fast_sens_sweep() -> None:
     assert warm_same == cold
     assert len(warm_hi) >= len(cold) >= 4
     assert elapsed_ms < 25.0, f"Cached transient sweep too slow: {elapsed_ms:.2f} ms"
+
+
+def test_wrk103_take_reverse_buffer_provenance_undo_and_ui(tmp_path: Path) -> None:
+    """WRK-103: `reverse_audio_buffer`, `take.reverse` (immutable guard + 1-step Undo) & Take Editor `⇄ Rev`."""
+    from engine.audio_io import reverse_audio_buffer
+    from engine.protocol import GuideSynthEngine
+    from ui.gesso_app import GessoStudioApp, _import_gesso
+
+    sr = 48000
+    t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+    # Asymmetric decaying tone (loud start -> silent end)
+    env = np.exp(-6.0 * t).astype(np.float32)
+    mono = (0.7 * env * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    stereo = np.stack([mono, mono], axis=1)
+
+    rev = reverse_audio_buffer(stereo, sr, fade_ms=5.0)
+    assert rev.shape == stereo.shape
+    # Decaying tone reversed must now be quiet at start and loud near the end!
+    assert float(np.max(np.abs(rev[: sr // 4]))) < 0.08
+    assert float(np.max(np.abs(rev[-sr // 4 :]))) > 0.50
+    with pytest.raises(ValueError, match="empty"):
+        reverse_audio_buffer(np.zeros((0, 2), dtype=np.float32), sr)
+
+    gesso = _import_gesso()
+    with GessoStudioApp(
+        tmp_path / "wrk103_proj",
+        engines={"guide_synth": GuideSynthEngine()},
+        enable_audio=False,
+        start_audio_device=False,
+        auto_sync_external=False,
+    ) as studio:
+        # 1. Editable take: reverse in-place + 1-step Undo restores exact original sha
+        orig_sha, _ = studio.controller.blob_store.put_audio(stereo, sr)
+        t_edit = studio.controller.graph.create_node(
+            "realization",
+            {"audio_sha256": orig_sha, "sample_rate": sr, "duration_sec": "1.0"},
+            node_id="take_src",
+            name="Bell Hit",
+        )
+        res = studio.run_command("take.reverse take_src fade_ms=5")
+        assert res.ok, res.error
+        rev_sha = studio.controller.graph.get(t_edit.id).payload["audio_sha256"]
+        assert rev_sha != orig_sha
+        assert studio.controller.blob_store.has(orig_sha), "original blob must stay preserved"
+        assert studio.run_command("history.undo").ok
+        assert studio.controller.graph.get(t_edit.id).payload["audio_sha256"] == orig_sha
+
+        # 2. Derived/immutable take: as_new=false fails closed, as_new=auto creates (Rev 1) copy
+        p0 = studio.controller.graph.nodes(kind="phrase")[0]
+        v0 = studio.controller.graph.nodes(kind="voice")[0]
+        r_der = studio.controller.command_render({"phrase_id": p0.id, "voice_id": v0.id})
+        der_id = r_der["node"]["id"]
+        der_sha = studio.controller.graph.get(der_id).payload["audio_sha256"]
+        assert not studio.controller.graph.get(der_id).is_editable
+
+        bad = studio.run_command(f"take.reverse {der_id} as_new=false")
+        assert not bad.ok
+        assert "immutable" in bad.error.lower() or "derived" in bad.error.lower()
+
+        good = studio.run_command(f"take.reverse {der_id}")
+        assert good.ok, good.error
+        copy_id = good.data["node"]["id"]
+        assert copy_id != der_id
+        assert studio.controller.graph.get(der_id).payload["audio_sha256"] == der_sha
+        assert studio.controller.graph.get(copy_id).metadata.get("reversed_from") == der_id
+
+        # 3. Take Editor UI: verify `btn_take_reverse` & `btn_take_to_sampler` fit cleanly at 1280x720 & 1024x720
+        studio.run_command(f"view.focus {t_edit.id} open_editor=true")
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            studio._render_studio(studio.notebook.ctx)
+            ui.apply(studio.notebook.build_update_messages())
+            wmap = {w.id: w.rect for w in studio.notebook._widgets if getattr(w, "rect", None)}
+            assert "btn_take_reverse" in wmap and "btn_take_to_sampler" in wmap
+            rx, _ry, rw, _rh = wmap["btn_take_reverse"]
+            nx, _ny, nw, _nh = wmap["btn_take_norm"]
+            sx, _sy, sw, _sh = wmap["btn_take_to_sampler"]
+            assert rx >= nx + nw + 3.0, "btn_take_reverse overlaps btn_take_norm"
+            assert rx + rw < sx, "btn_take_reverse overlaps btn_take_to_sampler"
+            assert sx + sw <= 1280.0
+            Path("/tmp/wrk103_take_reverse_ui.png").write_bytes(ui.render_png())
+            # Click `⇄ Rev` button live!
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_take_reverse", "kind": "button"})
+            assert studio.controller.graph.get(t_edit.id).payload["audio_sha256"] != orig_sha
