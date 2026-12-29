@@ -57,19 +57,31 @@ Oikea soittaja ei soita tahteja 1–8 tasaisella voimakkuudella ja hyppää tahd
 
 ## 3. Siirtymätyökalut ja *ear candy* Super Studiossa
 
-### A. Oma `Siirtymät` (*Bridges*) -raita Track-näkymässä
-Yksi siisteimmistä työtavoista fraasipohjaisessa DAW:ssa on jättää varsinaiset A/B/C-fraasit puhtaiksi ja luoda niille rinnakkainen **`Siirtymät`-raita**:
-1. Luo 2-tahtisia siltafraaseja (tahti 1 = edellisen osan viimeinen tahti, tahti 2 = seuraavan osan ensimmäinen tahti), jolloin klippi on siististi tahtilukittu mutta **nuotit ylittävät tahtiviivan keskeltä klippiä**.
-2. Aseta siltafraasin `Mask`-asetukseksi **`♫ Context`**, jolloin näet Piano Rollissa sauman molempien puolien sointuvärit automaattisesti.
-3. Panoroi `Siirtymät`-raita kevyesti sivuun (esim. `+0.15`) ja laske tasoa `-2 dB`, jotta siirtymät elävät luonnollisena väliäänenä pääinstrumentin ympärillä.
-4. **Bonus:** Yhdellä `Mute`-klikillä voit A/B-kuunnella koko biisin *"ilman siltoja vs. siltojen kanssa"*!
+### A. Ykköstyökalu: Fraasin Etuhäntä (`◀L`) ja Takahäntä (`T▶`)
+Super Studiossa legopalikoiden rikkominen on rakennettu suoraan Piano Rolliin ja Track-moottoriin (**Etuhäntä / Front Tail** ja **Takahäntä / Back Tail**):
 
-### B. Äänisuunnittelusiirtymät ja *ear candy*
+- **Etuhäntä (`◀L 0b` → `1b` / `2b` / `4b` — turkoosi alue `[-lead, 0)`):**
+  - Fraasin **ydin (B1)** lukittuu Trackilla edelleen puhtaasti tahtiviivalle (esim. Tahti 17), mutta voit piirtää kohotahdin, rumpufillin tai sisäänhengityksen **suoraan negatiivisille iskuille (`-2`, `-1`, `-0.5`)**!
+  - Track-näkymässä klipin vasemmalle puolelle ilmestyy **turkoosi etuhäntäsiipi**, joka soi automaattisesti edellisen klipin päällä (identtisesti sekä live-toistossa että offline-bouncessa).
+- **Takahäntä (`T 0b▶` → `1b` / `2b` / `4b` — meripihkainen alue `[core, core+tail)`):**
+  - Voit piirtää yhteisen maalin (elision), pitkän siltasävelen tai päättävän crash-iskun **suoraan fraasin lopun yli (`+1`, `+2`)** ilman, että 4- tai 8-tahtinen ruudukkopituus menee sekaisin!
+  - Track-näkymässä klipin oikealle puolelle ilmestyy **meripihkainen takahäntäsiipi**, joka liukuu pehmeästi seuraavan klipin päälle.
+- **Komentoriviltä:** `phrase.set_tails <phrase_id> lead=2 tail=2` (0–16 iskua, täysi Undo/Redo).
+
+### B. Milloin `◀L` / `T▶` — ja milloin oma `Siirtymät`-raita?
+
+| Tilanne | Paras työkalu | Miksi? |
+|---|---|---|
+| **Kohotahti, rumpufilli tai purkaus kuuluu itse fraasille** (sama soitin, soi aina kun fraasi alkaa/päättyy) | **Etuhäntä (`◀L`) & Takahäntä (`T▶`)** | Yksi fraasi, yksi raita, puhdas tahtilukitus — sauma sulaa sisäänrakennetusti! |
+| **Sama fraasi toistuu monta kertaa** (esim. `Kontrapunkti A` × 4), mutta haluat siirtymän vain *yhdelle* rajalle | **Oma `Siirtymät`-raita** | Pääfraasi pysyy muuttumattomana; 2-tahtinen siltaklippi (`Mask: ♫ Context`, esim. `-2 dB`, kevyt panorointi `+0.16`) lisätään vain haluttuun kohtaan ja sen voi A/B-kuunnella yhdellä `Mute`-klikillä. |
+| **Siirtymä on eri soitin tai efekti** (whoosh, triangelikilahdus, kaikuheitto) | **Oma raita / `Siirtymät`-raita** | Oma soundi, oma stereopaikka ja oma FX-ketju. |
+
+### C. Äänisuunnittelusiirtymät ja *ear candy*
 Kaikki siirtymät eivät ole pelkkiä nuotteja — tuotannolliset yksityiskohdat sitovat osat yhteen ilman että sovitus tukkeutuu:
 
 - **Harmonisesti lukittu `gestate_whoosh_v1`:** Älä heitä satunnaista valkokohinasuhinaa saumaan. Viritä whooshin perussävel/resonanssi suoraan sauman dominanttiin tai tulevaan toonikaan (esim. `G7b9` → `Cm`) ja vie se `HPF → Flanger/Chorus → Shimmer Reverb` -ketjun läpi.
 - **Dub-kaikuheitto (*Send throw*):** Automatisoi raidan `send.<id>` auki vain fraasin **viimeiselle sävelelle** ennen taukoa, ja sulje se heti. Kaiku ja viive jäävät leijumaan tyhjän hengitystauon yli.
-- **Fraasihännät (`←L` / `T→`) ja klippien `Fade In / Out`:** Hyödynnä luonnollista sointihäntää (`tail_sec`) ja pehmeitä `Fade In / Fade Out` -reunoja ääniklippeihin, jotta yksikään ääni ei katkea veitsellä tahtiviivalla.
+- **Ääniklippien `Fade In / Fade Out`:** Lisää pehmeät reunahäivytykset leikattuihin/tuotuihin ääniklippeihin, jotta yksikään ääni ei katkea veitsellä tahtiviivalla.
 - ***Ear candy* -sääntö (1–2 kertaa koko biisissä):** Lisää pieni yllättävä yksityiskohta — yhden tahdin triangelikilahdus, hiljainen guiro-pyyhkäisy, yksittäinen yläoktaavihuokaus tai lyhyt rytmikatko — vain **kerran tai kahdesti** koko kappaleessa. Jos se toistuu joka 4. tahti, se muuttuu osaksi looppia ja menettää taikansa.
 
 ---
