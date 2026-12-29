@@ -2,6 +2,7 @@
 from .audio import GessoAudioMixin
 from .cartridge_browser import GessoCartridgeBrowserMixin
 from .chrome import GessoChromeMixin
+from .counterpoint import GessoCounterpointMixin
 from .editors_extra import GessoExtraEditorsMixin
 from .handlers_editors import GessoEditorHandlersMixin
 from .handlers_input import GessoInputHandlersMixin
@@ -24,6 +25,7 @@ __all__ = [
     "GessoAudioMixin",
     "GessoCartridgeBrowserMixin",
     "GessoChromeMixin",
+    "GessoCounterpointMixin",
     "GessoEditorHandlersMixin",
     "GessoExtraEditorsMixin",
     "GessoInputHandlersMixin",

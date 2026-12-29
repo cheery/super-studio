@@ -1257,6 +1257,10 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
                 fill=C(56, 189, 248, 48), border_width=1.2, border_color=C.from_hex(0x38BDF8),
             )
         self._render_phrase_cut_guide(sc, C, phrase, grid_x, grid_y0, grid_w, grid_h)
+        self._draw_pr_counterpoint_overlay(
+            sc, C, phrase, notes=notes, grid_x=grid_x, grid_y0=grid_y0,
+            grid_w=grid_w, grid_h=grid_h, row_h=row_h, bpb=bpb,
+        )
         sc.pop_clip()
         sc.pop_clip()
         self._draw_pr_tone_role_legend(
@@ -1645,8 +1649,9 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             prefix = "◆ Anchored:" if self._anchor_hit else "Take:"
             smart_x = px + pw - 106.0 - midi_btn_w - smart_btn_w - 12.0
             midi_x = px + pw - 106.0 - midi_btn_w - 6.0
+            cp_left_x = self._render_pr_cp_take_bar_button(nb, C, right_x=smart_x, bar_y=bar_y, min_x=px + 130.0)
             ctx_left_x = self._render_phrase_track_ctx_take_bar_controls(
-                ctx, phrase, right_x=smart_x, bar_y=bar_y, min_x=px + 130.0
+                ctx, phrase, right_x=cp_left_x, bar_y=bar_y, min_x=px + 130.0
             )
             take_bar_txt = self._trunc(
                 f"{prefix} {_display_name(rn)} ({eng_id}, {dur_s:.1f}s){state_txt} · {self.render_status}",
@@ -1667,8 +1672,9 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
         else:
             midi_x = px + pw - midi_btn_w - 10.0
             smart_x = midi_x - smart_btn_w - 6.0
+            cp_left_x = self._render_pr_cp_take_bar_button(nb, C, right_x=smart_x, bar_y=bar_y, min_x=px + 130.0)
             ctx_left_x = self._render_phrase_track_ctx_take_bar_controls(
-                ctx, phrase, right_x=smart_x, bar_y=bar_y, min_x=px + 130.0
+                ctx, phrase, right_x=cp_left_x, bar_y=bar_y, min_x=px + 130.0
             )
             sc.text(
                 px + 12, bar_y + 9,

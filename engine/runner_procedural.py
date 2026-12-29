@@ -1,6 +1,13 @@
 """Procedural phrase algebra & decimal transform derivations for `StudioRunner`."""
 from __future__ import annotations
 
+from core.counterpoint import (
+    STYLE_DISPLAY_LABELS,
+    VALID_CP_LENSES,
+    VALID_CP_REGISTERS,
+    VALID_CP_STYLES,
+    generate_counterpoint_phrase,
+)
 from core.step_seq import transpose_lane_lengths
 from core.voice_separation import (
     VoiceSeparationConfig,
@@ -641,6 +648,83 @@ class RunnerProceduralMixin:
             created.append(graph.get(derived.id))
         return created
 
+    def derive_phrase_counterpoint(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        style: str = "contrary",
+        register: str = "auto",
+        lens: str = "strict",
+        key_override: str | None = None,
+        seed: int = 0,
+        name: str = "",
+    ) -> Node:
+        """Derive a live provenance-linked counterpoint companion `phrase` (`phrase.counterpoint`, `SPEC-092`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        st = str(style or "contrary").strip().lower()
+        if st not in VALID_CP_STYLES:
+            raise ValueError(f"Invalid counterpoint style `{style}`")
+        reg = str(register or "auto").strip().lower()
+        if reg not in VALID_CP_REGISTERS:
+            raise ValueError(f"Invalid register `{register}`")
+        ln = str(lens or "strict").strip().lower()
+        if ln not in VALID_CP_LENSES:
+            raise ValueError(f"Invalid counterpoint lens `{lens}`")
+
+        key_override_s = str(key_override or "").strip()
+        if key_override_s:
+            key_str = key_override_s
+            inputs: dict[str, str] = {"phrase": src.id}
+        else:
+            key_str, key_id = self._resolve_key_only(graph)
+            inputs = {"phrase": src.id, "key": key_id} if key_id else {"phrase": src.id}
+
+        existing_names = {
+            str(n.name or n.payload.get("name") or "").strip()
+            for n in graph.nodes(kind="phrase")
+        }
+        base_lbl = str(src.name or src.payload.get("name") or src.id).strip() or src.id
+        style_lbl = STYLE_DISPLAY_LABELS.get(st, st.title())
+        want_name = str(name or "").strip() or f"{base_lbl} ({style_lbl})"
+        final_name = want_name
+        if final_name in existing_names:
+            idx_n = 2
+            while f"{want_name} {idx_n}" in existing_names:
+                idx_n += 1
+            final_name = f"{want_name} {idx_n}"
+
+        payload = generate_counterpoint_phrase(
+            self._named_payload(src, graph),
+            style=st,
+            register=reg,
+            lens=ln,
+            key=key_str,
+            seed=int(seed),
+            name=final_name,
+        )
+        params: dict[str, Any] = {
+            "style": st,
+            "register": reg,
+            "lens": ln,
+            "seed": int(seed),
+        }
+        if key_override_s:
+            params["key_override"] = key_override_s
+        derived = graph.derive(
+            "phrase.counterpoint",
+            inputs=inputs,
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params=params,
+            name=final_name,
+            label=final_name,
+        )
+        return graph.get(derived.id)
+
     def derive_phrase_humanize(
         self,
         graph: ProvenanceGraph,
@@ -1121,6 +1205,23 @@ class RunnerProceduralMixin:
                 base_name=str(src.name or src.payload.get("name") or src.id),
                 voice_role=str(params.get("voice_role", "")),
                 config=cfg,
+                name=custom_name,
+            )
+        elif command == "phrase.counterpoint":
+            src = graph.get(inputs["phrase"][0])
+            key_ov = str(params.get("key_override") or "").strip()
+            if key_ov:
+                key_str = key_ov
+            else:
+                key_id = inputs["key"][0] if "key" in inputs else None
+                key_str, _ = self._resolve_key_only(graph, key_node_id=key_id)
+            payload = generate_counterpoint_phrase(
+                self._named_payload(src, graph),
+                style=str(params.get("style", "contrary")),
+                register=str(params.get("register", "auto")),
+                lens=str(params.get("lens", "strict")),
+                key=key_str,
+                seed=int(params.get("seed", 0)),
                 name=custom_name,
             )
         elif command == "phrase.humanize":

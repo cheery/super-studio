@@ -13,10 +13,11 @@ from core.phrase_paint import (
     format_paint_spans,
     sample_paint_stroke_cells,
 )
+from .counterpoint import GessoCounterpointMixin
 from .shared import *  # noqa: F401,F403
 
 
-class GessoVariationsMixin:
+class GessoVariationsMixin(GessoCounterpointMixin):
     def _hook_variation_ready(self, data: Mapping[str, Any]) -> None:
         """Open a freshly forked or continued phrase in Phrase Editor with voice/take pre-wired."""
         g = self.controller.graph
@@ -72,6 +73,7 @@ class GessoVariationsMixin:
 
     def _wire_variation_handlers(self, nb: Any) -> None:
         self._wire_step_elektron_handlers(nb)
+        self._wire_counterpoint_handlers(nb)
 
         @nb.on_click("btn_tr_fork_var")
         def _on_tr_fork_var(ctx: Any) -> None:

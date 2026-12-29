@@ -367,6 +367,7 @@ class GessoStudioApp(
                 "on_variation_ready": self._hook_variation_ready,
                 "on_track_section": self._hook_track_section,
                 "on_phrase_split": self._hook_phrase_split,
+                "on_counterpoint_ready": self._hook_counterpoint_ready,
                 "on_audio_transcribed": lambda d: self._focus_node(str(d.get("phrase_id") or ""), open_editor=True),
                 "on_mixer_live_update": self._hook_mixer_live_update,
                 "mixer_monitor": self._hook_mixer_monitor,
@@ -393,6 +394,7 @@ class GessoStudioApp(
                 "view_score_mode": self._set_score_view_mode,
                 "view_track_mode": self._set_track_view_mode,
                 "view_track_harmony": self._set_track_harmony,
+                "view_counterpoint": self._set_counterpoint_view,
                 "view_phrase_context": self._set_phrase_context,
                 "view_pin_track": self._set_pinned_track,
                 "track_resync": self._resync_pinned_track,
@@ -1589,6 +1591,7 @@ class GessoStudioApp(
                 0x22C55E,
             ))
             items.append(("≡ Split Voices", format_command("phrase.split_voices", nid), 0x6366F1))
+            items.append(("⇄ Counterpoint (Contrary)", format_command("phrase.counterpoint", nid), 0x0D9488))
             items.append(("Repeat ×2", format_command("phrase.repeat", nid, times=2), 0x6366F1))
             items.append(("Detect Key → #key", format_command("key.detect", nid, bind=True), 0x818CF8))
             items.extend(self._build_phrase_track_context_items(node))
@@ -1933,6 +1936,8 @@ class GessoStudioApp(
             self._render_song_info_modal(ctx, vw, vh)
         elif self.show_help:
             self._render_help_card(ctx, vw, vh)
+        elif self.show_cp_modal:
+            self._render_cp_modal(ctx, vw, vh)
         else:
             ctx.patch_overlay("modal_popover", [], z_layer=10)
 

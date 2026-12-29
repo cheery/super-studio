@@ -19,6 +19,14 @@ from core import (
     split_track_clip_payload,
     thin_phrase_notes,
 )
+from core.counterpoint import (
+    STYLE_DISPLAY_LABELS,
+    VALID_CP_LENSES,
+    VALID_CP_REGISTERS,
+    VALID_CP_STYLES,
+    analyze_two_voice_counterpoint,
+    generate_counterpoint_phrase,
+)
 from core.phrase_paint import (
     apply_paint_spans_to_notes,
     format_paint_spans,
@@ -1139,6 +1147,188 @@ class CmdVariationsMixin:
             )
             parts = ", ".join(f'"{lbl}" ({cnt}n)' for lbl, cnt in zip(created_labels, note_counts))
             return f"≡ Split {len(created_ids)} voices → {parts}", data, True, canon
+
+        if v == "phrase.counterpoint":
+            if not args:
+                raise ValueError(
+                    "Usage: phrase.counterpoint <phrase_id> [style=contrary|lament|halo|suspension] "
+                    "[register=auto|above|below] [lens=strict|dark] [key=<str>] [seed=0] [derived=true|false]"
+                )
+            pid = self._resolve_node_ref(args[0])
+            if pid not in g:
+                raise ValueError(f"Unknown phrase `{pid}`")
+            pnode = g.get(pid)
+            if pnode.kind != "phrase":
+                raise ValueError(f"`{pid}` is a `{pnode.kind}`, expected `phrase`")
+            raw_notes = list(pnode.payload.get("notes") or [])
+            if not raw_notes:
+                raise ValueError(f"Phrase `{pid}` has no notes for counterpoint")
+
+            style = str(kw.get("style", args[1] if len(args) > 1 else "contrary") or "contrary").strip().lower()
+            if style not in VALID_CP_STYLES:
+                raise ValueError(f"Invalid style `{style}` (expected {'|'.join(VALID_CP_STYLES)})")
+            register = str(kw.get("register", "auto") or "auto").strip().lower()
+            if register not in VALID_CP_REGISTERS:
+                raise ValueError(f"Invalid register `{register}` (expected {'|'.join(VALID_CP_REGISTERS)})")
+            lens = str(kw.get("lens", "strict") or "strict").strip().lower()
+            if lens not in VALID_CP_LENSES:
+                raise ValueError(f"Invalid lens `{lens}` (expected {'|'.join(VALID_CP_LENSES)})")
+            try:
+                seed = int(kw.get("seed", 0))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid seed `{kw.get('seed')}`") from exc
+            derived_raw = str(kw.get("derived", "true") or "true").strip().lower()
+            if derived_raw not in ("true", "false"):
+                raise ValueError(f"Invalid derived `{derived_raw}` (expected true|false)")
+            derived_mode = derived_raw == "true"
+            key_ov = str(kw.get("key") or "").strip() or None
+            custom_name = str(kw.get("name") or "").strip()
+
+            undo_before = len(g._undo_stack)
+            if derived_mode:
+                cp_node = c.runner.derive_phrase_counterpoint(
+                    g,
+                    pid,
+                    style=style,
+                    register=register,
+                    lens=lens,
+                    key_override=key_ov,
+                    seed=seed,
+                    name=custom_name,
+                )
+            else:
+                kn = g.get_tag_node("project.key")
+                eff_key = key_ov or (str(kn.payload.get("value", "C major")) if (kn is not None and kn.kind == "text") else "C major")
+                existing_names = {
+                    str(n.name or n.payload.get("name") or "").strip()
+                    for n in g.nodes(kind="phrase")
+                }
+                base_lbl = str(pnode.name or pnode.payload.get("name") or pid).strip() or pid
+                style_lbl = STYLE_DISPLAY_LABELS.get(style, style.title())
+                want_name = custom_name or f"{base_lbl} ({style_lbl})"
+                final_name = want_name
+                if final_name in existing_names:
+                    idx_n = 2
+                    while f"{want_name} {idx_n}" in existing_names:
+                        idx_n += 1
+                    final_name = f"{want_name} {idx_n}"
+                cp_payload = generate_counterpoint_phrase(
+                    pnode.payload,
+                    style=style,
+                    register=register,
+                    lens=lens,
+                    key=eff_key,
+                    seed=seed,
+                    name=final_name,
+                )
+                cp_node = g.create_node("phrase", cp_payload, name=final_name)
+            _collapse_undo(g, undo_before)
+            c._save()
+
+            bpb = max(0.25, float(beats_per_bar(str(pnode.payload.get("time_sig") or "4/4"))))
+            rep = analyze_two_voice_counterpoint(
+                cp_node.payload.get("notes") or (),
+                raw_notes,
+                lens=lens,
+                beats_per_bar=bpb,
+            )
+            data = {
+                "action": "phrase_counterpoint",
+                "source_phrase_id": pid,
+                "phrase_id": cp_node.id,
+                "name": str(cp_node.name or cp_node.payload.get("name") or cp_node.id),
+                "style": style,
+                "register": register,
+                "lens": lens,
+                "derived": derived_mode,
+                "note_count": len(cp_node.payload.get("notes") or ()),
+                "report": rep.to_dict(),
+                "report_summary": rep.summary,
+                "node": cp_node.to_dict(),
+            }
+            self._call_hook("on_counterpoint_ready", data)
+            canon = format_command(
+                "phrase.counterpoint",
+                pid,
+                style=style if style != "contrary" else None,
+                register=register if register != "auto" else None,
+                lens=lens if lens != "strict" else None,
+                key=key_ov,
+                seed=seed if seed != 0 else None,
+                derived="false" if not derived_mode else None,
+                name=custom_name or None,
+            )
+            return (
+                f'⇄ Generated "{data["name"]}" ({data["note_count"]}n · {rep.summary})',
+                data,
+                True,
+                canon,
+            )
+
+        if v == "counterpoint.analyze":
+            if len(args) < 2:
+                raise ValueError("Usage: counterpoint.analyze <phrase_a> <phrase_b> [lens=strict|dark]")
+            pid_a = self._resolve_node_ref(args[0])
+            pid_b = self._resolve_node_ref(args[1])
+            na = g.get(pid_a)
+            nb = g.get(pid_b)
+            if na.kind != "phrase" or nb.kind != "phrase":
+                raise TypeError(f"Expected two `phrase` nodes, got `{na.kind}` and `{nb.kind}`")
+            lens = str(kw.get("lens", "strict") or "strict").strip().lower()
+            if lens not in VALID_CP_LENSES:
+                raise ValueError(f"Invalid lens `{lens}` (expected strict|dark)")
+            bpb = max(0.25, float(beats_per_bar(str(na.payload.get("time_sig") or "4/4"))))
+            rep = analyze_two_voice_counterpoint(
+                na.payload.get("notes") or (),
+                nb.payload.get("notes") or (),
+                lens=lens,
+                beats_per_bar=bpb,
+            )
+            data = {
+                "phrase_a": pid_a,
+                "phrase_b": pid_b,
+                **rep.to_dict(),
+            }
+            canon = format_command("counterpoint.analyze", pid_a, pid_b, lens=lens if lens != "strict" else None)
+            return rep.summary, data, False, canon
+
+        if v == "view.counterpoint":
+            raw_act = str(args[0] if args else kw.get("mode", "toggle") or "toggle").strip().lower()
+            lens_arg = str(kw.get("lens") or "").strip().lower() or None
+            if raw_act in ("strict", "dark"):
+                lens_arg = raw_act
+                raw_act = "on"
+            if raw_act not in ("on", "off", "toggle", "keep"):
+                raise ValueError(f"Invalid view.counterpoint action `{raw_act}` (expected on|off|toggle|strict|dark)")
+            if lens_arg is not None and lens_arg not in VALID_CP_LENSES:
+                raise ValueError(f"Invalid lens `{lens_arg}` (expected strict|dark)")
+            ref_raw = kw.get("ref")
+            ref_id: str | None = None
+            if ref_raw is not None:
+                rs = str(ref_raw).strip()
+                if rs.lower() in ("", "auto", "ghost", "none"):
+                    ref_id = "auto"
+                else:
+                    rid = self._resolve_node_ref(rs)
+                    rn = g.get(rid)
+                    if rn.kind != "phrase":
+                        raise TypeError(f"Counterpoint ref must be a `phrase` node, got `{rn.kind}` ({rid})")
+                    ref_id = rid
+            res = self._call_hook("view_counterpoint", raw_act, lens=lens_arg, ref=ref_id) or {}
+            enabled = bool(res.get("enabled", raw_act == "on"))
+            cur_lens = str(res.get("lens") or lens_arg or "strict")
+            canon = format_command(
+                "view.counterpoint",
+                "on" if enabled else "off",
+                lens=cur_lens if enabled else None,
+                ref=ref_id if (ref_id and ref_id != "auto") else None,
+            )
+            msg = (
+                f"⇄ Counterpoint Overlay ON ({'Baroque' if cur_lens == 'strict' else 'Dark'})"
+                if enabled
+                else "⇄ Counterpoint Overlay OFF"
+            )
+            return msg, res, False, canon
 
         if v == "phrase.paint":
             if not args:

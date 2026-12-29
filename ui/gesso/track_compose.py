@@ -34,6 +34,7 @@ class GessoTrackComposeMixin(GessoTrackChordsMixin, GessoTrackRecipesMixin):
     def _init_track_compose_state(self) -> None:
         self._init_track_chords_state()
         self._init_track_recipes_state()
+        self._init_counterpoint_state()
         self.track_view_mode: str = "timeline"  # "timeline" | "roll" | "sheet"
         self._tr_roll_staff_idx: int = 0
         self._tr_roll_top_pitch: int = DEFAULT_VIEW_TOP_PITCH
@@ -460,7 +461,10 @@ class GessoTrackComposeMixin(GessoTrackChordsMixin, GessoTrackRecipesMixin):
         rail_top = grid_y
         rail_h = max(40.0, th - (rail_top - ty) - 4.0)
         sc.rounded_rect(tx + 2.0, rail_top, rail_w - 4.0, rail_h, corner_radius=6.0, fill=C.from_hex(0x0B1325), border_width=1.0, border_color=C.from_hex(0x1E293B))
-        nb.button("btn_tr_add_draft", "+ Draft Lane", accent=C.from_hex(0x0D9488), rect=(tx + 8.0, rail_top + 6.0, rail_w - 16.0, 24.0))
+        nb.button("btn_tr_add_draft", "+ Draft", accent=C.from_hex(0x0D9488), rect=(tx + 8.0, rail_top + 6.0, 96.0, 24.0))
+        cp_tr_acc = (0x7C3AED if self.cp_lens == "dark" else 0x0D9488) if self.cp_overlay_enabled else 0x334155
+        cp_tr_lbl = ("⇄ Drk" if self.cp_lens == "dark" else "⇄ Bar") if self.cp_overlay_enabled else "⇄ CP"
+        nb.button("btn_tr_roll_cp", cp_tr_lbl, accent=C.from_hex(cp_tr_acc), rect=(tx + 108.0, rail_top + 6.0, rail_w - 116.0, 24.0))
 
         if not staves:
             sc.text(
@@ -619,6 +623,11 @@ class GessoTrackComposeMixin(GessoTrackChordsMixin, GessoTrackRecipesMixin):
                     badge = "◆" if t_role == "modal_color" else ("▲" if t_role == "tension" else ("○" if t_role == "outside" else ""))
                     lbl_n = f"{midi_name(pitch)}{badge}" if (badge and nw >= 30.0) else midi_name(pitch)
                     sc.text(nx + 4.0, ny + 1.5, lbl_n, font_size=8.0, mono=True, bold=True, color=C.from_hex(0x0B1020))
+        self._draw_track_roll_counterpoint_overlay(
+            sc, C, staves=staves, active_idx=self._tr_roll_staff_idx,
+            grid_x=grid_x, grid_y=grid_y, grid_w=grid_w, grid_h=grid_h,
+            row_h=row_h, bpb=bpb, visible_rows=SCORE_ROLL_VISIBLE_ROWS,
+        )
         sc.pop_clip()
 
         sc.hit_region("track_roll_grid", grid_x, grid_y, grid_w, grid_h, capture_drag=False, capture_wheel=True, cursor="pointer")
