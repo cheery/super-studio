@@ -79,6 +79,16 @@ typedef struct {
     volatile uint32_t ana_write;
     float *ana_buf;
     volatile int64_t ana_last_host_frame;
+
+    /* Lock-free live Master Bus dynamics (`BUG-124`: comp + limiter parity with offline bounce). */
+    volatile int32_t m_comp_enabled;
+    volatile int32_t m_lim_enabled;
+    volatile double m_comp_thresh_db;
+    volatile double m_comp_ratio;
+    volatile double m_comp_atk_coeff;
+    volatile double m_comp_rel_coeff;
+    volatile double m_comp_makeup_lin;
+    volatile double m_lim_ceil;
 } studio_control_block;
 
 extern int64_t gestate_host_frames(void *h);
@@ -162,6 +172,10 @@ typedef struct {
     /* Live audition / MIDI preview stereo VU peaks (drives Mixer `preview` channel meter!) */
     volatile float audition_peak_l;
     volatile float audition_peak_r;
+
+    /* Live Master Bus dynamics state (`BUG-124`, anti-denormal flushed) */
+    double m_comp_env;
+    double m_comp_gain_sm;
 } studio_slot_state;
 
 int32_t studio_control_block_size(void) {
@@ -175,6 +189,14 @@ void studio_control_init(studio_control_block *ctrl) {
     ctrl->mix_enabled = 1;
     ctrl->notes_enabled = 1;
     ctrl->rec_last_host_frame = -1;
+    ctrl->m_comp_enabled = 0;
+    ctrl->m_lim_enabled = 0;
+    ctrl->m_comp_thresh_db = -12.0;
+    ctrl->m_comp_ratio = 2.0;
+    ctrl->m_comp_atk_coeff = 0.999;
+    ctrl->m_comp_rel_coeff = 0.9998;
+    ctrl->m_comp_makeup_lin = 1.0;
+    ctrl->m_lim_ceil = 0.8912509381337456; /* -1.0 dBFS */
     for (int i = 0; i < STUDIO_MAX_CHANNELS; i++) {
         ctrl->ch_gain[i] = 1.0;
         ctrl->ch_pan[i] = 0.0;
@@ -283,6 +305,8 @@ studio_slot_state *studio_slot_new(int32_t sample_rate) {
     /* ~5 ms one-pole smoother for click-free live fader/pan/monitor toggles */
     st->smooth_coeff = 1.0 - exp(-1.0 / (0.005 * (double)sr));
     st->master_smooth = 1.0;
+    st->m_comp_env = 0.0;
+    st->m_comp_gain_sm = 1.0;
     double dsr = (double)sr;
     double fc_lpf = dsr * 0.45 < 11000.0 ? dsr * 0.45 : 11000.0;
     biquad_set_hpf(&st->mon_hpf, dsr, 220.0, 0.7071067811865475);
@@ -516,6 +540,15 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
 
     double k_sm = st->smooth_coeff;
     double inv_n = n > 1 ? 1.0 / (double)n : 1.0;
+    int m_comp_on = (ctrl && ctrl->m_comp_enabled && ctrl->m_comp_ratio > 1.01) ? 1 : 0;
+    double mc_thresh = ctrl ? ctrl->m_comp_thresh_db : -12.0;
+    double mc_slope = m_comp_on ? (1.0 - 1.0 / ctrl->m_comp_ratio) : 0.0;
+    double mc_atk = ctrl ? ctrl->m_comp_atk_coeff : 0.999;
+    double mc_rel = ctrl ? ctrl->m_comp_rel_coeff : 0.9998;
+    double mc_mk = (ctrl && ctrl->m_comp_makeup_lin > 0.01 && ctrl->m_comp_makeup_lin < 8.0) ? ctrl->m_comp_makeup_lin : 1.0;
+    int m_lim_on = (ctrl && ctrl->m_lim_enabled && ctrl->m_lim_ceil > 0.01) ? 1 : 0;
+    double ml_ceil = m_lim_on ? ctrl->m_lim_ceil : 1.0;
+    double ml_inv_ceil = m_lim_on ? (1.0 / ml_ceil) : 1.0;
 
     /* Attack = 8 ms, release = 80 ms for click-free audition synth */
     float att_step = 1.0f / (float)(0.008 * (double)st->sample_rate + 1.0);
@@ -668,6 +701,38 @@ static void render_core(studio_slot_state *st, float *out, int64_t n,
         float a_pr = (float)fabs(aud_r);
         if (a_pl > st->audition_peak_l) st->audition_peak_l = a_pl;
         if (a_pr > st->audition_peak_r) st->audition_peak_r = a_pr;
+
+        /* 4c. Live Master Bus dynamics (`BUG-124`: comp -> limiter before Master Fader, matching offline bounce!) */
+        if (m_comp_on) {
+            double det_sq = 0.5 * (sum_l * sum_l + sum_r * sum_r);
+            double det = sqrt(det_sq > 1e-14 ? det_sq : 0.0);
+            double env = st->m_comp_env;
+            env = (det > env) ? (mc_atk * env + (1.0 - mc_atk) * det)
+                              : (mc_rel * env + (1.0 - mc_rel) * det);
+            if (env < 1e-24) env = 0.0;
+            st->m_comp_env = env;
+            double target_g = mc_mk;
+            if (env > 1e-7) {
+                double env_db = 20.0 * log10(env);
+                if (env_db > mc_thresh) {
+                    double gr_db = (env_db - mc_thresh) * mc_slope;
+                    target_g = pow(10.0, -gr_db / 20.0) * mc_mk;
+                }
+            }
+            st->m_comp_gain_sm += k_sm * (target_g - st->m_comp_gain_sm);
+            sum_l *= st->m_comp_gain_sm;
+            sum_r *= st->m_comp_gain_sm;
+        } else {
+            st->m_comp_gain_sm += k_sm * (1.0 - st->m_comp_gain_sm);
+            if (fabs(st->m_comp_gain_sm - 1.0) > 1e-6) {
+                sum_l *= st->m_comp_gain_sm;
+                sum_r *= st->m_comp_gain_sm;
+            }
+        }
+        if (m_lim_on) {
+            sum_l = ml_ceil * tanh(sum_l * ml_inv_ceil);
+            sum_r = ml_ceil * tanh(sum_r * ml_inv_ceil);
+        }
 
         /* 5. Smooth master gain + optional host crossfade ramp */
         st->master_smooth += k_sm * (target_master - st->master_smooth);

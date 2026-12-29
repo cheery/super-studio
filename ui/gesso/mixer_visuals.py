@@ -18,12 +18,19 @@ _EQ_DB_MIN = -18.0
 _EQ_DB_MAX = 12.0
 _SPEC_DB_MIN = -60.0
 _SPEC_DB_MAX = 0.0
-_LUFS_GAUGE_MIN = -30.0
-_LUFS_GAUGE_MAX = -6.0
+_LUFS_GAUGE_MIN = -36.0
+_LUFS_GAUGE_MAX = 0.0
 
 
 class GessoMixerVisualsMixin:
     """Dedicated Mixer Visual Scope Deck (`∿ Scope`) + 30 Hz live FFT/LUFS overlay (`SPEC-095`)."""
+
+    def _sync_live_master_dynamics(self, board: Node | None = None) -> None:
+        """Push active Master Bus `comp` & `limiter` FX straight to the lock-free C audio engine (`BUG-124`)."""
+        if self.audio is None or not hasattr(self.audio, "set_master_dynamics"):
+            return
+        bd = board if board is not None else self._active_mix_board()
+        self.audio.set_master_dynamics(self._channel_fx_modules(bd) if bd is not None else ())
 
     def _ensure_mixer_visual_state(self) -> None:
         if not hasattr(self, "_mix_scope_visible"):
@@ -175,23 +182,27 @@ class GessoMixerVisualsMixin:
             lx, ly, lufs_w, lh, corner_radius=6.0,
             fill=C.from_hex(0x0B1324), border_width=1.0, border_color=C.from_hex(0x334155),
         )
-        sc.text(lx + 8.0, ly + 6.0, "MASTER LUFS", font_size=8.8, mono=True, bold=True, color=C.from_hex(0xC084FC))
-        sc.text(lx + 96.0, ly + 6.0, f"Tgt {target_lufs:.1f}", font_size=8.5, mono=True, color=C.from_hex(0x94A3B8))
-        nb.button("btn_mix_lufs_reset", "↺", accent=C.from_hex(0x334155), rect=(lx + lufs_w - 28.0, ly + 3.0, 22.0, 18.0))
+        sc.text(lx + 8.0, ly + 5.0, "MASTER LUFS", font_size=8.6, mono=True, bold=True, color=C.from_hex(0xC084FC))
+        sc.text(lx + 92.0, ly + 5.0, f"Tgt {target_lufs:.1f}", font_size=8.2, mono=True, color=C.from_hex(0x94A3B8))
+        nb.button("btn_mix_lufs_reset", "↺", accent=C.from_hex(0x334155), rect=(lx + lufs_w - 26.0, ly + 3.0, 20.0, 17.0))
 
         # Static idle readout (covered live during playback by 30 Hz overlay!)
-        sc.text(lx + 8.0, ly + 26.0, "S  —.— LUFS", font_size=13.5, mono=True, bold=True, color=C.from_hex(0x64748B))
-        sc.text(lx + 8.0, ly + 47.0, "M  —.—  ·  I  —.—  ·  PK —", font_size=8.6, mono=True, color=C.from_hex(0x64748B))
+        sc.text(lx + 8.0, ly + 23.0, "S  —.— LUFS", font_size=13.0, mono=True, bold=True, color=C.from_hex(0x64748B))
+        sc.text(lx + 8.0, ly + 43.0, "M —.— · I —.— · PK —", font_size=8.3, mono=True, color=C.from_hex(0x64748B))
 
-        # Horizontal Target LUFS Gauge Rail (-30 .. -6 LUFS)
-        gx, gy_g, gw = lx + 8.0, ly + lh - 22.0, lufs_w - 16.0
-        sc.rounded_rect(gx, gy_g, gw, 10.0, corner_radius=3.0, fill=C.from_hex(0x060B16), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        # Horizontal Target LUFS Gauge Rail (-36 .. 0 LUFS, redline zone > -6 LUFS, `BUG-124`)
+        gx, gy_g, gw = lx + 8.0, ly + lh - 26.0, lufs_w - 16.0
+        sc.rounded_rect(gx, gy_g, gw, 9.0, corner_radius=3.0, fill=C.from_hex(0x060B16), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        hot_f = (-6.0 - _LUFS_GAUGE_MIN) / (_LUFS_GAUGE_MAX - _LUFS_GAUGE_MIN)
+        hot_x = gx + hot_f * gw
+        sc.rounded_rect(hot_x, gy_g + 1.0, max(2.0, gx + gw - hot_x - 1.0), 7.0, corner_radius=2.0, fill=C(239, 68, 68, 42))
         t_frac = max(0.0, min(1.0, (target_lufs - _LUFS_GAUGE_MIN) / (_LUFS_GAUGE_MAX - _LUFS_GAUGE_MIN)))
         tx_m = gx + t_frac * gw
-        sc.rounded_rect(tx_m - 1.0, gy_g - 2.0, 2.0, 14.0, fill=C.from_hex(0xF8FAFC))
-        for glbl, gval in (("-30", -30.0), ("-18", -18.0), ("-14", -14.0), ("-6", -6.0)):
+        sc.rounded_rect(tx_m - 1.0, gy_g - 2.0, 2.0, 13.0, fill=C.from_hex(0xF8FAFC))
+        for glbl, gval in (("-36", -36.0), ("-24", -24.0), ("-14", -14.0), ("-6", -6.0), ("0", 0.0)):
             tf = (gval - _LUFS_GAUGE_MIN) / (_LUFS_GAUGE_MAX - _LUFS_GAUGE_MIN)
-            sc.text(max(gx, min(gx + gw - 16.0, gx + tf * gw - 8.0)), gy_g + 11.5, glbl, font_size=7.4, mono=True, color=C.from_hex(0x64748B))
+            lbl_w = len(glbl) * 4.5
+            sc.text(max(gx, min(gx + gw - lbl_w, gx + tf * gw - lbl_w * 0.5)), gy_g + 12.0, glbl, font_size=7.2, mono=True, color=C.from_hex(0xEF4444 if gval >= -6.0 else 0x64748B))
 
     def _draw_mixer_scope_overlay(self, ov: Any, m: Mapping[str, Any]) -> None:
         """Draw zero-rebuild 30 Hz 32-band live FFT spectrum + live LUFS telemetry onto `live_transport`."""
@@ -248,26 +259,37 @@ class GessoMixerVisualsMixin:
         def _fmt_pk(v: float) -> str:
             return "—" if (not math.isfinite(v) or v <= -90.0) else f"{v:.1f}"
 
-        # Repaint readout area cleanly over static idle text
-        ov.rounded_rect(lx + 4.0, ly + 23.0, lw - 8.0, 38.0, corner_radius=3.0, fill=C.from_hex(0x0B1324))
+        # Repaint readout area cleanly over static idle text (clipped to card bounds, `BUG-124`)
+        ov.push_clip(lx + 2.0, ly + 2.0, lw - 4.0, lh - 4.0)
+        ov.rounded_rect(lx + 4.0, ly + 21.0, lw - 8.0, 38.0, corner_radius=3.0, fill=C.from_hex(0x0B1324))
         s_col = lufs_zone_color(s_lufs, target_lufs=tgt)
         ov.text(
-            lx + 8.0, ly + 25.0,
+            lx + 8.0, ly + 23.0,
             f"S  {_fmt_lu(s_lufs)} LUFS",
-            font_size=13.5, mono=True, bold=True, color=C.from_hex(s_col),
+            font_size=13.0, mono=True, bold=True, color=C.from_hex(s_col),
         )
+        # Compact delta vs Target pill on the right of the Short-Term readout
+        if math.isfinite(s_lufs) and s_lufs > -69.5 and lw >= 200.0:
+            diff_lu = s_lufs - tgt
+            d_txt = f"{diff_lu:+.1f} LU"
+            d_bg = 0x7F1D1D if (diff_lu > 1.8 or pk_db > -0.5) else (0x14532D if diff_lu >= -3.5 else 0x1E293B)
+            d_fg = 0xFCA5A5 if (diff_lu > 1.8 or pk_db > -0.5) else (0x86EFAC if diff_lu >= -3.5 else 0x94A3B8)
+            ov.rounded_rect(lx + lw - 58.0, ly + 23.0, 50.0, 15.0, corner_radius=3.0, fill=C.from_hex(d_bg))
+            ov.text(lx + lw - 54.0, ly + 26.0, d_txt, font_size=7.6, mono=True, bold=True, color=C.from_hex(d_fg))
         pk_col = 0xEF4444 if pk_db > -1.0 else (0xF59E0B if pk_db > -3.0 else 0x94A3B8)
+        sub_txt = f"M {_fmt_lu(m_lufs)} · I {_fmt_lu(i_lufs)} · PK {_fmt_pk(pk_db)}"
         ov.text(
-            lx + 8.0, ly + 46.0,
-            f"M {_fmt_lu(m_lufs)} · I {_fmt_lu(i_lufs)} · PK {_fmt_pk(pk_db)}",
-            font_size=8.5, mono=True, color=C.from_hex(pk_col),
+            lx + 8.0, ly + 43.0,
+            self._trunc(sub_txt, max(80.0, lw - 16.0), 8.2, mono=True),
+            font_size=8.2, mono=True, color=C.from_hex(pk_col),
         )
 
-        # Live Gauge Fill (-30 .. -6 LUFS)
-        gx, gy_g, gw = lx + 8.0, ly + lh - 22.0, lw - 16.0
+        # Live Gauge Fill (-36 .. 0 LUFS)
+        gx, gy_g, gw = lx + 8.0, ly + lh - 26.0, lw - 16.0
         if s_lufs > _LUFS_GAUGE_MIN:
             s_frac = max(0.0, min(1.0, (s_lufs - _LUFS_GAUGE_MIN) / (_LUFS_GAUGE_MAX - _LUFS_GAUGE_MIN)))
-            ov.rounded_rect(gx + 1.0, gy_g + 1.0, max(2.0, (gw - 2.0) * s_frac), 8.0, corner_radius=2.0, fill=C.from_hex(s_col))
+            ov.rounded_rect(gx + 1.0, gy_g + 1.0, max(2.0, (gw - 2.0) * s_frac), 7.0, corner_radius=2.0, fill=C.from_hex(s_col))
         # Re-draw crisp white Target tick on top of gauge fill
         t_frac = max(0.0, min(1.0, (tgt - _LUFS_GAUGE_MIN) / (_LUFS_GAUGE_MAX - _LUFS_GAUGE_MIN)))
-        ov.rounded_rect(gx + t_frac * gw - 1.0, gy_g - 2.0, 2.0, 14.0, fill=C.from_hex(0xF8FAFC))
+        ov.rounded_rect(gx + t_frac * gw - 1.0, gy_g - 2.0, 2.0, 13.0, fill=C.from_hex(0xF8FAFC))
+        ov.pop_clip()

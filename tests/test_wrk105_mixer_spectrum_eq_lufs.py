@@ -172,3 +172,82 @@ def test_wrk105_pos03_mixer_scope_ui_overlay_toggle_and_png(tmp_path: Path) -> N
             assert studio._mix_scope_visible is True
             studio._render_studio(studio.notebook.ctx)
             assert studio._mix_scope_plot_rect[2] > 300.0
+
+
+def test_bug124_live_master_dynamics_and_wide_lufs_gauge(tmp_path: Path) -> None:
+    """BUG-124: Live C Master Bus comp + limiter enforce ceiling & tame hot LUFS; gauge spans -36..0 LUFS cleanly."""
+    sr = 48000
+    t = np.arange(sr * 2, dtype=np.float32) / sr
+    # Hot stereo sum of two loud channels (1.2x full scale) -> would saturate soft_limit (-0.18 dBFS) without Master Limiter
+    hot = (0.65 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    stereo = np.stack([hot, hot], axis=1)
+
+    with LiveAudioEngine(sample_rate=sr, fade_in=False) as eng:
+        eng.publish_scene(
+            channels=[
+                {"key": "ch_a", "audio": stereo, "gain_db": 0.0, "pan": 0.0},
+                {"key": "ch_b", "audio": stereo, "gain_db": 0.0, "pan": 0.0},
+            ],
+            start_frame=0,
+        )
+        eng.set_transport_gates(mix_enabled=True, notes_enabled=False)
+        eng.playing = True
+        eng.advancing = True
+        # 1. Without Master dynamics: hits soft_limit (~ -0.18 dBFS) and very hot LUFS
+        eng.set_master_dynamics([])
+        m_raw = {}
+        for _ in range(25):
+            eng.fill(1600)
+            m_raw = eng.poll_meters()
+        assert m_raw["peak_db"] > -0.6
+
+        # 2. With Master comp (-10 dB, 2.5:1) + limiter (-1.5 dBFS): strictly below ceiling & noticeably lower LUFS!
+        eng.reset_lufs()
+        eng.set_master_dynamics([
+            {"type": "comp", "enabled": True, "threshold_db": -10.0, "ratio": 2.5, "attack_ms": 10.0, "release_ms": 100.0},
+            {"type": "limiter", "enabled": True, "ceiling_db": -1.5},
+        ])
+        m_lim = {}
+        for _ in range(30):
+            eng.fill(1600)
+            m_lim = eng.poll_meters()
+        assert m_lim["peak_db"] <= -1.45, f"Expected live Master Limiter <= -1.5 dBFS, got {m_lim['peak_db']:.2f}"
+        assert m_lim["lufs_short"] < m_raw["lufs_short"] - 1.5
+
+    # 3. Verify wide -36..0 LUFS gauge & zero toolbar overlap at 1024x720
+    gesso = _import_gesso()
+    with GessoStudioApp(
+        tmp_path / "bug124_ui",
+        clean_starter=False,
+        enable_audio=False,
+        start_audio_device=False,
+        auto_sync_external=False,
+    ) as studio:
+        ch = studio.controller.graph.nodes(kind="mix_channel")[0]
+        studio.selected_mixer_channel_id = ch.id
+        studio.run_command(f"view.focus {ch.id} open_editor=true")
+        with gesso.HeadlessSession(studio.notebook, 1024, 720, software=True) as ui:
+            studio._render_studio(studio.notebook.ctx)
+            ui.apply(studio.notebook.build_update_messages())
+            wmap = {w.id: w.rect for w in studio.notebook._widgets if getattr(w, "rect", None)}
+            sc_r = wmap["btn_mix_scope"]
+            play_r = wmap["btn_play_track"]
+            assert sc_r[0] + sc_r[2] < play_r[0], f"btn_mix_scope ({sc_r}) overlaps btn_play_track ({play_r}) at 1024px"
+            studio.is_playing = True
+            studio.play_mode = "track"
+            ov = studio._build_transport_overlay({
+                "position_sec": 2.0,
+                "master_peak": 0.82,
+                "master_rms": 0.42,
+                "audition_peak": (0.0, 0.0),
+                "channel_peaks": {},
+                "spectrum_db": [-20.0] * 32,
+                "spectrum_peak_db": [-16.0] * 32,
+                "lufs_momentary": -4.2,
+                "lufs_short": -4.8,
+                "lufs_integrated": -7.5,
+                "peak_db": -1.4,
+            })
+            studio.notebook.ctx.patch_overlay("live_transport", ov)
+            ui.apply(studio.notebook.build_update_messages())
+            Path("/tmp/bug124_test_1024x720.png").write_bytes(ui.render_png())

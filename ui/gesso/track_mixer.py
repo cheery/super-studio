@@ -1369,28 +1369,35 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerVisualsMixin):
         cx, cw = self._content_bounds(vw)
         # Top Mixer Toolbar
         sc.rounded_rect(cx, 84, cw, 34, corner_radius=7, fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        narrow_tb = (vw - 384.0) < (cx + 518.0)
         bd_opts = [(b.id, _display_name(b)[:17]) for b in self._mix_boards()]
-        bd_r = (cx + 6.0, 87.0, 168.0, 28.0)
+        bd_w = 136.0 if narrow_tb else 168.0
+        bd_r = (cx + 6.0, 87.0, bd_w, 28.0)
         nb.dropdown("mix_board_sel", "Mixer", bd_opts, value=board.id, rect=bd_r)
         sc.hit_region(f"node:{board.id}", *bd_r, capture_drag=False)
 
         q_cnt_mx = self.render_queue_count()
         pv_ch = self._preview_mixer_channel()
         self._ensure_mixer_visual_state()
+        b_x = cx + bd_w + 10.0
+        var_w = 58.0 if narrow_tb else 78.0
+        ch_w = 60.0 if narrow_tb else 82.0
+        pv_w = 60.0 if narrow_tb else 82.0
+        sc_w = 54.0 if narrow_tb else 72.0
         for wid, lbl, acc, rect in [
-            ("btn_mix_add_variant", "+ Variant", 0x8B5CF6, (cx + 180.0, 87.0, 78.0, 28.0)),
-            ("btn_mix_add_ch", "+ Channel", 0x38BDF8, (cx + 264.0, 87.0, 82.0, 28.0)),
+            ("btn_mix_add_variant", "+ Var" if narrow_tb else "+ Variant", 0x8B5CF6, (b_x, 87.0, var_w, 28.0)),
+            ("btn_mix_add_ch", "+ Ch" if narrow_tb else "+ Channel", 0x38BDF8, (b_x + var_w + 4.0, 87.0, ch_w, 28.0)),
             (
                 "btn_mix_add_preview",
-                "♬ Preview" if pv_ch is not None else "+ Preview",
+                ("♬ Prev" if pv_ch is not None else "+ Prev") if narrow_tb else ("♬ Preview" if pv_ch is not None else "+ Preview"),
                 0x0F766E if pv_ch is not None else 0x14B8A6,
-                (cx + 352.0, 87.0, 82.0, 28.0),
+                (b_x + var_w + ch_w + 8.0, 87.0, pv_w, 28.0),
             ),
             (
                 "btn_mix_scope",
-                "∿ Scope",
+                "∿ Scp" if narrow_tb else "∿ Scope",
                 0x0284C7 if self._mix_scope_visible else 0x334155,
-                (cx + 440.0, 87.0, 72.0, 28.0),
+                (b_x + var_w + ch_w + pv_w + 12.0, 87.0, sc_w, 28.0),
             ),
             (
                 "btn_play_track",

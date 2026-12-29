@@ -120,6 +120,14 @@ class StudioControlBlock(ctypes.Structure):
         ("ana_write", ctypes.c_uint32),
         ("ana_buf", ctypes.c_void_p),
         ("ana_last_host_frame", ctypes.c_int64),
+        ("m_comp_enabled", ctypes.c_int32),
+        ("m_lim_enabled", ctypes.c_int32),
+        ("m_comp_thresh_db", ctypes.c_double),
+        ("m_comp_ratio", ctypes.c_double),
+        ("m_comp_atk_coeff", ctypes.c_double),
+        ("m_comp_rel_coeff", ctypes.c_double),
+        ("m_comp_makeup_lin", ctypes.c_double),
+        ("m_lim_ceil", ctypes.c_double),
     ]
 
 
@@ -854,6 +862,42 @@ class LiveAudioEngine:
 
     def set_master_gain_db(self, db: float) -> None:
         self.control.master_gain = db_to_linear(db)
+
+    def set_master_dynamics(self, modules: Sequence[dict[str, Any]] | None) -> None:
+        """Configure lock-free live Master Bus compressor + true-ceiling limiter (`BUG-124`)."""
+        import math as _m
+        comp_mod: dict[str, Any] | None = None
+        lim_mod: dict[str, Any] | None = None
+        for mod in modules or ():
+            if not isinstance(mod, dict) or not bool(mod.get("enabled", True)):
+                continue
+            mt = str(mod.get("type", "")).strip().lower()
+            if mt == "comp" and not mod.get("sidechain_channel_key") and not mod.get("sidechain_node_id"):
+                comp_mod = mod
+            elif mt == "limiter":
+                lim_mod = mod
+        if comp_mod is not None:
+            sr = float(max(8000, self.sample_rate))
+            thresh = max(-48.0, min(0.0, float(comp_mod.get("threshold_db", -12.0))))
+            ratio = max(1.0, min(20.0, float(comp_mod.get("ratio", 2.0))))
+            atk_ms = max(0.5, min(250.0, float(comp_mod.get("attack_ms", 15.0))))
+            rel_ms = max(5.0, min(1500.0, float(comp_mod.get("release_ms", 120.0))))
+            mk_raw = comp_mod.get("makeup_db")
+            mk_db = max(-12.0, min(12.0, float(mk_raw))) if mk_raw is not None else 0.0
+            self.control.m_comp_thresh_db = thresh
+            self.control.m_comp_ratio = ratio
+            self.control.m_comp_atk_coeff = _m.exp(-1.0 / (atk_ms * 0.001 * sr))
+            self.control.m_comp_rel_coeff = _m.exp(-1.0 / (rel_ms * 0.001 * sr))
+            self.control.m_comp_makeup_lin = db_to_linear(mk_db)
+            self.control.m_comp_enabled = 1 if ratio > 1.01 else 0
+        else:
+            self.control.m_comp_enabled = 0
+        if lim_mod is not None:
+            ceil_db = max(-24.0, min(0.0, float(lim_mod.get("ceiling_db", -1.0))))
+            self.control.m_lim_ceil = db_to_linear(ceil_db)
+            self.control.m_lim_enabled = 1
+        else:
+            self.control.m_lim_enabled = 0
 
     @property
     def monitor_mono(self) -> bool:

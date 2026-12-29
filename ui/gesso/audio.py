@@ -903,6 +903,7 @@ class GessoAudioMixin:
         ch_nodes_by_id: dict[str, Node] = {}
         if board is not None:
             self.audio.set_master_gain_db(self._channel_gain_db(board))
+            self._sync_live_master_dynamics(board)
             for cid in board.payload.get("channel_ids") or ():
                 if str(cid) in g:
                     cn = g.get(str(cid))
@@ -1094,7 +1095,7 @@ class GessoAudioMixin:
         # Pad FX/send/master-FX channels to the Track's full `total_frames` (`BUG-062`) so adding bars (`+b`)
         # lets Tape Loop / Tape Memory 5s / Delay / Reverb ring out across the full extended arrangement!
         has_master_live_fx = board is not None and any(
-            bool(mm.get("enabled", True)) and str(mm.get("type", "")).lower() in ("eq3", "room", "delay", "drive", "stereo_width", "wasm_fx")
+            bool(mm.get("enabled", True)) and str(mm.get("type", "")).lower() in ("hpf", "eq3", "room", "delay", "drive", "stereo_width", "wasm_fx")
             for mm in self._channel_fx_modules(board)
         )
         proc_bufs: dict[str, np.ndarray] = {}
@@ -1216,6 +1217,7 @@ class GessoAudioMixin:
                 send_plans.setdefault(tgt_id, []).append((ck, pre, base_db, base_pan, lvl, s_segs, ch_g_segs, ch_p_segs, s_sig))
 
         # Render Send-return channels (e.g. `ch_room`) through their own FX chain and expose as live channels
+        send_sigs_by_ck: dict[str, tuple[Any, ...]] = {}
         for tgt_id, plan_items in send_plans.items():
             tgt_cn = ch_nodes_by_id.get(tgt_id)
             if tgt_cn is None or not plan_items:
@@ -1253,19 +1255,20 @@ class GessoAudioMixin:
                     self._live_fx_cache.pop(next(iter(self._live_fx_cache)))
                 self._live_fx_cache[send_key] = s_proc
             proc_bufs[tgt_ck] = s_proc
+            send_sigs_by_ck[tgt_ck] = send_key
             max_end_frame = max(max_end_frame, len(s_proc))
 
-        # Include linear/creative Master Bus FX (`eq3`, `room`, `delay`, `drive`, `stereo_width`, `wasm_fx`) in live preview (`BUG-044`)
+        # Include linear/creative Master Bus FX (`hpf`, `eq3`, `room`, `delay`, `drive`, `stereo_width`, `wasm_fx`) in live preview (`BUG-044` / `BUG-124`)
         master_live_mods: list[dict[str, Any]] = []
         if board is not None:
             for mm in self._channel_fx_modules(board):
                 mt = str(mm.get("type", "")).lower()
-                if bool(mm.get("enabled", True)) and mt in ("eq3", "room", "delay", "drive", "stereo_width", "wasm_fx"):
+                if bool(mm.get("enabled", True)) and mt in ("hpf", "eq3", "room", "delay", "drive", "stereo_width", "wasm_fx"):
                     master_live_mods.append(mm)
         if master_live_mods:
             m_fx_json = json.dumps(master_live_mods, sort_keys=True)
             for ck in list(proc_bufs.keys()):
-                m_key = ("master_fx", ck, len(proc_bufs[ck]), tuple(ch_clip_sigs.get(ck, ())), ch_fx_json.get(ck, ""), m_fx_json, sr)
+                m_key = ("master_fx", ck, len(proc_bufs[ck]), tuple(ch_clip_sigs.get(ck, ())), send_sigs_by_ck.get(ck, ()), ch_fx_json.get(ck, ""), m_fx_json, sr)
                 cached_m = self._live_fx_cache.get(m_key)
                 if cached_m is not None:
                     proc_bufs[ck] = cached_m
