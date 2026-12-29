@@ -61,20 +61,31 @@ class GessoExtraEditorsMixin:
             (v.id, (_display_name(v)[:18] + "…") if len(_display_name(v)) > 19 else _display_name(v))
             for v in self._voices()
         ]
-        v_sel_r = (cx + 6.0, 87.0, 198.0, 28.0)
+        compact_vbar = (vw - 298.0) - (cx + 6.0) < 596.0
+        v_sel_w = 132.0 if compact_vbar else 174.0
+        v_ren_w = 96.0 if compact_vbar else 130.0
+        new_v_w = 56.0 if compact_vbar else 70.0
+        rnd_v_w = 60.0 if compact_vbar else 70.0
+        des_v_w = 68.0 if compact_vbar else 92.0
+        vx = cx + 6.0
+        v_sel_r = (vx, 87.0, v_sel_w, 28.0)
         nb.dropdown("voice_ed_sel", "Voice", v_opts, value=voice.id, rect=v_sel_r)
         sc.hit_region(f"node:{voice.id}", *v_sel_r, capture_drag=False)
+        vx += v_sel_w + 5.0
 
-        v_ren_r = (cx + 210.0, 87.0, 146.0, 28.0)
+        v_ren_r = (vx, 87.0, v_ren_w, 28.0)
         nb.text_input("voice_ed_rename", "", value=_display_name(voice), placeholder="Rename voice...", rect=v_ren_r)
+        vx += v_ren_w + 5.0
 
-        new_v_r = (cx + 362.0, 87.0, 76.0, 28.0)
-        nb.button("btn_new_voice", "+ Voice", accent=C.from_hex(0x38BDF8), rect=new_v_r)
+        nb.button("btn_new_voice", "+ Voi" if compact_vbar else "+ Voice", accent=C.from_hex(0x38BDF8), rect=(vx, 87.0, new_v_w, 28.0))
+        vx += new_v_w + 5.0
+        nb.button("btn_new_random_voice", "✦ Rnd" if compact_vbar else "✦ +Rnd", accent=C.from_hex(0xD97706), rect=(vx, 87.0, rnd_v_w, 28.0))
+        vx += rnd_v_w + 5.0
         nb.button(
             "btn_open_voice_designer",
-            "◉ Designer",
+            "◉ Des" if compact_vbar else "◉ Designer",
             accent=C.from_hex(0x7C3AED if self.show_voice_designer else 0xA855F7),
-            rect=(cx + 444.0, 87.0, 96.0, 28.0),
+            rect=(vx, 87.0, des_v_w, 28.0),
         )
 
         # Right side: Test Guide & Test Render against chambered Phrase + Seed
@@ -198,17 +209,27 @@ class GessoExtraEditorsMixin:
             cart_opts = [(c.id, f"{c.name} ({c.wasm_path.stat().st_size / 1024.0:.0f} KB)") for c in carts]
             if not cart_opts:
                 cart_opts = [("", "(No cartridges in models/wasm/)")]
-            cart_r = (lx + 110.0, ly + 80.0, min(236.0, lw - 216.0), 28.0)
+            browse_w = 80.0
+            rnd_w = 62.0
+            cart_w = max(120.0, min(230.0, (lx + lw - 16.0) - (lx + 110.0) - browse_w - rnd_w - 12.0))
+            cart_r = (lx + 110.0, ly + 80.0, cart_w, 28.0)
             nb.dropdown(
                 "voice_wasm_cart_sel", "", cart_opts,
                 value=active_cart.id if active_cart is not None else "",
                 rect=cart_r,
             )
+            browse_x = cart_r[0] + cart_r[2] + 6.0
             nb.button(
                 "btn_voice_wasm_browse",
                 "◈ Browse…",
                 accent=C.from_hex(0x0284C7),
-                rect=(cart_r[0] + cart_r[2] + 6.0, ly + 80.0, 82.0, 28.0),
+                rect=(browse_x, ly + 80.0, browse_w, 28.0),
+            )
+            nb.button(
+                "btn_voice_wasm_rnd",
+                "✦ Rnd",
+                accent=C.from_hex(0xD97706),
+                rect=(browse_x + browse_w + 6.0, ly + 80.0, rnd_w, 28.0),
             )
         else:
             sc.text(lx + 14, ly + 86, "Model", font_size=11.0, mono=True, color=C.from_hex(0x94A3B8))

@@ -101,6 +101,142 @@ class CmdVoiceScoreMixin:
             )
             return f"Created voice {name} ({created_id})", res, True, canon
 
+        if v == "voice.random":
+            import random as _rnd
+            from engine.cartridge_library import scan_cartridge_index
+
+            create_new = _as_bool(kw.get("create"), False) or (len(args) == 0)
+            family_filter = str(kw.get("family") or "").strip().lower()
+            raw_seed = kw.get("seed")
+            rng = _rnd.Random(int(raw_seed)) if raw_seed is not None and str(raw_seed).strip() != "" else _rnd.Random()
+
+            carts = list(discover_cartridges())
+            if family_filter:
+                fam_ids = {
+                    e.id
+                    for e in scan_cartridge_index("synth")
+                    if str(e.family or "").strip().lower() == family_filter
+                }
+                carts = [ct for ct in carts if ct.id in fam_ids]
+            if not carts:
+                raise ValueError(
+                    f"No installed WASM synth cartridges found"
+                    + (f" for family `{family_filter}`" if family_filter else "")
+                )
+
+            target_voice = None
+            cur_ref = ""
+            if not create_new:
+                vid = self._resolve_node_ref(args[0])
+                target_voice = g.get(vid)
+                if target_voice.kind != "voice":
+                    raise TypeError(f"Expected `voice` node, got `{target_voice.kind}` ({vid})")
+                if not target_voice.is_editable:
+                    raise ValueError(f"Voice `{vid}` is derived/immutable; thaw or use `create=true`")
+                cur_ref = str(target_voice.payload.get("model_ref") or "").strip()
+
+            pool = [
+                ct
+                for ct in carts
+                if not cur_ref or (ct.id != cur_ref and str(ct.cartridge_dir) != cur_ref)
+            ] or carts
+            picked = rng.choice(pool)
+            preset_id = ""
+            preset_label = ""
+            dp_new: dict[str, Any] = {"cartridge_id": picked.id}
+            if picked.presets:
+                pr = rng.choice(list(picked.presets))
+                preset_id = str(pr.id)
+                preset_label = str(pr.label or pr.id)
+                dp_new.update(dict(pr.knobs))
+                dp_new["preset"] = preset_id
+
+            short_cart = picked.name
+            if short_cart.lower().startswith("gestate "):
+                short_cart = short_cart[8:].strip()
+            if "(" in short_cart and len(short_cart) > 28:
+                short_cart = short_cart.split("(", 1)[0].strip()
+            pretty_name = f"{short_cart} · {preset_label}" if preset_label else short_cart
+
+            if target_voice is not None:
+                vp = target_voice.payload_copy()
+                old_dp = dict(vp.get("default_params") or {})
+                if "tuning" in old_dp:
+                    dp_new["tuning"] = old_dp["tuning"]
+                vp["engine_id"] = "wasm_synth"
+                vp["role"] = "instrument"
+                vp["model_ref"] = picked.id
+                vp["default_params"] = dp_new
+                res = c.update_node(target_voice.id, {"payload": vp})
+                canon = format_command(
+                    "voice.random",
+                    target_voice.id,
+                    family=family_filter or None,
+                    seed=raw_seed if raw_seed is not None else None,
+                )
+                return (
+                    f"Random instrument -> {pretty_name}",
+                    {
+                        **res,
+                        "cartridge_id": picked.id,
+                        "cartridge_name": picked.name,
+                        "preset_id": preset_id,
+                        "preset_label": preset_label,
+                    },
+                    True,
+                    canon,
+                )
+
+            # Create a brand-new random WASM instrument voice
+            existing_names = {str(n.name or "") for n in g.nodes(kind="voice")}
+            vname = pretty_name
+            suffix = 2
+            while vname in existing_names:
+                vname = f"{pretty_name} {suffix}"
+                suffix += 1
+            cap_res = c.create_node({
+                "kind": "text",
+                "name": "",
+                "label": f"{vname} Caption",
+                "payload": {"value": "", "language": "en", "role": "caption"},
+            })
+            cap_id = str(cap_res["node"]["id"])
+            res = c.create_node({
+                "kind": "voice",
+                "name": vname,
+                "label": vname,
+                "payload": {
+                    "name": vname,
+                    "role": "instrument",
+                    "caption": "",
+                    "caption_node_id": cap_id,
+                    "engine_id": "wasm_synth",
+                    "model_ref": picked.id,
+                    "reference_audio_path": "",
+                    "default_params": dp_new,
+                },
+            })
+            created_id = str(res["node"]["id"])
+            self._call_hook("on_node_selected", created_id)
+            canon = format_command(
+                "voice.random",
+                create="true",
+                family=family_filter or None,
+                seed=raw_seed if raw_seed is not None else None,
+            )
+            return (
+                f"Created random instrument {vname} ({created_id})",
+                {
+                    **res,
+                    "cartridge_id": picked.id,
+                    "cartridge_name": picked.name,
+                    "preset_id": preset_id,
+                    "preset_label": preset_label,
+                },
+                True,
+                canon,
+            )
+
         if v == "voice.design":
             if len(args) < 1:
                 raise ValueError("Usage: voice.design <voice_id> [mode=synth|sculpt|morph] [formant=0] [pitch=0] [breath=0.15] [grit=0.08]")

@@ -425,6 +425,41 @@ class GessoCartridgeBrowserMixin:
         if ctx is not None:
             self._render_studio(ctx)
 
+    def _cb_pick_random(self, *, ctx: Any | None = None, audition: bool = True) -> CartridgeIndexEntry | None:
+        """Pick a random cartridge from the current filtered list, scroll to it, and audition it (`WRK-110`)."""
+        visible = self._cb_filtered_entries()
+        if not visible:
+            self._cb_status = "No cartridges match current filter"
+            return None
+        pool = [e for e in visible if e.id != self._cb_selected_id] if len(visible) >= 2 else list(visible)
+        picked = random.choice(pool)
+        self._cb_selected_id = picked.id
+        idx = next((i for i, e in enumerate(visible) if e.id == picked.id), 0)
+        max_scroll = max(0, len(visible) - _CB_VISIBLE_ROWS)
+        self._cb_scroll = max(0, min(max_scroll, idx - _CB_VISIBLE_ROWS // 2))
+        if self._cb_midi_play and self._cb_kind == "synth":
+            self._cb_prewarm_selected_for_midi(prioritize=True)
+        if audition and self.audio is not None:
+            self._cb_audition_entry(picked, ctx=ctx)
+        self._cb_status = f"✦ Random: {picked.name}"
+        if ctx is not None:
+            self._render_studio(ctx)
+        return picked
+
+    def _audition_cartridge_id(self, cart_id: str, *, ctx: Any | None = None) -> None:
+        """Play a short preview of a synth cartridge by ID when audio is active (`WRK-110`)."""
+        if self.audio is None or not cart_id:
+            return
+        entries = scan_cartridge_index("synth")
+        ent = next((e for e in entries if e.id == cart_id), None)
+        if ent is not None:
+            prev_kind = self._cb_kind
+            self._cb_kind = "synth"
+            try:
+                self._cb_audition_entry(ent, ctx=ctx)
+            finally:
+                self._cb_kind = prev_kind
+
     def _cb_pb_repeat_interval(self, raw_val: int) -> float:
         """Map pitch-bend throw depth (`2200..8191`) to smooth cassette hold-scroll interval (`0.36s..0.13s`)."""
         mag = max(0.0, min(1.0, (abs(int(raw_val)) - 2200.0) / (8191.0 - 2200.0)))
@@ -653,9 +688,10 @@ class GessoCartridgeBrowserMixin:
         )
         nb.button("btn_cb_close", "✕", accent=C.from_hex(0x475569), rect=(mx + mw - 42.0, my + 10.0, 28.0, 26.0), layer=10)
 
-        # Search input + Origin selector
+        # Search input + Random picker + Origin selector
         sy = my + 46.0
-        search_w = mw - 232.0
+        has_q = bool(self._cb_search)
+        search_w = max(140.0, mw - (306.0 if has_q else 274.0))
         nb.text_input(
             "cb_search_in",
             "",
@@ -664,8 +700,9 @@ class GessoCartridgeBrowserMixin:
             rect=(mx + 16.0, sy, search_w, 28.0),
             layer=10,
         )
-        if self._cb_search:
-            nb.button("btn_cb_clear_q", "×", accent=C.from_hex(0x475569), rect=(mx + 16.0 + search_w + 6.0, sy, 26.0, 28.0), layer=10)
+        if has_q:
+            nb.button("btn_cb_clear_q", "×", accent=C.from_hex(0x475569), rect=(mx + mw - 284.0, sy, 26.0, 28.0), layer=10)
+        nb.button("btn_cb_random", "✦ Rnd", accent=C.from_hex(0xD97706), rect=(mx + mw - 252.0, sy, 68.0, 28.0), layer=10)
         org_opts = [("all", "All Origins"), ("builtin", "Built-in"), ("user", "User"), ("project", "Project")]
         nb.dropdown("cb_origin_sel", "", org_opts, value=self._cb_origin, rect=(mx + mw - 178.0, sy, 162.0, 28.0), layer=10)
 
@@ -927,6 +964,31 @@ class GessoCartridgeBrowserMixin:
         @nb.on_click("btn_voice_wasm_browse")
         def _on_open_synth_browser(ctx: Any) -> None:
             self.open_cartridge_browser("synth", ctx=ctx)
+
+        @nb.on_click("btn_voice_wasm_rnd")
+        def _on_voice_wasm_rnd(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is None or not v.is_editable:
+                return
+            res = self.run_command(format_command("voice.random", v.id), ctx=ctx)
+            if res.ok:
+                cid_r = str(res.data.get("cartridge_id") or "")
+                if cid_r:
+                    self._audition_cartridge_id(cid_r, ctx=ctx)
+
+        @nb.on_click("btn_new_random_voice")
+        def _on_new_random_voice(ctx: Any) -> None:
+            res = self.run_command(format_command("voice.random", create="true"), ctx=ctx)
+            if res.ok and res.data.get("node"):
+                nid_r = str(res.data["node"]["id"])
+                self.run_command(format_command("view.focus", nid_r, open_editor=True), ctx=ctx, toast=False)
+                cid_r = str(res.data.get("cartridge_id") or "")
+                if cid_r:
+                    self._audition_cartridge_id(cid_r, ctx=ctx)
+
+        @nb.on_click("btn_cb_random")
+        def _on_cb_random(ctx: Any) -> None:
+            self._cb_pick_random(ctx=ctx)
 
         @nb.on_click("btn_fx_browse_wasm")
         def _on_open_fx_browser(ctx: Any) -> None:
