@@ -40,7 +40,7 @@ class VoiceSeparationConfig:
     chord_penalty: float = 1.0
     overlap_penalty: float = 1.0
     cross_penalty: float = 1.0
-    new_voice_penalty: float = 0.25
+    new_voice_penalty: float = 0.75
     chord_spread: float = 0.0
     pitch_lookback: int = 2
     seed: int = 0
@@ -177,7 +177,7 @@ class _SeparationState:
                             break
                         k += 1
                         p = 0.8 * p + 0.2 * self.chord_closest_pitch(j, ref_p)
-                    step_pen = min(1.0, abs(ref_p - p) / 128.0)
+                    step_pen = min(1.0, abs(ref_p - p) / 48.0)
                     pv_d += (1.0 - pv_d) * step_pen
                 i = link[i]
             p_d += (1.0 - p_d) * pv_d
@@ -186,7 +186,6 @@ class _SeparationState:
     def gap_penalty(self, start: int, links: list[int], cands: list[int], offsets: list[float]) -> float:
         g_d = 0.0
         c_notes = 0
-        any_prior = any(lk >= 0 for lk in links)
         min_active_off: float | None = None
         for w in range(self.cfg.max_voices):
             if links[w] >= 0:
@@ -195,7 +194,6 @@ class _SeparationState:
 
         onsets = self.onsets
         link = self.link
-        new_voice_pen = max(0.0, self.cfg.new_voice_penalty)
         for v in range(self.cfg.max_voices):
             i = cands[v]
             if i < start:
@@ -203,16 +201,11 @@ class _SeparationState:
             while link[i] >= start:
                 i = link[i]
             onset = onsets[i]
-            if links[v] < 0:
-                # Opening an unused voice mid-piece costs a clean bounded entry penalty
-                # so solo notes continue an existing voice while overlapping polyphony
-                # still opens a fresh voice freely (new_voice_penalty << overlap_penalty).
-                if any_prior:
-                    g_d += new_voice_pen
-            elif min_active_off is not None and offsets[v] < onset - _EPS:
-                denom = onset - min_active_off
-                if denom > _EPS:
-                    g_d += max(0.0, min(1.0, (onset - offsets[v]) / denom))
+            if links[v] >= 0 and min_active_off is not None and offsets[v] < onset - _EPS:
+                # Smooth bounded rest penalty (`BUG-119`): a short 1-4 beat rest stays
+                # gentle instead of normalizing to 1.0 and abandoning resting voices.
+                denom = max(32.0, onset - min_active_off)
+                g_d += max(0.0, min(1.0, (onset - offsets[v]) / denom))
             c_notes += 1
         return 0.0 if c_notes == 0 else g_d / c_notes
 
@@ -329,6 +322,12 @@ class _SeparationState:
         cfg = self.cfg
         pp = cfg.pitch_penalty * self.pitch_penalty(start, cands) if cfg.pitch_penalty else 0.0
         gp = cfg.gap_penalty * self.gap_penalty(start, links, cands, offsets) if cfg.gap_penalty else 0.0
+        if cfg.new_voice_penalty > 0.0 and any(lk >= 0 for lk in links):
+            # Standalone entry cost per newly opened voice mid-piece (`BUG-119`):
+            # strictly cheaper than intra-voice overlap (~1.0), strictly costlier than
+            # continuing an existing resting voice.
+            new_voices_opened = sum(1 for v in range(cfg.max_voices) if links[v] < 0 and cands[v] >= start)
+            gp += new_voices_opened * cfg.new_voice_penalty
         cp = cfg.chord_penalty * self.chord_penalty(start, cands) if cfg.chord_penalty else 0.0
         op = cfg.overlap_penalty * self.overlap_penalty(start, stop, links) if cfg.overlap_penalty else 0.0
         rp = cfg.cross_penalty * self.cross_penalty(links, cands) if cfg.cross_penalty else 0.0

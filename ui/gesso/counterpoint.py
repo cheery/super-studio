@@ -44,6 +44,7 @@ class GessoCounterpointMixin:
         self._cp_gen_style: str = "contrary"    # contrary | lament | halo | suspension
         self._cp_gen_register: str = "auto"     # auto | above | below
         self._cp_gen_seed: int = 0
+        self._cp_split_max_voices: int = 6
         self._cp_analysis_cache: dict[tuple[Any, ...], CounterpointReport] = {}
 
     # --- CommandBus View Hooks (`view.counterpoint` & `on_counterpoint_ready`) ---
@@ -164,6 +165,30 @@ class GessoCounterpointMixin:
                     lens=self.cp_lens,
                     seed=self._cp_gen_seed if self._cp_gen_seed != 0 else None,
                 ),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_cp_modal = False
+            self._render_studio(ctx)
+
+        @nb.on_change("cp_split_max_tabs")
+        def _on_cp_split_max_tabs(ctx: Any) -> None:
+            raw = str(ctx.value("cp_split_max_tabs") or "6").strip()
+            try:
+                self._cp_split_max_voices = max(2, min(16, int(raw)))
+            except ValueError:
+                self._cp_split_max_voices = 6
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_cp_split_voices")
+        def _on_cp_split_voices(ctx: Any) -> None:
+            phr = self._active_phrase()
+            if phr is None or len(phr.payload.get("notes") or ()) < 2:
+                ctx.toast("Select a Phrase with at least 2 notes to split voices")
+                return
+            mv = max(2, min(16, int(getattr(self, "_cp_split_max_voices", 6))))
+            res = self.run_command(
+                format_command("phrase.split_voices", phr.id, max_voices=mv),
                 ctx=ctx,
             )
             if res.ok:
@@ -535,9 +560,9 @@ class GessoCounterpointMixin:
         nb = self.notebook
         C = self.gesso.Color
         phrase = self._active_phrase()
-        mw, mh = 512.0, 356.0
+        mw, mh = 512.0, 424.0
         mx = max(16.0, (vw - mw) * 0.5)
-        my = max(48.0, (vh - mh) * 0.45)
+        my = max(44.0, (vh - mh) * 0.45)
 
         ov = self.gesso.ScreenCanvas()
         ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(2, 6, 23, 128))
@@ -663,6 +688,33 @@ class GessoCounterpointMixin:
             f"✦ Generate {STYLE_DISPLAY_LABELS.get(self._cp_gen_style, 'Line')}",
             accent=C.from_hex(0x0D9488 if self.cp_lens == "strict" else 0x7C3AED),
             rect=(mx + mw - 186.0, y, 172.0, 28.0),
+            layer=10,
+        )
+        y += 38.0
+
+        # --- Section 3: Polyphonic Voice Separator (`max_voices` cap) ---
+        ov.rounded_rect(mx + 14.0, y - 4.0, mw - 28.0, 1.0, fill=C.from_hex(0x1E293B))
+        ov.text(
+            mx + 14.0, y + 3.0,
+            "3 · POLYPHONIC VOICE SEPARATOR (MAX VOICES)",
+            font_size=9.2, mono=True, bold=True, color=C.from_hex(0x818CF8),
+        )
+        y += 20.0
+        mv_cur = str(max(2, min(6, int(getattr(self, "_cp_split_max_voices", 6)))))
+        if mv_cur not in ("2", "3", "4", "6"):
+            mv_cur = "6"
+        nb.segmented_tabs(
+            "cp_split_max_tabs",
+            [("2", "Max 2"), ("3", "Max 3"), ("4", "Max 4"), ("6", "Auto (≤6)")],
+            value=mv_cur,
+            rect=(mx + 14.0, y, 296.0, 26.0),
+            layer=10,
+        )
+        nb.button(
+            "btn_cp_split_voices",
+            f"≡ Split (≤{self._cp_split_max_voices})",
+            accent=C.from_hex(0x6366F1),
+            rect=(mx + mw - 186.0, y, 172.0, 26.0),
             layer=10,
         )
         ctx.patch_overlay("modal_popover", ov, z_layer=10)

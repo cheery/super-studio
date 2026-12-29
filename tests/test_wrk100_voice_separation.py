@@ -286,3 +286,69 @@ def test_gesso_phrase_split_voices_button_and_context_menu(tmp_path: Path) -> No
             names = {n.name for n in g.nodes(kind="phrase")}
             assert {"Varjo (Soprano)", "Varjo (Inner)", "Varjo (Bass)"}.issubset(names)
             Path("/tmp/wrk100_voice_separation_after.png").write_bytes(ui.render_png())
+
+
+def test_bug119_rest_gaps_do_not_splinter_voices_and_cp_modal_max_voices(tmp_path: Path) -> None:
+    """BUG-119: 1-2 beat rests in 2-voice counterpoint must NOT splinter into 3-6 fragmented voices."""
+    # Exact reproduction of Henri's `Kontrapunkti 2` (2 voices with 1-beat bass rest at beat 3..4)
+    k2 = [
+        (0.0, 1.0, 62), (0.0, 3.0, 74),
+        (1.0, 1.0, 63), (2.0, 1.0, 60),
+        (3.0, 1.0, 75),
+        (4.0, 2.0, 62), (4.0, 2.0, 72),
+        (6.0, 2.0, 64), (6.0, 2.0, 76),
+    ]
+    g2 = separate_voices(
+        [s for s, _, _ in k2],
+        [s + d for s, d, _ in k2],
+        [p for _, _, p in k2],
+        config=VoiceSeparationConfig(max_voices=6, seed=0),
+    )
+    assert len(g2) == 2, f"Expected exact 2 voices for Kontrapunkti 2, got {len(g2)}"
+    assert [k2[i][2] for i in g2[0]] == [74, 75, 72, 76]
+    assert [k2[i][2] for i in g2[1]] == [62, 63, 60, 62, 64]
+
+    # Exact reproduction of Henri's `Kontrapunkti 1` (24-note 2-voice motif with staggered rests)
+    k1 = [
+        (0.0, 1.0, 70), (1.0, 1.0, 58), (1.0, 1.0, 77), (2.0, 1.0, 63), (3.0, 1.0, 62),
+        (4.0, 1.0, 70), (5.0, 1.0, 57), (5.0, 1.0, 77), (6.0, 1.0, 63), (6.0, 3.0, 69),
+        (7.0, 1.0, 62), (8.0, 1.0, 55), (9.0, 1.0, 62), (9.0, 1.0, 74), (10.0, 1.0, 60),
+        (10.0, 1.0, 69), (11.0, 1.0, 70), (12.0, 1.0, 56), (12.0, 1.0, 74), (13.0, 1.0, 62),
+        (14.0, 1.0, 60), (14.0, 1.0, 69), (15.0, 1.0, 56), (15.0, 1.0, 62),
+    ]
+    g1 = separate_voices(
+        [s for s, _, _ in k1],
+        [s + d for s, d, _ in k1],
+        [p for _, _, p in k1],
+        config=VoiceSeparationConfig(max_voices=6, seed=0),
+    )
+    assert len(g1) == 2, f"Expected exact 2 voices for Kontrapunkti 1, got {len(g1)}"
+    # Bar 2 downbeat Bb4 (index 5) must stay in Upper voice (matching Bar 1 Bb4 -> F5 motif)
+    assert 0 in g1[0] and 5 in g1[0]
+
+    # Also verify the `max_voices` selector & `≡ Split (≤N)` button inside the `⇄ CP` modal
+    from ui.gesso_app import GessoStudioApp
+
+    with GessoStudioApp(tmp_path / "cp_split_mv", enable_audio=False, clean_starter=True) as ga:
+        g = ga.controller.graph
+        p3 = g.create_node(
+            "phrase",
+            {"name": "Trio", "length_bars": 4, "notes": _gothic_three_voice_notes()},
+            name="Trio",
+        )
+        ga.run_command(f"view.focus {p3.id} open_editor=true", toast=False)
+        with ga.gesso.HeadlessSession(ga.notebook, 1280, 720, software=True) as ui:
+            ga.show_cp_modal = True
+            ga._cp_split_max_voices = 2
+            msgs = ga.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert "cp_split_max_tabs" in wmap and "btn_cp_split_voices" in wmap
+            Path("/tmp/bug119_cp_modal_max_voices.png").write_bytes(ui.render_png())
+            r = wmap["btn_cp_split_voices"]["rect"]
+            ui.click(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            ui.apply(ga.notebook.build_update_messages())
+            assert ga.show_cp_modal is False
+            derived_v = [n for n in g.nodes(kind="phrase") if n.is_derived and n.origin and n.origin.command == "phrase.split_voice"]
+            assert len(derived_v) == 2
+
