@@ -243,3 +243,49 @@ def test_spec066_pos03_and_neg01_edge_drag_trim_fades_ui_and_fail_closed(tmp_pat
             Path("/tmp/wrk073_track_trim_fades.png").write_bytes(ui.render_png())
     finally:
         studio.close()
+
+
+def test_bug122_track_single_clip_bar_keeps_fade_in_fade_out_visible(tmp_path: Path) -> None:
+    """BUG-122: Selecting a single audio clip hides the Lane Inspector row and keeps Fade In / Fade Out / Trim visible."""
+    from engine.protocol import GuideSynthEngine
+    from ui.gesso_app import GessoStudioApp, _import_gesso
+
+    gesso = _import_gesso()
+    with GessoStudioApp(
+        tmp_path / "bug122_proj",
+        engines={"guide_synth": GuideSynthEngine()},
+        enable_audio=False,
+        start_audio_device=False,
+        auto_sync_external=False,
+    ) as studio:
+        r1 = studio.run_command("render.run phrase_piano voice_piano seed=1", toast=False)
+        r2 = studio.run_command("render.run phrase_piano voice_piano seed=2", toast=False)
+        assert r1.ok and r2.ok
+        tid = str(r1.data["node"]["id"])
+        assert studio.run_command(f"track.add_clip track_song {tid} lane=lane_piano channel=piano beat=0", toast=False).ok
+        cid = studio.controller.graph.get("track_song").payload["clips"][-1]["clip_id"]
+        assert studio.run_command(f"track.trim_clip track_song {cid} fade_in=0.25 fade_out=0.5", toast=False).ok
+        assert studio.run_command("view.focus track_song open_editor=true", toast=False).ok
+        studio._tr_selected_clip_ids = {cid}
+        studio._tr_clipboard = {"clips": [], "autos": []}
+
+        for w, h in ((1280, 720), (1024, 720)):
+            with gesso.HeadlessSession(studio.notebook, w, h, software=True) as ui:
+                msgs = studio.notebook.build_update_messages()
+                ui.apply(msgs)
+                wmap = {wd["id"]: wd for wd in msgs[-1]["doc"]["widgets"]}
+                assert "tr_lane_label_in" not in wmap  # Lane Inspector yields cleanly when clip is selected
+                for req_id in ("btn_tr_make_section", "btn_tr_fade_in", "btn_tr_fade_out", "btn_tr_reset_trim", "btn_play_take"):
+                    assert req_id in wmap, f"{req_id} missing at {w}x{h}"
+                assert wmap["btn_tr_fade_out"]["rect"][0] + wmap["btn_tr_fade_out"]["rect"][2] < wmap["btn_play_take"]["rect"][0]
+                if w >= 1280:
+                    assert wmap["btn_tr_make_section"]["label"] == "⊞ Section"
+
+        # Clicking empty lane / clearing clip selection restores the Lane Inspector cleanly
+        studio._tr_selected_clip_ids.clear()
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            msgs_l = studio.notebook.build_update_messages()
+            ui.apply(msgs_l)
+            wmap_l = {wd["id"]: wd for wd in msgs_l[-1]["doc"]["widgets"]}
+            assert "tr_lane_label_in" in wmap_l
+

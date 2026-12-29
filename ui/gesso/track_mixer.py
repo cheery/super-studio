@@ -416,10 +416,13 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                     return
             if btn == "right":
                 self.open_context_menu(tr.id, sx, sy)
-            elif btn == "left" and tr.is_editable and len(lanes) > 1:
-                self._tr_drag = {
-                    "kind": "lane",
-                    "lane_id": lane_id,
+            elif btn == "left":
+                self._tr_selected_clip_ids.clear()
+                self._tr_selected_auto_ids.clear()
+                if tr.is_editable and len(lanes) > 1:
+                    self._tr_drag = {
+                        "kind": "lane",
+                        "lane_id": lane_id,
                     "last_idx": lane_idx,
                 }
             return
@@ -1344,7 +1347,8 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
             return
         if self._render_selected_auto_inspector_bar(ctx, track, tx=tx, tw=tw, bar_y=bar_y, compact=compact):
             return
-        if sel_lane_obj is not None and track.is_editable:
+        sel_count = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)
+        if sel_lane_obj is not None and track.is_editable and sel_count == 0:
             sc.text(lx_b, bar_y + 9.0, "Lane", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
             lx_b += 34.0
             ln_in_w = 132.0 if not compact else 108.0
@@ -1361,18 +1365,17 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
             sc.rounded_rect(lx_b + 2.0, bar_y + 5.0, 1.0, 22.0, fill=C.from_hex(0x334155))
             lx_b += 10.0
 
-        sel_count = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)
         if track.is_editable and (sel_count > 0 or self._tr_clipboard):
             for wid, lbl, acc, bw_c, enabled_c in [
-                ("btn_tr_sel_from_here", "Sel→", 0x0369A1, 44.0, sel_count > 0),
-                ("btn_tr_copy", "Copy", 0x334155, 44.0, sel_count > 0),
-                ("btn_tr_paste", "Paste", 0x0284C7, 46.0, self._tr_clipboard is not None),
-                ("btn_tr_dup", "Dup", 0x4F46E5, 38.0, sel_count > 0),
-                ("btn_tr_bulk_del", "× Del", 0xDC2626, 48.0, sel_count > 0),
+                ("btn_tr_sel_from_here", "Sel→", 0x0369A1, 42.0, sel_count > 0),
+                ("btn_tr_copy", "Copy", 0x334155, 40.0, sel_count > 0),
+                ("btn_tr_paste", "Paste", 0x0284C7, 44.0, self._tr_clipboard is not None),
+                ("btn_tr_dup", "Dup", 0x4F46E5, 36.0, sel_count > 0),
+                ("btn_tr_bulk_del", "× Del", 0xDC2626, 44.0, sel_count > 0),
             ]:
                 if enabled_c and lx_b + bw_c < tx + tw - 110.0:
                     nb.button(wid, lbl, accent=C.from_hex(acc), rect=(lx_b, bar_y + 3.0, bw_c, 26.0))
-                    lx_b += bw_c + 4.0
+                    lx_b += bw_c + 3.0
             lx_b = self._render_track_variation_buttons(nb, C, track, bar_y, lx_b, tx + tw - 110.0)
         if self._tr_selected_auto_id and lx_b + 86.0 < tx + tw - 110.0:
             nb.button("btn_tr_edit_curve", "✎ Curve", accent=C.from_hex(0x7C3AED), rect=(lx_b, bar_y + 3.0, 74.0, 26.0))

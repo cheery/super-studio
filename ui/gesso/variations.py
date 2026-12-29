@@ -536,30 +536,33 @@ class GessoVariationsMixin(GessoCounterpointMixin):
             and hasattr(src_n.origin, "inputs")
             and bool((src_n.origin.inputs or {}).get("phrase"))
         )
-        btns: list[tuple[str, str, int, float]] = []
+        # Each entry: (widget_id, full_label, compact_label, accent_hex, full_w, compact_w)
+        btns: list[tuple[str, str, str, int, float, float]] = []
         if src_n is not None and src_n.kind == "track":
-            btns.append(("btn_tr_unpack_section", "⊟ Unpack", 0x0D9488, 68.0))
+            btns.append(("btn_tr_unpack_section", "⊟ Unpack", "⊟ Unp", 0x0D9488, 68.0, 50.0))
         else:
-            btns.append(("btn_tr_make_section", "⊞ Section", 0x0D9488, 70.0))
+            btns.append(("btn_tr_make_section", "⊞ Section", "⊞ Sec", 0x0D9488, 70.0, 48.0))
         if can_fork:
-            btns.append(("btn_tr_fork_var", "✦ Fork", 0x10B981, 56.0))
-            btns.append(("btn_tr_cont", "→ Cont", 0x0EA5E9, 56.0))
-        btns.append(("btn_tr_split", "✂ Split", 0xD97706, 56.0))
+            btns.append(("btn_tr_fork_var", "✦ Fork", "✦ Frk", 0x10B981, 54.0, 44.0))
+            btns.append(("btn_tr_cont", "→ Cont", "→ Cnt", 0x0EA5E9, 54.0, 44.0))
+        btns.append(("btn_tr_split", "✂ Split", "✂ Spl", 0xD97706, 54.0, 44.0))
         if len(self._clip_swap_candidates(track, cl)) >= 2:
-            btns.append(("btn_tr_swap_prev", "◀", 0x6366F1, 24.0))
-            btns.append(("btn_tr_swap_next", "▶", 0x6366F1, 24.0))
+            btns.append(("btn_tr_swap_prev", "◀", "◀", 0x6366F1, 22.0, 20.0))
+            btns.append(("btn_tr_swap_next", "▶", "▶", 0x6366F1, 22.0, 20.0))
         ob_v = float(cl.get("offset_beats", 0.0) or 0.0)
         ob_lbl = f"{ob_v:+g}b" if abs(ob_v) > 1e-4 else "±0b"
-        btns.append(("btn_tr_offset_dec", "«¼", 0x0891B2 if abs(ob_v) > 1e-4 else 0x334155, 28.0))
-        btns.append(("btn_tr_offset_reset", ob_lbl, 0x0E7490 if abs(ob_v) > 1e-4 else 0x1E293B, 46.0 if abs(ob_v) > 1e-4 else 36.0))
-        btns.append(("btn_tr_offset_inc", "¼»", 0x0891B2 if abs(ob_v) > 1e-4 else 0x334155, 28.0))
+        btns.append(("btn_tr_offset_dec", "«¼", "«¼", 0x0891B2 if abs(ob_v) > 1e-4 else 0x334155, 26.0, 22.0))
+        btns.append(("btn_tr_offset_reset", ob_lbl, ob_lbl, 0x0E7490 if abs(ob_v) > 1e-4 else 0x1E293B, 44.0 if abs(ob_v) > 1e-4 else 34.0, 38.0 if abs(ob_v) > 1e-4 else 30.0))
+        btns.append(("btn_tr_offset_inc", "¼»", "¼»", 0x0891B2 if abs(ob_v) > 1e-4 else 0x334155, 26.0, 22.0))
         if src_n is not None and src_n.kind == "realization":
             fi = float(cl["fade_in_sec"]) if cl.get("fade_in_sec") is not None else 0.0
             fo = float(cl["fade_out_sec"]) if cl.get("fade_out_sec") is not None else 0.0
             fi_lbl = f"In:{fi:.2g}s" if cl.get("fade_in_sec") is not None else "Fade In"
             fo_lbl = f"Out:{fo:.2g}s" if cl.get("fade_out_sec") is not None else "Fade Out"
-            btns.append(("btn_tr_fade_in", fi_lbl, 0x0284C7 if fi > 0.015 else 0x334155, 62.0))
-            btns.append(("btn_tr_fade_out", fo_lbl, 0x0284C7 if fo > 0.015 else 0x334155, 66.0))
+            fi_cmp = f"In:{fi:.2g}" if cl.get("fade_in_sec") is not None else "In"
+            fo_cmp = f"Out:{fo:.2g}" if cl.get("fade_out_sec") is not None else "Out"
+            btns.append(("btn_tr_fade_in", fi_lbl, fi_cmp, 0x0284C7 if fi > 0.015 else 0x334155, 60.0, 46.0))
+            btns.append(("btn_tr_fade_out", fo_lbl, fo_cmp, 0x0284C7 if fo > 0.015 else 0x334155, 64.0, 50.0))
             is_trimmed = (
                 float(cl.get("trim_start_sec", 0.0) or 0.0) > 1e-4
                 or cl.get("trim_end_sec") is not None
@@ -568,11 +571,17 @@ class GessoVariationsMixin(GessoCounterpointMixin):
                 or abs(ob_v) > 1e-4
             )
             if is_trimmed:
-                btns.append(("btn_tr_reset_trim", "↺ Trim", 0x475569, 54.0))
-        for wid, lbl, acc, bw_b in btns:
-            if lx_b + bw_b < right_limit:
+                btns.append(("btn_tr_reset_trim", "↺ Trim", "↺", 0x475569, 52.0, 26.0))
+        gap = 3.0
+        avail_w = max(0.0, right_limit - lx_b)
+        need_full = sum(b[4] + gap for b in btns)
+        use_compact = need_full > avail_w
+        for wid, lbl_full, lbl_cmp, acc, bw_full, bw_cmp in btns:
+            lbl = lbl_cmp if use_compact else lbl_full
+            bw_b = bw_cmp if use_compact else bw_full
+            if lx_b + bw_b <= right_limit + 1.0:
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=(lx_b, bar_y + 3.0, bw_b, 26.0))
-                lx_b += bw_b + 4.0
+                lx_b += bw_b + gap
         return lx_b
 
     def _cycle_selected_clip_fade(self, ctx: Any, *, edge: str) -> None:

@@ -1,6 +1,12 @@
-# Archived Fixed Defects (`BUG-001` – `BUG-103`, Dec 19–27, 2026)
+# Archived Fixed Defects (`BUG-001` – `BUG-104`, Dec 19–27, 2026)
 
 > Moved verbatim from [BUGS.md](../../BUGS.md) to keep cold-start reads `< 40 KB`.
+
+### BUG-104: `▶ Hear Progression` / `▶ Hear` in `♫ Chd` Harmony Studio Produces Complete Silence When Transport Was Stopped
+- **Status:** fixed (2026-12-27)
+- **Symptom:** Clicking **`▶ Hear Progression`** (or **`▶ Hear`**) in `ƒ Lab → ♫ Chd` flipped the button to `■ Stop` and set `is_playing = True`, but no audio was heard from the speakers whenever playback was stopped beforehand.
+- **Root cause:** `ui/gesso/harmony_lab.py::_toggle_hear_harmony_progression()` published the rendered preview PCM and set `self.audio.advancing = True`, `self.audio.seek(0)`, and `self.is_playing = True`, but omitted `self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)` and `self.audio.playing = True`, leaving the C audio engine muted/stopped (`gestate_host_is_playing == 0` and `control.mix_enabled == 0` after any prior `stop_playback()`); additionally, `ui/gesso/audio.py::flush_live_audio_sync()` did not guard `_lab_chd_hearing`. Added `set_transport_gates(mix_enabled=True, notes_enabled=False)`, `self.audio.playing = True`, and `_live_audio_sync_dirty = False` in `_toggle_hear_harmony_progression()`, and guarded `flush_live_audio_sync()` while `_lab_chd_hearing` is active.
+- **Verification:** Added `test_bug103_clean_default_startup_and_bug104_hear_progression_audio_gates` in `tests/test_wrk083_functional_harmony_and_tone_roles.py` verifying `stop_playback()` (`playing=False`, `mix_enabled=0`) followed by clicking `btn_lab_chd_hear` opens `audio.playing is True`, `audio.control.mix_enabled == 1`, renders non-silent `master_peak > 0.01`, and resists `flush_live_audio_sync(force=True)`; ran `pytest -q tests/test_wrk083_functional_harmony_and_tone_roles.py` and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
 
 ### BUG-103: Launching Super Studio on a Missing/Fresh `default` Project Still Seeds Old 2-Phrase/2-Voice Demo Fixture
 - **Status:** fixed (2026-12-27)
