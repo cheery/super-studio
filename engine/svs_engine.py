@@ -22,6 +22,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from core.vocal_clarity import analyze_vocal_clarity
 from .audio_io import ensure_stereo_f32, read_audio_file
 from .eval import measure_pitch_fidelity
 from .finnish import align_lyrics_to_notes
@@ -277,11 +278,25 @@ class FinnishSVSEngine:
             beats_per_bar=request.beats_per_bar,
         )
         warnings: list[str] = []
+        syl_cnt = 0
         if request.lyrics_text.strip():
             rep = align_lyrics_to_notes(request.lyrics_text, guide_notes)
+            syl_cnt = int(rep.syllable_count)
             warnings.extend(rep.warnings)
 
         p = dict(request.params or {})
+        clarity = analyze_vocal_clarity(
+            [{"start_sec": n.start_sec, "end_sec": n.end_sec, "pitch": n.pitch} for n in guide_notes],
+            syllable_count=syl_cnt,
+            bpm=request.bpm,
+            length_bars=request.length_bars,
+            beats_per_bar=request.beats_per_bar,
+            timbre_ref_path=str(request.reference_audio_path) if request.reference_audio_path else None,
+            params=p,
+        )
+        for c_issue in clarity.issues:
+            if c_issue.severity in ("error", "warn") and c_issue.code != "syllable_overflow":
+                warnings.append(c_issue.message)
         expr_mode = str(p.get("expression_mode", "auto")).strip().lower()
         expr_ckpt_raw = str(p.get("expression_checkpoint_path", "")).strip()
         expr_ckpt: str | None = None

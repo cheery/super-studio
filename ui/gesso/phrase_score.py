@@ -7,6 +7,7 @@ from core.instrument_ranges import (
     analyze_phrase_playability,
     resolve_instrument_range,
 )
+from core.vocal_clarity import analyze_vocal_clarity
 from .shared import *  # noqa: F401,F403
 from .step_elektron import GessoStepElektronMixin
 
@@ -1782,17 +1783,34 @@ class GessoPhraseScoreMixin(GessoStepElektronMixin):
             font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1 if ipa else 0x64748B),
         )
         prosody_hint = None
-        if not is_inst_voice and syls and notes:
-            prosody_rep = analyze_finnish_prosody(lyrics_text, notes, bpm=self._get_bpm())
-            if prosody_rep.hints:
-                prosody_hint = prosody_rep.hints[0]
-        active_warn = (str(report.warnings[0]) if report.warnings else "") or (
-            prosody_hint.message if prosody_hint is not None else ""
+        clarity_rep = None
+        if not is_inst_voice and notes:
+            if syls:
+                prosody_rep = analyze_finnish_prosody(lyrics_text, notes, bpm=self._get_bpm())
+                if prosody_rep.hints:
+                    prosody_hint = prosody_rep.hints[0]
+            if voice is not None and str(voice.payload.get("engine_id", "")) == "finnish_svs":
+                clarity_rep = analyze_vocal_clarity(
+                    notes,
+                    syllable_count=len(syls),
+                    bpm=self._get_bpm(),
+                    length_bars=length_bars,
+                    beats_per_bar=self._phrase_bpb(phrase),
+                    timbre_ref_path=str(voice.payload.get("timbre_ref_path") or "") or None,
+                    voice_name=_display_name(voice),
+                    params=voice.payload.get("default_params") or {},
+                )
+        clarity_warn = clarity_rep.warning_messages[0] if (clarity_rep is not None and clarity_rep.warning_messages) else ""
+        active_warn = (
+            (str(report.warnings[0]) if report.warnings else "")
+            or clarity_warn
+            or (prosody_hint.message if prosody_hint is not None else "")
+            or (clarity_rep.summary if (clarity_rep is not None and clarity_rep.status == "crisp" and syls) else "")
         )
         if active_warn and (not is_inst_voice or syls):
-            if report.warnings:
+            if report.warnings or (clarity_rep is not None and clarity_rep.status == "risk"):
                 b_fill, b_border, b_txt = C(127, 29, 29, 210), C.from_hex(0xF87171), C.from_hex(0xFECACA)
-            elif prosody_hint is not None and prosody_hint.severity == "warn":
+            elif clarity_warn or (prosody_hint is not None and prosody_hint.severity == "warn"):
                 b_fill, b_border, b_txt = C(120, 53, 15, 210), C.from_hex(0xF59E0B), C.from_hex(0xFEF3C7)
             else:
                 b_fill, b_border, b_txt = C(15, 64, 72, 200), C.from_hex(0x2DD4BF), C.from_hex(0xCCFBF1)
