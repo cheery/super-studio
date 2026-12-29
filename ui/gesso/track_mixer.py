@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from .auto_tools import GessoAutomationToolsMixin
+from .mixer_visuals import GessoMixerVisualsMixin
 from .shared import *  # noqa: F401,F403
 
 
-class GessoTrackMixerMixin(GessoAutomationToolsMixin):
+class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerVisualsMixin):
     # --- Phrase Multi-Select & Track Arrangement Helpers (`SPEC-017` + `SPEC-018`) ---
 
     def _transpose_active_phrase_notes(self, ctx: Any, semitones: int) -> None:
@@ -1375,6 +1376,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
 
         q_cnt_mx = self.render_queue_count()
         pv_ch = self._preview_mixer_channel()
+        self._ensure_mixer_visual_state()
         for wid, lbl, acc, rect in [
             ("btn_mix_add_variant", "+ Variant", 0x8B5CF6, (cx + 180.0, 87.0, 78.0, 28.0)),
             ("btn_mix_add_ch", "+ Channel", 0x38BDF8, (cx + 264.0, 87.0, 82.0, 28.0)),
@@ -1383,6 +1385,12 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
                 "♬ Preview" if pv_ch is not None else "+ Preview",
                 0x0F766E if pv_ch is not None else 0x14B8A6,
                 (cx + 352.0, 87.0, 82.0, 28.0),
+            ),
+            (
+                "btn_mix_scope",
+                "∿ Scope",
+                0x0284C7 if self._mix_scope_visible else 0x334155,
+                (cx + 440.0, 87.0, 72.0, 28.0),
             ),
             (
                 "btn_play_track",
@@ -1401,7 +1409,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
-        badge_x = cx + 442.0
+        badge_x = cx + 518.0
         if (self._mon_mono or self._mon_laptop) and badge_x + 128.0 < vw - 390.0:
             mon_tag = "MON: " + "+".join(p for p, on in (("MONO", self._mon_mono), ("LAPTOP", self._mon_laptop)) if on)
             sc.rounded_rect(badge_x, 91.0, 126.0, 20.0, corner_radius=4.0, fill=C.from_hex(0x451A03), border_width=1.0, border_color=C.from_hex(0xF59E0B))
@@ -1409,11 +1417,16 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         elif self._last_export_summary and badge_x + 180.0 < vw - 390.0:
             sc.text(badge_x + 4.0, 95.0, self._last_export_summary[:30], font_size=9.5, mono=True, color=C.from_hex(0x4ADE80))
 
-        # Layout split: Upper Console + Channel Inspector (~56%) + Lower Horizontal All-Param FX Rack (~42%)
+        # Layout split: Upper Console + optional Visual Scope Deck (`SPEC-095`) + Lower Horizontal FX Rack
         body_y = 124.0
         body_h = max(340.0, vh - body_y - 46.0)
-        fx_h = max(188.0, min(220.0, body_h * 0.42))
-        deck_h = max(210.0, body_h - fx_h - 8.0)
+        scope_h = 104.0 if (self._mix_scope_visible and body_h >= 460.0) else 0.0
+        if scope_h > 0.0:
+            fx_h = max(172.0, min(194.0, (body_h - scope_h - 14.0) * 0.42))
+            deck_h = max(190.0, body_h - scope_h - fx_h - 14.0)
+        else:
+            fx_h = max(188.0, min(220.0, body_h * 0.42))
+            deck_h = max(210.0, body_h - fx_h - 8.0)
 
         insp_w = 272.0
         console_w = max(420.0, cw - insp_w - 8.0)
@@ -1676,12 +1689,21 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin):
         else:
             sc.text(ix + 10.0, ry + 8.0, "Tip: Double-click any fader\nfor 0.0 dB or pan for Ctr.\nRight-click dB for DAG menu.", font_size=9.5, mono=True, color=C.from_hex(0x64748B))
 
-        # --- Lower Panel: All-Parameter Reorderable Horizontal FX Rack ---
-        fx_y = body_y + deck_h + 8.0
-        sc.rounded_rect(cx, fx_y, cw, fx_h, corner_radius=8, fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155))
+        # --- Optional Middle Visual Spectrum, EQ Curve & Master LUFS Deck (`SPEC-095`) ---
         fx_id = str(owner_node.payload.get("fx_chain_node_id") or "")
         fx_node = g.get(fx_id) if (fx_id and fx_id in g) else None
         self._fx_active_chain_id = fx_node.id if fx_node is not None else None
+        if scope_h > 0.0:
+            scope_y = body_y + deck_h + 7.0
+            self._render_mixer_scope_deck(sc, nb, C, board, owner_node, fx_node, cx, scope_y, cw, scope_h)
+            fx_y = scope_y + scope_h + 7.0
+        else:
+            self._mix_scope_plot_rect = (0.0, 0.0, 0.0, 0.0)
+            self._mix_scope_lufs_rect = (0.0, 0.0, 0.0, 0.0)
+            fx_y = body_y + deck_h + 8.0
+
+        # --- Lower Panel: All-Parameter Reorderable Horizontal FX Rack ---
+        sc.rounded_rect(cx, fx_y, cw, fx_h, corner_radius=8, fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155))
 
         self._render_fx_chain_header_bar(sc, nb, C, owner_node, fx_node, cx, cw, fx_y)
 

@@ -116,7 +116,193 @@ class StudioControlBlock(ctypes.Structure):
         ("smp_write", ctypes.c_uint32),
         ("smp_read", ctypes.c_uint32),
         ("smp_ring", StudioSampleCmd * 64),
+        ("ana_cap", ctypes.c_uint32),
+        ("ana_write", ctypes.c_uint32),
+        ("ana_buf", ctypes.c_void_p),
+        ("ana_last_host_frame", ctypes.c_int64),
     ]
+
+
+_SPECTRUM_NUM_BANDS = 32
+_ANA_RING_CAP = 4096
+_FFT_SIZE = 2048
+
+
+class LiveSpectrumLufsTracker:
+    """Poll-thread 32-band log-FFT spectrum + ITU-R BS.1770-4 K-weighted live LUFS tracker (`SPEC-095`)."""
+
+    def __init__(self, sample_rate: int = DEFAULT_SAMPLE_RATE, *, num_bands: int = _SPECTRUM_NUM_BANDS) -> None:
+        self.sr = max(8000, int(sample_rate))
+        self.num_bands = max(8, int(num_bands))
+        self._hann = np.hanning(_FFT_SIZE).astype(np.float32)
+        self._hann_norm = float(np.sum(self._hann)) * 0.5
+        freqs = np.fft.rfftfreq(_FFT_SIZE, d=1.0 / float(self.sr))
+        edges = np.geomspace(20.0, min(20000.0, self.sr * 0.48), self.num_bands + 1)
+        self._band_bins: list[tuple[int, int]] = []
+        for k in range(self.num_bands):
+            i0 = int(np.searchsorted(freqs, edges[k], side="left"))
+            i1 = int(np.searchsorted(freqs, edges[k + 1], side="right"))
+            i0 = max(1, min(len(freqs) - 1, i0))
+            i1 = max(i0 + 1, min(len(freqs), i1))
+            self._band_bins.append((i0, i1))
+
+        self.spectrum_db = [-60.0] * self.num_bands
+        self.spectrum_peak_db = [-60.0] * self.num_bands
+        self.peak_db = -96.0
+        self.lufs_momentary = -70.0
+        self.lufs_short = -70.0
+        self.lufs_integrated = -70.0
+
+        # ITU-R BS.1770-4 Stage-1 (+4 dB shelf @ 1681.97 Hz) & Stage-2 (38.14 Hz RLB HPF)
+        self._k1 = self._k_shelf_coeffs(self.sr)
+        self._k2 = self._k_hpf_coeffs(self.sr)
+        self._k_sections = np.ascontiguousarray(np.array([self._k1, self._k2], dtype=np.float64))
+        self._k_state = np.zeros((2, 4), dtype=np.float64)
+        self._z1 = np.zeros((2, 2), dtype=np.float64)  # fallback states
+        self._z2 = np.zeros((2, 2), dtype=np.float64)
+        self._native_lib: Any = None
+
+        self._block_len = max(1, int(round(self.sr * 0.100)))  # 100 ms blocks
+        self._acc_sq = 0.0
+        self._acc_n = 0
+        self._blocks_100ms: deque[float] = deque(maxlen=30)   # 3.0 s short-term window
+        self._int_blocks: list[float] = []                    # 400 ms overlapping blocks for integrated LUFS
+
+    @staticmethod
+    def _k_shelf_coeffs(sr: int) -> tuple[float, float, float, float, float]:
+        # Exact ITU-R BS.1770-4 pre-filter via bilinear transform
+        import math
+        db = 3.999843853973347
+        f0 = 1681.974450955533
+        Q = 0.7071752369554196
+        K = math.tan(math.pi * f0 / float(sr))
+        Vh = 10.0 ** (db / 20.0)
+        Vb = Vh ** 0.4996667741545416
+        a0 = 1.0 + K / Q + K * K
+        b0 = (Vh + Vb * K / Q + K * K) / a0
+        b1 = 2.0 * (K * K - Vh) / a0
+        b2 = (Vh - Vb * K / Q + K * K) / a0
+        a1 = 2.0 * (K * K - 1.0) / a0
+        a2 = (1.0 - K / Q + K * K) / a0
+        return (b0, b1, b2, a1, a2)
+
+    @staticmethod
+    def _k_hpf_coeffs(sr: int) -> tuple[float, float, float, float, float]:
+        import math
+        f0 = 38.13547087602444
+        Q = 0.5003270373238773
+        K = math.tan(math.pi * f0 / float(sr))
+        a0 = 1.0 + K / Q + K * K
+        return (1.0 / a0, -2.0 / a0, 1.0 / a0, 2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0)
+
+    @staticmethod
+    def _biquad_block(x: np.ndarray, c: tuple[float, float, float, float, float], z: np.ndarray) -> np.ndarray:
+        b0, b1, b2, a1, a2 = c
+        y = np.empty_like(x, dtype=np.float64)
+        z0 = z[0].copy()
+        z1 = z[1].copy()
+        for i in range(x.shape[0]):
+            xi = x[i]
+            yi = b0 * xi + z0
+            z0 = b1 * xi - a1 * yi + z1
+            z1 = b2 * xi - a2 * yi
+            y[i] = yi
+        z[0] = np.where(np.abs(z0) < 1e-24, 0.0, z0)
+        z[1] = np.where(np.abs(z1) < 1e-24, 0.0, z1)
+        return y
+
+    @staticmethod
+    def _power_to_lufs(mean_sq_sum: float) -> float:
+        if not np.isfinite(mean_sq_sum) or mean_sq_sum <= 1e-10:
+            return -70.0
+        return max(-70.0, min(6.0, float(-0.691 + 10.0 * np.log10(mean_sq_sum))))
+
+    def reset_integrated(self) -> None:
+        self._int_blocks.clear()
+        self._blocks_100ms.clear()
+        self._acc_sq = 0.0
+        self._acc_n = 0
+        self._k_state.fill(0.0)
+        self._z1.fill(0.0)
+        self._z2.fill(0.0)
+        self.lufs_momentary = -70.0
+        self.lufs_short = -70.0
+        self.lufs_integrated = -70.0
+
+    def ingest(self, new_stereo: np.ndarray | None, window_stereo: np.ndarray | None) -> None:
+        # 1. Update 32-band FFT spectrum from latest 2048-frame window
+        if window_stereo is not None and window_stereo.shape[0] >= _FFT_SIZE:
+            seg = window_stereo[-_FFT_SIZE:]
+            pk = float(np.max(np.abs(seg)))
+            self.peak_db = float(20.0 * np.log10(pk)) if pk > 1e-5 else -96.0
+            mono = 0.5 * (seg[:, 0] + seg[:, 1])
+            spec = np.abs(np.fft.rfft(mono * self._hann)) / max(1.0, self._hann_norm)
+            spec2 = spec * spec
+            for k, (i0, i1) in enumerate(self._band_bins):
+                e = float(np.max(spec2[i0:i1]))
+                raw_db = float(10.0 * np.log10(max(e, 1e-12))) if e > 1e-12 else -60.0
+                raw_db = max(-60.0, min(0.0, raw_db))
+                prev = self.spectrum_db[k]
+                sm = prev + (0.65 if raw_db > prev else 0.24) * (raw_db - prev)
+                self.spectrum_db[k] = sm
+                self.spectrum_peak_db[k] = max(sm, self.spectrum_peak_db[k] - 0.45)
+        else:
+            for k in range(self.num_bands):
+                self.spectrum_db[k] = max(-60.0, self.spectrum_db[k] - 2.2)
+                self.spectrum_peak_db[k] = max(-60.0, self.spectrum_peak_db[k] - 0.65)
+            self.peak_db = -96.0
+
+        # 2. Update ITU-R BS.1770 K-weighted LUFS on new frames
+        if new_stereo is None or new_stereo.shape[0] == 0:
+            return
+        x = np.ascontiguousarray(new_stereo, dtype=np.float64)
+        if self._native_lib is not None and hasattr(self._native_lib, "studio_biquad_stateful_f64"):
+            self._native_lib.studio_biquad_stateful_f64(
+                ctypes.c_void_p(x.ctypes.data),
+                ctypes.c_int64(x.shape[0]),
+                ctypes.c_void_p(self._k_sections.ctypes.data),
+                ctypes.c_void_p(self._k_state.ctypes.data),
+                ctypes.c_int32(2),
+            )
+            y2 = x
+        else:
+            y1 = self._biquad_block(x, self._k1, self._z1)
+            y2 = self._biquad_block(y1, self._k2, self._z2)
+        # Sum of L^2 + R^2 per sample (ITU-R BS.1770 stereo weights = 1.0, 1.0)
+        sq = y2[:, 0] * y2[:, 0] + y2[:, 1] * y2[:, 1]
+        pos = 0
+        total = sq.shape[0]
+        while pos < total:
+            need = self._block_len - self._acc_n
+            take = min(need, total - pos)
+            self._acc_sq += float(np.sum(sq[pos : pos + take]))
+            self._acc_n += take
+            pos += take
+            if self._acc_n >= self._block_len:
+                blk_p = self._acc_sq / float(self._block_len)
+                self._blocks_100ms.append(blk_p)
+                self._acc_sq = 0.0
+                self._acc_n = 0
+                if len(self._blocks_100ms) >= 4:
+                    m_p = float(np.mean(list(self._blocks_100ms)[-4:]))
+                    self.lufs_momentary = self._power_to_lufs(m_p)
+                    # Absolute gate at -70 LUFS for integrated loudness
+                    if self.lufs_momentary > -70.0:
+                        self._int_blocks.append(m_p)
+                        if len(self._int_blocks) > 12000:
+                            self._int_blocks = self._int_blocks[-12000:]
+                else:
+                    self.lufs_momentary = self._power_to_lufs(float(np.mean(self._blocks_100ms)))
+                self.lufs_short = self._power_to_lufs(float(np.mean(self._blocks_100ms)))
+                if self._int_blocks:
+                    arr_b = np.asarray(self._int_blocks, dtype=np.float64)
+                    ungated = self._power_to_lufs(float(np.mean(arr_b)))
+                    rel_gate_p = 10.0 ** (((ungated - 10.0) + 0.691) / 10.0)
+                    gated = arr_b[arr_b >= rel_gate_p]
+                    if gated.size > 0:
+                        self.lufs_integrated = self._power_to_lufs(float(np.mean(gated)))
+                    else:
+                        self.lufs_integrated = ungated
 
 
 class StudioNoteEvent(ctypes.Structure):
@@ -435,6 +621,16 @@ class LiveAudioEngine:
         self._rec_frames_written: int = 0
         self._rec_stop_ev = threading.Event()
         self._rec_thread: threading.Thread | None = None
+
+        # Lock-free 4096-frame stereo master analyzer ring (`SPEC-095` / `WRK-105`)
+        self._ana_np = np.zeros((_ANA_RING_CAP, 2), dtype=np.float32)
+        self._ana_read: int = 0
+        self._ana_tracker = LiveSpectrumLufsTracker(self.sample_rate)
+        self._ana_tracker._native_lib = self.lib
+        self.control.ana_buf = ctypes.c_void_p(self._ana_np.ctypes.data)
+        self.control.ana_cap = ctypes.c_uint32(_ANA_RING_CAP)
+        self.control.ana_write = ctypes.c_uint32(0)
+        self.control.ana_last_host_frame = ctypes.c_int64(-1)
 
     def __enter__(self) -> "LiveAudioEngine":
         return self
@@ -856,6 +1052,40 @@ class LiveAudioEngine:
                 self._host, int(start_frame or 0), int(end_frame or 0)
             )
 
+    def reset_lufs(self) -> None:
+        """Reset integrated & short-term live LUFS measurement cleanly (`SPEC-095`)."""
+        self._ana_tracker.reset_integrated()
+
+    def _poll_analyzer_ring(self) -> None:
+        if self._closed or self._ana_np is None:
+            return
+        w = int(self.control.ana_write)
+        r = int(self._ana_read)
+        avail = (w - r) & 0xFFFFFFFF
+        if avail == 0:
+            self._ana_tracker.ingest(None, None)
+            return
+        cap = _ANA_RING_CAP
+        if avail > cap:
+            r = (w - cap) & 0xFFFFFFFF
+            avail = cap
+        # Extract newly written stereo frames
+        r0 = r % cap
+        if r0 + avail <= cap:
+            new_seg = self._ana_np[r0 : r0 + avail].copy()
+        else:
+            p1 = cap - r0
+            new_seg = np.concatenate((self._ana_np[r0:], self._ana_np[: avail - p1]), axis=0)
+        self._ana_read = w
+        # Extract latest 2048-frame FFT window ending at `w`
+        w0 = (w - _FFT_SIZE) % cap
+        if w0 + _FFT_SIZE <= cap:
+            win_seg = self._ana_np[w0 : w0 + _FFT_SIZE].copy()
+        else:
+            p1 = cap - w0
+            win_seg = np.concatenate((self._ana_np[w0:], self._ana_np[: _FFT_SIZE - p1]), axis=0)
+        self._ana_tracker.ingest(new_seg, win_seg)
+
     def poll_meters(self) -> dict[str, Any]:
         """Lock-free 30 Hz meter snapshot for Gesso `patch_overlay`."""
         if self._closed:
@@ -865,10 +1095,17 @@ class LiveAudioEngine:
                 "master_peak": 0.0,
                 "master_rms": 0.0,
                 "bands": [0.0] * 8,
+                "spectrum_db": [-60.0] * _SPECTRUM_NUM_BANDS,
+                "spectrum_peak_db": [-60.0] * _SPECTRUM_NUM_BANDS,
+                "lufs_momentary": -70.0,
+                "lufs_short": -70.0,
+                "lufs_integrated": -70.0,
+                "peak_db": -96.0,
                 "channel_peaks": {},
                 "underruns": 0,
                 "worst_us": 0,
             }
+        self._poll_analyzer_ring()
         n_bands = int(self.lib.gestate_host_bands())
         bands = [float(self.lib.gestate_host_band(self._host, k)) for k in range(n_bands)]
         ch_peaks: dict[str, tuple[float, float]] = {}
@@ -895,6 +1132,12 @@ class LiveAudioEngine:
             "master_rms": float(self.lib.gestate_host_rms(self._host)),
             "audition_peak": (aud_l, aud_r),
             "bands": bands,
+            "spectrum_db": list(self._ana_tracker.spectrum_db),
+            "spectrum_peak_db": list(self._ana_tracker.spectrum_peak_db),
+            "lufs_momentary": float(self._ana_tracker.lufs_momentary),
+            "lufs_short": float(self._ana_tracker.lufs_short),
+            "lufs_integrated": float(self._ana_tracker.lufs_integrated),
+            "peak_db": float(self._ana_tracker.peak_db),
             "channel_peaks": ch_peaks,
             "underruns": self.underruns,
             "worst_us": int(self.lib.gestate_host_take_worst(self._host)),

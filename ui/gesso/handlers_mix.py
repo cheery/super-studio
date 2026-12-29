@@ -749,6 +749,18 @@ class GessoMixHandlersMixin:
         def _on_mix_preview_ring(ctx: Any) -> None:
             self._toggle_preview_ring(ctx)
 
+        @nb.on_click("btn_mix_scope")
+        def _on_mix_scope(ctx: Any) -> None:
+            self._ensure_mixer_visual_state()
+            self._mix_scope_visible = not self._mix_scope_visible
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_mix_lufs_reset")
+        def _on_mix_lufs_reset(ctx: Any) -> None:
+            if self.audio is not None and hasattr(self.audio, "reset_lufs"):
+                self.audio.reset_lufs()
+            self._render_studio(ctx)
+
         @nb.on_click("btn_mix_bounce")
         def _on_mix_bounce(ctx: Any) -> None:
             bd = self._active_mix_board()

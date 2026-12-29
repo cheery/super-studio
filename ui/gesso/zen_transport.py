@@ -836,6 +836,7 @@ class GessoZenTransportMixin:
                                 mx + 1.0, my + mh - 1.0 - fh, max(2.0, mw - 2.0), fh, corner_radius=2.0,
                                 fill=self.gesso.Color.from_hex(bar_col),
                             )
+                self._draw_mixer_scope_overlay(ov, m)
 
         # Zen Mode Pinned Track Scrubber playhead (`SPEC-046`)
         if self.is_playing and self.zen_mode and self.play_mode == "track" and self._zen_scrub_rect[2] > 10.0:

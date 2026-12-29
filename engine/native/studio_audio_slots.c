@@ -73,6 +73,12 @@ typedef struct {
     volatile uint32_t smp_write;
     volatile uint32_t smp_read;
     studio_sample_cmd smp_ring[STUDIO_SAMPLE_RING];
+
+    /* Lock-free stereo master analyzer ring (`SPEC-095` / `WRK-105`, zero-alloc FFT + LUFS tap). */
+    volatile uint32_t ana_cap;
+    volatile uint32_t ana_write;
+    float *ana_buf;
+    volatile int64_t ana_last_host_frame;
 } studio_control_block;
 
 extern int64_t gestate_host_frames(void *h);
@@ -736,10 +742,33 @@ static inline void studio_rec_capture(studio_control_block *ctrl, const float *o
     }
 }
 
+static inline void studio_ana_capture(studio_control_block *ctrl, const float *out,
+                                      int64_t n, int is_mix) {
+    if (!ctrl || !ctrl->ana_buf || ctrl->ana_cap == 0 || n <= 0) {
+        return;
+    }
+    uint32_t cap = ctrl->ana_cap;
+    int64_t hf = ctrl->rec_host ? gestate_host_frames(ctrl->rec_host) : -2;
+    int same_block = (is_mix && hf >= 0 && hf == ctrl->ana_last_host_frame);
+    uint32_t w = ctrl->ana_write;
+    uint32_t base_w = same_block ? (w - (uint32_t)n) : w;
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t idx = (base_w + (uint32_t)i) % cap;
+        ctrl->ana_buf[idx * 2] = out[i * 2];
+        ctrl->ana_buf[idx * 2 + 1] = out[i * 2 + 1];
+    }
+    __sync_synchronize();
+    if (!same_block) {
+        ctrl->ana_last_host_frame = hf;
+        ctrl->ana_write = w + (uint32_t)n;
+    }
+}
+
 void studio_render_block_f32(void *state, float *out, int64_t n, void *control) {
     studio_control_block *ctrl = (studio_control_block *)control;
     render_core((studio_slot_state *)state, out, n, ctrl, 0, 1.0, 1.0);
     studio_rec_capture(ctrl, out, n, 0);
+    studio_ana_capture(ctrl, out, n, 0);
 }
 
 /* Host.c ABI entry point 2: accumulate ramped stereo interleaved float32 for click-free crossfade. */
@@ -748,6 +777,7 @@ void studio_render_block_mix_f32(void *state, float *out, int64_t n, void *contr
     studio_control_block *ctrl = (studio_control_block *)control;
     render_core((studio_slot_state *)state, out, n, ctrl, 1, g0, g1);
     studio_rec_capture(ctrl, out, n, 1);
+    studio_ana_capture(ctrl, out, n, 1);
 }
 
 /* Fast GIL-free native DSP kernels for `engine/mixer_dsp.py` (`BUG-038`).
@@ -799,5 +829,40 @@ void studio_compressor_env_f64(const double *block_rms, double *env_out,
         double v = block_rms[i];
         cur = (v > cur) ? (atk_coeff * cur + one_m_atk * v) : (rel_coeff * cur + one_m_rel * v);
         env_out[i] = cur;
+    }
+}
+
+/* Stateful stereo biquad cascade for 30 Hz ITU-R BS.1770 K-weighted live LUFS (`SPEC-095`). */
+void studio_biquad_stateful_f64(double *stereo, int64_t frames,
+                                const double *sections_5xn, double *state_4xn,
+                                int32_t n_sections) {
+    if (!stereo || !sections_5xn || !state_4xn || frames <= 0 || n_sections <= 0) return;
+    for (int32_t s = 0; s < n_sections; s++) {
+        const double b0 = sections_5xn[s * 5 + 0];
+        const double b1 = sections_5xn[s * 5 + 1];
+        const double b2 = sections_5xn[s * 5 + 2];
+        const double a1 = sections_5xn[s * 5 + 3];
+        const double a2 = sections_5xn[s * 5 + 4];
+        double z1_l = state_4xn[s * 4 + 0];
+        double z2_l = state_4xn[s * 4 + 1];
+        double z1_r = state_4xn[s * 4 + 2];
+        double z2_r = state_4xn[s * 4 + 3];
+        for (int64_t i = 0; i < frames; i++) {
+            double xl = stereo[i * 2];
+            double yl = b0 * xl + z1_l;
+            z1_l = b1 * xl - a1 * yl + z2_l;
+            z2_l = b2 * xl - a2 * yl;
+            stereo[i * 2] = yl;
+
+            double xr = stereo[i * 2 + 1];
+            double yr = b0 * xr + z1_r;
+            z1_r = b1 * xr - a1 * yr + z2_r;
+            z2_r = b2 * xr - a2 * yr;
+            stereo[i * 2 + 1] = yr;
+        }
+        state_4xn[s * 4 + 0] = fabs(z1_l) < 1e-25 ? 0.0 : z1_l;
+        state_4xn[s * 4 + 1] = fabs(z2_l) < 1e-25 ? 0.0 : z2_l;
+        state_4xn[s * 4 + 2] = fabs(z1_r) < 1e-25 ? 0.0 : z1_r;
+        state_4xn[s * 4 + 3] = fabs(z2_r) < 1e-25 ? 0.0 : z2_r;
     }
 }

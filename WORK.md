@@ -8,11 +8,6 @@
 
 ## Next (Ordered Roadmap)
 
-### WRK-105: [Local] Mixer Visual Mixing Support (Real-Time FFT Spectrum, EQ Curve Overlay & Live Master LUFS Meter)
-- **Because:** Diagnosing low-mid mud, sub-bass buildup, and `-14 LUFS` streaming loudness currently relies purely on ears and offline bounce metrics rather than live visual feedback while adjusting EQ/HPF/levels in the Mixer Console.
-- **Spec:** *(write `specs/095-mixer-spectrum-eq-and-lufs.md` before coding)*
-- **Postcondition:** Real-time low-overhead FFT frequency spectrum + overlaid `HPF`/`EQ3` response curve on the selected Mixer channel inspector plus live ITU-R BS.1770 short-term/integrated LUFS readout on Master Bus, rendered cleanly in Gesso without audio-thread allocations or frame drops.
-
 ### WRK-106: [Local] Non-Destructive Audio Clip Time-Stretch & Pitch-Shift (`take.stretch` / Track BPM Match)
 - **Because:** Imported `.mp3`/`.wav` loops (`BUG-121`) and recorded mic takes often have a different tempo or pitch than the active `#project.bpm` / `#project.key`, and currently cannot be time-stretched or pitch-shifted inside Super Studio.
 - **Spec:** *(write `specs/096-audio-clip-timestretch-and-pitch.md` before coding)*
@@ -31,6 +26,11 @@
 ## Done
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-088`, `WRK-058`, `WRK-007-full`, `WRK-012`, `WRK-013`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-105: [Local] Mixer Visual Mixing Support (Real-Time FFT Spectrum, EQ Curve Overlay & Live Master LUFS Meter) (`SPEC-095`)
+- **Because:** Diagnosing low-mid mud, sub-bass buildup, and `-14 LUFS` streaming loudness previously relied purely on ears and offline bounce metrics rather than live visual feedback while adjusting EQ/HPF/levels in the Mixer Console.
+- **Spec:** `specs/095-mixer-spectrum-eq-and-lufs.md`
+- **Postcondition:** Shipped pure-stdlib analytical biquad transfer curve & LUFS zone classifier (`core/eq_curve.py`, `G06` clean, matching `engine/mixer_dsp.py` `hpf` + `eq3` to `< 0.05 dB`), lock-free 4096-frame stereo analyzer ring tap + fast stateful C biquad kernel `studio_biquad_stateful_f64` (`engine/native/studio_audio_slots.c`, zero audio-thread allocations/locks), 32-band log-spaced FFT spectrum (`20 Hz – 20 kHz`) with peak-hold + ITU-R BS.1770-4 K-weighted Momentary/Short-Term/Integrated LUFS tracker (`engine/live_audio.py::LiveSpectrumLufsTracker`, `< 1 ms/poll`), and toggleable `∿ Scope` Mixer Visual Deck (`ui/gesso/mixer_visuals.py` wired into `track_mixer.py`, `zen_transport.py`, `handlers_mix.py`) rendering live 30 Hz FFT bars + selected-channel glowing EQ/HPF curve + Master LUFS target gauge & `↺` reset — verified by `tests/test_wrk105_mixer_spectrum_eq_lufs.py` + `tests/test_wrk097_mixer_send_automation.py` (`6 passed in 3.42s`), visually inspected `/tmp/wrk105_mixer_spectrum_eq_lufs.png` (`1280×720`, crisp 32-band spectrum, glowing HPF+EQ3 curve, emerald `-14.1 LUFS` target gauge, zero overlap/tofu), and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
 
 ### WRK-104: [Local] Take Editing Provenance-DAG Audit & Live Derived Take Operations (Thaw-Before-Edit Enforcement) (`SPEC-094`)
 - **Because:** Take Editor operations (`take.trim`, `take.trim_silence`, `take.split`, `take.normalize`, `take.denoise`, `take.reverse`) previously created detached `origin=None` copies with passive metadata tags instead of live Provenance-DAG `Derivation` nodes, breaking DAG edges, automatic `STALE` / `↻ Recompute` propagation, and explicit `Thaw`-before-edit visibility in Take Inspector.
