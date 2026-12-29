@@ -479,12 +479,26 @@ class GessoAudioTrackMixin:
             self._live_audio_sync_dirty, self._live_audio_sync_at = True, 0.0
         return True
 
-    def _start_track_playback_worker(self, req_seq: int, start_frame: int = 0) -> None:
+    def _track_cursor_start_frame(self) -> int:
+        """Convert Track cursor beat (`_tr_cursor_beat`) to sample frame honoring TempoMap (`WRK-111`)."""
+        cur_b = getattr(self, "_tr_cursor_beat", None)
+        if cur_b is None or float(cur_b) <= 1e-4 or self.audio is None:
+            return 0
+        sr = self.audio.sample_rate
+        tm = getattr(self, "_live_track_tempo_map", None)
+        if tm is not None and not getattr(tm, "is_constant", True):
+            sec = float(tm.beat_to_sec(float(cur_b)))
+        else:
+            sec = float(cur_b) * (60.0 / max(30.0, float(self._get_bpm())))
+        return max(0, int(round(sec * sr)))
+
+    def _start_track_playback_worker(self, req_seq: int, start_frame: int = 0, use_cursor: bool = False) -> None:
         """Prepare a cold multi-channel Track scene off the UI thread so Play shows `⏳ Loading` instantly (`BUG-038`)."""
         try:
             if req_seq != self._play_req_seq:
                 return
-            ok = self._sync_audio_for_track(start_frame_override=start_frame if start_frame > 0 else None)
+            init_sf = self._track_cursor_start_frame() if (use_cursor and start_frame <= 0) else start_frame
+            ok = self._sync_audio_for_track(start_frame_override=init_sf if init_sf > 0 else None)
             with self.controller._lock:
                 if req_seq != self._play_req_seq:
                     return
@@ -505,7 +519,8 @@ class GessoAudioTrackMixin:
                         self._sync_audio_for_melody()
                         self._warm_track_sig = None
                 if self.audio is not None:
-                    target_f = self._apply_track_start_loop(start_frame) if ok else 0
+                    eff_sf = self._track_cursor_start_frame() if (ok and use_cursor and start_frame <= 0) else start_frame
+                    target_f = self._apply_track_start_loop(eff_sf) if ok else 0
                     self.audio.set_transport_gates(mix_enabled=True, notes_enabled=(not ok))
                     self.audio.advancing = True
                     self.audio.seek(target_f)
@@ -531,6 +546,7 @@ class GessoAudioTrackMixin:
         req_seq = self._play_req_seq
         self._play_loading = False
         sf = max(0, int(start_frame))
+        use_track_cursor = (mode == "track" and sf == 0)
         if mode == "phrase_ctx":
             self.pr_draft_inject_enabled = True
             p_ctx, _ci, _cn = self._current_phrase_track_context()
@@ -559,6 +575,8 @@ class GessoAudioTrackMixin:
         self._live_realization_sig = None
         if self.audio is not None:
             if mode == "track":
+                if use_track_cursor:
+                    sf = self._track_cursor_start_frame()
                 tsig = self._active_track_live_sig()
                 # Fast-path (< 1 ms): track scene is already warm in Gestate C memory!
                 if tsig is not None and self._warm_track_sig == tsig:
@@ -580,7 +598,7 @@ class GessoAudioTrackMixin:
                     self.status_message = "Loading..."
                     threading.Thread(
                         target=self._start_track_playback_worker,
-                        args=(req_seq, sf),
+                        args=(req_seq, 0 if use_track_cursor else sf, use_track_cursor),
                         name="super-studio-track-play-prep",
                         daemon=True,
                     ).start()
@@ -600,6 +618,9 @@ class GessoAudioTrackMixin:
                             self._sync_audio_for_melody()
                     else:
                         self._sync_audio_for_melody()
+                elif use_track_cursor:
+                    # Recompute after cold sync so TempoMap tracks resolve exact cursor frame
+                    sf = self._track_cursor_start_frame()
             elif mode == "score":
                 if self._begin_score_playback(req_seq, sf):
                     return

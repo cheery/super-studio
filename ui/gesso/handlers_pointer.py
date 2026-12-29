@@ -820,6 +820,15 @@ class GessoPointerHandlersMixin:
                 self.run_command(format_command("view.focus", self.focal_node_id, open_editor=True), ctx=ctx, toast=False)
                 return
 
+            if key == "Home":
+                focal = self._focal_node()
+                if focal is not None and focal.kind in ("track", "mix_board", "mix_channel", "fx_chain"):
+                    self._set_track_cursor_beat(0.0)
+                    self.tr_left_beat = 0.0
+                    if self.is_playing and self.play_mode == "track" and self.audio is not None:
+                        self.audio.seek(0)
+                    return
+
             if key == "Space":
                 focal = self._focal_node()
                 if focal is not None and focal.kind in ("track", "mix_board", "mix_channel", "fx_chain"):

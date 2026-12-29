@@ -17,6 +17,11 @@
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-091`, `WRK-058`, `WRK-007-full`, `WRK-012`, `WRK-013`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
 
+### WRK-111: [Local] Track Playback from Cursor (`_tr_cursor_beat`) & `Home` Return-to-Start
+- **Because:** Clicking `▶ Play` / `▶ Track` or pressing `Space` in Track or Mixer view always started playback from Bar 1 (frame 0) even after the musician placed the Track cursor (`_tr_cursor_beat`) at a later bar.
+- **Spec:** *(Transport ergonomics refinement on existing `LiveAudioEngine.seek()` & `_tr_cursor_beat` seam)*
+- **Postcondition:** Shipped `_track_cursor_start_frame()` in `ui/gesso/audio_track.py` (honoring TempoMap + cold async worker + warm fast-path replay), updated `_apply_track_start_loop()` in `ui/gesso/zen_transport.py` so Track Play/Space starts cleanly from `_tr_cursor_beat` (inside loop -> cursor, outside loop -> loop start, past audio end -> wrap cleanly to Bar 1, leaving `phrase_ctx`/`score_ctx` starts untouched and preserving `_tr_cursor_beat` on Stop), and wired `Home` in `ui/gesso/handlers_pointer.py` to jump cursor & scroll back to Bar 1 (`0.0`, seeking live if playing) — verified by `tests/test_wrk111_track_play_from_cursor.py` + Track Loop suites (`9 passed in 4.07s`) and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
+
 ### WRK-110: [Local] Random Instrument Picker (`voice.random`, Cartridge Browser `✦ Rnd` & Voice Editor `✦ Rnd`)
 - **Because:** Musicians exploring Super Studio's 35+ WASM Synth & FX cartridges want a playful 1-click way to roll a random instrument (or FX) for creative serendipity instead of manually scrolling through lists.
 - **Spec:** *(UI & CommandBus enhancement building on `SPEC-053` Cartridge Browser and `voice.create`/`voice.set_engine`)*
