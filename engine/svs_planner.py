@@ -424,35 +424,38 @@ def plan_phrase_frames(
         nt_start = max(0.0, nt.start_sec + rubato)
         nt_end = max(nt_start + 0.04, nt.end_sec)
 
-        # 0. Finnish Word-Boundary Clarity (`SPEC-048` / `WRK-050`):
+        # 0. Finnish Word-Boundary Clarity (`SPEC-048` / `WRK-050`, fast-note guard `SPEC-093` / `WRK-102`):
         # Carve a natural `<sil>` glottal-onset / punctuation micro-breath on touching legato joins
         # so vowel-initial words (`"ja esteet"`, `"kun aamu"`), apostrophe hiatus (`"vaa'an"`),
         # and punctuation breaks stay articulate without breaking mid-word geminates.
-        # Ear-verified on `finnish_svs_v2`: `<sil>` gaps < 55 ms can mimic unvoiced stop closures
-        # (`t`/`s`), so only emit clean >= 65-95 ms breathy resets when the preceding note has room!
+        # Ear-verified on `finnish_svs_v2/v3`: `<sil>` gaps < 55 ms can mimic unvoiced stop closures
+        # (`t`/`s`), while carving 70–105 ms out of fast `< 220 ms` notes starves syllables below
+        # the `145 ms` intelligibility floor (`WRK-099`), so suppress non-punctuation carving on fast
+        # passages and preserve >= 62% of the preceding vowel duration.
         boundary_gap = 0.0
         if word_boundary_clarity and idx > 0 and not is_ext and not has_preceding_rest and raw_spans:
             prev_ipa = raw_spans[-1][0]
             prev_was_coda = not is_vowel_ipa(prev_ipa)
             prev_was_voiced_coda = prev_was_coda and (prev_ipa not in _UNVOICED_IPA)
+            fast_join = min(prev_note_dur, note_dur) < 0.22
 
-            if sg.is_word_start and sg.preceded_by_pause_punct:
+            if sg.is_word_start and sg.preceded_by_pause_punct and prev_note_dur >= 0.22:
                 boundary_gap = 0.105 if sg.pause_strength == "major" else 0.085
-            if (sg.is_word_start and not onset) or sg.has_apostrophe_hiatus:
+            if not fast_join and ((sg.is_word_start and not onset) or sg.has_apostrophe_hiatus):
                 if prev_was_voiced_coda:
                     boundary_gap = max(boundary_gap, 0.075)
                 elif is_vowel_ipa(prev_ipa):
                     boundary_gap = max(boundary_gap, 0.090)
                 else:
                     boundary_gap = max(boundary_gap, 0.070)
-            elif sg.is_word_start and onset and prev_was_coda and prev_note_dur >= 0.36 and note_dur >= 0.36:
+            elif not fast_join and sg.is_word_start and onset and prev_was_coda and prev_note_dur >= 0.36 and note_dur >= 0.36:
                 boundary_gap = max(boundary_gap, 0.068)
 
             if boundary_gap > 0.0:
                 last_ipa, ls0, ls1, lp, lv, lni, lps, lpe = raw_spans[-1]
-                min_prev_floor = 0.080 if is_vowel_ipa(last_ipa) else 0.042
+                min_prev_floor = max(0.080, 0.62 * prev_note_dur) if is_vowel_ipa(last_ipa) else 0.042
                 avail_prev = max(0.0, (ls1 - ls0) - min_prev_floor)
-                max_push = max(0.0, (nt_end - 0.105) - ls1)
+                max_push = max(0.0, (nt_end - max(0.105, 0.62 * note_dur)) - ls1)
                 # Only insert the `<sil>` reset if we can fit a clean >= 60 ms breath (never a 25-45 ms phantom stop!)
                 if avail_prev + max_push >= 0.060:
                     eff_gap = min(boundary_gap, avail_prev + max_push)
@@ -778,3 +781,290 @@ def sample_disjoint_ref_crop(
     lo, hi = gen.choice(candidates)
     start = gen.uniform(lo, hi) if hi > lo else lo
     return round(start, 4), round(start + ref_dur_sec, 4)
+
+
+# ---------------------------------------------------------------------------
+# SVS-4: Zero-Retrain Clarity Inference Helpers (`SPEC-093` / `WRK-102`)
+# ---------------------------------------------------------------------------
+
+
+def compute_svs_active_window(
+    notes: Sequence[Any],
+    duration_sec: float,
+    *,
+    bpm: float = 120.0,
+    tail_pad_sec: float = 0.55,
+    min_trim_saving_sec: float = 0.40,
+) -> tuple[float, bool]:
+    """Compute `(active_duration_sec, was_trimmed)` excluding empty trailing bars (`SPEC-093`).
+
+    Synthesizing only up to `last_note_end + tail_pad_sec` prevents DiT RoPE extrapolation
+    from hallucinating `-46 dB` room/breath noise over empty trailing bars while preserving
+    natural vocal release tails.
+    """
+    dur = max(0.05, float(duration_sec))
+    if not notes:
+        return dur, False
+    try:
+        norm = _normalize_score_notes(notes, bpm=bpm)
+    except Exception:
+        return dur, False
+    if not norm:
+        return dur, False
+    last_end = max(n.end_sec for n in norm)
+    desired = min(dur, max(0.25, last_end + max(0.15, float(tail_pad_sec))))
+    if dur - desired >= max(0.05, float(min_trim_saving_sec)):
+        return round(desired, 4), True
+    return dur, False
+
+
+@dataclass(frozen=True)
+class SVSChunkPlan:
+    """One self-contained SVS synthesis chunk shifted to local time `[0, end_sec - start_sec]`."""
+
+    chunk_index: int
+    start_sec: float
+    end_sec: float
+    notes_local: tuple[dict[str, Any], ...]
+    lyrics_text: str
+    fade_in_sec: float = 0.0
+    fade_out_sec: float = 0.0
+
+    @property
+    def duration_sec(self) -> float:
+        return max(0.05, round(self.end_sec - self.start_sec, 4))
+
+
+def _reconstruct_chunk_lyrics(
+    word_tokens: Sequence[Any],
+    word_indices: Sequence[int],
+    fallback_vowel: str = "aa",
+) -> str:
+    """Reconstruct exact Finnish lyrics substring for a contiguous slice of word indices."""
+    if not word_indices or not word_tokens:
+        return fallback_vowel
+    by_idx = {int(w.word_index): w for w in word_tokens}
+    parts: list[str] = []
+    seen: set[int] = set()
+    for wi in word_indices:
+        if wi in seen or wi not in by_idx:
+            continue
+        seen.add(wi)
+        wt = by_idx[wi]
+        if parts and getattr(wt, "preceded_by_pause_punct", False):
+            parts[-1] = parts[-1] + ("," if getattr(wt, "pause_strength", "minor") != "major" else ".")
+        parts.append(str(wt.word))
+    return " ".join(parts) if parts else fallback_vowel
+
+
+def plan_svs_chunks(
+    notes: Sequence[Mapping[str, Any]],
+    lyrics_text: str,
+    active_duration_sec: float,
+    *,
+    bpm: float = 120.0,
+    max_chunk_sec: float = 10.5,
+    min_chunk_sec: float = 3.5,
+    min_rest_gap_sec: float = 0.22,
+) -> list[SVSChunkPlan]:
+    """Split a long (`> max_chunk_sec`) SVS phrase into RoPE-safe chunks at natural rest gaps (`SPEC-093`).
+
+    Syllables are paired across the ENTIRE phrase first so chunking never breaks word boundaries,
+    melismas, or Finnish quantity/overflow alignment. When the phrase fits within `max_chunk_sec + 0.5`
+    or has no safe inter-note gap, returns a single chunk covering `[0.0, active_duration_sec]`.
+    """
+    dur = max(0.05, float(active_duration_sec))
+    raw_notes = sorted(
+        (dict(n) for n in (notes or ())),
+        key=lambda n: (float(n.get("start_sec", 0.0)), int(n.get("pitch", 60))),
+    )
+    if len(raw_notes) < 2 or dur <= max_chunk_sec + 0.5:
+        return [
+            SVSChunkPlan(
+                chunk_index=0,
+                start_sec=0.0,
+                end_sec=dur,
+                notes_local=tuple(raw_notes),
+                lyrics_text=str(lyrics_text or ""),
+                fade_in_sec=0.0,
+                fade_out_sec=0.0,
+            )
+        ]
+
+    word_tokens = extract_lyric_word_tokens(lyrics_text)
+    syl_groups = _lyrics_to_syllable_ipa_groups(lyrics_text)
+    n_notes = len(raw_notes)
+    n_syl = len(syl_groups)
+
+    # Map each note index -> word_index (None if empty lyrics or trailing melisma)
+    note_word_idx: list[int | None] = []
+    note_is_word_end: list[bool] = []
+    if n_syl == 0:
+        note_word_idx = [None] * n_notes
+        note_is_word_end = [True] * n_notes
+    else:
+        for i in range(n_notes):
+            if i < n_syl:
+                sg = syl_groups[i]
+                note_word_idx.append(int(sg.word_index))
+                note_is_word_end.append(bool(sg.is_word_end))
+            else:
+                # Melisma extension on final syllable: stays attached to final word
+                note_word_idx.append(int(syl_groups[-1].word_index))
+                note_is_word_end.append(i == n_notes - 1)
+        if n_syl > n_notes:
+            # Overflow syllables all sit on the final note
+            note_is_word_end[-1] = True
+
+    # Greedily select clean split indices between note `i` and note `i + 1`
+    split_after_indices: list[int] = []
+    chunk_start_idx = 0
+    chunk_win_start = 0.0
+
+    while chunk_start_idx < n_notes - 1:
+        chunk_rem_end = dur - chunk_win_start
+        if chunk_rem_end <= max_chunk_sec + 0.5:
+            break
+        # Candidate split points `i` (between note `i` and `i + 1`) where `note[i].end_sec` fits in window
+        best_i = -1
+        best_score = -1.0
+        for i in range(chunk_start_idx, n_notes - 1):
+            n_end = float(raw_notes[i]["end_sec"])
+            n_next_start = float(raw_notes[i + 1]["start_sec"])
+            gap = n_next_start - n_end
+            span = n_end - chunk_win_start
+            if span < min_chunk_sec * 0.5:
+                continue
+            if span > max_chunk_sec:
+                break
+            if gap < 0.08:
+                continue
+            # Strongly prefer clean word boundaries (never split mid-word when a word-boundary rest exists!)
+            is_wb = (
+                note_word_idx[i] is None
+                or note_word_idx[i + 1] is None
+                or (note_is_word_end[i] and note_word_idx[i] != note_word_idx[i + 1])
+            )
+            if not is_wb:
+                continue
+            # Prefer gaps >= min_rest_gap_sec and closer to the target 6.5..9.5 s chunk length
+            gap_bonus = 10.0 + min(gap, 2.0) * 4.0 if gap >= min_rest_gap_sec else gap * 6.0
+            len_bonus = 2.0 * (span / max_chunk_sec) if span >= min_chunk_sec else 0.5 * (span / max(0.1, min_chunk_sec))
+            score = gap_bonus + len_bonus
+            if score > best_score:
+                best_score = score
+                best_i = i
+
+        if best_i < 0:
+            # No safe inter-word rest gap inside max_chunk_sec — keep remaining notes intact in one chunk
+            break
+        split_after_indices.append(best_i)
+        next_s = float(raw_notes[best_i + 1]["start_sec"])
+        prev_e = float(raw_notes[best_i]["end_sec"])
+        gap_b = max(0.0, next_s - prev_e)
+        chunk_win_start = max(prev_e, next_s - min(0.25, gap_b * 0.40))
+        chunk_start_idx = best_i + 1
+
+    if not split_after_indices:
+        return [
+            SVSChunkPlan(
+                chunk_index=0,
+                start_sec=0.0,
+                end_sec=dur,
+                notes_local=tuple(raw_notes),
+                lyrics_text=str(lyrics_text or ""),
+                fade_in_sec=0.0,
+                fade_out_sec=0.0,
+            )
+        ]
+
+    # Build exact non-overlapping chunk time spans and localized notes + lyrics
+    ranges: list[tuple[int, int]] = []
+    s_idx = 0
+    for sp in split_after_indices:
+        ranges.append((s_idx, sp + 1))
+        s_idx = sp + 1
+    ranges.append((s_idx, n_notes))
+
+    chunks: list[SVSChunkPlan] = []
+    for c_idx, (lo, hi) in enumerate(ranges):
+        if c_idx == 0:
+            c_start = 0.0
+        else:
+            prev_end = float(raw_notes[lo - 1]["end_sec"])
+            cur_start = float(raw_notes[lo]["start_sec"])
+            gap = max(0.0, cur_start - prev_end)
+            c_start = round(max(prev_end, cur_start - min(0.25, gap * 0.40)), 4)
+
+        if c_idx == len(ranges) - 1:
+            c_end = dur
+        else:
+            cur_end = float(raw_notes[hi - 1]["end_sec"])
+            next_start = float(raw_notes[hi]["start_sec"])
+            gap = max(0.0, next_start - cur_end)
+            c_end = round(min(dur, cur_end + min(0.45, gap * 0.60)), 4)
+
+        local_notes: list[dict[str, Any]] = []
+        for raw_n in raw_notes[lo:hi]:
+            ln = dict(raw_n)
+            ln["start_sec"] = round(max(0.0, float(raw_n["start_sec"]) - c_start), 4)
+            ln["end_sec"] = round(max(ln["start_sec"] + 0.02, float(raw_n["end_sec"]) - c_start), 4)
+            local_notes.append(ln)
+
+        if n_syl == 0:
+            c_lyrics = str(lyrics_text or "")
+        else:
+            if c_idx == len(ranges) - 1 and n_syl > n_notes:
+                # Include all remaining overflow words on the final chunk
+                first_wi = note_word_idx[lo]
+                all_wis = [int(w.word_index) for w in word_tokens if first_wi is not None and int(w.word_index) >= first_wi]
+                c_lyrics = _reconstruct_chunk_lyrics(word_tokens, all_wis)
+            else:
+                wis = [wi for wi in note_word_idx[lo:hi] if wi is not None]
+                c_lyrics = _reconstruct_chunk_lyrics(word_tokens, wis)
+
+        chunks.append(
+            SVSChunkPlan(
+                chunk_index=c_idx,
+                start_sec=c_start,
+                end_sec=c_end,
+                notes_local=tuple(local_notes),
+                lyrics_text=c_lyrics,
+                fade_in_sec=0.030 if c_idx > 0 else 0.0,
+                fade_out_sec=0.045 if c_idx < len(ranges) - 1 else 0.0,
+            )
+        )
+    return chunks
+
+
+def damp_flow_f0_residual(
+    res_semitones: np.ndarray,
+    notes: Sequence[Mapping[str, Any]],
+    n_frames: int,
+    *,
+    hop_sec: float = SVS_HOP_SEC,
+    fast_sec: float = 0.24,
+    floor_sec: float = 0.14,
+    min_scale: float = 0.25,
+    max_abs_st: float = 1.25,
+) -> np.ndarray:
+    """Attenuate neural `flow` F0 residuals on fast notes (`< 240 ms`) and clamp extreme pitch swoops (`SPEC-093`)."""
+    res = np.asarray(res_semitones, dtype=np.float32).reshape(-1)
+    if len(res) == 0 or n_frames <= 0:
+        return res
+    scale = np.ones(len(res), dtype=np.float32)
+    span = max(1e-4, float(fast_sec) - float(floor_sec))
+    for nt in notes or ():
+        s0 = float(nt.get("start_sec", 0.0))
+        s1 = float(nt.get("end_sec", s0 + 0.25))
+        nd = max(0.02, s1 - s0)
+        if nd >= fast_sec:
+            continue
+        frac = max(0.0, min(1.0, (nd - floor_sec) / span))
+        att = float(min_scale) + (1.0 - float(min_scale)) * frac
+        f0 = max(0, int(math.floor(s0 / max(1e-6, hop_sec))))
+        f1 = min(len(res), int(math.ceil(s1 / max(1e-6, hop_sec))))
+        if f1 > f0:
+            scale[f0:f1] = np.minimum(scale[f0:f1], np.float32(att))
+    clamped = np.clip(res * scale, -float(max_abs_st), float(max_abs_st)).astype(np.float32)
+    return clamped

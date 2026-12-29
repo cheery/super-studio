@@ -323,7 +323,16 @@ class _WarmSVSWorker:
 
             from engine.audio_io import ensure_stereo_f32, prepare_reference_mono, resample_linear, write_audio_file
             from engine.svs_model import extract_bigvgan_mel
-            from engine.svs_planner import SVS_SAMPLE_RATE, f0_hz_to_log2_norm, plan_phrase_frames
+            from engine.svs_planner import (
+                SVS_HOP_SEC,
+                SVS_SAMPLE_RATE,
+                compute_svs_active_window,
+                damp_flow_f0_residual,
+                f0_hz_to_log2_norm,
+                plan_phrase_frames,
+                plan_svs_chunks,
+                sec_to_svs_frames,
+            )
 
             ckpt_path = str(job["checkpoint_path"])
             device = str(job.get("device", "auto"))
@@ -343,79 +352,12 @@ class _WarmSVSWorker:
             seed = int(job.get("seed", 42))
             target_sr = int(job.get("sample_rate", 48000))
             expression_mode = str(job.get("expression_mode", "humanize")).strip().lower()
-            humanize = float(job.get("humanize", 0.65))
+            humanize = float(job.get("humanize", 0.35))
             source_vocal_path = job.get("source_vocal_path")
             pitch_shift = float(job.get("pitch_shift_semitones", 0.0))
-
-            if source_vocal_path and Path(str(source_vocal_path)).is_file():
-                plan, duration_sec = self._extract_svc_features(str(source_vocal_path), lyrics, pitch_shift)
-                used_svc = True
-            else:
-                eff_hum = 0.0 if expression_mode in ("strict", "learned", "flow") else humanize
-                plan = plan_phrase_frames(
-                    notes,
-                    lyrics,
-                    duration_sec,
-                    bpm=bpm,
-                    vibrato_rate_hz=float(job.get("vibrato_rate_hz", 5.5)),
-                    vibrato_depth_cents=0.0 if expression_mode in ("learned", "flow") else float(job.get("vibrato_depth_cents", 18.0)),
-                    portamento_sec=float(job.get("portamento_sec", 0.045)),
-                    humanize=eff_hum,
-                    seed=seed,
-                    word_boundary_clarity=bool(job.get("word_boundary_clarity", True)),
-                )
-                used_svc = False
-
-            log2_f0, uv = f0_hz_to_log2_norm(plan.f0_hz)
-            ph_ids_t = torch.from_numpy(plan.ph_ids).unsqueeze(0).to(self.device)
-            ph_rel_t = torch.from_numpy(plan.ph_rel_pos).unsqueeze(0).to(self.device)
-            ph_ldur_t = torch.from_numpy(plan.ph_log_dur).unsqueeze(0).to(self.device)
-            log2_f0_t = torch.from_numpy(log2_f0).unsqueeze(0).to(self.device)
-            uv_t = torch.from_numpy(uv).unsqueeze(0).to(self.device)
-
-            # Optional Flow-Matching F0 Expression Predictor (`v2`) or L1 Expression Predictor (`v1`)
             expr_ckpt = job.get("expression_checkpoint_path")
-            if not used_svc and expression_mode == "flow" and expr_ckpt and Path(str(expr_ckpt)).is_file():
-                from engine.svs_planner import SVS_HOP_SEC
-                from engine.training.gtsinger_prep import build_score_frame_features
 
-                flow_f0, _ = self._ensure_flow_expr_models(str(expr_ckpt))
-                sc_np, _ = build_score_frame_features(notes, plan.n_frames, hop_sec=SVS_HOP_SEC, bpm=bpm)
-                sc_t = torch.from_numpy(sc_np).unsqueeze(0).to(self.device)
-                amp_dtype_e = torch.bfloat16 if self.device in ("cuda", "xpu") else torch.float32
-                ctx_e = (
-                    torch.autocast(device_type=self.device, dtype=amp_dtype_e)
-                    if self.device in ("cuda", "xpu")
-                    else contextlib.nullcontext()
-                )
-                with torch.inference_mode():
-                    with ctx_e:
-                        res_st, _ = flow_f0.sample_expression(
-                            ph_ids=ph_ids_t,
-                            score_cond=sc_t,
-                            steps=int(job.get("expr_steps", 16)),
-                            cfg_scale=float(job.get("expr_cfg", 1.5)),
-                            seed=seed,
-                        )
-                res_np = res_st[0].detach().cpu().float().numpy()
-                expr_strength = float(job.get("expression_strength", humanize if humanize > 0.0 else 0.70))
-                voiced = uv > 0.5
-                f0_expr = np.where(voiced, plan.f0_hz * (2.0 ** (expr_strength * res_np / 12.0)), 0.0).astype(np.float32)
-                log2_f0, uv = f0_hz_to_log2_norm(f0_expr)
-                log2_f0_t = torch.from_numpy(log2_f0).unsqueeze(0).to(self.device)
-                uv_t = torch.from_numpy(uv).unsqueeze(0).to(self.device)
-            elif not used_svc and expression_mode == "learned" and expr_ckpt and Path(str(expr_ckpt)).is_file():
-                expr_m = self._ensure_expr_model(str(expr_ckpt))
-                log2_f0_t = expr_m.apply_to_log2_f0(
-                    ph_ids=ph_ids_t,
-                    ph_rel_pos=ph_rel_t,
-                    ph_log_dur=ph_ldur_t,
-                    note_log2_f0=log2_f0_t,
-                    uv_mask=uv_t,
-                    strength=float(job.get("expression_strength", 1.0)),
-                )
-
-            # Optional zero-shot reference audio timbre mel (2-6s, peak-normalized to training level 0.89)
+            # Optional zero-shot reference audio timbre mel (extracted ONCE & shared across chunks!)
             ref_mel_t: torch.Tensor | None = None
             ref_audio_path = job.get("reference_audio_path")
             if ref_audio_path and Path(ref_audio_path).is_file():
@@ -425,141 +367,285 @@ class _WarmSVSWorker:
                 with torch.inference_mode():
                     ref_mel_t = extract_bigvgan_mel(ref_t, mel_basis=self.mel_basis, hann_window=self.hann_win)
 
-            # Optional SVS v3 Continuous Emotional Timbre Controls (`SPEC-070` / `WRK-013`, `BUG-075`):
-            # Map user-space `[0, 1]` perceptual controls & zero-mean `GestureController` contours
-            # onto the model's active-singing manifold (`loudness ∈ [0.62, 0.96]` on phonemes, `0.15` on SIL)
-            # so soft/whisper singing stays 100% continuous without dipping into the `< 0.50` silence gate.
-            T_mel = int(plan.n_frames)
-            mel_sr_hz = float(SVS_SAMPLE_RATE) / float(512)
-            active_ph = (plan.ph_ids > 0).astype(np.float32)
-            voiced_f = (uv > 0.5)
-            loud_u: np.ndarray | None = None
-            eff_u: np.ndarray | None = None
-            br_u: np.ndarray | None = None
+            def _apply_c1_fades(arr_1d: np.ndarray, fade_in_s: float, fade_out_s: float, sr_hz: int) -> np.ndarray:
+                out = arr_1d.copy()
+                n_s = len(out)
+                if n_s <= 2:
+                    return out
+                n_in = min(n_s // 2, max(0, int(round(fade_in_s * sr_hz))))
+                if n_in > 1:
+                    ramp_in = (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, n_in, dtype=np.float32)))).astype(np.float32)
+                    out[:n_in] *= ramp_in
+                n_out = min(n_s // 2, max(0, int(round(fade_out_s * sr_hz))))
+                if n_out > 1:
+                    ramp_out = (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, n_out, dtype=np.float32)))).astype(np.float32)
+                    out[-n_out:] *= ramp_out
+                return out
 
-            g_loud_delta: np.ndarray | None = None
-            g_eff_delta: np.ndarray | None = None
-            g_br_delta: np.ndarray | None = None
-            if bool(job.get("vocal_gesture", False)) and notes:
-                try:
-                    from engine.gesture_engine import GestureController
-                    from engine.gesture_schema import ScoreNote
+            def _build_full_controls(total_dur_s: float, n_mel_total: int, ref_uv: np.ndarray | None) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+                mel_sr_hz = float(SVS_SAMPLE_RATE) / float(512)
+                voiced_f = (ref_uv > 0.5) if ref_uv is not None else np.ones((n_mel_total,), dtype=bool)
+                l_u: np.ndarray | None = None
+                e_u: np.ndarray | None = None
+                b_u: np.ndarray | None = None
+                gl_d: np.ndarray | None = None
+                ge_d: np.ndarray | None = None
+                gb_d: np.ndarray | None = None
 
-                    s_notes = [
-                        ScoreNote(
-                            start_sec=float(n.get("start_sec", 0.0)),
-                            end_sec=float(n.get("end_sec", 0.25)),
-                            pitch=int(n.get("pitch", 60)),
-                            velocity=float(n.get("velocity", 0.8)),
+                if bool(job.get("vocal_gesture", False)) and notes:
+                    try:
+                        from engine.gesture_engine import GestureController
+                        from engine.gesture_schema import ScoreNote
+
+                        s_notes = [
+                            ScoreNote(
+                                start_sec=float(n.get("start_sec", 0.0)),
+                                end_sec=float(n.get("end_sec", 0.25)),
+                                pitch=int(n.get("pitch", 60)),
+                                velocity=float(n.get("velocity", 0.8)),
+                            )
+                            for n in notes
+                        ]
+                        gc_ctl = GestureController(device=str(self.device))
+                        g_stream = gc_ctl.generate(
+                            s_notes,
+                            duration_sec=total_dur_s,
+                            style="vocal",
+                            intensity=float(job.get("vocal_effort", 0.65) if job.get("vocal_effort") is not None else 0.65),
+                            expression_strength=float(job.get("expression_strength", 0.8)),
+                            seed=seed,
                         )
-                        for n in notes
-                    ]
-                    gc_ctl = GestureController(device=str(self.device))
-                    g_stream = gc_ctl.generate(
-                        s_notes,
-                        duration_sec=duration_sec,
-                        style="vocal",
-                        intensity=float(job.get("vocal_effort", 0.65) if job.get("vocal_effort") is not None else 0.65),
-                        expression_strength=float(job.get("expression_strength", 0.8)),
-                        seed=seed,
-                    )
-                    src_x = np.linspace(0.0, 1.0, max(1, g_stream.curves.shape[0]), dtype=np.float64)
-                    dst_x = np.linspace(0.0, 1.0, T_mel, dtype=np.float64)
+                        src_x = np.linspace(0.0, 1.0, max(1, g_stream.curves.shape[0]), dtype=np.float64)
+                        dst_x = np.linspace(0.0, 1.0, n_mel_total, dtype=np.float64)
 
-                    def _zero_mean_contour(col: np.ndarray, span: float) -> np.ndarray:
-                        arr = np.interp(dst_x, src_x, col).astype(np.float32)
-                        ref = arr[voiced_f] if voiced_f.any() else arr
-                        mu = float(np.mean(ref)) if ref.size else 0.5
-                        sd = float(np.std(ref)) if ref.size else 1.0
-                        if sd < 1e-4:
-                            return np.zeros((T_mel,), dtype=np.float32)
-                        return np.clip((arr - mu) / (2.0 * sd), -1.0, 1.0).astype(np.float32) * float(span)
+                        def _zero_mean_contour(col: np.ndarray, span: float) -> np.ndarray:
+                            arr = np.interp(dst_x, src_x, col).astype(np.float32)
+                            ref = arr[voiced_f] if (len(voiced_f) == len(arr) and voiced_f.any()) else arr
+                            mu = float(np.mean(ref)) if ref.size else 0.5
+                            sd = float(np.std(ref)) if ref.size else 1.0
+                            if sd < 1e-4:
+                                return np.zeros((n_mel_total,), dtype=np.float32)
+                            return np.clip((arr - mu) / (2.0 * sd), -1.0, 1.0).astype(np.float32) * float(span)
 
-                    g_loud_delta = _zero_mean_contour(g_stream.curves[:, 1], 0.14)
-                    g_eff_delta = _zero_mean_contour(g_stream.curves[:, 2], 0.16)
-                    g_br_delta = _zero_mean_contour(g_stream.curves[:, 3], 0.14)
-                    loud_u = np.clip(0.55 + g_loud_delta, 0.0, 1.0).astype(np.float32)
-                    eff_u = np.clip(0.50 + g_eff_delta, 0.0, 1.0).astype(np.float32)
-                    br_u = np.clip(0.30 + g_br_delta, 0.0, 1.0).astype(np.float32)
-                except Exception:
-                    pass
+                        gl_d = _zero_mean_contour(g_stream.curves[:, 1], 0.14)
+                        ge_d = _zero_mean_contour(g_stream.curves[:, 2], 0.16)
+                        gb_d = _zero_mean_contour(g_stream.curves[:, 3], 0.14)
+                        l_u = np.clip(0.55 + gl_d, 0.0, 1.0).astype(np.float32)
+                        e_u = np.clip(0.50 + ge_d, 0.0, 1.0).astype(np.float32)
+                        b_u = np.clip(0.30 + gb_d, 0.0, 1.0).astype(np.float32)
+                    except Exception:
+                        pass
 
-            for key_j, name_c in (("vocal_loudness", "loud"), ("vocal_effort", "eff"), ("vocal_breathiness", "br")):
-                raw_v = job.get(key_j)
-                if raw_v is None:
-                    continue
-                fv = max(0.0, min(1.0, float(raw_v)))
-                if name_c == "loud":
-                    base = np.full((T_mel,), fv, dtype=np.float32)
-                    loud_u = np.clip(base + g_loud_delta, 0.0, 1.0).astype(np.float32) if g_loud_delta is not None else base
-                elif name_c == "eff":
-                    base = np.full((T_mel,), fv, dtype=np.float32)
-                    eff_u = np.clip(base + g_eff_delta, 0.0, 1.0).astype(np.float32) if g_eff_delta is not None else base
-                else:
-                    base = np.full((T_mel,), fv, dtype=np.float32)
-                    br_u = np.clip(base + g_br_delta, 0.0, 1.0).astype(np.float32) if g_br_delta is not None else base
-
-            v_curves = job.get("vocal_curves")
-            if isinstance(v_curves, dict) and v_curves:
-                from engine.mixer_dsp import evaluate_automation_samples
-
-                for c_key, target_arr_name in (("loudness", "loud"), ("effort", "eff"), ("brightness", "eff"), ("breathiness", "br")):
-                    segs = v_curves.get(c_key)
-                    if not segs:
+                for key_j, name_c in (("vocal_loudness", "loud"), ("vocal_effort", "eff"), ("vocal_breathiness", "br")):
+                    raw_v = job.get(key_j)
+                    if raw_v is None:
                         continue
-                    ev_arr = evaluate_automation_samples(
-                        segs,
-                        num_samples=T_mel,
-                        sample_rate=max(1, int(round(mel_sr_hz))),
-                        bpm=bpm,
-                        lead_in_sec=0.0,
-                        default_value=0.5,
-                    )
-                    clamped = np.clip(ev_arr, 0.0, 1.0).astype(np.float32)
-                    if target_arr_name == "loud":
-                        loud_u = clamped
-                    elif target_arr_name == "eff":
-                        eff_u = clamped
+                    fv = max(0.0, min(1.0, float(raw_v)))
+                    base = np.full((n_mel_total,), fv, dtype=np.float32)
+                    if name_c == "loud":
+                        l_u = np.clip(base + gl_d, 0.0, 1.0).astype(np.float32) if gl_d is not None else base
+                    elif name_c == "eff":
+                        e_u = np.clip(base + ge_d, 0.0, 1.0).astype(np.float32) if ge_d is not None else base
                     else:
-                        br_u = clamped
+                        b_u = np.clip(base + gb_d, 0.0, 1.0).astype(np.float32) if gb_d is not None else base
 
-            loud_gain_np, eff_np, br_np = calibrate_svs_v3_controls(plan.ph_ids, uv, loud_u, eff_u, br_u)
+                v_curves = job.get("vocal_curves")
+                if isinstance(v_curves, dict) and v_curves:
+                    from engine.mixer_dsp import evaluate_automation_samples
 
-            eff_t = torch.from_numpy(eff_np).unsqueeze(0).to(self.device) if eff_np is not None else None
-            br_t = torch.from_numpy(br_np).unsqueeze(0).to(self.device) if br_np is not None else None
+                    for c_key, target_arr_name in (("loudness", "loud"), ("effort", "eff"), ("brightness", "eff"), ("breathiness", "br")):
+                        segs = v_curves.get(c_key)
+                        if not segs:
+                            continue
+                        ev_arr = evaluate_automation_samples(
+                            segs,
+                            num_samples=n_mel_total,
+                            sample_rate=max(1, int(round(mel_sr_hz))),
+                            bpm=bpm,
+                            lead_in_sec=0.0,
+                            default_value=0.5,
+                        )
+                        clamped = np.clip(ev_arr, 0.0, 1.0).astype(np.float32)
+                        if target_arr_name == "loud":
+                            l_u = clamped
+                        elif target_arr_name == "eff":
+                            e_u = clamped
+                        else:
+                            b_u = clamped
+                return l_u, e_u, b_u
 
-            amp_dtype = torch.bfloat16 if self.device in ("cuda", "xpu") else torch.float32
-            use_amp = self.device in ("cuda", "xpu")
-            ctx = (
-                torch.autocast(device_type=self.device, dtype=amp_dtype)
-                if use_amp
-                else contextlib.nullcontext()
-            )
-            with torch.inference_mode():
-                with ctx:
-                    mel_pred = self.model.sample_mel(
+            def _slice_ctrl(arr: np.ndarray | None, total_dur_s: float, s0: float, s1: float, n_dst: int) -> np.ndarray | None:
+                if arr is None or len(arr) == 0 or n_dst <= 0:
+                    return None
+                src_t = np.linspace(0.0, max(1e-4, total_dur_s), len(arr), dtype=np.float64)
+                dst_t = np.linspace(s0, s1, n_dst, dtype=np.float64)
+                return np.interp(dst_t, src_t, arr).astype(np.float32)
+
+            def _synth_plan(
+                plan_obj: Any,
+                local_notes: Any,
+                chunk_seed: int,
+                l_slice: np.ndarray | None,
+                e_slice: np.ndarray | None,
+                b_slice: np.ndarray | None,
+                *,
+                is_svc: bool,
+            ) -> np.ndarray:
+                log2_f0, uv = f0_hz_to_log2_norm(plan_obj.f0_hz)
+                ph_ids_t = torch.from_numpy(plan_obj.ph_ids).unsqueeze(0).to(self.device)
+                ph_rel_t = torch.from_numpy(plan_obj.ph_rel_pos).unsqueeze(0).to(self.device)
+                ph_ldur_t = torch.from_numpy(plan_obj.ph_log_dur).unsqueeze(0).to(self.device)
+                log2_f0_t = torch.from_numpy(log2_f0).unsqueeze(0).to(self.device)
+                uv_t = torch.from_numpy(uv).unsqueeze(0).to(self.device)
+
+                if not is_svc and expression_mode == "flow" and expr_ckpt and Path(str(expr_ckpt)).is_file():
+                    from engine.training.gtsinger_prep import build_score_frame_features
+
+                    flow_f0, _ = self._ensure_flow_expr_models(str(expr_ckpt))
+                    sc_np, _ = build_score_frame_features(local_notes, plan_obj.n_frames, hop_sec=SVS_HOP_SEC, bpm=bpm)
+                    sc_t = torch.from_numpy(sc_np).unsqueeze(0).to(self.device)
+                    amp_dtype_e = torch.bfloat16 if self.device in ("cuda", "xpu") else torch.float32
+                    ctx_e = (
+                        torch.autocast(device_type=self.device, dtype=amp_dtype_e)
+                        if self.device in ("cuda", "xpu")
+                        else contextlib.nullcontext()
+                    )
+                    with torch.inference_mode():
+                        with ctx_e:
+                            res_st, _ = flow_f0.sample_expression(
+                                ph_ids=ph_ids_t,
+                                score_cond=sc_t,
+                                steps=int(job.get("expr_steps", 16)),
+                                cfg_scale=float(job.get("expr_cfg", 1.5)),
+                                seed=chunk_seed,
+                            )
+                    raw_res_np = res_st[0].detach().cpu().float().numpy()
+                    # SPEC-093: damp extreme flow pitch swoops on fast notes (< 240 ms) & clamp spikes
+                    res_np = damp_flow_f0_residual(raw_res_np, local_notes, plan_obj.n_frames, hop_sec=SVS_HOP_SEC)
+                    expr_strength = float(job.get("expression_strength", humanize if humanize > 0.0 else 0.55))
+                    voiced = uv > 0.5
+                    f0_expr = np.where(voiced, plan_obj.f0_hz * (2.0 ** (expr_strength * res_np / 12.0)), 0.0).astype(np.float32)
+                    log2_f0, uv = f0_hz_to_log2_norm(f0_expr)
+                    log2_f0_t = torch.from_numpy(log2_f0).unsqueeze(0).to(self.device)
+                    uv_t = torch.from_numpy(uv).unsqueeze(0).to(self.device)
+                elif not is_svc and expression_mode == "learned" and expr_ckpt and Path(str(expr_ckpt)).is_file():
+                    expr_m = self._ensure_expr_model(str(expr_ckpt))
+                    log2_f0_t = expr_m.apply_to_log2_f0(
                         ph_ids=ph_ids_t,
                         ph_rel_pos=ph_rel_t,
                         ph_log_dur=ph_ldur_t,
-                        log2_f0_norm=log2_f0_t,
+                        note_log2_f0=log2_f0_t,
                         uv_mask=uv_t,
-                        energy=None,
-                        effort=eff_t,
-                        breathiness=br_t,
-                        mode_id=torch.tensor([mode_val], device=self.device, dtype=torch.long),
-                        ref_mel=ref_mel_t,
-                        steps=steps,
-                        guidance_scale=guidance_scale if ref_mel_t is not None else 1.0,
-                        solver=solver,
-                        seed=seed,
+                        strength=float(job.get("expression_strength", 1.0)),
                     )
-                wav_44k = self.vocoder(mel_pred.transpose(1, 2).float()).squeeze(0).squeeze(0).float()
 
-            wav_np = wav_44k.detach().cpu().numpy().astype(np.float32)
-            if loud_gain_np is not None and len(wav_np) > 0:
-                gx = np.linspace(0.0, 1.0, len(loud_gain_np), dtype=np.float64)
-                wx = np.linspace(0.0, 1.0, len(wav_np), dtype=np.float64)
-                wav_np = (wav_np * np.interp(wx, gx, loud_gain_np).astype(np.float32)).astype(np.float32)
+                loud_gain_np, eff_np, br_np = calibrate_svs_v3_controls(plan_obj.ph_ids, uv, l_slice, e_slice, b_slice)
+                eff_t = torch.from_numpy(eff_np).unsqueeze(0).to(self.device) if eff_np is not None else None
+                br_t = torch.from_numpy(br_np).unsqueeze(0).to(self.device) if br_np is not None else None
+
+                amp_dtype = torch.bfloat16 if self.device in ("cuda", "xpu") else torch.float32
+                use_amp = self.device in ("cuda", "xpu")
+                ctx = (
+                    torch.autocast(device_type=self.device, dtype=amp_dtype)
+                    if use_amp
+                    else contextlib.nullcontext()
+                )
+                with torch.inference_mode():
+                    with ctx:
+                        mel_pred = self.model.sample_mel(
+                            ph_ids=ph_ids_t,
+                            ph_rel_pos=ph_rel_t,
+                            ph_log_dur=ph_ldur_t,
+                            log2_f0_norm=log2_f0_t,
+                            uv_mask=uv_t,
+                            energy=None,
+                            effort=eff_t,
+                            breathiness=br_t,
+                            mode_id=torch.tensor([mode_val], device=self.device, dtype=torch.long),
+                            ref_mel=ref_mel_t,
+                            steps=steps,
+                            guidance_scale=guidance_scale if ref_mel_t is not None else 1.0,
+                            solver=solver,
+                            seed=chunk_seed,
+                        )
+                    wav_44k = self.vocoder(mel_pred.transpose(1, 2).float()).squeeze(0).squeeze(0).float()
+
+                w_np = wav_44k.detach().cpu().numpy().astype(np.float32)
+                if loud_gain_np is not None and len(w_np) > 0:
+                    gx = np.linspace(0.0, 1.0, len(loud_gain_np), dtype=np.float64)
+                    wx = np.linspace(0.0, 1.0, len(w_np), dtype=np.float64)
+                    w_np = (w_np * np.interp(wx, gx, loud_gain_np).astype(np.float32)).astype(np.float32)
+                return w_np
+
+            all_plan_warnings: list[str] = []
+            active_duration_sec = duration_sec
+            tail_trimmed = False
+            num_chunks = 1
+
+            if source_vocal_path and Path(str(source_vocal_path)).is_file():
+                plan, duration_sec = self._extract_svc_features(str(source_vocal_path), lyrics, pitch_shift)
+                active_duration_sec = duration_sec
+                used_svc = True
+                _, uv0 = f0_hz_to_log2_norm(plan.f0_hz)
+                l_full, e_full, b_full = _build_full_controls(duration_sec, int(plan.n_frames), uv0)
+                wav_np = _synth_plan(plan, notes, seed, l_full, e_full, b_full, is_svc=True)
+                all_plan_warnings.extend(list(plan.warnings))
+            else:
+                used_svc = False
+                eff_hum = 0.0 if expression_mode in ("strict", "learned", "flow") else humanize
+                vib_depth = 0.0 if expression_mode in ("learned", "flow") else float(job.get("vibrato_depth_cents", 10.0))
+                port_s = float(job.get("portamento_sec", 0.030))
+                vib_rate = float(job.get("vibrato_rate_hz", 5.5))
+                wb_clarity = bool(job.get("word_boundary_clarity", True))
+
+                # SPEC-093 Upgrades 2 & 3: trim empty trailing bars & chunk long phrases at natural breath gaps!
+                active_duration_sec, tail_trimmed = compute_svs_active_window(notes, duration_sec, bpm=bpm)
+                chunks = plan_svs_chunks(notes, lyrics, active_duration_sec, bpm=bpm)
+                num_chunks = len(chunks)
+
+                full_n_44k = max(1, int(round(duration_sec * SVS_SAMPLE_RATE)))
+                wav_np = np.zeros((full_n_44k,), dtype=np.float32)
+
+                # Pre-evaluate continuous full-phrase v3 controls once so they never step across chunk seams
+                n_mel_full = sec_to_svs_frames(active_duration_sec)
+                l_full, e_full, b_full = _build_full_controls(active_duration_sec, n_mel_full, None)
+
+                for ch in chunks:
+                    c_seed = seed + ch.chunk_index * 997
+                    plan_c = plan_phrase_frames(
+                        ch.notes_local,
+                        ch.lyrics_text,
+                        ch.duration_sec,
+                        bpm=bpm,
+                        vibrato_rate_hz=vib_rate,
+                        vibrato_depth_cents=vib_depth,
+                        portamento_sec=port_s,
+                        humanize=eff_hum,
+                        seed=c_seed,
+                        word_boundary_clarity=wb_clarity,
+                    )
+                    for w in plan_c.warnings:
+                        if w not in all_plan_warnings:
+                            all_plan_warnings.append(w)
+
+                    l_sl = _slice_ctrl(l_full, active_duration_sec, ch.start_sec, ch.end_sec, int(plan_c.n_frames))
+                    e_sl = _slice_ctrl(e_full, active_duration_sec, ch.start_sec, ch.end_sec, int(plan_c.n_frames))
+                    b_sl = _slice_ctrl(b_full, active_duration_sec, ch.start_sec, ch.end_sec, int(plan_c.n_frames))
+
+                    ch_wav = _synth_plan(plan_c, ch.notes_local, c_seed, l_sl, e_sl, b_sl, is_svc=False)
+                    # Fit exact chunk sample span and apply smooth C^1 raised-cosine edge fades
+                    want_ch_n = max(1, int(round(ch.duration_sec * SVS_SAMPLE_RATE)))
+                    if len(ch_wav) > want_ch_n:
+                        ch_wav = ch_wav[:want_ch_n]
+                    is_last_chunk = ch.chunk_index == num_chunks - 1
+                    f_out = max(ch.fade_out_sec, 0.120) if (is_last_chunk and tail_trimmed) else ch.fade_out_sec
+                    ch_wav = _apply_c1_fades(ch_wav, ch.fade_in_sec, f_out, SVS_SAMPLE_RATE)
+
+                    dst_s = max(0, int(round(ch.start_sec * SVS_SAMPLE_RATE)))
+                    dst_e = min(full_n_44k, dst_s + len(ch_wav))
+                    if dst_e > dst_s:
+                        wav_np[dst_s:dst_e] += ch_wav[: dst_e - dst_s]
+
             pk = float(np.max(np.abs(wav_np))) + 1e-9
             if pk > 0.95:
                 wav_np = wav_np * (0.92 / pk)
@@ -582,6 +668,9 @@ class _WarmSVSWorker:
             "output_path": str(out_path),
             "sample_rate": target_sr,
             "duration_sec": round(float(len(stereo)) / float(target_sr), 4),
+            "active_duration_sec": round(float(active_duration_sec), 4),
+            "tail_trimmed": bool(tail_trimmed),
+            "num_chunks": int(num_chunks),
             "device": self.device,
             "warm_hit": warm_hit,
             "load_sec": load_sec,
@@ -590,7 +679,7 @@ class _WarmSVSWorker:
             "used_reference_timbre": ref_mel_t is not None,
             "used_svc": used_svc,
             "expression_mode": "svc" if used_svc else expression_mode,
-            "warnings": list(plan.warnings),
+            "warnings": all_plan_warnings,
         }
 
 

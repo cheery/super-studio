@@ -1865,7 +1865,7 @@
           <div class="voice-field">
             <label>Expression Mode</label>
             <select id="vpExprMode">
-              ${["auto", "flow", "learned", "humanize", "strict"].map((em) => `<option value="${em}" ${(dp.expression_mode || "auto") === em ? "selected" : ""}>${em === "auto" ? "Auto (Flow v2)" : em}</option>`).join("")}
+              ${["auto", "flow", "learned", "humanize", "strict"].map((em) => `<option value="${em}" ${(dp.expression_mode || "auto") === em ? "selected" : ""}>${em === "auto" ? "Auto (Humanize 0.35)" : em}</option>`).join("")}
             </select>
           </div>
           <div class="voice-field">

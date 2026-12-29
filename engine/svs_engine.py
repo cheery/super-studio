@@ -301,16 +301,10 @@ class FinnishSVSEngine:
         expr_ckpt_raw = str(p.get("expression_checkpoint_path", "")).strip()
         expr_ckpt: str | None = None
         if expr_mode == "auto":
-            for cand_mode, cand_ref in (("flow", "finnish_svs_flow_expr_v2"), ("learned", "finnish_svs_expr_v1")):
-                try:
-                    ep, _ = resolve_svs_checkpoint(cand_ref, search_roots=self.search_roots)
-                    expr_mode = cand_mode
-                    expr_ckpt = str(ep)
-                    break
-                except FileNotFoundError:
-                    continue
-            if expr_mode == "auto":
-                expr_mode = "humanize"
+            # Empirically calibrated `WRK-099` / `SPEC-093`: crisp `humanize=0.35` halves median
+            # pitch error (`13.9c -> 7.3c`) vs. `flow` while preserving natural organic vibrato;
+            # users can still explicitly select `expression_mode="flow"` or `"learned"`.
+            expr_mode = "humanize"
         elif expr_mode in ("learned", "flow"):
             if expr_ckpt_raw and Path(expr_ckpt_raw).expanduser().is_file():
                 expr_ckpt = str(Path(expr_ckpt_raw).expanduser().resolve())
@@ -336,14 +330,14 @@ class FinnishSVSEngine:
             "guidance_scale": float(p.get("guidance_scale", 2.0)),
             "solver": str(p.get("solver", "midpoint")),
             "expression_mode": expr_mode,
-            "humanize": float(p.get("humanize", 0.65)),
+            "humanize": float(p.get("humanize", 0.35)),
             "expression_checkpoint_path": expr_ckpt,
             "expression_strength": float(p.get("expression_strength", 0.55 if expr_mode == "flow" else 1.0)),
             "expr_cfg": float(p.get("expr_cfg", 1.5)),
             "expr_steps": int(p.get("expr_steps", 16)),
             "vibrato_rate_hz": float(p.get("vibrato_rate_hz", 5.5)),
-            "vibrato_depth_cents": float(p.get("vibrato_depth_cents", 18.0)),
-            "portamento_sec": float(p.get("portamento_sec", 0.045)),
+            "vibrato_depth_cents": float(p.get("vibrato_depth_cents", 10.0)),
+            "portamento_sec": float(p.get("portamento_sec", 0.030)),
             "source_vocal_path": str(Path(str(src_vocal)).expanduser().resolve()) if src_vocal else None,
             "pitch_shift_semitones": float(p.get("pitch_shift_semitones", 0.0)),
             "vocal_loudness": (float(p["vocal_loudness"]) if p.get("vocal_loudness") is not None else None),
@@ -474,6 +468,8 @@ class FinnishSVSEngine:
                         "gen_sec": resp.get("gen_sec"),
                         "warm_hit": resp.get("warm_hit"),
                         "device": resp.get("device"),
+                        **({"tail_trimmed": bool(resp["tail_trimmed"])} if "tail_trimmed" in resp else {}),
+                        **({"num_chunks": int(resp["num_chunks"])} if "num_chunks" in resp else {}),
                     },
                     warnings=tuple(all_warnings),
                 )
