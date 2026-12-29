@@ -13,6 +13,7 @@ from core.interchange import (
     read_midi_file,
     write_midi_file,
 )
+from core.kinds import beats_per_bar
 from core.track_context import build_combined_staff_notes, project_track_staves
 from engine.project_io import slugify_project_name
 from .shared import *  # noqa: F401,F403
@@ -151,11 +152,12 @@ class CmdInterchangeMixin:
         if v == "import.midi":
             raw_path = str(kw.get("path") or (args[0] if args else "")).strip()
             if not raw_path:
-                raise ValueError("Usage: import.midi <path.mid> [create_track=auto|true|false] [create_score=false|true] [set_bpm=false]")
+                raise ValueError("Usage: import.midi <path.mid> [create_track=auto|true|false] [create_score=false|true] [set_bpm=auto|true|false]")
             doc = read_midi_file(raw_path)
             if not doc.tracks:
                 raise ValueError(f"MIDI file `{Path(raw_path).name}` contains no playable notes")
 
+            undo_depth_before = len(g._undo_stack)
             stem = Path(raw_path).stem
             created_phrase_ids: list[str] = []
             for idx, tr in enumerate(doc.tracks):
@@ -163,6 +165,11 @@ class CmdInterchangeMixin:
                 if len(doc.tracks) == 1 and tr.name in ("", "Track 1", "Track 2"):
                     p_name = stem
                 lyrics_parts = [str(n.get("syllable") or "").strip() for n in tr.notes if n.get("syllable")]
+                p_meta: dict[str, Any] = {}
+                if doc.has_tempo:
+                    p_meta["source_bpm"] = round(float(doc.bpm), 2)
+                    if len(doc.tempo_events) >= 2:
+                        p_meta["tempo_events"] = [[b, bv] for b, bv in doc.tempo_events]
                 res_p = c.create_node({
                     "kind": "phrase",
                     "name": p_name,
@@ -175,28 +182,51 @@ class CmdInterchangeMixin:
                         "lyrics_text": " ".join(lyrics_parts),
                         "language": "fi",
                     },
+                    "metadata": p_meta or None,
                 })
                 created_phrase_ids.append(str(res_p["node"]["id"]))
 
-            # Optionally set project BPM only when explicitly requested
-            if _as_bool(kw.get("set_bpm"), False):
+            # Default `set_bpm=auto`: apply the MIDI file's tempo to `#project.bpm` whenever it
+            # explicitly carries a `0xFF 0x51` tempo meta event (never clobbering existing BPM on
+            # tempo-less MIDI files). Pass `set_bpm=false` to keep current BPM, or `set_bpm=true` to force.
+            set_bpm_raw = str(kw.get("set_bpm", "auto")).strip().lower()
+            if set_bpm_raw in ("false", "0", "no", "off"):
+                want_set_bpm = False
+            elif set_bpm_raw in ("true", "1", "yes", "on"):
+                want_set_bpm = True
+            else:
+                want_set_bpm = bool(doc.has_tempo)
+
+            bpm_applied = False
+            applied_bpm_val = round(max(30.0, min(260.0, float(doc.bpm))), 2)
+            if want_set_bpm:
                 bpm_n = g.get_tag_node("project.bpm")
                 if bpm_n is not None and bpm_n.is_editable:
                     bp = bpm_n.payload_copy()
-                    bp["value"] = Decimal(str(round(doc.bpm, 2)))
+                    bp["value"] = Decimal(str(applied_bpm_val))
                     c.update_node(bpm_n.id, {"payload": bp})
+                    bpm_applied = True
 
-            # Unified Track Composition (`SPEC-063`): multi-track MIDI creates a multi-lane Track
-            # with direct Draft `(phrase, voice)` clips by default (never spawns a legacy `score`
-            # unless explicitly requested via `create_score=true`).
+            # Multi-tempo MIDI files (`>= 2` tempo events, or an offset tempo change after beat 0)
+            # are preserved via a canonical Track `master · bpm` step Tempo Map (`SPEC-056`).
+            has_tempo_changes = (
+                len(doc.tempo_events) >= 2
+                or (len(doc.tempo_events) == 1 and doc.tempo_events[0][0] > 0.05)
+            )
+
+            # Unified Track Composition (`SPEC-063`): multi-track (or multi-tempo) MIDI creates a
+            # multi-lane Track with direct Draft `(phrase, voice)` clips by default (never spawns a
+            # legacy `score` unless explicitly requested via `create_score=true`).
             create_sc_raw = str(kw.get("create_score", "false")).strip().lower()
             want_score = create_sc_raw == "true"
             create_tr_raw = str(kw.get("create_track", "auto")).strip().lower()
             want_track = (not want_score) and (
-                create_tr_raw == "true" or (create_tr_raw == "auto" and len(created_phrase_ids) >= 2)
+                create_tr_raw == "true"
+                or (create_tr_raw == "auto" and (len(created_phrase_ids) >= 2 or (has_tempo_changes and want_set_bpm)))
             )
             created_score_id: str | None = None
             created_track_id: str | None = None
+            tempo_curve_id: str | None = None
             voices = g.nodes(kind="voice")
             default_vid = voices[0].id if voices else ""
             if want_track:
@@ -219,13 +249,14 @@ class CmdInterchangeMixin:
                     if default_vid:
                         cl["voice_node_id"] = default_vid
                     clips.append(cl)
+                max_bars = max(tr.length_bars for tr in doc.tracks)
                 res_tr = c.create_node({
                     "kind": "track",
                     "name": stem,
                     "label": f"Track: {stem}",
                     "payload": {
                         "name": stem,
-                        "length_bars": max(tr.length_bars for tr in doc.tracks),
+                        "length_bars": max_bars,
                         "time_sig": doc.time_sig,
                         "lanes": lanes,
                         "clips": clips,
@@ -233,6 +264,30 @@ class CmdInterchangeMixin:
                     },
                 })
                 created_track_id = str(res_tr["node"]["id"])
+                if has_tempo_changes and want_set_bpm and lanes:
+                    bpb = max(1.0, beats_per_bar(doc.time_sig))
+                    last_te_beat = max(b_ev for b_ev, _ in doc.tempo_events)
+                    total_beats = round(max(4.0, float(max_bars) * bpb, last_te_beat + bpb), 4)
+                    pts_tm: list[dict[str, Any]] = []
+                    if doc.tempo_events[0][0] > 1e-4:
+                        pts_tm.append({"beat": 0.0, "value": round(float(doc.bpm), 2), "interp": "step"})
+                    for b_ev, v_ev in doc.tempo_events:
+                        pts_tm.append({"beat": round(max(0.0, float(b_ev)), 4), "value": round(float(v_ev), 2), "interp": "step"})
+                    if pts_tm[-1]["beat"] < total_beats - 1e-4:
+                        pts_tm.append({"beat": total_beats, "value": pts_tm[-1]["value"], "interp": "step"})
+                    res_tm = c.command_add_automation({
+                        "track_id": created_track_id,
+                        "lane_id": lanes[0]["lane_id"],
+                        "channel": "master",
+                        "param": "bpm",
+                        "unit": "bpm",
+                        "start_beat": 0.0,
+                        "duration_beats": total_beats,
+                        "points": pts_tm,
+                        "interpolation": "step",
+                        "label": f"MIDI Tempo ({len(doc.tempo_events)} changes)",
+                    })
+                    tempo_curve_id = str(res_tm.get("curve", {}).get("id", "")) or None
             elif want_score:
                 staves = []
                 for idx, (pid, tr) in enumerate(zip(created_phrase_ids, doc.tracks)):
@@ -260,20 +315,36 @@ class CmdInterchangeMixin:
                 })
                 created_score_id = str(res_sc["node"]["id"])
 
+            # Collapse multi-node MIDI import (phrases + BPM update + Track + Tempo Map) into 1 atomic Undo step
+            while len(g._undo_stack) > undo_depth_before + 1:
+                g._undo_stack.pop()
+
             focus_id = created_track_id or created_score_id or created_phrase_ids[0]
             self._call_hook("on_graph_changed")
             self._call_hook("view_focus", focus_id, True)
+            if tempo_curve_id:
+                tempo_desc = f"{applied_bpm_val:g} BPM + {len(doc.tempo_events)} tempo changes"
+            elif bpm_applied:
+                tempo_desc = f"{applied_bpm_val:g} BPM"
+            elif doc.has_tempo:
+                tempo_desc = f"{doc.bpm:g} BPM (kept project BPM)"
+            else:
+                tempo_desc = "no tempo meta"
             msg = (
                 f"Imported MIDI `{Path(raw_path).name}`: {len(created_phrase_ids)} phrase(s)"
                 + (f" + Track `{created_track_id}`" if created_track_id else "")
                 + (f" + Score `{created_score_id}`" if created_score_id else "")
-                + f" ({doc.bpm:g} BPM · {doc.time_sig})"
+                + f" ({tempo_desc} · {doc.time_sig})"
             )
             data = {
                 "phrase_ids": created_phrase_ids,
                 "track_id": created_track_id,
                 "score_id": created_score_id,
+                "tempo_curve_id": tempo_curve_id,
                 "bpm": doc.bpm,
+                "bpm_applied": bpm_applied,
+                "has_tempo": doc.has_tempo,
+                "tempo_events": list(doc.tempo_events),
                 "time_sig": doc.time_sig,
                 "key": doc.key,
                 "focus_id": focus_id,
@@ -350,7 +421,18 @@ class CmdInterchangeMixin:
                 title, tracks, ts = _collect_midi_tracks_for_node(g, node, default_key=key_s)
                 stem = slugify_project_name(title) or node.id
                 out_p = Path(raw_out).expanduser().resolve() if raw_out else (c.project_dir / "exports" / f"{stem}{ext}")
-                write_midi_file(out_p, tracks, bpm=bpm, time_sig=ts, key=key_s)
+                export_te: list[tuple[float, float]] = []
+                if node.kind == "track":
+                    for au in (node.payload.get("automations") or ()):
+                        if str(au.get("channel") or "").strip().lower() == "master" and str(au.get("param") or "").strip().lower() == "bpm":
+                            cid = str(au.get("curve_node_id") or "")
+                            if cid and cid in g and g.get(cid).kind == "curve":
+                                sb = float(Decimal(str(au.get("start_beat", 0))))
+                                for pt in (g.get(cid).payload.get("points") or ()):
+                                    pb = sb + float(Decimal(str(pt.get("beat", pt.get("t", 0)))))
+                                    pv = float(Decimal(str(pt.get("value", pt.get("v", bpm)))))
+                                    export_te.append((pb, pv))
+                write_midi_file(out_p, tracks, bpm=bpm, time_sig=ts, key=key_s, tempo_events=export_te or None)
                 note_cnt = sum(len(t.notes) for t in tracks)
                 msg = f"Exported MIDI -> {out_p.name} ({len(tracks)} track(s), {note_cnt} notes)"
                 return msg, {"path": str(out_p), "tracks": len(tracks), "notes": note_cnt}, False, format_command(v, nid, path=str(out_p))

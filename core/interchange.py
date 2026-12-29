@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 import xml.etree.ElementTree as ET
 
 from .kinds import beats_per_bar, canonical_time_sig, parse_time_signature
+from .tempo_map import clamp_bpm
 from .notation import (
     EngravedChord,
     EngravedMeasure,
@@ -53,6 +54,8 @@ class MidiDocument:
     key: str
     tpqn: int
     tracks: tuple[MidiTrackData, ...]
+    has_tempo: bool = False
+    tempo_events: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -145,8 +148,7 @@ def parse_midi_bytes(data: bytes) -> MidiDocument:
     tpqn = max(1, int(division))
 
     pos = 8 + hdr_len
-    bpm = 120.0
-    bpm_found = False
+    raw_tempo_events: list[tuple[int, float]] = []
     time_sig = "4/4"
     ts_found = False
     key_str = "C major"
@@ -199,11 +201,10 @@ def parse_midi_bytes(data: bytes) -> MidiDocument:
                 cur = min(chunk_end, cur + mlen)
                 if meta_type == 0x2F:  # End of Track
                     break
-                if meta_type == 0x51 and len(mdata) == 3 and not bpm_found:
+                if meta_type == 0x51 and len(mdata) == 3:
                     us_per_q = (mdata[0] << 16) | (mdata[1] << 8) | mdata[2]
                     if us_per_q > 0:
-                        bpm = round(60_000_000.0 / float(us_per_q), 2)
-                        bpm_found = True
+                        raw_tempo_events.append((tick, round(clamp_bpm(60_000_000.0 / float(us_per_q)), 2)))
                 elif meta_type == 0x58 and len(mdata) >= 2 and not ts_found:
                     num = max(1, int(mdata[0]))
                     den = 1 << int(mdata[1])
@@ -319,12 +320,33 @@ def parse_midi_bytes(data: bytes) -> MidiDocument:
                 )
             )
 
+    # Normalize all `0xFF 0x51` tempo meta events across tracks:
+    # keep the last value at identical ticks, drop redundant consecutive duplicates, and derive initial BPM.
+    by_tick: dict[int, float] = {}
+    for t_ev, b_val in raw_tempo_events:
+        by_tick[int(t_ev)] = float(b_val)
+    tempo_events_list: list[tuple[float, float]] = []
+    for t_ev in sorted(by_tick):
+        b_ev = round(t_ev / float(tpqn), 4)
+        v_ev = round(clamp_bpm(by_tick[t_ev]), 2)
+        if not tempo_events_list or abs(v_ev - tempo_events_list[-1][1]) > 0.01:
+            tempo_events_list.append((b_ev, v_ev))
+    if len(tempo_events_list) == 1 and tempo_events_list[0][0] <= 0.05:
+        tempo_events_list = [(0.0, tempo_events_list[0][1])]
+    has_tempo = bool(tempo_events_list)
+    if tempo_events_list and tempo_events_list[0][0] <= 0.05:
+        bpm = tempo_events_list[0][1]
+    else:
+        bpm = 120.0
+
     return MidiDocument(
         bpm=float(bpm),
         time_sig=time_sig,
         key=key_str,
         tpqn=tpqn,
         tracks=tuple(tracks_out),
+        has_tempo=has_tempo,
+        tempo_events=tuple(tempo_events_list),
     )
 
 
@@ -356,12 +378,16 @@ def write_midi_bytes(
     time_sig: str = "4/4",
     key: str = "C major",
     tpqn: int = 480,
+    tempo_events: Sequence[tuple[float, float]] | None = None,
 ) -> bytes:
     """Serialize one or more tracks into a standards-compliant SMF Format 1 `.mid` byte payload."""
     if not tracks:
         raise ValueError("At least one track is required to export MIDI")
     eff_tpqn = max(48, int(tpqn))
-    us_per_q = max(100_000, min(5_000_000, int(round(60_000_000.0 / max(20.0, float(bpm))))))
+    def _encode_tempo_meta(bpm_val: float) -> bytes:
+        us = max(100_000, min(5_000_000, int(round(60_000_000.0 / max(20.0, float(bpm_val))))))
+        return b"\xFF\x51\x03" + bytes([(us >> 16) & 0xFF, (us >> 8) & 0xFF, us & 0xFF])
+
     num, den = parse_time_signature(time_sig)
     den_pow = int(round(math.log2(max(1, den))))
     ki = key_signature_info(key)
@@ -369,12 +395,18 @@ def write_midi_bytes(
     mi_byte = b"\x01" if ki.mode == "minor" else b"\x00"
 
     chunks: list[bytes] = []
-    # Track 0: tempo, time signature, key signature meta track
-    meta_events: list[tuple[int, int, bytes]] = [
-        (0, 0, b"\xFF\x51\x03" + bytes([(us_per_q >> 16) & 0xFF, (us_per_q >> 8) & 0xFF, us_per_q & 0xFF])),
-        (0, 1, b"\xFF\x58\x04" + bytes([num & 0xFF, den_pow & 0xFF, 24, 8])),
-        (0, 2, b"\xFF\x59\x02" + sf_byte + mi_byte),
-    ]
+    # Track 0: tempo (plus optional mid-song tempo changes), time signature, key signature meta track
+    meta_events: list[tuple[int, int, bytes]] = []
+    if tempo_events:
+        norm_te = sorted(((max(0.0, float(b)), clamp_bpm(float(v))) for b, v in tempo_events), key=lambda x: x[0])
+        if norm_te[0][0] > 1e-4:
+            meta_events.append((0, 0, _encode_tempo_meta(bpm)))
+        for b_ev, v_ev in norm_te:
+            meta_events.append((max(0, int(round(b_ev * eff_tpqn))), 0, _encode_tempo_meta(v_ev)))
+    else:
+        meta_events.append((0, 0, _encode_tempo_meta(bpm)))
+    meta_events.append((0, 1, b"\xFF\x58\x04" + bytes([num & 0xFF, den_pow & 0xFF, 24, 8])))
+    meta_events.append((0, 2, b"\xFF\x59\x02" + sf_byte + mi_byte))
     chunks.append(_encode_mtrk(meta_events))
 
     for idx, tr in enumerate(tracks):
@@ -421,10 +453,13 @@ def write_midi_file(
     time_sig: str = "4/4",
     key: str = "C major",
     tpqn: int = 480,
+    tempo_events: Sequence[tuple[float, float]] | None = None,
 ) -> Path:
     out = Path(path).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(write_midi_bytes(tracks, bpm=bpm, time_sig=time_sig, key=key, tpqn=tpqn))
+    out.write_bytes(
+        write_midi_bytes(tracks, bpm=bpm, time_sig=time_sig, key=key, tpqn=tpqn, tempo_events=tempo_events)
+    )
     return out
 
 

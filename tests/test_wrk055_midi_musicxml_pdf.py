@@ -187,3 +187,125 @@ def test_pos04_neg01_commandbus_drag_drop_context_menu_and_export_modal(tmp_path
         assert list(exp_dir.glob("*.mid"))
         assert list(exp_dir.glob("*.musicxml"))
         assert list(exp_dir.glob("*.pdf"))
+
+
+def test_midi_tempo_import_single_multitempo_tempoless_and_undo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """MIDI `0xFF 0x51` tempo markings import into `#project.bpm` + Track `master.bpm` TempoMap with 1-step Undo."""
+    import struct
+    from core.tempo_map import TempoMap
+
+    monkeypatch.setenv("SUPER_STUDIO_PROJECTS_DIR", str(tmp_path / "projects"))
+    monkeypatch.setenv("SUPER_STUDIO_RECENT_FILE", str(tmp_path / "recent.json"))
+
+    # 1. Single-tempo MIDI (94.5 BPM)
+    single_mid = tmp_path / "ballad_94_5.mid"
+    single_mid.write_bytes(
+        write_midi_bytes(
+            [MidiTrackData(name="Piano", notes=({"start_beat": "0", "dur_beats": "2", "pitch": 60, "velocity": 90},))],
+            bpm=94.5,
+            time_sig="3/4",
+        )
+    )
+    doc1 = parse_midi_bytes(single_mid.read_bytes())
+    assert doc1.has_tempo is True
+    assert doc1.bpm == pytest.approx(94.5, abs=0.1)
+    assert len(doc1.tempo_events) == 1
+
+    # 2. Tempo-less MIDI (raw SMF Format 0 with zero `0xFF 0x51` events)
+    trk_body = b"\x00\x90\x3C\x60\x83\x60\x80\x3C\x00\x00\xFF\x2F\x00"
+    tempoless_bytes = (
+        b"MThd" + struct.pack(">IHHH", 6, 0, 1, 480)
+        + b"MTrk" + struct.pack(">I", len(trk_body)) + trk_body
+    )
+    tempoless_mid = tmp_path / "no_tempo.mid"
+    tempoless_mid.write_bytes(tempoless_bytes)
+    doc_none = parse_midi_bytes(tempoless_bytes)
+    assert doc_none.has_tempo is False
+    assert doc_none.tempo_events == ()
+    assert doc_none.bpm == 120.0
+
+    # 3. Multi-tempo MIDI (92 BPM -> 118 BPM @ beat 8 -> 76 BPM @ beat 16)
+    multi_mid = tmp_path / "rubato_suite.mid"
+    multi_mid.write_bytes(
+        write_midi_bytes(
+            [
+                MidiTrackData(
+                    name="Melody",
+                    notes=(
+                        {"start_beat": "0", "dur_beats": "2", "pitch": 64, "velocity": 95},
+                        {"start_beat": "8", "dur_beats": "2", "pitch": 67, "velocity": 95},
+                        {"start_beat": "16", "dur_beats": "2", "pitch": 69, "velocity": 95},
+                    ),
+                )
+            ],
+            bpm=92.0,
+            time_sig="4/4",
+            tempo_events=[(0.0, 92.0), (8.0, 118.0), (16.0, 76.0)],
+        )
+    )
+    doc_multi = parse_midi_bytes(multi_mid.read_bytes())
+    assert doc_multi.has_tempo is True
+    assert doc_multi.bpm == pytest.approx(92.0, abs=0.1)
+    assert len(doc_multi.tempo_events) == 3
+    assert [round(b) for b, _ in doc_multi.tempo_events] == [0, 8, 16]
+    assert [round(v) for _, v in doc_multi.tempo_events] == [92, 118, 76]
+
+    proj_dir = tmp_path / "projects" / "midi_tempo_demo"
+    with _make_studio(proj_dir) as studio:
+        # Start at 105 BPM
+        assert studio.run_command("node.set #project.bpm 105", toast=False).ok
+        assert studio._get_bpm() == pytest.approx(105.0, abs=0.05)
+
+        # Tempo-less MIDI MUST preserve existing 105 BPM
+        r0 = studio.run_command(f'import.midi "{tempoless_mid}"', toast=False)
+        assert r0.ok, r0.error
+        assert r0.data["has_tempo"] is False
+        assert r0.data["bpm_applied"] is False
+        assert studio._get_bpm() == pytest.approx(105.0, abs=0.05)
+
+        # Single-tempo MIDI applies 94.5 BPM automatically & records `source_bpm` metadata
+        r1 = studio.run_command(f'import.midi "{single_mid}"', toast=False)
+        assert r1.ok, r1.error
+        assert r1.data["bpm_applied"] is True
+        assert studio._get_bpm() == pytest.approx(94.5, abs=0.1)
+        p1 = studio.controller.graph.get(r1.data["phrase_ids"][0])
+        assert p1.metadata.get("source_bpm") == pytest.approx(94.5, abs=0.1)
+
+        # Single Undo reverts BOTH the imported phrase and `#project.bpm` back to 105!
+        assert studio.run_command("history.undo", toast=False).ok
+        assert r1.data["phrase_ids"][0] not in studio.controller.graph
+        assert studio._get_bpm() == pytest.approx(105.0, abs=0.05)
+
+        # Explicit `set_bpm=false` keeps 105 BPM
+        r_keep = studio.run_command(f'import.midi "{single_mid}" set_bpm=false', toast=False)
+        assert r_keep.ok, r_keep.error
+        assert r_keep.data["bpm_applied"] is False
+        assert studio._get_bpm() == pytest.approx(105.0, abs=0.05)
+
+        # Multi-tempo MIDI sets `#project.bpm` to 92 AND attaches a `master.bpm` TempoMap curve on Track!
+        r_m = studio.run_command(f'import.midi "{multi_mid}"', toast=False)
+        assert r_m.ok, r_m.error
+        assert studio._get_bpm() == pytest.approx(92.0, abs=0.1)
+        tr_id = r_m.data["track_id"]
+        cid = r_m.data["tempo_curve_id"]
+        assert tr_id and cid
+        tr = studio.controller.graph.get(tr_id)
+        curve = studio.controller.graph.get(cid)
+        assert curve.payload["target_param"] == "bpm"
+        assert curve.payload["unit"] == "bpm"
+        au = tr.payload["automations"][0]
+        tm = TempoMap.from_automation_segments(
+            studio._get_bpm(),
+            [(float(au["start_beat"]), float(au["duration_beats"]), curve.payload["points"])],
+        )
+        assert tm.bpm_at_beat(4.0) == pytest.approx(92.0, abs=0.1)
+        assert tm.bpm_at_beat(12.0) == pytest.approx(118.0, abs=0.1)
+        assert tm.bpm_at_beat(20.0) == pytest.approx(76.0, abs=0.1)
+
+        # Round-trip `export.midi` preserves all 3 tempo changes back out to `.mid`!
+        out_mid = tmp_path / "reexported_rubato.mid"
+        r_exp = studio.run_command(f'export.midi {tr_id} path="{out_mid}"', toast=False)
+        assert r_exp.ok, r_exp.error
+        doc_rt = parse_midi_bytes(out_mid.read_bytes())
+        assert [round(b) for b, _ in doc_rt.tempo_events] == [0, 8, 16]
+        assert [round(v) for _, v in doc_rt.tempo_events] == [92, 118, 76]

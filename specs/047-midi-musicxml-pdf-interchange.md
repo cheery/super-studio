@@ -31,8 +31,8 @@ Collaborating with other musicians, printing clean sheet music from `score` Part
 
 ### 2.2 Unobtrusive Surfaces (`CommandBus`, Drag-and-Drop, Context Menus & Export Modal)
 - **CommandBus Verbs (`ui/commands.py`):**
-  - `import.midi <path> [create_score=auto|true|false] [set_bpm=false]`
-    - Creates canonical `phrase` node(s) in the DAG with full Undo support; if `>= 2` non-empty tracks (and `create_score != false`), also creates a multi-stave `score` Partituuri linking all imported phrases! Focuses the imported `score` or `phrase`.
+  - `import.midi <path> [create_track=auto|true|false] [create_score=false|true] [set_bpm=auto|true|false]`
+    - Creates canonical `phrase` node(s) in the DAG with 1-step Undo support; applies `#project.bpm` automatically when the MIDI carries an explicit `0xFF 0x51` tempo meta event (unless `set_bpm=false`) and creates a Track `master · bpm` step Tempo Map when the MIDI contains multiple tempo changes. Focuses the imported `track`, `score`, or `phrase`.
   - `export.midi <node_id> [path=<out.mid>]` — supports `phrase`, `score`, and `track` nodes.
   - `export.musicxml <node_id> [path=<out.musicxml>]` — supports `phrase` and `score` nodes.
   - `export.pdf <node_id> [path=<out.pdf>]` — supports `phrase` and `score` nodes.
