@@ -973,6 +973,81 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
     # Refresh / Recompute Stale Derived Nodes (Single or All in Topo Order)
     # ------------------------------------------------------------------
 
+    def _recompute_take_transform_stale(
+        self,
+        graph: ProvenanceGraph,
+        node: Node,
+    ) -> tuple[bool, tuple[str, ...]]:
+        """Re-evaluate a stale derived `take.*` audio transform node (`SPEC-094` / `WRK-104`)."""
+        from .audio_io import (
+            MIN_TAKE_SLICE_SEC,
+            denoise_audio_buffer,
+            detect_silence_bounds,
+            normalize_audio_buffer,
+            read_audio_file,
+            reverse_audio_buffer,
+            trim_audio_buffer,
+        )
+
+        orig = node.origin
+        assert isinstance(orig, Derivation)
+        src_ids = orig.inputs.get("take", ())
+        if not src_ids:
+            raise ValueError(f"Derived take `{node.id}` ({orig.command}) is missing `inputs['take']`")
+        src = graph.get(src_ids[0])
+        src_sha = str(src.payload.get("audio_sha256") or "").strip()
+        if not src_sha or not self.blob_store.has(src_sha):
+            raise ValueError(f"Upstream take `{src.id}` has no audio blob in AudioBlobStore")
+        pcm, sr = read_audio_file(self.blob_store.path_for(src_sha))
+        dur_s = float(pcm.shape[0]) / float(max(1, sr))
+        params = orig.params or {}
+        cmd = orig.command
+
+        if cmd == "take.trim":
+            fade_ms = max(0.0, float(params.get("fade_ms", 5.0)))
+            s0 = max(0.0, min(max(0.0, dur_s - MIN_TAKE_SLICE_SEC), float(params.get("start", 0.0))))
+            s1 = max(s0 + MIN_TAKE_SLICE_SEC, min(dur_s, float(params.get("end", dur_s))))
+            out_pcm = trim_audio_buffer(pcm, sr, start_sec=s0, end_sec=s1, fade_ms=fade_ms)
+        elif cmd == "take.trim_silence":
+            fade_ms = max(0.0, float(params.get("fade_ms", 5.0)))
+            thresh_db = float(params.get("threshold_db", -42.0))
+            pad_ms = float(params.get("pad_ms", 15.0))
+            s0, s1 = detect_silence_bounds(pcm, sr, threshold_db=thresh_db, pad_ms=pad_ms)
+            out_pcm = trim_audio_buffer(pcm, sr, start_sec=s0, end_sec=s1, fade_ms=fade_ms)
+        elif cmd == "take.split":
+            fade_ms = max(0.0, float(params.get("fade_ms", 5.0)))
+            at_sec = max(MIN_TAKE_SLICE_SEC, min(max(MIN_TAKE_SLICE_SEC, dur_s - MIN_TAKE_SLICE_SEC), float(params.get("at", dur_s * 0.5))))
+            if orig.output_key == "left":
+                out_pcm = trim_audio_buffer(pcm, sr, start_sec=0.0, end_sec=at_sec, fade_ms=fade_ms)
+            else:
+                out_pcm = trim_audio_buffer(pcm, sr, start_sec=at_sec, end_sec=dur_s, fade_ms=fade_ms)
+        elif cmd == "take.normalize":
+            peak_db = float(params.get("peak_db", -1.0))
+            out_pcm = normalize_audio_buffer(pcm, target_peak_db=peak_db)
+        elif cmd == "take.denoise":
+            hpf_hz = float(params.get("hpf_hz", 140.0))
+            strength = float(params.get("strength", 0.80))
+            out_pcm = denoise_audio_buffer(pcm, sr, hpf_hz=hpf_hz, strength=strength)
+        elif cmd == "take.reverse":
+            fade_ms = max(0.0, float(params.get("fade_ms", 5.0)))
+            out_pcm = reverse_audio_buffer(pcm, sr, fade_ms=fade_ms)
+        else:
+            raise ValueError(f"Unsupported derived take command `{cmd}`")
+
+        new_dur = float(out_pcm.shape[0]) / float(max(1, sr))
+        new_sha, _ = self.blob_store.put_audio(out_pcm, sr)
+        dur_d = Decimal(str(round(max(0.001, new_dur), 4)))
+        payload = dict(node.payload)
+        payload["audio_sha256"] = new_sha
+        payload["sample_rate"] = int(sr)
+        payload["duration_sec"] = dur_d
+        payload["lead_in_sec"] = Decimal("0")
+        payload["core_duration_sec"] = dur_d
+        payload["tail_sec"] = Decimal("0")
+        payload.pop("pending", None)
+        graph.recompute_stale(node.id, payload)
+        return True, ()
+
     def _recompute_single_stale(self, graph: ProvenanceGraph, node_id: str) -> tuple[bool, tuple[str, ...]]:
         node = graph.get(node_id)
         if not isinstance(node.origin, Derivation):
@@ -1000,6 +1075,16 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             )
             graph.recompute_stale(node_id, payload)
             return True, ()
+
+        if orig.command in (
+            "take.trim",
+            "take.trim_silence",
+            "take.split",
+            "take.normalize",
+            "take.denoise",
+            "take.reverse",
+        ):
+            return self._recompute_take_transform_stale(graph, node)
 
         if orig.command == "voice.synthesize_ref":
             audio, sr, metrics = synthesize_voice_sample(orig.params)

@@ -8,11 +8,6 @@
 
 ## Next (Ordered Roadmap)
 
-### WRK-104: [Local] Take Editing Provenance-DAG Audit & Live Derived Take Operations (Thaw-Before-Edit Enforcement)
-- **Because:** Take Editor operations (`take.trim`, `take.split`, `take.normalize`, `take.denoise`, `take.reverse`) currently create detached copies with `metadata` tags for derived takes instead of live DAG-derived child nodes or an explicit Thaw-before-edit gate, which can blur provenance lineage when editing rendered takes.
-- **Spec:** *(write `specs/094-take-provenance-dag-enforcement.md` before coding)*
-- **Postcondition:** Audit every `take.*` mutation path across `ui/cmd/sampler.py`, `ui/gesso/take_editor.py`, and `core/graph.py` so derived takes strictly require explicit `Thaw` before in-place mutation or produce real live-provenance DAG child nodes (`take.edit` / `origin.inputs`) that track upstream staleness cleanly, with clear Take Editor UI state (`🔒 Derived · Thaw to Edit In-Place`).
-
 ### WRK-105: [Local] Mixer Visual Mixing Support (Real-Time FFT Spectrum, EQ Curve Overlay & Live Master LUFS Meter)
 - **Because:** Diagnosing low-mid mud, sub-bass buildup, and `-14 LUFS` streaming loudness currently relies purely on ears and offline bounce metrics rather than live visual feedback while adjusting EQ/HPF/levels in the Mixer Console.
 - **Spec:** *(write `specs/095-mixer-spectrum-eq-and-lufs.md` before coding)*
@@ -36,6 +31,11 @@
 ## Done
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-088`, `WRK-058`, `WRK-007-full`, `WRK-012`, `WRK-013`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-104: [Local] Take Editing Provenance-DAG Audit & Live Derived Take Operations (Thaw-Before-Edit Enforcement) (`SPEC-094`)
+- **Because:** Take Editor operations (`take.trim`, `take.trim_silence`, `take.split`, `take.normalize`, `take.denoise`, `take.reverse`) previously created detached `origin=None` copies with passive metadata tags instead of live Provenance-DAG `Derivation` nodes, breaking DAG edges, automatic `STALE` / `↻ Recompute` propagation, and explicit `Thaw`-before-edit visibility in Take Inspector.
+- **Spec:** `specs/094-take-provenance-dag-enforcement.md`
+- **Postcondition:** Shipped live Provenance-DAG derivations for all 6 Take DSP commands across `core/graph.py` (`derive_many` optional `names`/`metadata_by_key`), `engine/runner.py` (`_recompute_take_transform_stale()` wired into topological `recompute_node()`, `recompute_all_stale()`, and inline async `snapshot_async_recompute()`), `ui/cmd/sampler.py` (real `Derivation(inputs={"take": (tid,)})` / `derive_many` atomic siblings + fail-closed `as_new=false` immutability guard), and `ui/gesso/{editors_extra,take_editor}.py` (Take Inspector `ƒ DERIVED`/`✎ THAWED`/`✎ SOURCE` tag, 1-click amber `☀ Thaw` button, truncated `Derivation Recipe Inputs` row, and `ƒ`-badged non-destructive chopper labels on derived takes) — verified by `tests/test_wrk104_take_provenance_dag.py` + `tests/test_wrk098_take_editor_waveform_chopper.py` (`12 passed`), visually inspected `/tmp/wrk104_derived_take_inspector.png` (`1280×720`, crisp `☀ Thaw`, `ƒ Derive Crop`/`ƒ Rev`, clean recipe box, zero overlap/tofu), and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
 
 ### WRK-103: [Local] Take Editor One-Click Audio Reverse (`reverse_audio_buffer`, `take.reverse` & `⇄ Rev`)
 - **Because:** Building organic reverse-reverb swells, reversed cymbal/bell transitions (Guide 16), and experimental reversed textures previously required leaving Super Studio or manually reversing a single sampler slice, whereas Take Editor's Sample Chopper (`WRK-098`) already hosts `✂ Crop`, `✂ Split`, `✦ Denoise`, and `⇪ Norm`.

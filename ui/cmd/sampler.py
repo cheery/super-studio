@@ -527,7 +527,15 @@ class CmdSamplerMixin:
         return take, pcm, int(sr), dur_s
 
     @staticmethod
-    def _build_take_payload(src_payload: Mapping[str, Any], sha: str, sr: int, dur_s: float, *, section_name: str | None = None) -> dict[str, Any]:
+    def _build_take_payload(
+        src_payload: Mapping[str, Any],
+        sha: str,
+        sr: int,
+        dur_s: float,
+        *,
+        section_name: str | None = None,
+        op_name: str | None = None,
+    ) -> dict[str, Any]:
         dur_d = Decimal(str(round(max(0.001, dur_s), 4)))
         out = dict(src_payload)
         out["audio_sha256"] = sha
@@ -539,7 +547,41 @@ class CmdSamplerMixin:
         out.pop("pending", None)
         if section_name is not None:
             out["section_name"] = section_name
+        if op_name:
+            metrics = dict(out.get("metrics") or {}) if isinstance(out.get("metrics"), Mapping) else {}
+            metrics["engine_id"] = op_name
+            metrics["model_ref"] = "take_dsp"
+            out["metrics"] = metrics
         return out
+
+    @staticmethod
+    def _derive_take_child(
+        c: StudioApp,
+        g: Any,
+        *,
+        command: str,
+        parent_take: Any,
+        payload: dict[str, Any],
+        params: Mapping[str, Any],
+        name: str,
+        meta_key: str = "cropped_from",
+    ) -> tuple[Any, dict[str, Any]]:
+        meta = {**(dict(parent_take.metadata) if isinstance(parent_take.metadata, dict) else {}), meta_key: parent_take.id}
+        with c._lock:
+            node = g.derive(
+                command,
+                inputs={"take": parent_take.id},
+                kind="realization",
+                payload=payload,
+                output_key="audio",
+                params=params,
+                name=name,
+                label=name,
+                metadata=meta,
+            )
+            c._save()
+            res = {"node": c._serialize_node(node), "state": c.get_state()}
+        return node, res
 
     def _dispatch_take_ops(
         self,
@@ -564,29 +606,29 @@ class CmdSamplerMixin:
                 thresh_db = float(kw.get("threshold_db", "-42"))
                 pad_ms = float(kw.get("pad_ms", "15"))
                 s0, s1 = detect_silence_bounds(pcm, sr, threshold_db=thresh_db, pad_ms=pad_ms)
+                d_params = {"threshold_db": str(round(thresh_db, 4)), "pad_ms": str(round(pad_ms, 4)), "fade_ms": str(round(fade_ms, 4))}
             else:
                 s0 = float(kw.get("start", args[1] if len(args) >= 2 else "0"))
                 s1 = float(kw.get("end", args[2] if len(args) >= 3 else str(dur_s)))
+                d_params = {"start": str(round(s0, 4)), "end": str(round(s1, 4)), "fade_ms": str(round(fade_ms, 4))}
             raw_new = str(kw.get("as_new", "auto")).strip().lower()
             if raw_new == "auto":
                 make_new = not take.is_editable
             else:
                 make_new = _as_bool(raw_new, False)
                 if not make_new and not take.is_editable:
-                    raise ValueError(f"Take `{tid}` is derived/immutable — use `as_new=true` or `as_new=auto`")
+                    raise ValueError(f"Take `{tid}` is derived/immutable — thaw first to edit in-place, or omit `as_new=false` to derive a live DAG child")
             sliced = trim_audio_buffer(pcm, sr, start_sec=s0, end_sec=s1, fade_ms=fade_ms)
             new_dur = float(sliced.shape[0]) / float(sr)
             new_sha, _ = c.blob_store.put_audio(sliced, sr)
             base_name = str(take.name or take.label or take.id).strip()
             if make_new:
                 sname = str(kw.get("name") or self._next_take_slice_name(g, base_name, "Slice")).strip()
-                pl = self._build_take_payload(take.payload, new_sha, sr, new_dur, section_name=sname)
-                meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "cropped_from": take.id}
-                res = c.create_node({"kind": "realization", "name": sname, "label": sname, "payload": pl, "metadata": meta})
-                nid = str(res["node"]["id"])
-                self._call_hook("on_node_selected", nid)
-                canon = format_command("take.trim", tid, start=round(s0, 4), end=round(s1, 4), fade_ms=fade_ms, as_new=True, name=sname)
-                return f"Saved slice `{sname}` ({new_dur:.2f}s)", res, True, canon
+                pl = self._build_take_payload(take.payload, new_sha, sr, new_dur, section_name=sname, op_name=v)
+                dnode, res = self._derive_take_child(c, g, command=v, parent_take=take, payload=pl, params=d_params, name=sname, meta_key="cropped_from")
+                self._call_hook("on_node_selected", dnode.id)
+                canon = format_command(v, tid, start=round(s0, 4), end=round(s1, 4), fade_ms=fade_ms, as_new=True, name=dnode.name or sname) if v == "take.trim" else format_command(v, tid, threshold_db=thresh_db, pad_ms=pad_ms, fade_ms=fade_ms, as_new=True, name=dnode.name or sname)
+                return f"Derived slice `{dnode.name or sname}` ({new_dur:.2f}s)", res, True, canon
             pl = self._build_take_payload(take.payload, new_sha, sr, new_dur)
             res = c.update_node(tid, {"payload": pl})
             canon = format_command("take.trim", tid, start=round(s0, 4), end=round(s1, 4), fade_ms=fade_ms)
@@ -610,40 +652,41 @@ class CmdSamplerMixin:
             l_dur = float(left_pcm.shape[0]) / float(sr)
             r_dur = float(right_pcm.shape[0]) / float(sr)
             base_name = str(take.name or take.label or take.id).strip()
-            l_name = self._next_take_slice_name(g, base_name, "Pt")
+            existing_names = {(n.name or "").strip().lower() for n in g.nodes(kind="realization") if n.name}
+            i_pt = 1
+            while f"{base_name} (Pt {i_pt})".lower() in existing_names:
+                i_pt += 1
+            l_name = f"{base_name} (Pt {i_pt})"
+            j_pt = i_pt + 1
+            while f"{base_name} (Pt {j_pt})".lower() in existing_names:
+                j_pt += 1
+            r_name = f"{base_name} (Pt {j_pt})"
+            l_meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "cropped_from": take.id}
             with c._lock:
-                g._push_undo()
-                try:
-                    l_meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "cropped_from": take.id}
-                    l_node = g.create_node(
-                        "realization",
-                        self._build_take_payload(take.payload, l_sha, sr, l_dur, section_name=l_name),
-                        name=l_name,
-                        label=l_name,
-                        metadata=l_meta,
-                        _record_undo=False,
-                    )
-                    r_name = self._next_take_slice_name(g, base_name, "Pt")
-                    r_node = g.create_node(
-                        "realization",
-                        self._build_take_payload(take.payload, r_sha, sr, r_dur, section_name=r_name),
-                        name=r_name,
-                        label=r_name,
-                        metadata=dict(l_meta),
-                        _record_undo=False,
-                    )
-                except Exception:
-                    g.undo()
-                    raise
+                derived_map = g.derive_many(
+                    "take.split",
+                    inputs={"take": take.id},
+                    outputs={
+                        "left": ("realization", self._build_take_payload(take.payload, l_sha, sr, l_dur, section_name=l_name, op_name="take.split")),
+                        "right": ("realization", self._build_take_payload(take.payload, r_sha, sr, r_dur, section_name=r_name, op_name="take.split")),
+                    },
+                    params={"at": str(round(at_sec, 4)), "fade_ms": str(round(fade_ms, 4))},
+                    names={"left": l_name, "right": r_name},
+                    labels={"left": l_name, "right": r_name},
+                    metadata_by_key={"left": l_meta, "right": dict(l_meta)},
+                )
+                l_node = derived_map["left"]
+                r_node = derived_map["right"]
                 c._save()
                 res = {
                     "left_node": c._serialize_node(l_node),
                     "right_node": c._serialize_node(r_node),
                     "node": c._serialize_node(r_node),
+                    "state": c.get_state(),
                 }
             self._call_hook("on_node_selected", r_node.id)
             canon = format_command("take.split", tid, at=round(at_sec, 4), fade_ms=fade_ms)
-            return f"Split `{base_name}` @ {at_sec:.2f}s → `{l_name}` ({l_dur:.2f}s) + `{r_name}` ({r_dur:.2f}s)", res, True, canon
+            return f"Split `{base_name}` @ {at_sec:.2f}s → `{l_node.name or l_name}` ({l_dur:.2f}s) + `{r_node.name or r_name}` ({r_dur:.2f}s)", res, True, canon
 
         if v == "take.normalize":
             if len(args) < 1:
@@ -654,17 +697,19 @@ class CmdSamplerMixin:
             raw_new = str(kw.get("as_new", "auto")).strip().lower()
             make_new = (not take.is_editable) if raw_new == "auto" else _as_bool(raw_new, False)
             if not make_new and not take.is_editable:
-                raise ValueError(f"Take `{tid}` is derived/immutable — use `as_new=true` or `as_new=auto`")
+                raise ValueError(f"Take `{tid}` is derived/immutable — thaw first to edit in-place, or omit `as_new=false` to derive a live DAG child")
             norm_pcm = normalize_audio_buffer(pcm, target_peak_db=peak_db)
             new_sha, _ = c.blob_store.put_audio(norm_pcm, sr)
             base_name = str(take.name or take.label or take.id).strip()
             if make_new:
                 nname = str(kw.get("name") or self._next_take_slice_name(g, base_name, "Norm")).strip()
-                pl = self._build_take_payload(take.payload, new_sha, sr, dur_s, section_name=nname)
-                meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "cropped_from": take.id}
-                res = c.create_node({"kind": "realization", "name": nname, "label": nname, "payload": pl, "metadata": meta})
-                self._call_hook("on_node_selected", str(res["node"]["id"]))
-                return f"Normalized copy `{nname}` to {peak_db:g} dBFS", res, True, format_command("take.normalize", tid, peak_db=peak_db, as_new=True)
+                pl = self._build_take_payload(take.payload, new_sha, sr, dur_s, section_name=nname, op_name="take.normalize")
+                dnode, res = self._derive_take_child(
+                    c, g, command="take.normalize", parent_take=take, payload=pl,
+                    params={"peak_db": str(round(peak_db, 4))}, name=nname, meta_key="cropped_from",
+                )
+                self._call_hook("on_node_selected", dnode.id)
+                return f"Derived normalized `{dnode.name or nname}` ({peak_db:g} dBFS)", res, True, format_command("take.normalize", tid, peak_db=peak_db, as_new=True)
             pl = self._build_take_payload(take.payload, new_sha, sr, dur_s)
             res = c.update_node(tid, {"payload": pl})
             return f"Normalized `{base_name}` to {peak_db:g} dBFS", res, True, format_command("take.normalize", tid, peak_db=peak_db)
@@ -679,18 +724,21 @@ class CmdSamplerMixin:
             raw_new = str(kw.get("as_new", "auto")).strip().lower()
             make_new = (not take.is_editable) if raw_new == "auto" else _as_bool(raw_new, False)
             if not make_new and not take.is_editable:
-                raise ValueError(f"Take `{tid}` is derived/immutable — use `as_new=true` or `as_new=auto`")
+                raise ValueError(f"Take `{tid}` is derived/immutable — thaw first to edit in-place, or omit `as_new=false` to derive a live DAG child")
             clean_pcm = denoise_audio_buffer(pcm, sr, hpf_hz=hpf_hz, strength=strength)
             new_sha, _ = c.blob_store.put_audio(clean_pcm, sr)
             base_name = str(take.name or take.label or take.id).strip()
             if make_new:
                 nname = str(kw.get("name") or self._next_take_slice_name(g, base_name, "Clean")).strip()
-                pl = self._build_take_payload(take.payload, new_sha, sr, dur_s, section_name=nname)
-                meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "cropped_from": take.id}
-                res = c.create_node({"kind": "realization", "name": nname, "label": nname, "payload": pl, "metadata": meta})
-                self._call_hook("on_node_selected", str(res["node"]["id"]))
+                pl = self._build_take_payload(take.payload, new_sha, sr, dur_s, section_name=nname, op_name="take.denoise")
+                dnode, res = self._derive_take_child(
+                    c, g, command="take.denoise", parent_take=take, payload=pl,
+                    params={"hpf_hz": str(round(hpf_hz, 4)), "strength": str(round(strength, 4))},
+                    name=nname, meta_key="cropped_from",
+                )
+                self._call_hook("on_node_selected", dnode.id)
                 return (
-                    f"Denoised copy `{nname}` (HPF {hpf_hz:g} Hz, {int(round(strength * 100))}%)",
+                    f"Derived denoised `{dnode.name or nname}` (HPF {hpf_hz:g} Hz, {int(round(strength * 100))}%)",
                     res,
                     True,
                     format_command("take.denoise", tid, hpf_hz=hpf_hz, strength=strength, as_new=True),
@@ -713,21 +761,23 @@ class CmdSamplerMixin:
             raw_new = str(kw.get("as_new", "auto")).strip().lower()
             make_new = (not take.is_editable) if raw_new == "auto" else _as_bool(raw_new, False)
             if not make_new and not take.is_editable:
-                raise ValueError(f"Take `{tid}` is derived/immutable — thaw first or use `as_new=true` / `as_new=auto`")
+                raise ValueError(f"Take `{tid}` is derived/immutable — thaw first to edit in-place, or omit `as_new=false` to derive a live DAG child")
             rev_pcm = reverse_audio_buffer(pcm, sr, fade_ms=fade_ms)
             new_sha, _ = c.blob_store.put_audio(rev_pcm, sr)
             base_name = str(take.name or take.label or take.id).strip()
             if make_new:
                 rname = str(kw.get("name") or self._next_take_slice_name(g, base_name, "Rev")).strip()
-                pl = self._build_take_payload(take.payload, new_sha, sr, dur_s, section_name=rname)
-                meta = {**(dict(take.metadata) if isinstance(take.metadata, dict) else {}), "reversed_from": take.id}
-                res = c.create_node({"kind": "realization", "name": rname, "label": rname, "payload": pl, "metadata": meta})
-                self._call_hook("on_node_selected", str(res["node"]["id"]))
+                pl = self._build_take_payload(take.payload, new_sha, sr, dur_s, section_name=rname, op_name="take.reverse")
+                dnode, res = self._derive_take_child(
+                    c, g, command="take.reverse", parent_take=take, payload=pl,
+                    params={"fade_ms": str(round(fade_ms, 4))}, name=rname, meta_key="reversed_from",
+                )
+                self._call_hook("on_node_selected", dnode.id)
                 return (
-                    f"Reversed copy `{rname}` ({dur_s:.2f}s)",
+                    f"Derived reversed `{dnode.name or rname}` ({dur_s:.2f}s)",
                     res,
                     True,
-                    format_command("take.reverse", tid, fade_ms=fade_ms, as_new=True, name=rname),
+                    format_command("take.reverse", tid, fade_ms=fade_ms, as_new=True, name=dnode.name or rname),
                 )
             pl = self._build_take_payload(take.payload, new_sha, sr, dur_s)
             res = c.update_node(tid, {"payload": pl})

@@ -189,16 +189,17 @@ class GessoTakeEditorMixin:
             fill=C.from_hex(0x090F1E), border_width=1.1, border_color=C.from_hex(0x1E293B),
         )
 
-        # Header row: title + live range readout + zoom controls
+        # Header row: title + live range readout + provenance mode + zoom controls
         sel_len = max(0.0, self._take_ed_sel_end - self._take_ed_sel_start)
+        prov_hint = "  ·  ƒ Derived (derives live child · Thaw to edit)" if not real.is_editable else ""
         hdr = (
             f"Sample Chopper  ·  Sel: {self._take_ed_sel_start:.2f}s – {self._take_ed_sel_end:.2f}s "
-            f"({sel_len:.2f}s)  ·  Cut: {self._take_ed_cut_sec:.2f}s"
+            f"({sel_len:.2f}s)  ·  Cut: {self._take_ed_cut_sec:.2f}s{prov_hint}"
         )
         sc.text(
             card_x + 12.0, cy + 9.0,
             self._trunc(hdr, max(160.0, card_w - 150.0), 10.5, mono=True, bold=True),
-            font_size=10.5, mono=True, bold=True, color=C.from_hex(0x38BDF8),
+            font_size=10.5, mono=True, bold=True, color=C.from_hex(0xFBBF24 if not real.is_editable else 0x38BDF8),
         )
         zx = card_x + card_w - 118.0
         nb.button("btn_take_zoom_out", "−", accent=C.from_hex(0x334155), rect=(zx, cy + 5.0, 26.0, 22.0))
@@ -282,21 +283,22 @@ class GessoTakeEditorMixin:
         sc.pop_clip()
         sc.hit_region("take_wave_canvas", wx, wy, ww, wh, capture_drag=True, capture_wheel=True, cursor="col-resize")
 
-        # Bottom Action Toolbar (responsive compact fit so `⇄ Rev` & `◎ → Sampler` never clip)
+        # Bottom Action Toolbar (responsive compact fit; `ƒ` prefix on derived takes signals live DAG child derivation)
         ay = wy + wh + 8.0
         ax = card_x + 10.0
         is_psel = bool(self.is_playing and self._take_ed_playing_sel)
         compact = card_w < 860.0
-        crop_lbl = ("✂ Crop" if real.is_editable else ("✂ Copy" if compact else "✂ Crop Copy"))
+        is_ed = bool(real.is_editable)
+        crop_lbl = ("✂ Crop" if is_ed else ("ƒ Crop" if compact else "ƒ Derive Crop"))
         btns = [
             ("btn_take_play_sel", ("■ Stop" if compact else "■ Stop Sel") if is_psel else ("▶ Sel" if compact else "▶ Play Sel"), 0xEF4444 if is_psel else 0x10B981, 66.0 if compact else 86.0),
             ("btn_take_auto_trim", "⟿ Trim" if compact else "⟿ Auto-Trim", 0x0D9488, 70.0 if compact else 92.0),
-            ("btn_take_crop", crop_lbl, 0xD97706, (64.0 if compact else 78.0) if real.is_editable else (70.0 if compact else 96.0)),
-            ("btn_take_save_slice", "✂ Slice" if compact else "✂ Save Slice", 0x0284C7, 68.0 if compact else 92.0),
-            ("btn_take_split", "✂ Split" if compact else "✂ Split Here", 0x7C3AED, 68.0 if compact else 92.0),
-            ("btn_take_denoise", "✦ Clean" if compact else "✦ Denoise", 0x0891B2, 68.0 if compact else 82.0),
-            ("btn_take_norm", "⇪ Norm", 0x475569, 58.0 if compact else 64.0),
-            ("btn_take_reverse", "⇄ Rev", 0x6366F1, 56.0 if compact else 64.0),
+            ("btn_take_crop", crop_lbl, 0xD97706, (64.0 if compact else 78.0) if is_ed else (66.0 if compact else 98.0)),
+            ("btn_take_save_slice", "ƒ Slice" if compact else ("✂ Save Slice" if is_ed else "ƒ Save Slice"), 0x0284C7, 68.0 if compact else 92.0),
+            ("btn_take_split", "ƒ Split" if compact else ("✂ Split Here" if is_ed else "ƒ Split Here"), 0x7C3AED, 68.0 if compact else 92.0),
+            ("btn_take_denoise", ("✦ Clean" if is_ed else "ƒ Clean") if compact else ("✦ Denoise" if is_ed else "ƒ Denoise"), 0x0891B2, 68.0 if compact else 82.0),
+            ("btn_take_norm", "⇪ Norm" if is_ed else "ƒ Norm", 0x475569, 58.0 if compact else 64.0),
+            ("btn_take_reverse", "⇄ Rev" if is_ed else "ƒ Rev", 0x6366F1, 56.0 if compact else 64.0),
         ]
         gap_b = 4.0 if compact else 5.0
         for wid, lbl, acc, bw in btns:

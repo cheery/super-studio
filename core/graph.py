@@ -1153,7 +1153,9 @@ class ProvenanceGraph:
         *,
         params: Mapping[str, Any] | None = None,
         node_ids: Mapping[str, str] | None = None,
+        names: Mapping[str, str] | None = None,
         labels: Mapping[str, str] | None = None,
+        metadata_by_key: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> dict[str, Node]:
         """Atomically create (or idempotently reuse) multiple sibling derived nodes from one command.
 
@@ -1210,7 +1212,9 @@ class ProvenanceGraph:
         # Phase 2: Commit atomically as a single undoable step
         self._push_undo()
         result: dict[str, Node] = {}
+        nms = dict(names or {})
         lbls = dict(labels or {})
+        metas = dict(metadata_by_key or {})
         for out_key, kind, norm_payload, rec_hash, match in planned:
             if match is not None:
                 result[out_key] = match
@@ -1229,8 +1233,9 @@ class ProvenanceGraph:
                     recipe_hash=rec_hash,
                     invocation_hash=inv_hash,
                 ),
+                name=str(nms.get(out_key, "")).strip(),
                 label=lbls.get(out_key, ""),
-                metadata={},
+                metadata=deepcopy(dict(metas.get(out_key) or {})),
             )
             self._nodes[nid] = node
             result[out_key] = node

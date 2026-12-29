@@ -729,10 +729,12 @@ class GessoExtraEditorsMixin:
             st_lbl, st_col = "STALE", 0xF59E0B
         else:
             st_lbl, st_col = "FRESH", 0x22C55E
+        prov_tag = "ƒ DERIVED" if real.is_derived else ("✎ THAWED" if real.origin is not None else "✎ SOURCE")
+        eng_disp = eng if (eng and eng != "?") else (real.origin.command if real.is_derived and hasattr(real.origin, "command") else "?")
         sc.text(px + 18, py + 16, f"Take Inspector · {_display_name(real)}", font_size=15.0, bold=True, color=C.from_hex(0xF8FAFC))
         sc.text(
             px + 18, py + 44,
-            f"ID: {real.id} · Engine: {eng} ({model}) · {dur_s:.2f}s @ {sr} Hz · {st_lbl}",
+            f"ID: {real.id} · {prov_tag} · Engine: {eng_disp} ({model}) · {dur_s:.2f}s @ {sr} Hz · {st_lbl}",
             font_size=11.5, mono=True, color=C.from_hex(st_col),
         )
         # Show source project & original BPM/Key for cross-project pulled takes (`SPEC-083` / `BUG-097`)
@@ -773,13 +775,18 @@ class GessoExtraEditorsMixin:
         else:
             by = py + 78.0
         bx = px + 18.0
-        for wid, lbl, acc, bw in [
+        top_take_btns = [
             ("btn_play_take", "■ Stop" if self.is_playing else "▶ Play Take", 0xEF4444 if self.is_playing else 0x22C55E, 116.0),
             ("btn_take_to_phrase", "♪ → Phrase", 0xA855F7, 106.0),
             ("btn_insp_recompute", "↻ Sync / Recompute" if stale else "↻ Recompute", 0xF59E0B if stale else 0x0EA5E9, 142.0 if stale else 118.0),
+        ]
+        if not real.is_editable:
+            top_take_btns.append(("btn_insp_thaw", "☀ Thaw", 0xF59E0B, 92.0))
+        top_take_btns.extend([
             ("btn_insp_ctx_menu", "⋮ Node Menu", 0x818CF8, 114.0),
             ("btn_insp_delete", "× Delete Take", 0xEF4444, 118.0),
-        ]:
+        ])
+        for wid, lbl, acc, bw in top_take_btns:
             r = (bx, by, bw, 30.0)
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
             bx += bw + 10.0
@@ -816,9 +823,11 @@ class GessoExtraEditorsMixin:
                     if uid not in g or cy + 32.0 > py + ph - 6.0:
                         continue
                     un = g.get(uid)
-                    row_r = (px + 18.0, cy, min(520.0, pw - 36.0), 28.0)
+                    row_w = min(720.0, pw - 36.0)
+                    row_r = (px + 18.0, cy, row_w, 28.0)
                     sc.rounded_rect(*row_r, corner_radius=6, fill=C.from_hex(0x111827), border_width=1.0, border_color=C.from_hex(0x334155))
-                    sc.text(px + 28, cy + 7, f"{slot:<10} ->  {_display_name(un)} ({un.kind} · {un.id})", font_size=11.0, mono=True, color=C.from_hex(0xE2E8F0))
+                    row_txt = f"{slot:<10} ->  {_display_name(un)} ({un.kind} · {un.id})"
+                    sc.text(px + 28, cy + 7, self._trunc(row_txt, row_w - 20.0, 11.0, mono=True), font_size=11.0, mono=True, color=C.from_hex(0xE2E8F0))
                     sc.hit_region(f"crumb:{un.id}", *row_r, capture_drag=False, cursor="pointer")
                     cy += 34.0
 
