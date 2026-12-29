@@ -58,7 +58,21 @@ Pidä jokainen elementti omana raitanaan ja lähteenään. Silloin parantaminen 
 
 ---
 
-## 5. Tarkistuslista ennen uuden kappaleen hiomista
+## 5. Musiikki muodostaa omia maailmojaan
+
+Yksi tärkeimmistä oivalluksista, joka vapauttaa sekä oppimisen että luovuuden:
+
+> **Musiikki muodostaa omia maailmojaan. Jokaisessa maailmassa on omat sääntönsä ja luonteensa — ja niihin voi keskittyä vain yhteen kerrallaan, jos niitä haluaa opiskella. Kuitenkin genrejen ulkopuolella ei ole sääntöjä.**
+
+Mitä tämä tarkoittaa käytännössä musiikintekijälle?
+
+- **Yksi maailma kerrallaan opiskellessa:** Kun sukellat yhteen maailmaan — olipa se barokkikontrapunkti (*0 rinnakkaiskvinttiä, rinnakkaisperiodi*), Chopinin romantiikka (*kromaattiset pidätykset, Napolilainen bII, rubato*), noir-bossa nova tai karkea kyberpunk-tekno — kunkin maailman "säännöt" eivät ole kieltoja vaan **fysiikan lakeja**, jotka tekevät juuri siitä maailmasta tunnistettavan. Jos yrität opiskella viiden maailman lakeja samana päivänä yhdessä luonnoksessa, pää menee solmuun; kun keskityt yhteen maailmaan kerrallaan, korva oppii sen kielen yllättävän nopeasti.
+- **Maailmat eivät kumoa toisiaan:** Esimerkiksi samana päivänä syntyneet kappaleet voivat elää täysin eri fysiikalla — yhdessä kolme soitinta kuiskaa ja hengittää hiljaisuuden ympärillä (*Kolmen hiljaisuus*), toisessa CNC-askelmoottori ja robottikuoro myrskyävät 3/4-Chopinin kromaattisessa valssissa, ja kolmannessa okariina, basso, güiro ja triangeli kutovat kahden äänen kontrapunktia. Yhden maailman sääntö (esim. "pidä dynamiikka tasaisen kovana" tai "älä koskaan käytä tritonusta") ei päde naapurimaailmaan.
+- **Genrejen ulkopuolella ei ole sääntöjä:** Heti kun tunnet parin maailman luonteen sisältäpäin, voit astua rajojen yli ja yhdistellä niitä vapaasti — tai rakentaa oman maailman, jolla ei ole nimeä vielä missään. Silloin ainoa sääntö on sisäinen arviointilähde: **toimiiko tämä juuri tämän kappaleen omassa todellisuudessa?**
+
+---
+
+## 6. Tarkistuslista ennen uuden kappaleen hiomista
 
 Käytä tätä lyhyttä listaa aina ennen kuin aloitat sovituksen, laulun tai miksauksen hiomisen:
 

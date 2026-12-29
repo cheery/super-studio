@@ -8,7 +8,7 @@ Tänne kerätään tiiviitä, pysyviä oppaita musiikintekoon, luovaan prosessii
 
 | # | Opas | Ydinaihe |
 |---|---|---|
-| 01 | [Luova autonomia, sisäinen arviointilähde ja oman äänen suojeleminen](01-luova-autonomia-ja-oma-aani.md) | Sisäinen vs. ulkoinen arviointilähde, oman tyylin suojeleminen viimeistelyssä, `#project.notes`-ankkuri ja käytännön tarkistuslista ennen hiomista. |
+| 01 | [Luova autonomia, sisäinen arviointilähde ja oman äänen suojeleminen](01-luova-autonomia-ja-oma-aani.md) | Sisäinen vs. ulkoinen arviointilähde, **musiikin omat maailmat** (yksi maailma kerrallaan opiskellessa, vapaus genrejen ulkopuolella), oman tyylin suojeleminen, `#project.notes`-ankkuri ja tarkistuslista. |
 | 02 | [Vanhojen projektien hyödyntäminen, oppimispolku ja B-osat](02-vanhat-projektit-ja-rakenne.md) | Vanha projektiarkisto samplekirjastona, elektronisen tuotannon 5 osa-aluetta sekä B-osan ja Breakdownin ankkuri-sääntö. |
 | 03 | [Vähentävä sovittaminen (*Subtractive Arrangement*)](03-vahentava-sovittaminen.md) | Mitä vähentävällä sovittamisella saa aikaiseksi (ja mihin genreihin se sopii vs. muut menetelmät), 5 vaihetta 8 tahdin loopista biisiksi, 128 tahdin runko ja Super Studio -työnkulku. |
 | 04 | [Soundivalinta ja sound design](04-soundivalinta-ja-sound-design.md) | Taajuustaskut, synteesin 4 perusvipua (lähde, suodin, verhokäyrä, liike), kerrostamisen säännöt sekä Super Studion CC-Learn, P-Lockit, fraasiautomaatio ja `Auto-Split`. |
