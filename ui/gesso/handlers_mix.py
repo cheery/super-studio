@@ -1151,37 +1151,11 @@ class GessoMixHandlersMixin:
             paths = ev.get("paths") or []
             if not paths:
                 return
-            first_path = str(paths[0])
-            if first_path.lower().endswith((".mid", ".midi")):
-                self.run_command(format_command("import.midi", first_path), ctx=ctx)
-                return
-            if first_path.lower().endswith(".scl"):
-                focal_t = self._focal_node()
-                tv = focal_t if (focal_t is not None and focal_t.kind == "voice" and focal_t.is_editable) else self._active_voice()
-                tgt = tv.id if (tv is not None and tv.is_editable) else "project"
-                self.run_command(format_command("tuning.load", tgt, path=first_path), ctx=ctx)
-                if self.audio is not None:
-                    self.audio.set_tuning(self._active_tuning_table())
-                self._maybe_prewarm_midi_voice()
-                return
-            if first_path.lower().endswith(".sswasmfx.zip"):
-                self._wasm_fx_cart_cache = None
-                self.run_command(format_command("wasm_fx.import", first_path), ctx=ctx)
-                return
-            focal = self._focal_node()
-            target_voice = focal if (focal is not None and focal.kind == "voice") else self._active_voice()
-            if first_path.lower().endswith((".sswasm.zip", ".zip")):
-                v_arg = target_voice.id if (target_voice is not None and target_voice.is_editable) else None
-                self._wasm_cart_cache = None
-                self.run_command(format_command("wasm.import", first_path, voice=v_arg), ctx=ctx)
-                return
-            if target_voice is not None and target_voice.is_editable:
-                if str(target_voice.payload.get("engine_id", "")).strip().lower() == "sampler":
-                    self.run_command(format_command("sampler.bind_file", target_voice.id, first_path, reslice=True), ctx=ctx)
-                else:
-                    self._voice_ref_buf = first_path
-                    self._voice_ref_node_id = target_voice.id
-                    self.run_command(format_command("voice.update", target_voice.id, ref=first_path), ctx=ctx)
+            self._import_local_file(str(paths[0]), ctx=ctx)
+
+        @nb.on_click("btn_import_file")
+        def _on_import_file_btn(ctx: Any) -> None:
+            self._open_native_import_file_dialog(ctx)
 
         # --- Canvas Actions & Inspector ---
 
@@ -1289,4 +1263,92 @@ class GessoMixHandlersMixin:
             cid = ev.get("card_id")
             if cid and str(cid) in self.controller.graph:
                 self._hook_node_selected(str(cid))
+
+    # --- Unified Local File Import (Drag-and-Drop + Native Wayland/X11 File Picker, `BUG-121`) ---
+
+    def _import_local_file(self, raw_path: str, *, ctx: Any = None) -> Any:
+        """Import a dropped or picked local file (`.mid`, `.mp3`/`.wav`/`.flac`/`.ogg`, `.scl`, `.sswasm*.zip`)."""
+        first_path = str(raw_path or "").strip()
+        if not first_path:
+            return None
+        low = first_path.lower()
+        if low.endswith((".mid", ".midi")):
+            return self.run_command(format_command("import.midi", first_path), ctx=ctx)
+        if low.endswith(".scl"):
+            focal_t = self._focal_node()
+            tv = focal_t if (focal_t is not None and focal_t.kind == "voice" and focal_t.is_editable) else self._active_voice()
+            tgt = tv.id if (tv is not None and tv.is_editable) else "project"
+            res = self.run_command(format_command("tuning.load", tgt, path=first_path), ctx=ctx)
+            if self.audio is not None:
+                self.audio.set_tuning(self._active_tuning_table())
+            self._maybe_prewarm_midi_voice()
+            return res
+        if low.endswith(".sswasmfx.zip"):
+            self._wasm_fx_cart_cache = None
+            return self.run_command(format_command("wasm_fx.import", first_path), ctx=ctx)
+        focal = self._focal_node()
+        target_voice = focal if (focal is not None and focal.kind == "voice") else None
+        if low.endswith((".sswasm.zip", ".zip")):
+            v_cand = target_voice if target_voice is not None else self._active_voice()
+            v_arg = v_cand.id if (v_cand is not None and v_cand.is_editable) else None
+            self._wasm_cart_cache = None
+            return self.run_command(format_command("wasm.import", first_path, voice=v_arg), ctx=ctx)
+        # Audio files (`.wav`, `.mp3`, `.flac`, `.ogg`, `.m4a`, `.aac`, `.opus`):
+        # When actively editing a Voice/Sampler, bind as its sample/timbre ref; otherwise import as a playable Take!
+        if target_voice is not None and target_voice.is_editable:
+            if str(target_voice.payload.get("engine_id", "")).strip().lower() == "sampler":
+                return self.run_command(format_command("sampler.bind_file", target_voice.id, first_path, reslice=True), ctx=ctx)
+            self._voice_ref_buf = first_path
+            self._voice_ref_node_id = target_voice.id
+            return self.run_command(format_command("voice.update", target_voice.id, ref=first_path), ctx=ctx)
+        return self.run_command(format_command("import.audio", first_path, open=True), ctx=ctx)
+
+    def _open_native_import_file_dialog(self, ctx: Any) -> None:
+        """Open a non-blocking native desktop file picker (`zenity`/`kdialog`) for Wayland/X11 file import."""
+        import shutil
+        import subprocess
+
+        if getattr(self, "_file_dialog_open", False):
+            ctx.toast("File dialog is already open")
+            return
+        zenity = shutil.which("zenity")
+        kdialog = shutil.which("kdialog")
+        if not zenity and not kdialog:
+            ctx.toast("Use Command Bar: import.midi <path> or import.audio <path>")
+            return
+        self._file_dialog_open = True
+
+        def _worker() -> None:
+            try:
+                if zenity:
+                    cmd = [
+                        zenity,
+                        "--file-selection",
+                        "--title=Import MIDI / Audio / Tuning / Cartridge",
+                        "--file-filter=Studio files | *.mid *.midi *.wav *.mp3 *.flac *.ogg *.m4a *.aac *.opus *.scl *.zip",
+                        "--file-filter=MIDI (*.mid, *.midi) | *.mid *.midi",
+                        "--file-filter=Audio (*.wav, *.mp3, *.flac, *.ogg, *.m4a) | *.wav *.mp3 *.flac *.ogg *.m4a *.aac *.opus",
+                        "--file-filter=All files | *",
+                    ]
+                else:
+                    cmd = [
+                        kdialog,
+                        "--getopenfilename",
+                        str(Path.home()),
+                        "*.mid *.midi *.wav *.mp3 *.flac *.ogg *.m4a *.scl *.zip|Studio files",
+                    ]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+                picked = (proc.stdout or "").strip()
+                if proc.returncode == 0 and picked:
+                    res = self._import_local_file(picked, ctx=None)
+                    if res is not None:
+                        self.notebook.push_toast(res.summary if res.ok else f"Import failed: {res.summary}")
+                    self._push_notebook_update()
+            except Exception as exc:
+                self.notebook.push_toast(f"Import dialog error: {exc}")
+            finally:
+                self._file_dialog_open = False
+
+        threading.Thread(target=_worker, name="super-studio-file-import", daemon=True).start()
+
 

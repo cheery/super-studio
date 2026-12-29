@@ -280,6 +280,58 @@ class CmdInterchangeMixin:
             }
             return msg, data, True, format_command("import.midi", str(Path(raw_path).expanduser().resolve()))
 
+        if v == "import.audio":
+            if len(args) < 1:
+                raise ValueError("Usage: import.audio <path> [name=<str>] [open=true|false]")
+            from engine.audio_io import read_audio_file
+
+            raw_path = args[0]
+            src_p = Path(raw_path).expanduser().resolve()
+            if not src_p.is_file():
+                raise FileNotFoundError(f"Audio file not found: {src_p}")
+            pcm, sr = read_audio_file(src_p, target_sr=48000)
+            if len(pcm) == 0:
+                raise ValueError(f"Audio file `{src_p.name}` decoded to 0 samples")
+            dur_s = float(len(pcm)) / float(max(1, sr))
+            sha, _blob_path = c.blob_store.put_audio(pcm, sr)
+            base_name = str(kw.get("name") or src_p.stem or "Imported Audio").strip() or "Imported Audio"
+            existing_names = {str(n.name or "").strip().lower() for n in g.nodes(kind="realization") if n.name}
+            final_name = base_name
+            if final_name.lower() in existing_names:
+                idx_n = 2
+                while f"{base_name} ({idx_n})".lower() in existing_names:
+                    idx_n += 1
+                final_name = f"{base_name} ({idx_n})"
+            dur_d = Decimal(str(round(max(0.001, dur_s), 4)))
+            res_r = c.create_node(
+                {
+                    "kind": "realization",
+                    "name": final_name,
+                    "label": final_name,
+                    "payload": {
+                        "audio_sha256": sha,
+                        "sample_rate": int(sr),
+                        "duration_sec": dur_d,
+                        "lead_in_sec": Decimal("0"),
+                        "core_duration_sec": dur_d,
+                        "tail_sec": Decimal("0"),
+                        "engine_id": "imported_audio",
+                        "section_name": final_name,
+                        "metrics": {
+                            "engine_id": "imported_audio",
+                            "source_file": src_p.name,
+                        },
+                    },
+                }
+            )
+            rid = str(res_r["node"]["id"])
+            if _as_bool(kw.get("open"), True):
+                self._call_hook("view_focus", rid, open_editor=True)
+            else:
+                self._call_hook("on_node_selected", rid)
+            canon = format_command("import.audio", str(src_p), name=kw.get("name") or None)
+            return f"Imported audio `{final_name}` ({dur_s:.2f}s)", {"node": res_r["node"], "realization_id": rid, "duration_sec": round(dur_s, 3), "audio_sha256": sha}, True, canon
+
         if v in ("export.midi", "export.musicxml", "export.pdf"):
             if len(args) < 1:
                 raise ValueError(f"Usage: {v} <node_id> [path=<output_file>]")

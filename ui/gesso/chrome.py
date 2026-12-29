@@ -1266,12 +1266,20 @@ class GessoChromeMixin:
                 max_scroll=max_scroll, track_fill=0x0A101E,
             )
 
-        # Compact Outliner footer: 1-click self-contained project bundle (`WRK-034` / `SPEC-042`)
+        # Compact Outliner footer: native File Import (`↑ Import`, `BUG-121`) + self-contained Bundle (`WRK-034`)
+        foot_y = oy + oh - 25.0
+        half_w = (ow - 16.0) * 0.5
+        nb.button(
+            "btn_import_file",
+            "↑ Import",
+            accent=C.from_hex(0x0F766E),
+            rect=(ox + 6.0, foot_y, half_w, 20.0),
+        )
         nb.button(
             "btn_project_bundle",
-            "⊞ Bundle Project",
+            "⊞ Bundle",
             accent=C.from_hex(0x1E293B),
-            rect=(ox + 6.0, oy + oh - 25.0, ow - 12.0, 20.0),
+            rect=(ox + 10.0 + half_w, foot_y, half_w, 20.0),
         )
 
     # --- Kind-Driven Editor Dispatch (`SPEC-016` §2) ---

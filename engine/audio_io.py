@@ -71,15 +71,54 @@ def _write_wav_stdlib(path: Path, audio: np.ndarray, sample_rate: int) -> None:
         wf.writeframes(pcm16.tobytes())
 
 
+def _read_audio_ffmpeg(path: Path, *, target_sr: int = 48000) -> tuple[np.ndarray, int]:
+    """Decode compressed audio (`.mp3`, `.m4a`, `.ogg`, `.flac`, `.aac`, `.opus`) via `ffmpeg`."""
+    import shutil
+    import subprocess
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError(f"Cannot decode `{path.name}`: `soundfile` unsupported and `ffmpeg` not found on PATH")
+    sr = max(8000, int(target_sr))
+    proc = subprocess.run(
+        [ffmpeg_bin, "-v", "error", "-i", str(path), "-f", "f32le", "-ac", "2", "-ar", str(sr), "pipe:1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_msg = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit {proc.returncode}"
+        raise RuntimeError(f"ffmpeg failed decoding `{path.name}`: {err_msg}")
+    raw = proc.stdout
+    n_floats = (len(raw) // 8) * 2
+    if n_floats <= 0:
+        return np.zeros((0, 2), dtype=np.float32), sr
+    arr = np.frombuffer(raw[: n_floats * 4], dtype="<f4").reshape(-1, 2).copy()
+    return arr, sr
+
+
 def read_audio_file(path: Path | str, *, target_sr: int | None = None) -> tuple[np.ndarray, int]:
     p = Path(path)
+    audio: np.ndarray | None = None
+    sr: int = int(target_sr or 48000)
     try:
         import soundfile as sf
 
         data, sr = sf.read(str(p), dtype="float32", always_2d=True)
         audio = ensure_stereo_f32(data)
     except ImportError:
-        audio, sr = _read_wav_stdlib(p)
+        if p.suffix.lower() == ".wav":
+            audio, sr = _read_wav_stdlib(p)
+        else:
+            audio, sr = _read_audio_ffmpeg(p, target_sr=int(target_sr or 48000))
+    except Exception:
+        if p.suffix.lower() == ".wav":
+            try:
+                audio, sr = _read_wav_stdlib(p)
+            except Exception:
+                audio, sr = _read_audio_ffmpeg(p, target_sr=int(target_sr or 48000))
+        else:
+            audio, sr = _read_audio_ffmpeg(p, target_sr=int(target_sr or 48000))
     if target_sr is not None and int(sr) != int(target_sr):
         audio = resample_linear(audio, int(sr), int(target_sr))
         return audio, int(target_sr)
