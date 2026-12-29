@@ -122,7 +122,8 @@ def test_spec015_example_4_canvas_first_context_menu_command_bar_scroll_zoom_and
             tr_idx = next(i for i, (lbl, _cmd, _c) in enumerate(studio._context_menu["items"]) if "Transpose -12" in lbl)
             mx, my, mw, _mh = studio._context_menu["rect"]
             ay = float(studio._context_menu["actions_y"])
-            ui.click(mx + mw * 0.5, my + ay + tr_idx * 32.0 + 13.0)
+            rstep = float(studio._context_menu.get("row_step", 32.0))
+            ui.click(mx + mw * 0.5, my + ay + tr_idx * rstep + 12.0)
             tr_phrase = studio._active_phrase()
             assert tr_phrase is not None and tr_phrase.is_derived
             assert [int(n["pitch"]) for n in tr_phrase.payload["notes"]] == [max(24, p - 12) for p in orig_pitches]
@@ -352,7 +353,8 @@ def test_bug021_render_ship_anchor_seed_context_menu_and_delete_phrase_from_edit
             del_idx = next(i for i, (lbl, _c, _a) in enumerate(studio._context_menu["items"]) if "Delete Phrase" in lbl)
             mx, my, mw, _mh = studio._context_menu["rect"]
             ay = float(studio._context_menu["actions_y"])
-            ui.click(mx + mw * 0.5, my + ay + del_idx * 32.0 + 13.0)
+            rstep = float(studio._context_menu.get("row_step", 32.0))
+            ui.click(mx + mw * 0.5, my + ay + del_idx * rstep + 12.0)
             assert active_pid not in studio.controller.graph
             # Automatically switched to the next remaining phrase cleanly!
             assert studio._active_phrase() is not None

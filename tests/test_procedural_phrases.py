@@ -336,6 +336,6 @@ def test_arp_1_32_rate_supported(tmp_path: Path) -> None:
 
     # Confirm Gesso Composer UI exposes 1/32 in compose_arp_rate dropdown
     import inspect
-    import ui.gesso.chrome as chrome_mod
-    chrome_src = inspect.getsource(chrome_mod)
+    from ui.gesso.chrome import GessoChromeMixin
+    chrome_src = inspect.getsource(GessoChromeMixin._render_compose_modal)
     assert '("0.125", "1/32")' in chrome_src

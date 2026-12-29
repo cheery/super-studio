@@ -8,11 +8,6 @@
 
 ## Next (Ordered Roadmap)
 
-### WRK-107: [Local] Under-the-Hood 5S Modularization & Line-Budget Refactor
-- **Because:** Several core UI and engine modules (`ui/gesso_app.py`, `ui/gesso/audio.py`, `ui/gesso/phrase_score.py`, `ui/gesso/handlers_input.py`, `ui/gesso/midi_mic.py`, `ui/server.py`, `engine/runner_mix.py`, `ui/cmd/track_mixer.py`) sit near the `2000 L` `L02` ceiling (`1960–1998 L`), adding friction to future feature work.
-- **Spec:** *(internal structural refactor — zero behavior change, full golden-fixture & pytest parity)*
-- **Postcondition:** Extract cohesive pure helpers and sub-mixins so every module in `ui/`, `engine/`, and `core/` sits comfortably `<= 1750 L` with `tools/gate.py` `7/7 PASS`, `0` lamps, and full `pytest` green.
-
 ### WRK-048: [Optional / Future] Out-of-Process CLAP / LV2 / VST3 Plugin Worker Bridge (`SPEC-040`)
 - **Because:** External musicians/collaborators occasionally want existing CLAP, LV2, or VST3/VSTi synths and effects, yet loading binary plugins in-process or embedding native plugin GUIs inside Gesso would compromise Super Studio's crash isolation, zero-GIL C audio engine, clean GPU UI, and provenance-first portability.
 - **Spec:** `specs/040-optional-out-of-process-plugin-host.md`
@@ -21,6 +16,11 @@
 ## Done
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-088`, `WRK-058`, `WRK-007-full`, `WRK-012`, `WRK-013`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-107: [Local] Under-the-Hood 5S Modularization & Line-Budget Refactor
+- **Because:** 16 core modules across `core/`, `engine/`, and `ui/` sat above `1750 L` (`1756–1998 L`, hugging the `2000 L` `L02` ceiling) and added friction to future feature work.
+- **Spec:** *(internal structural refactor — zero behavior change, full golden-fixture & pytest parity)*
+- **Postcondition:** Extracted 16 cohesive submodules/mixins across all 3 layers (`core/{procedural_transforms,graph_ops,chord_identify}.py`, `engine/{runner_recompute,runner_mix_graph}.py`, `ui/server_commands.py`, `ui/cmd/{mixer_fx,voice_score}.py`, `ui/gesso/{app_lifecycle,audio_track,score_editor,harmony_lab_draw,handlers_pointer,midi_mic_modals,mixer_console,chrome_modals}.py`) with 100% re-export backwards compatibility, reducing every Python module in `core/`, `engine/`, and `ui/` to `<= 1736 L` (`0` files `> 1750 L`) — verified by strict lexical AST free-variable audits, 4-shard full offline test suite (`125/125` on `WRK-074..106`, `12/12` headless & procedural, `15/15` engine runner, `19/19` server & cmd, `37/37` core & compat; zero `WRK-107` regressions), and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
 
 ### WRK-106: [Local] Non-Destructive Audio Clip Time-Stretch & Pitch-Shift (`take.stretch` / Live `#project.bpm` Fit) (`SPEC-096`)
 - **Because:** Imported `.mp3`/`.wav` loops (`BUG-121`) and recorded mic takes often have a different tempo or pitch than the active `#project.bpm` / `#project.key`, and previously could not be time-stretched or pitch-shifted inside Super Studio.
