@@ -379,6 +379,11 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
                 if explicit_syl:
                     syl_by_note_idx[orig_idx] = (explicit_syl, False)
 
+        vel_preview: dict[int, int] | None = (
+            self._pr_drag.get("preview_vels")
+            if (self._pr_drag is not None and self._pr_drag.get("mode") == "velocity")
+            else None
+        )
         for idx, nt in enumerate(notes):
             pitch = int(nt.get("pitch", 60))
             row = self.pr_top_pitch - pitch
@@ -391,6 +396,16 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             ny = grid_y0 + row * row_h + 1.0
             nh = max(6.0, row_h - 3.0)
             is_sel = idx in self.selected_note_indices
+            vel = max(
+                1,
+                min(
+                    127,
+                    int(vel_preview[idx])
+                    if (vel_preview is not None and idx in vel_preview)
+                    else int(nt.get("velocity", 96)),
+                ),
+            )
+            v_norm = vel / 127.0
             shells = list(nt.get("shells") or [])
             badges = note_shell_badges(shells)
             tone_role = (
@@ -445,22 +460,37 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
                 bdr_w = 1.8 if (is_sel or shells) else 1.0
                 bdr_hex = 0xF8FAFC if is_sel else (0xFDE047 if shells else bdr_default)
             is_drum_diamond = (pitch in drum_map) and (_note_dur(nt) <= 0.35)
+            locked_bdr = bool(is_sel or shells or play_sev in ("impossible", "warn"))
             if is_drum_diamond:
-                dr = max(5.0, min(8.0, nh * 0.50))
+                dr = max(4.2, min(8.6, nh * (0.36 + 0.18 * v_norm)))
                 cx_d, cy_d = nx + dr, ny + nh * 0.5
+                d_fill = velocity_note_rgb(0x38BDF8 if is_sel else 0xF59E0B, vel, selected=is_sel)
+                d_bdr = velocity_border_rgb(0xF8FAFC if is_sel else 0xFEF08A, vel, locked_bright=is_sel)
                 sc.polygon(
                     [(cx_d, cy_d - dr), (cx_d + dr, cy_d), (cx_d, cy_d + dr), (cx_d - dr, cy_d)],
-                    fill=C.from_hex(0x38BDF8 if is_sel else 0xF59E0B),
+                    fill=C(*d_fill, 255),
                     stroke_width=1.6 if is_sel else 1.2,
-                    stroke_color=C.from_hex(0xF8FAFC if is_sel else 0xFEF08A),
+                    stroke_color=C(*d_bdr, 255),
                 )
             else:
+                n_fill = velocity_note_rgb(base_col, vel, selected=is_sel)
+                n_bdr = velocity_border_rgb(bdr_hex, vel, locked_bright=locked_bdr)
                 sc.rounded_rect(
                     nx, ny, nw, nh, corner_radius=4.0,
-                    fill=C.from_hex(base_col),
+                    fill=C(*n_fill, 255),
                     border_width=bdr_w,
-                    border_color=C.from_hex(bdr_hex),
+                    border_color=C(*n_bdr, 255),
                 )
+                # Subtle interior bottom velocity gauge bar (`WRK-109`): zero collision with left CP stripes or right badges
+                if nh >= 9.0 and nw >= 14.0:
+                    vg_x = nx + 3.0
+                    vg_w = max(2.0, nw - 6.0)
+                    vg_y = ny + nh - 3.0
+                    sc.rounded_rect(vg_x, vg_y, vg_w, 2.0, corner_radius=1.0, fill=C(11, 18, 32, 115))
+                    sc.rounded_rect(
+                        vg_x, vg_y, max(2.0, vg_w * v_norm), 2.0, corner_radius=1.0,
+                        fill=C(248, 250, 252, int(round(105 + 140 * v_norm))),
+                    )
             # Elektron P-Lock (`P`) and Hit Probability (`%`) mini-badges right on Piano Roll notes!
             has_pl = bool(nt.get("p_locks"))
             prob_raw = nt.get("prob")
@@ -486,7 +516,7 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
                 max_ch = max(2, int((nw - 6.0) // 6.2))
                 shown_lbl = full_lbl if len(full_lbl) <= max_ch else full_lbl[: max(1, max_ch - 1)] + "…"
                 sc.text(
-                    nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
+                    nx + 4.0, ny + max(0.0, (nh - 11.5) * 0.30),
                     shown_lbl, font_size=10.0, mono=True, bold=True,
                     color=C.from_hex(0xFFE4E6 if play_sev == "impossible" else (0xFDE68A if play_sev == "warn" else (0xE2E8F0 if is_mel else 0xFEF08A))),
                 )
@@ -495,7 +525,7 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
                 max_ch = max(2, int((nw - 6.0) // 6.0))
                 shown_lbl = lbl_txt if len(lbl_txt) <= max_ch else lbl_txt[: max(1, max_ch - 1)] + "…"
                 sc.text(
-                    nx + 4.0, ny + max(0.0, (nh - 10.0) * 0.35),
+                    nx + 4.0, ny + max(0.0, (nh - 11.5) * 0.30),
                     shown_lbl, font_size=10.0, mono=True, bold=True,
                     color=C.from_hex(0xFFE4E6 if play_sev == "impossible" else (0xFDE68A if play_sev == "warn" else (0xFDE047 if (pitch in drum_map) else (0xFEF08A if badges else 0xF8FAFC)))),
                 )
@@ -577,6 +607,38 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             sc, C, phrase, notes=notes, grid_x=grid_x, grid_y0=grid_y0,
             grid_w=grid_w, grid_h=grid_h, row_h=row_h, bpb=bpb,
         )
+        # Live floating HUD pill during `Alt + vertical drag` velocity sculpting (`WRK-109`)
+        if self._pr_drag is not None and self._pr_drag.get("mode") == "velocity" and vel_preview:
+            v_vals = list(vel_preview.values())
+            avg_pv = int(round(sum(v_vals) / float(max(1, len(v_vals)))))
+            d_pv = int(self._pr_drag.get("cur_delta", 0))
+            d_txt = f" ({d_pv:+d})" if d_pv != 0 else ""
+            pill_txt = (
+                f"{len(v_vals)} notes · Vel {avg_pv}{d_txt}"
+                if len(v_vals) > 1
+                else f"Vel {avg_pv}{d_txt}"
+            )
+            pill_w = max(84.0, len(pill_txt) * 6.4 + 16.0)
+            pill_h = 22.0
+            ax_p = px + float(self._pr_drag.get("anchor_lx", KEY_RAIL_W + 40.0)) + 10.0
+            ay_p = grid_y0 + float(self._pr_drag.get("anchor_ly", 40.0)) - pill_h - 8.0
+            if ay_p < grid_y0 + 6.0:
+                ay_p = grid_y0 + float(self._pr_drag.get("anchor_ly", 40.0)) + 14.0
+            ax_p = max(grid_x + 6.0, min(grid_x + grid_w - pill_w - 6.0, ax_p))
+            ay_p = max(grid_y0 + 6.0, min(grid_y0 + grid_h - pill_h - 6.0, ay_p))
+            sc.rounded_rect(
+                ax_p, ay_p, pill_w, pill_h, corner_radius=5.0,
+                fill=C(15, 23, 42, 242), border_width=1.2, border_color=C.from_hex(0x38BDF8),
+            )
+            sc.text(
+                ax_p + 8.0, ay_p + 4.0, pill_txt,
+                font_size=10.0, mono=True, bold=True, color=C.from_hex(0xF8FAFC),
+            )
+            sc.rounded_rect(ax_p + 6.0, ay_p + pill_h - 3.5, pill_w - 12.0, 2.0, corner_radius=1.0, fill=C(30, 41, 59, 220))
+            sc.rounded_rect(
+                ax_p + 6.0, ay_p + pill_h - 3.5, max(2.0, (pill_w - 12.0) * (avg_pv / 127.0)), 2.0,
+                corner_radius=1.0, fill=C.from_hex(0x38BDF8),
+            )
         sc.pop_clip()
         sc.pop_clip()
         self._draw_pr_tone_role_legend(

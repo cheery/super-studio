@@ -5,6 +5,34 @@ from .shared import *  # noqa: F401,F403
 
 
 class GessoPointerHandlersMixin:
+    def _finish_phrase_velocity_drag(self, ctx: Any) -> None:
+        """Commit an `Alt + vertical drag` velocity gesture as one atomic Undoable `phrase.velocity` step."""
+        drag = self._pr_drag
+        if not drag or drag.get("mode") != "velocity":
+            return
+        phrase = self._active_phrase()
+        if phrase is None or not phrase.is_editable:
+            return
+        indices = list(drag.get("indices") or [])
+        orig_vels = dict(drag.get("orig_vels") or {})
+        preview_vels = dict(drag.get("preview_vels") or {})
+        delta = int(drag.get("cur_delta", 0))
+        if not indices:
+            return
+        changed = any(preview_vels.get(i) != orig_vels.get(i) for i in indices)
+        if changed and delta != 0:
+            idx_s = ",".join(str(i) for i in indices)
+            self.run_command(
+                format_command("phrase.velocity", phrase.id, delta=delta, indices=idx_s),
+                ctx=ctx,
+                toast=False,
+            )
+        if self.audio is not None:
+            anchor_idx = int(drag.get("note_index", indices[0]))
+            final_v = int(preview_vels.get(anchor_idx, orig_vels.get(anchor_idx, 96)))
+            pitch = int(drag.get("pitch", 60))
+            self.audio.audition_note(pitch, velocity=max(0.12, min(1.0, final_v / 127.0)), duration_sec=0.26)
+
     def _wire_pointer_move_wheel_key_handlers(self, nb: Any) -> None:
         @nb.on_event("pointer_move")
         def _on_pointer_move(ctx: Any, ev: dict[str, Any]) -> None:
@@ -273,6 +301,19 @@ class GessoPointerHandlersMixin:
             lx, ly = float(loc[0]), float(loc[1])
             beat, pitch = self._local_to_beat_pitch(lx, ly)
             mode = str(self._pr_drag["mode"])
+            if mode == "velocity":
+                dy_px = float(self._pr_drag["start_ly"]) - ly
+                mods_m = ev.get("modifiers") or {}
+                sens = 0.25 if bool(mods_m.get("shift")) else 0.65
+                delta = int(round(dy_px * sens))
+                orig_vels = dict(self._pr_drag.get("orig_vels") or {})
+                new_preview = {i: max(1, min(127, ov + delta)) for i, ov in orig_vels.items()}
+                if new_preview != self._pr_drag.get("preview_vels") or delta != int(self._pr_drag.get("cur_delta", 0)):
+                    self._pr_drag["cur_delta"] = delta
+                    self._pr_drag["preview_vels"] = new_preview
+                elif hasattr(ctx, "suppress_full_render"):
+                    ctx.suppress_full_render()
+                return
             if mode == "paint":
                 self._handle_phrase_paint_move(ctx, phrase, beat, pitch)
                 return
@@ -430,6 +471,8 @@ class GessoPointerHandlersMixin:
                 self._render_studio(_ctx)
             if self._pr_drag and self._pr_drag.get("mode") == "paint":
                 self._finish_phrase_paint_stroke(_ctx)
+            elif self._pr_drag and self._pr_drag.get("mode") == "velocity":
+                self._finish_phrase_velocity_drag(_ctx)
             self._pr_drag = None
             self._pr_hscroll_drag = False
             self._pr_marquee = None

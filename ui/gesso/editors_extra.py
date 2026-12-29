@@ -838,9 +838,22 @@ class GessoExtraEditorsMixin:
         if phrase is None or not notes:
             return 84, "—", None, False
         if phrase.is_editable:
+            vel_pv = (
+                self._pr_drag.get("preview_vels")
+                if (self._pr_drag is not None and self._pr_drag.get("mode") == "velocity")
+                else None
+            )
             sel = sorted(i for i in self.selected_note_indices if 0 <= i < len(notes))
             if sel:
-                avg = int(round(sum(int(notes[i].get("velocity", 90)) for i in sel) / float(len(sel))))
+                avg = int(
+                    round(
+                        sum(
+                            int(vel_pv[i]) if (vel_pv is not None and i in vel_pv) else int(notes[i].get("velocity", 90))
+                            for i in sel
+                        )
+                        / float(len(sel))
+                    )
+                )
                 return max(1, min(127, avg)), f"Sel({len(sel)})", sel, True
             avg = int(round(sum(int(nt.get("velocity", 90)) for nt in notes) / float(len(notes))))
             return max(1, min(127, avg)), "All", None, True

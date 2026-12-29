@@ -874,10 +874,10 @@ class GessoInputHandlersMixin(GessoPointerHandlersMixin):
                     self.audio.audition_note(pitch, velocity=0.85, duration_sec=0.35)
                 return
 
-            if btn == "left" and bool(mods.get("alt")) and self._try_alt_click_phrase_ctx_ghost(sx, sy, ctx):
+            hit = self._hit_test_note(notes, lx, ly)
+            if btn == "left" and hit is None and bool(mods.get("alt")) and self._try_alt_click_phrase_ctx_ghost(sx, sy, ctx):
                 return
 
-            hit = self._hit_test_note(notes, lx, ly)
             if btn == "right":
                 if hit is not None and phrase.is_editable:
                     self.selected_note_indices.clear()
@@ -892,6 +892,26 @@ class GessoInputHandlersMixin(GessoPointerHandlersMixin):
 
             if hit is not None:
                 idx, mode = hit
+                if bool(mods.get("alt")) and phrase.is_editable and mode not in ("slide_in", "slide_out"):
+                    if idx in self.selected_note_indices and len(self.selected_note_indices) > 1:
+                        t_idxs = sorted(i for i in self.selected_note_indices if 0 <= i < len(notes))
+                    else:
+                        self.selected_note_indices = {idx}
+                        t_idxs = [idx]
+                    orig_vels = {i: max(1, min(127, int(notes[i].get("velocity", 96)))) for i in t_idxs}
+                    self._pr_drag = {
+                        "mode": "velocity",
+                        "note_index": idx,
+                        "indices": t_idxs,
+                        "orig_vels": orig_vels,
+                        "preview_vels": dict(orig_vels),
+                        "start_ly": ly,
+                        "cur_delta": 0,
+                        "pitch": int(notes[idx].get("pitch", 60)),
+                        "anchor_lx": lx,
+                        "anchor_ly": ly,
+                    }
+                    return
                 if shift_held:
                     if idx in self.selected_note_indices:
                         self.selected_note_indices.discard(idx)

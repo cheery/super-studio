@@ -1147,14 +1147,29 @@ class GessoScoreRollMixin:
             ny = grid_y0 + row * row_h + 1.0
             nh = max(6.0, row_h - 2.5)
             is_sel = idx in self.selected_note_indices
+            vel = max(1, min(127, int(nt.get("velocity", 96))))
+            v_norm = vel / 127.0
             shells = list(nt.get("shells") or [])
             badges = note_shell_badges(shells)
-            fill_col = C(min(255, ar + 26), min(255, ag + 26), min(255, ab + 26), 245) if is_sel else C(ar, ag, ab, 232)
-            bdr_col = C.from_hex(0xF8FAFC if is_sel else (0xFDE047 if shells else 0xE2E8F0))
+            base_hex = ((ar & 0xFF) << 16) | ((ag & 0xFF) << 8) | (ab & 0xFF)
+            sr_r, sr_g, sr_b = velocity_note_rgb(base_hex, vel, selected=is_sel)
+            fill_col = C(sr_r, sr_g, sr_b, 248 if is_sel else 238)
+            bdr_hex = 0xF8FAFC if is_sel else (0xFDE047 if shells else 0xE2E8F0)
+            bdr_r, bdr_g, bdr_b = velocity_border_rgb(bdr_hex, vel, locked_bright=bool(is_sel or shells))
+            bdr_col = C(bdr_r, bdr_g, bdr_b, 255)
             sc.rounded_rect(
                 nx, ny, nw, nh, corner_radius=4.0,
                 fill=fill_col, border_width=1.8 if (is_sel or shells) else 1.0, border_color=bdr_col,
             )
+            if nh >= 9.0 and nw >= 14.0:
+                vg_x = nx + 3.0
+                vg_w = max(2.0, nw - 6.0)
+                vg_y = ny + nh - 3.0
+                sc.rounded_rect(vg_x, vg_y, vg_w, 2.0, corner_radius=1.0, fill=C(11, 18, 32, 115))
+                sc.rounded_rect(
+                    vg_x, vg_y, max(2.0, vg_w * v_norm), 2.0, corner_radius=1.0,
+                    fill=C(248, 250, 252, int(round(105 + 140 * v_norm))),
+                )
             if nw >= 22.0 and nh >= 10.0:
                 base_lbl = drum_map.get(pitch) or midi_name(pitch)
                 syl_s = syl_by_idx.get(idx, "")
@@ -1162,8 +1177,8 @@ class GessoScoreRollMixin:
                 max_ch = max(2, int((nw - 6.0) // 5.8))
                 shown = full_lbl if len(full_lbl) <= max_ch else full_lbl[: max(1, max_ch - 1)] + "…"
                 sc.text(
-                    nx + 4.0, ny + max(0.0, (nh - 9.5) * 0.35),
-                    shown, font_size=9.5, mono=True, bold=True, color=C.from_hex(0x0B1220 if not active_der else 0xFFFBEB),
+                    nx + 4.0, ny + max(0.0, (nh - 11.0) * 0.28),
+                    shown, font_size=9.5, mono=True, bold=True, color=C.from_hex(0xF8FAFC if (v_norm < 0.65 or active_der) else 0x0B1220),
                 )
 
         # Marquee box

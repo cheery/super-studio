@@ -364,6 +364,62 @@ def _note_dur(nt: Mapping[str, Any]) -> float:
     return float(nt.get("dur_beats", nt.get("duration_beats", 0.5)))
 
 
+def velocity_note_rgb(
+    base_hex: int,
+    velocity: int,
+    *,
+    selected: bool = False,
+) -> tuple[int, int, int]:
+    """Scale note fill brightness by MIDI velocity (`1..127`) while preserving hue.
+
+    Blends softer notes (`vel < 96`) cleanly toward dark slate `(15, 23, 42)` and lifts
+    strong accents (`vel > 105`) toward crisp highlight `(248, 250, 252)` so harmonic,
+    modal, and counterpoint hues stay intact while rhythmic pulse and dynamics read immediately.
+    """
+    v_norm = max(1, min(127, int(velocity))) / 127.0
+    lum = 0.22 + 0.98 * (v_norm ** 1.25)
+    if selected:
+        lum = min(1.26, lum + 0.12)
+    r = (base_hex >> 16) & 0xFF
+    g = (base_hex >> 8) & 0xFF
+    b = base_hex & 0xFF
+    if lum <= 1.0:
+        sr, sg, sb = 15, 23, 42
+        return (
+            max(0, min(255, int(round(sr + (r - sr) * lum)))),
+            max(0, min(255, int(round(sg + (g - sg) * lum)))),
+            max(0, min(255, int(round(sb + (b - sb) * lum)))),
+        )
+    boost = min(0.30, (lum - 1.0) * 1.15)
+    return (
+        max(0, min(255, int(round(r + (248 - r) * boost)))),
+        max(0, min(255, int(round(g + (250 - g) * boost)))),
+        max(0, min(255, int(round(b + (252 - b) * boost)))),
+    )
+
+
+def velocity_border_rgb(
+    bdr_hex: int,
+    velocity: int,
+    *,
+    locked_bright: bool = False,
+) -> tuple[int, int, int]:
+    """Scale default note border luminance gently with velocity unless semantically locked."""
+    r = (bdr_hex >> 16) & 0xFF
+    g = (bdr_hex >> 8) & 0xFF
+    b = bdr_hex & 0xFF
+    if locked_bright:
+        return (r, g, b)
+    v_norm = max(1, min(127, int(velocity))) / 127.0
+    lum = 0.42 + 0.58 * v_norm
+    sr, sg, sb = 30, 41, 59
+    return (
+        max(0, min(255, int(round(sr + (r - sr) * lum)))),
+        max(0, min(255, int(round(sg + (g - sg) * lum)))),
+        max(0, min(255, int(round(sb + (b - sb) * lum)))),
+    )
+
+
 __all__ = [
     "AUTOMATION_PRESETS",
     "Any",
@@ -511,4 +567,6 @@ __all__ = [
     "threading",
     "time",
     "track_total_beats_from_grid",
+    "velocity_border_rgb",
+    "velocity_note_rgb",
 ]
