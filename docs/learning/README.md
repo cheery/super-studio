@@ -34,3 +34,13 @@ Kun haluat kehittää taitoja järjestelmällisesti, etene tässä järjestykses
 3. **Rytmi, groove ja basson suhde rumpuihin** — [opas 05](05-rytmi-groove-ja-basso.md) & [opas 12](12-tahtilajit-painovoima-ja-rytminen-liike.md)
 4. **Miksaus ja tilantuntu** — [opas 06](06-miksaus-ja-tilantuntu.md) *(+ perusniksit [README.md](../../README.md):ssä)*
 5. **Viimeistely ja masterointi** — [opas 07](07-viimeistely-ja-masterointi.md)
+
+## Tulevia aiheita (lisätään asteittain biisien myötä)
+
+Nämä aiheet on kirjattu talteen tulevia työpajoja varten — jokainen kirjoitetaan oppaaksi vasta silloin, kun aihe nousee aidosti esiin kappaleen tekemisessä ja korvakuuntelussa:
+
+- **14 · Neuro-vokaalit, suomen prosodia ja laulun sovittaminen** *(kytkeytyy `WRK-099`:ään)* — miksi `finnish_svs` pysyy kirkkaana vs. puuroutuu, suomen ensitavun painotus & pitkät/lyhyet vokaalit rytmissä sekä keskialueen raivaaminen laululle.
+- **Siirtymät, tauot ja *ear candy*** — saumakohdat osien välillä (stop-time/hiljaisuus, käänteiset kaiut, `gestate_whoosh_v1`, dub-heitot `send.<id>`, rumpufillit, fraasihännät `←L`/`T→`) ja kerran–kahdesti tapahtuvat yksityiskohdat.
+- **Melodian kaari, fraseeraus ja rytminen komplementaarisuus** — pitkän laulavan melodian muoto (huippupiste, hengitystauot, jännitesävelet vs. sointusävelet) ja kahden melodian vuorottelu ilman tappelua.
+- **Makrodynamiikka ja etu-/takakeno (*push & pull*)** — koko kappaleen energiakaari ja kontrasti hiljaisen ja ison osan välillä, sekä millisekuntisiirrot (`micro_offset_ms`, `volume`-nuottikuoret) tunnelman muuttajina.
+- **Referenssibiisien analyyttinen käyttö (menettämättä omaa ääntä)** — pari [oppaalle 01](01-luova-autonomia-ja-oma-aani.md) ja [oppaalle 06](06-miksaus-ja-tilantuntu.md): rakenteen, bassotason, tilan ja dynamiikan vertailu omaa kompassia suojelemalla.
