@@ -243,6 +243,8 @@ def _clone_phrase_into_target(
 
     meta_new = deepcopy(src_phrase.metadata) if isinstance(src_phrase.metadata, dict) else {}
     meta_new.pop("mask_phrase_id", None)
+    if str(meta_new.get("cp_ref_phrase_id") or "") not in ("", "auto", "self"):
+        meta_new.pop("cp_ref_phrase_id", None)
     meta_new["imported_from"] = dict(imp_meta)
 
     # Preserve live `phrase.*` derivations (e.g. `phrase.chords`, `phrase.arrange`, `phrase.euclidean`, `BUG-112`)
@@ -634,6 +636,8 @@ def import_node_from_project(
         else:
             meta_new = deepcopy(src_node.metadata) if isinstance(src_node.metadata, dict) else {}
             meta_new.pop("mask_phrase_id", None)
+            if str(meta_new.get("cp_ref_phrase_id") or "") not in ("", "auto", "self"):
+                meta_new.pop("cp_ref_phrase_id", None)
             meta_new["imported_from"] = dict(imp_meta)
 
             # When pulling a `realization` take, also pull its source `phrase` + `voice` (+ optional `lyrics`)!

@@ -333,3 +333,80 @@ def test_gesso_headless_counterpoint_modal_piano_roll_and_track_roll_overlays(tm
             _click_widget(ui, "btn_tr_roll_cp")
             assert studio.cp_overlay_enabled is True
             assert studio.cp_lens == "dark"
+
+
+def test_bug120_polyphonic_self_counterpoint_live_move_and_per_phrase_persistence(tmp_path: Path) -> None:
+    """BUG-120: Polyphonic phrase with split_voice children must use Self (Upper vs Bass) with zero stale shadow,
+    update live when a note is moved, and persist CP settings per-phrase across switches & reloads."""
+    from ui.gesso_app import GessoStudioApp
+
+    proj_dir = tmp_path / "bug120_proj"
+    poly_notes = [
+        {"pitch": 70, "start_beat": 0.0, "dur_beats": 1.0, "velocity": 96},
+        {"pitch": 58, "start_beat": 1.0, "dur_beats": 1.0, "velocity": 96},
+        {"pitch": 77, "start_beat": 1.0, "dur_beats": 1.0, "velocity": 96},
+        {"pitch": 63, "start_beat": 2.0, "dur_beats": 1.0, "velocity": 96},
+        {"pitch": 62, "start_beat": 3.0, "dur_beats": 1.0, "velocity": 96},
+        {"pitch": 57, "start_beat": 4.0, "dur_beats": 2.0, "velocity": 96},
+        {"pitch": 69, "start_beat": 4.0, "dur_beats": 2.0, "velocity": 96},
+    ]
+
+    with GessoStudioApp(proj_dir, enable_audio=False, clean_starter=True) as ga:
+        g = ga.controller.graph
+        p_poly = g.create_node("phrase", {"name": "Kontrapunkti 1", "length_bars": 4, "notes": poly_notes}, name="Kontrapunkti 1")
+        p_other = g.create_node("phrase", {"name": "Other Solo", "length_bars": 4, "notes": _sample_cantus_notes()}, name="Other Solo")
+        ga.controller._save()
+
+        # Split p_poly into derived Upper/Bass children (exact user scenario!)
+        r_sp = ga.run_command(f"phrase.split_voices {p_poly.id}", toast=False)
+        assert r_sp.ok
+
+        # Focus p_poly and enable Dark Counterpoint overlay (Ref Voice = Auto)
+        ga.run_command(f"view.focus {p_poly.id} open_editor=true", toast=False)
+        ga.run_command("view.counterpoint on lens=dark", toast=False)
+
+        # Must resolve to Self (Upper vs Bass) with draw_ghosts=False (NEVER matching its own Upper child!)
+        na, nb, r_lbl, sa, sb, draw_ghosts = ga._resolve_pr_cp_voices(g.get(p_poly.id))
+        assert r_lbl == "Self (Upper vs Bass)"
+        assert draw_ghosts is False
+        rep_before = ga._cached_cp_report(na, nb, sig_a=sa, sig_b=sb, lens="dark", bpb=4.0)
+        assert any(sl.pitch_a == 77 and sl.pitch_b == 58 for sl in rep_before.slices)
+
+        # Move top note F5 (77) -> E5 (76): counterpoint view must update IMMEDIATELY with zero stale shadow!
+        ga.run_command(f"note.move {p_poly.id} idx=2 beat=1.0 pitch=76", toast=False)
+        na2, nb2, r_lbl2, sa2, sb2, draw_ghosts2 = ga._resolve_pr_cp_voices(g.get(p_poly.id))
+        assert r_lbl2 == "Self (Upper vs Bass)"
+        assert draw_ghosts2 is False
+        assert sa2 != sa
+        rep_after = ga._cached_cp_report(na2, nb2, sig_a=sa2, sig_b=sb2, lens="dark", bpb=4.0)
+        assert any(sl.pitch_a == 76 and sl.pitch_b == 58 for sl in rep_after.slices)
+        assert not any(sl.pitch_a == 77 for sl in rep_after.slices)
+
+        # Render PNG after move to verify crisp Self overlay with zero shadow
+        with ga.gesso.HeadlessSession(ga.notebook, 1280, 720, software=True) as ui:
+            ga.pr_top_pitch = 80
+            ui.apply(ga.notebook.build_update_messages())
+            Path("/tmp/bug120_self_poly_moved.png").write_bytes(ui.render_png())
+
+        # Per-phrase persistence: switching to p_other recalls Off, switching back recalls Dark!
+        assert g.get(p_poly.id).metadata.get("cp_enabled") is True
+        assert g.get(p_poly.id).metadata.get("cp_lens") == "dark"
+        assert "cp_enabled" not in (g.get(p_other.id).metadata or {})
+
+        ga.run_command(f"view.focus {p_other.id} open_editor=true", toast=False)
+        ga._sync_cp_from_phrase(g.get(p_other.id))
+        assert ga.cp_overlay_enabled is False
+
+        ga.run_command(f"view.focus {p_poly.id} open_editor=true", toast=False)
+        ga._sync_cp_from_phrase(g.get(p_poly.id))
+        assert ga.cp_overlay_enabled is True
+        assert ga.cp_lens == "dark"
+
+    # Full reload from disk (`studio.json`) preserves per-phrase Counterpoint settings!
+    with GessoStudioApp(proj_dir, enable_audio=False) as ga2:
+        p_reloaded = ga2.controller.graph.get(p_poly.id)
+        ga2.run_command(f"view.focus {p_poly.id} open_editor=true", toast=False)
+        ga2._sync_cp_from_phrase(p_reloaded)
+        assert ga2.cp_overlay_enabled is True
+        assert ga2.cp_lens == "dark"
+

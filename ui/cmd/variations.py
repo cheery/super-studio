@@ -111,7 +111,7 @@ def _collapse_undo(graph: Any, depth_before: int) -> None:
 
 def _copy_phrase_metadata_for_link(orig_phrase: Any) -> dict[str, Any]:
     meta: dict[str, Any] = {"prev_phrase_id": orig_phrase.id}
-    for k in ("mask_phrase_id", "mask_enforce", "rhythm_grid"):
+    for k in ("mask_phrase_id", "mask_enforce", "rhythm_grid", "cp_enabled", "cp_lens", "cp_ref_phrase_id"):
         if k in orig_phrase.metadata:
             meta[k] = copy.deepcopy(orig_phrase.metadata[k])
     return meta
@@ -1308,6 +1308,8 @@ class CmdVariationsMixin:
                 rs = str(ref_raw).strip()
                 if rs.lower() in ("", "auto", "ghost", "none"):
                     ref_id = "auto"
+                elif rs.lower() == "self":
+                    ref_id = "self"
                 else:
                     rid = self._resolve_node_ref(rs)
                     rn = g.get(rid)
