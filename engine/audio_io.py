@@ -434,3 +434,252 @@ def denoise_audio_buffer(
         out[:, ch] = y[pad_l : pad_l + n]
 
     return np.clip(out, -0.995, 0.995).astype(np.float32)
+
+
+STRETCH_MODES = ("pv", "wsola", "tape")
+
+
+def _resample_cubic_stereo(audio: np.ndarray, target_len: int) -> np.ndarray:
+    """Smooth vectorized Catmull-Rom cubic stereo resampler for pitch-shifting & tape varispeed."""
+    src = np.asarray(audio, dtype=np.float64)
+    n_in = int(src.shape[0])
+    n_out = max(1, int(target_len))
+    if n_in == 0:
+        return np.zeros((n_out, 2), dtype=np.float64)
+    if n_in == 1 or n_out == n_in:
+        return np.repeat(src, n_out, axis=0) if n_in == 1 else src.copy()
+
+    pos = np.linspace(0.0, float(n_in - 1), n_out, dtype=np.float64)
+    i1 = np.floor(pos).astype(np.int64)
+    t = (pos - i1)[:, None]
+    i0 = np.clip(i1 - 1, 0, n_in - 1)
+    i1c = np.clip(i1, 0, n_in - 1)
+    i2 = np.clip(i1 + 1, 0, n_in - 1)
+    i3 = np.clip(i1 + 2, 0, n_in - 1)
+
+    p0 = src[i0]
+    p1 = src[i1c]
+    p2 = src[i2]
+    p3 = src[i3]
+    t2 = t * t
+    t3 = t2 * t
+    out = 0.5 * (
+        (2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+    )
+    return out
+
+
+def _stretch_pv_stereo(audio: np.ndarray, target_len: int) -> np.ndarray:
+    """Stereo-phase-coherent Identity Phase-Locked Phase Vocoder (`SPEC-096` / `WRK-106`).
+
+    Uses Laroche & Dolson (1999) peak phase locking on the mid spectrum and applies the exact same
+    per-bin phase rotation to both L & R channels so stereo panning, width, and reverb stay intact.
+    """
+    src = np.asarray(audio, dtype=np.float64)
+    n_in = int(src.shape[0])
+    n_out = max(1, int(target_len))
+    if n_in < 64 or n_out == n_in:
+        return _resample_cubic_stereo(src, n_out) if n_out != n_in else src.copy()
+
+    win = 2048 if n_in >= 2048 else (1024 if n_in >= 1024 else 512)
+    hs = win // 4
+    hann = np.hanning(win).astype(np.float64)
+    w2 = hann * hann
+    n_bins = win // 2 + 1
+    omega = (2.0 * np.pi * np.arange(n_bins, dtype=np.float64)) / float(win)
+
+    pad_l = win // 2
+    pad_r = win
+    x_pad = np.pad(src, ((pad_l, pad_r), (0, 0)), mode="reflect")
+    rate = float(n_in) / float(n_out)
+
+    # Number of synthesis frames covering [0 .. n_out + pad_l]
+    n_syn = max(2, int(np.ceil(float(n_out + pad_l) / float(hs))) + 2)
+    out_buf = np.zeros((n_syn * hs + win, 2), dtype=np.float64)
+    wsum = np.zeros(n_syn * hs + win, dtype=np.float64)
+
+    max_in_start = len(x_pad) - win - 1
+    prev_phi_m = np.zeros(n_bins, dtype=np.float64)
+    syn_phi_m = np.zeros(n_bins, dtype=np.float64)
+    prev_pos = 0.0
+
+    for fi in range(n_syn):
+        in_pos = min(float(max_in_start), fi * hs * rate)
+        i0 = int(in_pos)
+        # Analyze stereo frame at `i0`
+        fr_l = x_pad[i0 : i0 + win, 0] * hann
+        fr_r = x_pad[i0 : i0 + win, 1] * hann
+        sp_l = np.fft.rfft(fr_l)
+        sp_r = np.fft.rfft(fr_r)
+        sp_m = 0.5 * (sp_l + sp_r)
+        mag_m = np.abs(sp_m)
+        phi_m = np.angle(sp_m)
+
+        if fi == 0:
+            syn_phi_m = phi_m.copy()
+            d_rot = np.zeros(n_bins, dtype=np.float64)
+        else:
+            ha_eff = max(1e-6, in_pos - prev_pos)
+            # Instantaneous frequency advance per bin
+            expected = omega * ha_eff
+            dphi = phi_m - prev_phi_m - expected
+            dphi -= 2.0 * np.pi * np.round(dphi / (2.0 * np.pi))
+            inst_freq = omega + dphi / ha_eff
+
+            # Identity Phase Locking: advance spectral peaks independently, lock neighbors rigidly
+            is_peak = np.zeros(n_bins, dtype=bool)
+            if n_bins > 2:
+                is_peak[1:-1] = (mag_m[1:-1] > mag_m[:-2]) & (mag_m[1:-1] >= mag_m[2:])
+            peak_idx = np.flatnonzero(is_peak)
+            if peak_idx.size > 0:
+                next_syn = np.empty(n_bins, dtype=np.float64)
+                pk_syn = syn_phi_m[peak_idx] + inst_freq[peak_idx] * float(hs)
+                # Nearest peak index for every bin via midpoints
+                if peak_idx.size == 1:
+                    nearest = np.zeros(n_bins, dtype=np.int64)
+                else:
+                    mids = (peak_idx[:-1] + peak_idx[1:]) * 0.5
+                    nearest = np.searchsorted(mids, np.arange(n_bins, dtype=np.float64))
+                p_bin = peak_idx[nearest]
+                next_syn = pk_syn[nearest] + (phi_m - phi_m[p_bin])
+                syn_phi_m = next_syn
+            else:
+                syn_phi_m = syn_phi_m + inst_freq * float(hs)
+            d_rot = syn_phi_m - phi_m
+
+        prev_phi_m = phi_m
+        prev_pos = in_pos
+
+        rot = np.exp(1j * d_rot)
+        yl = np.fft.irfft(sp_l * rot, n=win) * hann
+        yr = np.fft.irfft(sp_r * rot, n=win) * hann
+        p0 = fi * hs
+        out_buf[p0 : p0 + win, 0] += yl
+        out_buf[p0 : p0 + win, 1] += yr
+        wsum[p0 : p0 + win] += w2
+
+    out_buf /= np.maximum(wsum[:, None], 1e-8)
+    start_out = int(round(pad_l / max(rate, 1e-6)))
+    end_out = start_out + n_out
+    if end_out > len(out_buf):
+        start_out = max(0, len(out_buf) - n_out)
+        end_out = start_out + n_out
+    res = out_buf[start_out:end_out]
+    if len(res) < n_out:
+        res = np.pad(res, ((0, n_out - len(res)), (0, 0)))
+    return res
+
+
+def _stretch_wsola_stereo(audio: np.ndarray, target_len: int) -> np.ndarray:
+    """Waveform-Similarity Overlap-Add (WSOLA) stereo stretcher for crisp drums/transients (`SPEC-096`)."""
+    src = np.asarray(audio, dtype=np.float64)
+    n_in = int(src.shape[0])
+    n_out = max(1, int(target_len))
+    if n_in < 128 or n_out == n_in:
+        return _resample_cubic_stereo(src, n_out) if n_out != n_in else src.copy()
+
+    win = 1024 if n_in >= 1024 else 512
+    hs = win // 2  # 50% Hann overlap = exact unity COLA
+    search = min(win // 4, 256)
+    hann = np.hanning(win).astype(np.float64)
+
+    pad_r = win + search + 4
+    x_pad = np.pad(src, ((0, pad_r), (0, 0)), mode="constant")
+    mono = 0.5 * (x_pad[:, 0] + x_pad[:, 1])
+
+    rate = float(n_in) / float(n_out)
+    n_syn = max(2, int(np.ceil(float(n_out) / float(hs))) + 2)
+    out_buf = np.zeros((n_syn * hs + win, 2), dtype=np.float64)
+    wsum = np.zeros(n_syn * hs + win, dtype=np.float64)
+
+    # Place first frame directly at 0
+    out_buf[0:win] += x_pad[0:win] * hann[:, None]
+    wsum[0:win] += hann
+    prev_in_pos = 0
+    max_start = max(0, n_in - 1)
+
+    for fi in range(1, n_syn):
+        nom = int(round(fi * hs * rate))
+        nom = max(0, min(max_start, nom))
+        # Natural continuation template from previous frame's chosen position + hs
+        nat_start = min(max_start, prev_in_pos + hs)
+        tpl = mono[nat_start : nat_start + win]
+        tpl_norm = float(np.sqrt(np.dot(tpl, tpl)))
+
+        lo = max(0, nom - search)
+        hi = min(max_start, nom + search)
+        best_pos = nom
+        if hi > lo and tpl_norm > 1e-7:
+            seg = mono[lo : hi + win]
+            # Vectorized sliding correlation via FFT (`O(M log M)`)
+            corr = np.correlate(seg, tpl, mode="valid")
+            if corr.size > 0:
+                best_pos = lo + int(np.argmax(corr))
+
+        p0 = fi * hs
+        out_buf[p0 : p0 + win] += x_pad[best_pos : best_pos + win] * hann[:, None]
+        wsum[p0 : p0 + win] += hann
+        prev_in_pos = best_pos
+
+    out_buf /= np.maximum(wsum[:, None], 1e-8)
+    return out_buf[:n_out]
+
+
+def stretch_audio_buffer(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    rate: float = 1.0,
+    semitones: float = 0.0,
+    mode: str = "pv",
+    fade_ms: float = 5.0,
+) -> np.ndarray:
+    """Non-destructive stereo time-stretch & pitch-shift (`SPEC-096` / `WRK-106`).
+
+    - `rate` in `[0.25, 4.0]`: playback speed factor (`> 1.0` faster/shorter, `< 1.0` slower/longer).
+    - `semitones` in `[-24.0, +24.0]`: independent pitch shift (or coupled varispeed in `tape` mode).
+    - `mode`: `"pv"` (phase-locked phase vocoder), `"wsola"` (transient-preserving drums), or `"tape"` (varispeed).
+    """
+    buf = ensure_stereo_f32(audio)
+    n_in = int(buf.shape[0])
+    if n_in == 0:
+        raise ValueError("Cannot stretch an empty audio buffer")
+    sr = max(8000, int(sample_rate))
+    r = float(rate)
+    st = float(semitones)
+    m = str(mode or "pv").strip().lower()
+    if not np.isfinite(r) or r < 0.25 or r > 4.0:
+        raise ValueError(f"Stretch rate must be in [0.25, 4.0], got {rate}")
+    if not np.isfinite(st) or st < -24.0 or st > 24.0:
+        raise ValueError(f"Pitch shift semitones must be in [-24, +24], got {semitones}")
+    if m not in STRETCH_MODES:
+        raise ValueError(f"Unsupported stretch mode `{mode}` (expected pv, wsola, or tape)")
+
+    if abs(r - 1.0) < 1e-4 and abs(st) < 1e-3:
+        out = buf.copy()
+    elif m == "tape":
+        eff = max(0.125, min(8.0, r * (2.0 ** (st / 12.0))))
+        target_len = max(1, int(round(float(n_in) / eff)))
+        out = _resample_cubic_stereo(buf, target_len).astype(np.float32)
+    else:
+        target_len = max(1, int(round(float(n_in) / r)))
+        pitch_ratio = 2.0 ** (st / 12.0)
+        # To shift pitch up by `pitch_ratio` at constant final duration `target_len`:
+        # stretch first to `target_len * pitch_ratio`, then resample down to `target_len`!
+        mid_len = max(1, int(round(float(target_len) * pitch_ratio)))
+        stretch_fn = _stretch_wsola_stereo if m == "wsola" else _stretch_pv_stereo
+        stretched = stretch_fn(buf, mid_len)
+        if abs(st) >= 1e-3 and mid_len != target_len:
+            out = _resample_cubic_stereo(stretched, target_len).astype(np.float32)
+        else:
+            out = stretched[:target_len].astype(np.float32)
+
+    out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    out = np.clip(out, -0.995, 0.995).astype(np.float32)
+    fm = max(0.0, float(fade_ms))
+    if fm > 0.0:
+        out = apply_raised_cosine_fades(out, sr, fade_in_ms=fm, fade_out_ms=fm)
+    return out

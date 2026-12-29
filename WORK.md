@@ -8,11 +8,6 @@
 
 ## Next (Ordered Roadmap)
 
-### WRK-106: [Local] Non-Destructive Audio Clip Time-Stretch & Pitch-Shift (`take.stretch` / Track BPM Match)
-- **Because:** Imported `.mp3`/`.wav` loops (`BUG-121`) and recorded mic takes often have a different tempo or pitch than the active `#project.bpm` / `#project.key`, and currently cannot be time-stretched or pitch-shifted inside Super Studio.
-- **Spec:** *(write `specs/096-audio-clip-timestretch-and-pitch.md` before coding)*
-- **Postcondition:** High-quality phase-vocoder / WSOLA offline time-stretch & pitch-shift (`engine/audio_io.py` + `take.stretch` / Track clip BPM-fit) with full provenance, 1-step Undo, and live/offline parity.
-
 ### WRK-107: [Local] Under-the-Hood 5S Modularization & Line-Budget Refactor
 - **Because:** Several core UI and engine modules (`ui/gesso_app.py`, `ui/gesso/audio.py`, `ui/gesso/phrase_score.py`, `ui/gesso/handlers_input.py`, `ui/gesso/midi_mic.py`, `ui/server.py`, `engine/runner_mix.py`, `ui/cmd/track_mixer.py`) sit near the `2000 L` `L02` ceiling (`1960–1998 L`), adding friction to future feature work.
 - **Spec:** *(internal structural refactor — zero behavior change, full golden-fixture & pytest parity)*
@@ -26,6 +21,11 @@
 ## Done
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-088`, `WRK-058`, `WRK-007-full`, `WRK-012`, `WRK-013`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-106: [Local] Non-Destructive Audio Clip Time-Stretch & Pitch-Shift (`take.stretch` / Live `#project.bpm` Fit) (`SPEC-096`)
+- **Because:** Imported `.mp3`/`.wav` loops (`BUG-121`) and recorded mic takes often have a different tempo or pitch than the active `#project.bpm` / `#project.key`, and previously could not be time-stretched or pitch-shifted inside Super Studio.
+- **Spec:** `specs/096-audio-clip-timestretch-and-pitch.md`
+- **Postcondition:** Shipped pure-NumPy stereo phase-locked Phase Vocoder (`pv`, Laroche & Dolson peak locking + inter-channel stereo phase coherence), transient-preserving `wsola` (`±256`-sample cross-correlation), and Catmull-Rom cubic `tape` varispeed in `engine/audio_io.py::stretch_audio_buffer()` (`C¹` edge fades, fail-closed bounds `[0.25, 4.0]` & `[-24, +24] st`); wired live Provenance-DAG `take.stretch` (`ui/cmd/sampler.py`, optional `#project.bpm` linkage on `fit_bars`/`src_bpm` with `STALE` propagation + `WRK-104` Thaw-before-edit immutability guard + 1-step Undo) and topological recompute (`engine/runner.py::_recompute_take_transform_stale()`); and shipped the Take Editor `↔ Stretch` strip (`rate`, `pitch`, `PV Smooth / WSOLA Drums / Tape Varispeed`, `↔ Stretch`/`ƒ Stretch`, and 1-click `1/2/4/8 Bars` + `♪ Fit @BPM` in `ui/gesso/take_editor.py`) — verified by `tests/test_wrk106_audio_timestretch_and_pitch.py` (`2 passed in 2.05s`), ear-checked real studio stems (`/tmp/wrk106_earcheck_{pimea_aamunkoitto_pv,neonraivo_wsola,neonraivo_tape}.wav`, clean stereo harmony & punchy drums in `25–171 ms`), visually inspected `/tmp/wrk106_take_stretch_{1280x720,1024x720}.png` (zero overlap/tofu), and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
 
 ### WRK-105: [Local] Mixer Visual Mixing Support (Real-Time FFT Spectrum, EQ Curve Overlay & Live Master LUFS Meter) (`SPEC-095`)
 - **Because:** Diagnosing low-mid mud, sub-bass buildup, and `-14 LUFS` streaming loudness previously relied purely on ears and offline bounce metrics rather than live visual feedback while adjusting EQ/HPF/levels in the Mixer Console.

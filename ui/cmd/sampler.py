@@ -28,11 +28,13 @@ from core.sampler import (
 )
 from engine.audio_io import (
     MIN_TAKE_SLICE_SEC,
+    STRETCH_MODES,
     denoise_audio_buffer,
     detect_silence_bounds,
     normalize_audio_buffer,
     read_audio_file,
     reverse_audio_buffer,
+    stretch_audio_buffer,
     trim_audio_buffer,
 )
 from engine.sampler_engine import slice_audio_by_transients
@@ -565,12 +567,16 @@ class CmdSamplerMixin:
         params: Mapping[str, Any],
         name: str,
         meta_key: str = "cropped_from",
+        extra_inputs: Mapping[str, str] | None = None,
     ) -> tuple[Any, dict[str, Any]]:
         meta = {**(dict(parent_take.metadata) if isinstance(parent_take.metadata, dict) else {}), meta_key: parent_take.id}
+        in_map: dict[str, str] = {"take": parent_take.id}
+        if extra_inputs:
+            in_map.update(extra_inputs)
         with c._lock:
             node = g.derive(
                 command,
-                inputs={"take": parent_take.id},
+                inputs=in_map,
                 kind="realization",
                 payload=payload,
                 output_key="audio",
@@ -786,6 +792,106 @@ class CmdSamplerMixin:
                 res,
                 True,
                 format_command("take.reverse", tid, fade_ms=fade_ms),
+            )
+
+        if v == "take.stretch":
+            if len(args) < 1:
+                raise ValueError(
+                    "Usage: take.stretch <take_id> [rate=1.0] [semitones=0] [mode=pv|wsola|tape] "
+                    "[fit_bars=<float>] [src_bpm=<float>] [follow_bpm=auto|true|false] [fade_ms=5] [as_new=auto|true|false]"
+                )
+            tid = self._resolve_node_ref(args[0])
+            take, pcm, sr, dur_s = self._load_take_pcm(c, g, tid)
+            mode = str(kw.get("mode", "pv")).strip().lower()
+            if mode not in STRETCH_MODES:
+                raise ValueError(f"Unsupported stretch mode `{mode}` (expected pv, wsola, or tape)")
+            semitones = float(kw.get("semitones", kw.get("pitch", "0")))
+            fade_ms = max(0.0, float(kw.get("fade_ms", "5")))
+
+            bpm_node = g.get_tag_node("project.bpm")
+            proj_bpm = float(bpm_node.as_decimal()) if (bpm_node is not None and bpm_node.kind == "decimal") else 120.0
+            arr_tr = g.get_tag_node("project.arrangement") or (g.nodes(kind="track")[0] if g.nodes(kind="track") else None)
+            ts_str = str(kw.get("time_sig") or (arr_tr.payload.get("time_sig") if arr_tr is not None else "4/4") or "4/4")
+            bpb = float(beats_per_bar(ts_str))
+
+            fit_bars = float(kw["fit_bars"]) if "fit_bars" in kw and str(kw["fit_bars"]).strip() else None
+            src_bpm = float(kw["src_bpm"]) if "src_bpm" in kw and str(kw["src_bpm"]).strip() else None
+            if fit_bars is not None:
+                if not (fit_bars > 0.0):
+                    raise ValueError(f"fit_bars must be > 0, got {fit_bars}")
+                target_sec = fit_bars * bpb * (60.0 / max(20.0, proj_bpm))
+                rate = dur_s / max(0.02, target_sec)
+            elif src_bpm is not None:
+                if not (src_bpm > 0.0):
+                    raise ValueError(f"src_bpm must be > 0, got {src_bpm}")
+                rate = proj_bpm / src_bpm
+            else:
+                rate = float(kw.get("rate", "1.0"))
+
+            raw_fbpm = str(kw.get("follow_bpm", "auto")).strip().lower()
+            link_bpm = (bpm_node is not None) and (
+                ((fit_bars is not None) or (src_bpm is not None)) if raw_fbpm == "auto" else _as_bool(raw_fbpm, False)
+            )
+            raw_new = str(kw.get("as_new", "auto")).strip().lower()
+            make_new = ((not take.is_editable) or link_bpm) if raw_new == "auto" else _as_bool(raw_new, False)
+            if not make_new and not take.is_editable:
+                raise ValueError(f"Take `{tid}` is derived/immutable — thaw first to edit in-place, or omit `as_new=false` to derive a live DAG child")
+
+            st_pcm = stretch_audio_buffer(pcm, sr, rate=rate, semitones=semitones, mode=mode, fade_ms=fade_ms)
+            new_sha, _ = c.blob_store.put_audio(st_pcm, sr)
+            new_dur = float(st_pcm.shape[0]) / float(sr)
+            base_name = str(take.name or take.label or take.id).strip()
+            tag_parts: list[str] = []
+            if fit_bars is not None:
+                tag_parts.append(f"{fit_bars:g}b@{proj_bpm:g}")
+            elif src_bpm is not None:
+                tag_parts.append(f"{src_bpm:g}→{proj_bpm:g}")
+            elif abs(rate - 1.0) >= 1e-3:
+                tag_parts.append(f"{rate:.2f}x")
+            if abs(semitones) >= 1e-3:
+                tag_parts.append(f"{semitones:+g}st")
+            suffix = " ".join(tag_parts) if tag_parts else "Stretch"
+
+            if make_new:
+                sname = str(kw.get("name") or self._next_take_slice_name(g, base_name, suffix)).strip()
+                pl = self._build_take_payload(take.payload, new_sha, sr, new_dur, section_name=sname, op_name="take.stretch")
+                d_params: dict[str, Any] = {
+                    "rate": str(round(rate, 6)),
+                    "semitones": str(round(semitones, 4)),
+                    "mode": mode,
+                    "fade_ms": str(round(fade_ms, 4)),
+                }
+                if fit_bars is not None:
+                    d_params["fit_bars"] = str(round(fit_bars, 4))
+                    d_params["time_sig"] = ts_str
+                if src_bpm is not None:
+                    d_params["src_bpm"] = str(round(src_bpm, 4))
+                extra_in = {"bpm": bpm_node.id} if (link_bpm and bpm_node is not None) else None
+                dnode, res = self._derive_take_child(
+                    c, g, command="take.stretch", parent_take=take, payload=pl,
+                    params=d_params, name=sname, meta_key="stretched_from", extra_inputs=extra_in,
+                )
+                self._call_hook("on_node_selected", dnode.id)
+                canon_kw: dict[str, Any] = {"mode": mode, "semitones": round(semitones, 3), "fade_ms": fade_ms, "as_new": True}
+                if fit_bars is not None:
+                    canon_kw["fit_bars"] = round(fit_bars, 4)
+                elif src_bpm is not None:
+                    canon_kw["src_bpm"] = round(src_bpm, 4)
+                else:
+                    canon_kw["rate"] = round(rate, 4)
+                return (
+                    f"Derived stretched `{dnode.name or sname}` ({new_dur:.2f}s · {mode.upper()})",
+                    res,
+                    True,
+                    format_command("take.stretch", tid, **canon_kw),
+                )
+            pl = self._build_take_payload(take.payload, new_sha, sr, new_dur)
+            res = c.update_node(tid, {"payload": pl})
+            return (
+                f"Stretched `{base_name}` → {new_dur:.2f}s ({rate:.2f}x, {semitones:+g} st, {mode.upper()})",
+                res,
+                True,
+                format_command("take.stretch", tid, rate=round(rate, 4), semitones=round(semitones, 3), mode=mode, fade_ms=fade_ms),
             )
 
         return None

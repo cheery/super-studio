@@ -27,6 +27,19 @@ _TAKE_FADE_OPTS: list[tuple[str, str]] = [
     ("50", "Fade 50ms"),
 ]
 
+_TAKE_STRETCH_MODE_OPTS: list[tuple[str, str]] = [
+    ("pv", "PV Smooth"),
+    ("wsola", "WSOLA Drums"),
+    ("tape", "Tape Varispeed"),
+]
+
+_TAKE_FIT_BARS_OPTS: list[tuple[str, str]] = [
+    ("1", "1 Bar"),
+    ("2", "2 Bars"),
+    ("4", "4 Bars"),
+    ("8", "8 Bars"),
+]
+
 
 class GessoTakeEditorMixin:
     def _ensure_take_editor_state(self) -> None:
@@ -40,6 +53,10 @@ class GessoTakeEditorMixin:
             self._take_ed_view_start: float = 0.0
             self._take_ed_view_end: float = 0.0
             self._take_ed_fade_ms: str = "5"
+            self._take_ed_stretch_rate: float = 1.0
+            self._take_ed_stretch_st: int = 0
+            self._take_ed_stretch_mode: str = "pv"
+            self._take_ed_fit_bars: str = "2"
             self._take_ed_drag: dict[str, Any] | None = None
             self._take_ed_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
             self._take_ed_peaks_cache: dict[tuple[str, int], list[float]] = {}
@@ -182,8 +199,8 @@ class GessoTakeEditorMixin:
 
         card_x = px + 18.0
         card_w = max(320.0, pw - 36.0)
-        wave_h = min(176.0, max(112.0, max_y - cy - 110.0))
-        card_h = 34.0 + wave_h + 44.0
+        wave_h = min(152.0, max(96.0, max_y - cy - 144.0))
+        card_h = 34.0 + wave_h + 78.0
         sc.rounded_rect(
             card_x, cy, card_w, card_h, corner_radius=8.0,
             fill=C.from_hex(0x090F1E), border_width=1.1, border_color=C.from_hex(0x1E293B),
@@ -310,6 +327,55 @@ class GessoTakeEditorMixin:
         samp_w = 88.0 if compact else 104.0
         if ax + samp_w <= card_x + card_w - 6.0:
             nb.button("btn_take_to_sampler", "◎ Sampler" if compact else "◎ → Sampler", accent=C.from_hex(0x9333EA), rect=(card_x + card_w - samp_w - 10.0, ay, samp_w, 28.0))
+
+        # Second Strip: Non-Destructive Time-Stretch, Pitch-Shift & Project BPM Fit (`SPEC-096` / `WRK-106`)
+        sy = ay + 34.0
+        sx = card_x + 10.0
+        sc.rounded_rect(card_x + 8.0, sy - 2.0, card_w - 16.0, 30.0, corner_radius=5.0, fill=C.from_hex(0x0B1528), border_width=0.9, border_color=C.from_hex(0x1E293B))
+        lbl_w = 54.0 if compact else 64.0
+        sc.text(sx + 4.0, sy + 6.0, "↔ Warp" if compact else "↔ Stretch", font_size=9.2, bold=True, color=C.from_hex(0x38BDF8))
+        sx += lbl_w
+
+        # Rate stepper (`0.25x .. 4.00x`)
+        nb.button("btn_take_rate_dec", "-", accent=C.from_hex(0x334155), rect=(sx, sy + 1.0, 22.0, 24.0))
+        sx += 24.0
+        r_pill_w = 48.0 if compact else 54.0
+        sc.rounded_rect(sx, sy + 1.0, r_pill_w, 24.0, corner_radius=4.0, fill=C.from_hex(0x060B16), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        sc.text(sx + 6.0, sy + 6.5, f"{self._take_ed_stretch_rate:.2f}x", font_size=9.2, mono=True, bold=True, color=C.from_hex(0x7DD3FC))
+        sx += r_pill_w + 2.0
+        nb.button("btn_take_rate_inc", "+", accent=C.from_hex(0x334155), rect=(sx, sy + 1.0, 22.0, 24.0))
+        sx += 28.0
+
+        # Pitch stepper (`-24 .. +24 st`)
+        nb.button("btn_take_pitch_dec", "-", accent=C.from_hex(0x334155), rect=(sx, sy + 1.0, 22.0, 24.0))
+        sx += 24.0
+        p_pill_w = 46.0 if compact else 52.0
+        sc.rounded_rect(sx, sy + 1.0, p_pill_w, 24.0, corner_radius=4.0, fill=C.from_hex(0x060B16), border_width=1.0, border_color=C.from_hex(0x1E293B))
+        st_lbl = f"{self._take_ed_stretch_st:+d}st" if self._take_ed_stretch_st != 0 else "0 st"
+        sc.text(sx + 7.0, sy + 6.5, st_lbl, font_size=9.2, mono=True, bold=True, color=C.from_hex(0xC084FC if self._take_ed_stretch_st != 0 else 0x94A3B8))
+        sx += p_pill_w + 2.0
+        nb.button("btn_take_pitch_inc", "+", accent=C.from_hex(0x334155), rect=(sx, sy + 1.0, 22.0, 24.0))
+        sx += 28.0
+
+        # DSP Algorithm dropdown (`pv`, `wsola`, `tape`)
+        mode_w = 96.0 if compact else 118.0
+        nb.dropdown("take_stretch_mode_sel", "", _TAKE_STRETCH_MODE_OPTS, value=self._take_ed_stretch_mode, rect=(sx, sy + 1.0, mode_w, 24.0))
+        sx += mode_w + 6.0
+
+        # Apply Stretch button
+        st_btn_w = 72.0 if compact else 86.0
+        st_btn_lbl = ("↔ Stretch" if is_ed else "ƒ Stretch") if not compact else ("↔ Go" if is_ed else "ƒ Warp")
+        nb.button("btn_take_stretch", st_btn_lbl, accent=C.from_hex(0x0284C7), rect=(sx, sy + 1.0, st_btn_w, 24.0))
+        sx += st_btn_w + 8.0
+
+        # Right-aligned 1-click BPM Fit (`Fit Bars @ #project.bpm` with live DAG BPM link)
+        cur_bpm = int(round(self._get_bpm()))
+        fit_btn_w = 88.0 if compact else 104.0
+        fit_dd_w = 64.0 if compact else 72.0
+        if sx + fit_dd_w + fit_btn_w + 6.0 <= card_x + card_w - 8.0:
+            fx_r = card_x + card_w - 12.0 - fit_btn_w
+            nb.dropdown("take_fit_bars_sel", "", _TAKE_FIT_BARS_OPTS, value=self._take_ed_fit_bars, rect=(fx_r - fit_dd_w - 4.0, sy + 1.0, fit_dd_w, 24.0))
+            nb.button("btn_take_fit_bpm", f"♪ Fit @{cur_bpm}", accent=C.from_hex(0x0D9488), rect=(fx_r, sy + 1.0, fit_btn_w, 24.0))
 
         return cy + card_h + 14.0
 
@@ -517,6 +583,79 @@ class GessoTakeEditorMixin:
             self._take_ed_playing_sel = False
             self.run_command(
                 format_command("take.reverse", real.id, fade_ms=float(self._take_ed_fade_ms or "5")),
+                ctx=ctx,
+            )
+
+        @nb.on_click("btn_take_rate_dec")
+        def _on_take_rate_dec(ctx: Any) -> None:
+            self._ensure_take_editor_state()
+            self._take_ed_stretch_rate = round(max(0.25, self._take_ed_stretch_rate - 0.05), 2)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_take_rate_inc")
+        def _on_take_rate_inc(ctx: Any) -> None:
+            self._ensure_take_editor_state()
+            self._take_ed_stretch_rate = round(min(4.0, self._take_ed_stretch_rate + 0.05), 2)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_take_pitch_dec")
+        def _on_take_pitch_dec(ctx: Any) -> None:
+            self._ensure_take_editor_state()
+            self._take_ed_stretch_st = max(-24, int(self._take_ed_stretch_st) - 1)
+            self._render_studio(ctx)
+
+        @nb.on_click("btn_take_pitch_inc")
+        def _on_take_pitch_inc(ctx: Any) -> None:
+            self._ensure_take_editor_state()
+            self._take_ed_stretch_st = min(24, int(self._take_ed_stretch_st) + 1)
+            self._render_studio(ctx)
+
+        @nb.on_change("take_stretch_mode_sel")
+        def _on_take_stretch_mode(ctx: Any) -> None:
+            self._ensure_take_editor_state()
+            self._take_ed_stretch_mode = str(ctx.value("take_stretch_mode_sel") or "pv").strip().lower()
+
+        @nb.on_change("take_fit_bars_sel")
+        def _on_take_fit_bars(ctx: Any) -> None:
+            self._ensure_take_editor_state()
+            self._take_ed_fit_bars = str(ctx.value("take_fit_bars_sel") or "2").strip()
+
+        @nb.on_click("btn_take_stretch")
+        def _on_take_stretch(ctx: Any) -> None:
+            self._ensure_take_editor_state()
+            real = self._focal_node()
+            if real is None or real.kind != "realization":
+                return
+            self._take_ed_playing_sel = False
+            self.run_command(
+                format_command(
+                    "take.stretch",
+                    real.id,
+                    rate=round(float(self._take_ed_stretch_rate), 4),
+                    semitones=int(self._take_ed_stretch_st),
+                    mode=str(self._take_ed_stretch_mode or "pv"),
+                    fade_ms=float(self._take_ed_fade_ms or "5"),
+                ),
+                ctx=ctx,
+            )
+
+        @nb.on_click("btn_take_fit_bpm")
+        def _on_take_fit_bpm(ctx: Any) -> None:
+            self._ensure_take_editor_state()
+            real = self._focal_node()
+            if real is None or real.kind != "realization":
+                return
+            self._take_ed_playing_sel = False
+            self.run_command(
+                format_command(
+                    "take.stretch",
+                    real.id,
+                    fit_bars=float(self._take_ed_fit_bars or "2"),
+                    semitones=int(self._take_ed_stretch_st),
+                    mode=str(self._take_ed_stretch_mode or "pv"),
+                    follow_bpm=True,
+                    fade_ms=float(self._take_ed_fade_ms or "5"),
+                ),
                 ctx=ctx,
             )
 

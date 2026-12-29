@@ -980,13 +980,9 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
     ) -> tuple[bool, tuple[str, ...]]:
         """Re-evaluate a stale derived `take.*` audio transform node (`SPEC-094` / `WRK-104`)."""
         from .audio_io import (
-            MIN_TAKE_SLICE_SEC,
-            denoise_audio_buffer,
-            detect_silence_bounds,
-            normalize_audio_buffer,
-            read_audio_file,
-            reverse_audio_buffer,
-            trim_audio_buffer,
+            MIN_TAKE_SLICE_SEC, denoise_audio_buffer, detect_silence_bounds,
+            normalize_audio_buffer, read_audio_file, reverse_audio_buffer,
+            stretch_audio_buffer, trim_audio_buffer,
         )
 
         orig = node.origin
@@ -1031,6 +1027,21 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
         elif cmd == "take.reverse":
             fade_ms = max(0.0, float(params.get("fade_ms", 5.0)))
             out_pcm = reverse_audio_buffer(pcm, sr, fade_ms=fade_ms)
+        elif cmd == "take.stretch":
+            fade_ms = max(0.0, float(params.get("fade_ms", 5.0)))
+            mode = str(params.get("mode", "pv")).strip().lower()
+            semitones = float(params.get("semitones", 0.0))
+            bpm_ids = orig.inputs.get("bpm", ())
+            bpm_n = graph.get(bpm_ids[0]) if bpm_ids and bpm_ids[0] in graph else None
+            cur_bpm = float(bpm_n.as_decimal()) if (bpm_n is not None and bpm_n.kind == "decimal") else 120.0
+            if "fit_bars" in params and bpm_n is not None:
+                bpb = float(beats_per_bar(str(params.get("time_sig", "4/4"))))
+                rate = dur_s / max(0.02, float(params["fit_bars"]) * bpb * (60.0 / max(20.0, cur_bpm)))
+            elif "src_bpm" in params and bpm_n is not None:
+                rate = cur_bpm / max(1.0, float(params["src_bpm"]))
+            else:
+                rate = float(params.get("rate", 1.0))
+            out_pcm = stretch_audio_buffer(pcm, sr, rate=rate, semitones=semitones, mode=mode, fade_ms=fade_ms)
         else:
             raise ValueError(f"Unsupported derived take command `{cmd}`")
 
@@ -1083,6 +1094,7 @@ class StudioRunner(RunnerProceduralMixin, RunnerMixMixin):
             "take.normalize",
             "take.denoise",
             "take.reverse",
+            "take.stretch",
         ):
             return self._recompute_take_transform_stale(graph, node)
 
