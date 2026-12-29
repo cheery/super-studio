@@ -17,6 +17,11 @@
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-088`, `WRK-058`, `WRK-007-full`, `WRK-012`, `WRK-013`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
 
+### WRK-108: [Local] Multi-Voice Polyphonic Counterpoint Analysis (`2–6` Voices, All-Pairs Piano Roll & Track Roll) (`SPEC-097`)
+- **Because:** `WRK-101`'s counterpoint analyzer previously evaluated only one two-voice pair (`(A, B)` or `Self` capped at `max_voices=2`), hiding inner-voice parallel 5ths/8ves, crossings, suspensions, and `Dark`-lens tension bites in 3–4+ voice fugues, chorales, and multi-track arrangements.
+- **Spec:** `specs/097-multi-voice-counterpoint-analysis.md`
+- **Postcondition:** Shipped pure-stdlib `analyze_multi_voice_counterpoint()`, `VoicePairReport`, `MultiVoiceCounterpointReport`, `default_voice_labels()`, and outer-vs-inner weighting (`outer_pair` for direct 5ths/8ves, `includes_bass` so upper-voice `P4` above an independent bass stays consonant) in `core/counterpoint.py` (`G06` clean); upgraded `counterpoint.analyze` (`ui/cmd/variations.py`) for `self` polyphony and `3..6`-phrase multi-voice lists; upgraded `ui/gesso/counterpoint.py` with live `Self (All N Voices)` separation + voice-layer edge stripes (`V1..V6`), 2D collision-avoiding all-pairs Piano Roll & all-visible-staves Track Roll overlays, and `⇄ CP` popover per-pair breakdown (`V1–V2:OK V1–V3:OK V2–V3:1‖`) + `Pair View` filter (`All Pairs` or any `Vi–Vj`) — verified by `tests/test_wrk108_multi_voice_counterpoint.py` + `WRK-100`/`WRK-101` (`18 passed in 5.14s`), visually inspected `/tmp/wrk108_{3voice_piano_roll,3voice_cp_modal,3staff_track_roll}.png` (`1280×720`, crisp inner-voice `‖5!` & outer `8⇄`, zero overlap/tofu), and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
+
 ### WRK-107: [Local] Under-the-Hood 5S Modularization & Line-Budget Refactor
 - **Because:** 16 core modules across `core/`, `engine/`, and `ui/` sat above `1750 L` (`1756–1998 L`, hugging the `2000 L` `L02` ceiling) and added friction to future feature work.
 - **Spec:** *(internal structural refactor — zero behavior change, full golden-fixture & pytest parity)*

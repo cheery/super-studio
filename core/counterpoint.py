@@ -272,6 +272,8 @@ def analyze_two_voice_counterpoint(
     lens: str = "strict",
     beats_per_bar: float = 4.0,
     time_window: tuple[float, float] | None = None,
+    outer_pair: bool = True,
+    includes_bass: bool = True,
 ) -> CounterpointReport:
     """Analyze vertical intervals, voice-leading motion, parallels, crossings & suspensions."""
     norm_lens = str(lens or "strict").strip().lower()
@@ -466,19 +468,20 @@ def analyze_two_voice_counterpoint(
         is_bite = ic in _BITE_ICS
 
         if norm_lens == "strict":
+            is_strict_diss = (cons == "dissonant") or (cons == "fourth" and includes_bass)
             if is_par5:
                 sev, reason = "alert", "Parallel 5th (‖5)"
             elif is_par8:
                 sev, reason = "alert", "Parallel 8ve/Unison (‖8)"
             elif is_susp:
                 sev, reason = "good", f"{susp_tag} suspension"
-            elif cons in ("dissonant", "fourth") and strong:
+            elif is_strict_diss and strong:
                 sev, reason = "alert", f"Unprepared strong-beat {full_lbl}"
             elif is_crossing:
                 sev, reason = "warn", "Voice crossing (×)"
-            elif is_dir_perf:
+            elif is_dir_perf and outer_pair:
                 sev, reason = "warn", f"Direct {full_lbl}"
-            elif cons in ("dissonant", "fourth"):
+            elif is_strict_diss:
                 sev, reason = "neutral", f"Passing/neighbor {full_lbl}"
             elif motion in ("contrary", "oblique"):
                 sev, reason = "good", f"{motion.title()} {full_lbl}"
@@ -559,6 +562,269 @@ def analyze_two_voice_counterpoint(
         bite_count=bite_n,
         alert_count=alert_n,
         warn_count=warn_n,
+        independence_pct=indep_pct,
+        summary=summary,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Multi-Voice All-Pairs Counterpoint Analysis (`SPEC-097` / `WRK-108`)
+# ---------------------------------------------------------------------------
+
+
+def default_voice_labels(n_voices: int) -> tuple[str, ...]:
+    """Return canonical highest-to-lowest short labels for `2..6` polyphonic voices."""
+    n = max(1, int(n_voices))
+    if n == 1:
+        return ("V1",)
+    if n == 2:
+        return ("V1 Sop", "V2 Bass")
+    if n == 3:
+        return ("V1 Sop", "V2 Mid", "V3 Bass")
+    if n == 4:
+        return ("V1 Sop", "V2 Alto", "V3 Ten", "V4 Bass")
+    return tuple(f"V{i + 1}" for i in range(n))
+
+
+@dataclass(frozen=True)
+class VoicePairReport:
+    voice_a_idx: int
+    voice_b_idx: int
+    voice_a_label: str
+    voice_b_label: str
+    is_outer: bool
+    includes_bass: bool
+    report: CounterpointReport
+
+    @property
+    def pair_key(self) -> str:
+        return f"{self.voice_a_idx}-{self.voice_b_idx}"
+
+    @property
+    def short_label(self) -> str:
+        return f"V{self.voice_a_idx + 1}–V{self.voice_b_idx + 1}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pair_key": self.pair_key,
+            "voice_a_idx": self.voice_a_idx,
+            "voice_b_idx": self.voice_b_idx,
+            "voice_a_label": self.voice_a_label,
+            "voice_b_label": self.voice_b_label,
+            "is_outer": self.is_outer,
+            "includes_bass": self.includes_bass,
+            **self.report.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class MultiVoiceCounterpointReport:
+    lens: str
+    voice_labels: tuple[str, ...]
+    pairs: tuple[VoicePairReport, ...]
+    contrary_count: int
+    oblique_count: int
+    similar_count: int
+    parallel_count: int
+    parallel_fifth_count: int
+    parallel_octave_count: int
+    crossing_count: int
+    suspension_count: int
+    bite_count: int
+    alert_count: int
+    warn_count: int
+    independence_pct: float
+    summary: str
+
+    @property
+    def voice_count(self) -> int:
+        return len(self.voice_labels)
+
+    @property
+    def pair_count(self) -> int:
+        return len(self.pairs)
+
+    def select_display_slices(self, pair_key: str = "all") -> tuple[tuple[str, CounterpointSlice], ...]:
+        """Return `(pair_short_label, slice)` tuples filtered for clean UI rendering (`SPEC-097`).
+
+        - Explicit `pair_key` (`"0-2"`): all slices of that specific pair.
+        - `"all"` with 2 voices: all slices of the single pair.
+        - `"all"` with `>= 3` voices: all priority events (`alert`, `warn`, `crossing`, `suspension`,
+          `color` bite) from EVERY pair PLUS outer-pair motion slices so inner-voice issues and
+          outer-voice flow stay visible together without cluttering the Piano/Track Roll.
+        """
+        if not self.pairs:
+            return ()
+        pk = str(pair_key or "all").strip().lower()
+        if pk != "all":
+            for pr in self.pairs:
+                if pr.pair_key == pk:
+                    return tuple((pr.short_label, sl) for sl in pr.report.slices)
+        if len(self.pairs) == 1:
+            pr0 = self.pairs[0]
+            return tuple((pr0.short_label, sl) for sl in pr0.report.slices)
+
+        out: list[tuple[str, CounterpointSlice]] = []
+        for pr in self.pairs:
+            for sl in pr.report.slices:
+                is_prio = (
+                    sl.severity in ("alert", "warn", "color")
+                    or sl.is_suspension
+                    or sl.is_crossing
+                    or sl.is_parallel_fifth
+                    or sl.is_parallel_octave
+                )
+                if is_prio or pr.is_outer:
+                    out.append((pr.short_label, sl))
+        out.sort(key=lambda item: (item[1].start_beat, item[0]))
+        return tuple(out)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lens": self.lens,
+            "voice_count": self.voice_count,
+            "pair_count": self.pair_count,
+            "voice_labels": list(self.voice_labels),
+            "contrary_count": self.contrary_count,
+            "oblique_count": self.oblique_count,
+            "similar_count": self.similar_count,
+            "parallel_count": self.parallel_count,
+            "parallel_fifth_count": self.parallel_fifth_count,
+            "parallel_octave_count": self.parallel_octave_count,
+            "crossing_count": self.crossing_count,
+            "suspension_count": self.suspension_count,
+            "bite_count": self.bite_count,
+            "alert_count": self.alert_count,
+            "warn_count": self.warn_count,
+            "independence_pct": round(self.independence_pct, 1),
+            "summary": self.summary,
+            "pairs": [p.to_dict() for p in self.pairs],
+        }
+
+
+def analyze_multi_voice_counterpoint(
+    voices: Sequence[tuple[str, Sequence[Mapping[str, Any]]]],
+    *,
+    lens: str = "strict",
+    beats_per_bar: float = 4.0,
+    time_window: tuple[float, float] | None = None,
+) -> MultiVoiceCounterpointReport:
+    """Analyze all `N*(N-1)/2` voice pairs in a `2..6`-voice polyphonic texture (`SPEC-097` / `WRK-108`).
+
+    Applies classical multi-voice weighting:
+    - Parallel 5ths/8ves, crossings, suspensions & Dark bites are caught across EVERY voice pair.
+    - Direct/hidden 5ths & 8ves (`direct_perfect`) are flagged only on the outer pair (top ↔ bass).
+    - Upper-voice perfect 4ths (between two upper voices above an independent bass) are consonant.
+    """
+    norm_lens = str(lens or "strict").strip().lower()
+    if norm_lens not in VALID_CP_LENSES:
+        raise ValueError(f"Invalid counterpoint lens `{lens}` (expected strict|dark)")
+
+    cleaned: list[tuple[str, list[Mapping[str, Any]], float]] = []
+    for raw_lbl, raw_notes in voices[:6]:
+        nl = [n for n in (raw_notes or ()) if _f(n.get("dur_beats", 0.0), 0.0) > 1e-5]
+        if not nl:
+            continue
+        mean_p = sum(int(n.get("pitch", 60)) for n in nl) / float(len(nl))
+        cleaned.append((str(raw_lbl or "").strip(), nl, mean_p))
+
+    if len(cleaned) < 2:
+        lbls = tuple(c[0] or f"V{i + 1}" for i, c in enumerate(cleaned))
+        return MultiVoiceCounterpointReport(
+            lens=norm_lens,
+            voice_labels=lbls,
+            pairs=(),
+            contrary_count=0,
+            oblique_count=0,
+            similar_count=0,
+            parallel_count=0,
+            parallel_fifth_count=0,
+            parallel_octave_count=0,
+            crossing_count=0,
+            suspension_count=0,
+            bite_count=0,
+            alert_count=0,
+            warn_count=0,
+            independence_pct=0.0,
+            summary="Need at least 2 voices with notes",
+        )
+
+    # Sort highest-to-lowest by mean pitch so index 0 = top (Soprano) and index N-1 = lowest (Bass)
+    cleaned.sort(key=lambda item: -item[2])
+    auto_lbls = default_voice_labels(len(cleaned))
+    final_labels = tuple(cleaned[i][0] or auto_lbls[i] for i in range(len(cleaned)))
+    n_v = len(cleaned)
+
+    pair_reports: list[VoicePairReport] = []
+    tot_con = tot_obl = tot_sim = tot_par = 0
+    tot_p5 = tot_p8 = tot_cr = tot_su = tot_bi = tot_al = tot_wn = 0
+
+    for i in range(n_v):
+        for j in range(i + 1, n_v):
+            is_outer = (i == 0 and j == n_v - 1)
+            includes_bass = (j == n_v - 1)
+            rep = analyze_two_voice_counterpoint(
+                cleaned[i][1],
+                cleaned[j][1],
+                lens=norm_lens,
+                beats_per_bar=beats_per_bar,
+                time_window=time_window,
+                outer_pair=is_outer,
+                includes_bass=includes_bass,
+            )
+            pair_reports.append(
+                VoicePairReport(
+                    voice_a_idx=i,
+                    voice_b_idx=j,
+                    voice_a_label=final_labels[i],
+                    voice_b_label=final_labels[j],
+                    is_outer=is_outer,
+                    includes_bass=includes_bass,
+                    report=rep,
+                )
+            )
+            tot_con += rep.contrary_count
+            tot_obl += rep.oblique_count
+            tot_sim += rep.similar_count
+            tot_par += rep.parallel_count
+            tot_p5 += rep.parallel_fifth_count
+            tot_p8 += rep.parallel_octave_count
+            tot_cr += rep.crossing_count
+            tot_su += rep.suspension_count
+            tot_bi += rep.bite_count
+            tot_al += rep.alert_count
+            tot_wn += rep.warn_count
+
+    moving = tot_con + tot_obl + tot_sim + tot_par
+    indep_pct = ((tot_con + tot_obl) * 100.0 / float(moving)) if moving > 0 else 100.0
+    par_tot = tot_p5 + tot_p8
+    lens_lbl = "Baroque" if norm_lens == "strict" else "Dark"
+    if norm_lens == "strict":
+        summary = (
+            f"{lens_lbl} ({n_v}v/{len(pair_reports)}p): {indep_pct:.0f}% indep ({tot_con}⇄ {tot_obl}→) · "
+            f"{par_tot} ‖5/8 · {tot_su} susp · {tot_cr} ×"
+        )
+    else:
+        summary = (
+            f"{lens_lbl} ({n_v}v/{len(pair_reports)}p): {indep_pct:.0f}% indep ({tot_con}⇄ {tot_obl}→) · "
+            f"{tot_bi}◆ bite · {tot_su} susp · {par_tot} ‖5/8"
+        )
+
+    return MultiVoiceCounterpointReport(
+        lens=norm_lens,
+        voice_labels=final_labels,
+        pairs=tuple(pair_reports),
+        contrary_count=tot_con,
+        oblique_count=tot_obl,
+        similar_count=tot_sim,
+        parallel_count=tot_par,
+        parallel_fifth_count=tot_p5,
+        parallel_octave_count=tot_p8,
+        crossing_count=tot_cr,
+        suspension_count=tot_su,
+        bite_count=tot_bi,
+        alert_count=tot_al,
+        warn_count=tot_wn,
         independence_pct=indep_pct,
         summary=summary,
     )

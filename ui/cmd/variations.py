@@ -1266,18 +1266,47 @@ class CmdVariationsMixin:
             )
 
         if v == "counterpoint.analyze":
-            if len(args) < 2:
-                raise ValueError("Usage: counterpoint.analyze <phrase_a> <phrase_b> [lens=strict|dark]")
-            pid_a = self._resolve_node_ref(args[0])
-            pid_b = self._resolve_node_ref(args[1])
-            na = g.get(pid_a)
-            nb = g.get(pid_b)
-            if na.kind != "phrase" or nb.kind != "phrase":
-                raise TypeError(f"Expected two `phrase` nodes, got `{na.kind}` and `{nb.kind}`")
+            if len(args) < 1:
+                raise ValueError("Usage: counterpoint.analyze <phrase_a> [self|<phrase_b> ...] [lens=strict|dark] [max_voices=6]")
             lens = str(kw.get("lens", "strict") or "strict").strip().lower()
             if lens not in VALID_CP_LENSES:
                 raise ValueError(f"Invalid lens `{lens}` (expected strict|dark)")
+            pid_a = self._resolve_node_ref(args[0])
+            na = g.get(pid_a)
+            if na.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{na.kind}`")
             bpb = max(0.25, float(beats_per_bar(str(na.payload.get("time_sig") or "4/4"))))
+            if len(args) == 1 or str(args[1]).strip().lower() == "self":
+                from core.counterpoint import analyze_multi_voice_counterpoint, default_voice_labels
+                from core.voice_separation import VoiceSeparationConfig, separate_voices
+                mv = max(2, min(6, int(float(kw.get("max_voices", "6")))))
+                raw = list(na.payload.get("notes") or ())
+                on = [float(Decimal(str(n.get("start_beat", "0")))) for n in raw]
+                off = [o + max(0.05, float(Decimal(str(n.get("dur_beats", "0.25"))))) for o, n in zip(on, raw)]
+                pit = [int(n.get("pitch", 60)) for n in raw]
+                groups = separate_voices(on, off, pit, config=VoiceSeparationConfig(max_voices=mv, seed=0)) if raw else []
+                lbls = default_voice_labels(len(groups))
+                v_list = [(lbls[i], [raw[idx] for idx in grp]) for i, grp in enumerate(groups)]
+                mrep = analyze_multi_voice_counterpoint(v_list, lens=lens, beats_per_bar=bpb)
+                data = {"phrase_a": pid_a, "mode": "self", **mrep.to_dict()}
+                canon = format_command("counterpoint.analyze", pid_a, "self", lens=lens if lens != "strict" else None)
+                return mrep.summary, data, False, canon
+            if len(args) >= 3:
+                from core.counterpoint import analyze_multi_voice_counterpoint
+                pids = [self._resolve_node_ref(a) for a in args[:6]]
+                pnodes = [g.get(pid) for pid in pids]
+                for pn in pnodes:
+                    if pn.kind != "phrase":
+                        raise TypeError(f"Expected `phrase` nodes, got `{pn.kind}`")
+                v_list = [(str(pn.name or pn.label or pn.id), list(pn.payload.get("notes") or ())) for pn in pnodes]
+                mrep = analyze_multi_voice_counterpoint(v_list, lens=lens, beats_per_bar=bpb)
+                data = {"phrases": pids, **mrep.to_dict()}
+                canon = format_command("counterpoint.analyze", *pids, lens=lens if lens != "strict" else None)
+                return mrep.summary, data, False, canon
+            pid_b = self._resolve_node_ref(args[1])
+            nb = g.get(pid_b)
+            if nb.kind != "phrase":
+                raise TypeError(f"Expected two `phrase` nodes, got `{na.kind}` and `{nb.kind}`")
             rep = analyze_two_voice_counterpoint(
                 na.payload.get("notes") or (),
                 nb.payload.get("notes") or (),
