@@ -23,6 +23,7 @@ Tänne kerätään tiiviitä, pysyviä oppaita musiikintekoon, luovaan prosessii
 | 13 | [Moodit eloon — ja miten Locrian saadaan kuulostamaan Locrianilta](13-moodit-ja-locrian-opas.md) | Miksi moodi lipsahtaa helposti duuriin/molliin, Locrianin 5 kultaista sääntöä (bassodrone, avoimet `1–b3` & `1–4–b7` pohjat, 2 soinnun heilurit `i°↔bII`/`biii`, `b2→1` & `b5`-melodiat), kaikkien 5 moodin lunttilappu, Super Studio `Mask` + `Key→#key` -työnkulku ja 10 min `C Locrian` -harjoitus. |
 | 14 | [Neuro-vokaalit (`finnish_svs`), suomen prosodia ja selkeä laulu](14-neuro-vokaalit-ja-selkea-laulu.md) | 26 kontrolloidun A/B-testin kynnysarvot (`<145 ms` puuroutumisraja, rekisteri × timbre-referenssi, `humanize 0.35` vs. `flow`, `>14s` RoPE-häntäkohina, `CFG`), ääniprofiilien *sweet spot* -taulukko, suomen prosodia, laulun sovitustila ja ennakkotarkistus ennen renderöintiä. |
 | 15 | [Kontrapunkti ja äänenkuljetus Super Studiossa](15-kontrapunkti-ja-aanikuljetus.md) | Neljä äänenkuljetuksen liikettä (`⇄`/`→`/`↗`/`‖`), `Baroque (Strict)` vs. `Dark / Modern` -linssi, 4 elävää generaattoria (`Contrary Shadow`, `Lament Bass`, `3rd/6th Halo`, `4-3/7-6/9-8 Suspensions`), `≡ Voices` + `⇄ CP` -työnkulku ja 10 min harjoitus. |
+| 16 | [Siirtymät, saumat ja orgaaninen virtaus (irti legopalikoista)](16-siirtymat-saumat-ja-virtaus.md) | Miksi DAW-musiikki kuulostaa legopalikoilta, 6 keinoa sulattaa saumat (kohotahti & yhteinen maali, kerrosten porrastus, siltasävel/-sointu, hengitystauko, kehittely, dynamiikkakaari), `Siirtymät`-raita, harmonisesti lukittu `gestate_whoosh_v1`, *ear candy* -sääntö ja 10 min harjoitus. |
 
 Katso myös [README.md](../../README.md) (*Muusikon kenttäopas Super Studioon*) — siellä on Super Studion mallikohtaiset niksit (rekisterit, 3D-huone, syvä baritoni / basso profundo ja suomenkielinen lyriikka).
 
@@ -40,7 +41,6 @@ Kun haluat kehittää taitoja järjestelmällisesti, etene tässä järjestykses
 
 Nämä aiheet on kirjattu talteen tulevia työpajoja varten — jokainen kirjoitetaan oppaaksi vasta silloin, kun aihe nousee aidosti esiin kappaleen tekemisessä ja korvakuuntelussa:
 
-- **Siirtymät, tauot ja *ear candy*** — saumakohdat osien välillä (stop-time/hiljaisuus, käänteiset kaiut, `gestate_whoosh_v1`, dub-heitot `send.<id>`, rumpufillit, fraasihännät `←L`/`T→`) ja kerran–kahdesti tapahtuvat yksityiskohdat.
 - **Melodian kaari, fraseeraus ja rytminen komplementaarisuus** — pitkän laulavan melodian muoto (huippupiste, hengitystauot, jännitesävelet vs. sointusävelet) ja kahden melodian vuorottelu ilman tappelua.
 - **Makrodynamiikka ja etu-/takakeno (*push & pull*)** — koko kappaleen energiakaari ja kontrasti hiljaisen ja ison osan välillä, sekä millisekuntisiirrot (`micro_offset_ms`, `volume`-nuottikuoret) tunnelman muuttajina.
 - **Referenssibiisien analyyttinen käyttö (menettämättä omaa ääntä)** — pari [oppaalle 01](01-luova-autonomia-ja-oma-aani.md) ja [oppaalle 06](06-miksaus-ja-tilantuntu.md): rakenteen, bassotason, tilan ja dynamiikan vertailu omaa kompassia suojelemalla.
