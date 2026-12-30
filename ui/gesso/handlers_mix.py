@@ -316,6 +316,18 @@ class GessoMixHandlersMixin:
                 self._curve_selected_pt = 0
                 self.run_command(format_command("view.focus", str(au["curve_node_id"]), open_editor=True), ctx=ctx, toast=False)
 
+        @nb.on_click("btn_tr_auto_lfo")
+        def _on_tr_auto_lfo(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is None or not self._tr_selected_auto_id:
+                return
+            au = next((a for a in (tr.payload.get("automations") or ()) if a.get("auto_id") == self._tr_selected_auto_id), None)
+            if au and au.get("curve_node_id") and str(au["curve_node_id"]) in self.controller.graph:
+                cid = str(au["curve_node_id"])
+                self._cv_lfo_sync_cid = ""
+                self._curve_selected_pt = 0
+                self.run_command(format_command("view.focus", cid, open_editor=True), ctx=ctx, toast=False)
+
         @nb.on_click("btn_tr_copy")
         def _on_tr_copy(ctx: Any) -> None:
             self._track_copy_selected(ctx)
@@ -349,6 +361,61 @@ class GessoMixHandlersMixin:
 
         for _cpk in (*AUTOMATION_PRESETS, "flat"):
             nb.on_click(f"btn_cv_pre_{_cpk}")(_make_cv_preset(_cpk))
+
+        # --- Universal Tempo-Synced `∿ LFO` Strip Handlers (`SPEC-108` / `WRK-125`) ---
+
+        @nb.on_change("cv_lfo_shape")
+        def _on_cv_lfo_shape(ctx: Any) -> None:
+            val = str(ctx.value("cv_lfo_shape") or "pulse").strip().lower()
+            if val:
+                self._cv_lfo_shape = val
+
+        @nb.on_change("cv_lfo_rate")
+        def _on_cv_lfo_rate(ctx: Any) -> None:
+            val = str(ctx.value("cv_lfo_rate") or "1/16").strip().lower()
+            if val:
+                self._cv_lfo_rate = val
+
+        @nb.on_change("cv_lfo_env")
+        def _on_cv_lfo_env(ctx: Any) -> None:
+            val = str(ctx.value("cv_lfo_env") or "flat").strip().lower()
+            if val:
+                self._cv_lfo_env = val
+
+        @nb.on_change("cv_lfo_lo")
+        def _on_cv_lfo_lo(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._cv_lfo_lo = str(ev.get("value", "")).strip()
+
+        @nb.on_change("cv_lfo_hi")
+        def _on_cv_lfo_hi(_ctx: Any, ev: dict[str, Any]) -> None:
+            self._cv_lfo_hi = str(ev.get("value", "")).strip()
+
+        @nb.on_click("btn_cv_lfo_smooth")
+        def _on_cv_lfo_smooth(_ctx: Any) -> None:
+            cur = float(self._cv_lfo_smooth_ms)
+            self._cv_lfo_smooth_ms = 12.0 if (0.5 <= cur < 8.0) else (0.0 if cur >= 8.0 else 4.0)
+
+        @nb.on_click("btn_cv_lfo_apply")
+        def _on_cv_lfo_apply(ctx: Any) -> None:
+            focal = self._focal_node()
+            if focal is None or focal.kind != "curve" or not focal.is_editable:
+                return
+            kw_lfo: dict[str, Any] = {
+                "shape": self._cv_lfo_shape,
+                "rate": self._cv_lfo_rate,
+                "env": self._cv_lfo_env,
+                "smooth_ms": self._cv_lfo_smooth_ms,
+            }
+            try:
+                if str(self._cv_lfo_lo).strip():
+                    kw_lfo["lo"] = float(self._cv_lfo_lo)
+                if str(self._cv_lfo_hi).strip():
+                    kw_lfo["hi"] = float(self._cv_lfo_hi)
+            except ValueError:
+                ctx.toast("LFO Lo / Hi must be numbers")
+                return
+            self._curve_selected_pt = 0
+            self.run_command(format_command("curve.apply_lfo", focal.id, **kw_lfo), ctx=ctx)
 
         @nb.on_click("btn_cv_tog_interp")
         def _on_cv_tog_interp(ctx: Any) -> None:

@@ -505,11 +505,12 @@ class GessoAutomationToolsMixin:
             nb.button("btn_tr_auto_dur_inc", "+b", accent=C.from_hex(0x334155), rect=(lx + 28.0, bar_y + 3.0, 26.0, 26.0))
             lx += 60.0
 
-        # 4. Right-aligned action buttons: `[Copy] [Paste] [Dup] [⇄ Flip] [✎ Curve] [× Del]`
+        # 4. Right-aligned action buttons: `[Copy] [Paste] [Dup] [⇄ Flip] [∿ LFO] [✎ Curve] [× Del]`
         rx = max_x
         auto_btns: list[tuple[str, str, int, float]] = [
             ("btn_tr_auto_del", "× Del", 0xDC2626, 52.0),
             ("btn_tr_edit_curve", "✎ Curve", 0x7C3AED, 74.0),
+            ("btn_tr_auto_lfo", "∿ LFO", 0x06B6D4, 58.0),
             ("btn_tr_auto_flip", "⇄ Flip", 0x0284C7, 56.0),
             ("btn_tr_dup", "Dup", 0x4F46E5, 38.0),
         ]

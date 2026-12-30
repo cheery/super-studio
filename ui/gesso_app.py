@@ -279,9 +279,16 @@ class GessoStudioApp(
         self._tr_meter_change_ts: str = "3/4"
         self._tr_auto_preset: str = "fade_in"
         self._tr_shift_step: str = "4bar"
-        self._curve_rect: tuple[float, float, float, float] = (212.0, 124.0, 1020.0, 460.0)
+        self._curve_rect: tuple[float, float, float, float] = (212.0, 158.0, 1020.0, 426.0)
         self._curve_selected_pt: int | None = None
         self._curve_drag: dict[str, Any] | None = None
+        self._cv_lfo_shape: str = "pulse"
+        self._cv_lfo_rate: str = "1/16"
+        self._cv_lfo_env: str = "flat"
+        self._cv_lfo_smooth_ms: float = 4.0
+        self._cv_lfo_lo: str = "-18"
+        self._cv_lfo_hi: str = "0"
+        self._cv_lfo_sync_cid: str = ""
         self._waveform_cache: dict[str, list[float]] = {}
         self._anchor_cache_key: tuple[int, str | None, str | None, int] | None = None
         self._anchor_cache_val: tuple[str | None, bool] = (None, False)

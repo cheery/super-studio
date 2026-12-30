@@ -1110,6 +1110,156 @@ class CmdTrackMixerMixin(CmdMixerFxMixin):
             res = c.update_node(cid, {"payload": cp})
             return f"Applied `{lbl_out}` preset to {cid}", res, True, format_command("curve.apply_preset", cid, preset=pkey, dur=dur)
 
+        if v == "curve.apply_lfo":
+            from core.lfo import (
+                default_lfo_range_for_param,
+                generate_lfo_points,
+                parse_lfo_rate_beats,
+            )
+
+            if len(args) < 1:
+                raise ValueError(
+                    "Usage: curve.apply_lfo <curve_id> [shape=pulse|tri|sine|saw_up|saw_down] "
+                    "[rate=1/1..1/32] [hz=<f>] [lo=<f>] [hi=<f>] [dur=<f>] [smooth_ms=4.0] [duty=0.5] [env=flat|fade_in|fade_out|swell]"
+                )
+            cid = self._resolve_node_ref(args[0])
+            cn = g.get(cid)
+            if cn.kind != "curve":
+                raise TypeError(f"Expected `curve` node, got `{cn.kind}` ({cid})")
+            cp = cn.payload_copy()
+            cur_pts = list(cp.get("points") or [])
+            default_dur = max((float(pt.get("beat", 0.0)) for pt in cur_pts), default=4.0)
+            dur = max(0.25, float(kw["dur"])) if "dur" in kw else max(0.5, default_dur)
+            bn = g.get_tag_node("project.bpm")
+            base_bpm = clamp_bpm(float(bn.as_decimal())) if (bn is not None and bn.kind == "decimal") else 120.0
+            tp = str(cp.get("target_param") or "").strip().lower()
+            cur_unit = str(cp.get("unit") or "").strip().lower()
+            def_lo, def_hi = default_lfo_range_for_param(tp, cur_unit, base_bpm=base_bpm)
+
+            shape = str(kw.get("shape", "pulse")).strip().lower()
+            hz_val = float(kw["hz"]) if "hz" in kw and str(kw["hz"]).strip() else None
+            rate_str = str(kw.get("rate", "1/8")).strip().lower()
+            period_b = parse_lfo_rate_beats(rate=rate_str if hz_val is None else None, hz=hz_val, bpm=base_bpm)
+            lo_v = float(kw["lo"]) if "lo" in kw and str(kw["lo"]).strip() else def_lo
+            hi_v = float(kw["hi"]) if "hi" in kw and str(kw["hi"]).strip() else def_hi
+            if tp == "bpm" or (not tp and cur_unit == "bpm"):
+                lo_v, hi_v = clamp_bpm(lo_v), clamp_bpm(hi_v)
+            smooth_ms = float(kw.get("smooth_ms", "4.0"))
+            duty = float(kw.get("duty", "0.5"))
+            env = str(kw.get("env", "flat")).strip().lower()
+
+            pts = generate_lfo_points(
+                dur,
+                shape=shape,
+                period_beats=period_b,
+                low=lo_v,
+                high=hi_v,
+                duty=duty,
+                smooth_ms=smooth_ms,
+                bpm=base_bpm,
+                envelope=env,
+            )
+            cp["points"] = pts
+            res = c.update_node(cid, {"payload": cp})
+            rate_lbl = f"{hz_val:g}Hz" if hz_val is not None else rate_str
+            canon = format_command(
+                "curve.apply_lfo", cid, shape=shape,
+                rate=rate_str if hz_val is None else None,
+                hz=hz_val, lo=lo_v, hi=hi_v, dur=dur, smooth_ms=smooth_ms, duty=duty, env=env,
+            )
+            return f"Applied {shape} LFO ({rate_lbl}, {len(pts)} pts) to {cid}", res, True, canon
+
+        if v == "track.add_lfo":
+            from core.lfo import (
+                default_lfo_range_for_param,
+                generate_lfo_points,
+                parse_lfo_rate_beats,
+            )
+
+            if len(args) < 1:
+                raise ValueError(
+                    "Usage: track.add_lfo <track_id> channel=<key> param=<param> beat=<f> dur=<f> "
+                    "[shape=pulse|tri|sine|saw_up|saw_down] [rate=1/8] [hz=<f>] [lo=<f>] [hi=<f>] [smooth_ms=4.0] [duty=0.5] [env=flat] [lane=<id>] [label=<str>]"
+                )
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            channel = str(kw.get("channel", "master")).strip() or "master"
+            param = str(kw.get("param", "gain_db")).strip() or "gain_db"
+            beat = max(0.0, float(kw.get("beat", "0")))
+            dur = max(0.25, float(kw.get("dur", "4")))
+            bn = g.get_tag_node("project.bpm")
+            base_bpm = clamp_bpm(float(bn.as_decimal())) if (bn is not None and bn.kind == "decimal") else 120.0
+            def_lo, def_hi = default_lfo_range_for_param(param, "", base_bpm=base_bpm)
+
+            shape = str(kw.get("shape", "pulse")).strip().lower()
+            hz_val = float(kw["hz"]) if "hz" in kw and str(kw["hz"]).strip() else None
+            rate_str = str(kw.get("rate", "1/8")).strip().lower()
+            period_b = parse_lfo_rate_beats(rate=rate_str if hz_val is None else None, hz=hz_val, bpm=base_bpm)
+            lo_v = float(kw["lo"]) if "lo" in kw and str(kw["lo"]).strip() else def_lo
+            hi_v = float(kw["hi"]) if "hi" in kw and str(kw["hi"]).strip() else def_hi
+            if param.lower() == "bpm":
+                lo_v, hi_v = clamp_bpm(lo_v), clamp_bpm(hi_v)
+            smooth_ms = float(kw.get("smooth_ms", "4.0"))
+            duty = float(kw.get("duty", "0.5"))
+            env = str(kw.get("env", "flat")).strip().lower()
+            pts = generate_lfo_points(
+                dur,
+                shape=shape,
+                period_beats=period_b,
+                low=lo_v,
+                high=hi_v,
+                duty=duty,
+                smooth_ms=smooth_ms,
+                bpm=base_bpm,
+                envelope=env,
+            )
+            rate_lbl = f"{hz_val:g}Hz" if hz_val is not None else rate_str
+            lbl = str(kw.get("label") or f"LFO {shape} {rate_lbl} ({param})").strip()
+            body: dict[str, Any] = {
+                "track_id": tid,
+                "channel": channel,
+                "param": param,
+                "start_beat": beat,
+                "duration_beats": dur,
+                "points": pts,
+                "label": lbl,
+            }
+            if kw.get("lane"):
+                body["lane_id"] = kw["lane"]
+
+            # Atomic 1-step Undo and zero orphan curve on overlap failure
+            snap_nodes = dict(g._nodes)
+            snap_tags = dict(g._tags)
+            snap_ctr = int(g._counter)
+            undo_before = len(g._undo_stack)
+            prev_susp = bool(getattr(c, "_suspend_save", False))
+            c._suspend_save = True
+            try:
+                res = c.command_add_automation(body)
+            except Exception:
+                g._nodes = snap_nodes
+                g._tags = snap_tags
+                g._counter = snap_ctr
+                while len(g._undo_stack) > undo_before:
+                    g._undo_stack.pop()
+                c._suspend_save = prev_susp
+                raise
+            while len(g._undo_stack) > undo_before + 1:
+                g._undo_stack.pop()
+            c._suspend_save = prev_susp
+            if not c._suspend_save:
+                c._save()
+            curve_id = str((res.get("curve") or {}).get("id", ""))
+            canon = format_command(
+                "track.add_lfo", tid, channel=channel, param=param, beat=beat, dur=dur,
+                shape=shape, rate=rate_str if hz_val is None else None, hz=hz_val,
+                lo=lo_v, hi=hi_v, smooth_ms=smooth_ms, duty=duty, env=env,
+                lane=kw.get("lane"), label=lbl,
+            )
+            return f"Added {shape} LFO ({rate_lbl}) on `{channel}.{param}` @{beat:g}b ({curve_id})", res, True, canon
+
         if v == "track.render":
             if len(args) < 1:
                 raise ValueError("Usage: track.render <track_id> [mixer=<board_id>] [async=true]")

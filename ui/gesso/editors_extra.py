@@ -1354,8 +1354,86 @@ class GessoExtraEditorsMixin:
         nb.button("btn_cv_tog_interp", f"Mode: {cur_interp}", accent=C.from_hex(0x0284C7), rect=(vw - 166.0, 87.0, 84.0, 28.0))
         nb.button("btn_cv_del_pt", "× Del Pt", accent=C.from_hex(0xDC2626 if len(pts) > 1 else 0x334155), rect=(vw - 78.0, 87.0, 66.0, 28.0))
 
+        # Tempo-Synced `∿ LFO` Generator Strip (`SPEC-108` / `WRK-125`)
+        from core.lfo import LFO_RATES, default_lfo_range_for_param, lfo_rate_hz
+
+        cur_bpm = float(self._get_bpm())
+        if self._cv_lfo_sync_cid != node.id:
+            d_lo, d_hi = default_lfo_range_for_param(tp_cur, unit_cur, base_bpm=cur_bpm)
+            self._cv_lfo_lo = f"{d_lo:g}"
+            self._cv_lfo_hi = f"{d_hi:g}"
+            self._cv_lfo_sync_cid = node.id
+
+        ly = 122.0
+        sc.rounded_rect(
+            cx, ly, cw, 32.0, corner_radius=7,
+            fill=C.from_hex(0x0C1628), border_width=1.0, border_color=C.from_hex(0x164E63),
+        )
+        lx = cx + 8.0
+        sc.text(lx, ly + 9.0, "∿ LFO", font_size=10.5, bold=True, color=C.from_hex(0x22D3EE))
+        lx += 48.0
+        compact_lfo = cw < 960.0
+        sh_w = 78.0 if compact_lfo else 90.0
+        nb.dropdown(
+            "cv_lfo_shape",
+            "",
+            options=[
+                ("pulse", "Pulse"),
+                ("tri", "Tri"),
+                ("sine", "Sine"),
+                ("saw_up", "Saw ↑"),
+                ("saw_down", "Saw ↓"),
+            ],
+            value=self._cv_lfo_shape,
+            rect=(lx, ly + 3.0, sh_w, 26.0),
+        )
+        lx += sh_w + 6.0
+        rt_w = 104.0 if compact_lfo else 128.0
+        rate_opts = [
+            (rk, f"{rk} ({lfo_rate_hz(rk, cur_bpm):.1f}Hz)")
+            for rk, _pb in LFO_RATES
+        ]
+        nb.dropdown("cv_lfo_rate", "", options=rate_opts, value=self._cv_lfo_rate, rect=(lx, ly + 3.0, rt_w, 26.0))
+        lx += rt_w + 6.0
+        env_w = 78.0 if compact_lfo else 90.0
+        nb.dropdown(
+            "cv_lfo_env",
+            "",
+            options=[("flat", "Flat"), ("fade_in", "Fade In"), ("fade_out", "Fade Out"), ("swell", "Swell")],
+            value=self._cv_lfo_env,
+            rect=(lx, ly + 3.0, env_w, 26.0),
+        )
+        lx += env_w + 8.0
+        sc.text(lx, ly + 9.0, "Lo", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+        lx += 18.0
+        in_w = 46.0 if compact_lfo else 54.0
+        nb.text_input("cv_lfo_lo", "", value=self._cv_lfo_lo, placeholder="Lo", rect=(lx, ly + 3.0, in_w, 26.0))
+        lx += in_w + 8.0
+        sc.text(lx, ly + 9.0, "Hi", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+        lx += 18.0
+        nb.text_input("cv_lfo_hi", "", value=self._cv_lfo_hi, placeholder="Hi", rect=(lx, ly + 3.0, in_w, 26.0))
+        lx += in_w + 8.0
+
+        sm_ms = float(self._cv_lfo_smooth_ms)
+        sm_lbl = "Sharp 0ms" if sm_ms <= 0.1 else (f"Smooth {int(round(sm_ms))}ms" if sm_ms >= 8.0 else f"Soft {int(round(sm_ms))}ms")
+        sm_w = 78.0 if compact_lfo else 92.0
+        app_w = 88.0 if compact_lfo else 104.0
+        if lx + sm_w + app_w + 10.0 <= cx + cw:
+            nb.button(
+                "btn_cv_lfo_smooth",
+                sm_lbl,
+                accent=C.from_hex(0x0F766E if sm_ms > 0.1 else 0xB45309),
+                rect=(cx + cw - app_w - sm_w - 12.0, ly + 3.0, sm_w, 26.0),
+            )
+        nb.button(
+            "btn_cv_lfo_apply",
+            "∿ Apply LFO",
+            accent=C.from_hex(0x06B6D4),
+            rect=(cx + cw - app_w - 6.0, ly + 3.0, app_w, 26.0),
+        )
+
         # Main Breakpoint Canvas Card
-        gx, gy, gw = cx, 124.0, cw
+        gx, gy, gw = cx, 158.0, cw
         gh = max(240.0, vh - gy - 62.0)
         self._curve_rect = (gx, gy + 28.0, gw, gh - 28.0)
         sc.rounded_rect(gx, gy, gw, gh, corner_radius=8, fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x334155))
