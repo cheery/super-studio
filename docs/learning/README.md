@@ -24,6 +24,8 @@ Tänne kerätään tiiviitä, pysyviä oppaita musiikintekoon, luovaan prosessii
 | 14 | [Neuro-vokaalit (`finnish_svs`), suomen prosodia ja selkeä laulu](14-neuro-vokaalit-ja-selkea-laulu.md) | 26 kontrolloidun A/B-testin kynnysarvot (`<145 ms` puuroutumisraja, rekisteri × timbre-referenssi, `humanize 0.35` vs. `flow`, `>14s` RoPE-häntäkohina, `CFG`), ääniprofiilien *sweet spot* -taulukko, suomen prosodia, laulun sovitustila ja ennakkotarkistus ennen renderöintiä. |
 | 15 | [Kontrapunkti ja äänenkuljetus Super Studiossa](15-kontrapunkti-ja-aanikuljetus.md) | Neljä äänenkuljetuksen liikettä (`⇄`/`→`/`↗`/`‖`), `Baroque (Strict)` vs. `Dark / Modern` -linssi, 4 elävää generaattoria (`Contrary Shadow`, `Lament Bass`, `3rd/6th Halo`, `4-3/7-6/9-8 Suspensions`), `≡ Voices` + `⇄ CP` -työnkulku ja 10 min harjoitus. |
 | 16 | [Siirtymät, saumat ja orgaaninen virtaus (irti legopalikoista)](16-siirtymat-saumat-ja-virtaus.md) | Miksi DAW-musiikki kuulostaa legopalikoilta, 6 keinoa sulattaa saumat, **Etuhäntä (`◀L`) & Takahäntä (`T▶`)** vs. `Siirtymät`-raita, harmonisesti lukittu `gestate_whoosh_v1`, *ear candy* -sääntö ja 10 min harjoitus. |
+| 17 | [Loopista ja hyvästä luonnoksesta täyspitkäksi kappaleeksi](17-loopista-ja-luonnoksesta-kappaleeksi.md) | 3 yleisintä loop-lukkoa, 5 osan reseptikirja (Intro, A1 vs. kasvava A2, kontrastinen B, siirtymähengitys, introon palaava Outro), 3 oikeaa mallikaarta (*Terän haaste*, *Keväinen aamu*, *Koneiston nokturno*) + *HipHop Noir* -kaava, 6 Super Studio -työkalua ja 20 min harjoitus. |
+| 18 | [Harmoniaikkunat ja modaaliset valonpilkahdukset](18-harmoniaikkunat-ja-modaaliset-valonpilkahdukset.md) | 5 tehokkainta harmoniaikkunaa (mm. molli → `bVI`-kuutamoikkuna *Koneiston nokturnossa* & duuri → lyydinen lasi-ikkuna *Keväisessä aamussa*), 4 sisäänmenotyyliä (`Pivot`/`Parallel`/`Dom V7`/`Direct`), kultainen `V7`-paluuovi, sovitusilma, `♫ Chd → → Mod` & `♫ Chords` -raita sekä 15 min harjoitus. |
 
 Katso myös [README.md](../../README.md) (*Muusikon kenttäopas Super Studioon*) — siellä on Super Studion mallikohtaiset niksit (rekisterit, 3D-huone, syvä baritoni / basso profundo ja suomenkielinen lyriikka).
 
@@ -31,7 +33,7 @@ Katso myös [README.md](../../README.md) (*Muusikon kenttäopas Super Studioon*)
 
 Kun haluat kehittää taitoja järjestelmällisesti, etene tässä järjestyksessä (käsitelty tarkemmin [oppaassa 02](02-vanhat-projektit-ja-rakenne.md#2-elektronisen-musiikintuotannon-5-osa-aluetta)):
 
-1. **Rakenne ja sovitus** — [opas 02](02-vanhat-projektit-ja-rakenne.md) & [opas 03](03-vahentava-sovittaminen.md)
+1. **Rakenne ja sovitus** — [opas 02](02-vanhat-projektit-ja-rakenne.md), [opas 03](03-vahentava-sovittaminen.md), [opas 16](16-siirtymat-saumat-ja-virtaus.md) & [opas 17](17-loopista-ja-luonnoksesta-kappaleeksi.md)
 2. **Soundivalinta ja sound design** — [opas 04](04-soundivalinta-ja-sound-design.md)
 3. **Rytmi, groove ja basson suhde rumpuihin** — [opas 05](05-rytmi-groove-ja-basso.md) & [opas 12](12-tahtilajit-painovoima-ja-rytminen-liike.md)
 4. **Miksaus ja tilantuntu** — [opas 06](06-miksaus-ja-tilantuntu.md) *(+ perusniksit [README.md](../../README.md):ssä)*
@@ -41,8 +43,6 @@ Kun haluat kehittää taitoja järjestelmällisesti, etene tässä järjestykses
 
 Nämä aiheet on kirjattu talteen tulevia työpajoja varten — jokainen kirjoitetaan oppaaksi vasta silloin, kun aihe nousee aidosti esiin kappaleen tekemisessä ja korvakuuntelussa:
 
-- **Loopista ja hyvästä luonnoksesta täyspitkäksi kappaleeksi** — käytännön reseptikirja 8–16 tahdin idean kasvattamiseen valmiiksi elokuvalliseksi tai rakenteelliseksi biisiksi (vähentävä Intro, A1 vs. kasvava A2, kontrastinen B-osa uudella harmonialla/rekisterillä, siirtymähengitys ja introon palaava Outro — opittu mm. *Keväinen aamu*, *Terän haaste* ja *HipHop Noir* -työpajoista).
-- **Harmoniaikkunat ja modaaliset valonpilkahdukset** — miten synkkään mollibiisiin avataan 8–16 tahdin duuri-ikkuna (*Koneiston nokturno*) tai duuriin lyydinen valoikkuna (*Keväinen aamu*) pivot-soinnuilla (`♫ Chd → → Mod`), niin että ikkuna aukeaa pehmeästi ja paluu kotisävellajiin tuntuu koskettavalta.
 - **Melodian kaari, fraseeraus ja rytminen komplementaarisuus** — pitkän laulavan melodian muoto (huippupiste, hengitystauot, jännitesävelet vs. sointusävelet) ja kahden melodian vuorottelu ilman tappelua.
 - **Makrodynamiikka ja etu-/takakeno (*push & pull*)** — koko kappaleen energiakaari ja kontrasti hiljaisen ja ison osan välillä, sekä millisekuntisiirrot (`micro_offset_ms`, `volume`-nuottikuoret) tunnelman muuttajina.
 - **Referenssibiisien analyyttinen käyttö (menettämättä omaa ääntä)** — pari [oppaalle 01](01-luova-autonomia-ja-oma-aani.md) ja [oppaalle 06](06-miksaus-ja-tilantuntu.md): rakenteen, bassotason, tilan ja dynamiikan vertailu omaa kompassia suojelemalla.
