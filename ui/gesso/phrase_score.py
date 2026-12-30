@@ -384,13 +384,30 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             if (self._pr_drag is not None and self._pr_drag.get("mode") == "velocity")
             else None
         )
+        # Precompute next same-pitch start beat so minimum visual width never overlaps the following note (`BUG-134`)
+        next_same_pitch_sb: dict[int, float] = {}
+        _lane_order: dict[int, list[tuple[float, int]]] = {}
+        for _i, _nt in enumerate(notes):
+            _lane_order.setdefault(int(_nt.get("pitch", 60)), []).append((float(_nt.get("start_beat", 0.0)), _i))
+        for _lane in _lane_order.values():
+            if len(_lane) > 1:
+                _lane.sort(key=lambda x: x[0])
+                for _k in range(len(_lane) - 1):
+                    next_same_pitch_sb[_lane[_k][1]] = _lane[_k + 1][0]
+
         for idx, nt in enumerate(notes):
             pitch = int(nt.get("pitch", 60))
             row = self.pr_top_pitch - pitch
             if not (0 <= row < VISIBLE_PITCH_ROWS):
                 continue
-            nx = grid_x + (float(nt.get("start_beat", 0.0)) - self.pr_left_beat) * self.pr_px_per_beat
+            sb_n = float(nt.get("start_beat", 0.0))
+            nx = grid_x + (sb_n - self.pr_left_beat) * self.pr_px_per_beat
             nw = max(10.0, _note_dur(nt) * self.pr_px_per_beat)
+            nxt_sb = next_same_pitch_sb.get(idx)
+            if nxt_sb is not None and nxt_sb > sb_n + 1e-6:
+                max_vis_w = (nxt_sb - sb_n) * self.pr_px_per_beat - 1.5
+                if max_vis_w < nw:
+                    nw = max(3.0, max_vis_w)
             if nx + nw < grid_x or nx > px + pw:
                 continue
             ny = grid_y0 + row * row_h + 1.0

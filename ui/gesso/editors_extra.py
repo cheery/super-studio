@@ -297,7 +297,7 @@ class GessoExtraEditorsMixin:
                     ("4", "4 Voices"),
                     ("8", "8 Voices"),
                     ("12", "12 Voices"),
-                    ("auto", "Auto (8v)"),
+                    ("auto", "Auto (12v)"),
                 ]
                 if not any(k == cur_poly_val for k, _ in poly_opts):
                     poly_opts.append((cur_poly_val, f"{cur_poly_val} Voices"))
@@ -331,7 +331,7 @@ class GessoExtraEditorsMixin:
                     ("18", "18 Voices"),
                     ("24", "24 Voices"),
                     ("32", "32 Voices"),
-                    ("auto", f"Auto ({n_v * 8}v)"),
+                    ("auto", f"Auto ({n_v * 12}v)"),
                 ]
                 if not any(k == cur_poly_val for k, _ in poly_opts):
                     poly_opts.append((cur_poly_val, f"{cur_poly_val} Voices"))
@@ -346,7 +346,22 @@ class GessoExtraEditorsMixin:
                     ),
                     font_size=10.5, mono=True, color=C.from_hex(0xCBD5E1),
                 )
-                if active_cart.playing_tips:
+                # Surface hot voice-steal crackle warning if any recent non-stale take on this voice saturated (`BUG-133`)
+                max_steals = 0
+                if not active_cart.drum_map and cur_poly_val != "auto":
+                    for rn in self.controller.graph.nodes():
+                        if rn.kind == "realization" and rn.origin is not None and voice.id in (rn.origin.inputs.get("voice") or ()):
+                            if not self.controller.graph.is_stale(rn.id):
+                                st_n = int((rn.payload.get("metrics") or {}).get("voice_steals") or 0)
+                                if st_n > max_steals:
+                                    max_steals = st_n
+                if max_steals > 0:
+                    sc.text(
+                        lx + 24, ref_y + 60,
+                        self._trunc(f"! {max_steals} voice steals (may crackle!) — switch Poly -> Auto", lw - 52.0, 10.0, mono=True, bold=True),
+                        font_size=10.0, mono=True, bold=True, color=C.from_hex(0xFB923C),
+                    )
+                elif active_cart.playing_tips:
                     sc.text(lx + 24, ref_y + 60, self._trunc(f"Tip: {active_cart.playing_tips}", lw - 52.0, 10.0, mono=True), font_size=10.0, mono=True, color=C.from_hex(0xFCD34D))
                 elif active_cart.drum_map:
                     dm_str = ", ".join(f"{k}:{v}" for k, v in list(sorted(active_cart.drum_map.items()))[:6])

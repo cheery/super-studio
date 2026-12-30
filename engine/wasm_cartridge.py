@@ -972,12 +972,13 @@ def schedule_voice_bank_events(
     # Track per-voice state: key_id -> voice_idx
     n_voices = len(rows)
     held_idx: list[int | None] = [None] * n_voices
+    started_at: list[int] = [-1] * n_voices
     released_at: list[int | None] = [None] * n_voices
     changes: list[list[Any]] = []
 
     for t, is_on, note_idx, nt in raw_evs:
         if is_on == 1:
-            # Longest-released-first free voice; if all busy, steal oldest released or oldest held
+            # Longest-released-first free voice; if all busy, steal oldest-started held voice (`BUG-133`)
             pick = -1
             best_rel: int | None = None
             for i in range(n_voices):
@@ -988,8 +989,9 @@ def schedule_voice_bank_events(
                     best_rel = r
                     pick = i
             if pick < 0:
-                pick = note_idx % n_voices  # gentle round-robin voice steal if chord > bank size
+                pick = min(range(n_voices), key=lambda i: started_at[i])
             held_idx[pick] = note_idx
+            started_at[pick] = t
             released_at[pick] = None
             slots = rows[pick]
             midi_vel = max(1, min(127, int(round(float(nt.velocity) * 127.0))))
@@ -1026,8 +1028,42 @@ def schedule_voice_bank_events(
     return init_slots, changes
 
 
-MAX_POLYPHONY_POOL_INSTANCES = 8
-MAX_POLYPHONY_VOICES = 64
+MAX_POLYPHONY_POOL_INSTANCES = 12
+MAX_POLYPHONY_VOICES = 96
+
+
+def count_voice_bank_hot_retriggers(
+    cartridge: WasmCartridge,
+    slot_changes: Sequence[Sequence[Any]],
+    *,
+    ring_tail_sec: float = 0.8,
+) -> int:
+    """Count note-ons that re-trigger a voice slot still held or mid-release (`BUG-133`)."""
+    if not cartridge.polyphony_banks or not slot_changes:
+        return 0
+    rows = next(iter(cartridge.polyphony_banks.values()))
+    gate_slots = {int(r[0]): vi for vi, r in enumerate(rows) if len(r) >= 2}
+    off_slots = {int(r[1]): vi for vi, r in enumerate(rows) if len(r) >= 2}
+    tail_frames = max(1, int(round(max(0.05, float(ring_tail_sec)) * float(cartridge.sample_rate))))
+    last_on: dict[int, int] = {}
+    last_off: dict[int, int] = {}
+    hot = 0
+    for ev in slot_changes:
+        if len(ev) < 3:
+            continue
+        t = int(ev[0])
+        sl = int(ev[1])
+        val = float(ev[2])
+        if sl in gate_slots and val > 0.0:
+            vi = gate_slots[sl]
+            if vi in last_on:
+                off_t = last_off.get(vi, -1)
+                if off_t < last_on[vi] or (t - off_t) < tail_frames:
+                    hot += 1
+            last_on[vi] = t
+        elif sl in off_slots and val > 0.0:
+            last_off[off_slots[sl]] = t
+    return hot
 
 
 def normalize_polyphony_setting(raw: Any) -> str | int | None:

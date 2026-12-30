@@ -44,6 +44,7 @@ from .wasm_cartridge import (
     MAX_POLYPHONY_POOL_INSTANCES,
     WasmCartridge,
     bind_gesture_slots,
+    count_voice_bank_hot_retriggers,
     normalize_polyphony_setting,
     partition_notes_for_polyphony_pool,
     resolve_cartridge,
@@ -569,6 +570,7 @@ class WasmSynthEngine:
             else:
                 eff_polyphony = native_voices
             pool_instances_used = 1
+            hot_retriggers = 0
 
             def _soft_headroom_sum(bufs: Sequence[np.ndarray]) -> np.ndarray:
                 acc = np.zeros_like(bufs[0], dtype=np.float64)
@@ -661,6 +663,9 @@ class WasmSynthEngine:
                                 knob_curves=b_kcurves,
                                 block_frames=block_frames,
                             )
+                            hot_retriggers += count_voice_bank_hot_retriggers(
+                                cart, slot_changes, ring_tail_sec=ring_tail_sec
+                            )
                             b_wav = tmp_dir / f"render_b{job_idx}.wav"
                             b_pcm = tmp_dir / f"render_b{job_idx}.f32"
                             job_idx += 1
@@ -725,6 +730,9 @@ class WasmSynthEngine:
                             knobs=knob_overrides,
                             knob_curves=knob_block_curves or None,
                             block_frames=block_frames,
+                        )
+                        hot_retriggers += count_voice_bank_hot_retriggers(
+                            cart, slot_changes, ring_tail_sec=ring_tail_sec
                         )
                         job["init_slots"] = init_slots
                         job["slot_changes"] = slot_changes
@@ -808,6 +816,11 @@ class WasmSynthEngine:
             warnings.append(
                 f"Optional gesture channels defaulted on `{cart.id}`: {', '.join(missing_optional)}"
             )
+        if hot_retriggers > 0 and not cart.drum_map:
+            warnings.append(
+                f"Voice bank saturated on `{cart.id}` ({hot_retriggers} hot voice steals on {eff_polyphony} voices — "
+                f"may click/crackle on long-release synths; switch Poly to Auto in Voice Editor)"
+            )
 
         # Evaluate pitch/chroma fidelity against guide (skip drum kits where MIDI notes are kit pieces!)
         metrics: dict[str, Any] = {
@@ -820,6 +833,7 @@ class WasmSynthEngine:
             "polyphony_mode": cart.polyphony_mode,
             "pool_instances": int(pool_instances_used),
             "effective_polyphony": int(eff_polyphony),
+            "voice_steals": int(hot_retriggers),
             "gesture_style": gesture_style if cart.polyphony_mode == "monophonic" else "voice_bank",
             "gesture_model": gesture_model,
             "knobs": knob_overrides,

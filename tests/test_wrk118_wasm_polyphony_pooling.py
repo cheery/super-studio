@@ -197,3 +197,56 @@ def test_pos04_neg01_command_bus_and_voice_editor_ui_screenshots(tmp_path: Path)
                 ["voice_wasm_cart_sel", "btn_voice_wasm_browse", "btn_voice_wasm_rnd", "voice_wasm_poly_sel"],
             )
             Path("/tmp/wrk118_voice_poly_1024.png").write_bytes(ui_n.render_png())
+
+
+def test_bug133_stereopad_dense_cloud_crackle_eliminated_by_auto_and_warns_when_saturated() -> None:
+    """BUG-133: Dense long-release `gestate_stereopad_v1` phrase warns on voice-steal clicks at `poly=12` and renders 0-crackle at `poly=auto`."""
+    # 40 rapid overlapping notes across 2.0s (~28+ simultaneously ringing with stereopad's 0.95s release tail!)
+    scale = [45, 48, 52, 55, 57, 60, 62, 64, 67, 69, 71, 72]
+    dense_pad = [
+        {"start_beat": round(i * 0.10, 3), "dur_beats": 0.35, "pitch": scale[i % len(scale)], "velocity": 88}
+        for i in range(40)
+    ]
+
+    eng = WasmSynthEngine()
+    try:
+        req_12 = RenderRequest(
+            phrase_notes=tuple(dense_pad),
+            lyrics_text="",
+            bpm=120.0,
+            key="C major",
+            length_bars=2.0,
+            voice_name="Pad",
+            voice_role="instrument",
+            caption="",
+            model_ref="gestate_stereopad_v1",
+            seed=42,
+            sample_rate=48000,
+            params={"cartridge_id": "gestate_stereopad_v1", "polyphony": 12, "skip_eval": True},
+        )
+        res_12 = eng.render(req_12)
+        assert res_12.metrics["voice_steals"] > 0
+        assert any("Voice bank saturated" in w for w in res_12.warnings)
+
+        req_auto = RenderRequest(
+            phrase_notes=tuple(dense_pad),
+            lyrics_text="",
+            bpm=120.0,
+            key="C major",
+            length_bars=2.0,
+            voice_name="Pad",
+            voice_role="instrument",
+            caption="",
+            model_ref="gestate_stereopad_v1",
+            seed=42,
+            sample_rate=48000,
+            params={"cartridge_id": "gestate_stereopad_v1", "polyphony": "auto", "skip_eval": True},
+        )
+        res_auto = eng.render(req_auto)
+        assert res_auto.metrics["voice_steals"] == 0
+        assert not any("Voice bank saturated" in w for w in res_auto.warnings)
+        max_jmp_auto = float(np.max(np.abs(np.diff(res_auto.audio, axis=0))))
+        assert max_jmp_auto < 0.08, f"Expected click-free Auto render, got max_jmp={max_jmp_auto:.4f}"
+    finally:
+        eng.close()
+

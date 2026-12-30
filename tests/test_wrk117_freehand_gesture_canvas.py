@@ -482,3 +482,90 @@ def test_bug131_draw_prevents_same_pitch_overlapping_notes(tmp_path: Path) -> No
         _assert_no_same_pitch_overlaps(n_all)
 
 
+def test_bug132_draw_canvas_renders_all_pitches_around_c4_valid_hex(tmp_path: Path) -> None:
+    """BUG-132: Every MIDI pitch (especially D#3..D#4 around C4=60) produces valid 8-hex-digit `#RRGGBBAA` colors and renders visibly on `∿ Draw`."""
+    from ui.gesso.gesture_draw import _gd_pitch_note_rgb
+
+    for mp in range(0, 128):
+        r, g, b = _gd_pitch_note_rgb(mp)
+        assert 0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255, f"Out-of-range RGB for MIDI {mp}: {(r, g, b)}"
+
+    with GessoStudioApp(tmp_path / "proj_bug132", clean_starter=True, enable_audio=False) as studio:
+        r_p = studio.run_command('phrase.create "C4Sweep" bars=4')
+        pid = str(r_p.data["node"]["id"])
+        # Place chromatic staircase right across C3 (48) -> C4 (60) -> C5 (72) spanning B1..B4
+        for idx, mp in enumerate(range(48, 73)):
+            assert studio.run_command(f"note.add {pid} beat={idx * 0.5} dur=0.45 pitch={mp} vel=92").ok
+        assert studio.run_command(f"view.focus {pid} open_editor=true").ok
+
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            _render_widgets(studio, ui)
+            studio.notebook.handle_event({"type": "widget_event", "kind": "segmented_tabs", "id": "phrase_view_tabs", "value": "draw"})
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            # Every single color serialized in screen canvas commands must be a valid 8-hex-digit `#RRGGBBAA` (never 9-digit overflow!)
+            screen_cmds = msgs[-1]["doc"].get("screen_commands") or []
+            assert len(screen_cmds) > 20
+            bad_hex: list[str] = []
+            for cmd in screen_cmds:
+                for k in ("fill", "color", "border", "stroke"):
+                    v = cmd.get(k)
+                    if isinstance(v, str) and v.startswith("#") and len(v) not in (7, 9):
+                        bad_hex.append(f"{cmd.get('type')}.{k}={v}")
+            assert not bad_hex, f"Malformed hex colors in `∿ Draw` render: {bad_hex[:5]}"
+            Path("/tmp/bug132_draw_c4_sweep_1280.png").write_bytes(ui.render_png())
+
+
+def test_bug134_cloud_and_piano_roll_prevent_machine_gun_slivers_and_visual_overlap(tmp_path: Path) -> None:
+    """BUG-134: Dense masked `◌ Cloud` avoids same-pitch machine-gun slivers (`>= 0.22 b` same-pitch spacing, `dur >= 0.14 b`) and Piano Roll never visually overlaps adjacent same-pitch notes."""
+    pts = [StrokePoint(beat=0.5, pitch_f=69.0, t_sec=0.0), StrokePoint(beat=3.8, pitch_f=69.0, t_sec=0.6)]
+    # 3-tone triad mask `(0, 4, 9)` (A minor) with tight spread around A4 (69): previously produced 20+ tiny 0.07b slivers on A4!
+    cl = synthesize_cloud_stroke(pts, density=0.9, spread_st=3.0, snap_pcs=(0, 4, 9), seed=42)
+    assert len(cl) >= 4
+    by_p: dict[int, list[tuple[float, float]]] = {}
+    for nt in cl:
+        sb = float(Decimal(str(nt["start_beat"])))
+        dur = float(Decimal(str(nt["dur_beats"])))
+        assert dur >= 0.139, f"Tiny machine-gun sliver emitted: {nt}"
+        by_p.setdefault(int(nt["pitch"]), []).append((sb, sb + dur))
+    for p, spans in by_p.items():
+        spans.sort()
+        for i in range(len(spans) - 1):
+            assert spans[i][1] <= spans[i + 1][0] - 0.045, f"Insufficient gap on MIDI {p}: {spans[i]} vs {spans[i + 1]}"
+            assert spans[i + 1][0] - spans[i][0] >= 0.219, f"Machine-gun spacing on MIDI {p}: {spans[i]} vs {spans[i + 1]}"
+
+    # Piano Roll visual overlap check even on pre-existing tight 0.10-beat non-overlapping notes
+    with GessoStudioApp(tmp_path / "proj_bug134", clean_starter=True, enable_audio=False) as studio:
+        r_p = studio.run_command('phrase.create "TightPR" bars=2')
+        pid = str(r_p.data["node"]["id"])
+        for i in range(8):
+            assert studio.run_command(f"note.add {pid} beat={round(0.5 + i * 0.12, 3)} dur=0.09 pitch=69 vel=90").ok
+        assert studio.run_command(f"view.focus {pid} open_editor=true").ok
+        with studio.gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            # Check rendered note rounded_rects on row A4 do NOT horizontally overlap!
+            screen_cmds = msgs[-1]["doc"].get("screen_commands") or []
+            # All 8 A4 notes share the exact same `y` row inside the Piano Roll grid (`h` ~ row_h - 3)
+            by_y: dict[int, list[tuple[float, float]]] = {}
+            for c in screen_cmds:
+                if (
+                    c.get("type") == "rounded_rect"
+                    and abs(float(c.get("r", 0.0)) - 4.0) < 0.01
+                    and 8.0 <= float(c.get("h", 0.0)) <= 24.0
+                    and float(c.get("x", 0.0)) >= 200.0
+                    and float(c.get("w", 0.0)) <= 40.0
+                ):
+                    by_y.setdefault(int(round(float(c["y"]))), []).append((float(c["x"]), float(c["x"]) + float(c["w"])))
+            note_rects = max(by_y.values(), key=len, default=[])
+            note_rects.sort()
+            assert len(note_rects) == 8, f"Expected 8 Piano Roll note rects on A4 row, got {len(note_rects)}"
+            for i in range(len(note_rects) - 1):
+                assert note_rects[i][1] <= note_rects[i + 1][0] + 0.1, (
+                    f"Visual Piano Roll overlap on A4: {note_rects[i]} vs {note_rects[i + 1]}"
+                )
+
+
+
+

@@ -29,6 +29,26 @@ GD_PAD_R = 10.0
 GD_PAD_B = 18.0
 
 
+def _gd_pitch_note_rgb(midi_pitch: int) -> tuple[int, int, int]:
+    """Smooth, strictly clamped `[0..255]` RGB gradient: warm amber (C2) -> luminous teal-cyan (C4) -> violet (C6)."""
+    t = max(0.0, min(1.0, (float(midi_pitch) - 36.0) / 48.0))
+    if t <= 0.5:
+        u = t * 2.0
+        r = 245.0 * (1.0 - u) + 56.0 * u
+        g = 158.0 * (1.0 - u) + 214.0 * u
+        b = 90.0 * (1.0 - u) + 216.0 * u
+    else:
+        u = (t - 0.5) * 2.0
+        r = 56.0 * (1.0 - u) + 168.0 * u
+        g = 214.0 * (1.0 - u) + 128.0 * u
+        b = 216.0 * (1.0 - u) + 250.0 * u
+    return (
+        max(0, min(255, int(round(r)))),
+        max(0, min(255, int(round(g)))),
+        max(0, min(255, int(round(b)))),
+    )
+
+
 class GessoGestureDrawMixin:
     def _init_gesture_draw_state(self) -> None:
         self._gd_brush: str = "arc"          # "arc" | "cloud" | "ribbon" | "wave" | "erase"
@@ -488,8 +508,17 @@ class GessoGestureDrawMixin:
 
         # Render existing phrase notes as glowing organic capsules + subtle legato wisps!
         sorted_notes = sorted(notes, key=lambda nt: (float(Decimal(str(nt.get("start_beat", 0)))), int(nt.get("pitch", 60))))
+        # Track next same-pitch start beat so visual minimum capsule width never collides with next note (`BUG-134`)
+        gd_next_same_sb: dict[int, float] = {}
+        _gd_lanes: dict[int, list[tuple[float, int]]] = {}
+        for _gi, _gnt in enumerate(sorted_notes):
+            _gd_lanes.setdefault(int(_gnt.get("pitch", 60)), []).append((float(Decimal(str(_gnt.get("start_beat", 0)))), _gi))
+        for _gl in _gd_lanes.values():
+            if len(_gl) > 1:
+                for _gk in range(len(_gl) - 1):
+                    gd_next_same_sb[_gl[_gk][1]] = _gl[_gk + 1][0]
         prev_end_xy: tuple[float, float, float] | None = None
-        for nt in sorted_notes:
+        for g_idx, nt in enumerate(sorted_notes):
             sb = float(Decimal(str(nt.get("start_beat", 0))))
             dur = max(0.05, float(Decimal(str(nt.get("dur_beats", nt.get("duration_beats", 0.5))))))
             mp = int(nt.get("pitch", 60))
@@ -500,13 +529,15 @@ class GessoGestureDrawMixin:
             x1, _ = self._gd_bp_to_screen(sb + dur, float(mp))
             x0c = max(gx + 1.0, min(gx + gw - 3.0, x0))
             x1c = max(x0c + 4.0, min(gx + gw - 1.0, x1))
+            nxt_sb_g = gd_next_same_sb.get(g_idx)
+            if nxt_sb_g is not None and nxt_sb_g > sb + 1e-6:
+                nxt_x0, _ = self._gd_bp_to_screen(nxt_sb_g, float(mp))
+                if x1c > nxt_x0 - 1.5:
+                    x1c = max(x0c + 2.5, nxt_x0 - 1.5)
             rad = 3.2 + 3.6 * (vel / 127.0)
-            # Color shifts warmly from amber-rose (bass) -> teal-cyan (mid) -> luminous violet (high)
-            t_p = max(0.0, min(1.0, (mp - 36.0) / 48.0))
-            r_c = int(round(245 * (1.0 - t_p) + 167 * t_p))
-            g_c = int(round(158 * (1.0 - t_p) + 211 * (1.0 - abs(t_p - 0.5) * 1.6)))
-            b_c = int(round(90 * (1.0 - t_p) + 250 * t_p))
-            alpha_halo = int(round(28 + 42 * (vel / 127.0)))
+            # Color shifts smoothly from amber-rose (C2) -> teal-cyan (C4) -> luminous violet (C6), strictly clamped 0..255 (`BUG-132`)
+            r_c, g_c, b_c = _gd_pitch_note_rgb(mp)
+            alpha_halo = max(0, min(255, int(round(28 + 42 * (vel / 127.0)))))
             # Subtle legato connecting wisp between flowing consecutive notes
             if prev_end_xy is not None:
                 pe_x, pe_y, pe_b = prev_end_xy

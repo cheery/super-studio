@@ -298,7 +298,11 @@ class CmdVoiceScoreMixin:
             if "engine" in kw:
                 vp["engine_id"] = kw["engine"].strip()
             if "model" in kw:
-                vp["model_ref"] = kw["model"].strip()
+                new_m = kw["model"].strip()
+                if vp.get("model_ref") != new_m and str(vp.get("engine_id") or "") == "wasm_synth":
+                    dp["cartridge_id"] = new_m
+                    dp.pop("wasm_sha256", None)
+                vp["model_ref"] = new_m
             if "instrument" in kw:
                 dp["instrument"] = resolve_stem_instrument(kw["instrument"].strip())
             if "gesture_style" in kw:

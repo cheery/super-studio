@@ -224,22 +224,25 @@ def mask_pcs_at_beat(
 def dedupe_same_pitch_overlaps(
     notes: Sequence[Mapping[str, Any]],
     *,
-    min_gap: float = 0.02,
-    min_dur: float = 0.06,
+    min_gap: float = 0.05,
+    min_dur: float = 0.14,
+    min_spacing: float = 0.22,
 ) -> list[dict[str, Any]]:
-    """Eliminate same-pitch overlapping & near-simultaneous duplicate notes (`BUG-131`).
+    """Eliminate same-pitch overlapping, duplicate & machine-gun sliver notes (`BUG-131` / `BUG-134`).
 
     Preserves multi-pitch polyphony/chords 100% intact while guaranteeing that on every
     individual MIDI pitch lane:
-      1. Near-simultaneous duplicates (`start_b - start_a < min_dur`) collapse into a single note
-         keeping the stronger velocity & longer reach (zero flamming / wasted voices).
-      2. Overlapping tails (`start_a + dur_a > start_b - min_gap`) trim cleanly so the earlier
-         note releases right before the new onset (`start_a + dur_a <= start_b - min_gap`).
+      1. Same-pitch onsets arriving within `min_spacing` (`0.22` beats) collapse cleanly into a
+         single note (keeping stronger velocity & combined reach) instead of chopping into tiny
+         `0.06 b` machine-gun slivers that visually overlap in Piano Roll and waste synth voices.
+      2. Genuine later re-triggers (`sb - p_sb >= min_spacing`) that overlap an earlier tail trim
+         the earlier note cleanly with a `min_gap` (`0.05 b`) release gap (`dur >= min_dur`).
     """
     if not notes:
         return []
     gap = max(0.0, float(min_gap))
-    mdur = max(0.02, float(min_dur))
+    mdur = max(0.04, float(min_dur))
+    mstep = max(mdur + gap, float(min_spacing))
 
     by_pitch: dict[int, list[dict[str, Any]]] = {}
     for nt in notes:
@@ -259,7 +262,7 @@ def dedupe_same_pitch_overlaps(
         for nt in lane:
             sb = float(Decimal(str(nt.get("start_beat", 0))))
             dur_key = "dur_beats" if "dur_beats" in nt else ("duration_beats" if "duration_beats" in nt else "dur_beats")
-            dur = max(mdur, float(Decimal(str(nt.get(dur_key, 0.25)))))
+            dur = max(0.06, float(Decimal(str(nt.get(dur_key, 0.25)))))
             vel = int(nt.get("velocity", 84))
             if not kept:
                 kept.append(nt)
@@ -267,20 +270,27 @@ def dedupe_same_pitch_overlaps(
             prev = kept[-1]
             p_sb = float(Decimal(str(prev.get("start_beat", 0))))
             p_dkey = "dur_beats" if "dur_beats" in prev else ("duration_beats" if "duration_beats" in prev else "dur_beats")
-            p_dur = max(mdur, float(Decimal(str(prev.get(p_dkey, 0.25)))))
+            p_dur = max(0.06, float(Decimal(str(prev.get(p_dkey, 0.25)))))
             p_vel = int(prev.get("velocity", 84))
 
-            if (sb - p_sb) < mdur + gap:
-                # Near-simultaneous duplicate on same pitch: merge into single stronger/longer note!
+            if (sb - p_sb) < mstep:
+                # Too close on the same pitch: merge into single clean note instead of machine-gun slivers!
                 new_end = max(p_sb + p_dur, sb + dur)
-                prev[p_dkey] = Decimal(_fmt_dec(max(mdur, new_end - p_sb)))
+                prev[p_dkey] = Decimal(_fmt_dec(max(p_dur, new_end - p_sb)))
                 if vel > p_vel:
                     prev["velocity"] = vel
                 continue
 
             if p_sb + p_dur > sb - gap + 1e-6:
                 # Earlier note overlaps new onset on the exact same pitch: trim earlier tail cleanly!
-                trimmed = max(mdur, (sb - p_sb) - gap)
+                trimmed = (sb - p_sb) - gap
+                if trimmed < mdur:
+                    # Would chop earlier note below `min_dur` -> merge cleanly instead
+                    new_end = max(p_sb + p_dur, sb + dur)
+                    prev[p_dkey] = Decimal(_fmt_dec(max(p_dur, new_end - p_sb)))
+                    if vel > p_vel:
+                        prev["velocity"] = vel
+                    continue
                 prev[p_dkey] = Decimal(_fmt_dec(trimmed))
             kept.append(nt)
         cleaned.extend(kept)
@@ -482,6 +492,14 @@ def synthesize_cloud_stroke(
     samples = _sample_polyline_2d(pts, step_beat=max(0.08, eff_span / max(2, target_n)), step_st=1.4)
 
     notes: list[dict[str, Any]] = []
+    occupied_by_pitch: dict[int, list[tuple[float, float]]] = {}
+
+    def _pitch_is_free(cand_p: int, s_b: float, e_b: float, pad: float = 0.08) -> bool:
+        for os0, oe0 in occupied_by_pitch.get(cand_p, ()):
+            if not (e_b + pad <= os0 or s_b >= oe0 + pad):
+                return False
+        return True
+
     for _i in range(target_n):
         state, r_pos = _lcg_next(state)
         state, r_p1 = _lcg_next(state)
@@ -492,12 +510,25 @@ def synthesize_cloud_stroke(
 
         s_idx = min(len(samples) - 1, int(r_pos * len(samples)))
         base_b, base_pf, _, _ = samples[s_idx]
-        b = max(min_beat, min(max_beat - 0.08, base_b + (r_jit - 0.5) * min(0.45, max(0.22, eff_span * 0.20))))
+        b = max(min_beat, min(max_beat - 0.14, base_b + (r_jit - 0.5) * min(0.45, max(0.22, eff_span * 0.20))))
         tri = (r_p1 + r_p2) - 1.0
         pf = base_pf + tri * spr
-        pitch = snap_pitch(pf, _pcs_at(b))
-        dur_raw = 0.12 + (r_dur ** 1.6) * (1.25 - 0.55 * dens)
-        dur = max(0.08, min(max_beat - b, dur_raw))
+        pcs_b = _pcs_at(b)
+        dur_raw = 0.18 + (r_dur ** 1.6) * (1.20 - 0.50 * dens)
+        dur = max(0.14, min(max_beat - b, dur_raw))
+        # Avoid piling multiple droplets onto the exact same pitch: nudge to a nearby free allowed pitch (`BUG-134`)
+        pitch = snap_pitch(pf, pcs_b)
+        if not _pitch_is_free(pitch, b, b + dur):
+            picked_alt: int | None = None
+            for delta in (1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 7, -7):
+                cand = snap_pitch(pf + delta, pcs_b)
+                if cand != pitch and _pitch_is_free(cand, b, b + dur):
+                    picked_alt = cand
+                    break
+            if picked_alt is None:
+                continue
+            pitch = picked_alt
+        occupied_by_pitch.setdefault(pitch, []).append((b, b + dur))
         vel = max(18, min(122, int(round(vb + (r_vel - 0.5) * 44.0))))
         notes.append({
             "start_beat": Decimal(_fmt_dec(b)),
