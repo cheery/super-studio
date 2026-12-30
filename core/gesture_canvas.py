@@ -221,6 +221,74 @@ def mask_pcs_at_beat(
     return tuple(sorted(color_set))
 
 
+def dedupe_same_pitch_overlaps(
+    notes: Sequence[Mapping[str, Any]],
+    *,
+    min_gap: float = 0.02,
+    min_dur: float = 0.06,
+) -> list[dict[str, Any]]:
+    """Eliminate same-pitch overlapping & near-simultaneous duplicate notes (`BUG-131`).
+
+    Preserves multi-pitch polyphony/chords 100% intact while guaranteeing that on every
+    individual MIDI pitch lane:
+      1. Near-simultaneous duplicates (`start_b - start_a < min_dur`) collapse into a single note
+         keeping the stronger velocity & longer reach (zero flamming / wasted voices).
+      2. Overlapping tails (`start_a + dur_a > start_b - min_gap`) trim cleanly so the earlier
+         note releases right before the new onset (`start_a + dur_a <= start_b - min_gap`).
+    """
+    if not notes:
+        return []
+    gap = max(0.0, float(min_gap))
+    mdur = max(0.02, float(min_dur))
+
+    by_pitch: dict[int, list[dict[str, Any]]] = {}
+    for nt in notes:
+        d = dict(nt)
+        p = int(d.get("pitch", 60))
+        by_pitch.setdefault(p, []).append(d)
+
+    cleaned: list[dict[str, Any]] = []
+    for _p, lane in by_pitch.items():
+        lane.sort(
+            key=lambda n: (
+                float(Decimal(str(n.get("start_beat", 0)))),
+                -int(n.get("velocity", 84)),
+            )
+        )
+        kept: list[dict[str, Any]] = []
+        for nt in lane:
+            sb = float(Decimal(str(nt.get("start_beat", 0))))
+            dur_key = "dur_beats" if "dur_beats" in nt else ("duration_beats" if "duration_beats" in nt else "dur_beats")
+            dur = max(mdur, float(Decimal(str(nt.get(dur_key, 0.25)))))
+            vel = int(nt.get("velocity", 84))
+            if not kept:
+                kept.append(nt)
+                continue
+            prev = kept[-1]
+            p_sb = float(Decimal(str(prev.get("start_beat", 0))))
+            p_dkey = "dur_beats" if "dur_beats" in prev else ("duration_beats" if "duration_beats" in prev else "dur_beats")
+            p_dur = max(mdur, float(Decimal(str(prev.get(p_dkey, 0.25)))))
+            p_vel = int(prev.get("velocity", 84))
+
+            if (sb - p_sb) < mdur + gap:
+                # Near-simultaneous duplicate on same pitch: merge into single stronger/longer note!
+                new_end = max(p_sb + p_dur, sb + dur)
+                prev[p_dkey] = Decimal(_fmt_dec(max(mdur, new_end - p_sb)))
+                if vel > p_vel:
+                    prev["velocity"] = vel
+                continue
+
+            if p_sb + p_dur > sb - gap + 1e-6:
+                # Earlier note overlaps new onset on the exact same pitch: trim earlier tail cleanly!
+                trimmed = max(mdur, (sb - p_sb) - gap)
+                prev[p_dkey] = Decimal(_fmt_dec(trimmed))
+            kept.append(nt)
+        cleaned.extend(kept)
+
+    cleaned.sort(key=lambda n: (float(Decimal(str(n.get("start_beat", 0)))), int(n.get("pitch", 60))))
+    return cleaned
+
+
 def _sample_polyline_2d(
     points: Sequence[StrokePoint],
     *,
@@ -376,8 +444,7 @@ def synthesize_arc_stroke(
     if not is_steep_or_reverse and end_b <= cur_sb + 0.05:
         end_b = min(max_beat, cur_sb + max(0.18, step_b * 1.4))
     _flush(end_b, end_t)
-    raw_notes.sort(key=lambda n: (float(n["start_beat"]), int(n["pitch"])))
-    return raw_notes
+    return dedupe_same_pitch_overlaps(raw_notes)
 
 
 def synthesize_cloud_stroke(
@@ -439,8 +506,7 @@ def synthesize_cloud_stroke(
             "velocity": vel,
         })
 
-    notes.sort(key=lambda n: (float(n["start_beat"]), int(n["pitch"])))
-    return notes
+    return dedupe_same_pitch_overlaps(notes)
 
 
 def synthesize_ribbon_stroke(
@@ -509,7 +575,7 @@ def synthesize_ribbon_stroke(
     for b_s, pf_s, _ in samples_r[1:]:
         cur_pcs = tuple(sorted(_pcs_at(b_s) or ())) if snap_pcs_fn is not None else None
         chord_changed = (snap_pcs_fn is not None and cur_pcs != seg_pcs0 and (b_s - seg_b0) >= 0.45)
-        pitch_drifted = (abs(pf_s - seg_pf0) >= 3.5 and (b_s - seg_b0) >= 0.65 and (b1 - b_s) >= 0.75)
+        pitch_drifted = (abs(pf_s - seg_pf0) >= 3.5 and (b_s - seg_b0) >= 0.85 and (b1 - b_s) >= 0.85)
         if chord_changed or pitch_drifted:
             seg_end = min(max_beat, b_s + (0.0 if chord_changed else 0.35))
             segments.append((seg_b0, max(seg_b0 + 0.25, seg_end), seg_pf0))
@@ -537,8 +603,7 @@ def synthesize_ribbon_stroke(
                 "pitch": int(p),
                 "velocity": v,
             })
-    notes.sort(key=lambda n: (float(n["start_beat"]), int(n["pitch"])))
-    return notes
+    return dedupe_same_pitch_overlaps(notes)
 
 
 def simplify_wave_stroke(

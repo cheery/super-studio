@@ -765,6 +765,8 @@ class GessoPointerHandlersMixin:
                 elif self.show_song_info:
                     self._flush_song_info_drafts(ctx=ctx, toast=False)
                     self.show_song_info = False
+                elif self.show_song_form:
+                    self.show_song_form = False
                 elif self.show_help:
                     self.show_help = False
                 elif self.show_transcript:
@@ -788,6 +790,7 @@ class GessoPointerHandlersMixin:
                     or self.show_midi_modal
                     or self.show_mic_modal
                     or self.show_song_info
+                    or self.show_song_form
                     or self.show_help
                 ):
                     self.run_command("view.zen toggle", ctx=ctx, toast=False)
@@ -978,6 +981,7 @@ class GessoPointerHandlersMixin:
                     or self.show_midi_modal
                     or self.show_mic_modal
                     or self.show_song_info
+                    or self.show_song_form
                     or self.show_help
                     or self.show_cartridge_browser
                 ):

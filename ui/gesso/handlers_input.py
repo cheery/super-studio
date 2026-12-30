@@ -40,6 +40,9 @@ class GessoInputHandlersMixin(GessoPointerHandlersMixin):
                 self._flush_song_info_drafts(ctx=ctx, toast=False)
                 self.show_song_info = False
                 return
+            if rid == "song_form_backdrop":
+                self.show_song_form = False
+                return
             if rid == "projects_backdrop":
                 self.show_projects_modal = False
                 return

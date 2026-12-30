@@ -37,6 +37,7 @@ from .gesso import (
     GessoProjectsModalMixin,
     GessoSamplerEditorMixin,
     GessoScoreRollMixin,
+    GessoSongFormMixin,
     GessoTakeEditorMixin,
     GessoTrackComposeMixin,
     GessoTrackMixerMixin,
@@ -62,6 +63,7 @@ class GessoStudioApp(
     GessoZenTransportMixin,
     GessoExtraEditorsMixin,
     GessoTrackMixerMixin,
+    GessoSongFormMixin,
     GessoTrackComposeMixin,
     GessoPhraseScoreMixin,
     GessoGestureDrawMixin,
@@ -181,6 +183,7 @@ class GessoStudioApp(
         self._init_score_roll_state()
         self._init_track_compose_state()
         self._init_gesture_draw_state()
+        self._init_song_form_state()
         self.show_compose: bool = False
         self.show_voice_designer: bool = False
         self._vd_mode: str = "synth"

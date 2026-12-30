@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-131: `∿ Draw` Canvas Produces Same-Pitch Overlapping & Double-Stacked Notes Within Dense Strokes and Across Overdrawn Strokes
+- **Status:** fixed (2026-12-30)
+- **Symptom:** Painting `◌ Cloud`, looping/steep `~ Arc`, multi-segment `≡ Ribbon`, or drawing a second stroke across existing notes in `∿ Draw` created overlapping and near-simultaneous duplicate notes on the same MIDI pitch (causing audio flamming, polyphony waste, and messy Piano Roll overlap).
+- **Root cause:** `core/gesture_canvas.py` (`synthesize_arc_stroke`, `synthesize_cloud_stroke`, `synthesize_ribbon_stroke`) emitted per-sample/per-droplet notes without checking for same-pitch collisions, and `ui/cmd/variations.py::phrase.gesture_draw` blindly concatenated `existing_notes + added`. Added pure-stdlib `dedupe_same_pitch_overlaps()` in `core/gesture_canvas.py` (collapsing near-simultaneous same-pitch duplicates into the stronger/longer note and trimming earlier same-pitch tails cleanly by `min_gap=0.02` before new onsets while preserving multi-pitch polyphony/chords 100% intact) and wired it into all 3 brush synthesizers and `phrase.gesture_draw`.
+- **Verification:** Added `test_bug131_draw_prevents_same_pitch_overlapping_notes` in `tests/test_wrk117_freehand_gesture_canvas.py` covering dense tight-spread `Cloud` and multi-stroke `Ribbon + Cloud + Arc` overdraw (`6 passed`) and verified `tools/gate.py` `7/7 PASS` + `--self-test`.
+
 ### BUG-130: `∿ Draw` Canvas Drops Vertical / Steep Bottom-to-Top Strokes Because Stroke Samplers Measure Horizontal Beat Span Only
 - **Status:** fixed (2026-12-30)
 - **Symptom:** Drawing a steep or vertical line from bottom to top on the `∿ Draw` canvas collapsed the stroke into 1 single note at the bottom (pure vertical `beat_span < 0.06`), left huge 15–22 semitone un-drawn gaps on steep diagonals, scrambled/averaged vertical wobble strokes, and emitted only 3 sparse dots on vertical `◌ Cloud` sweeps.

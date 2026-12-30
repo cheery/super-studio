@@ -1144,10 +1144,23 @@ class GessoAutomationToolsMixin:
         sc.text(bx + 4.0, view_top + 3.0, lbl, font_size=8.5, mono=True, bold=True, color=C.from_hex(0xFFFBEB))
 
     def _render_track_header_tools(self, nb: Any, C: Any, mx_ctrl: float, ty: float) -> None:
-        """Render Track header `+ Phrase` (new phrase at cursor/lane) + `✂ Cut` tool toggle (`BUG-085`)."""
-        nb.button("btn_tr_new_phrase_at_cur", "+ Phrase", accent=C.from_hex(0x059669), rect=(mx_ctrl - 204.0, ty + 3.0, 74.0, 22.0))
+        """Render Track header `⊞ Form`, `+ Phrase` (at cursor/lane) + `✂ Cut` tool toggle (`BUG-085` / `WRK-120`)."""
+        compact_hdr = (mx_ctrl - float(getattr(self, "_tr_rect", (0.0, 0.0, 1000.0, 400.0))[0])) < 380.0
+        cut_w = 34.0 if compact_hdr else 54.0
+        phr_w = 64.0 if compact_hdr else 74.0
+        frm_w = 56.0 if compact_hdr else 66.0
+        cut_x = mx_ctrl - 72.0 - cut_w
+        phr_x = cut_x - 4.0 - phr_w
+        frm_x = phr_x - 4.0 - frm_w
+        nb.button(
+            "btn_tr_song_form",
+            "⊞ Form",
+            accent=C.from_hex(0x0284C7 if getattr(self, "show_song_form", False) else 0x4F46E5),
+            rect=(frm_x, ty + 3.0, frm_w, 22.0),
+        )
+        nb.button("btn_tr_new_phrase_at_cur", "+ Phr" if compact_hdr else "+ Phrase", accent=C.from_hex(0x059669), rect=(phr_x, ty + 3.0, phr_w, 22.0))
         cut_on = bool(getattr(self, "_tr_cut_mode", False))
-        nb.button("btn_tr_cut_mode", "✂ Cut" if cut_on else "✂", accent=C.from_hex(0xD97706 if cut_on else 0x334155), rect=(mx_ctrl - 126.0, ty + 3.0, 54.0, 22.0))
+        nb.button("btn_tr_cut_mode", "✂ Cut" if (cut_on and not compact_hdr) else "✂", accent=C.from_hex(0xD97706 if cut_on else 0x334155), rect=(cut_x, ty + 3.0, cut_w, 22.0))
 
     def _render_track_meter_widget(self, nb: Any, base_ts: str, meter_opts: list[tuple[str, str]], rect: tuple[float, float, float, float]) -> None:
         """Render Track meter dropdown with `Custom…` inline text input fallback for arbitrary `<num>/<den>`."""

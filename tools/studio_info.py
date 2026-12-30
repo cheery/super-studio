@@ -95,6 +95,11 @@ def format_project_report(project_dir: Path, *, track_id: str | None = None) -> 
             f"\nActive Track: {tr.id} ({tr.name}) | {tr.payload.get('length_bars')} bars ({ts}) | "
             f"{len(tr.payload.get('clips') or ())} clips | {len(tr.payload.get('automations') or ())} automations"
         )
+        from core.song_forms import analyze_track_form
+        f_rep = analyze_track_form(g, tr)
+        lines.append(f"  Form: {f_rep.summary} | density={list(f_rep.density_arc)}")
+        if f_rep.familiarity == "familiar":
+            lines.append(f"  Tip:  {f_rep.nudge}")
         for au in tr.payload.get("automations") or ():
             cid = str(au.get("curve_node_id") or "")
             pts = g.get(cid).payload.get("points") if cid in g else ()

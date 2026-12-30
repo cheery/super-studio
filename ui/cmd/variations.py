@@ -1551,6 +1551,7 @@ class CmdVariationsMixin:
                 VALID_GESTURE_BRUSHES,
                 VALID_RIBBON_HARMONIES,
                 VALID_SNAP_MODES,
+                dedupe_same_pitch_overlaps,
                 erase_notes_by_stroke,
                 mask_pcs_at_beat,
                 parse_stroke_points,
@@ -1717,8 +1718,7 @@ class CmdVariationsMixin:
                     False,
                     format_command("phrase.gesture_draw", pid, brush=brush, pts=kw["pts"]),
                 )
-            merged_notes = existing_notes + added
-            merged_notes.sort(key=lambda nt: (float(Decimal(str(nt.get("start_beat", 0)))), int(nt.get("pitch", 60))))
+            merged_notes = dedupe_same_pitch_overlaps(existing_notes + added)
             p["notes"] = merged_notes
             res = c.update_node(pid, {"payload": p})
             canon = format_command(

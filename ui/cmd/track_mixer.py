@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 
 from core.arrange import shift_track_payload_beats
+from core.song_forms import analyze_track_form, build_form_markers
 from core.tempo_map import MAX_TEMPO_BPM, MIN_TEMPO_BPM, clamp_bpm
 from core.track_harmony import is_chord_lane, reorder_track_lanes_preserving_chords
 from .shared import *  # noqa: F401,F403
@@ -1162,6 +1163,56 @@ class CmdTrackMixerMixin(CmdMixerFxMixin):
                 True,
                 format_command("track.insert_bars", tid, delta_b, at_bar=at_bar),
             )
+
+        if v == "track.apply_form":
+            if len(args) < 2:
+                raise ValueError("Usage: track.apply_form <track_id> <form_id|random> [scale=short|medium|epic] [replace=true|false] [seed=1]")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            if not tr.is_editable:
+                raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
+            form_id = str(args[1]).strip().lower()
+            scale = str(kw.get("scale") or "medium").strip().lower()
+            replace_m = str(kw.get("replace", "true")).strip().lower() not in ("false", "0", "no", "off")
+            seed_i = int(kw.get("seed", "1"))
+            tp = tr.payload_copy()
+            base_ts = str(tp.get("time_sig") or "4/4")
+            bp, new_markers, total_bars = build_form_markers(
+                form_id, scale=scale, time_sig=base_ts, start_bar=1, seed=seed_i
+            )
+            if replace_m:
+                tp["markers"] = new_markers
+            else:
+                existing_m = list(tp.get("markers") or ())
+                existing_beats = {float(Decimal(str(m.get("beat", "0")))) for m in existing_m}
+                for nm in new_markers:
+                    if float(Decimal(str(nm["beat"]))) not in existing_beats:
+                        existing_m.append(nm)
+                existing_m.sort(key=lambda m: float(Decimal(str(m.get("beat", "0")))))
+                tp["markers"] = existing_m
+            cur_bars = max(1, int(round(float(Decimal(str(tp.get("length_bars", "8")))))))
+            if total_bars > cur_bars:
+                tp["length_bars"] = total_bars
+            res = c.update_node(tid, {"payload": tp})
+            canon = format_command("track.apply_form", tid, bp.id, scale=scale, replace=str(replace_m).lower())
+            return (
+                f"⊞ Applied form `{bp.name}` ({bp.formula}, {len(new_markers)} markers, {total_bars}b)",
+                {**res, "form_id": bp.id, "form_name": bp.name, "markers_added": len(new_markers), "total_bars": total_bars},
+                True,
+                canon,
+            )
+
+        if v == "track.analyze_form":
+            if len(args) < 1:
+                raise ValueError("Usage: track.analyze_form <track_id>")
+            tid = self._resolve_node_ref(args[0])
+            tr = g.get(tid)
+            if tr.kind != "track":
+                raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
+            rep = analyze_track_form(g, tr)
+            return rep.summary, rep.to_dict(), False, format_command("track.analyze_form", tid)
 
         if v == "track.set_bars":
             if len(args) < 2:

@@ -444,3 +444,41 @@ def test_bug130_vertical_and_steep_bottom_to_top_strokes() -> None:
     assert len({int(n["pitch"]) for n in rb_v}) >= 3
     assert min(int(n["pitch"]) for n in rb_v) <= 42 and max(int(n["pitch"]) for n in rb_v) >= 78
 
+
+def test_bug131_draw_prevents_same_pitch_overlapping_notes(tmp_path: Path) -> None:
+    """BUG-131: `∿ Draw` never produces same-pitch overlapping or duplicate notes within a stroke or across overdrawn strokes, while preserving chords."""
+    def _assert_no_same_pitch_overlaps(notes: list[dict[str, Any]]) -> None:
+        by_p: dict[int, list[tuple[float, float]]] = {}
+        for nt in notes:
+            sb = float(Decimal(str(nt["start_beat"])))
+            dur = float(Decimal(str(nt.get("dur_beats", nt.get("duration_beats", 0.25)))))
+            by_p.setdefault(int(nt["pitch"]), []).append((sb, sb + dur))
+        for p, spans in by_p.items():
+            spans.sort()
+            for i in range(len(spans) - 1):
+                assert spans[i][1] <= spans[i + 1][0] + 1e-4, f"Same-pitch overlap on MIDI {p}: {spans[i]} vs {spans[i + 1]}"
+
+    # 1. Dense cloud in tight spread (high collision rate) has zero same-pitch overlaps!
+    pts_c = [StrokePoint(beat=0.2, pitch_f=60.0, t_sec=0.0), StrokePoint(beat=8.0, pitch_f=62.0, t_sec=0.8)]
+    cl = synthesize_cloud_stroke(pts_c, density=0.9, spread_st=2.0, snap_pcs=(0, 4, 7), seed=7)
+    assert len(cl) >= 6
+    _assert_no_same_pitch_overlaps(cl)
+
+    # 2. Multi-stroke overdrawing via CommandBus cleanly trims/dedupes same-pitch overlaps while keeping polyphonic chords!
+    with GessoStudioApp(tmp_path / "proj_bug131", clean_starter=True, enable_audio=False) as studio:
+        r_p = studio.run_command('phrase.create "NoOverlap" bars=4')
+        pid = str(r_p.data["node"]["id"])
+        # Stroke 1: Ribbon triad (3 distinct pitches sounding simultaneously -> polyphony preserved!)
+        assert studio.run_command(f"phrase.gesture_draw {pid} brush=ribbon harmony=triad pts=0.5:60:0,6.0:60:0.5").ok
+        n1 = studio.controller.graph.get(pid).payload["notes"]
+        assert len({int(n["pitch"]) for n in n1}) >= 3
+        _assert_no_same_pitch_overlaps(n1)
+
+        # Stroke 2: Paint exact same pitch region again with Cloud + Arc -> still zero same-pitch overlaps!
+        assert studio.run_command(f"phrase.gesture_draw {pid} brush=cloud spread=2 density=0.8 seed=3 pts=0.5:60:0,6.0:60:0.5").ok
+        assert studio.run_command(f"phrase.gesture_draw {pid} brush=arc density=0.7 pts=1.0:60:0,4.0:64:0.3,2.0:60:0.6").ok
+        n_all = studio.controller.graph.get(pid).payload["notes"]
+        assert len(n_all) >= 5
+        _assert_no_same_pitch_overlaps(n_all)
+
+

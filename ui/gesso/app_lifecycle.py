@@ -651,6 +651,8 @@ class GessoAppLifecycleMixin:
             self._render_mic_modal(ctx, vw, vh)
         elif self.show_song_info:
             self._render_song_info_modal(ctx, vw, vh)
+        elif self.show_song_form:
+            self._render_song_form_modal(ctx, vw, vh)
         elif self.show_help:
             self._render_help_card(ctx, vw, vh)
         elif self.show_cp_modal:
