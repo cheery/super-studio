@@ -522,7 +522,7 @@ class GessoMixHandlersMixin:
                     ctx.toast("Type any meter (e.g. 11/8, 13/8, 17/16) + Enter")
                 return
             can_meter = p is not None and (
-                p.is_editable or (p.is_derived and getattr(p.origin, "command", "") in ("phrase.chords", "phrase.arrange"))
+                p.is_editable or (p.is_derived and getattr(p.origin, "command", "") in ("phrase.chords", "phrase.arrange", "phrase.euclidean"))
             )
             if can_meter and ts and ts != self._phrase_time_sig(p):
                 self.run_command(format_command("phrase.set_meter", p.id, ts), ctx=ctx)
@@ -536,7 +536,7 @@ class GessoMixHandlersMixin:
             self._pr_meter_custom_mode = False
             p = self._active_phrase()
             can_meter = p is not None and (
-                p.is_editable or (p.is_derived and getattr(p.origin, "command", "") in ("phrase.chords", "phrase.arrange"))
+                p.is_editable or (p.is_derived and getattr(p.origin, "command", "") in ("phrase.chords", "phrase.arrange", "phrase.euclidean"))
             )
             if can_meter and val:
                 self.run_command(format_command("phrase.set_meter", p.id, val), ctx=ctx)

@@ -282,6 +282,78 @@ def test_wrk112_pos02_direct_dag_euclid_editor_steppers_presets_thaw_and_neg_gua
             wmap_en = _render_widgets(studio, ui_en)
             _assert_no_widget_overlap(
                 wmap_en,
-                ["lab_euc_step", "lab_euc_bars", "lab_euc_pitch", "btn_lab_euc_hear", "btn_lab_euc_update"],
+                ["lab_euc_step", "lab_euc_bars", "lab_euc_pitch", "lab_euc_meter", "btn_lab_euc_hear", "btn_lab_euc_update"],
             )
             Path("/tmp/wrk112_direct_euclid_1024.png").write_bytes(ui_en.render_png())
+
+
+def test_bug139_euclidean_rhythm_honors_custom_and_inherited_time_sig(tmp_path: Path) -> None:
+    """BUG-139: Euclidean rhythms honor custom `time_sig` (3/4, 6/8, 5/4, 7/8), `phrase.set_meter`, Track meter inheritance, and zero 4/4 drift."""
+    from core.procedural import generate_euclidean_phrase
+
+    # 1. Pure-core `generate_euclidean_phrase` honors time_sig and omits `"time_sig"` on 4/4 (zero hash drift)
+    pl_44 = generate_euclidean_phrase(5, 8, step_beats=0.5, bars=2)
+    assert "time_sig" not in pl_44
+    assert max(float(n["start_beat"]) + float(n["dur_beats"]) for n in pl_44["notes"]) <= 8.0 + 1e-6
+
+    pl_34 = generate_euclidean_phrase(3, 6, step_beats=0.5, bars=2, time_sig="3/4")
+    assert pl_34["time_sig"] == "3/4"
+    starts_34 = [float(n["start_beat"]) for n in pl_34["notes"]]
+    assert starts_34 == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]  # exact 2 bars * 3 beats = 6.0b!
+
+    pl_54 = generate_euclidean_phrase(5, 10, step_beats=0.5, bars=2, time_sig="5/4")
+    assert pl_54["time_sig"] == "5/4"
+    assert len(pl_54["notes"]) == 10
+    assert max(float(n["start_beat"]) for n in pl_54["notes"]) == 9.0  # 2 bars * 5 beats = 10.0b!
+
+    pl_78 = generate_euclidean_phrase(4, 7, step_beats=0.5, bars=2, time_sig="7/8")
+    assert pl_78["time_sig"] == "7/8"
+    assert len(pl_78["notes"]) == 8
+    assert max(float(n["start_beat"]) + float(n["dur_beats"]) for n in pl_78["notes"]) <= 7.0 + 1e-6
+
+    # 2. CommandBus + Direct DAG UI + `phrase.set_meter` + 1-step Undo + Track meter inheritance
+    with GessoStudioApp(tmp_path / "proj_bug139", enable_audio=False) as studio:
+        gesso = studio.gesso
+        g = studio.controller.graph
+        # Set Track to 3/4 so `◎ Rhy` inherits `3/4` automatically
+        assert studio.run_command("track.set_meter track_song 3/4").ok
+        assert studio.run_command("phrase.euclidean 3 6 rot=0 step=0.5 bars=2 pitch=60 time_sig=3/4").ok
+        euc_node = next(n for n in g.nodes(kind="phrase") if n.is_derived and n.origin.command == "phrase.euclidean")
+        assert euc_node.payload.get("time_sig") == "3/4"
+        assert [float(n["start_beat"]) for n in euc_node.payload["notes"]] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+
+        # `phrase.set_meter` works live on derived `phrase.euclidean` (with 1-step Undo!)
+        r_m = studio.run_command(f"phrase.set_meter {euc_node.id} 5/4")
+        assert r_m.ok, r_m.error
+        euc_54 = g.get(euc_node.id)
+        assert euc_54.payload.get("time_sig") == "5/4"
+        assert max(float(n["start_beat"]) for n in euc_54.payload["notes"]) == 9.5 or max(float(n["start_beat"]) for n in euc_54.payload["notes"]) >= 8.5
+        assert studio.run_command("history.undo").ok
+        assert g.get(euc_node.id).payload.get("time_sig") == "3/4"
+
+        # Headless UI check: Direct DAG `◎ Rhy` (`lab_euc_meter` + `phrase_meter_sel`) & `ƒ Lab` sidebar
+        assert studio.run_command(f"view.focus {euc_node.id} open_editor=true").ok
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            wmap = _render_widgets(studio, ui)
+            _assert_no_widget_overlap(
+                wmap,
+                ["lab_euc_step", "lab_euc_bars", "lab_euc_pitch", "lab_euc_meter", "btn_lab_euc_hear", "btn_lab_euc_update"],
+            )
+            Path("/tmp/bug139_euclid_direct_1280.png").write_bytes(ui.render_png())
+
+            # Switch via `lab_euc_meter` dropdown to 6/8 live!
+            studio.notebook.handle_event({"type": "widget_event", "id": "lab_euc_meter", "kind": "dropdown", "value": "6/8"})
+            assert g.get(euc_node.id).payload.get("time_sig") == "6/8"
+
+            # Switch via top-bar `phrase_meter_sel` dropdown to 7/8 live!
+            studio.notebook.handle_event({"type": "widget_event", "id": "phrase_meter_sel", "kind": "dropdown", "value": "7/8"})
+            assert g.get(euc_node.id).payload.get("time_sig") == "7/8"
+
+            # Compact `ƒ Lab` -> `◎ Euc` sidebar inherits `3/4` from Track cleanly with zero overlap!
+            studio._lab_euc_meter = "auto"
+            assert studio.run_command("view.lab").ok
+            studio._lab_right_tab = "euclid"
+            wmap_lab = _render_widgets(studio, ui)
+            assert "lab_euc_meter" in wmap_lab and "lab_euc_pitch" in wmap_lab
+            _assert_no_widget_overlap(wmap_lab, ["lab_euc_pitch", "lab_euc_meter"])
+            Path("/tmp/bug139_euclid_lab_1280.png").write_bytes(ui.render_png())

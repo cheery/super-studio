@@ -809,8 +809,17 @@ class GessoEditorHandlersMixin:
             except ValueError:
                 self.status_message = "k, n, rot must be integers"
                 return
+            ts_euc = self._harmony_inherited_time_sig()
             res = self.run_command(
-                format_command("phrase.euclidean", k_val, n_val, rot=rot_val, step=step_val, bars=1),
+                format_command(
+                    "phrase.euclidean",
+                    k_val,
+                    n_val,
+                    rot=rot_val,
+                    step=step_val,
+                    bars=1,
+                    time_sig=ts_euc if ts_euc != "4/4" else None,
+                ),
                 ctx=ctx,
             )
             if res.ok:

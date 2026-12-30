@@ -360,6 +360,7 @@ class GessoStudioApp(
         self._lab_euc_step: str = "0.5"
         self._lab_euc_bars: str = "2"
         self._lab_euc_pitch: str = "60"
+        self._lab_euc_meter: str = "auto"
         self._lab_board_out: MotifBoardRenderResult | None = None
         self._lab_drag: dict[str, Any] | None = None
         self._lab_vscroll_drag: bool = False

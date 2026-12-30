@@ -8,6 +8,7 @@ from core.counterpoint import (
     VALID_CP_STYLES,
     generate_counterpoint_phrase,
 )
+from core.kinds import canonical_time_sig
 from core.phrase_split import split_phrase_payload
 from core.step_seq import transpose_lane_lengths
 from core.voice_separation import (
@@ -306,6 +307,7 @@ class RunnerProceduralMixin:
         accent_every: int = 4,
         swing: float = 0.0,
         gate: float = 0.8,
+        time_sig: str = "4/4",
         name: str = "",
         label: str = "",
     ) -> Node:
@@ -331,6 +333,7 @@ class RunnerProceduralMixin:
             rot_val = int(rotation)
             rot_node = graph.create_node("decimal", {"value": Decimal(rot_val), "unit": "rot"}, name=f"Euclid rot={rot_val}", label=f"Euclid rot={rot_val}")
 
+        ts_clean = canonical_time_sig(time_sig or "4/4")
         payload = generate_euclidean_phrase(
             k_val,
             n_val,
@@ -343,9 +346,10 @@ class RunnerProceduralMixin:
             accent_every=int(accent_every),
             swing=float(swing),
             gate=float(gate),
+            time_sig=ts_clean,
             name=name,
         )
-        params = {
+        params: dict[str, Any] = {
             "step_beats": float(step_beats),
             "bars": float(bars),
             "pitch": int(pitch),
@@ -355,6 +359,8 @@ class RunnerProceduralMixin:
             "swing": float(swing),
             "gate": float(gate),
         }
+        if ts_clean != "4/4":
+            params["time_sig"] = ts_clean
         disp = name or payload["name"]
         return graph.derive(
             "phrase.euclidean",
@@ -1144,6 +1150,7 @@ class RunnerProceduralMixin:
                 accent_every=int(params.get("accent_every", 4)),
                 swing=float(params.get("swing", 0.0)),
                 gate=float(params.get("gate", 0.8)),
+                time_sig=str(params.get("time_sig") or "4/4"),
                 name=custom_name,
             )
         elif command == "phrase.arpeggiate":

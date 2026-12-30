@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from core import bjorklund_pattern
+from core.kinds import canonical_time_sig
 from core.procedural import generate_euclidean_phrase
 from .shared import *  # noqa: F401,F403
 
@@ -42,6 +43,16 @@ class GessoEuclidEditorMixin:
             return phr
         return None
 
+    def _euclid_active_time_sig(self) -> str:
+        """Resolve active meter for Euclidean rhythm creation/editing (`BUG-139`)."""
+        raw = str(getattr(self, "_lab_euc_meter", "auto") or "auto").strip()
+        if raw and raw.lower() != "auto":
+            return canonical_time_sig(raw)
+        dn = self._euclid_direct_node()
+        if dn is not None:
+            return canonical_time_sig(str(dn.payload.get("time_sig") or dn.origin.params.get("time_sig") or "4/4"))
+        return self._harmony_inherited_time_sig()
+
     def _sync_euclid_state_from_node(self, src: Node) -> None:
         """Populate `_lab_euc_*` state directly from any live `phrase.euclidean` node."""
         if not (src.is_derived and src.origin is not None and getattr(src.origin, "command", "") == "phrase.euclidean"):
@@ -54,6 +65,7 @@ class GessoEuclidEditorMixin:
         self._lab_euc_step = f"{float(src.origin.params.get('step_beats', 0.5)):g}"
         self._lab_euc_bars = f"{float(src.origin.params.get('bars', 2)):g}"
         self._lab_euc_pitch = str(int(src.origin.params.get("pitch", 60)))
+        self._lab_euc_meter = canonical_time_sig(str(src.payload.get("time_sig") or src.origin.params.get("time_sig") or "4/4"))
 
     def _parse_euc_params(self) -> tuple[int, int, int, float, float, int]:
         try:
@@ -92,6 +104,7 @@ class GessoEuclidEditorMixin:
         self._lab_euc_k = str(k_v)
         self._lab_euc_n = str(n_v)
         self._lab_euc_rot = str(r_v)
+        ts_v = self._euclid_active_time_sig()
         res = self.run_command(
             format_command(
                 "phrase.edit_derivation",
@@ -102,6 +115,7 @@ class GessoEuclidEditorMixin:
                 step_beats=st_v,
                 bars=br_v,
                 pitch=pt_v,
+                time_sig=ts_v,
             ),
             ctx=ctx,
             toast=toast,
@@ -127,8 +141,9 @@ class GessoEuclidEditorMixin:
             self._render_studio(ctx)
             return
         k_v, n_v, r_v, st_v, br_v, pt_v = self._parse_euc_params()
+        ts_v = self._euclid_active_time_sig()
         try:
-            pl = generate_euclidean_phrase(k_v, n_v, rotation=r_v, step_beats=st_v, bars=br_v, pitch=pt_v)
+            pl = generate_euclidean_phrase(k_v, n_v, rotation=r_v, step_beats=st_v, bars=br_v, pitch=pt_v, time_sig=ts_v)
         except Exception as exc:
             ctx.toast(f"Cannot preview rhythm: {exc}")
             return
@@ -136,7 +151,7 @@ class GessoEuclidEditorMixin:
         if not notes:
             return
         bpm = float(self._get_bpm())
-        bpb = 4.0
+        bpb = float(beats_per_bar(ts_v))
         span_bars = max(1.0, float(Decimal(str(pl.get("length_bars", br_v)))))
         loop_sec = span_bars * bpb * 60.0 / max(30.0, bpm)
         loop_frames = max(1, int(round(loop_sec * self.audio.sample_rate)))
@@ -218,6 +233,12 @@ class GessoEuclidEditorMixin:
             self._auto_commit_direct_euclid(ctx)
             self._render_studio(ctx)
 
+        @nb.on_change("lab_euc_meter")
+        def _on_lab_euc_meter(ctx: Any) -> None:
+            self._lab_euc_meter = str(ctx.value("lab_euc_meter") or "auto").strip()
+            self._auto_commit_direct_euclid(ctx)
+            self._render_studio(ctx)
+
         def _step_euc(ctx: Any, *, dk: int = 0, dn: int = 0, dr: int = 0) -> None:
             k_v, n_v, r_v, _st, _br, _pt = self._parse_euc_params()
             n_v = max(1, min(32, n_v + dn))
@@ -262,8 +283,18 @@ class GessoEuclidEditorMixin:
         @nb.on_click("btn_lab_euc_create")
         def _on_lab_euc_create(ctx: Any) -> None:
             k_v, n_v, r_v, st_v, br_v, pt_v = self._parse_euc_params()
+            ts_v = self._euclid_active_time_sig()
             res = self.run_command(
-                format_command("phrase.euclidean", k_v, n_v, rot=r_v, step=st_v, bars=br_v, pitch=pt_v),
+                format_command(
+                    "phrase.euclidean",
+                    k_v,
+                    n_v,
+                    rot=r_v,
+                    step=st_v,
+                    bars=br_v,
+                    pitch=pt_v,
+                    time_sig=ts_v if ts_v != "4/4" else None,
+                ),
                 ctx=ctx,
             )
             if res.ok and res.data.get("node"):
@@ -284,8 +315,18 @@ class GessoEuclidEditorMixin:
                 ctx.toast("Select a Motif Block first")
                 return
             k_v, n_v, r_v, st_v, br_v, pt_v = self._parse_euc_params()
+            ts_v = self._euclid_active_time_sig()
             res = self.run_command(
-                format_command("phrase.euclidean", k_v, n_v, rot=r_v, step=st_v, bars=br_v, pitch=pt_v),
+                format_command(
+                    "phrase.euclidean",
+                    k_v,
+                    n_v,
+                    rot=r_v,
+                    step=st_v,
+                    bars=br_v,
+                    pitch=pt_v,
+                    time_sig=ts_v if ts_v != "4/4" else None,
+                ),
                 ctx=ctx,
             )
             if res.ok and res.data.get("node"):
@@ -311,7 +352,7 @@ class GessoEuclidEditorMixin:
                 return
             self._commit_euclid_to_node(ctx, src, toast=True)
 
-    def _euclid_dropdown_options(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
+    def _euclid_dropdown_options(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]], str]:
         step_opts = list(_EUCLID_STEP_OPTS)
         if self._lab_euc_step and not any(k == self._lab_euc_step for k, _ in step_opts):
             step_opts.append((self._lab_euc_step, f"{self._lab_euc_step}b"))
@@ -325,7 +366,12 @@ class GessoEuclidEditorMixin:
                 pitch_opts.insert(0, (self._lab_euc_pitch, f"{midi_name(p_i)} ({p_i})"))
             except ValueError:
                 pitch_opts.insert(0, (self._lab_euc_pitch, self._lab_euc_pitch))
-        return step_opts, bar_opts, pitch_opts
+        inh_ts = self._harmony_inherited_time_sig()
+        meter_val = str(getattr(self, "_lab_euc_meter", "auto") or "auto").strip()
+        meter_opts: list[tuple[str, str]] = [("auto", f"Auto {inh_ts}")] + [(ts, ts) for ts in TIME_SIG_PRESETS]
+        if meter_val != "auto" and not any(k == meter_val for k, _ in meter_opts):
+            meter_opts.insert(1, (meter_val, meter_val))
+        return step_opts, bar_opts, pitch_opts, meter_opts, meter_val
 
     def _render_euclid_editor(
         self,
@@ -345,8 +391,9 @@ class GessoEuclidEditorMixin:
         g = self.controller.graph
         if not self.is_playing:
             self._lab_euc_hearing = False
-        step_opts, euc_bar_opts, pitch_opts = self._euclid_dropdown_options()
+        step_opts, euc_bar_opts, pitch_opts, meter_opts, meter_val = self._euclid_dropdown_options()
         k_v, n_v, r_v, st_v, br_v, pt_v = self._parse_euc_params()
+        ts_v = self._euclid_active_time_sig()
         try:
             pat = bjorklund_pattern(k_v, n_v, rotation=r_v)
         except Exception:
@@ -354,7 +401,7 @@ class GessoEuclidEditorMixin:
 
         if iw < 480.0 and direct_node is None:
             # === Compact `ƒ Lab` Sidebar Euclidean Rhythm Editor ===
-            sc.text(ix, iy, "Euclidean Rhythm E(k, n)", font_size=10.0, bold=True, color=C.from_hex(0xC084FC))
+            sc.text(ix, iy, f"Euclidean Rhythm E(k, n) · {ts_v}", font_size=10.0, bold=True, color=C.from_hex(0xC084FC))
             tw3 = (iw - 12.0) / 3.0
             sc.text(ix, iy + 16.0, "Hits (k)", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
             sc.text(ix + tw3 + 6.0, iy + 16.0, "Steps (n)", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
@@ -377,7 +424,9 @@ class GessoEuclidEditorMixin:
             nb.dropdown("lab_euc_bars", "", euc_bar_opts, value=self._lab_euc_bars, rect=(ix + hw + 6.0, iy + 110.0, hw, 26.0))
 
             sc.text(ix, iy + 144.0, "Pitch", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
-            nb.dropdown("lab_euc_pitch", "", pitch_opts, value=self._lab_euc_pitch, rect=(ix, iy + 158.0, iw, 26.0))
+            sc.text(ix + hw + 6.0, iy + 144.0, "Meter", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
+            nb.dropdown("lab_euc_pitch", "", pitch_opts, value=self._lab_euc_pitch, rect=(ix, iy + 158.0, hw, 26.0))
+            nb.dropdown("lab_euc_meter", "", meter_opts, value=meter_val, rect=(ix + hw + 6.0, iy + 158.0, hw, 26.0))
             nb.button("btn_lab_euc_create", "✦ Create + Drop on Board", accent=C.from_hex(0xA855F7), rect=(ix, iy + 194.0, iw, 28.0))
             if sel_blk is not None:
                 nb.button("btn_lab_euc_apply", "⚡ Apply Rhythm to Block", accent=C.from_hex(0x0284C7), rect=(ix, iy + 228.0, iw, 28.0))
@@ -391,12 +440,13 @@ class GessoEuclidEditorMixin:
         cur_y = iy
         pat_txt = "".join("●" if h else "·" for h in pat)
         cycle_beats = n_v * st_v
+        total_b = br_v * float(beats_per_bar(ts_v))
         hdr_h = 54.0
         sc.rounded_rect(ix, cur_y, iw, hdr_h, corner_radius=6.0, fill=C.from_hex(0x0B1222), border_width=1.0, border_color=C.from_hex(0x3B0764))
         node_lbl = _display_name(direct_node) if direct_node is not None else "Euclidean Rhythm"
-        hdr_line = f"◎ Euclidean Rhythm Studio   ·   {node_lbl}   ·   E({k_v}, {n_v}) rot {r_v}   ·   Cycle {cycle_beats:g}b · {br_v:g} bars · {midi_name(pt_v)}"
+        hdr_line = f"◎ Euclidean Rhythm Studio   ·   {node_lbl}   ·   E({k_v}, {n_v}) rot {r_v}   ·   {ts_v} ({br_v:g} bars = {total_b:g}b) · {midi_name(pt_v)}"
         sc.text(ix + 12.0, cur_y + 8.0, self._trunc(hdr_line, iw - 24.0, 11.0, bold=True), font_size=11.0, bold=True, color=C.from_hex(0xC084FC))
-        sub_line = f"Live DAG node — edits update in place (1-step Undo) and propagate downstream STALE   ·   Pattern: {pat_txt}"
+        sub_line = f"Live DAG node — edits update in place (1-step Undo) · Cycle {cycle_beats:g}b · Pattern: {pat_txt}"
         sc.text(ix + 12.0, cur_y + 29.0, self._trunc(sub_line, iw - 24.0, 9.6, mono=True), font_size=9.6, mono=True, color=C.from_hex(0x94A3B8))
         cur_y += hdr_h + 10.0
 
@@ -465,30 +515,36 @@ class GessoEuclidEditorMixin:
         p_rows = (len(_EUCLID_PRESETS) + p_cols - 1) // p_cols
         cur_y += p_rows * 32.0 + 10.0
 
-        # Bottom Timing, Pitch, Hear & Update Strip
+        # Bottom Timing, Pitch, Meter, Hear & Update Strip
         fy = max_y - 36.0
         sc.rounded_rect(ix, fy - 4.0, iw, 40.0, corner_radius=6.0, fill=C.from_hex(0x0B1222), border_width=1.0, border_color=C.from_hex(0x1E293B))
-        tight_e = iw < 840.0
-        sw_e = 76.0 if tight_e else 90.0
-        bw_e = 82.0 if tight_e else 96.0
-        pw_e = 112.0 if tight_e else 132.0
+        tight_e = iw < 880.0
+        sw_e = 66.0 if tight_e else 82.0
+        bw_e = 72.0 if tight_e else 88.0
+        pw_e = 94.0 if tight_e else 118.0
+        mw_e = 76.0 if tight_e else 92.0
+        gap_e = 6.0 if tight_e else 10.0
         fx = ix + 8.0
         sc.text(fx, fy + 8.0, "Step", font_size=9.2, mono=True, color=C.from_hex(0x94A3B8))
-        fx += 30.0
+        fx += 28.0
         nb.dropdown("lab_euc_step", "", step_opts, value=self._lab_euc_step, rect=(fx, fy + 2.0, sw_e, 28.0))
-        fx += sw_e + 10.0
+        fx += sw_e + gap_e
         sc.text(fx, fy + 8.0, "Bars", font_size=9.2, mono=True, color=C.from_hex(0x94A3B8))
-        fx += 30.0
+        fx += 28.0
         nb.dropdown("lab_euc_bars", "", euc_bar_opts, value=self._lab_euc_bars, rect=(fx, fy + 2.0, bw_e, 28.0))
-        fx += bw_e + 10.0
+        fx += bw_e + gap_e
         sc.text(fx, fy + 8.0, "Pitch", font_size=9.2, mono=True, color=C.from_hex(0x94A3B8))
-        fx += 34.0
+        fx += 32.0
         nb.dropdown("lab_euc_pitch", "", pitch_opts, value=self._lab_euc_pitch, rect=(fx, fy + 2.0, pw_e, 28.0))
+        fx += pw_e + gap_e
+        sc.text(fx, fy + 8.0, "Meter", font_size=9.2, mono=True, color=C.from_hex(0x94A3B8))
+        fx += 34.0
+        nb.dropdown("lab_euc_meter", "", meter_opts, value=meter_val, rect=(fx, fy + 2.0, mw_e, 28.0))
 
         is_hr = bool(self.is_playing and getattr(self, "_lab_euc_hearing", False))
-        upd_w = 114.0 if tight_e else 132.0
-        hr_w = 104.0 if tight_e else 124.0
+        upd_w = 96.0 if tight_e else 124.0
+        hr_w = 88.0 if tight_e else 116.0
         rx_e = ix + iw - 8.0
-        nb.button("btn_lab_euc_update", "↻ Apply Rhythm", accent=C.from_hex(0x10B981), rect=(rx_e - upd_w, fy + 2.0, upd_w, 28.0))
+        nb.button("btn_lab_euc_update", "↻ Apply" if tight_e else "↻ Apply Rhythm", accent=C.from_hex(0x10B981), rect=(rx_e - upd_w, fy + 2.0, upd_w, 28.0))
         rx_e -= upd_w + 6.0
-        nb.button("btn_lab_euc_hear", "■ Stop" if is_hr else "▶ Hear Rhythm", accent=C.from_hex(0xEF4444 if is_hr else 0x0EA5E9), rect=(rx_e - hr_w, fy + 2.0, hr_w, 28.0))
+        nb.button("btn_lab_euc_hear", "■ Stop" if is_hr else ("▶ Hear" if tight_e else "▶ Hear Rhythm"), accent=C.from_hex(0xEF4444 if is_hr else 0x0EA5E9), rect=(rx_e - hr_w, fy + 2.0, hr_w, 28.0))

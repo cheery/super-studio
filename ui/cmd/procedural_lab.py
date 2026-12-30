@@ -342,6 +342,7 @@ class CmdProceduralLabMixin:
             pitch = int(kw.get("pitch", "60"))
             swing = float(kw.get("swing", "0"))
             gate = float(kw.get("gate", "0.8"))
+            ts_val = canonical_time_sig(str(kw.get("time_sig") or kw.get("meter") or "4/4").strip())
             res = c.command_procedural_phrase("euclidean", {
                 "k": k_val,
                 "n": n_val,
@@ -351,6 +352,7 @@ class CmdProceduralLabMixin:
                 "pitch": pitch,
                 "swing": swing,
                 "gate": gate,
+                "time_sig": ts_val,
                 "name": kw.get("name", ""),
             })
             new_id = str(res["node"]["id"])
@@ -364,6 +366,7 @@ class CmdProceduralLabMixin:
                 bars=int(bars) if bars.is_integer() else bars,
                 pitch=pitch,
                 swing=swing if swing else None,
+                time_sig=ts_val if ts_val != "4/4" else None,
                 name=kw.get("name"),
             )
             return f"Euclidean E({k_val},{n_val}) -> {new_id}", res, True, canon

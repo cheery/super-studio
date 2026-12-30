@@ -339,7 +339,7 @@ class CmdPhraseVoiceScoreMixin(CmdVoiceScoreMixin):
                 raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")
             if not phrase.is_editable:
                 orig = phrase.origin
-                if isinstance(orig, Derivation) and orig.command in ("phrase.chords", "phrase.arrange"):
+                if isinstance(orig, Derivation) and orig.command in ("phrase.chords", "phrase.arrange", "phrase.euclidean"):
                     res = c.command_update_procedural_phrase({
                         "node_id": pid,
                         "params": {"time_sig": None if ts == "4/4" else ts},

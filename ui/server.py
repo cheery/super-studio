@@ -1047,6 +1047,7 @@ class StudioApp(StudioCommandsMixin):
                     accent_every=int(body.get("accent_every", 4)),
                     swing=float(body.get("swing", 0.0)),
                     gate=float(body.get("gate", 0.8)),
+                    time_sig=str(body.get("time_sig") or "4/4"),
                     name=name,
                     label=label,
                 )

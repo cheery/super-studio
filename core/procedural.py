@@ -959,9 +959,10 @@ def generate_euclidean_phrase(
     accent_every: int = 4,
     swing: float = 0.0,
     gate: float = 0.8,
+    time_sig: str | None = None,
     name: str = "",
 ) -> dict[str, Any]:
-    """Generate a canonical Euclidean rhythm `phrase` payload (`E(k, n, rot)`)."""
+    """Generate a canonical Euclidean rhythm `phrase` payload (`E(k, n, rot)`) honoring `time_sig` (`BUG-139`)."""
     step = float(step_beats)
     if step <= 0 or step > 4.0:
         raise ValueError(f"step_beats must be in (0, 4.0], got {step_beats}")
@@ -972,7 +973,8 @@ def generate_euclidean_phrase(
     g_ratio = max(0.1, min(1.0, float(gate)))
     pat = bjorklund_pattern(k, n, rotation=rotation)
 
-    total_beats = total_bars * 4.0
+    bpb = _beats_per_bar_local(time_sig)
+    total_beats = total_bars * bpb
     total_steps = int(round(total_beats / step))
     notes: list[dict[str, Any]] = []
     for s_idx in range(total_steps):
@@ -987,13 +989,16 @@ def generate_euclidean_phrase(
         vel = accent_velocity if (accent_every > 0 and s_idx % int(accent_every) == 0) else velocity
         notes.append(_make_note(pitch, st, dur, velocity=vel))
 
-    return {
-        "name": name or f"Euclidean E({int(k)},{int(n)})",
-        "length_bars": _dec(total_bars),
-        "language": "",
-        "lyrics_text": "",
-        "notes": notes,
-    }
+    return _with_time_sig(
+        {
+            "name": name or f"Euclidean E({int(k)},{int(n)})",
+            "length_bars": _dec(total_bars),
+            "language": "",
+            "lyrics_text": "",
+            "notes": notes,
+        },
+        time_sig,
+    )
 
 
 # ---------------------------------------------------------------------------
