@@ -1179,8 +1179,9 @@ class CmdTrackMixerMixin(CmdMixerFxMixin):
             seed_i = int(kw.get("seed", "1"))
             tp = tr.payload_copy()
             base_ts = str(tp.get("time_sig") or "4/4")
+            mcs = list(tp.get("meter_changes") or ())
             bp, new_markers, total_bars = build_form_markers(
-                form_id, scale=scale, time_sig=base_ts, start_bar=1, seed=seed_i
+                form_id, scale=scale, time_sig=base_ts, meter_changes=mcs, start_bar=1, seed=seed_i
             )
             if replace_m:
                 tp["markers"] = new_markers
@@ -1241,16 +1242,28 @@ class CmdTrackMixerMixin(CmdMixerFxMixin):
             if not tr.is_editable:
                 raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
             tp = tr.payload_copy()
+            old_ts = str(tp.get("time_sig") or "4/4")
+            old_mcs = [dict(m) for m in (tp.get("meter_changes") or [])]
             if bar_no == 1:
                 if ts == "4/4":
                     tp.pop("time_sig", None)
                 else:
                     tp["time_sig"] = ts
             else:
-                mcs = [dict(m) for m in (tp.get("meter_changes") or []) if int(m.get("bar", 0)) != bar_no]
+                mcs = [dict(m) for m in old_mcs if int(m.get("bar", 0)) != bar_no]
                 mcs.append({"bar": bar_no, "time_sig": ts})
                 mcs.sort(key=lambda m: int(m["bar"]))
                 tp["meter_changes"] = mcs
+            if tp.get("markers"):
+                from core.kinds import remap_markers_for_meter_change
+
+                tp["markers"] = remap_markers_for_meter_change(
+                    tp["markers"],
+                    old_ts,
+                    old_mcs,
+                    str(tp.get("time_sig") or "4/4"),
+                    tp.get("meter_changes") or (),
+                )
             res = c.update_node(tid, {"payload": tp})
             canon = format_command("track.set_meter", tid, ts, bar=bar_no if bar_no > 1 else None)
             where = f" @ B{bar_no}" if bar_no > 1 else ""
@@ -1269,6 +1282,7 @@ class CmdTrackMixerMixin(CmdMixerFxMixin):
             if not tr.is_editable:
                 raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
             tp = tr.payload_copy()
+            old_ts = str(tp.get("time_sig") or "4/4")
             before = list(tp.get("meter_changes") or [])
             after = [dict(m) for m in before if int(m.get("bar", 0)) != bar_no]
             if len(after) == len(before):
@@ -1277,6 +1291,16 @@ class CmdTrackMixerMixin(CmdMixerFxMixin):
                 tp["meter_changes"] = after
             else:
                 tp.pop("meter_changes", None)
+            if tp.get("markers"):
+                from core.kinds import remap_markers_for_meter_change
+
+                tp["markers"] = remap_markers_for_meter_change(
+                    tp["markers"],
+                    old_ts,
+                    before,
+                    old_ts,
+                    after,
+                )
             res = c.update_node(tid, {"payload": tp})
             return f"Removed meter change @ B{bar_no}", res, True, format_command("track.remove_meter", tid, bar=bar_no)
 

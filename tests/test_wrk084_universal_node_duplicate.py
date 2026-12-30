@@ -114,3 +114,75 @@ def test_wrk084_gesso_dag_context_menu_duplicate_as_new(tmp_path: Path) -> None:
             assert n_phr_after == n_phr_before + 1
             assert studio.focal_node_id is not None and studio.focal_node_id != "phrase_piano"
             assert "(Copy)" in studio.controller.graph.get(studio.focal_node_id).name
+
+
+def test_bug135_duplicate_derived_phrases_preserves_provenance_and_isolates_subnodes(tmp_path: Path) -> None:
+    """BUG-135: `node.duplicate` preserves live `Derivation` on `phrase.arpeggiate`, `phrase.chords`, `phrase.euclidean`, etc. and isolates private sub-nodes."""
+    app = StudioApp(tmp_path / "proj_bug135")
+    bus = CommandBus(app)
+    g = app.graph
+
+    # 1. Derived `phrase.arpeggiate` duplicate keeps its live `Derivation` & swaps source independently!
+    r_src2 = bus.execute('phrase.create "Alt Chords" bars=2')
+    assert r_src2.ok
+    src2_id = str(r_src2.data["node"]["id"])
+    for p in (62, 65, 69):
+        assert bus.execute(f"note.add {src2_id} beat=0 dur=4 pitch={p}").ok
+
+    r_arp = bus.execute("phrase.arpeggiate phrase_piano pattern=up rate=0.5 octaves=1")
+    assert r_arp.ok
+    arp_id = str(r_arp.data["node"]["id"])
+
+    r_dup_arp = bus.execute(f"node.duplicate {arp_id}")
+    assert r_dup_arp.ok
+    dup_arp_id = str(r_dup_arp.data["node"]["id"])
+    dup_arp = g.get(dup_arp_id)
+    assert dup_arp.is_derived and dup_arp.origin.command == "phrase.arpeggiate"
+    assert dup_arp.origin.inputs["phrase"] == ("phrase_piano",)
+    assert not g.is_stale(dup_arp_id)
+
+    # Swapping source on duplicated Arp leaves original Arp completely untouched!
+    assert bus.execute(f"phrase.edit_derivation {dup_arp_id} phrase={src2_id}").ok
+    assert g.get(dup_arp_id).origin.inputs["phrase"] == (src2_id,)
+    assert g.get(arp_id).origin.inputs["phrase"] == ("phrase_piano",)
+
+    # 2. Derived `phrase.chords` duplicate preserves `Derivation` AND clones private `progression` text node!
+    r_ch = bus.execute('phrase.chords "I | V | vi | IV" bars=4')
+    assert r_ch.ok
+    ch_id = str(r_ch.data["node"]["id"])
+    orig_prog_id = g.get(ch_id).origin.inputs["progression"][0]
+    n_before_ch_dup = len(list(g.nodes()))
+
+    r_dup_ch = bus.execute(f"node.duplicate {ch_id}")
+    assert r_dup_ch.ok
+    dup_ch_id = str(r_dup_ch.data["node"]["id"])
+    dup_ch = g.get(dup_ch_id)
+    assert dup_ch.is_derived and dup_ch.origin.command == "phrase.chords"
+    dup_prog_id = dup_ch.origin.inputs["progression"][0]
+    assert dup_prog_id != orig_prog_id
+    assert not g.is_stale(dup_ch_id)
+
+    # Editing duplicated chord progression NEVER mutates original chord progression!
+    assert bus.execute(f'phrase.edit_derivation {dup_ch_id} progression="ii | V7 | I | vi"').ok
+    assert g.get(orig_prog_id).as_text().strip() == "I | V | vi | IV"
+    assert g.get(dup_prog_id).as_text().strip() == "ii | V7 | I | vi"
+
+    # Undo edit + Undo duplicate restores exact node count cleanly!
+    assert bus.execute("undo").ok
+    assert bus.execute("undo").ok
+    assert dup_ch_id not in g and dup_prog_id not in g
+    assert len(list(g.nodes())) == n_before_ch_dup
+
+    # 3. Derived `phrase.euclidean` duplicate preserves `Derivation` AND clones private `k`/`n`/`rot` decimals!
+    r_eu = bus.execute("phrase.euclidean k=5 n=16 rot=0 bars=2")
+    assert r_eu.ok
+    eu_id = str(r_eu.data["node"]["id"])
+    orig_k = g.get(eu_id).origin.inputs["k"][0]
+    r_dup_eu = bus.execute(f"node.duplicate {eu_id}")
+    assert r_dup_eu.ok
+    dup_eu_id = str(r_dup_eu.data["node"]["id"])
+    dup_eu = g.get(dup_eu_id)
+    assert dup_eu.is_derived and dup_eu.origin.command == "phrase.euclidean"
+    assert dup_eu.origin.inputs["k"][0] != orig_k
+    assert not g.is_stale(dup_eu_id)
+

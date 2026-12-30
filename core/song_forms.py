@@ -16,7 +16,7 @@ import math
 from typing import Any, Mapping, Sequence
 
 from core.hashing import canonical_decimal_str
-from core.kinds import beats_per_bar
+from core.kinds import bar_to_start_beat, beats_per_bar
 from core.track_harmony import chord_lane_ids
 
 
@@ -176,21 +176,21 @@ def build_form_markers(
     *,
     scale: str = "medium",
     time_sig: str = "4/4",
+    meter_changes: Sequence[Mapping[str, Any]] = (),
     start_bar: int = 1,
     seed: int = 1,
 ) -> tuple[SongFormBlueprint, list[dict[str, Any]], int]:
-    """Generate `(blueprint, markers, end_bar)` for placing a Song Form scaffold on a Track (`SPEC-105`)."""
+    """Generate `(blueprint, markers, end_bar)` for placing a Song Form scaffold on a Track (`SPEC-105`, `BUG-136`)."""
     sc_key = str(scale or "medium").strip().lower()
     if sc_key not in VALID_FORM_SCALES:
         raise ValueError(f"Unknown scale `{scale}` (expected short|medium|epic)")
     mult = VALID_FORM_SCALES[sc_key]
     bp = resolve_form_blueprint(form_id, seed=seed)
-    bpb = max(0.25, float(beats_per_bar(time_sig)))
     cur_bar = max(1, int(start_bar))
     markers: list[dict[str, Any]] = []
     for sec in bp.sections:
         sec_bars = max(2, int(round(sec.bars * mult)))
-        beat_pos = (cur_bar - 1) * bpb
+        beat_pos = bar_to_start_beat(cur_bar, time_sig, meter_changes)
         markers.append({
             "beat": canonical_decimal_str(Decimal(f"{beat_pos:.4f}".rstrip("0").rstrip(".") or "0")),
             "label": sec.label,

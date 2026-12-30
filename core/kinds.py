@@ -150,6 +150,99 @@ def track_total_beats_from_grid(
     return float(last["start_beat"]) + float(last["dur_beats"]) * frac
 
 
+def bar_to_start_beat(
+    bar_no: int,
+    base_time_sig: str = "4/4",
+    meter_changes: Sequence[Mapping[str, Any]] = (),
+) -> float:
+    """Return the exact quarter-note start beat of 1-indexed `bar_no`, honoring mid-track `meter_changes` (`BUG-136`)."""
+    b_idx = max(1, int(bar_no))
+    grid = compute_track_bar_grid(b_idx, base_time_sig, meter_changes)
+    return float(grid[b_idx - 1]["start_beat"])
+
+
+def beat_to_bar_and_offset(
+    beat: float,
+    base_time_sig: str = "4/4",
+    meter_changes: Sequence[Mapping[str, Any]] = (),
+) -> tuple[int, float]:
+    """Map `beat >= 0` onto `(1-indexed bar_no, beat_offset_within_bar)` across mixed `meter_changes` (`BUG-136`)."""
+    b_val = max(0.0, float(beat))
+    if b_val <= 1e-6:
+        return 1, 0.0
+    # Estimate upper bound of bars needed (smallest meter is 1/16 = 0.25 beats, cap gracefully)
+    min_bpb = beats_per_bar(base_time_sig or "4/4")
+    for mc in meter_changes or ():
+        try:
+            min_bpb = min(min_bpb, beats_per_bar(str(mc.get("time_sig") or "4/4")))
+        except Exception:
+            pass
+    est_bars = max(16, int(b_val / max(0.25, min_bpb)) + 4)
+    grid = compute_track_bar_grid(est_bars, base_time_sig, meter_changes)
+    for row in grid:
+        sb = float(row["start_beat"])
+        eb = sb + float(row["dur_beats"])
+        if b_val < eb - 1e-5:
+            off = max(0.0, b_val - sb)
+            if off < 1e-4:
+                off = 0.0
+            return int(row["bar"]), round(off, 6)
+    last = grid[-1]
+    extra_b = max(0.0, b_val - (float(last["start_beat"]) + float(last["dur_beats"])))
+    step = max(0.25, float(last["dur_beats"]))
+    add_bars = int(extra_b // step) + 1
+    rem = extra_b - (add_bars - 1) * step
+    return int(last["bar"]) + add_bars, round(max(0.0, rem), 6)
+
+
+def snap_beat_to_track_bar(
+    beat: float,
+    base_time_sig: str = "4/4",
+    meter_changes: Sequence[Mapping[str, Any]] = (),
+) -> float:
+    """Snap `beat` to the nearest true bar downbeat honoring mid-track `meter_changes` (`BUG-136`)."""
+    b_val = max(0.0, float(beat))
+    bar_no, off = beat_to_bar_and_offset(b_val, base_time_sig, meter_changes)
+    grid = compute_track_bar_grid(bar_no + 1, base_time_sig, meter_changes)
+    cur_row = grid[bar_no - 1]
+    cur_sb = float(cur_row["start_beat"])
+    cur_dur = float(cur_row["dur_beats"])
+    if off >= cur_dur * 0.5:
+        return round(float(grid[bar_no]["start_beat"]), 4)
+    return round(cur_sb, 4)
+
+
+def remap_markers_for_meter_change(
+    markers: Sequence[Mapping[str, Any]],
+    old_time_sig: str,
+    old_meter_changes: Sequence[Mapping[str, Any]],
+    new_time_sig: str,
+    new_meter_changes: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep Track Markers anchored to their musical bar positions when meter or `meter_changes` change (`BUG-136`)."""
+    if not markers:
+        return []
+    out: list[dict[str, Any]] = []
+    seen_beats: set[float] = set()
+    for mk in markers:
+        old_b = float(Decimal(str(mk.get("beat", "0"))))
+        bar_no, off = beat_to_bar_and_offset(old_b, old_time_sig, old_meter_changes)
+        grid_new = compute_track_bar_grid(bar_no, new_time_sig, new_meter_changes)
+        row_new = grid_new[bar_no - 1]
+        new_sb = float(row_new["start_beat"])
+        new_dur = float(row_new["dur_beats"])
+        eff_off = 0.0 if off < 1e-4 else min(off, max(0.0, new_dur - 0.0625))
+        new_b = round(new_sb + eff_off, 4)
+        if new_b in seen_beats:
+            continue
+        seen_beats.add(new_b)
+        item = dict(mk)
+        item["beat"] = canonical_decimal_str(Decimal(f"{new_b:.4f}".rstrip("0").rstrip(".") or "0"))
+        out.append(item)
+    out.sort(key=lambda m: float(Decimal(str(m.get("beat", "0")))))
+    return out
+
+
 def _require_dict(kind: str, payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise PayloadValidationError(f"Kind `{kind}` expects a dict payload, got {type(payload).__name__}")

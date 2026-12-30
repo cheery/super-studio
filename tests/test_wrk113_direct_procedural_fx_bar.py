@@ -191,3 +191,71 @@ def test_wrk113_transpose_harmonize_voicing_counterpoint_and_arrange_board_short
             assert studio.view_mode == "editor"
             assert studio.phrase_view_mode == "board"
             assert studio._lab_board_id == bd_id
+
+
+def test_wrk121_proc_fx_bar_live_source_phrase_swap_cycle_guard_and_screenshots(tmp_path: Path) -> None:
+    """WRK-121: Swap the underlying source phrase live via `[↖] [Source ▼]` (`pfx_src_sel`) with cycle safety, cascade & 1-step Undo."""
+    with GessoStudioApp(tmp_path / "proj_wrk121", clean_starter=True, enable_audio=False) as studio:
+        g = studio.controller.graph
+        # Source A: C major triad (60, 64, 67)
+        r_a = studio.run_command('phrase.create "Chords A (C)" bars=2')
+        assert r_a.ok
+        src_a = str(r_a.data["node"]["id"])
+        for p in (60, 64, 67):
+            assert studio.run_command(f"note.add {src_a} beat=0 dur=4 pitch={p}").ok
+
+        # Source B: F# minor triad (66, 69, 73)
+        r_b = studio.run_command('phrase.create "Chords B (F#m)" bars=2')
+        assert r_b.ok
+        src_b = str(r_b.data["node"]["id"])
+        for p in (66, 69, 73):
+            assert studio.run_command(f"note.add {src_b} beat=0 dur=4 pitch={p}").ok
+
+        # Derived Arp on Source A + downstream Transpose child (to verify cycle guard + live cascade!)
+        r_arp = studio.run_command(f"phrase.arpeggiate {src_a} pattern=up rate=0.5 octaves=1")
+        assert r_arp.ok
+        arp_id = str(r_arp.data["node"]["id"])
+        r_tr = studio.run_command(f"phrase.transpose {arp_id} 12")
+        assert r_tr.ok
+        child_id = str(r_tr.data["node"]["id"])
+
+        assert studio.run_command(f"view.focus {arp_id} open_editor=true").ok
+        with studio.gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            wmap = _render_widgets(studio, ui)
+            assert "btn_pfx_goto_src" in wmap and "pfx_src_sel" in wmap
+            _assert_no_overlap(
+                wmap,
+                ["btn_pfx_goto_src", "pfx_src_sel", "pfx_arp_pat", "pfx_arp_rate", "pfx_arp_oct", "pfx_arp_gate", "btn_pfx_seed_rnd"],
+            )
+            # Cycle safety: neither self (`arp_id`) nor downstream (`child_id`) appears in `pfx_src_sel`!
+            raw_opts = wmap["pfx_src_sel"].get("options") or []
+            opt_ids = {o[0] if isinstance(o, (list, tuple)) else o.get("value") for o in raw_opts}
+            assert src_a in opt_ids and src_b in opt_ids
+            assert arp_id not in opt_ids and child_id not in opt_ids
+
+            # Swap source phrase live from `Chords A (C)` -> `Chords B (F#m)`!
+            pitches_before = {int(n["pitch"]) for n in g.get(arp_id).payload["notes"]}
+            assert pitches_before == {60, 64, 67}
+            studio.notebook.handle_event({"type": "widget_event", "kind": "dropdown", "id": "pfx_src_sel", "value": src_b})
+            _render_widgets(studio, ui)
+            assert g.get(arp_id).origin.inputs["phrase"] == (src_b,)
+            pitches_after = {int(n["pitch"]) for n in g.get(arp_id).payload["notes"]}
+            assert pitches_after == {66, 69, 73}
+            # Downstream Transpose (+12) cascaded automatically!
+            assert {int(n["pitch"]) for n in g.get(child_id).payload["notes"]} == {78, 81, 85}
+            Path("/tmp/wrk121_arp_src_swap_1280.png").write_bytes(ui.render_png())
+
+            # 1-step Undo reverts both Arp and cascaded child cleanly back to Source A!
+            assert studio.run_command("undo").ok
+            assert g.get(arp_id).origin.inputs["phrase"] == (src_a,)
+            assert {int(n["pitch"]) for n in g.get(arp_id).payload["notes"]} == {60, 64, 67}
+
+        with studio.gesso.HeadlessSession(studio.notebook, 1024, 720, software=True) as ui_sm:
+            wmap_sm = _render_widgets(studio, ui_sm)
+            assert "btn_pfx_goto_src" in wmap_sm and "pfx_src_sel" in wmap_sm
+            _assert_no_overlap(
+                wmap_sm,
+                ["btn_pfx_goto_src", "pfx_src_sel", "pfx_arp_pat", "pfx_arp_rate", "pfx_arp_oct", "pfx_arp_gate", "btn_pfx_seed_rnd"],
+            )
+            Path("/tmp/wrk121_arp_src_swap_1024.png").write_bytes(ui_sm.render_png())
+

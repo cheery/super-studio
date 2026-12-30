@@ -1069,8 +1069,11 @@ class GessoZenTransportMixin:
                 if self._tr_selected_marker_beat is not None and abs(self._tr_selected_marker_beat - hb) <= 0.05:
                     self._tr_selected_marker_beat = None
             else:
-                bpb = beats_per_bar(str(tr.payload.get("time_sig") or "4/4"))
-                snap_b = round(round(beat / max(1.0, bpb)) * max(1.0, bpb), 4)
+                from core.kinds import snap_beat_to_track_bar
+
+                base_ts_r = str(tr.payload.get("time_sig") or "4/4")
+                mcs_r = list(tr.payload.get("meter_changes") or ())
+                snap_b = snap_beat_to_track_bar(beat, base_ts_r, mcs_r)
                 used_lbls = {str(m.get("label", "")) for m in markers}
                 presets = ("Intro", "Verse", "Chorus", "Solo", "Bridge", "Outro")
                 lbl = next((p for p in presets if p not in used_lbls), f"Section {len(markers) + 1}")

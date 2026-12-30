@@ -112,16 +112,29 @@ class GessoProcFxEditorMixin:
         cmd = str(getattr(phrase.origin, "command", "") or "")
         return cmd.startswith("phrase.") and cmd not in ("phrase.chords", "phrase.euclidean")
 
-    def _proc_fx_primary_source_id(self, phrase: Node | None) -> str | None:
+    def _proc_fx_primary_source_slot(self, phrase: Node | None) -> tuple[str, str] | None:
+        """Return `(input_key, src_phrase_id)` for swappable single-source `phrase.*` derivations (`WRK-121`)."""
         if phrase is None or not phrase.is_derived or phrase.origin is None:
             return None
         g = self.controller.graph
         ins = phrase.origin.inputs or {}
-        for k in ("phrase", "harmony", "phrases"):
+        for k in ("phrase", "harmony"):
             ids = ins.get(k) or ()
             for pid in ids:
                 if pid in g and g.get(pid).kind == "phrase":
-                    return str(pid)
+                    return k, str(pid)
+        return None
+
+    def _proc_fx_primary_source_id(self, phrase: Node | None) -> str | None:
+        slot = self._proc_fx_primary_source_slot(phrase)
+        if slot is not None:
+            return slot[1]
+        if phrase is None or not phrase.is_derived or phrase.origin is None:
+            return None
+        g = self.controller.graph
+        for pid in (phrase.origin.inputs or {}).get("phrases") or ():
+            if pid in g and g.get(pid).kind == "phrase":
+                return str(pid)
         return None
 
     def _commit_proc_fx_edit(self, ctx: Any, **kwargs: Any) -> None:
@@ -138,6 +151,18 @@ class GessoProcFxEditorMixin:
             src_id = self._proc_fx_primary_source_id(self._active_phrase())
             if src_id:
                 self.run_command(format_command("view.focus", src_id, open_editor=True), ctx=ctx, toast=False)
+
+        @nb.on_change("pfx_src_sel")
+        def _on_pfx_src_sel(ctx: Any) -> None:
+            phr = self._active_phrase()
+            slot = self._proc_fx_primary_source_slot(phr)
+            if phr is None or slot is None:
+                return
+            in_key, cur_src_id = slot
+            new_src_id = str(ctx.value("pfx_src_sel") or "").strip()
+            if not new_src_id or new_src_id == cur_src_id:
+                return
+            self._commit_proc_fx_edit(ctx, **{in_key: new_src_id})
 
         @nb.on_click("btn_pfx_recompute")
         def _on_pfx_recompute(ctx: Any) -> None:
@@ -323,19 +348,39 @@ class GessoProcFxEditorMixin:
             )
             rx -= ob_w + 6.0
 
-        # Source jump pill (`↖ <Source Name>`)
-        src_id = self._proc_fx_primary_source_id(phrase)
+        # Source jump + live Source Phrase swapper (`[↖] [Source ▼]`, `WRK-121`)
+        src_slot = self._proc_fx_primary_source_slot(phrase)
+        src_id = src_slot[1] if src_slot is not None else self._proc_fx_primary_source_id(phrase)
         if src_id is not None and cmd != "phrase.arrange":
             src_node = g.get(src_id)
-            src_w = min(132.0 if compact else 174.0, max(78.0, (rx - lx) * 0.25))
-            if lx + src_w + 6.0 < rx:
-                nb.button(
-                    "btn_pfx_goto_src",
-                    self._trunc(f"↖ {_display_name(src_node)}", src_w - 10.0, 9.6),
-                    accent=C.from_hex(0x1E293B),
-                    rect=(lx, by + 4.0, src_w, 26.0),
-                )
-                lx += src_w + 8.0
+            if src_slot is not None:
+                # Cycle-safe candidate list: exclude self and all recursive downstream dependents!
+                forbidden = {phrase.id} | set(g.downstream(phrase.id, recursive=True))
+                cand_phrases = [p for p in self._phrases() if p.id not in forbidden]
+                dd_w = min(104.0 if compact else 145.0, max(76.0, (rx - lx) * 0.25 - 29.0))
+                if lx + 26.0 + 3.0 + dd_w + 6.0 < rx:
+                    nb.button(
+                        "btn_pfx_goto_src",
+                        "↖",
+                        accent=C.from_hex(0x1E293B),
+                        rect=(lx, by + 4.0, 26.0, 26.0),
+                    )
+                    lx += 29.0
+                    src_opts = [(p.id, self._trunc(_display_name(p), dd_w - 16.0, 9.2)) for p in cand_phrases[:24]]
+                    if not any(k == src_id for k, _ in src_opts):
+                        src_opts.insert(0, (src_id, self._trunc(_display_name(src_node), dd_w - 16.0, 9.2)))
+                    nb.dropdown("pfx_src_sel", "", src_opts, value=src_id, rect=(lx, by + 4.0, dd_w, 26.0))
+                    lx += dd_w + 7.0
+            else:
+                src_w = min(132.0 if compact else 174.0, max(78.0, (rx - lx) * 0.25))
+                if lx + src_w + 6.0 < rx:
+                    nb.button(
+                        "btn_pfx_goto_src",
+                        self._trunc(f"↖ {_display_name(src_node)}", src_w - 10.0, 9.6),
+                        accent=C.from_hex(0x1E293B),
+                        rect=(lx, by + 4.0, src_w, 26.0),
+                    )
+                    lx += src_w + 8.0
 
         # Command-specific live parameter controls (strictly bounded within `[lx, rx]`)
         def _place_dd(wid: str, opts: list[tuple[str, str]], cur_v: str, w: float) -> None:

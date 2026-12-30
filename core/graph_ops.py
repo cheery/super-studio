@@ -329,14 +329,43 @@ class ProvenanceGraphOpsMixin:
                 new_meta.pop(k, None)
 
         new_origin: Derivation | ThawOrigin | None = None
-        if isinstance(src.origin, Derivation) and src.origin.command == "phrase.arrange":
+        if src.kind == "phrase" and isinstance(src.origin, Derivation) and src.origin.command.startswith("phrase."):
+            new_inputs = {k: tuple(v) for k, v in src.origin.inputs.items()}
+            # Isolate private recipe sub-nodes (`progression` text on `phrase.chords`; `k`/`n`/`rot` decimals on `phrase.euclidean`)
+            # so editing the duplicated procedural phrase never mutates the original (`BUG-135`)!
+            if src.origin.command == "phrase.chords" and "progression" in new_inputs:
+                cloned_p = tuple(
+                    cid for old_id in new_inputs["progression"] if (cid := _clone_subnode(old_id)) is not None
+                )
+                if cloned_p:
+                    new_inputs["progression"] = cloned_p
+            elif src.origin.command == "phrase.euclidean":
+                for ek in ("k", "n", "rot"):
+                    if ek in new_inputs:
+                        cloned_e = tuple(
+                            cid for old_id in new_inputs[ek] if (cid := _clone_subnode(old_id)) is not None
+                        )
+                        if cloned_e:
+                            new_inputs[ek] = cloned_e
+            new_params = deepcopy(src.origin.params)
+            try:
+                resolved_hashes = self._resolve_input_hashes(new_inputs)
+                r_hash = compute_recipe_hash(src.origin.command, resolved_hashes, src.origin.output_key, new_params)
+            except Exception:
+                r_hash = src.origin.recipe_hash
             new_origin = Derivation(
                 command=src.origin.command,
-                inputs={k: tuple(v) for k, v in src.origin.inputs.items()},
+                inputs=new_inputs,
                 output_key=src.origin.output_key,
-                params=deepcopy(src.origin.params),
-                recipe_hash=src.origin.recipe_hash,
+                params=new_params,
+                recipe_hash=r_hash,
                 invocation_hash=src.origin.invocation_hash,
+            )
+        elif src.kind == "phrase" and isinstance(src.origin, ThawOrigin):
+            new_origin = ThawOrigin(
+                source_node_id=src.origin.source_node_id,
+                source_content_hash=src.origin.source_content_hash,
+                source_command=src.origin.source_command,
             )
 
         dup_node = Node(

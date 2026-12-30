@@ -387,12 +387,21 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                 return
 
         # Hit-test clips on this lane
+        ch0_hit = max(24.0, lane_h - 18.0)
+        tail_y_off_hit = 9.0
+        tail_h_hit = max(14.0, min(20.0, ch0_hit * 0.34))
         for cl in reversed(list(tr.payload.get("clips") or ())):
             if str(cl.get("lane_id")) != lane_id:
                 continue
             sb = float(cl.get("start_beat", 0.0))
             lead_b, core_b, tail_b = self._clip_timing_beats(cl)
-            if sb - lead_b <= beat <= sb + core_b + tail_b:
+            in_core_or_lead = (sb - lead_b <= beat <= sb + core_b)
+            in_tail_ribbon = (
+                tail_b > 1e-4
+                and (sb + core_b < beat <= sb + core_b + tail_b)
+                and (tail_y_off_hit - 2.0 <= ly_in_lane <= tail_y_off_hit + tail_h_hit + 2.0)
+            )
+            if in_core_or_lead or in_tail_ribbon:
                 cid = str(cl.get("clip_id"))
                 self._tr_selected_lane_id = lane_id
                 if shift_held and btn == "left":
@@ -1023,11 +1032,14 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                     border_color=C.from_hex(0x2DD4BF),
                 )
 
-            # 2) Translucent Tail ("häntä") after musical core end
+            # 2) Slim Upper-Ribbon Translucent Tail ("häntä") after musical core end (`WRK-122`):
+            #    leaves the lower ~65% of the lane open & clickable to place the Track cursor underneath!
+            tail_y_off = 9.0
+            tail_h = max(14.0, min(20.0, ch0 * 0.34))
             if cw_tail >= 2.0:
                 sc.rounded_rect(
-                    cx_core_end - 3.0, ly + 11.0, cw_tail + 3.0, max(16.0, ch0 - 6.0), corner_radius=4.0,
-                    fill=C(100, 116, 139, 76),
+                    cx_core_end - 3.0, ly + tail_y_off, cw_tail + 3.0, tail_h, corner_radius=4.0,
+                    fill=C(100, 116, 139, 64),
                     border_width=1.0,
                     border_color=C.from_hex(0xF59E0B),
                 )
@@ -1066,15 +1078,22 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                     for bi in range(bi_start, bi_end):
                         bx_p = base_x + bi * bar_step
                         in_core = cx_core <= bx_p <= cx_core_end
+                        in_tail = bx_p > cx_core_end
                         pk = peaks[(bi * n_peaks) // n_bars]
-                        bh = max(2.0, wf_h * 0.85 * pk)
-                        sc.rounded_rect(
-                            bx_p,
-                            wf_mid - bh * 0.5,
-                            bar_w,
-                            bh,
-                            fill=wf_col if in_core else wf_tail_col,
-                        )
+                        if in_tail:
+                            t_wf_h = max(5.0, tail_h - 4.0)
+                            t_wf_mid = ly + tail_y_off + tail_h * 0.5
+                            bh = max(1.5, t_wf_h * 0.85 * pk)
+                            sc.rounded_rect(bx_p, t_wf_mid - bh * 0.5, bar_w, bh, fill=wf_tail_col)
+                        else:
+                            bh = max(2.0, wf_h * 0.85 * pk)
+                            sc.rounded_rect(
+                                bx_p,
+                                wf_mid - bh * 0.5,
+                                bar_w,
+                                bh,
+                                fill=wf_col if in_core else wf_tail_col,
+                            )
 
             self._draw_clip_trim_and_fades(sc, C, cl, cx_lead, cx_core, cx_core_end, cx_tail_end, ly, ch0, is_sel)
             # 4) Crisp vertical boundary markers for Lead-In downbeat & Tail start!
@@ -1084,10 +1103,10 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                     lead_s_disp = lead_b * 60.0 / max(30.0, self._get_bpm())
                     sc.text(cx_lead + 4.0, ly + 14.0, f"-{lead_s_disp:.1f}s", font_size=8.5, mono=True, color=C.from_hex(0x99F6E4))
             if cw_tail >= 2.0 and grid_x <= cx_core_end <= grid_right:
-                sc.rounded_rect(cx_core_end - 1.0, ly + 6.0, 2.0, ch0 + 4.0, fill=C.from_hex(0xFBBF24))
+                sc.rounded_rect(cx_core_end - 1.0, ly + 7.0, 2.0, tail_h + 4.0, fill=C.from_hex(0xFBBF24))
                 if cw_tail >= 30.0:
                     tail_s_disp = tail_b * 60.0 / max(30.0, self._get_bpm())
-                    sc.text(cx_core_end + 4.0, ly + 14.0, f"+{tail_s_disp:.1f}s", font_size=8.5, mono=True, color=C.from_hex(0xFDE68A))
+                    sc.text(cx_core_end + 4.0, ly + tail_y_off + 3.0, f"+{tail_s_disp:.1f}s", font_size=8.5, mono=True, color=C.from_hex(0xFDE68A))
 
             is_draft_cl = src_node is not None and src_node.kind == "phrase"
             cl_lbl = ("✎ " if is_draft_cl else ("▤ " if is_nested_tr else "")) + self._clip_display_label(cl)
@@ -1256,8 +1275,10 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
         )
         lx_b = tx + 8.0
         if sel_marker_obj is not None:
+            from core.kinds import beat_to_bar_and_offset
+
             mk_b = float(sel_marker_obj.get("beat", 0.0))
-            mk_bar = int(round(mk_b / max(1.0, beats_per_bar(base_ts)))) + 1
+            mk_bar, _mk_off = beat_to_bar_and_offset(mk_b, base_ts, meter_changes)
             sc.text(lx_b, bar_y + 9.0, f"▶ Marker B{mk_bar}", font_size=9.5, mono=True, bold=True, color=C.from_hex(0xFBBF24))
             lx_b += 78.0
             mk_in_w = 160.0 if not compact else 128.0

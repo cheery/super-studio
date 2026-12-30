@@ -291,3 +291,47 @@ def test_wrk120_gesso_song_form_modal_ui_and_screenshots(tmp_path: Path) -> None
             )
             _assert_no_overlap(wmap_sm, modal_ids)
             Path("/tmp/wrk120_form_modal_1024.png").write_bytes(ui_sm.render_png())
+
+
+def test_bug136_markers_honor_meter_changes_remap_snap_and_forms(tmp_path: Path) -> None:
+    """BUG-136: Markers stay anchored to musical bar numbers across `track.set_meter`/`track.remove_meter`, `track.apply_form`, and ruler right-click snapping."""
+    from core.kinds import bar_to_start_beat, beat_to_bar_and_offset, snap_beat_to_track_bar
+
+    # Mixed meter: B1..B8 in 7/4 (56 beats), B9+ in 5/4 (5 beats/bar) -> B9=56, B10=61, B17=96, B25=136
+    mcs = [{"bar": 9, "time_sig": "5/4"}]
+    assert bar_to_start_beat(9, "7/4", mcs) == 56.0
+    assert bar_to_start_beat(10, "7/4", mcs) == 61.0
+    assert bar_to_start_beat(17, "7/4", mcs) == 96.0
+    assert beat_to_bar_and_offset(96.0, "7/4", mcs) == (17, 0.0)
+    # Clicking near beat 60.2 in 5/4 snaps to B10 (61.0), NOT 9*7=63.0!
+    assert snap_beat_to_track_bar(60.2, "7/4", mcs) == 61.0
+
+    with GessoStudioApp(tmp_path / "proj_bug136", clean_starter=False, enable_audio=False) as studio:
+        tr = studio._active_track()
+        assert tr is not None
+        assert studio.run_command(f"track.set_meter {tr.id} 7/4").ok
+        # Apply Bolero Crescendo (bars 1, 9, 17, 25, 33 -> beats 0, 56, 112, 168, 224 in 7/4)
+        assert studio.run_command(f"track.apply_form {tr.id} crescendo scale=medium replace=true").ok
+        m_74 = [float(Decimal(str(m["beat"]))) for m in studio.controller.graph.get(tr.id).payload["markers"]]
+        assert m_74 == [0.0, 56.0, 112.0, 168.0, 224.0]
+
+        # Switch B9+ to 5/4 -> markers MUST remap to exact B1, B9, B17, B25, B33 in 7/4+5/4 = [0, 56, 96, 136, 176]!
+        assert studio.run_command(f"track.set_meter {tr.id} 5/4 bar=9").ok
+        m_54 = [float(Decimal(str(m["beat"]))) for m in studio.controller.graph.get(tr.id).payload["markers"]]
+        assert m_54 == [0.0, 56.0, 96.0, 136.0, 176.0], m_54
+
+        # Switch B9+ to 5/8 (2.5 beats/bar) -> B1, B9, B17, B25, B33 = [0, 56, 76, 96, 116]!
+        assert studio.run_command(f"track.set_meter {tr.id} 5/8 bar=9").ok
+        m_58 = [float(Decimal(str(m["beat"]))) for m in studio.controller.graph.get(tr.id).payload["markers"]]
+        assert m_58 == [0.0, 56.0, 76.0, 96.0, 116.0], m_58
+
+        # Applying a form directly onto a mixed-meter track ALSO lands on exact mixed-meter downbeats!
+        assert studio.run_command(f"track.apply_form {tr.id} crescendo scale=medium replace=true").ok
+        m_form_58 = [float(Decimal(str(m["beat"]))) for m in studio.controller.graph.get(tr.id).payload["markers"]]
+        assert m_form_58 == [0.0, 56.0, 76.0, 96.0, 116.0], m_form_58
+
+        # Removing the meter change at B9 restores exact 7/4 bar downbeats [0, 56, 112, 168, 224]!
+        assert studio.run_command(f"track.remove_meter {tr.id} bar=9").ok
+        m_restored = [float(Decimal(str(m["beat"]))) for m in studio.controller.graph.get(tr.id).payload["markers"]]
+        assert m_restored == [0.0, 56.0, 112.0, 168.0, 224.0], m_restored
+

@@ -731,7 +731,10 @@ class GessoVariationsMixin(GessoCounterpointMixin):
 
         if is_sel and span_w >= 26.0:
             sc.rounded_rect(x0 + 1.0, ly + 12.0, 3.0, max(12.0, ch0 - 8.0), corner_radius=1.5, fill=C.from_hex(0x38BDF8))
-            sc.rounded_rect(x1 - 4.0, ly + 12.0, 3.0, max(12.0, ch0 - 8.0), corner_radius=1.5, fill=C.from_hex(0x38BDF8))
+            has_slim_tail = (cx_tail_end - cx_core_end) >= 2.0
+            r_y = (ly + 11.0) if has_slim_tail else (ly + 12.0)
+            r_h = (max(10.0, min(20.0, ch0 * 0.34) - 4.0)) if has_slim_tail else max(12.0, ch0 - 8.0)
+            sc.rounded_rect(x1 - 4.0, r_y, 3.0, r_h, corner_radius=1.5, fill=C.from_hex(0x38BDF8))
         ob_draw = float(cl.get("offset_beats", 0.0) or 0.0)
         if abs(ob_draw) > 1e-4 and (cx_core_end - cx_core) >= 54.0:
             ob_txt = f"«{abs(ob_draw):g}b" if ob_draw < 0.0 else f"+{ob_draw:g}b»"
