@@ -16,6 +16,7 @@ def _write_project(
     clips: int = 2,
     time_sig: str = "4/4",
     meter_changes: list[dict[str, object]] | None = None,
+    notes: str = "",
 ) -> None:
     proj_dir.mkdir(parents=True, exist_ok=True)
     clip_list = [
@@ -25,20 +26,22 @@ def _write_project(
     tr_payload: dict[str, object] = {"length_bars": 8 if clips else 0, "time_sig": time_sig, "clips": clip_list}
     if meter_changes:
         tr_payload["meter_changes"] = meter_changes
-    data = {
-        "nodes": {
-            "bpm": {"id": "bpm", "kind": "decimal", "payload": {"value": str(bpm)}},
-            "key": {"id": "key", "kind": "text", "payload": {"text": key}},
-            "title": {"id": "title", "kind": "text", "payload": {"text": title}},
-            "p1": {"id": "p1", "kind": "phrase", "payload": {"length_bars": 4, "notes": []}},
-            "track_song": {
-                "id": "track_song",
-                "kind": "track",
-                "payload": tr_payload,
-            },
+    nodes: dict[str, object] = {
+        "bpm": {"id": "bpm", "kind": "decimal", "payload": {"value": str(bpm)}},
+        "key": {"id": "key", "kind": "text", "payload": {"text": key}},
+        "title": {"id": "title", "kind": "text", "payload": {"text": title}},
+        "p1": {"id": "p1", "kind": "phrase", "payload": {"length_bars": 4, "notes": []}},
+        "track_song": {
+            "id": "track_song",
+            "kind": "track",
+            "payload": tr_payload,
         },
-        "tags": {"project.bpm": "bpm", "project.key": "key", "project.title": "title"},
     }
+    tags: dict[str, str] = {"project.bpm": "bpm", "project.key": "key", "project.title": "title"}
+    if notes:
+        nodes["notes"] = {"id": "notes", "kind": "text", "payload": {"value": notes}}
+        tags["project.notes"] = "notes"
+    data = {"nodes": nodes, "tags": tags}
     (proj_dir / "studio.json").write_text(json.dumps(data), encoding="utf-8")
 
 
@@ -140,3 +143,25 @@ def test_album_status_reports_time_signatures_and_meter_changes(tmp_path: Path) 
     assert "Tahti" in txt
     assert "3/4" in txt and "6/8" in txt and "4/4→7/8" in txt
     assert "kaikki 4/4:ssä" not in txt
+
+
+def test_album_status_shows_project_notes(tmp_path: Path) -> None:
+    projs = tmp_path / "projects"
+    albs = tmp_path / "albums"
+    projs.mkdir()
+    albs.mkdir()
+
+    _write_project(
+        projs / "happosamba",
+        title="Happosamba",
+        bpm=138,
+        time_sig="5/4",
+        key="D phrygian",
+        clips=6,
+        notes="Cyberpunk-industrial 4-vs-5 polyrytmi — Acid 303 & Cyber Güiro.\nToinen rivi piiloon.",
+    )
+    inv = build_inventory(projs, albs)
+    assert inv["uncollected"][0]["notes"].startswith("Cyberpunk-industrial")
+    txt = format_report(inv)
+    assert "↳ Cyberpunk-industrial 4-vs-5 polyrytmi — Acid 303 & Cyber Güiro." in txt
+    assert "Toinen rivi piiloon." not in txt

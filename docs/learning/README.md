@@ -26,6 +26,7 @@ Tänne kerätään tiiviitä, pysyviä oppaita musiikintekoon, luovaan prosessii
 | 16 | [Siirtymät, saumat ja orgaaninen virtaus (irti legopalikoista)](16-siirtymat-saumat-ja-virtaus.md) | Miksi DAW-musiikki kuulostaa legopalikoilta, 6 keinoa sulattaa saumat, **Etuhäntä (`◀L`) & Takahäntä (`T▶`)** vs. `Siirtymät`-raita, harmonisesti lukittu `gestate_whoosh_v1`, *ear candy* -sääntö ja 10 min harjoitus. |
 | 17 | [Loopista ja hyvästä luonnoksesta täyspitkäksi kappaleeksi](17-loopista-ja-luonnoksesta-kappaleeksi.md) | 3 yleisintä loop-lukkoa, 5 osan reseptikirja (Intro, A1 vs. kasvava A2, kontrastinen B, siirtymähengitys, introon palaava Outro), 3 oikeaa mallikaarta (*Terän haaste*, *Keväinen aamu*, *Koneiston nokturno*) + *HipHop Noir* -kaava, 6 Super Studio -työkalua ja 20 min harjoitus. |
 | 18 | [Harmoniaikkunat ja modaaliset valonpilkahdukset](18-harmoniaikkunat-ja-modaaliset-valonpilkahdukset.md) | 5 tehokkainta harmoniaikkunaa (mm. molli → `bVI`-kuutamoikkuna *Koneiston nokturnossa* & duuri → lyydinen lasi-ikkuna *Keväisessä aamussa*), 4 sisäänmenotyyliä (`Pivot`/`Parallel`/`Dom V7`/`Direct`), kultainen `V7`-paluuovi, sovitusilma, `♫ Chd → → Mod` & `♫ Chords` -raita sekä 15 min harjoitus. |
+| 19 | [Referenssibiisien analyyttinen käyttö (menettämättä omaa ääntä)](19-referenssibiisien-analyyttinen-kaytto.md) | 2–3 maailman ristiinpölytys (omat vanhat biisit, studion yhteiset teokset & musiikkimuisti), 5 analyysilinssiä (rakenne, tiheys, LUFS-tasattu taajuustasapaino `∿ Scope`, tila & makrodynamiikka), `studio_info.py` + `Ref`-raita + `↓ Pull` + sketsialbumivertailu, 3 referenssiansaa ja 15 min harjoitus. |
 
 Katso myös [README.md](../../README.md) (*Muusikon kenttäopas Super Studioon*) — siellä on Super Studion mallikohtaiset niksit (rekisterit, 3D-huone, syvä baritoni / basso profundo ja suomenkielinen lyriikka).
 
@@ -36,8 +37,8 @@ Kun haluat kehittää taitoja järjestelmällisesti, etene tässä järjestykses
 1. **Rakenne ja sovitus** — [opas 02](02-vanhat-projektit-ja-rakenne.md), [opas 03](03-vahentava-sovittaminen.md), [opas 16](16-siirtymat-saumat-ja-virtaus.md) & [opas 17](17-loopista-ja-luonnoksesta-kappaleeksi.md)
 2. **Soundivalinta ja sound design** — [opas 04](04-soundivalinta-ja-sound-design.md)
 3. **Rytmi, groove ja basson suhde rumpuihin** — [opas 05](05-rytmi-groove-ja-basso.md) & [opas 12](12-tahtilajit-painovoima-ja-rytminen-liike.md)
-4. **Miksaus ja tilantuntu** — [opas 06](06-miksaus-ja-tilantuntu.md) *(+ perusniksit [README.md](../../README.md):ssä)*
-5. **Viimeistely ja masterointi** — [opas 07](07-viimeistely-ja-masterointi.md)
+4. **Miksaus ja tilantuntu** — [opas 06](06-miksaus-ja-tilantuntu.md) & [opas 19](19-referenssibiisien-analyyttinen-kaytto.md) *(+ perusniksit [README.md](../../README.md):ssä)*
+5. **Viimeistely ja masterointi** — [opas 07](07-viimeistely-ja-masterointi.md) & [opas 19](19-referenssibiisien-analyyttinen-kaytto.md)
 
 ## Tulevia aiheita (lisätään asteittain biisien myötä)
 
@@ -45,4 +46,3 @@ Nämä aiheet on kirjattu talteen tulevia työpajoja varten — jokainen kirjoit
 
 - **Melodian kaari, fraseeraus ja rytminen komplementaarisuus** — pitkän laulavan melodian muoto (huippupiste, hengitystauot, jännitesävelet vs. sointusävelet) ja kahden melodian vuorottelu ilman tappelua.
 - **Makrodynamiikka ja etu-/takakeno (*push & pull*)** — koko kappaleen energiakaari ja kontrasti hiljaisen ja ison osan välillä, sekä millisekuntisiirrot (`micro_offset_ms`, `volume`-nuottikuoret) tunnelman muuttajina.
-- **Referenssibiisien analyyttinen käyttö (menettämättä omaa ääntä)** — pari [oppaalle 01](01-luova-autonomia-ja-oma-aani.md) ja [oppaalle 06](06-miksaus-ja-tilantuntu.md): rakenteen, bassotason, tilan ja dynamiikan vertailu omaa kompassia suojelemalla.

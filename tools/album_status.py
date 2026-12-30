@@ -115,6 +115,7 @@ class ProjectStatus:
     modified_date: str
     category: str  # "uncollected" | "in_album" | "album_container" | "sketch_empty"
     albums: tuple[str, ...]
+    notes: str = ""
 
 
 def _extract_project_from_source_wav(raw_path: str) -> str:
@@ -235,6 +236,11 @@ def _inspect_project(proj_dir: Path, album_key_map: dict[str, list[str]]) -> Pro
         title_s = str(tp_n.get("text") or tp_n.get("value") or "").strip()
     if not title_s:
         title_s = proj_dir.name.replace("_", " ").strip()
+    notes_s = ""
+    notes_n = _tag_node("project.notes")
+    if isinstance(notes_n, dict):
+        np_n = notes_n.get("payload") or {}
+        notes_s = str(np_n.get("text") or np_n.get("value") or "").strip()
 
     # Track stats (prefer `track_song`, else track with most clips)
     tracks = [n for n in node_map.values() if isinstance(n, dict) and n.get("kind") == "track"]
@@ -329,6 +335,7 @@ def _inspect_project(proj_dir: Path, album_key_map: dict[str, list[str]]) -> Pro
         modified_date=mtime,
         category=category,
         albums=tuple(matched_albums),
+        notes=notes_s,
     )
 
 
@@ -414,6 +421,13 @@ def format_report(inv: dict[str, Any], *, show_all: bool = False) -> str:
                 f"{m_str[:8]:<8} {p['key'][:10]:<10} {p['bars']:>6d} {_fmt_mmss(p['est_duration_sec']):>6} "
                 f"{p['clip_count']:>6d} {p['modified_date']:<10}"
             )
+            raw_notes = str(p.get("notes") or "").strip()
+            if raw_notes:
+                first_line = next((ln.strip() for ln in raw_notes.splitlines() if ln.strip()), "")
+                if first_line:
+                    if len(first_line) > 105:
+                        first_line = first_line[:102].rstrip() + "..."
+                    lines.append(f"      ↳ {first_line}")
         mc = inv.get("meter_counts") or {}
         if mc:
             m_summary = ", ".join(f"{k} ({v})" for k, v in mc.items())
