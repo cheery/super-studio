@@ -59,14 +59,38 @@ class CmdProceduralLabMixin:
 
         if v == "node.replace":
             if len(args) < 2:
-                raise ValueError("Usage: node.replace <old_id> <new_id> [delete_old=false]")
+                raise ValueError("Usage: node.replace <old_id> <new_id> [delete_old=false] [splice=false]")
             old_id = self._resolve_node_ref(args[0])
             new_id = self._resolve_node_ref(args[1])
             del_old = _as_bool(kw.get("delete_old"), False)
+            do_splice = _as_bool(kw.get("splice"), False)
+            if do_splice:
+                if del_old:
+                    raise ValueError("Cannot pass `delete_old=true` with `splice=true` (parent is still an input to the spliced child)")
+                res = c.splice_node(old_id, {"new_id": new_id})
+                self._call_hook("on_node_replaced", old_id, new_id)
+                rw = int(res.get("rewired_count", 0))
+                canon = format_command("node.splice", old_id, new_id)
+                return f"Spliced {new_id} into {old_id} refs ({rw} rewired)", res, True, canon
             res = c.replace_node(old_id, {"new_id": new_id, "delete_old": del_old})
             self._call_hook("on_node_replaced", old_id, new_id)
             canon = format_command("node.replace", old_id, new_id, delete_old=del_old)
             return f"Replaced {old_id} -> {new_id}", res, True, canon
+
+        if v == "node.splice":
+            if len(args) < 2:
+                raise ValueError("Usage: node.splice <parent_id> <derived_child_id>")
+            old_id = self._resolve_node_ref(args[0])
+            new_id = self._resolve_node_ref(args[1])
+            res = c.splice_node(old_id, {"new_id": new_id})
+            self._call_hook("on_node_replaced", old_id, new_id)
+            rw = int(res.get("rewired_count", 0))
+            casc = len(res.get("cascaded_ids") or ())
+            extra = f" (+{casc} cascaded)" if casc else ""
+            canon = format_command("node.splice", old_id, new_id)
+            if rw == 0:
+                return f"No external refs on {old_id} to rewire into {new_id}", res, False, canon
+            return f"Spliced {new_id} into {old_id} refs ({rw} rewired{extra})", res, True, canon
 
         if v == "node.duplicate":
             if len(args) < 1:

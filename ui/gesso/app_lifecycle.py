@@ -288,13 +288,13 @@ class GessoAppLifecycleMixin:
             items.append(("♪ Open Editor", format_command("view.focus", nid, open_editor=True), 0x38BDF8))
             items.append(("→ Continue New Phrase", format_command("phrase.continue", nid, open=True), 0x0EA5E9))
             items.append((
-                "Transpose -12 & Replace",
-                format_command("phrase.transpose", nid, semitones=-12, replace_id=nid),
+                "Transpose -12 (Octave ↓)",
+                format_command("phrase.transpose", nid, semitones=-12),
                 0xA855F7,
             ))
             items.append((
-                "Transpose +12 & Replace",
-                format_command("phrase.transpose", nid, semitones=12, replace_id=nid),
+                "Transpose +12 (Octave ↑)",
+                format_command("phrase.transpose", nid, semitones=12),
                 0xA855F7,
             ))
             items.append((
@@ -375,20 +375,58 @@ class GessoAppLifecycleMixin:
             else (1 if (items and "Open " in items[0][0]) else 0)
         )
         items.insert(ins_at, ("✦ Duplicate as New", format_command("node.duplicate", nid), 0x10B981))
+        # Direct 1-click Splice shortcut when right-clicking a derived child whose same-kind parent has external refs (`SPEC-106`)
+        splice_parent = self._spliceable_parent_for_child(node)
+        if splice_parent is not None:
+            p_id, ext_cnt = splice_parent
+            p_lbl = _display_name(self.controller.graph.get(p_id))
+            p_short = (p_lbl[:14] + "…") if len(p_lbl) > 15 else p_lbl
+            items.insert(
+                ins_at + 1,
+                (f"↳ Splice Into {p_short} ({ext_cnt})", format_command("node.splice", p_id, nid), 0x06B6D4),
+            )
         return items
 
-    def _replaceable_named_nodes(self, node: Node) -> list[tuple[str, str]]:
-        """Return cycle-safe `(node_id, display_name)` candidates of the same `kind` with a user name."""
+    def _spliceable_parent_for_child(self, node: Node) -> tuple[str, int] | None:
+        """Return `(parent_id, external_ref_count)` if `node` is a derived child that can splice into a same-kind parent's refs (`SPEC-106`)."""
+        if not node.is_derived or node.origin is None or not hasattr(node.origin, "inputs"):
+            return None
         g = self.controller.graph
-        out: list[tuple[str, str]] = []
-        for cand in g.named_nodes(kind=node.kind):
+        up_of_child = set(g.upstream(node.id, recursive=True, include_structural=True))
+        for ids in (node.origin.inputs or {}).values():
+            for pid in ids:
+                if pid not in g or pid == node.id:
+                    continue
+                pnode = g.get(pid)
+                if pnode.kind != node.kind:
+                    continue
+                down_of_p = set(g.downstream(pid, recursive=True))
+                exclude_ids = {node.id} | (down_of_p & up_of_child)
+                ext_nodes = [
+                    d for d in g.downstream(pid, recursive=False) if d not in exclude_ids
+                ]
+                ext_tags = [t for t, tgt in g._tags.items() if tgt == pid]
+                ext_cnt = len(ext_nodes) + len(ext_tags)
+                if ext_cnt >= 1:
+                    return pid, ext_cnt
+        return None
+
+    def _replaceable_named_nodes(self, node: Node) -> list[tuple[str, str]]:
+        """Return cycle-safe `(node_id, display_name)` candidates: chained same-kind descendants (`↳ `) first, then siblings (`SPEC-106`)."""
+        g = self.controller.graph
+        chained: list[tuple[str, str]] = []
+        siblings: list[tuple[str, str]] = []
+        for cand in g.nodes(kind=node.kind):
             if cand.id == node.id:
                 continue
-            if node.id in g.upstream(cand.id, recursive=True, include_structural=True):
-                continue
             lbl = _display_name(cand)
-            out.append((cand.id, (lbl[:18] + "…") if len(lbl) > 19 else lbl))
-        return out
+            if node.id in g.upstream(cand.id, recursive=True, include_structural=True):
+                short = (lbl[:16] + "…") if len(lbl) > 17 else lbl
+                chained.append((cand.id, f"↳ {short}"))
+            elif cand.name:
+                short = (lbl[:18] + "…") if len(lbl) > 19 else lbl
+                siblings.append((cand.id, short))
+        return chained + siblings
 
     def _logical_viewport(self, ctx: Any | None = None) -> tuple[float, float]:
         """Return viewport size in logical screen pixels (matching `ScreenCanvas`, `Widget.rect`, and `HitRegion`)."""
@@ -410,8 +448,8 @@ class GessoAppLifecycleMixin:
         actions_y = 118.0 if replace_opts else 86.0
         vw, vh = self._logical_viewport()
         mw = 326.0
-        vis_items = items[:16]
-        row_step = 28.0 if len(vis_items) > 12 else 32.0
+        vis_items = (items[:17] + [items[-1]]) if len(items) > 18 else items[:18]
+        row_step = 26.0 if len(vis_items) > 15 else (28.0 if len(vis_items) > 12 else 32.0)
         mh = actions_y + len(vis_items) * row_step + 8.0
         mx = max(8.0, min(screen_x, vw - mw - 8.0))
         my = max(44.0, min(screen_y, vh - mh - 42.0))

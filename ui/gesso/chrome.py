@@ -105,8 +105,8 @@ class GessoChromeMixin(GessoChromeModalsMixin):
 
         iy = my + actions_y
         row_step = float(menu.get("row_step", 32.0))
-        btn_h = 24.0 if row_step < 30.0 else 27.0
-        for idx, (label, cmd_line, accent_hex) in enumerate(items[:16]):
+        btn_h = 22.0 if row_step <= 26.0 else (24.0 if row_step < 30.0 else 27.0)
+        for idx, (label, cmd_line, accent_hex) in enumerate(items[:18]):
             verb_hint = cmd_line.split(" ")[0]
             btn_text = f"{label}   [{verb_hint}]"
             nb.button(

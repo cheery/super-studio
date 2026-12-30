@@ -1296,10 +1296,14 @@ class GessoMixHandlersMixin:
                 old_id = str(self._context_menu["node_id"])
                 new_id = self._ctx_replace_target
                 self._context_menu = None
-                self.run_command(format_command("node.replace", old_id, new_id), ctx=ctx)
+                g = self.controller.graph
+                if old_id in g and new_id in g and old_id in g.upstream(new_id, recursive=True, include_structural=True):
+                    self.run_command(format_command("node.splice", old_id, new_id), ctx=ctx)
+                else:
+                    self.run_command(format_command("node.replace", old_id, new_id), ctx=ctx)
 
-        # Register up to 16 universal NodeContextMenu action button handlers (`BUG-027`)
-        for _i in range(16):
+        # Register up to 18 universal NodeContextMenu action button handlers (`BUG-027`, `WRK-123`)
+        for _i in range(18):
             def _make_ctx_handler(idx: int) -> Any:
                 def _handler(ctx: Any) -> None:
                     menu = self._context_menu

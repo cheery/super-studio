@@ -784,7 +784,46 @@ class ProvenanceGraph(ProvenanceGraphOpsMixin):
         self._push_undo()
         self._nodes = candidate_nodes
         self._tags = candidate_tags
+        self._invalidate_caches()
         return self._nodes[new_id]
+
+    def splice_derived_node(self, old_id: str, new_id: str) -> tuple[Node, int]:
+        """Splice a derived descendant `new_id` cleanly between `old_id` and `old_id`'s external consumers (`SPEC-106`).
+
+        Rewires every external downstream node and named tag pointing at `old_id` onto `new_id` in 1 atomic
+        Undo step while preserving the entire derivation chain `old_id -> ... -> new_id` acyclic and intact.
+        Returns `(new_node, rewired_count)`.
+        """
+        old_node = self.get(old_id)
+        new_node = self.get(new_id)
+        if old_id == new_id:
+            raise PayloadValidationError(f"Cannot splice node `{old_id}` into itself")
+        if old_node.kind != new_node.kind:
+            raise PayloadValidationError(
+                f"Cannot splice `{new_id}` (kind `{new_node.kind}`) into `{old_id}` (kind `{old_node.kind}`)"
+            )
+        up_of_new = set(self.upstream(new_id, recursive=True, include_structural=True))
+        if old_id not in up_of_new:
+            raise PayloadValidationError(
+                f"Node `{new_id}` is not a derived descendant of `{old_id}` — use `node.replace` for unrelated nodes"
+            )
+        down_of_old = set(self.downstream(old_id, recursive=True))
+        chain_between = down_of_old & up_of_new
+        exclude_ids = {new_id} | chain_between
+
+        # Count external consumers (direct downstream nodes outside the chain + named tags on `old_id`)
+        direct_ext_nodes = [
+            nid
+            for nid in self.downstream(old_id, recursive=False)
+            if nid not in exclude_ids
+        ]
+        direct_ext_tags = [t for t, target in self._tags.items() if target == old_id]
+        rewired_count = len(direct_ext_nodes) + len(direct_ext_tags)
+        if rewired_count == 0:
+            return new_node, 0
+
+        res_node = self.replace_node(old_id, new_id, delete_old=False, exclude_ids=tuple(sorted(exclude_ids)))
+        return res_node, rewired_count
 
     # ------------------------------------------------------------------
     # Source (editable) nodes

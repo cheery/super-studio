@@ -953,6 +953,21 @@ class StudioApp(StudioCommandsMixin):
             self._save()
             return {"node": self._serialize_node(node), "state": self.get_state()}
 
+    def splice_node(self, old_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            new_id = str(body["new_id"])
+            node, rewired = self.graph.splice_derived_node(old_id, new_id)
+            cascaded: tuple[str, ...] = ()
+            if rewired > 0 and node.kind == "phrase":
+                cascaded = self.runner.cascade_stale_procedural_phrases(self.graph, new_id)
+            self._save()
+            return {
+                "node": self._serialize_node(node),
+                "rewired_count": int(rewired),
+                "cascaded_ids": list(cascaded),
+                "state": self.get_state(),
+            }
+
     def command_derive_decimal(self, body: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             node = self.runner.derive_decimal_transform(
