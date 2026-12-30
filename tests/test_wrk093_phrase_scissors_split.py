@@ -195,3 +195,84 @@ def test_wrk093_headless_scissors_tool_hover_guide_and_click_chain_png(tmp_path:
             ui.apply(app.notebook.build_update_messages())
             assert getattr(app, "_pr_cut_mode", False) is False
             assert app.view_mode == "editor"
+
+
+def test_wrk114_phrase_split_live_provenance_cascade_recompute_and_fx_bar(tmp_path: Path) -> None:
+    """WRK-114 (`SPEC-100`): Splitting a derived phrase creates live `phrase.split` derivations (`left`/`right`) with DAG lineage, live cascade, recompute, chained splits, and `ƒ SPLIT` FX strip."""
+    gesso = pytest.importorskip("gesso")
+    with GessoStudioApp(tmp_path / "proj_wrk114_split", clean_starter=True, enable_audio=False) as app:
+        g = app.controller.graph
+        # Build a 4-bar chord phrase -> derive a 4-bar arpeggio (`phrase.arpeggiate`)
+        r_ch = app.run_command('phrase.chords "I | V | vi | IV" voicing=close', toast=False)
+        assert r_ch.ok
+        ch_id = str(r_ch.data["node"]["id"])
+        r_arp = app.run_command(f"phrase.arpeggiate {ch_id} pattern=up rate=0.5 octaves=1", toast=False)
+        assert r_arp.ok
+        arp_id = str(r_arp.data["node"]["id"])
+
+        # POS-01: Split derived `phrase.arpeggiate` at beat 8 (2b + 2b) -> live `phrase.split` derivations in 1 Undo!
+        undo_before = len(g._undo_stack)
+        r_sp = app.run_command(f"phrase.split {arp_id} beat=8", toast=False)
+        assert r_sp.ok
+        assert r_sp.data["kept_original"] is True
+        assert r_sp.data["derived"] is True
+        assert len(g._undo_stack) == undo_before + 1
+        l_id = str(r_sp.data["left_phrase_id"])
+        r_id = str(r_sp.data["right_phrase_id"])
+        ln = g.get(l_id)
+        rn = g.get(r_id)
+        assert ln.is_derived and ln.origin is not None and ln.origin.command == "phrase.split" and ln.origin.output_key == "left"
+        assert rn.is_derived and rn.origin is not None and rn.origin.command == "phrase.split" and rn.origin.output_key == "right"
+        assert ln.origin.inputs == {"phrase": (arp_id,)}
+        assert rn.origin.inputs == {"phrase": (arp_id,)}
+        assert float(ln.origin.params["cut_beat"]) == pytest.approx(8.0)
+        assert ln.payload["length_bars"] == "2" and rn.payload["length_bars"] == "2"
+
+        # Live parent derivation edit (`pattern=up -> down`) cascades automatically into BOTH split halves!
+        old_l_pitches = [int(n["pitch"]) for n in ln.payload["notes"]]
+        old_r_pitches = [int(n["pitch"]) for n in rn.payload["notes"]]
+        assert app.run_command(f"phrase.edit_derivation {arp_id} pattern=down", toast=False).ok
+        assert not g.is_stale(l_id) and not g.is_stale(r_id)
+        assert [int(n["pitch"]) for n in g.get(l_id).payload["notes"]] != old_l_pitches
+        assert [int(n["pitch"]) for n in g.get(r_id).payload["notes"]] != old_r_pitches
+
+        # Upstream raw source edit marks `arp_id`, `l_id`, `r_id` STALE -> `node.recompute r_id` topologically refreshes both!
+        prog_id = g.get(ch_id).origin.inputs["progression"][0]
+        assert app.run_command(f'node.set {prog_id} "I | IV | V | I"', toast=False).ok
+        assert g.is_stale(ch_id) and g.is_stale(arp_id) and g.is_stale(r_id)
+        assert app.run_command(f"node.recompute {r_id}", toast=False).ok
+        assert not g.is_stale(ch_id) and not g.is_stale(arp_id) and not g.is_stale(r_id)
+
+        # POS-02: Chained split on `r_id` (`beat=4`) preserves full lineage (`ch_id -> arp_id -> r_id -> r2_id`)
+        r_sp2 = app.run_command(f"phrase.split {r_id} beat=4", toast=False)
+        assert r_sp2.ok and r_sp2.data["derived"] is True
+        r2_id = str(r_sp2.data["right_phrase_id"])
+        assert g.get(r2_id).origin.inputs == {"phrase": (r_id,)}
+        assert g.get(r2_id).payload["length_bars"] == "1"
+        assert app.run_command("history.undo", toast=False).ok
+        assert r2_id not in g
+
+        # Live `ƒ SPLIT` FX bar in Phrase Editor (`Cut −`/`Cut +` adjusts `cut_beat` live in 1 Undo!)
+        assert app.run_command(f"view.focus {r_id} open_editor=true", toast=False).ok
+        with gesso.HeadlessSession(app.notebook, 1280, 720, software=True) as ui:
+            msgs = app.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert "btn_pfx_goto_src" in wmap and "btn_pfx_sp_dec" in wmap and "btn_pfx_sp_inc" in wmap
+            Path("/tmp/wrk114_split_fx_bar_1280.png").write_bytes(ui.render_png())
+            rb = wmap["btn_pfx_sp_inc"]["rect"]
+            ui.click(rb[0] + rb[2] * 0.5, rb[1] + rb[3] * 0.5)
+            assert float(g.get(r_id).origin.params["cut_beat"]) == pytest.approx(12.0)
+            assert g.get(r_id).payload["length_bars"] == "1"
+            assert app.run_command("history.undo", toast=False).ok
+            assert float(g.get(r_id).origin.params["cut_beat"]) == pytest.approx(8.0)
+
+        # NEG-01: Unreferenced raw phrase with `derived=true` creates live derived split; `keep_orig=false derived=true` fails closed
+        r_raw = app.run_command('phrase.create "Raw Jam" bars=4', toast=False)
+        raw_id = str(r_raw.data["node"]["id"])
+        assert app.run_command(f"note.add {raw_id} start=0 dur=2 pitch=60", toast=False).ok
+        assert not app.run_command(f"phrase.split {raw_id} beat=8 keep_orig=false derived=true", toast=False).ok
+        r_raw_der = app.run_command(f"phrase.split {raw_id} beat=8 derived=true", toast=False)
+        assert r_raw_der.ok and r_raw_der.data["derived"] is True and r_raw_der.data["kept_original"] is True
+        assert g.get(str(r_raw_der.data["left_phrase_id"])).origin.command == "phrase.split"
+

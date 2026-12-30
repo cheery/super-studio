@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 
+from core.tempo_map import MAX_TEMPO_BPM, MIN_TEMPO_BPM, clamp_bpm
 from core.track_harmony import is_chord_lane, reorder_track_lanes_preserving_chords
 from .shared import *  # noqa: F401,F403
 
@@ -1036,24 +1037,76 @@ class CmdTrackMixerMixin(CmdMixerFxMixin):
             return f"Point #{idx} interp = {nxt_i}", res, True, format_command("curve.toggle_interp", cid, idx=idx)
 
         if v == "curve.apply_preset":
+            valid_presets = (*AUTOMATION_PRESETS, "flat")
             if len(args) < 1 or "preset" not in kw:
-                raise ValueError(f"Usage: curve.apply_preset <curve_id> preset={'|'.join(AUTOMATION_PRESETS)} [dur=...]")
+                raise ValueError(f"Usage: curve.apply_preset <curve_id> preset={'|'.join(valid_presets)} [dur=...]")
             cid = self._resolve_node_ref(args[0])
             cn = g.get(cid)
             if cn.kind != "curve":
                 raise TypeError(f"Expected `curve` node, got `{cn.kind}` ({cid})")
             pkey = str(kw["preset"]).strip().lower()
-            if pkey not in AUTOMATION_PRESETS:
-                raise ValueError(f"Unknown automation preset `{pkey}` (valid: {', '.join(AUTOMATION_PRESETS)})")
-            spec = AUTOMATION_PRESETS[pkey]
+            if pkey not in valid_presets:
+                raise ValueError(f"Unknown automation preset `{pkey}` (valid: {', '.join(valid_presets)})")
             cp = cn.payload_copy()
             cur_pts = list(cp.get("points") or [])
             default_dur = max((float(pt.get("beat", 0.0)) for pt in cur_pts), default=4.0)
             dur = max(0.5, float(kw["dur"])) if "dur" in kw else max(1.0, default_dur)
-            cp["points"] = [{"beat": round(f * dur, 4), "value": val, "interp": "linear"} for f, val in spec["points"]]
-            cp["unit"] = spec["unit"]
+            tp = str(cp.get("target_param") or "").strip().lower()
+            cur_unit = str(cp.get("unit") or "").strip().lower()
+
+            if tp == "bpm" or (not tp and cur_unit == "bpm"):
+                if pkey in ("pan_lr", "pan_rl"):
+                    raise ValueError(f"Preset `{pkey}` is not valid for a BPM tempo curve")
+                bn = g.get_tag_node("project.bpm")
+                base_bpm = clamp_bpm(float(bn.as_decimal())) if (bn is not None and bn.kind == "decimal") else 120.0
+                bpm_shapes: dict[str, tuple[str, list[tuple[float, float]]]] = {
+                    "fade_in": ("Accel ↑", [(0.0, base_bpm), (1.0, clamp_bpm(base_bpm + 20.0))]),
+                    "fade_out": ("Ritard ↓", [(0.0, base_bpm), (1.0, clamp_bpm(base_bpm - 20.0))]),
+                    "boost": ("Push +", [(0.0, base_bpm), (0.25, clamp_bpm(base_bpm + 12.0)), (0.75, clamp_bpm(base_bpm + 12.0)), (1.0, base_bpm)]),
+                    "duck": ("Dip −", [(0.0, base_bpm), (0.20, clamp_bpm(base_bpm - 16.0)), (0.80, clamp_bpm(base_bpm - 16.0)), (1.0, base_bpm)]),
+                    "flat": ("= Base BPM", [(0.0, base_bpm), (1.0, base_bpm)]),
+                }
+                lbl_out, pts_spec = bpm_shapes[pkey]
+                cp["points"] = [{"beat": round(f * dur, 4), "value": round(val, 2), "interp": "linear"} for f, val in pts_spec]
+                cp["unit"] = "bpm"
+            elif tp.startswith("send.") or (not tp and cur_unit == "send"):
+                if pkey in ("pan_lr", "pan_rl"):
+                    raise ValueError(f"Preset `{pkey}` is not valid for a Send level curve")
+                send_shapes: dict[str, tuple[str, list[tuple[float, float]]]] = {
+                    "fade_in": ("Ramp ↑", [(0.0, 0.0), (1.0, 0.85)]),
+                    "fade_out": ("Ramp ↓", [(0.0, 0.85), (1.0, 0.0)]),
+                    "boost": ("Throw", [(0.0, 0.0), (0.15, 0.95), (0.85, 0.95), (1.0, 0.0)]),
+                    "duck": ("Dip", [(0.0, 0.85), (0.20, 0.0), (0.80, 0.0), (1.0, 0.85)]),
+                    "flat": ("Flat", [(0.0, 0.5), (1.0, 0.5)]),
+                }
+                lbl_out, pts_spec = send_shapes[pkey]
+                cp["points"] = [{"beat": round(f * dur, 4), "value": val, "interp": "linear"} for f, val in pts_spec]
+                cp["unit"] = "send"
+            elif tp.startswith("vocal.") or tp.startswith("knob.") or ":knob." in tp or (not tp and cur_unit in ("norm", "prob", "ratio")):
+                if pkey in ("pan_lr", "pan_rl"):
+                    raise ValueError(f"Preset `{pkey}` is not valid for a normalized parameter curve")
+                norm_shapes: dict[str, tuple[str, list[tuple[float, float]]]] = {
+                    "fade_in": ("Ramp ↑", [(0.0, 0.0), (1.0, 1.0)]),
+                    "fade_out": ("Ramp ↓", [(0.0, 1.0), (1.0, 0.0)]),
+                    "boost": ("Peak", [(0.0, 0.5), (0.25, 0.9), (0.75, 0.9), (1.0, 0.5)]),
+                    "duck": ("Dip", [(0.0, 0.8), (0.20, 0.2), (0.80, 0.2), (1.0, 0.8)]),
+                    "flat": ("Flat", [(0.0, 0.5), (1.0, 0.5)]),
+                }
+                lbl_out, pts_spec = norm_shapes[pkey]
+                cp["points"] = [{"beat": round(f * dur, 4), "value": val, "interp": "linear"} for f, val in pts_spec]
+                if not cp.get("unit"):
+                    cp["unit"] = "norm"
+            elif pkey == "flat":
+                flat_v = 0.0
+                lbl_out = "Flat"
+                cp["points"] = [{"beat": 0.0, "value": flat_v, "interp": "linear"}, {"beat": round(dur, 4), "value": flat_v, "interp": "linear"}]
+            else:
+                spec = AUTOMATION_PRESETS[pkey]
+                lbl_out = str(spec["label"])
+                cp["points"] = [{"beat": round(f * dur, 4), "value": val, "interp": "linear"} for f, val in spec["points"]]
+                cp["unit"] = spec["unit"]
             res = c.update_node(cid, {"payload": cp})
-            return f"Applied `{spec['label']}` preset to {cid}", res, True, format_command("curve.apply_preset", cid, preset=pkey, dur=dur)
+            return f"Applied `{lbl_out}` preset to {cid}", res, True, format_command("curve.apply_preset", cid, preset=pkey, dur=dur)
 
         if v == "track.render":
             if len(args) < 1:

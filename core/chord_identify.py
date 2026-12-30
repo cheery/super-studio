@@ -288,6 +288,7 @@ def extract_progression_from_phrase(
         chords_per_bar=1,
         slots=slots,
         melody_fit=None,
+        time_sig=ts,
     )
 
 

@@ -821,29 +821,33 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
                 self._pr_synced_view_saved = saved_vm
                 if proc_mode is not None:
                     self.phrase_view_mode = proc_mode
-                elif prev_pid is not None or saved_vm != "piano" or self.phrase_view_mode in ("chords", "euclid"):
+                elif prev_pid is not None or saved_vm != "piano" or self.phrase_view_mode in ("chords", "euclid", "board"):
                     self.phrase_view_mode = saved_vm
             elif saved_vm != prev_saved and proc_mode is None:
                 self._pr_synced_view_saved = saved_vm
                 self.phrase_view_mode = saved_vm
-            if proc_mode is None and self.phrase_view_mode in ("chords", "euclid"):
+            if proc_mode is None and self.phrase_view_mode in ("chords", "euclid", "board"):
                 self.phrase_view_mode = saved_vm
-            elif proc_mode == "chords" and self.phrase_view_mode == "euclid":
-                self.phrase_view_mode = "chords"
-            elif proc_mode == "euclid" and self.phrase_view_mode == "chords":
-                self.phrase_view_mode = "euclid"
+            elif proc_mode is not None and self.phrase_view_mode in ("chords", "euclid", "board") and self.phrase_view_mode != proc_mode:
+                self.phrase_view_mode = proc_mode
             if proc_mode is not None:
                 cur_sig = (phrase.id, phrase.content_hash)
+                if proc_mode == "board":
+                    self._lab_board_id = phrase.id
                 if getattr(self, "_direct_proc_synced_sig", None) != cur_sig:
                     if proc_mode == "chords":
                         self._sync_harmony_state_from_node(phrase)
                     elif proc_mode == "euclid":
                         self._sync_euclid_state_from_node(phrase)
                     self._direct_proc_synced_sig = cur_sig
-        elif self.phrase_view_mode in ("chords", "euclid"):
+        elif self.phrase_view_mode in ("chords", "euclid", "board"):
             self.phrase_view_mode = "piano"
 
         is_direct_proc = proc_mode is not None and self.phrase_view_mode == proc_mode
+
+        # --- Direct Live Procedural FX Strip (`SPEC-099` / `WRK-113`) ---
+        if phrase is not None and not is_direct_proc and self._phrase_has_live_fx_bar(phrase):
+            self._render_proc_fx_bar(ctx, cx=cx, cw=cw, phrase=phrase)
 
         # --- Piano Roll / Step Sequencer / Direct Procedural Editor Card ---
         pr_px, pr_py, pr_pw, pr_ph = self._pr_geometry(vw, vh)
@@ -853,7 +857,7 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             px, py, pw, ph = pr_px, pr_py, pr_pw, pr_ph
         active_mask_pr = self._active_mask_phrase(phrase)
         card_bdr_hex = (
-            0x10B981 if (is_direct_proc and proc_mode == "chords")
+            0x10B981 if (is_direct_proc and proc_mode in ("chords", "board"))
             else (0xA855F7 if (is_direct_proc and proc_mode == "euclid")
             else (0x10B981 if active_mask_pr is not None else 0x334155))
         )
@@ -872,13 +876,16 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             voice, notes, has_drum_map=bool(self._active_drum_map()),
         )
 
-        # View Mode Toggle: [♫ Chd / ◎ Rhy |] Piano | Steps | Sheet (`SPEC-022` / `SPEC-032` / `SPEC-098`) + Meter Selector
+        # View Mode Toggle: [♫ Chd / ◎ Rhy / ƒ Board |] Piano | Steps | Sheet (`SPEC-022`/`032`/`098`/`101`) + Meter
         if proc_mode == "chords":
             view_tabs = [("chords", "♫ Chd"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
             tabs_w = 216.0
         elif proc_mode == "euclid":
             view_tabs = [("euclid", "◎ Rhy"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
             tabs_w = 216.0
+        elif proc_mode == "board":
+            view_tabs = [("board", "ƒ Board"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
+            tabs_w = 222.0
         else:
             view_tabs = [("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
             tabs_w = 156.0
@@ -952,6 +959,21 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
                 max_y=py + ph - 8.0,
                 sel_blk=None,
                 direct_node=phrase,
+            )
+        elif is_direct_proc and proc_mode == "board" and phrase is not None:
+            blks_n = len(list((phrase.origin.params or {}).get("blocks") or ())) if phrase.origin is not None else 0
+            badge_rem = max(40.0, (px + pw - 12.0) - hdr_after_meter_x)
+            sc.text(
+                hdr_after_meter_x + 4.0, py + 7.0,
+                self._trunc(f"ƒ LIVE MOTIF BOARD · {blks_n} blk · {len(notes)}n · {length_bars:g}b", badge_rem, 10.0, bold=True),
+                font_size=10.0, bold=True, color=C.from_hex(0x34D399),
+            )
+            self._render_phrase_lab(
+                ctx,
+                vw,
+                vh,
+                direct_rect=(px + 6.0, py + PR_HEADER_H + 6.0, pw - 12.0, max(200.0, ph - PR_HEADER_H - 12.0)),
+                direct_board=phrase,
             )
         elif self.phrase_view_mode == "steps":
             sc.text(

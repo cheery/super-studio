@@ -354,7 +354,7 @@ class GessoChromeModalsMixin:
         C = self.gesso.Color
 
         cx, _cw = self._content_bounds(vw)
-        mw, mh = 516.0, 360.0
+        mw, mh = 516.0, 394.0
         mx = max(12.0, min(vw - mw - 12.0, cx + 64.0))
         my = max(54.0, min(vh - mh - 46.0, 122.0))
 
@@ -427,40 +427,54 @@ class GessoChromeModalsMixin:
             layer=10,
         )
 
-        ov.rounded_rect(mx + 10.0, my + 126.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+        # Motif Board row (`SPEC-101` / `WRK-115`)
+        ov.text(mx + 14.0, my + 131.0, "Board", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
+        ov.text(
+            mx + 64.0, my + 131.0,
+            "Multi-block Board + stacked FX (follow_chords, arp)",
+            font_size=9.3, mono=True, color=C.from_hex(0x94A3B8),
+        )
+        nb.button(
+            "btn_gen_board", "✦ Board",
+            accent=C.from_hex(0x059669),
+            rect=(mx + 408.0, my + 124.0, 94.0, 26.0),
+            layer=10,
+        )
+
+        ov.rounded_rect(mx + 10.0, my + 160.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
 
         # --- Section 2: Transform Active Phrase ---
         active = self._active_phrase()
         act_name = self._trunc(_display_name(active) if active else "(none)", 230.0, 9.5, mono=True, bold=True)
-        ov.text(mx + 14.0, my + 134.0, f"2. TRANSFORM ACTIVE PHRASE: {act_name}", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+        ov.text(mx + 14.0, my + 168.0, f"2. TRANSFORM ACTIVE PHRASE: {act_name}", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
 
         # Arpeggiate row
-        ov.text(mx + 14.0, my + 158.0, "Arp", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
+        ov.text(mx + 14.0, my + 192.0, "Arp", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
         nb.dropdown(
             "compose_arp_pat", "",
             [("up", "Up"), ("down", "Down"), ("updown", "Up-Down"), ("downup", "Down-Up"), ("chord", "Chord"), ("random", "Random")],
             value=self._comp_arp_pat,
-            rect=(mx + 64.0, my + 151.0, 128.0, 26.0),
+            rect=(mx + 64.0, my + 185.0, 128.0, 26.0),
             layer=10,
         )
         nb.dropdown(
             "compose_arp_rate", "",
             [("0.125", "1/32"), ("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4")],
             value=self._comp_arp_rate,
-            rect=(mx + 198.0, my + 151.0, 92.0, 26.0),
+            rect=(mx + 198.0, my + 185.0, 92.0, 26.0),
             layer=10,
         )
         nb.dropdown(
             "compose_arp_oct", "",
             [("1", "1 oct"), ("2", "2 oct"), ("3", "3 oct")],
             value=self._comp_arp_oct,
-            rect=(mx + 296.0, my + 151.0, 96.0, 26.0),
+            rect=(mx + 296.0, my + 185.0, 96.0, 26.0),
             layer=10,
         )
         nb.button(
             "btn_do_arp", "Arpeggiate",
             accent=C.from_hex(0x0EA5E9),
-            rect=(mx + 398.0, my + 151.0, 104.0, 26.0),
+            rect=(mx + 398.0, my + 185.0, 104.0, 26.0),
             layer=10,
         )
 
@@ -469,18 +483,18 @@ class GessoChromeModalsMixin:
             "compose_harm_deg", "",
             [("3", "+3rd"), ("-3", "-3rd"), ("5", "+5th"), ("6", "+6th"), ("-6", "-6th")],
             value=self._comp_harm_deg,
-            rect=(mx + 14.0, my + 185.0, 86.0, 26.0),
+            rect=(mx + 14.0, my + 219.0, 86.0, 26.0),
             layer=10,
         )
-        nb.button("btn_do_harm_layer", "Harm (1 Phrase)", accent=C.from_hex(0x22C55E), rect=(mx + 106.0, my + 185.0, 124.0, 26.0), layer=10)
-        nb.button("btn_do_harm_only", "Harm Voice", accent=C.from_hex(0x0D9488), rect=(mx + 236.0, my + 185.0, 94.0, 26.0), layer=10)
-        nb.button("btn_do_humanize", "Humanize", accent=C.from_hex(0xF59E0B), rect=(mx + 336.0, my + 185.0, 96.0, 26.0), layer=10)
-        nb.button("btn_do_repeat", "×2", accent=C.from_hex(0x6366F1), rect=(mx + 438.0, my + 185.0, 64.0, 26.0), layer=10)
+        nb.button("btn_do_harm_layer", "Harm (1 Phrase)", accent=C.from_hex(0x22C55E), rect=(mx + 106.0, my + 219.0, 124.0, 26.0), layer=10)
+        nb.button("btn_do_harm_only", "Harm Voice", accent=C.from_hex(0x0D9488), rect=(mx + 236.0, my + 219.0, 94.0, 26.0), layer=10)
+        nb.button("btn_do_humanize", "Humanize", accent=C.from_hex(0xF59E0B), rect=(mx + 336.0, my + 219.0, 96.0, 26.0), layer=10)
+        nb.button("btn_do_repeat", "×2", accent=C.from_hex(0x6366F1), rect=(mx + 438.0, my + 219.0, 64.0, 26.0), layer=10)
 
-        ov.rounded_rect(mx + 10.0, my + 221.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+        ov.rounded_rect(mx + 10.0, my + 255.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
 
         # --- Section 3: Compose 2 Phrases Into One ---
-        ov.text(mx + 14.0, my + 229.0, "3. COMPOSE INTO ONE PHRASE (active + second phrase)", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
+        ov.text(mx + 14.0, my + 263.0, "3. COMPOSE INTO ONE PHRASE (active + second phrase)", font_size=9.5, mono=True, bold=True, color=C.from_hex(0x94A3B8))
 
         phrases = self._phrases()
         partner_opts = [(p.id, self._trunc(_display_name(p), 210.0, 10.5)) for p in phrases]
@@ -490,30 +504,30 @@ class GessoChromeModalsMixin:
                 other = next((p.id for p in phrases if active is None or p.id != active.id), phrases[0].id)
                 self._comp_partner_id = other
 
-        ov.text(mx + 14.0, my + 253.0, "With", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
+        ov.text(mx + 14.0, my + 287.0, "With", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
         nb.dropdown(
             "compose_partner_sel", "",
             partner_opts or [("", "(none)")],
             value=self._comp_partner_id,
-            rect=(mx + 56.0, my + 246.0, 276.0, 26.0),
+            rect=(mx + 56.0, my + 280.0, 276.0, 26.0),
             layer=10,
         )
         nb.dropdown(
             "compose_rhythm_mode", "",
             [("chord", "Mode: Chord"), ("arp_up", "Mode: Arp Up"), ("arp_down", "Mode: Arp Dn"), ("bass", "Mode: Bass"), ("bass_oct", "Mode: Bass-8")],
             value=self._comp_rhythm_mode,
-            rect=(mx + 338.0, my + 246.0, 164.0, 26.0),
+            rect=(mx + 338.0, my + 280.0, 164.0, 26.0),
             layer=10,
         )
 
-        nb.button("btn_do_merge", "⊕ Merge into 1 Phrase", accent=C.from_hex(0x22C55E), rect=(mx + 14.0, my + 280.0, 184.0, 28.0), layer=10)
-        nb.button("btn_do_apply_rhythm", "⚡ Apply Rhythm", accent=C.from_hex(0x38BDF8), rect=(mx + 204.0, my + 280.0, 154.0, 28.0), layer=10)
-        nb.button("btn_do_concat", "→ Concat", accent=C.from_hex(0x818CF8), rect=(mx + 364.0, my + 280.0, 138.0, 28.0), layer=10)
+        nb.button("btn_do_merge", "⊕ Merge into 1 Phrase", accent=C.from_hex(0x22C55E), rect=(mx + 14.0, my + 314.0, 184.0, 28.0), layer=10)
+        nb.button("btn_do_apply_rhythm", "⚡ Apply Rhythm", accent=C.from_hex(0x38BDF8), rect=(mx + 204.0, my + 314.0, 154.0, 28.0), layer=10)
+        nb.button("btn_do_concat", "→ Concat", accent=C.from_hex(0x818CF8), rect=(mx + 364.0, my + 314.0, 138.0, 28.0), layer=10)
 
-        ov.rounded_rect(mx + 10.0, my + 318.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
+        ov.rounded_rect(mx + 10.0, my + 352.0, mw - 20.0, 1.0, fill=C.from_hex(0x1E293B))
         ov.text(
-            mx + 14.0, my + 328.0,
-            "All outputs are live DAG phrases · edit upstream params + ↻ Recompute · or click Thaw.",
+            mx + 14.0, my + 362.0,
+            "All outputs are live DAG phrases · edit live in Editor or click ☀ Thaw.",
             font_size=9.5, mono=True, color=C.from_hex(0x94A3B8),
         )
         ctx.patch_overlay("modal_popover", ov, z_layer=10)

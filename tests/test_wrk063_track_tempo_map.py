@@ -316,3 +316,97 @@ def test_bug068_tempo_map_local_sig_dedup_and_disk_cache(tmp_path: Path, monkeyp
     assert 1 in res2 and 2 in res2
     assert render_calls == 1  # Zero extra renders on restart!
     assert np.allclose(res1[1][0], res2[1][0])
+
+
+def test_bug126_bpm_curve_bounds_presets_and_corrupted_unit_recovery(tmp_path: Path) -> None:
+    """BUG-126: BPM curves use full `[20, 320]` bounds (so `222 -> 234 BPM` is grabbable inside plot), BPM/send/norm presets never overwrite `unit` with `dB`, and corrupted `unit="dB"` on `target_param="bpm"` still opens & recovers as BPM."""
+    from ui.gesso_app import GessoStudioApp
+
+    with GessoStudioApp(tmp_path / "proj_bug126", clean_starter=True, enable_audio=False) as studio:
+        g = studio.controller.graph
+        assert studio.run_command("node.set #project.bpm 222").ok
+
+        # 1. Creating BPM Tempo Ramp at 222 BPM sets unit="bpm" and stays inside [20, 320]
+        r_add = studio.run_command("track.add_auto track_song channel=master param=bpm beat=0 dur=4 from=222 to=234")
+        assert r_add.ok
+        cid = str(r_add.data["curve_id"])
+        cv = g.get(cid)
+        assert cv.payload.get("unit") == "bpm"
+        lo, hi, lo_l, hi_l, hard = studio._curve_bounds_meta(cv)
+        assert (lo, hi, hard) == (20.0, 320.0, True)
+        assert "20 BPM" in lo_l and "320 BPM" in hi_l
+
+        # 2. Simulate pre-fix corrupted curve (`target_param="bpm"`, `unit="dB"`, points `0/-6`):
+        #    `_curve_bounds_meta` must STILL classify it as BPM `[20, 320]`, NOT `-24..+6 dB`!
+        corrupt = cv.payload_copy()
+        corrupt["unit"] = "dB"
+        corrupt["points"] = [
+            {"beat": 0.0, "value": 0.0, "interp": "linear"},
+            {"beat": 0.8, "value": -6.0, "interp": "linear"},
+            {"beat": 3.2, "value": -6.0, "interp": "linear"},
+            {"beat": 4.0, "value": 0.0, "interp": "linear"},
+        ]
+        assert studio.controller.update_node(cid, {"payload": corrupt})
+        assert studio._curve_bounds_meta(g.get(cid))[:2] == (20.0, 320.0)
+
+        # 3. `curve.apply_preset` on BPM curve keeps `unit="bpm"` and generates real BPM ramps around 222 BPM!
+        assert studio.run_command(f"curve.apply_preset {cid} preset=fade_out").ok
+        cv_rit = g.get(cid)
+        assert cv_rit.payload.get("unit") == "bpm"
+        pts_rit = [(float(p["beat"]), float(p["value"])) for p in cv_rit.payload["points"]]
+        assert pts_rit == [(0.0, 222.0), (4.0, 202.0)]
+
+        assert studio.run_command(f"curve.apply_preset {cid} preset=fade_in").ok
+        pts_acc = [(float(p["beat"]), float(p["value"])) for p in g.get(cid).payload["points"]]
+        assert pts_acc == [(0.0, 222.0), (4.0, 242.0)]
+
+        assert studio.run_command(f"curve.apply_preset {cid} preset=duck").ok
+        pts_dip = [(float(p["beat"]), float(p["value"])) for p in g.get(cid).payload["points"]]
+        assert pts_dip == [(0.0, 222.0), (0.8, 206.0), (3.2, 206.0), (4.0, 222.0)]
+
+        assert studio.run_command(f"curve.apply_preset {cid} preset=flat").ok
+        pts_fl = [(float(p["beat"]), float(p["value"])) for p in g.get(cid).payload["points"]]
+        assert pts_fl == [(0.0, 222.0), (4.0, 222.0)]
+
+        # Pan presets must be rejected cleanly on a BPM curve (fail-closed)
+        assert not studio.run_command(f"curve.apply_preset {cid} preset=pan_lr").ok
+
+        # 4. Headless Curve Editor UI: shows BPM presets (`Accel ↑`, `Ritard ↓`, `Push +`, `Dip −`, `= Base`),
+        #    hides Pan presets, renders `222 -> 202 BPM` inside the plot, and clicking `Ritard ↓` works live!
+        assert studio.run_command(f"view.focus {cid} open_editor=true").ok
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            assert wmap["btn_cv_pre_fade_in"]["label"] == "Accel ↑"
+            assert wmap["btn_cv_pre_fade_out"]["label"] == "Ritard ↓"
+            assert wmap["btn_cv_pre_boost"]["label"] == "Push +"
+            assert wmap["btn_cv_pre_duck"]["label"] == "Dip −"
+            assert wmap["btn_cv_pre_flat"]["label"] == "= Base"
+            assert "btn_cv_pre_pan_lr" not in wmap
+            assert "btn_cv_pre_pan_rl" not in wmap
+
+            # Click `Ritard ↓` -> sets `222 -> 202 BPM` and keeps both points inside visible plot Y!
+            rr = wmap["btn_cv_pre_fade_out"]["rect"]
+            ui.click(rr[0] + rr[2] * 0.5, rr[1] + rr[3] * 0.5)
+            msgs2 = studio.notebook.build_update_messages()
+            ui.apply(msgs2)
+            cv_now = g.get(cid)
+            assert [(float(p["beat"]), float(p["value"])) for p in cv_now.payload["points"]] == [(0.0, 222.0), (4.0, 202.0)]
+            _, ly0 = studio._curve_bv_to_local(cv_now, 0.0, 222.0)
+            _, ly1 = studio._curve_bv_to_local(cv_now, 4.0, 202.0)
+            _, _, _, ch = studio._curve_rect
+            assert 18.0 <= ly0 <= ch - 38.0
+            assert 18.0 <= ly1 <= ch - 38.0
+            Path("/tmp/bug126_bpm_curve_editor.png").write_bytes(ui.render_png())
+
+        # 5. Send curve preset must preserve `unit="send"` (never overwrite to `"dB"`)
+        r_snd = studio.run_command("track.add_auto track_song channel=master param=send.room beat=0 dur=4 from=0 to=0.85")
+        assert r_snd.ok
+        sid = str(r_snd.data["curve_id"])
+        assert studio.run_command(f"curve.apply_preset {sid} preset=fade_in").ok
+        scv = g.get(sid)
+        assert scv.payload.get("unit") == "send"
+        assert [(float(p["beat"]), float(p["value"])) for p in scv.payload["points"]] == [(0.0, 0.0), (4.0, 0.85)]
+

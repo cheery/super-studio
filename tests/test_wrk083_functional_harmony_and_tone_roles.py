@@ -1131,6 +1131,133 @@ def test_bug113_procedural_transforms_honor_3_4_and_6_8_time_sig() -> None:
     assert [float(n["start_beat"]) for n in arr["notes"][:9]] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
 
 
+def test_bug125_from_melody_meter_sync_target_meter_overflow_and_direct_default(tmp_path: Path) -> None:
+    """BUG-125: `harmony.from_melody` (`♪ From Mel`) preserves `12/8` meter & 24-beat length, honors explicit target meter (`4/4` -> 6 chords for 24 beats) and note-span overflow, and Direct DAG Chord Editor defaults Melody to a real melody phrase (not itself)."""
+    # 1. Core Viterbi: 4-bar 12/8 melody (24 beats total) -> Auto keeps 12/8 with 6.0b slots; explicit 4/4 produces 6 chords of 4.0b!
+    mel_128 = {
+        "name": "Full",
+        "length_bars": "4",
+        "time_sig": "12/8",
+        "notes": [
+            {"pitch": 62, "start_beat": "0", "dur_beats": "2", "velocity": 96},
+            {"pitch": 67, "start_beat": "6", "dur_beats": "2", "velocity": 96},
+            {"pitch": 69, "start_beat": "12", "dur_beats": "2", "velocity": 96},
+            {"pitch": 64, "start_beat": "18", "dur_beats": "6", "velocity": 96},
+        ],
+    }
+    r_auto = harmonize_melody_viterbi(mel_128, key="D minor", section="verse", spice=0.4, seed=42)
+    assert r_auto.time_sig == "12/8"
+    assert r_auto.bars == 4
+    assert len(r_auto.slots) == 4
+    assert [s.dur_beats for s in r_auto.slots] == [6.0, 6.0, 6.0, 6.0]
+
+    r_44 = harmonize_melody_viterbi(mel_128, key="D minor", section="verse", spice=0.4, seed=42, time_sig="4/4")
+    assert r_44.time_sig == "4/4"
+    assert r_44.bars == 6
+    assert len(r_44.slots) == 6
+    assert [s.dur_beats for s in r_44.slots] == [4.0, 4.0, 4.0, 4.0, 4.0, 4.0]
+
+    # 2. Core Viterbi: stale `length_bars=4` with notes reaching beat 24 in 4/4 -> must harmonize all 6 bars!
+    mel_overflow = {
+        "name": "Six Bar Overflow",
+        "length_bars": "4",
+        "time_sig": "4/4",
+        "notes": [
+            {"pitch": 60 + (b % 5) * 2, "start_beat": str(b * 4), "dur_beats": "2", "velocity": 90}
+            for b in range(6)
+        ],
+    }
+    r_ov = harmonize_melody_viterbi(mel_overflow, key="C major", section="verse", spice=0.35, seed=42)
+    assert r_ov.time_sig == "4/4"
+    assert r_ov.bars == 6
+    assert len(r_ov.slots) == 6
+
+    # 3. Direct DAG Chord Editor (`WRK-112`) on a 4/4 `phrase.chords` node harmonizing a 12/8 24-beat melody
+    with GessoStudioApp(tmp_path / "proj_bug125", clean_starter=True, enable_audio=False) as studio:
+        g = studio.controller.graph
+        assert studio.run_command('node.set #project.key "D minor"').ok
+        r_mel = studio.run_command('phrase.create "Full" bars=4 time_sig=12/8')
+        assert r_mel.ok
+        mel_id = str(r_mel.data["node"]["id"])
+        for sb, p in ((0, 65), (6, 67), (12, 69), (18, 72)):
+            assert studio.run_command(f"note.add {mel_id} start={sb} dur=2 pitch={p}").ok
+
+        r_chd = studio.run_command('phrase.chords "I | V | vi | IV" voicing=smooth')
+        assert r_chd.ok
+        chd_id = str(r_chd.data["node"]["id"])
+        assert g.get(chd_id).payload.get("time_sig") is None
+
+        # Open `chd_id` in Direct DAG Chord Editor
+        assert studio.run_command(f"view.focus {chd_id} open_editor=true").ok
+        assert studio.phrase_view_mode == "chords"
+
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            # Melody dropdown MUST auto-default to `Full` (`mel_id`), NOT `chd_id` itself!
+            assert studio._lab_chd_mel_id == mel_id
+
+            # Click `♪ From Mel` while Meter is `Auto` -> syncs `chd_id` to `12/8` (4 bars = 24 beats, NOT 16 beats!)
+            wmap = {w["id"]: w for w in msgs[-1]["doc"]["widgets"]}
+            rfm = wmap["btn_lab_chd_from_mel"]["rect"]
+            ui.click(rfm[0] + rfm[2] * 0.5, rfm[1] + rfm[3] * 0.5)
+            chd_after_auto = g.get(chd_id)
+            assert chd_after_auto.payload.get("time_sig") == "12/8"
+            assert studio._lab_chd_meter == "12/8"
+            starts_128 = sorted({float(n["start_beat"]) for n in chd_after_auto.payload["notes"]})
+            assert starts_128 == [0.0, 6.0, 12.0, 18.0]
+
+            # Switch Meter dropdown explicitly to `4/4` and click `♪ From Mel` -> produces 6 chords = 24 beats!
+            studio.notebook.handle_event({"type": "widget_event", "kind": "dropdown", "id": "lab_chd_meter", "value": "4/4"})
+            assert studio._lab_chd_meter == "4/4"
+            msgs2 = studio.notebook.build_update_messages()
+            ui.apply(msgs2)
+            wmap2 = {w["id"]: w for w in msgs2[-1]["doc"]["widgets"]}
+            rfm2 = wmap2["btn_lab_chd_from_mel"]["rect"]
+            ui.click(rfm2[0] + rfm2[2] * 0.5, rfm2[1] + rfm2[3] * 0.5)
+            chd_after_44 = g.get(chd_id)
+            assert chd_after_44.payload.get("time_sig") is None
+            starts_44 = sorted({float(n["start_beat"]) for n in chd_after_44.payload["notes"]})
+            assert starts_44 == [0.0, 4.0, 8.0, 12.0, 16.0, 20.0]
+
+        # 4. CommandBus `harmony.from_melody ... time_sig=4/4 create=true` also creates exact 6-bar 4/4 chords
+        r_cb = studio.run_command(f"harmony.from_melody {mel_id} time_sig=4/4 create=true")
+        assert r_cb.ok
+        assert r_cb.data["bars"] == 6
+        assert r_cb.data["time_sig"] == "4/4"
+        assert len(r_cb.data["slots"]) == 6
+        cb_node = g.get(str(r_cb.data["node"]["id"]))
+        assert sorted({float(n["start_beat"]) for n in cb_node.payload["notes"]}) == [0.0, 4.0, 8.0, 12.0, 16.0, 20.0]
+
+
+def test_bug127_borrowed_roman_major_triads_keep_perfect_fifth() -> None:
+    """BUG-127: Uppercase Roman numerals on diminished scale degrees (`II`/`bII` in minor, `bVII` in major, `V` in phrygian, `bVI` in dorian) produce clean `(0, 4, 7)` major triads, never `(0, 4, 6)`."""
+    from core.procedural import parse_chord_symbol, resolve_chord_symbol_name
+
+    cases = [
+        ("D minor", "II", (0, 4, 7), "E"),
+        ("D minor", "bII", (0, 4, 7), "Eb"),
+        ("D major", "bVII", (0, 4, 7), "C"),
+        ("D phrygian", "V", (0, 4, 7), "A"),
+        ("D dorian", "bVI", (0, 4, 7), "Bb"),
+        ("D mixolydian", "bIII", (0, 4, 7), "F"),
+        # Unmodified lowercase diatonic diminished degrees remain (0, 3, 6)
+        ("D minor", "ii", (0, 3, 6), "Edim"),
+        ("C major", "vii", (0, 3, 6), "Bdim"),
+        # Chromatically altered lowercase borrowed minor triads use (0, 3, 7)
+        ("D minor", "bii", (0, 3, 7), "Ebm"),
+        ("D major", "bvii", (0, 3, 7), "Cm"),
+    ]
+    for key_s, tok, exp_ivs, exp_name in cases:
+        pts = parse_chord_symbol(tok, key=key_s, octave=3)
+        ivs = tuple((p - pts[0]) % 12 for p in pts)
+        assert ivs == exp_ivs, f"{key_s} {tok}: expected {exp_ivs}, got {ivs} ({pts})"
+        assert resolve_chord_symbol_name(tok, key=key_s) == exp_name
+
+
+
+
 
 
 

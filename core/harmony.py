@@ -20,6 +20,7 @@ import math
 import random
 from typing import Any, Mapping, Sequence
 
+from .kinds import canonical_time_sig
 from .procedural import (
     CHORD_QUALITIES,
     NOTE_TO_PC,
@@ -170,6 +171,7 @@ class HarmonyResult:
     chords_per_bar: int
     slots: tuple[ChordSlotAnalysis, ...]
     melody_fit: float | None = None
+    time_sig: str = "4/4"
 
 
 # ---------------------------------------------------------------------------
@@ -902,9 +904,11 @@ def _build_harmony_result(
     section: str,
     chords_per_bar: int,
     melody_fit: float | None = None,
+    time_sig: str = "4/4",
 ) -> HarmonyResult:
+    ts = canonical_time_sig(time_sig or "4/4")
     prog = join_progression_bars(bar_tokens)
-    slots = tuple(analyze_progression(prog, key=key))
+    slots = tuple(analyze_progression(prog, key=key, time_sig=ts))
     sounding_bars = [[resolve_chord_symbol_name(t, key=key) for t in bar] for bar in bar_tokens]
     sounding = join_progression_bars(sounding_bars)
     return HarmonyResult(
@@ -916,6 +920,7 @@ def _build_harmony_result(
         chords_per_bar=chords_per_bar,
         slots=slots,
         melody_fit=melody_fit,
+        time_sig=ts,
     )
 
 
@@ -1048,6 +1053,7 @@ def harmonize_melody_viterbi(
     spice: float = 0.35,
     chords_per_bar: int = 1,
     seed: int = 42,
+    time_sig: str | None = None,
 ) -> HarmonyResult:
     """Harmonize a melody `phrase` payload using exact Viterbi DP over functional harmony (`SPEC-081`)."""
     sec = (section or "auto").strip().lower()
@@ -1061,9 +1067,22 @@ def harmonize_melody_viterbi(
         raise ValueError(f"chords_per_bar must be 1 or 2, got {chords_per_bar}")
 
     notes = list(melody_payload.get("notes") or ())
-    ts = str(melody_payload.get("time_sig") or "4/4")
-    bpb = _beats_per_bar_local(ts)
-    n_bars = max(1, min(16, int(math.ceil(float(Decimal(str(melody_payload.get("length_bars", 4))))))))
+    src_ts = canonical_time_sig(melody_payload.get("time_sig") or "4/4")
+    src_bpb = _beats_per_bar_local(src_ts)
+    declared_bars = max(0.0, float(Decimal(str(melody_payload.get("length_bars", 4)))))
+    max_note_end = max(
+        (
+            float(Decimal(str(nt.get("start_beat", 0))))
+            + max(0.03125, float(Decimal(str(nt.get("dur_beats", nt.get("duration_beats", 0.5))))))
+            for nt in notes
+        ),
+        default=0.0,
+    )
+    total_beats = max(declared_bars * src_bpb, max_note_end)
+    raw_out_ts = str(time_sig or "").strip()
+    out_ts = canonical_time_sig(raw_out_ts) if (raw_out_ts and raw_out_ts.lower() != "auto") else src_ts
+    bpb = _beats_per_bar_local(out_ts)
+    n_bars = max(1, min(16, int(math.ceil(max(0.0, total_beats - 1e-4) / max(1e-6, bpb)))))
     total_slots = n_bars * cpb
     slot_len = bpb / float(cpb)
 
@@ -1107,7 +1126,7 @@ def harmonize_melody_viterbi(
     ]
     avg_fit = round(sum(fits) / len(fits), 3) if fits else 1.0
     bar_toks = _pack_slots_to_bars([c.token for c in chosen], n_bars, cpb)
-    return _build_harmony_result(bar_toks, key=key, section=sec, chords_per_bar=cpb, melody_fit=avg_fit)
+    return _build_harmony_result(bar_toks, key=key, section=sec, chords_per_bar=cpb, melody_fit=avg_fit, time_sig=out_ts)
 
 
 # ---------------------------------------------------------------------------

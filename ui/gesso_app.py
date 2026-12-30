@@ -32,6 +32,7 @@ from .gesso import (
     GessoMidiMicMixin,
     GessoMixHandlersMixin,
     GessoPhraseScoreMixin,
+    GessoProcFxEditorMixin,
     GessoProjectsModalMixin,
     GessoSamplerEditorMixin,
     GessoScoreRollMixin,
@@ -62,6 +63,7 @@ class GessoStudioApp(
     GessoTrackMixerMixin,
     GessoTrackComposeMixin,
     GessoPhraseScoreMixin,
+    GessoProcFxEditorMixin,
     GessoScoreRollMixin,
     GessoLabMixin,
     GessoMidiMicMixin,
@@ -714,6 +716,8 @@ class GessoStudioApp(
             return "chords"
         if cmd == "phrase.euclidean":
             return "euclid"
+        if cmd == "phrase.arrange":
+            return "board"
         return None
 
     def _hook_node_selected(self, node_id: str) -> None:
@@ -743,7 +747,12 @@ class GessoStudioApp(
                     else:
                         self._direct_proc_synced_sig = None
                     self._pr_synced_view_pid = n.id
-                elif self.phrase_view_mode in ("chords", "euclid"):
+                elif proc_mode == "board":
+                    self.phrase_view_mode = "board"
+                    self._lab_board_id = n.id
+                    self._direct_proc_synced_sig = (n.id, n.content_hash)
+                    self._pr_synced_view_pid = n.id
+                elif self.phrase_view_mode in ("chords", "euclid", "board"):
                     saved_vm = str(n.payload.get("view_mode") or "piano").strip().lower()
                     self.phrase_view_mode = saved_vm if saved_vm in ("piano", "steps", "score") else "piano"
             if n.id != prev_phrase:

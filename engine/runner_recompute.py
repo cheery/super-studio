@@ -118,6 +118,7 @@ class RunnerRecomputeMixin:
                 orig.inputs,
                 orig.params,
                 custom_name=str(node.name or node.payload.get("name", "")),
+                output_key=orig.output_key,
             )
             graph.recompute_stale(node_id, payload)
             return True, ()

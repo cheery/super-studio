@@ -128,7 +128,7 @@ class GessoAutomationToolsMixin:
             "channel": "master",
             "param": "bpm",
             "lo": cur_bpm,
-            "hi": min(240.0, cur_bpm + 12.0),
+            "hi": min(320.0, cur_bpm + 12.0),
         })
         return targets
 
@@ -545,7 +545,7 @@ class GessoAutomationToolsMixin:
                 kw_extra = {"from": -0.75, "to": 0.75}
             elif new_p == "bpm":
                 b = round(float(self._get_bpm()), 1)
-                kw_extra = {"from": b, "to": min(240.0, b + 12.0)}
+                kw_extra = {"from": b, "to": min(320.0, b + 12.0)}
             elif ":knob." in new_p or new_p.startswith("knob."):
                 tgts = self._collect_track_auto_targets(tr, ch)
                 mt = next((t for t in tgts if t["param"] == new_p), None)

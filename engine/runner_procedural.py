@@ -8,6 +8,7 @@ from core.counterpoint import (
     VALID_CP_STYLES,
     generate_counterpoint_phrase,
 )
+from core.phrase_split import split_phrase_payload
 from core.step_seq import transpose_lane_lengths
 from core.voice_separation import (
     VoiceSeparationConfig,
@@ -1094,6 +1095,7 @@ class RunnerProceduralMixin:
         params: Mapping[str, Any],
         *,
         custom_name: str = "",
+        output_key: str = "phrase",
     ) -> dict[str, Any]:
         """Evaluate any `phrase.*` procedural derivation payload from `(command, inputs, params)`."""
         payload: dict[str, Any]
@@ -1191,6 +1193,13 @@ class RunnerProceduralMixin:
                 velocity_scale=float(params.get("velocity_scale", 0.88)),
                 name=custom_name,
             )
+        elif command == "phrase.split":
+            src = graph.get(inputs["phrase"][0])
+            cut_b = float(params.get("cut_beat", 4.0))
+            left_p, right_p = split_phrase_payload(self._named_payload(src, graph), cut_b)
+            payload = left_p if output_key == "left" else right_p
+            if custom_name:
+                payload["name"] = custom_name
         elif command == "phrase.split_voice":
             src = graph.get(inputs["phrase"][0])
             cfg = VoiceSeparationConfig(
@@ -1441,7 +1450,12 @@ class RunnerProceduralMixin:
                 inputs_changed = True
 
             new_payload = self._eval_procedural_phrase_payload(
-                graph, orig.command, eff_inputs, eff_params, custom_name=str(node.name or node.payload.get("name", ""))
+                graph,
+                orig.command,
+                eff_inputs,
+                eff_params,
+                custom_name=str(node.name or node.payload.get("name", "")),
+                output_key=orig.output_key,
             )
             new_lbl = None if orig.command == "phrase.arrange" else (str(new_payload.get("name") or "") or None)
             updated = graph.update_derivation_in_place(
@@ -1487,13 +1501,20 @@ class RunnerProceduralMixin:
             dn = graph.get(did)
             if not isinstance(dn.origin, Derivation):
                 continue
-            dp = self._eval_procedural_phrase_payload(
-                graph,
-                dn.origin.command,
-                dn.origin.inputs,
-                dn.origin.params,
-                custom_name=str(dn.name or dn.payload.get("name", "")),
-            )
+            try:
+                dp = self._eval_procedural_phrase_payload(
+                    graph,
+                    dn.origin.command,
+                    dn.origin.inputs,
+                    dn.origin.params,
+                    custom_name=str(dn.name or dn.payload.get("name", "")),
+                    output_key=dn.origin.output_key,
+                )
+            except ValueError:
+                if dn.origin.command == "phrase.split":
+                    # Leave out-of-range downstream split honestly STALE instead of blocking parent resize
+                    continue
+                raise
             graph.recompute_stale(did, dp, record_undo=False)
             cascaded.append(did)
         return tuple(cascaded)

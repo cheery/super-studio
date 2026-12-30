@@ -357,13 +357,18 @@ def parse_chord_symbol(
             else:
                 raise ValueError(f"Unsupported chord quality `{suffix}` in Roman chord `{token}`")
         else:
-            # Diatonic triad if unmodified; uppercase/lowercase explicitly sets major/minor when borrowed
+            # Diatonic triad if unmodified; uppercase always builds a major triad (0, 4, 7),
+            # lowercase keeps diatonic diminished (0, 3, 6) unless root is chromatically altered (e.g. `bii`, `bvii`).
             third_iv = (scale[(deg + 2) % 7] - scale[deg]) % 12
             fifth_iv = (scale[(deg + 4) % 7] - scale[deg]) % 12
-            if is_lower and third_iv == 4:
-                third_iv = 3
-            elif (not is_lower) and third_iv == 3:
+            if not is_lower:
                 third_iv = 4
+                if fifth_iv == 6:
+                    fifth_iv = 7
+            else:
+                third_iv = 3
+                if acc_semi != 0 and fifth_iv == 6:
+                    fifth_iv = 7
             intervals = (0, third_iv, fifth_iv)
     else:
         lm = _LETTER_CHORD_RE.match(chord_part)
@@ -755,10 +760,14 @@ def resolve_chord_symbol_name(token: str, *, key: str = "C major") -> str:
     else:
         third_iv = (scale[(deg + 2) % 7] - scale[deg]) % 12
         fifth_iv = (scale[(deg + 4) % 7] - scale[deg]) % 12
-        if is_lower and third_iv == 4:
-            third_iv = 3
-        elif (not is_lower) and third_iv == 3:
+        if not is_lower:
             third_iv = 4
+            if fifth_iv == 6:
+                fifth_iv = 7
+        else:
+            third_iv = 3
+            if acc_semi != 0 and fifth_iv == 6:
+                fifth_iv = 7
         if (third_iv, fifth_iv) == (3, 6):
             qual_str = "dim"
         elif (third_iv, fifth_iv) == (4, 8):

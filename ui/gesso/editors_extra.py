@@ -1033,6 +1033,8 @@ class GessoExtraEditorsMixin:
         """Return `(lim_min, lim_max, min_label, max_label, hard_clamp)` for a `curve` node."""
         unit = str(node.payload.get("unit") or "").strip().lower()
         tp = str(node.payload.get("target_param") or "").strip().lower()
+        if tp == "bpm" or (not tp and unit == "bpm"):
+            return 20.0, 320.0, "MIN 20 BPM", "MAX 320 BPM", True
         if tp == "vocal.loudness":
             return 0.0, 1.0, "MIN 0.0 (Kuiskaus)", "MAX 1.0 (Lujaa)", True
         if tp in ("vocal.effort", "vocal.brightness"):
@@ -1047,8 +1049,6 @@ class GessoExtraEditorsMixin:
             return -1.0, 1.0, "MIN -1.0 (L)", "MAX +1.0 (R)", True
         if unit == "db" or tp in ("gain", "gain_db"):
             return -24.0, 6.0, "MIN -24 dB", "MAX +6 dB", False
-        if unit == "bpm" or tp == "bpm":
-            return 40.0, 220.0, "MIN 40 BPM", "MAX 220 BPM", True
         pts = list(node.payload.get("points") or ())
         vals = [float(pt.get("value", 0.0)) for pt in pts] or [0.0, 1.0]
         lo, hi = min(vals) - 1.0, max(vals) + 1.0
@@ -1166,7 +1166,7 @@ class GessoExtraEditorsMixin:
             beat = round(raw_beat * 4.0) / 4.0
         fy = max(0.0, min(1.0, 1.0 - (ly - pad_t) / plot_h))
         raw_v = v_min + fy * (v_max - v_min)
-        step_v = 0.5 if (v_max - v_min) > 4.0 else 0.05
+        step_v = 1.0 if (v_max - v_min) > 60.0 else (0.5 if (v_max - v_min) > 4.0 else 0.05)
         val = round(raw_v / step_v) * step_v
         if hard_clamp:
             val = max(lim_min, min(lim_max, val))
@@ -1263,11 +1263,31 @@ class GessoExtraEditorsMixin:
         nb.button("btn_cv_back_track", back_lbl, accent=C.from_hex(0x0284C7 if parent_phrase is not None else 0x334155), rect=(cx + 6.0, 87.0, 76.0, 28.0))
         nb.text_input("curve_rename", "", value=_display_name(node), placeholder="Curve name...", rect=(cx + 88.0, 87.0, 144.0, 28.0))
         bx = cx + 238.0
-        short_lbls = {"fade_in": "Fade In", "fade_out": "Fade Out", "boost": "Boost", "duck": "Duck", "pan_lr": "Pan L→R", "pan_rl": "Pan R→L"}
-        for pkey, pspec in AUTOMATION_PRESETS.items():
+        tp_cur = str(node.payload.get("target_param") or "").strip().lower()
+        unit_cur = str(node.payload.get("unit") or "").strip().lower()
+        if tp_cur == "bpm" or (not tp_cur and unit_cur == "bpm"):
+            preset_btns: list[tuple[str, str]] = [
+                ("fade_in", "Accel ↑"),
+                ("fade_out", "Ritard ↓"),
+                ("boost", "Push +"),
+                ("duck", "Dip −"),
+                ("flat", "= Base"),
+            ]
+        elif tp_cur.startswith("send.") or tp_cur.startswith("vocal.") or tp_cur.startswith("knob.") or ":knob." in tp_cur or unit_cur in ("send", "norm", "prob", "ratio"):
+            preset_btns = [
+                ("fade_in", "Ramp ↑"),
+                ("fade_out", "Ramp ↓"),
+                ("boost", "Throw" if (tp_cur.startswith("send.") or unit_cur == "send") else "Peak"),
+                ("duck", "Dip"),
+                ("flat", "Flat"),
+            ]
+        else:
+            short_lbls = {"fade_in": "Fade In", "fade_out": "Fade Out", "boost": "Boost", "duck": "Duck", "pan_lr": "Pan L→R", "pan_rl": "Pan R→L"}
+            preset_btns = [(pkey, short_lbls.get(pkey, str(pspec["label"]))) for pkey, pspec in AUTOMATION_PRESETS.items()]
+        for pkey, plbl in preset_btns:
             pw_b = 66.0 if cw >= 980.0 else 56.0
             if bx + pw_b < vw - 170.0:
-                nb.button(f"btn_cv_pre_{pkey}", short_lbls.get(pkey, str(pspec["label"])), accent=C.from_hex(0x4F46E5), rect=(bx, 87.0, pw_b, 28.0))
+                nb.button(f"btn_cv_pre_{pkey}", plbl, accent=C.from_hex(0x4F46E5), rect=(bx, 87.0, pw_b, 28.0))
                 bx += pw_b + 4.0
 
         pts = list(node.payload.get("points") or ())
@@ -1417,7 +1437,11 @@ class GessoExtraEditorsMixin:
             is_zero = (not is_bound) and abs(val) < 0.05
             line_col = 0x38BDF8 if ri == 0 else (0xF59E0B if ri == n_rows else (0x475569 if is_zero else 0x172033))
             sc.rounded_rect(plot_x, yy, plot_w, 1.8 if is_bound else (1.4 if is_zero else 1.0), fill=C.from_hex(line_col))
-            lbl_v = f"{val:.2f}" if abs(v_max - v_min) <= 2.0 else (f"{val:+.1f}" if abs(v_max - v_min) <= 4.0 else f"{val:+.0f}")
+            is_bpm_axis = (tp_cur == "bpm" or (not tp_cur and unit_cur == "bpm"))
+            lbl_v = (
+                f"{val:.2f}" if abs(v_max - v_min) <= 2.0
+                else (f"{val:+.1f}" if abs(v_max - v_min) <= 4.0 else (f"{val:.0f}" if is_bpm_axis else f"{val:+.0f}"))
+            )
             sc.text(ccx + 6.0, yy - 5.0, lbl_v, font_size=9.5, mono=True, bold=is_bound, color=C.from_hex(line_col if is_bound else (0xCBD5E1 if is_zero else 0x64748B)))
 
         # Crisp Upper & Lower Bound badges right inside the plot so limits are unmistakable!

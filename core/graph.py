@@ -327,6 +327,11 @@ class ProvenanceGraph(ProvenanceGraphOpsMixin):
                 deg = int(params.get("degree", 3))
                 sign = "+" if deg > 0 else ""
                 return f"{s_disp} (Harm {sign}{deg})"
+        elif cmd == "phrase.split":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                part_lbl = "Pt 1" if orig.output_key == "left" else "Pt 2"
+                return f"{s_disp} ({part_lbl})"
         elif cmd == "phrase.split_voice":
             s_disp = _first_disp("phrase")
             if s_disp:

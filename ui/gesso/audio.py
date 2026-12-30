@@ -1147,7 +1147,9 @@ class GessoAudioMixin(GessoAudioTrackMixin):
         cx, cw = self._content_bounds(vw)
         right_w = max(296.0, min(360.0, cw * 0.31))
         pr_x = cx
-        pr_y = 124.0
+        cur_p = self._active_phrase()
+        show_fx_bar = self._phrase_has_live_fx_bar(cur_p) and getattr(self, "phrase_view_mode", "piano") != "board"
+        pr_y = 162.0 if show_fx_bar else 124.0
         pr_w = max(320.0, cw - right_w - 12.0)
         pr_h = max(230.0, vh - pr_y - 84.0)
         self._pr_rect = (pr_x, pr_y, pr_w, pr_h)

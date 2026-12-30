@@ -632,7 +632,7 @@ class GessoZenTransportMixin:
         # BUG-026 + BUG-057 fix: scope vertical cyan playhead strictly to the active editor AND matching `play_mode`!
         focal = self._focal_node()
         in_ci_any = False
-        if self.is_playing and self.view_mode == "lab" and self.play_mode in ("melody", "realization") and self._lab_board_out is not None:
+        if self.is_playing and self._is_board_view_active() and self.play_mode in ("melody", "realization") and self._lab_board_out is not None:
             bout = self._lab_board_out
             hx = bout.grid_x + (beat - bout.left_beat) * bout.px_per_beat
             if bout.grid_x <= hx <= bout.grid_x + bout.grid_w:

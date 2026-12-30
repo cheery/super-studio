@@ -623,9 +623,9 @@ class CmdProceduralLabMixin:
                 elif k in ("harmony", "rhythm", "phrase"):
                     inputs_d = dict(inputs_d or {})
                     inputs_d[k] = self._resolve_node_ref(str(val).strip())
-                elif k in ("semitones", "k", "n", "rot", "hits", "steps", "rotation", "pitch", "octaves", "degree", "times", "seed", "vel_jitter", "octave", "velocity", "axis_pitch"):
+                elif k in ("semitones", "k", "n", "rot", "hits", "steps", "rotation", "pitch", "octaves", "degree", "times", "seed", "vel_jitter", "octave", "velocity", "axis_pitch", "bass_oct", "top_oct"):
                     params_d[k] = None if str(val).strip().lower() in ("none", "") else int(val)
-                elif k in ("bars", "start_bar", "end_bar", "factor", "rate_beats", "step_beats", "gate", "timing_beats", "velocity_scale"):
+                elif k in ("bars", "start_bar", "end_bar", "cut_beat", "factor", "rate_beats", "step_beats", "gate", "timing_beats", "velocity_scale"):
                     s_low = str(val).strip().lower()
                     if k == "bars" and s_low == "auto":
                         params_d[k] = "auto"
@@ -1207,6 +1207,7 @@ class CmdProceduralLabMixin:
                     "sounding_progression": hres.sounding_progression,
                     "key": hres.key,
                     "bars": hres.bars,
+                    "time_sig": hres.time_sig,
                     "slots": _pack_slots(hres.slots),
                 }
                 canon = format_command("harmony.read_phrase", mpid, roman=use_roman if not use_roman else None)
@@ -1284,7 +1285,7 @@ class CmdProceduralLabMixin:
 
             if v == "harmony.from_melody":
                 if len(args) < 1 and not kw.get("phrase"):
-                    raise ValueError("Usage: harmony.from_melody <phrase_id> [section=auto] [spice=0.35] [chords_per_bar=1] [seed=42] [create=false]")
+                    raise ValueError("Usage: harmony.from_melody <phrase_id> [section=auto] [spice=0.35] [chords_per_bar=1] [time_sig=auto] [seed=42] [create=false]")
                 mpid = self._resolve_node_ref(kw.get("phrase") or args[0])
                 mnode = g.get(mpid)
                 if mnode.kind != "phrase":
@@ -1292,16 +1293,27 @@ class CmdProceduralLabMixin:
                 sec = str(kw.get("section", "auto"))
                 sp = float(kw.get("spice", "0.35"))
                 cpb = int(kw.get("chords_per_bar", kw.get("rhythm", "1")))
+                raw_ts = str(kw.get("time_sig") or "").strip()
+                req_ts = raw_ts if (raw_ts and raw_ts.lower() != "auto") else None
                 seed_v = int(kw.get("seed", "42"))
                 create_p = _as_bool(kw.get("create"), False)
-                hres = harmonize_melody_viterbi(mnode.payload, key=key_str, section=sec, spice=sp, chords_per_bar=cpb, seed=seed_v)
-                ts_mel = str(mnode.payload.get("time_sig") or "4/4")
+                hres = harmonize_melody_viterbi(
+                    mnode.payload,
+                    key=key_str,
+                    section=sec,
+                    spice=sp,
+                    chords_per_bar=cpb,
+                    seed=seed_v,
+                    time_sig=req_ts,
+                )
+                ts_out = hres.time_sig
                 data = {
                     "progression": hres.progression,
                     "sounding_progression": hres.sounding_progression,
                     "key": hres.key,
                     "section": hres.section,
                     "bars": hres.bars,
+                    "time_sig": ts_out,
                     "melody_fit": hres.melody_fit,
                     "slots": _pack_slots(hres.slots),
                 }
@@ -1314,15 +1326,25 @@ class CmdProceduralLabMixin:
                         "voicing": str(kw.get("voicing", "smooth")),
                         "octave": int(kw.get("octave", "3")),
                         "gate": float(kw.get("gate", "0.95")),
-                        "time_sig": ts_mel,
+                        "time_sig": ts_out,
                         "name": kw.get("name", f"Chords for {mnode.name or mpid}"),
                     })
                     data["node"] = res["node"]
                     self._call_hook("on_node_selected", str(res["node"]["id"]))
                     changed = True
-                canon = format_command("harmony.from_melody", mpid, section=sec, spice=sp, chords_per_bar=cpb, seed=seed_v, create=create_p if create_p else None)
+                canon = format_command(
+                    "harmony.from_melody",
+                    mpid,
+                    section=sec,
+                    spice=sp,
+                    chords_per_bar=cpb,
+                    time_sig=req_ts,
+                    seed=seed_v,
+                    create=create_p if create_p else None,
+                )
                 fit_pct = int(round((hres.melody_fit or 0.0) * 100))
-                return f"Harmonized {mpid} ({fit_pct}% fit): {hres.progression} ({hres.sounding_progression})", data, changed, canon
+                meter_tag = f"{hres.bars}b · {ts_out}, " if ts_out != "4/4" else f"{hres.bars}b, "
+                return f"Harmonized {mpid} ({meter_tag}{fit_pct}% fit): {hres.progression} ({hres.sounding_progression})", data, changed, canon
 
             # harmony.inpaint
             prog = kw.get("progression") or (args[0] if args else "")

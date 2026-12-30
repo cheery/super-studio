@@ -205,7 +205,7 @@ class GessoPointerHandlersMixin:
             if self._lab_drag is not None and ev.get("dragging"):
                 self._handle_lab_board_pointer_move(ctx, ev)
                 return
-            if self.view_mode == "lab" and self._lab_tool == "cut" and self._lab_drag is None:
+            if self._is_board_view_active() and self._lab_tool == "cut" and self._lab_drag is None:
                 if ev.get("region_id") == "lab_board" and self._lab_board_out is not None:
                     self._update_lab_cut_hover(ctx, ev)
                 elif self._lab_cut_hover_beat is not None:
@@ -737,7 +737,7 @@ class GessoPointerHandlersMixin:
             if key == "Escape":
                 if self._context_menu is not None:
                     self._context_menu = None
-                elif self.view_mode == "lab" and self._lab_tool == "cut":
+                elif self._is_board_view_active() and self._lab_tool == "cut":
                     self._lab_tool = "select"
                     self._lab_cut_hover_beat = None
                     self._lab_cut_hover_block_id = None
@@ -787,7 +787,7 @@ class GessoPointerHandlersMixin:
                     self.run_command("view.zen toggle", ctx=ctx, toast=False)
                     return
 
-            if self.view_mode == "lab" and not ctrl and not bool(mods.get("alt")) and key.lower() == "c":
+            if self._is_board_view_active() and not ctrl and not bool(mods.get("alt")) and key.lower() == "c":
                 self._lab_tool = "select" if self._lab_tool == "cut" else "cut"
                 self._lab_cut_hover_beat = None
                 self._lab_cut_hover_block_id = None

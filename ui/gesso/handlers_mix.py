@@ -309,7 +309,7 @@ class GessoMixHandlersMixin:
                     self.run_command(format_command("curve.apply_preset", focal.id, preset=pk), ctx=ctx)
             return _h
 
-        for _cpk in AUTOMATION_PRESETS:
+        for _cpk in (*AUTOMATION_PRESETS, "flat"):
             nb.on_click(f"btn_cv_pre_{_cpk}")(_make_cv_preset(_cpk))
 
         @nb.on_click("btn_cv_tog_interp")

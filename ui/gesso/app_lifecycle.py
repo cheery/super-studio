@@ -514,18 +514,18 @@ class GessoAppLifecycleMixin:
             "track": "▤ Track",
             "mix_board": "⊞ Mixer",
         }.get(focal.kind if focal else "", "♪ Editor")
-        mode_rect = (246.0, 9.0, 192.0, 32.0)
+        mode_rect = (246.0, 9.0, 148.0, 32.0)
         nb.segmented_tabs(
             "mode_tabs",
-            [("editor", ed_kind_lbl), ("lab", "ƒ Lab"), ("canvas", "☍ Graph")],
-            value=self.view_mode,
+            [("editor", ed_kind_lbl), ("canvas", "☍ Graph")],
+            value="canvas" if self.view_mode == "canvas" else "editor",
             rect=mode_rect,
         )
 
         # #bpm chip (right-clickable -> NodeContextMenu! Shows ƒ badge if derived!)
         bpm_node = self._bpm_node()
         bpm_derived = bpm_node is not None and bpm_node.is_derived
-        bpm_box = (442.0, 9.0, 126.0, 32.0)
+        bpm_box = (398.0, 9.0, 126.0, 32.0)
         sc.rounded_rect(
             *bpm_box, corner_radius=5,
             fill=C.from_hex(0x1E1B12 if bpm_derived else 0x0F172A),
@@ -533,12 +533,12 @@ class GessoAppLifecycleMixin:
             border_color=C.from_hex(0xF59E0B if bpm_derived else 0x334155),
         )
         sc.text(
-            450, 18,
+            406, 18,
             "ƒ#bpm" if bpm_derived else "#bpm",
             font_size=10.5, mono=True, bold=bpm_derived,
             color=C.from_hex(0xFBBF24 if bpm_derived else 0x94A3B8),
         )
-        bpm_input_rect = (500.0, 11.0, 62.0, 28.0)
+        bpm_input_rect = (456.0, 11.0, 62.0, 28.0)
         nb.text_input(
             "bpm_input",
             "",
@@ -552,7 +552,7 @@ class GessoAppLifecycleMixin:
         # #key chip: split Root (`top_key_sel`) + Mode (`top_mode_sel`) selector (`WRK-085`)
         self._render_topbar_key_controls(ctx, C)
 
-        play_rect = (720.0, 11.0, 86.0, 28.0)
+        play_rect = (676.0, 11.0, 86.0, 28.0)
         nb.button(
             "btn_play",
             "⏳ Loading" if self._play_loading else ("■ Stop" if self.is_playing else "▶ Play"),
@@ -571,7 +571,7 @@ class GessoAppLifecycleMixin:
         else:
             rec_lbl = "● Rec"
             rec_acc = 0x991B1B
-        nb.button("btn_rec_video", rec_lbl, accent=C.from_hex(rec_acc), rect=(812.0, 11.0, 74.0, 28.0))
+        nb.button("btn_rec_video", rec_lbl, accent=C.from_hex(rec_acc), rect=(768.0, 11.0, 74.0, 28.0))
 
         # Project Switcher (`◫ Proj`), 1-Click Export (`⬇ Export`), and Song Notes (`¶`) (`WRK-051`)
         # Keep `?` (`vw-210`), `↶ Undo` (`vw-176`), and `↷ Redo` (`vw-92`) at their exact canonical coordinates.

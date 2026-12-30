@@ -19,6 +19,7 @@ class GessoEditorHandlersMixin:
                     self.run_command(format_command("view.focus", focal.id, open_editor=True), ctx=ctx, toast=False)
 
         self._wire_phrase_lab_handlers(nb)
+        self._wire_proc_fx_handlers(nb)
 
         @nb.on_click("btn_toggle_outliner")
         def _on_toggle_outliner(ctx: Any) -> None:
@@ -389,6 +390,12 @@ class GessoEditorHandlersMixin:
                 self._context_menu = None
                 if phr is not None:
                     self._sync_euclid_state_from_node(phr)
+                    self._direct_proc_synced_sig = (phr.id, phr.content_hash)
+            elif mode == "board" and proc_mode == "board":
+                self.phrase_view_mode = "board"
+                self._context_menu = None
+                if phr is not None:
+                    self._lab_board_id = phr.id
                     self._direct_proc_synced_sig = (phr.id, phr.content_hash)
             elif mode in ("piano", "steps", "score"):
                 self.phrase_view_mode = mode
@@ -807,6 +814,24 @@ class GessoEditorHandlersMixin:
             if res.ok:
                 self.show_compose = False
 
+        @nb.on_click("btn_gen_board")
+        def _on_gen_board(ctx: Any) -> None:
+            act = self._active_phrase()
+            seed_pid = act.id if (act is not None and bool(act.payload.get("notes")) and getattr(act.origin, "command", "") != "phrase.arrange") else None
+            ts_bd = self._harmony_inherited_time_sig()
+            res = self.run_command(
+                format_command(
+                    "phrase.arrange",
+                    name=f"Motif Board {len(self._lab_boards()) + 1}",
+                    bars=8,
+                    time_sig=ts_bd if ts_bd != "4/4" else None,
+                    seed_phrase=seed_pid,
+                ),
+                ctx=ctx,
+            )
+            if res.ok:
+                self.show_compose = False
+
         @nb.on_click("btn_do_arp")
         def _on_do_arp(ctx: Any) -> None:
             phrase = self._active_phrase()
@@ -964,7 +989,7 @@ class GessoEditorHandlersMixin:
             phrase = self._active_phrase()
             if phrase is not None and not phrase.is_editable:
                 res = self.run_command(format_command("node.thaw", phrase.id), ctx=ctx)
-                if res.ok and self.phrase_view_mode in ("chords", "euclid"):
+                if res.ok and self.phrase_view_mode in ("chords", "euclid", "board"):
                     self.phrase_view_mode = "piano"
 
         @nb.on_change("voice_sel")

@@ -47,7 +47,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
         nb = self.notebook
         key_node = self._key_node()
         key_derived = key_node is not None and key_node.is_derived
-        key_box = (576.0, 9.0, 141.0, 32.0)
+        key_box = (532.0, 9.0, 141.0, 32.0)
         sc.rounded_rect(
             *key_box, corner_radius=5,
             fill=C.from_hex(0x131B2E if key_derived else 0x0F172A),
@@ -56,16 +56,16 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
         )
         prefix_k = "ƒ#" if key_derived else "#k"
         sc.text(
-            581.0, 18.0,
+            537.0, 18.0,
             prefix_k,
             font_size=10.0, mono=True, bold=key_derived,
             color=C.from_hex(0xC7D2FE if key_derived else 0x94A3B8),
         )
         root_cur, mode_cur = self._split_key_root_mode(self._get_key())
-        nb.dropdown("top_key_sel", "", KEY_ROOT_OPTIONS, value=root_cur, rect=(599.0, 11.0, 48.0, 28.0))
-        nb.dropdown("top_mode_sel", "", KEY_MODE_OPTIONS, value=mode_cur, rect=(649.0, 11.0, 66.0, 28.0))
+        nb.dropdown("top_key_sel", "", KEY_ROOT_OPTIONS, value=root_cur, rect=(555.0, 11.0, 48.0, 28.0))
+        nb.dropdown("top_mode_sel", "", KEY_MODE_OPTIONS, value=mode_cur, rect=(605.0, 11.0, 66.0, 28.0))
         if key_node is not None:
-            sc.hit_region(f"node:{key_node.id}", 576.0, 9.0, 23.0, 32.0, capture_drag=False, cursor="pointer")
+            sc.hit_region(f"node:{key_node.id}", 532.0, 9.0, 23.0, 32.0, capture_drag=False, cursor="pointer")
 
     # --- Functional Harmony Studio State & Instant Ear-Audition (`WRK-083` + `WRK-085` + `WRK-086`) ---
 
@@ -156,6 +156,8 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             self._lab_chd_local_mode = m_l
         else:
             self._lab_chd_use_local_key = False
+        if self._lab_chd_mel_id == src.id:
+            self._lab_chd_mel_id = ""
         self._lab_chd_pins.clear()
         self._lab_chd_last_fit = None
         self._lab_chd_mod_note = ""
@@ -567,6 +569,8 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                     return
                 mel_id = cands[0].id
                 self._lab_chd_mel_id = mel_id
+            raw_m = str(self._lab_chd_meter or "auto").strip()
+            explicit_ts = raw_m if (raw_m and raw_m.lower() != "auto") else None
             self._lab_chd_seed = (int(self._lab_chd_seed) + 11) % 997 + 1
             res = self.run_command(
                 format_command(
@@ -575,6 +579,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                     key=self._harmony_effective_key() if self._lab_chd_use_local_key else None,
                     section=self._lab_chd_section,
                     spice=float(self._lab_chd_spice or "0.40"),
+                    time_sig=explicit_ts,
                     seed=self._lab_chd_seed,
                 ),
                 ctx=ctx,
@@ -583,6 +588,9 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             if res.ok and res.data.get("progression"):
                 self._lab_chd_prog = str(res.data["progression"])
                 self._lab_chd_bars = "auto"
+                res_ts = str(res.data.get("time_sig") or "").strip()
+                if res_ts and explicit_ts is None and res_ts != self._harmony_inherited_time_sig():
+                    self._lab_chd_meter = res_ts
                 self._lab_chd_pins.clear()
                 self._lab_chd_sel_slot = 0
                 self._lab_chd_last_fit = res.data.get("melody_fit")
@@ -605,6 +613,10 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             if res.ok and res.data.get("progression"):
                 self._lab_chd_prog = str(res.data["progression"])
                 self._lab_chd_bars = "auto"
+                res_ts = str(res.data.get("time_sig") or "").strip()
+                if res_ts and str(self._lab_chd_meter or "auto").strip().lower() == "auto":
+                    if res_ts != self._harmony_inherited_time_sig():
+                        self._lab_chd_meter = res_ts
                 self._lab_chd_pins.clear()
                 self._lab_chd_sel_slot = 0
                 self._lab_chd_last_fit = None
@@ -1079,7 +1091,14 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
         if self._lab_chd_mel_id and not any(k == self._lab_chd_mel_id for k, _ in mel_opts):
             self._lab_chd_mel_id = ""
         if not self._lab_chd_mel_id and mel_cands:
-            self._lab_chd_mel_id = mel_cands[0].id
+            direct_node = self._harmony_direct_node()
+            direct_id = direct_node.id if direct_node is not None else ""
+            pref = [
+                p for p in mel_cands
+                if p.id != direct_id
+                and not (p.is_derived and getattr(p.origin, "command", "") in ("phrase.chords", "phrase.arrange"))
+            ]
+            self._lab_chd_mel_id = (pref[0] if pref else mel_cands[0]).id
 
         ts_v = self._harmony_active_time_sig()
         prog_n = count_progression_bars(self._lab_chd_prog, time_sig=ts_v)

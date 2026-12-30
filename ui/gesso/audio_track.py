@@ -85,7 +85,20 @@ class GessoAudioTrackMixin:
         self._live_track_tempo_map = tempo_map
         if not tempo_map.is_constant:
             total_frames = max(sr, int(round(tempo_map.beat_to_sec(self._tr_total_beats(track)) * sr)))
-        auto_sig = tuple((k, tuple((round(s, 3), round(d, 3), len(p), str(p[0].get("value")), str(p[-1].get("value"))) for s, d, p in v)) for k, v in sorted(auto_segs.items()))
+        auto_sig = tuple(
+            (
+                k,
+                tuple(
+                    (
+                        round(s, 3),
+                        round(d, 3),
+                        tuple((round(float(pt.get("beat", 0.0)), 4), round(float(pt.get("value", 0.0)), 4), str(pt.get("interp", "linear"))) for pt in p),
+                    )
+                    for s, d, p in v
+                ),
+            )
+            for k, v in sorted(auto_segs.items())
+        )
         need_wasm_re = (not tempo_map.is_constant) or any(pr.startswith("knob.") for _c, pr in auto_segs)
 
         # Batch-synthesize any tempo-mapped or knob-automated WASM clips in parallel with RAM+disk caching (`BUG-068`)

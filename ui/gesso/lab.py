@@ -9,6 +9,15 @@ from .shared import *  # noqa: F401,F403
 class GessoLabMixin(GessoHarmonyLabMixin, GessoEuclidEditorMixin):
     # --- `ƒ Lab` Focused Piano-Roll Motif Board (`SPEC-035` / `WRK-040`) ---
 
+    def _is_board_view_active(self) -> bool:
+        """True when Motif Board is rendered (either direct `ƒ Board` tab or legacy `view.lab`, `SPEC-101`)."""
+        if self.view_mode == "lab":
+            return True
+        if self.view_mode == "editor" and getattr(self, "phrase_view_mode", "piano") == "board":
+            p = self._active_phrase()
+            return p is not None and p.is_derived and getattr(p.origin, "command", "") == "phrase.arrange"
+        return False
+
     def _lab_boards(self) -> list[Node]:
         return [
             n for n in self.controller.graph.nodes(kind="phrase")
@@ -905,8 +914,16 @@ class GessoLabMixin(GessoHarmonyLabMixin, GessoEuclidEditorMixin):
         self._bind_harmony_lab_handlers()
         self._bind_euclid_editor_handlers(_add_fx_to_sel)
 
-    def _render_phrase_lab(self, ctx: Any, vw: float, vh: float) -> None:
-        """Render the focused `ƒ Lab` Piano-Roll Motif Board + Cut Tool + FX Rack & Editors (`SPEC-035` + `SPEC-036`)."""
+    def _render_phrase_lab(
+        self,
+        ctx: Any,
+        vw: float,
+        vh: float,
+        *,
+        direct_rect: tuple[float, float, float, float] | None = None,
+        direct_board: Node | None = None,
+    ) -> None:
+        """Render the focused `ƒ Lab` Piano-Roll Motif Board + Cut Tool + FX Rack & Editors (`SPEC-035` / `SPEC-101`)."""
         from core import bjorklund_pattern
 
         nb = self.notebook
@@ -914,75 +931,86 @@ class GessoLabMixin(GessoHarmonyLabMixin, GessoEuclidEditorMixin):
         C = self.gesso.Color
         g = self.controller.graph
 
-        cx, cw = 12.0, max(760.0, vw - 24.0)
-        board = self._active_lab_board()
+        is_embedded = direct_rect is not None
+        if direct_rect is not None:
+            cx, tb_y, cw, total_h = direct_rect
+            board = direct_board if direct_board is not None else self._active_lab_board()
+            if board is not None:
+                self._lab_board_id = board.id
+        else:
+            cx, cw = 12.0, max(760.0, vw - 24.0)
+            tb_y = 52.0
+            total_h = max(300.0, vh - tb_y - 48.0)
+            board = self._active_lab_board()
         is_native_board = board is not None and board.is_derived and getattr(board.origin, "command", "") == "phrase.arrange"
         blocks = self._lab_blocks_for_node(board)
         sel_blk = self._lab_selected_block(board)
 
-        # 1. Focused Motif Board Toolbar (`y = 52..88`) — NO Revolver Bar here!
-        tb_y = 52.0
-        tb_h = 36.0
+        # 1. Focused Motif Board Toolbar
+        tb_h = 34.0 if is_embedded else 36.0
         sc.rounded_rect(
             cx, tb_y, cw, tb_h, corner_radius=7.0,
             fill=C.from_hex(0x0F172A), border_width=1.0, border_color=C.from_hex(0x1E293B),
         )
-        by = tb_y + 4.0
+        by = tb_y + (3.0 if is_embedded else 4.0)
         bh = 28.0
         bx = cx + 6.0
 
-        boards_list = self._lab_boards()
-        board_opts = [(b.id, self._trunc(f"ƒ {_display_name(b)}", 122.0, 10.0)) for b in boards_list]
-        if board is not None and not any(k == board.id for k, _ in board_opts):
-            board_opts.insert(0, (board.id, self._trunc(f"♪ {_display_name(board)}", 122.0, 10.0)))
-        if not board_opts:
-            board_opts = [("", "(No boards)")]
-        nb.dropdown("lab_board_sel", "", board_opts, value=board.id if board else "", rect=(bx, by, 152.0, bh))
-        bx += 157.0
+        if not is_embedded:
+            boards_list = self._lab_boards()
+            board_opts = [(b.id, self._trunc(f"ƒ {_display_name(b)}", 122.0, 10.0)) for b in boards_list]
+            if board is not None and not any(k == board.id for k, _ in board_opts):
+                board_opts.insert(0, (board.id, self._trunc(f"♪ {_display_name(board)}", 122.0, 10.0)))
+            if not board_opts:
+                board_opts = [("", "(No boards)")]
+            nb.dropdown("lab_board_sel", "", board_opts, value=board.id if board else "", rect=(bx, by, 152.0, bh))
+            bx += 157.0
 
-        nb.text_input(
-            "lab_board_rename", "",
-            value=_display_name(board) if board else "",
-            placeholder="Board name...",
-            rect=(bx, by, 108.0, bh),
-        )
-        bx += 113.0
+            nb.text_input(
+                "lab_board_rename", "",
+                value=_display_name(board) if board else "",
+                placeholder="Board name...",
+                rect=(bx, by, 108.0, bh),
+            )
+            bx += 113.0
 
-        nb.button("btn_lab_new_board", "+ Board", accent=C.from_hex(0x0EA5E9), rect=(bx, by, 58.0, bh))
-        bx += 66.0
+            nb.button("btn_lab_new_board", "+ Board", accent=C.from_hex(0x0EA5E9), rect=(bx, by, 58.0, bh))
+            bx += 66.0
 
         # Interactive Tool Mode (`↖ Sel` | `✂ Cut` — replaces fixed-midpoint Split!)
         is_cut = self._lab_tool == "cut"
         nb.button("btn_lab_tool_select", "↖ Sel", accent=C.from_hex(0x0284C7 if not is_cut else 0x1E293B), rect=(bx, by, 50.0, bh))
         nb.button("btn_lab_tool_cut", "✂ Cut", accent=C.from_hex(0xD97706 if is_cut else 0x1E293B), rect=(bx + 53.0, by, 54.0, bh))
-        bx += 115.0
+        bx += 113.0
 
         is_dia = self._lab_pitch_mode == "diatonic"
+        pm_w = 88.0 if (is_embedded and cw < 860.0) else 102.0
         nb.button(
             "btn_lab_pitch_mode",
-            "Pitch: Dia (Key)" if is_dia else "Pitch: Chr (st)",
+            ("Dia (Key)" if pm_w < 96.0 else "Pitch: Dia (Key)") if is_dia else ("Chr (st)" if pm_w < 96.0 else "Pitch: Chr (st)"),
             accent=C.from_hex(0x7C3AED if is_dia else 0x334155),
-            rect=(bx, by, 102.0, bh),
+            rect=(bx, by, pm_w, bh),
         )
-        bx += 108.0
+        bx += pm_w + 5.0
 
+        sn_w = 72.0 if (is_embedded and cw < 860.0) else 84.0
         nb.dropdown(
-            "lab_snap_sel", "Snap",
+            "lab_snap_sel", "Snap" if sn_w >= 80.0 else "",
             [("0.25", "1/16"), ("0.5", "1/8"), ("1.0", "1/4"), ("2.0", "1/2"), ("4.0", "1/1")],
             value=f"{self._lab_snap_beats}",
-            rect=(bx, by, 84.0, bh),
+            rect=(bx, by, sn_w, bh),
         )
-        bx += 90.0
+        bx += sn_w + 5.0
 
         cur_bars = max(1.0, float(Decimal(str(board.payload.get("length_bars", 8)))) if board else 8.0)
         nb.button("btn_lab_bars_dec", "−b", accent=C.from_hex(0x334155), rect=(bx, by, 26.0, bh))
         sc.text(bx + 30.0, by + 7.0, f"{cur_bars:g}b", font_size=10.0, mono=True, color=C.from_hex(0xCBD5E1))
-        nb.button("btn_lab_bars_inc", "+b", accent=C.from_hex(0x334155), rect=(bx + 58.0, by, 26.0, bh))
-        bx += 90.0
+        nb.button("btn_lab_bars_inc", "+b", accent=C.from_hex(0x334155), rect=(bx + 56.0, by, 26.0, bh))
+        bx += 86.0
 
         nb.button("btn_lab_zoom_out", "−", accent=C.from_hex(0x334155), rect=(bx, by, 24.0, bh))
         nb.button("btn_lab_zoom_in", "+", accent=C.from_hex(0x334155), rect=(bx + 27.0, by, 24.0, bh))
-        bx += 58.0
+        bx += 56.0
 
         lab_ts = self._lab_effective_time_sig(board)
         if bool(getattr(self, "_lab_meter_custom_mode", False)):
@@ -990,43 +1018,45 @@ class GessoLabMixin(GessoHarmonyLabMixin, GessoEuclidEditorMixin):
                 "lab_meter_custom_in", "",
                 value=str(getattr(self, "_lab_meter_custom_str", lab_ts) or lab_ts),
                 placeholder="11/8",
-                rect=(bx, by, 62.0, bh),
+                rect=(bx, by, 60.0, bh),
             )
         else:
             lm_opts = [(ts, ts) for ts in TIME_SIG_PRESETS]
             if lab_ts not in TIME_SIG_PRESETS:
                 lm_opts.insert(0, (lab_ts, lab_ts))
             lm_opts.append(("__custom__", "Custom…"))
-            nb.dropdown("lab_meter_sel", "", lm_opts, value=lab_ts, rect=(bx, by, 62.0, bh))
+            nb.dropdown("lab_meter_sel", "", lm_opts, value=lab_ts, rect=(bx, by, 60.0, bh))
 
         is_pl_bd = self.is_playing and self.play_mode == "melody" and board is not None and self.selected_phrase_id == board.id
+        pb_w = 84.0 if (is_embedded and cw < 860.0) else 92.0
         nb.button(
             "btn_lab_play_board",
-            "■ Stop" if is_pl_bd else "▶ Play Board",
+            "■ Stop" if is_pl_bd else ("▶ Board" if pb_w < 90.0 else "▶ Play Board"),
             accent=C.from_hex(0xEF4444 if is_pl_bd else 0x22C55E),
-            rect=(cx + cw - 98.0, by, 92.0, bh),
+            rect=(cx + cw - pb_w - 6.0, by, pb_w, bh),
         )
         mode_hint = "✂ Click block to cut" if is_cut else (f"{len(blocks)} blk" if is_native_board else f"Preview ({len(blocks)} blk)")
-        if not self.render_busy:
+        hint_x = cx + cw - pb_w - 142.0
+        if (not self.render_busy) and hint_x > bx + 68.0:
             sc.text(
-                cx + cw - 234.0, by + 7.0,
+                hint_x, by + 7.0,
                 mode_hint,
                 font_size=9.5, mono=True, color=C.from_hex(0xFBBF24 if (is_cut or not is_native_board) else 0x38BDF8),
             )
 
-        # 2. Three-Column Body (`Left Palette 200px` | `Center Motif Board` | `Right Inspector 252px`, or Wide `♫ Chd` Studio)
-        body_y = tb_y + tb_h + 8.0
-        body_h = max(260.0, vh - body_y - 48.0)
-        pal_w = 200.0
+        # 2. Three-Column Body (`Left Palette` | `Center Motif Board` | `Right Inspector`, or Wide `♫ Chd` Studio)
+        body_y = tb_y + tb_h + (6.0 if is_embedded else 8.0)
+        body_h = max(180.0, (tb_y + total_h) - body_y)
+        pal_w = 168.0 if (is_embedded and cw < 860.0) else 200.0
         is_chd_wide = (self._lab_right_tab == "chords") and bool(getattr(self, "_lab_chd_wide", False))
         board_x = cx + pal_w + 8.0
         if is_chd_wide:
             insp_x = board_x
-            insp_w = max(520.0, cw - pal_w - 8.0)
+            insp_w = max(500.0, cw - pal_w - 8.0)
             board_w = 0.0
         else:
-            insp_w = 252.0
-            board_w = max(320.0, cw - pal_w - insp_w - 16.0)
+            insp_w = 224.0 if (is_embedded and cw < 860.0) else 252.0
+            board_w = max(280.0, cw - pal_w - insp_w - 16.0)
             insp_x = board_x + board_w + 8.0
 
         # --- Left Searchable Motif Palette ---

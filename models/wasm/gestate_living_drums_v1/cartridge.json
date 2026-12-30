@@ -1,0 +1,293 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_living_drums_v1",
+  "name": "Gestate Living Stereo Drum Kit (8-Voice Physical)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.0.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 2.4,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "830ca71556027698142381a0c64e69c88364b6aeec1dd6838e334548e3c4a1d1",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 2,
+    "state_bytes": 607888,
+    "slot_count": 37,
+    "slot_types": [
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int"
+    ],
+    "imports": [
+      "cos",
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 1,
+      "id": "morph",
+      "label": "Morph",
+      "default": 0.46,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 8,
+      "id": "snare_buzz",
+      "label": "Snare Buzz",
+      "default": 0.42,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "kit_tune",
+      "label": "Kit Tune",
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "tightness",
+      "label": "Tightness",
+      "default": 0.52,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 0,
+      "id": "room_tape",
+      "label": "Room Tape",
+      "default": 0.3,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "kit": [
+        [
+          2,
+          3,
+          4,
+          5
+        ],
+        [
+          9,
+          10,
+          11,
+          12
+        ],
+        [
+          13,
+          14,
+          15,
+          16
+        ],
+        [
+          17,
+          18,
+          19,
+          20
+        ],
+        [
+          21,
+          22,
+          23,
+          24
+        ],
+        [
+          25,
+          26,
+          27,
+          28
+        ],
+        [
+          29,
+          30,
+          31,
+          32
+        ],
+        [
+          33,
+          34,
+          35,
+          36
+        ]
+      ]
+    }
+  },
+  "drum_map": {
+    "35": "Sub Kick",
+    "36": "Kick",
+    "37": "Cross-Stick",
+    "38": "Snare",
+    "39": "Handclap",
+    "40": "Brush Sweep",
+    "41": "Low Floor",
+    "42": "Closed Hat",
+    "43": "Hi Floor",
+    "44": "Pedal Chick",
+    "45": "Low Tom",
+    "46": "Open Hat",
+    "47": "Mid Tom",
+    "48": "Hi Tom",
+    "49": "Crash L",
+    "50": "Piccolo Tom",
+    "51": "Ride Bow",
+    "52": "Dark China",
+    "53": "Ride Bell",
+    "54": "Tambourine",
+    "55": "Splash",
+    "56": "Block/Bell",
+    "57": "Crash R"
+  },
+  "family": "percussion",
+  "tags": [
+    "drums",
+    "kit",
+    "stereo",
+    "physical",
+    "acoustic",
+    "brushes",
+    "noir",
+    "jazz",
+    "industrial",
+    "tape",
+    "morph",
+    "sympathetic",
+    "gm"
+  ],
+  "description": "Flagship 8-voice True Stereo physical-modeling drum kit with continuous Material Morph (Organic Wood/Brushes <-> Modern Stereo Studio <-> Industrial Anvil/Broken Tape), velocity-reactive ghost notes to rimshots, sympathetic snare-wire resonator bus excited by kick & toms, and authentic stereo overhead room.",
+  "playing_tips": "Use low velocities (v25-55) on Snare (38) for warm ghost notes and high velocities (v100-127) for cracking rimshots; play Brush Sweep (40), Cross-Stick (37), Pedal Chick (44), Ride Bell (53), and Dark China (52). Sweep Morph from 0.10 (noir jazz brushes) -> 0.46 (stereo studio) -> 0.94 (industrial steel & broken tape), and dial Snare Buzz to control sympathetic snare wire rattle on kick & tom hits!",
+  "presets": [
+    {
+      "id": "modern_stereo_studio",
+      "label": "Modern Stereo Studio",
+      "description": "Punchy balanced stereo acoustic kit with crisp maple snare, velocity rimshots & B20 bronze cymbals",
+      "knobs": {
+        "morph": 0.46,
+        "snare_buzz": 0.42,
+        "kit_tune": 0.5,
+        "tightness": 0.52,
+        "room_tape": 0.3
+      }
+    },
+    {
+      "id": "noir_brushes_wood",
+      "label": "Noir Brushes & Wood",
+      "description": "Intimate jazz/noir wood shells, calfskin warmth, felt kick & silky wire brushes (key 40)",
+      "knobs": {
+        "morph": 0.1,
+        "snare_buzz": 0.32,
+        "kit_tune": 0.56,
+        "tightness": 0.4,
+        "room_tape": 0.38
+      }
+    },
+    {
+      "id": "vintage_tape_break",
+      "label": "Vintage Tape Break",
+      "description": "Dusty 70s breakbeat kit with tea-towel damping, lively sympathetic snare buzz & warm tape glue",
+      "knobs": {
+        "morph": 0.36,
+        "snare_buzz": 0.68,
+        "kit_tune": 0.4,
+        "tightness": 0.72,
+        "room_tape": 0.52
+      }
+    },
+    {
+      "id": "tight_trip_hop",
+      "label": "Tight Trip-Hop",
+      "description": "Deep sub-tuned dry dark-noir pocket with focused punch & restrained wire rattle",
+      "knobs": {
+        "morph": 0.32,
+        "snare_buzz": 0.22,
+        "kit_tune": 0.22,
+        "tightness": 0.78,
+        "room_tape": 0.22
+      }
+    },
+    {
+      "id": "industrial_anvil_kit",
+      "label": "Industrial Anvil Kit",
+      "description": "Hammered steel barrels, anvil rim-pings, trashy wavefolded cymbals & broken-tape saturation",
+      "knobs": {
+        "morph": 0.94,
+        "snare_buzz": 0.76,
+        "kit_tune": 0.36,
+        "tightness": 0.44,
+        "room_tape": 0.46
+      }
+    },
+    {
+      "id": "huge_live_room",
+      "label": "Huge Live Room",
+      "description": "Wide resonant garage/arena shells with roaring sympathetic snare wires & lush stereo overheads",
+      "knobs": {
+        "morph": 0.58,
+        "snare_buzz": 0.82,
+        "kit_tune": 0.44,
+        "tightness": 0.22,
+        "room_tape": 0.68
+      }
+    }
+  ]
+}

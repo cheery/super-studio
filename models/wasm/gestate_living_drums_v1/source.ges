@@ -1,0 +1,573 @@
+# @id: gestate_living_drums_v1
+# @name: Gestate Living Stereo Drum Kit (8-Voice Physical)
+# @style: keyboard_synth
+# @tail_sec: 2.4
+# @drum_map: {"35":"Sub Kick","36":"Kick","37":"Cross-Stick","38":"Snare","39":"Handclap","40":"Brush Sweep","41":"Low Floor","42":"Closed Hat","43":"Hi Floor","44":"Pedal Chick","45":"Low Tom","46":"Open Hat","47":"Mid Tom","48":"Hi Tom","49":"Crash L","50":"Piccolo Tom","51":"Ride Bow","52":"Dark China","53":"Ride Bell","54":"Tambourine","55":"Splash","56":"Block/Bell","57":"Crash R"}
+# Flagship 8-voice True Stereo physical-modeling drum kit with:
+#   1. Continuous Material Morph (`morph`: 0.0 Organic Wood/Brushes <-> 0.5 Modern Stereo Studio <-> 1.0 Industrial Anvil/Broken Tape)
+#   2. Velocity-reactive acoustic physics (intimate ghost notes -> cracking rimshots, felt beater -> hard click, nonlinear B20 cymbal bloom)
+#   3. Shared Sympathetic Snare-Wire Resonator Bus (kick & toms physically excite the stereo snare strainer via `snare_buzz`)
+#   4. Per-piece authentic stereo microphone placement + decorrelated stereo overhead room + analog tape glue
+
+Key := Key Int Int
+
+voices kit 8 drumVoice : Sig Stereo
+
+# ── User Knobs (distinct Chan Float prevents CSE merge) ──────────────────
+morphChan : Chan Float
+morphChan = chan
+morph : Sig Float
+morph = 0.46 ::: mkSig (wait morphChan)
+
+snareBuzzChan : Chan Float
+snareBuzzChan = chan
+snareBuzz : Sig Float
+snareBuzz = 0.42 ::: mkSig (wait snareBuzzChan)
+
+kitTuneChan : Chan Float
+kitTuneChan = chan
+kitTune : Sig Float
+kitTune = 0.50 ::: mkSig (wait kitTuneChan)
+
+tightnessChan : Chan Float
+tightnessChan = chan
+tightness : Sig Float
+tightness = 0.52 ::: mkSig (wait tightnessChan)
+
+roomTapeChan : Chan Float
+roomTapeChan = chan
+roomTape : Sig Float
+roomTape = 0.30 ::: mkSig (wait roomTapeChan)
+
+# ── Pure Helpers ─────────────────────────────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+keyOf : Key -> Int
+keyOf q = case q of
+    Key k v -> k
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.05 1.0 (toFloat v / 127.0)
+
+hardVelOf : Key -> Float
+hardVelOf q = case q of
+    Key k v -> clamp 0.0 1.0 (((toFloat v / 127.0) - 0.52) / 0.48)
+
+softVelOf : Key -> Float
+softVelOf q = case q of
+    Key k v -> clamp 0.0 1.0 (1.0 - (toFloat v / 127.0) * 0.85)
+
+# Authentic drummer-perspective stereo pan per GM piece (-0.55 Left .. +0.55 Right)
+panOfKey : Int -> Float
+panOfKey k = case k of
+    35 -> 0.00
+    36 -> 0.00
+    37 -> 0.0 - 0.10
+    38 -> 0.0 - 0.07
+    39 -> 0.04
+    40 -> 0.0 - 0.09
+    41 -> 0.42
+    42 -> 0.0 - 0.42
+    43 -> 0.28
+    44 -> 0.0 - 0.40
+    45 -> 0.14
+    46 -> 0.0 - 0.44
+    47 -> 0.0 - 0.08
+    48 -> 0.0 - 0.22
+    49 -> 0.0 - 0.50
+    50 -> 0.0 - 0.34
+    51 -> 0.44
+    52 -> 0.52
+    53 -> 0.46
+    54 -> 0.32
+    55 -> 0.0 - 0.30
+    56 -> 0.24
+    57 -> 0.48
+    _ -> 0.00
+
+isSubKick : Int -> Float
+isSubKick k = case k of
+    35 -> 1.0
+    _ -> 0.0
+
+isKick : Int -> Float
+isKick k = case k of
+    36 -> 1.0
+    _ -> 0.0
+
+isCrossStick : Int -> Float
+isCrossStick k = case k of
+    37 -> 1.0
+    _ -> 0.0
+
+isSnare : Int -> Float
+isSnare k = case k of
+    38 -> 1.0
+    _ -> 0.0
+
+isClap : Int -> Float
+isClap k = case k of
+    39 -> 1.0
+    _ -> 0.0
+
+isBrush : Int -> Float
+isBrush k = case k of
+    40 -> 1.0
+    _ -> 0.0
+
+isClosedHat : Int -> Float
+isClosedHat k = case k of
+    42 -> 1.0
+    _ -> 0.0
+
+isPedalHat : Int -> Float
+isPedalHat k = case k of
+    44 -> 1.0
+    _ -> 0.0
+
+isOpenHat : Int -> Float
+isOpenHat k = case k of
+    46 -> 1.0
+    _ -> 0.0
+
+isTom : Int -> Float
+isTom k = case k of
+    41 -> 1.0
+    43 -> 1.0
+    45 -> 1.0
+    47 -> 1.0
+    48 -> 1.0
+    50 -> 1.0
+    _ -> 0.0
+
+tomBaseHz : Int -> Float
+tomBaseHz k = case k of
+    41 -> 68.0
+    43 -> 84.0
+    45 -> 104.0
+    47 -> 126.0
+    48 -> 152.0
+    50 -> 188.0
+    _ -> 108.0
+
+isCrashL : Int -> Float
+isCrashL k = case k of
+    49 -> 1.0
+    _ -> 0.0
+
+isCrashR : Int -> Float
+isCrashR k = case k of
+    57 -> 1.0
+    _ -> 0.0
+
+isChina : Int -> Float
+isChina k = case k of
+    52 -> 1.0
+    _ -> 0.0
+
+isSplash : Int -> Float
+isSplash k = case k of
+    55 -> 1.0
+    _ -> 0.0
+
+isRideBow : Int -> Float
+isRideBow k = case k of
+    51 -> 1.0
+    59 -> 1.0
+    _ -> 0.0
+
+isRideBell : Int -> Float
+isRideBell k = case k of
+    53 -> 1.0
+    _ -> 0.0
+
+isTamb : Int -> Float
+isTamb k = case k of
+    54 -> 1.0
+    69 -> 1.0
+    70 -> 1.0
+    81 -> 1.0
+    _ -> 0.0
+
+isBlockBell : Int -> Float
+isBlockBell k = case k of
+    56 -> 1.0
+    75 -> 1.0
+    76 -> 1.0
+    77 -> 1.0
+    _ -> 0.0
+
+# ── Normalized Control Signals & Material Morph Weights ──────────────────
+mSig : Sig Float
+mSig = map unit morph
+
+wWood : Sig Float
+wWood = map (x => clamp 0.0 1.0 (1.0 - 2.0 * x)) mSig
+
+wInd : Sig Float
+wInd = map (x => clamp 0.0 1.0 (2.0 * x - 1.0)) mSig
+
+wStd : Sig Float
+wStd = 1.0 - wWood - wInd
+
+bzSig : Sig Float
+bzSig = map unit snareBuzz
+
+tnMul : Sig Float
+tnMul = map (x => 0.72 + 0.66 * clamp 0.0 1.0 x) kitTune
+
+tgSig : Sig Float
+tgSig = map unit tightness
+
+rmSig : Sig Float
+rmSig = map unit roomTape
+
+# Decay scaling: tight=0 -> open resonant (0.62x rate), tight=1 -> dry dead studio (1.85x rate)
+dRate : Sig Float
+dRate = 0.62 + 1.23 * tgSig
+
+# ── Decorrelated White Noise & Rich B20 Bronze Cymbal Oscillator Banks ───
+nA : Sig Float
+nA = white 17
+
+nB : Sig Float
+nB = white 53
+
+nC : Sig Float
+nC = white 97
+
+# 8-oscillator inharmonic B20 bronze modal alloy (wider & richer than old 6-osc bank!)
+sq1 : Sig Float
+sq1 = square 205.3
+
+sq2 : Sig Float
+sq2 = square 287.1
+
+sq3 : Sig Float
+sq3 = square 369.6
+
+sq4 : Sig Float
+sq4 = square 483.2
+
+sq5 : Sig Float
+sq5 = square 540.0
+
+sq6 : Sig Float
+sq6 = square 741.8
+
+sq7 : Sig Float
+sq7 = square 912.4
+
+sq8 : Sig Float
+sq8 = square 1247.0
+
+metalAlloy : Sig Float
+metalAlloy = 0.11 * (sq1 + sq2 + sq3 + sq4 + sq5 + sq6 + sq7 + sq8)
+           + 0.18 * (sq1 * sq3 + sq2 * sq5 + sq4 * sq7 + sq6 * sq8)
+
+# Chaotic B20 bronze plate wave-turbulence FM bank (scales smoothly with Material Morph!)
+metalSplash : Sig Float
+metalSplash = 0.34 * sine (1540.0 + 1180.0 * metalAlloy + 680.0 * nA)
+            + 0.34 * sine (3320.0 + 1880.0 * metalAlloy + 1280.0 * nB)
+            + 0.32 * sine (5890.0 + 2450.0 * metalAlloy + 1850.0 * nC)
+
+# Dark secondary bronze bank for Crash R / China contrast (lower ratio so L & R crashes differ!)
+metalDark : Sig Float
+metalDark = 0.36 * sine (1210.0 + 1040.0 * metalAlloy + 620.0 * nB)
+          + 0.34 * sine (2690.0 + 1620.0 * metalAlloy + 1140.0 * nC)
+          + 0.30 * sine (4780.0 + 2150.0 * metalAlloy + 1580.0 * nA)
+
+# ── 1. Kick & Sub-Kick (Physical Membrane + Velocity Beater + Anvil Morph)
+kickCore : Sig Gate -> Sig Float -> Sig Float -> Sig Float -> Sig Float
+kickCore g v vh pScale =
+    # Sub-membrane fundamental with velocity-reactive tension drop (deep studio weight!)
+    (1.08 * sine (pScale * tnMul * (46.0 + (98.0 + 120.0 * vh + 55.0 * wInd) * perc 34.0 g))
+      * ((1.0 - 0.50 * tgSig) * perc 5.6 g + (0.50 * tgSig) * perc 11.0 g)
+    # Warm hollow wooden shell resonance (shines in Wood & Studio modes)
+    + (0.30 * wWood + 0.18 * wStd) * sine (pScale * tnMul * 114.0) * perc 17.0 g
+    # Soft felt beater thump (present on low velocity & Wood mode)
+    + (0.28 + 0.22 * wWood) * lowpassSvf (620.0 + 500.0 * v) 0.24 nA * perc 78.0 g
+    # Hard plastic/wood beater click (blooms nonlinearly with hard velocity!)
+    + (0.14 + 0.40 * vh) * (0.45 * wWood + 1.0 * wStd + 1.15 * wInd)
+      * bandpassSvf (2250.0 + 950.0 * vh) 0.42 nB * perc 140.0 g
+    # Industrial oil-barrel / steel-kick harmonic clang (only when morph > 0.5)
+    + (0.44 * wInd) * (
+        0.52 * sine (pScale * tnMul * (242.0 + 110.0 * perc 42.0 g)) * perc 14.0 g
+      + 0.42 * bandpassSvf (pScale * tnMul * 680.0) 0.60 (map (x => wrapFold (x * 2.2)) nA) * perc 24.0 g
+      ))
+
+# ── 2. Expressive Snare (Ghost Notes -> Rimshot Crack + Wires + Steel Barrel)
+snareShell : Sig Gate -> Sig Float -> Sig Float -> Sig Float
+snareShell g v vh =
+    # Primary & secondary circular Bessel shell modes (1.00 : 1.593) with tension pitch drop
+    (0.56 * sine (tnMul * (186.0 + (52.0 + 96.0 * vh) * perc 44.0 g))
+    + 0.28 * triangle (tnMul * (296.0 + (45.0 + 68.0 * vh) * perc 52.0 g)))
+    * ((1.0 - 0.55 * tgSig) * perc 11.5 g + (0.55 * tgSig) * perc 20.0 g)
+
+snareRimshot : Sig Gate -> Sig Float -> Sig Float
+snareRimshot g vh =
+    # Crisp hardwood/steel rimshot CRACK ONLY blooms on accented hits (`vh > 0`)!
+    # Fast-damped shell/rim burst (no sine beep) + explosive mid-high wood crack!
+    vh * (
+      0.20 * sine (tnMul * (420.0 + 135.0 * perc 75.0 g)) * perc 42.0 g
+    + 0.14 * sine (tnMul * (915.0 + 190.0 * perc 90.0 g)) * perc 58.0 g
+    + 0.58 * bandpassSvf (2450.0 + 1350.0 * vh) 0.42 nB * perc 92.0 g
+    + 0.34 * bandpassSvf (1180.0 + 480.0 * vh) 0.38 nA * perc 48.0 g
+    )
+
+snareWires : Sig Gate -> Sig Float -> Sig Float -> Sig Float
+snareWires g v vh =
+    # Snare strainer rattle scales organically with velocity & `snare_buzz`
+    (0.24 + 0.76 * bzSig) * (0.42 + 0.78 * v) * (
+      (0.52 * wWood + 0.68 * wStd + 0.44 * wInd) * bandpassSvf (1950.0 + 1450.0 * vh) 0.34 nA
+    + (0.28 * wWood + 0.54 * wStd + 0.68 * wInd) * highpassSvf (4600.0 + 1600.0 * vh) 0.28 nC
+    ) * ((1.0 - 0.55 * tgSig) * perc 8.2 g + (0.55 * tgSig) * perc 16.5 g)
+
+snareIndClang : Sig Gate -> Sig Float -> Sig Float
+snareIndClang g vh =
+    # Industrial steel-barrel metallic ring & wavefolded crunch (`morph > 0.5`)
+    wInd * (0.45 + 0.55 * vh) * (
+      0.42 * sine (tnMul * (485.0 + 180.0 * metalAlloy)) * perc 11.0 g
+    + 0.34 * bandpassSvf (tnMul * 1240.0) 0.58 (map (x => wrapFold (x * 1.8)) (nB + 0.45 * metalAlloy)) * perc 16.0 g
+    )
+
+snarePiece : Sig Gate -> Sig Float -> Sig Float -> Sig Float
+snarePiece g v vh = snareShell g v vh + snareRimshot g vh + snareWires g v vh + snareIndClang g vh
+
+# ── 3. Cross-Stick / Rim Knock (MIDI 37: Maple Wood -> Brass Rim -> Steel Anvil)
+crossStickPiece : Sig Gate -> Sig Float -> Sig Float
+crossStickPiece g vh =
+    (0.60 * wWood + 0.50 * wStd + 0.30 * wInd) * (
+      0.56 * sine (tnMul * (510.0 + 60.0 * perc 140.0 g)) * perc 42.0 g
+    + 0.38 * sine (tnMul * 1165.0) * perc 58.0 g
+    + 0.42 * bandpassSvf (tnMul * 2350.0) 0.48 nB * perc 125.0 g
+    )
+  + (0.40 * wStd + 0.85 * wInd) * (
+      0.46 * sine (tnMul * 1680.0) * perc 24.0 g
+    + 0.34 * sine (tnMul * 2740.0) * perc 32.0 g
+    + 0.28 * bandpassSvf (3800.0 + 1400.0 * vh) 0.56 metalAlloy * perc 48.0 g
+    )
+
+# ── 4. Wire Brush Sweep (MIDI 40: Swelling Coated-Head Swish / Industrial Scrape)
+brushEnv : Sig Gate -> Sig Float
+brushEnv g = map (x => clamp 0.0 1.0 x) (1.35 * (perc 4.2 g - perc 26.0 g))
+
+brushPiece : Sig Gate -> Sig Float -> Sig Float
+brushPiece g v =
+    brushEnv g * (
+      (0.64 * wWood + 0.52 * wStd + 0.22 * wInd) * (
+        0.54 * bandpassSvf (1450.0 + 1150.0 * v) 0.32 nA
+      + 0.48 * bandpassSvf (4200.0 + 1800.0 * v) 0.26 nC
+      + 0.16 * sine (tnMul * 174.0) * perc 14.0 g
+      )
+    + (0.78 * wInd) * (
+        0.52 * bandpassSvf (2400.0 + 1600.0 * v) 0.54 (0.65 * metalSplash + 0.35 * nB)
+      + 0.44 * highpassSvf 5200.0 0.32 metalAlloy
+      )
+    )
+
+# ── 5. Organic Multi-Tap Handclap (MIDI 39: 3-Tap Staggered Palms -> Metal Slam)
+clapTap : Sig Gate -> Sig Float
+clapTap g = bandpassSvf (1280.0 + 650.0 * wInd) 0.34 nB * perc 56.0 g
+
+clapPiece : Sig Gate -> Sig Float -> Sig Float
+clapPiece g vh =
+    (0.58 * clapTap g
+   + 0.52 * echo 0.011 0.0 (clapTap g)
+   + 0.46 * echo 0.023 0.0 (clapTap g)
+   + 0.54 * bandpassSvf (1550.0 + 850.0 * vh) 0.30 nA * ((1.0 - 0.45 * tgSig) * perc 10.5 g + (0.45 * tgSig) * perc 18.0 g))
+   * (1.0 - 0.25 * wInd)
+  + (0.65 * wInd) * bandpassSvf (1950.0 + 1100.0 * vh) 0.50 (map (x => wrapFold (x * 1.7)) (nC + 0.35 * metalAlloy)) * perc 14.0 g
+
+# ── 6. Bessel-Membrane Stereo Toms (MIDI 41,43,45,47,48,50) ──────────────
+tomPiece : Sig Gate -> Sig Int -> Sig Float -> Sig Float
+tomPiece g k vh =
+    # 3 circular Bessel membrane modes (1.00 : 1.593 : 2.135) with velocity tension bend!
+    (0.64 * sine (tnMul * !tomBaseHz k * (1.0 + (0.28 + 0.42 * vh) * perc 26.0 g))
+    + 0.26 * sine (tnMul * !tomBaseHz k * 1.593 * (1.0 + 0.18 * perc 32.0 g))
+    + (0.14 + 0.24 * wInd) * sine (tnMul * !tomBaseHz k * 2.135))
+    * ((1.0 - 0.55 * tgSig) * perc 5.8 g + (0.55 * tgSig) * perc 12.0 g)
+  + (0.18 + 0.28 * vh) * bandpassSvf (1650.0 + 1100.0 * vh) 0.40 nA * perc 95.0 g
+  + (0.34 * wInd) * bandpassSvf (tnMul * !tomBaseHz k * 3.4) 0.56 (map (x => wrapFold (x * 1.8)) nB) * perc 16.0 g
+
+# ── 7. Velocity-Driven Nonlinear B20 Bronze Cymbals ──────────────────────
+# Hard hits bloom via von Karman nonlinear wave-folding; soft hits stay delicate & glassy!
+cymColor : Sig Float -> Sig Float -> Sig Float
+cymColor vh src = (1.0 - 0.42 * vh - 0.30 * wInd) * src
+                + (0.42 * vh + 0.30 * wInd) * map (x => wrapFold (x * 1.65)) src
+
+cHatPiece : Sig Gate -> Sig Float -> Sig Float
+cHatPiece g vh =
+    (0.46 * highpassSvf (6400.0 + 2200.0 * vh - 1200.0 * wWood) 0.30 (cymColor vh (0.62 * metalAlloy + 0.22 * metalSplash + 0.16 * nB))
+   + 0.24 * bandpassSvf (4600.0 + 1200.0 * vh) 0.46 metalAlloy
+   + (0.18 + 0.20 * wWood) * bandpassSvf 3100.0 0.44 nA * perc 140.0 g)
+   * ((1.0 - 0.55 * tgSig) * perc 32.0 g + (0.55 * tgSig) * perc 58.0 g)
+
+pedalHatPiece : Sig Gate -> Sig Float -> Sig Float
+pedalHatPiece g vh =
+    (0.44 * bandpassSvf (2450.0 + 750.0 * vh) 0.44 (0.55 * metalAlloy + 0.45 * nA)
+   + 0.42 * highpassSvf 5800.0 0.34 (0.60 * metalAlloy + 0.40 * nC))
+   * perc 46.0 g
+
+oHatPiece : Sig Gate -> Sig Float -> Sig Float
+oHatPiece g vh =
+    (0.44 * highpassSvf (5200.0 + 2000.0 * vh - 900.0 * wWood) 0.32 (cymColor vh (0.54 * metalAlloy + 0.32 * metalSplash + 0.14 * nC))
+   + 0.32 * bandpassSvf (3600.0 + 1200.0 * vh) 0.46 metalSplash)
+   * ((1.0 - 0.55 * tgSig) * perc 3.6 g + (0.55 * tgSig) * perc 8.2 g)
+
+crashPiece : Sig Gate -> Sig Float -> Sig Float -> Sig Float
+crashPiece g vh bank =
+    (0.32 * bandpassSvf 1420.0 0.50 bank
+   + 0.42 * bandpassSvf 3450.0 0.52 (0.58 * metalAlloy + 0.42 * bank)) * perc 22.0 g
+  + (0.44 * bandpassSvf (2750.0 + 1650.0 * vh - 700.0 * wWood) 0.44 (cymColor vh (0.64 * bank + 0.24 * metalAlloy + 0.12 * nB))
+   + 0.44 * highpassSvf (5200.0 + 1900.0 * vh) 0.34 (0.46 * metalAlloy + 0.40 * bank + 0.14 * nA))
+    * ((1.0 - 0.50 * tgSig) * perc 1.35 g + (0.50 * tgSig) * perc 2.85 g)
+
+chinaPiece : Sig Gate -> Sig Float -> Sig Float
+chinaPiece g vh =
+    (0.56 * bandpassSvf (1850.0 + 900.0 * vh) 0.52 (zip (d x => wrapFold (x * d)) (1.8 + 1.4 * vh + 1.1 * wInd) (0.60 * metalDark + 0.40 * nC))
+   + 0.44 * highpassSvf 4100.0 0.36 (0.55 * metalDark + 0.45 * metalAlloy))
+   * ((1.0 - 0.50 * tgSig) * perc 2.4 g + (0.50 * tgSig) * perc 5.2 g)
+
+splashPiece : Sig Gate -> Sig Float -> Sig Float
+splashPiece g vh =
+    (0.46 * bandpassSvf (4600.0 + 1400.0 * vh) 0.46 (0.55 * metalAlloy + 0.45 * metalSplash)
+   + 0.42 * highpassSvf 6800.0 0.30 (cymColor vh metalSplash))
+   * perc 4.6 g
+
+rideBowPiece : Sig Gate -> Sig Float -> Sig Float
+rideBowPiece g vh =
+    # Woody/glassy stick-tip ping + dark B20 bronze sustain
+    (0.48 * bandpassSvf (3100.0 + 600.0 * vh) 0.68 (0.72 * metalAlloy + 0.28 * metalSplash)
+   + 0.26 * bandpassSvf 5900.0 0.58 metalAlloy) * perc 34.0 g
+  + (0.30 * bandpassSvf (3650.0 + 1100.0 * vh - 600.0 * wWood) 0.46 metalDark
+   + 0.28 * highpassSvf 5800.0 0.34 (0.65 * metalAlloy + 0.25 * metalSplash + 0.10 * nA))
+    * ((1.0 - 0.45 * tgSig) * perc 2.8 g + (0.45 * tgSig) * perc 5.4 g)
+
+rideBellPiece : Sig Gate -> Sig Float -> Sig Float
+rideBellPiece g vh =
+    # Glassy detuned B20 bronze bell dome (balanced naturally inside stereo kit!)
+    0.66 * (
+      (0.36 * sine (2260.0 + 40.0 * wInd) + 0.32 * sine (2294.0 + 45.0 * wInd)
+     + 0.22 * sine 3785.0 + 0.24 * bandpassSvf 5200.0 0.54 metalAlloy)
+     * ((1.0 - 0.40 * tgSig) * perc 4.6 g + (0.40 * tgSig) * perc 8.4 g)
+    + 0.30 * bandpassSvf 4100.0 0.48 nB * perc 92.0 g
+    )
+
+tambPiece : Sig Gate -> Sig Float
+tambPiece g =
+    (0.42 * highpassSvf 7200.0 0.26 (0.60 * nA + 0.40 * metalAlloy)
+   + 0.30 * bandpassSvf 9600.0 0.42 metalSplash)
+   * (0.70 * perc 19.0 g + 0.45 * echo 0.016 0.0 (perc 24.0 g))
+
+# Woodblock (wWood) <-> Brass Cowbell (wStd) <-> Iron Pipe (wInd)
+blockBellPiece : Sig Gate -> Sig Float -> Sig Float
+blockBellPiece g vh =
+    0.64 * (
+      wWood * (0.56 * sine (tnMul * 790.0) * perc 36.0 g + 0.34 * sine (tnMul * 1435.0) * perc 52.0 g)
+    + wStd * (0.46 * square (tnMul * 545.0) + 0.40 * square (tnMul * 815.0)) * perc 19.0 g * 0.40
+    + wInd * (0.42 * sine (tnMul * 462.0) + 0.34 * sine (tnMul * 744.0) + 0.24 * sine (tnMul * 1218.0)) * perc 9.5 g
+    )
+
+# ── Per-Voice Stereo Router & Pan Placement ──────────────────────────────
+drumMono : Sig Gate -> Sig Int -> Sig Float -> Sig Float -> Sig Float
+drumMono g k v vh =
+      kickCore g v vh 0.84 * !isSubKick k
+    + kickCore g v vh 1.00 * !isKick k
+    + crossStickPiece g vh * !isCrossStick k
+    + snarePiece g v vh * !isSnare k
+    + clapPiece g vh * !isClap k
+    + brushPiece g v * !isBrush k
+    + cHatPiece g vh * !isClosedHat k
+    + pedalHatPiece g vh * !isPedalHat k
+    + oHatPiece g vh * !isOpenHat k
+    + tomPiece g k vh * !isTom k
+    + crashPiece g vh metalSplash * !isCrashL k
+    + crashPiece g vh metalDark * !isCrashR k
+    + chinaPiece g vh * !isChina k
+    + splashPiece g vh * !isSplash k
+    + rideBowPiece g vh * !isRideBow k
+    + rideBellPiece g vh * !isRideBell k
+    + tambPiece g * !isTamb k
+    + blockBellPiece g vh * !isBlockBell k
+
+placeStereo : Sig Float -> Sig Float -> Sig Stereo
+placeStereo sig p =
+    zip Stereo
+        (sig * (0.76 - 0.54 * p))
+        (sig * (0.76 + 0.54 * p))
+
+drumVoice : Sig Gate -> Sig Key -> Sig Stereo
+drumVoice g s =
+    placeStereo (!velOf s * drumMono g (!keyOf s) (!velOf s) (!hardVelOf s)) (!panOfKey (!keyOf s))
+
+# ── Shared Stereo Bus: Sympathetic Snare Wires + Analog Tape + Overhead Room
+rawL : Sig Float
+rawL = dcBlock (0.72 * map (st => case st of Stereo l r -> l) kit)
+
+rawR : Sig Float
+rawR = dcBlock (0.72 * map (st => case st of Stereo l r -> r) kit)
+
+# Sympathetic Snare-Wire Resonator Bus!
+# Low-mid acoustic energy (95-290 Hz) from Kick & Toms physically excites stereo snare wires!
+lowMidSum : Sig Float
+lowMidSum = bandpassSvf 165.0 0.42 (0.50 * (rawL + rawR))
+
+wireEnv : Sig Float
+wireEnv = lowpassOnePole 24.0 (map (x => clamp 0.0 1.0 (3.2 * abs x)) lowMidSum)
+
+sympWireL : Sig Float
+sympWireL = (0.14 * bzSig) * wireEnv * (0.55 * bandpassSvf 2550.0 0.36 nA + 0.45 * highpassSvf 4900.0 0.28 nB)
+
+sympWireR : Sig Float
+sympWireR = (0.14 * bzSig) * wireEnv * (0.55 * bandpassSvf 2720.0 0.36 nC + 0.45 * highpassSvf 5150.0 0.28 nA)
+
+kitL : Sig Float
+kitL = rawL + sympWireL
+
+kitR : Sig Float
+kitR = rawR + sympWireR
+
+# Analog Console / Tape Glue (silky warmth at low morph, broken-tape grit at high morph!)
+tapeDrive : Sig Float
+tapeDrive = 1.05 + 0.65 * rmSig + 1.35 * wInd
+
+tapeSat : Float -> Float -> Float
+tapeSat drv x = softClip (x * drv + 0.11 * (drv - 1.0) * x * abs x)
+
+satL : Sig Float
+satL = dcBlock (zip tapeSat tapeDrive kitL)
+
+satR : Sig Float
+satR = dcBlock (zip tapeSat tapeDrive kitR)
+
+# Gentle Bus Glue Compression (preserves punchy attack while pulling up ghost-note details!)
+busL : Sig Float
+busL = compress (Comp 0.48 2.6 0.008 0.14) satL
+
+busR : Sig Float
+busR = compress (Comp 0.48 2.6 0.008 0.14) satR
+
+# True Stereo Overhead Studio Room (high-passed above 135 Hz so sub kick stays razor-tight!)
+ohInL : Sig Float
+ohInL = allpass 0.0067 0.60 (highpassOnePole 135.0 (0.80 * busL + 0.20 * busR))
+
+ohInR : Sig Float
+ohInR = allpass 0.0113 0.62 (highpassOnePole 135.0 (0.80 * busR + 0.20 * busL))
+
+roomL : Sig Float
+roomL = reverb 0.64 0.42 ohInL
+
+roomR : Sig Float
+roomR = reverb 0.73 0.44 ohInR
+
+outL : Sig Float
+outL = brickwall 0.93 (dcBlock ((1.0 - 0.16 * rmSig) * busL + (0.62 * rmSig) * roomL))
+
+outR : Sig Float
+outR = brickwall 0.93 (dcBlock ((1.0 - 0.16 * rmSig) * busR + (0.62 * rmSig) * roomR))
+
+sound : Sig Stereo
+sound = zip Stereo outL outR
