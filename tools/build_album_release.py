@@ -460,6 +460,19 @@ def _draw_shadow_text(
     draw.text((x, y), text, font=font, fill=fill)
 
 
+def _measure_spaced_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    *,
+    tracking: float = 0.0,
+) -> float:
+    if not text:
+        return 0.0
+    widths = [draw.textlength(ch, font=font) for ch in text]
+    return float(sum(widths) + tracking * max(0, len(text) - 1))
+
+
 def _draw_spaced_text(
     draw: ImageDraw.ImageDraw,
     anchor_x: float,
@@ -566,12 +579,13 @@ def render_thumbnail(album_dir: Path, meta: dict[str, Any], vis: dict[str, Any])
         _draw_spaced_text(draw, rx, 318, sub_txt, f_sub, (226, 236, 246, 242), tracking=0.4, align="right", shadow=(0, 2, (gr, gg, gb, 215)))
 
         pill_txt = f"KOKO ALBUMI  ·  {n_tr} RAITAA  ·  {meta['duration_mmss']}"
-        pw = int(draw.textlength(pill_txt, font=f_pill)) + 56
+        pill_track = 2.5
+        pw = int(round(_measure_spaced_text(draw, pill_txt, f_pill, tracking=pill_track))) + 64
         ov = Image.new("RGBA", (1280, 720), (0, 0, 0, 0))
         ImageDraw.Draw(ov).rounded_rectangle([rx - pw, 488, rx, 552], radius=14, fill=(gr, gg, gb, 214), outline=(ar, ag, ab, 230), width=2)
         thumb = Image.alpha_composite(thumb, ov)
         draw = ImageDraw.Draw(thumb)
-        _draw_spaced_text(draw, rx - pw / 2.0, 507, pill_txt, f_pill, (252, 248, 244, 252), tracking=2.5, align="center")
+        _draw_spaced_text(draw, rx - pw / 2.0, 507, pill_txt, f_pill, (252, 248, 244, 252), tracking=pill_track, align="center")
     else:
         thumb = _bottom_left_vignette(thumb, vis["glass_rgb"], strength=0.78)
         draw = ImageDraw.Draw(thumb)

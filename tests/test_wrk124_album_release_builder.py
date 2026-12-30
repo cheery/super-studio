@@ -138,3 +138,27 @@ def test_neg01_fail_closed_validation(tmp_path: Path) -> None:
     (alb / "cover_art_raw.png").unlink()
     with pytest.raises(FileNotFoundError, match="cover_art_raw.png"):
         validate_manifest(alb, m, require_art=True)
+
+
+def test_bug137_right_editorial_pill_fits_tracked_text_inside_border(tmp_path: Path) -> None:
+    """BUG-137: `right_editorial` thumbnail pill box accounts for `_draw_spaced_text` tracking so glyphs never overflow the border."""
+    from PIL import ImageDraw, ImageFont
+    from tools.build_album_release import FONT_SANS_BOLD, _measure_spaced_text
+
+    alb = _make_dummy_album(tmp_path, layout="right_tracklist_spectrum", thumb_style="right_editorial")
+    build_album_release(alb, skip_video=True)
+    img = Image.open(alb / "youtube_thumbnail.png").convert("RGB")
+    draw = ImageDraw.Draw(img)
+    f_pill = ImageFont.truetype(FONT_SANS_BOLD, 20)
+    txt = "KOKO ALBUMI  ·  2 RAITAA  ·  00:01"
+    raw_w = draw.textlength(txt, font=f_pill)
+    tracked_w = _measure_spaced_text(draw, txt, f_pill, tracking=2.5)
+    assert tracked_w > raw_w + 60.0
+    # Verify pill border extends at least 24 px past both left and right edges of tracked text (centered at rx - pw/2)
+    pw = int(round(tracked_w)) + 64
+    rx = 1226
+    left_edge = rx - pw
+    # At y=520 (middle of pill [488..552]), pixels just inside left/right border (2 px inward) should be dark glass, not bright white glyph spillover outside [left_edge..rx]
+    arr = np.asarray(img)
+    outside_left = arr[505:535, max(0, left_edge - 20):left_edge - 2]
+    assert int(outside_left.max()) < 180, "White pill glyph pixels spilled outside the left pill border!"

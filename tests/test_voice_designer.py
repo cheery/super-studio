@@ -247,3 +247,21 @@ def test_bug033_sculpt_with_non_48k_source_and_pitch_bias(tmp_path: Path) -> Non
     assert np.isfinite(audio).all()
     assert metrics["mode"] == "sculpt"
 
+
+def test_bug138_voice_create_accepts_model_ref_alias(tmp_path: Path) -> None:
+    """BUG-138: `voice.create ... model_ref=<id>` honors the requested cartridge/model instead of falling back to `gestate_acid_303_v1`."""
+    from ui.commands import CommandBus
+    from ui.server import StudioApp
+
+    app = StudioApp(tmp_path / "proj_bug138", clean_starter=True)
+    bus = CommandBus(app)
+    r_wasm = bus.execute('voice.create name="Rhodes" role=instrument engine=wasm_synth model_ref=gestate_epiano_v1')
+    assert r_wasm.ok, r_wasm.error
+    vp = r_wasm.data["node"]["payload"]
+    assert vp["model_ref"] == "gestate_epiano_v1"
+    assert vp["default_params"]["cartridge_id"] == "gestate_epiano_v1"
+
+    r_svs = bus.execute('voice.create name="Laulu" role=vocal engine=finnish_svs model_ref=finnish_svs_v3')
+    assert r_svs.ok, r_svs.error
+    assert r_svs.data["node"]["payload"]["model_ref"] == "finnish_svs_v3"
+

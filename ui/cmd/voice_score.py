@@ -14,7 +14,7 @@ class CmdVoiceScoreMixin:
             engine_id = kw.get("engine", "finnish_svs" if role == "vocal" else "stem_synth").strip()
             wasm_default_ref = ""
             if engine_id == "wasm_synth":
-                raw_cart = (kw.get("cartridge") or kw.get("cartridge_id") or kw.get("model") or "").strip()
+                raw_cart = (kw.get("cartridge") or kw.get("cartridge_id") or kw.get("model") or kw.get("model_ref") or "").strip()
                 if raw_cart:
                     wasm_default_ref = raw_cart
                 else:
@@ -41,7 +41,7 @@ class CmdVoiceScoreMixin:
                     )
                 )
             )
-            model_ref = (kw.get("model") or kw.get("cartridge") or kw.get("cartridge_id") or default_model).strip()
+            model_ref = (kw.get("model") or kw.get("model_ref") or kw.get("cartridge") or kw.get("cartridge_id") or default_model).strip()
             default_params: dict[str, Any] = {}
             if engine_id == "wasm_synth" and model_ref:
                 default_params["cartridge_id"] = model_ref
