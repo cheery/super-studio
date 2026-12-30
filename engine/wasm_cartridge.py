@@ -1024,3 +1024,110 @@ def schedule_voice_bank_events(
         changes.sort(key=lambda c: int(c[0]))
 
     return init_slots, changes
+
+
+MAX_POLYPHONY_POOL_INSTANCES = 8
+MAX_POLYPHONY_VOICES = 64
+
+
+def normalize_polyphony_setting(raw: Any) -> str | int | None:
+    """Parse a voice's `polyphony` override (`None` = native, `'auto'`, or `int` in `1..64`)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        if 1 <= raw <= MAX_POLYPHONY_VOICES:
+            return int(raw)
+        raise ValueError(f"`polyphony` must be in 1..{MAX_POLYPHONY_VOICES}, got {raw}")
+    s = str(raw).strip().lower()
+    if s in ("", "native", "default", "off", "0"):
+        return None
+    if s == "auto":
+        return "auto"
+    if s.endswith("v") and s[:-1].isdigit():
+        s = s[:-1]
+    try:
+        iv = int(s)
+    except ValueError as exc:
+        raise ValueError(
+            f"`polyphony` must be `native`, `auto`, or an integer in 1..{MAX_POLYPHONY_VOICES}, got {raw!r}"
+        ) from exc
+    if not (1 <= iv <= MAX_POLYPHONY_VOICES):
+        raise ValueError(f"`polyphony` must be in 1..{MAX_POLYPHONY_VOICES}, got {iv}")
+    return iv
+
+
+def partition_notes_for_polyphony_pool(
+    notes: Sequence[ScoreNote],
+    *,
+    native_voices: int,
+    polyphony: str | int | None,
+    ring_tail_sec: float = 0.8,
+) -> list[list[ScoreNote]]:
+    """Partition `notes` across `1..MAX_POLYPHONY_POOL_INSTANCES` parallel WASM instances (`SPEC-103`).
+
+    Tail-aware greedy virtual voice allocator:
+      1. Prefers the lowest-index instance having a completely silent slot (`ring_until <= t_on`),
+         so sparse phrases stay on 1 instance with zero extra CPU cost.
+      2. Otherwise picks the longest-released slot (`held_until <= t_on` with smallest `held_until`).
+      3. Otherwise steals the earliest-ending active slot across the pool.
+    """
+    n_list = list(notes)
+    n_nat = max(1, int(native_voices))
+    norm = normalize_polyphony_setting(polyphony)
+    if norm is None or not n_list:
+        return [n_list] if n_list else [[]]
+
+    if norm == "auto":
+        max_inst = MAX_POLYPHONY_POOL_INSTANCES
+    else:
+        if int(norm) <= n_nat:
+            return [n_list]
+        max_inst = max(1, min(MAX_POLYPHONY_POOL_INSTANCES, int(math.ceil(int(norm) / float(n_nat)))))
+
+    if max_inst <= 1 or len(n_list) <= n_nat:
+        return [n_list]
+
+    tail_s = max(0.05, float(ring_tail_sec))
+    total_slots = max_inst * n_nat
+    held_until = [-1.0] * total_slots
+    ring_until = [-1.0] * total_slots
+    batches: list[list[ScoreNote]] = [[] for _ in range(max_inst)]
+
+    ordered = sorted(enumerate(n_list), key=lambda pair: (float(pair[1].start_sec), int(pair[1].pitch), pair[0]))
+    for _orig_idx, nt in ordered:
+        t_on = float(nt.start_sec)
+        t_off = max(t_on + 0.01, float(nt.end_sec))
+
+        # Priority 1: completely silent slot (`ring_until <= t_on`), lowest instance first!
+        pick = -1
+        for slot in range(total_slots):
+            if ring_until[slot] <= t_on + 1e-6:
+                if pick < 0:
+                    pick = slot
+                    if slot // n_nat == 0:
+                        break
+                else:
+                    # Prefer lowest instance; within same instance prefer oldest silent slot
+                    if (slot // n_nat) < (pick // n_nat) or (
+                        (slot // n_nat) == (pick // n_nat) and ring_until[slot] < ring_until[pick]
+                    ):
+                        pick = slot
+
+        # Priority 2: released slot whose tail is fading (longest-released-first)
+        if pick < 0:
+            best_rel = float("inf")
+            for slot in range(total_slots):
+                if held_until[slot] <= t_on + 1e-6 and held_until[slot] < best_rel:
+                    best_rel = held_until[slot]
+                    pick = slot
+
+        # Priority 3: all slots actively held -> earliest-ending active slot
+        if pick < 0:
+            pick = min(range(total_slots), key=lambda s: held_until[s])
+
+        held_until[pick] = t_off
+        ring_until[pick] = t_off + tail_s
+        batches[pick // n_nat].append(nt)
+
+    non_empty = [b for b in batches if b]
+    return non_empty or [n_list]

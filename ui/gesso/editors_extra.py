@@ -283,7 +283,26 @@ class GessoExtraEditorsMixin:
                 fill=C.from_hex(0x0B1220), border_width=1.2, border_color=C.from_hex(0x22C55E if active_cart else 0x334155),
             )
             if active_cart is not None and active_cart.polyphony_mode == "monophonic":
-                sc.text(lx + 24, ref_y + 10, "Neural Gesture Controller · Expressive Performance", font_size=11.0, bold=True, color=C.from_hex(0x38BDF8))
+                poly_w = 104.0
+                poly_x = lx + lw - 22.0 - poly_w
+                sc.text(
+                    lx + 24, ref_y + 10,
+                    self._trunc("Neural Gesture Controller", max(90.0, poly_x - (lx + 62.0)), 11.0, bold=True),
+                    font_size=11.0, bold=True, color=C.from_hex(0x38BDF8),
+                )
+                raw_poly = dp.get("polyphony")
+                cur_poly_val = "native" if raw_poly is None else str(raw_poly).strip().lower()
+                poly_opts = [
+                    ("native", "Native (1v)"),
+                    ("4", "4 Voices"),
+                    ("8", "8 Voices"),
+                    ("12", "12 Voices"),
+                    ("auto", "Auto (8v)"),
+                ]
+                if not any(k == cur_poly_val for k, _ in poly_opts):
+                    poly_opts.append((cur_poly_val, f"{cur_poly_val} Voices"))
+                sc.text(poly_x - 32.0, ref_y + 11.0, "Poly", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+                nb.dropdown("voice_wasm_poly_sel", "", poly_opts, value=cur_poly_val, rect=(poly_x, ref_y + 6.0, poly_w, 22.0))
                 cur_style = str(dp.get("gesture_style") or active_cart.default_gesture_style)
                 style_opts = [(s, s.replace("_", " ").title()) for s in GESTURE_STYLES]
                 sc.text(lx + 24, ref_y + 42, "Style", font_size=10.5, mono=True, color=C.from_hex(0x94A3B8))
@@ -297,10 +316,34 @@ class GessoExtraEditorsMixin:
                 nb.slider("voice_wasm_expr", "Expression", 0.0, 1.5, value=cur_exp, rect=(ex_x, ref_y + 70.0, max(110.0, lw - (ex_x - lx) - 24.0), 34.0))
             elif active_cart is not None:
                 n_v = sum(len(rows) for rows in active_cart.polyphony_banks.values())
-                sc.text(lx + 24, ref_y + 10, f"WASM Cartridge · {active_cart.name}", font_size=11.0, bold=True, color=C.from_hex(0x22C55E))
+                poly_w = 108.0
+                poly_x = lx + lw - 22.0 - poly_w
+                sc.text(
+                    lx + 24, ref_y + 10,
+                    self._trunc(f"WASM · {active_cart.name}", max(90.0, poly_x - (lx + 62.0)), 11.0, bold=True),
+                    font_size=11.0, bold=True, color=C.from_hex(0x22C55E),
+                )
+                raw_poly = dp.get("polyphony")
+                cur_poly_val = "native" if raw_poly is None else str(raw_poly).strip().lower()
+                poly_opts = [
+                    ("native", f"Native ({n_v}v)"),
+                    ("12", "12 Voices"),
+                    ("18", "18 Voices"),
+                    ("24", "24 Voices"),
+                    ("32", "32 Voices"),
+                    ("auto", f"Auto ({n_v * 8}v)"),
+                ]
+                if not any(k == cur_poly_val for k, _ in poly_opts):
+                    poly_opts.append((cur_poly_val, f"{cur_poly_val} Voices"))
+                sc.text(poly_x - 32.0, ref_y + 11.0, "Poly", font_size=9.5, mono=True, color=C.from_hex(0x94A3B8))
+                nb.dropdown("voice_wasm_poly_sel", "", poly_opts, value=cur_poly_val, rect=(poly_x, ref_y + 6.0, poly_w, 22.0))
+                poly_tag = f"{n_v}v Bank" if cur_poly_val == "native" else f"{n_v}v×Pool→{cur_poly_val}"
                 sc.text(
                     lx + 24, ref_y + 36,
-                    f"ABI: {active_cart.abi} · {n_v}-Voice Bank · {active_cart.sample_rate // 1000} kHz · {len(active_cart.knobs)} Knobs",
+                    self._trunc(
+                        f"ABI: {active_cart.abi} · {poly_tag} · {active_cart.sample_rate // 1000} kHz · {len(active_cart.knobs)} Knobs",
+                        lw - 52.0, 10.5, mono=True,
+                    ),
                     font_size=10.5, mono=True, color=C.from_hex(0xCBD5E1),
                 )
                 if active_cart.playing_tips:

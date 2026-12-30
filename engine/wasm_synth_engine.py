@@ -41,8 +41,11 @@ from .gesture_schema import (
 from .guide_synth import render_notes_to_guide
 from .protocol import RenderRequest, RenderResult, phrase_notes_to_guide_notes
 from .wasm_cartridge import (
+    MAX_POLYPHONY_POOL_INSTANCES,
     WasmCartridge,
     bind_gesture_slots,
+    normalize_polyphony_setting,
+    partition_notes_for_polyphony_pool,
     resolve_cartridge,
     schedule_voice_bank_events,
 )
@@ -547,6 +550,41 @@ class WasmSynthEngine:
             if use_raw_pcm:
                 base_job["output_pcm_path"] = str(out_pcm)
 
+            native_voices = (
+                len(next(iter(cart.polyphony_banks.values())))
+                if (cart.polyphony_mode == "voice_bank" and cart.polyphony_banks)
+                else 1
+            )
+            try:
+                poly_setting = normalize_polyphony_setting(p.get("polyphony"))
+            except ValueError:
+                poly_setting = None
+            ring_tail_sec = min(2.0, max(0.35, float(cart.default_tail_sec) * 0.65))
+            if poly_setting == "auto":
+                eff_polyphony = native_voices * MAX_POLYPHONY_POOL_INSTANCES
+            elif isinstance(poly_setting, int):
+                eff_polyphony = native_voices * max(
+                    1, min(MAX_POLYPHONY_POOL_INSTANCES, int(math.ceil(poly_setting / float(native_voices))))
+                )
+            else:
+                eff_polyphony = native_voices
+            pool_instances_used = 1
+
+            def _soft_headroom_sum(bufs: Sequence[np.ndarray]) -> np.ndarray:
+                acc = np.zeros_like(bufs[0], dtype=np.float64)
+                for b in bufs:
+                    n_c = min(len(acc), len(b))
+                    acc[:n_c] += b[:n_c].astype(np.float64)
+                # C1-smooth soft headroom ceiling above 0.88 (asymptotic 0.96, bit-exact below 0.88!)
+                peak = float(np.max(np.abs(acc))) if len(acc) else 0.0
+                if peak > 0.88:
+                    knee = 0.88
+                    span = 0.08
+                    mag = np.abs(acc)
+                    over = mag > knee
+                    acc[over] = np.sign(acc[over]) * (knee + span * np.tanh((mag[over] - knee) / span))
+                return acc.astype(np.float32)
+
             if cart.polyphony_mode == "voice_bank" and tuning_obj is not None and not tuning_obj.is_12tet and score_notes:
                 # Group notes by microtonal detune bucket, split each bucket into active time islands
                 # (skipping silent spans instead of rendering full clip length per bucket), and dispatch
@@ -608,24 +646,32 @@ class WasmSynthEngine:
                                 sx = np.linspace(0.0, 1.0, len(karr), dtype=np.float64)
                                 tx = np.linspace(f0, f1, b_blocks, dtype=np.float64)
                                 b_kcurves[kid] = np.interp(tx, sx, karr)
-                        init_slots, slot_changes = schedule_voice_bank_events(
-                            cart,
+                        sub_batches = partition_notes_for_polyphony_pool(
                             b_notes,
-                            knobs=knob_overrides,
-                            knob_curves=b_kcurves,
-                            block_frames=block_frames,
+                            native_voices=native_voices,
+                            polyphony=poly_setting,
+                            ring_tail_sec=ring_tail_sec,
                         )
-                        b_wav = tmp_dir / f"render_b{job_idx}.wav"
-                        b_pcm = tmp_dir / f"render_b{job_idx}.f32"
-                        job_idx += 1
-                        b_job = dict(base_job)
-                        b_job["output_path"] = str(b_wav)
-                        if use_raw_pcm:
-                            b_job["output_pcm_path"] = str(b_pcm)
-                        b_job["total_frames"] = b_frames
-                        b_job["init_slots"] = init_slots
-                        b_job["slot_changes"] = slot_changes
-                        island_jobs.append((eff_ratio, out_start_frame, out_len_frames, b_job, b_pcm, b_wav))
+                        pool_instances_used = max(pool_instances_used, len(sub_batches))
+                        for sb_notes in sub_batches:
+                            init_slots, slot_changes = schedule_voice_bank_events(
+                                cart,
+                                sb_notes,
+                                knobs=knob_overrides,
+                                knob_curves=b_kcurves,
+                                block_frames=block_frames,
+                            )
+                            b_wav = tmp_dir / f"render_b{job_idx}.wav"
+                            b_pcm = tmp_dir / f"render_b{job_idx}.f32"
+                            job_idx += 1
+                            b_job = dict(base_job)
+                            b_job["output_path"] = str(b_wav)
+                            if use_raw_pcm:
+                                b_job["output_pcm_path"] = str(b_pcm)
+                            b_job["total_frames"] = b_frames
+                            b_job["init_slots"] = init_slots
+                            b_job["slot_changes"] = slot_changes
+                            island_jobs.append((eff_ratio, out_start_frame, out_len_frames, b_job, b_pcm, b_wav))
 
                 def _run_island(spec: tuple[float, int, int, dict[str, Any], Path, Path]) -> tuple[float, int, int, np.ndarray, int, dict[str, Any]]:
                     er, osf, olf, bj, bp, bw = spec
@@ -657,51 +703,89 @@ class WasmSynthEngine:
                 if native_sr != int(request.sample_rate):
                     audio = resample_linear(audio, native_sr, int(request.sample_rate))
             else:
-                job = dict(base_job)
-                if cart.polyphony_mode == "voice_bank":
-                    init_slots, slot_changes = schedule_voice_bank_events(
-                        cart,
-                        score_notes,
-                        knobs=knob_overrides,
-                        knob_curves=knob_block_curves or None,
-                        block_frames=block_frames,
-                    )
-                    job["init_slots"] = init_slots
-                    job["slot_changes"] = slot_changes
-                else:
-                    intensity = float(p.get("intensity", 0.72))
-                    expr_str = float(p.get("expression_strength", 1.0))
-                    use_phys = bool(p.get("use_physics_fallback", False) or p.get("skip_eval", False))
-                    device = str(p.get("device", "auto"))
-                    stream = self._generate_gesture_stream(
-                        score_notes,
-                        duration_sec=total_dur,
-                        style=gesture_style,
-                        intensity=intensity,
-                        expression_strength=expr_str,
-                        seed=int(request.seed),
-                        use_physics_fallback=use_phys,
-                        device=device,
-                    )
-                    stream = apply_shells_to_gesture_stream(stream, shell_notes if use_tm else guide_notes, bpm=float(request.bpm))
-                    gesture_model = stream.source_model
-                    extra_ch = p.get("extra_gesture_channels") if isinstance(p.get("extra_gesture_channels"), Mapping) else None
-                    slot_frames, missing_optional = bind_gesture_slots(
-                        cart,
-                        stream,
-                        knobs=knob_overrides,
-                        knob_curves=knob_block_curves or None,
-                        bpm=float(request.bpm),
-                        duration_sec=total_dur,
-                        block_frames=block_frames,
-                        extra_channels=extra_ch,
-                        tuning=tuning_obj,
-                    )
-                    slots_bin = tmp_dir / "slots.f64"
-                    np.ascontiguousarray(slot_frames, dtype="<f8").tofile(slots_bin)
-                    job["slot_frames_path"] = str(slots_bin)
+                note_batches = partition_notes_for_polyphony_pool(
+                    score_notes,
+                    native_voices=native_voices,
+                    polyphony=poly_setting,
+                    ring_tail_sec=ring_tail_sec,
+                )
+                pool_instances_used = len(note_batches)
+                pool_jobs: list[tuple[dict[str, Any], Path, Path]] = []
+                for pi, batch_notes in enumerate(note_batches):
+                    p_wav = out_wav if len(note_batches) == 1 else (tmp_dir / f"render_p{pi}.wav")
+                    p_pcm = out_pcm if len(note_batches) == 1 else (tmp_dir / f"render_p{pi}.f32")
+                    job = dict(base_job)
+                    job["output_path"] = str(p_wav)
+                    if use_raw_pcm:
+                        job["output_pcm_path"] = str(p_pcm)
+                    if cart.polyphony_mode == "voice_bank":
+                        init_slots, slot_changes = schedule_voice_bank_events(
+                            cart,
+                            batch_notes,
+                            knobs=knob_overrides,
+                            knob_curves=knob_block_curves or None,
+                            block_frames=block_frames,
+                        )
+                        job["init_slots"] = init_slots
+                        job["slot_changes"] = slot_changes
+                    else:
+                        intensity = float(p.get("intensity", 0.72))
+                        expr_str = float(p.get("expression_strength", 1.0))
+                        use_phys = bool(p.get("use_physics_fallback", False) or p.get("skip_eval", False))
+                        device = str(p.get("device", "auto"))
+                        stream = self._generate_gesture_stream(
+                            batch_notes,
+                            duration_sec=total_dur,
+                            style=gesture_style,
+                            intensity=intensity,
+                            expression_strength=expr_str,
+                            seed=int(request.seed) + pi * 17,
+                            use_physics_fallback=use_phys,
+                            device=device,
+                        )
+                        if len(note_batches) == 1:
+                            stream = apply_shells_to_gesture_stream(
+                                stream, shell_notes if use_tm else guide_notes, bpm=float(request.bpm)
+                            )
+                        gesture_model = stream.source_model
+                        extra_ch = p.get("extra_gesture_channels") if isinstance(p.get("extra_gesture_channels"), Mapping) else None
+                        slot_frames, missing_optional = bind_gesture_slots(
+                            cart,
+                            stream,
+                            knobs=knob_overrides,
+                            knob_curves=knob_block_curves or None,
+                            bpm=float(request.bpm),
+                            duration_sec=total_dur,
+                            block_frames=block_frames,
+                            extra_channels=extra_ch,
+                            tuning=tuning_obj,
+                        )
+                        slots_bin = tmp_dir / (f"slots_p{pi}.f64" if len(note_batches) > 1 else "slots.f64")
+                        np.ascontiguousarray(slot_frames, dtype="<f8").tofile(slots_bin)
+                        job["slot_frames_path"] = str(slots_bin)
+                    pool_jobs.append((job, p_pcm, p_wav))
 
-                audio, native_sr, worker_res = _exec_worker_job(job, out_pcm, out_wav, tmp_dir)
+                if len(pool_jobs) == 1:
+                    audio, native_sr, worker_res = _exec_worker_job(*pool_jobs[0], tmp_dir)
+                else:
+                    def _run_pool_job(spec: tuple[dict[str, Any], Path, Path]) -> tuple[np.ndarray, int, dict[str, Any]]:
+                        return _exec_worker_job(spec[0], spec[1], spec[2], tmp_dir)
+
+                    if self._executor is None and self._persistent:
+                        if self._pool is None:
+                            self._pool = _WasmSynthWorkerPool(self.node_executable, self.worker_script)
+                        max_w = min(len(pool_jobs), max(2, int(self._pool._max_workers)))
+                        with ThreadPoolExecutor(max_workers=max_w) as pool_ex:
+                            p_results = list(pool_ex.map(_run_pool_job, pool_jobs))
+                    else:
+                        p_results = [_run_pool_job(spec) for spec in pool_jobs]
+                    native_sr = int(p_results[0][1])
+                    worker_res = {
+                        "wasm_nonfinite_samples": sum(int(r[2].get("wasm_nonfinite_samples", 0)) for r in p_results),
+                        "render_ms": max(float(r[2].get("render_ms", 0.0)) for r in p_results),
+                        "warm_hit": all(bool(r[2].get("warm_hit", False)) for r in p_results),
+                    }
+                    audio = _soft_headroom_sum([r[0] for r in p_results])
                 if native_sr != int(request.sample_rate):
                     audio = resample_linear(audio, native_sr, int(request.sample_rate))
 
@@ -734,6 +818,8 @@ class WasmSynthEngine:
             "wasm_sha256": cart.wasm_sha256,
             "manifest_sha256": cart.manifest_sha256,
             "polyphony_mode": cart.polyphony_mode,
+            "pool_instances": int(pool_instances_used),
+            "effective_polyphony": int(eff_polyphony),
             "gesture_style": gesture_style if cart.polyphony_mode == "monophonic" else "voice_bank",
             "gesture_model": gesture_model,
             "knobs": knob_overrides,

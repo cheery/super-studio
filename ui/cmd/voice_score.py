@@ -307,6 +307,14 @@ class CmdVoiceScoreMixin:
                 dp["intensity"] = max(0.0, min(1.0, round(float(kw["intensity"]), 3)))
             if "expression" in kw:
                 dp["expression_strength"] = max(0.0, min(2.0, round(float(kw["expression"]), 3)))
+            if "polyphony" in kw:
+                from engine.wasm_cartridge import normalize_polyphony_setting
+
+                norm_poly = normalize_polyphony_setting(kw["polyphony"])
+                if norm_poly is None:
+                    dp.pop("polyphony", None)
+                else:
+                    dp["polyphony"] = norm_poly
             if "choir_voices" in kw:
                 try:
                     cv_i = int(str(kw["choir_voices"]).strip())
@@ -432,6 +440,7 @@ class CmdVoiceScoreMixin:
                 "gesture_style": dp.get("gesture_style") if "gesture_style" in kw else None,
                 "intensity": dp.get("intensity") if "intensity" in kw else None,
                 "expression": dp.get("expression_strength") if "expression" in kw else None,
+                "polyphony": (dp.get("polyphony", "native") if "polyphony" in kw else None),
                 "choir_voices": (dp.get("choir_voices", 1) if "choir_voices" in kw else None),
                 "choir_section": (dp.get("choir_section") if "choir_section" in kw else None),
                 "choir_spread": (dp.get("choir_spread") if "choir_spread" in kw else None),

@@ -1354,6 +1354,13 @@ class GessoEditorHandlersMixin:
                 st = str(ctx.value("voice_wasm_style_sel"))
                 self.run_command(format_command("voice.update", v.id, gesture_style=st), ctx=ctx)
 
+        @nb.on_change("voice_wasm_poly_sel")
+        def _on_voice_wasm_poly(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                pv = str(ctx.value("voice_wasm_poly_sel") or "native").strip().lower()
+                self.run_command(format_command("voice.update", v.id, polyphony=pv), ctx=ctx)
+
         @nb.on_change("voice_wasm_intensity")
         def _on_voice_wasm_intensity(ctx: Any) -> None:
             v = self._active_voice()
