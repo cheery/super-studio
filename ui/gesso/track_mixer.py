@@ -586,8 +586,8 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
             (t.id, (_display_name(t)[:15] + "…") if len(_display_name(t)) > 16 else _display_name(t))
             for t in self._tracks()
         ]
-        t_sel_w = 156.0 if compact else 188.0
-        t_ren_w = 104.0 if compact else 126.0
+        t_sel_w = 132.0 if compact else 152.0
+        t_ren_w = 82.0 if compact else 96.0
         t_sel_r = (cx + 6.0, 87.0, t_sel_w, 28.0)
         nb.dropdown("track_sel", "Track", tr_opts, value=track.id, rect=t_sel_r)
         sc.hit_region(f"node:{track.id}", *t_sel_r, capture_drag=False)
@@ -634,12 +634,12 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
         else:
             for wid, lbl, acc, w in [
-                ("btn_new_track", "+ Track", 0x38BDF8, 66.0),
-                ("btn_tr_add_inst", "+ Inst", 0x0EA5E9, 60.0),
+                ("btn_new_track", "+ Trk" if compact else "+ Track", 0x38BDF8, 48.0 if compact else 58.0),
+                ("btn_tr_add_inst", "+ Inst", 0x0EA5E9, 52.0),
             ]:
                 r = (bx, 87.0, w, 28.0)
                 nb.button(wid, lbl, accent=C.from_hex(acc), rect=r)
-                bx += w + 5.0
+                bx += w + 4.0
             bx = self._render_track_add_chords_btn(nb, C, track, bx, compact)
 
             # Track Loop Selection toggle + clear (`WRK-049`)
@@ -649,33 +649,51 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                 b_s = int(round(lb0 / bpb_tb)) + 1
                 b_e = max(b_s, int(round(lb1 / bpb_tb)))
                 lp_lbl = f"↻ B{b_s}–B{b_e}"
-                lp_w = max(76.0, len(lp_lbl) * 6.5 + 16.0)
+                lp_w = max(72.0, len(lp_lbl) * 6.5 + 14.0)
                 lp_acc = 0x0891B2 if self._tr_loop_enabled else 0x475569
                 nb.button("btn_tr_loop_toggle", lp_lbl, accent=C.from_hex(lp_acc), rect=(bx, 87.0, lp_w, 28.0))
                 bx += lp_w + 3.0
-                nb.button("btn_tr_sel_range", "Sel", accent=C.from_hex(0x0369A1), rect=(bx, 87.0, 36.0, 28.0))
-                bx += 39.0
-                nb.button("btn_tr_loop_clear", "×", accent=C.from_hex(0x334155), rect=(bx, 87.0, 24.0, 28.0))
-                bx += 29.0
+                nb.button("btn_tr_sel_range", "Sel", accent=C.from_hex(0x0369A1), rect=(bx, 87.0, 34.0, 28.0))
+                bx += 37.0
+                nb.button("btn_tr_loop_clear", "×", accent=C.from_hex(0x334155), rect=(bx, 87.0, 22.0, 28.0))
+                bx += 26.0
             else:
-                nb.button("btn_tr_loop_toggle", "↻ Loop", accent=C.from_hex(0x334155), rect=(bx, 87.0, 66.0, 28.0))
-                bx += 71.0
+                nb.button("btn_tr_loop_toggle", "↻ Loop", accent=C.from_hex(0x334155), rect=(bx, 87.0, 58.0, 28.0))
+                bx += 62.0
 
             # Right side: Automation Preset + Auto + Play Track + Render Mix (Clips & nested Tracks added via green `+` in DAG!)
-            auto_r = (play_tr_r[0] - 60.0, 87.0, 54.0, 28.0)
-            pre_w = 112.0 if compact else 142.0
+            auto_r = (play_tr_r[0] - 58.0, 87.0, 52.0, 28.0)
+            pre_w = 94.0 if compact else 112.0
             pre_r = (auto_r[0] - pre_w - 4.0, 87.0, pre_w, 28.0)
             # Track View Switcher (`Timeline | Roll | Sheet`) + `✦ Freeze (N)` (`SPEC-063`)
             bx = self._render_track_view_controls(ctx, track, bx=bx, limit_x=pre_r[0] - 4.0, compact=compact)
-            # Track Bar Shift / Insert buttons (`SPEC-043` / `BUG-085`): promote `+4b @B<N>` when mid-song cursor is set!
+            # Track Ripple Time Shift trio (`SPEC-104` / `WRK-119`): `[Step ▼] [← −] [+ →]` at cursor!
             cur_ins_b = getattr(self, "_tr_cursor_beat", None)
-            ins_btns = [("btn_tr_ins_intro", "+4b Intro", 0x0F766E), ("btn_tr_ins_cur", "+4b @Cur", 0x0369A1)]
-            if cur_ins_b is not None and float(cur_ins_b) > 0.25:
-                ins_btns = [("btn_tr_ins_cur", f"+4b @B{int(float(cur_ins_b) // bpb_tb) + 1}", 0xD97706), ins_btns[0]]
-            for wid, lbl, acc in ins_btns:
-                if bx + 78.0 <= pre_r[0] - 4.0:
-                    nb.button(wid, lbl, accent=C.from_hex(acc), rect=(bx, 87.0, 74.0, 28.0))
-                    bx += 78.0
+            cur_bar_n = int(float(cur_ins_b) // bpb_tb) + 1 if (cur_ins_b is not None and float(cur_ins_b) > 0.25) else 1
+            step_val = str(getattr(self, "_tr_shift_step", "4bar") or "4bar")
+            step_opts = [
+                ("1bt", "1 bt"),
+                ("2bt", "2 bt"),
+                ("1bar", "1 Bar"),
+                ("2bar", "2 Bar"),
+                ("4bar", "4 Bar"),
+                ("8bar", "8 Bar"),
+            ]
+            rem_shift_w = (pre_r[0] - 4.0) - bx
+            ripple_rendered_top = False
+            if rem_shift_w >= 114.0:
+                sw_sel = 58.0 if rem_shift_w >= 152.0 else 48.0
+                bw_pull = 36.0 if rem_shift_w >= 152.0 else 28.0
+                bw_push = (56.0 if (cur_bar_n > 1 and rem_shift_w >= 160.0) else (42.0 if rem_shift_w >= 152.0 else 32.0))
+                push_lbl = f"+@B{cur_bar_n}" if (cur_bar_n > 1 and bw_push >= 52.0) else "+ →"
+                pull_lbl = "← −" if bw_pull >= 34.0 else "←"
+                nb.dropdown("tr_shift_step_sel", "", step_opts, value=step_val, rect=(bx, 87.0, sw_sel, 28.0))
+                bx += sw_sel + 3.0
+                nb.button("btn_tr_pull_cur", pull_lbl, accent=C.from_hex(0xB45309), rect=(bx, 87.0, bw_pull, 28.0))
+                bx += bw_pull + 3.0
+                nb.button("btn_tr_ins_cur", push_lbl, accent=C.from_hex(0x0F766E if cur_bar_n == 1 else 0x0369A1), rect=(bx, 87.0, bw_push, 28.0))
+                bx += bw_push + 4.0
+                ripple_rendered_top = True
             pre_opts, cur_auto_k = self._tr_auto_dropdown_options(track)
             nb.dropdown("tr_auto_preset_sel", "", pre_opts, value=cur_auto_k, rect=pre_r)
             q_cnt_tr2 = self.render_queue_count()
@@ -1302,7 +1320,19 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
             nb.button("btn_tr_edit_curve", "✎ Curve", accent=C.from_hex(0x7C3AED), rect=(lx_b, bar_y + 3.0, 74.0, 26.0))
             lx_b += 78.0
 
-        take_rem_w = (tx + tw - 110.0) - lx_b
+        # Fallback: on screens where top toolbar is full, place Ripple Shift trio cleanly on bottom bar!
+        ripple_bottom = False
+        if not is_tr_derived and not locals().get("ripple_rendered_top", False) and track.is_editable:
+            rx_rip = (tx + tw - 102.0 - 138.0) if (self.selected_realization_id and self.selected_realization_id in g) else (tx + tw - 140.0)
+            if rx_rip >= lx_b + 6.0:
+                step_val_f = str(getattr(self, "_tr_shift_step", "4bar") or "4bar")
+                step_opts_f = [("1bt", "1 bt"), ("2bt", "2 bt"), ("1bar", "1 Bar"), ("2bar", "2 Bar"), ("4bar", "4 Bar"), ("8bar", "8 Bar")]
+                nb.dropdown("tr_shift_step_sel", "", step_opts_f, value=step_val_f, rect=(rx_rip, bar_y + 3.0, 58.0, 26.0))
+                nb.button("btn_tr_pull_cur", "←", accent=C.from_hex(0xB45309), rect=(rx_rip + 61.0, bar_y + 3.0, 32.0, 26.0))
+                nb.button("btn_tr_ins_cur", "+→", accent=C.from_hex(0x0F766E), rect=(rx_rip + 96.0, bar_y + 3.0, 36.0, 26.0))
+                take_rem_w = max(0.0, rx_rip - lx_b - 8.0)
+                ripple_bottom = True
+        take_rem_w = locals().get("take_rem_w", (tx + tw - 110.0) - lx_b)
         if self.selected_realization_id and self.selected_realization_id in g:
             rn = g.get(self.selected_realization_id)
             if take_rem_w >= 64.0:
@@ -1313,7 +1343,8 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
             pt_r = (tx + tw - 102.0, bar_y + 3.0, 94.0, 26.0)
             nb.button("btn_play_take", "▶ Play Take", accent=C.from_hex(0x38BDF8), rect=pt_r)
         elif take_rem_w > 80.0:
-            tip_txt = self._trunc("Drag ruler: Loop selection · Right-click ruler: Marker · Click Marker: Rename/Loop", take_rem_w + 90.0, 10.0, mono=True)
+            tip_max_w = (take_rem_w - 6.0) if ripple_bottom else (take_rem_w + 90.0)
+            tip_txt = self._trunc("Drag ruler: Loop selection · Right-click ruler: Marker · Click Marker: Rename/Loop", tip_max_w, 10.0, mono=True)
             sc.text(lx_b, bar_y + 9.0, tip_txt, font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
 
     # --- Mixer Console + Bottom Horizontal FX Rack Helpers & Renderer (`SPEC-017`) ---

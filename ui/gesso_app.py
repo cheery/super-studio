@@ -275,6 +275,7 @@ class GessoStudioApp(
         self._tr_meter_bar_str: str = "5"
         self._tr_meter_change_ts: str = "3/4"
         self._tr_auto_preset: str = "fade_in"
+        self._tr_shift_step: str = "4bar"
         self._curve_rect: tuple[float, float, float, float] = (212.0, 124.0, 1020.0, 460.0)
         self._curve_selected_pt: int | None = None
         self._curve_drag: dict[str, Any] | None = None

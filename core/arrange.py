@@ -799,6 +799,138 @@ def shift_track_payload_bars(
     return out
 
 
+def shift_track_payload_beats(
+    payload: Mapping[str, Any],
+    *,
+    at_beat: float = 0.0,
+    delta_beats: float = 4.0,
+) -> dict[str, Any]:
+    """Ripple-insert (`delta_beats > 0`) or reverse-pull (`delta_beats < 0`) a track at `at_beat` (`SPEC-104`).
+
+    Shifts clips, automations, markers, and bar-aligned meter changes atomically.
+    On negative pulls (`delta_beats < 0`), safely supports BOTH cursor conventions:
+      - Mode A: cursor at start of an empty gap `[at_beat, at_beat + pull)` -> pulls items at `>= at_beat + pull` left.
+      - Mode B: cursor at first item after an empty gap `[at_beat - pull, at_beat)` -> pulls items at `>= at_beat` left.
+    Fails closed (`ValueError`) if neither mode is clear or an item would drop below beat `0`.
+    """
+    at_b = float(at_beat)
+    d_b = float(delta_beats)
+    if at_b < -1e-6:
+        raise ValueError(f"`at_beat` must be >= 0, got {at_beat}")
+    at_b = max(0.0, at_b)
+    out = copy.deepcopy(dict(payload))
+    if abs(d_b) < 1e-6:
+        return out
+
+    from .hashing import canonical_decimal_str
+    from .kinds import beats_per_bar, compute_track_bar_grid
+
+    old_bars = max(1, int(round(float(Decimal(str(out.get("length_bars", "8")))))))
+    base_ts = str(out.get("time_sig") or "4/4")
+    meter_changes = list(out.get("meter_changes") or ())
+    bpb = max(0.25, float(beats_per_bar(base_ts)))
+    # Resolve local bar duration & 1-based bar index at `at_b`
+    grid_bars = max(old_bars + 16, int(math.ceil((at_b + abs(d_b)) / bpb)) + 8)
+    grid = compute_track_bar_grid(grid_bars, base_ts, meter_changes)
+    at_bar_1 = 1
+    local_bpb = bpb
+    for idx_g, entry in enumerate(grid):
+        eb = float(entry["start_beat"]) + float(entry["dur_beats"])
+        if at_b < eb - 1e-6 or idx_g == len(grid) - 1:
+            at_bar_1 = idx_g + 1
+            local_bpb = max(0.25, float(entry["dur_beats"]))
+            break
+
+    clips = out.get("clips") or []
+    autos = out.get("automations") or []
+    markers = out.get("markers") or []
+
+    def _item_beats() -> list[tuple[str, float]]:
+        items: list[tuple[str, float]] = []
+        for cl in clips:
+            items.append((f"clip `{cl.get('clip_id', '')}`", float(Decimal(str(cl.get("start_beat", "0"))))))
+        for au in autos:
+            items.append((f"automation `{au.get('auto_id', '')}`", float(Decimal(str(au.get("start_beat", "0"))))))
+        for mk in markers:
+            items.append((f"marker `{mk.get('label', '')}`", float(Decimal(str(mk.get("beat", "0"))))))
+        return items
+
+    shift_from_beat = at_b
+    if d_b < 0.0:
+        pull = abs(d_b)
+        all_items = _item_beats()
+        in_right_gap = [(lbl, sb) for lbl, sb in all_items if (at_b - 1e-4) <= sb < (at_b + pull - 1e-4)]
+        has_after_right = any(sb >= at_b + pull - 1e-4 for _, sb in all_items)
+        if not in_right_gap and has_after_right:
+            # Mode A: cursor is at the start of an empty gap `[at_b, at_b + pull)`
+            shift_from_beat = at_b + pull
+        else:
+            # Mode B: cursor is on the item(s) to pull left into `[at_b - pull, at_b)`
+            if at_b - pull < -1e-4:
+                blocker = in_right_gap[0][0] if in_right_gap else "beat 0"
+                raise ValueError(
+                    f"Cannot pull -{pull:g} beats at beat {at_b:g}: {blocker} would move before beat 0"
+                )
+            in_left_gap = [(lbl, sb) for lbl, sb in all_items if (at_b - pull - 1e-4) <= sb < (at_b - 1e-4)]
+            if in_left_gap:
+                blk_lbl, blk_b = in_left_gap[0]
+                raise ValueError(
+                    f"Cannot pull -{pull:g} beats at beat {at_b:g}: {blk_lbl} occupies beat {blk_b:g}"
+                )
+            has_from_cur = any(sb >= at_b - 1e-4 for _, sb in all_items)
+            if not has_from_cur:
+                raise ValueError(f"Nothing to pull left at or after beat {at_b:g}")
+            shift_from_beat = at_b
+
+    for cl in clips:
+        sb = float(Decimal(str(cl.get("start_beat", "0"))))
+        if sb >= shift_from_beat - 1e-4:
+            cl["start_beat"] = canonical_decimal_str(_dec(max(0.0, sb + d_b)))
+    for au in autos:
+        sb = float(Decimal(str(au.get("start_beat", "0"))))
+        if sb >= shift_from_beat - 1e-4:
+            au["start_beat"] = canonical_decimal_str(_dec(max(0.0, sb + d_b)))
+    for mk in markers:
+        mb = float(Decimal(str(mk.get("beat", "0"))))
+        if mb >= shift_from_beat - 1e-4:
+            mk["beat"] = canonical_decimal_str(_dec(max(0.0, mb + d_b)))
+
+    # Shift meter_changes cleanly when delta is an integer bar multiple (local or base meter)
+    raw_bars_local = d_b / local_bpb
+    raw_bars_base = d_b / bpb
+    if abs(raw_bars_local - round(raw_bars_local)) < 1e-4:
+        whole_bars_d = int(round(raw_bars_local))
+    elif abs(raw_bars_base - round(raw_bars_base)) < 1e-4:
+        whole_bars_d = int(round(raw_bars_base))
+    else:
+        whole_bars_d = 0
+    if meter_changes and whole_bars_d != 0:
+        mc_cut_bar = at_bar_1 if d_b > 0 else max(2, at_bar_1 + (abs(whole_bars_d) if shift_from_beat > at_b + 1e-4 else 0))
+        shifted_mc = []
+        for mc in meter_changes:
+            b = int(mc.get("bar", 2))
+            if b >= mc_cut_bar:
+                nb = b + whole_bars_d
+                if nb >= 2:
+                    shifted_mc.append({"bar": nb, "time_sig": str(mc.get("time_sig", base_ts))})
+            else:
+                shifted_mc.append(mc)
+        out["meter_changes"] = shifted_mc
+
+    # Update length_bars cleanly (never chop existing content, never drop < 1 or exceed 128)
+    max_sb = max((sb for _, sb in _item_beats()), default=0.0)
+    min_bars_needed = max(1, int(math.ceil((max_sb + 0.01) / bpb))) if max_sb > 0 else 1
+    if whole_bars_d != 0:
+        new_bars = max(min_bars_needed, old_bars + whole_bars_d)
+    elif d_b > 0:
+        new_bars = max(old_bars, min_bars_needed)
+    else:
+        new_bars = max(min_bars_needed, old_bars)
+    new_bars = max(1, min(128, new_bars))
+    out["length_bars"] = canonical_decimal_str(Decimal(new_bars))
+    return out
+
+
 def compute_clip_repeat_counts(clips: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     """Return 1-based per-lane repeat occurrence index for every clip (`SPEC-051`).
 

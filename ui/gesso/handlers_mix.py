@@ -210,20 +210,58 @@ class GessoMixHandlersMixin:
         def _on_tr_loop_clear(ctx: Any) -> None:
             self.run_command("view.loop off", ctx=ctx, toast=False)
 
+        def _resolve_tr_shift_beats(tr: Node) -> float:
+            bpb = max(0.25, beats_per_bar(str(tr.payload.get("time_sig") or "4/4")))
+            step_k = str(getattr(self, "_tr_shift_step", "4bar") or "4bar").strip().lower()
+            if step_k == "1bt":
+                return 1.0
+            if step_k == "2bt":
+                return 2.0
+            if step_k == "1bar":
+                return bpb
+            if step_k == "2bar":
+                return 2.0 * bpb
+            if step_k == "8bar":
+                return 8.0 * bpb
+            return 4.0 * bpb
+
+        @nb.on_change("tr_shift_step_sel")
+        def _on_tr_shift_step(ctx: Any) -> None:
+            v_step = str(ctx.value("tr_shift_step_sel") or "4bar").strip().lower()
+            if v_step in ("1bt", "2bt", "1bar", "2bar", "4bar", "8bar"):
+                self._tr_shift_step = v_step
+
         @nb.on_click("btn_tr_ins_intro")
         def _on_tr_ins_intro(ctx: Any) -> None:
             tr = self._active_track()
             if tr is not None and tr.is_editable:
-                self.run_command(format_command("track.insert_bars", tr.id, 4, at_bar=1), ctx=ctx)
+                db = _resolve_tr_shift_beats(tr)
+                self.run_command(format_command("track.shift_time", tr.id, beats=db, at_beat=0), ctx=ctx)
 
         @nb.on_click("btn_tr_ins_cur")
         def _on_tr_ins_cur(ctx: Any) -> None:
             tr = self._active_track()
             if tr is not None and tr.is_editable:
-                bpb = max(1.0, beats_per_bar(str(tr.payload.get("time_sig") or "4/4")))
+                db = _resolve_tr_shift_beats(tr)
                 cur_b = float(getattr(self, "_tr_cursor_beat", None) if getattr(self, "_tr_cursor_beat", None) is not None else self.playhead_beat)
-                cur_bar = max(1, int(cur_b // bpb) + 1)
-                self.run_command(format_command("track.insert_bars", tr.id, 4, at_bar=cur_bar), ctx=ctx)
+                self.run_command(format_command("track.shift_time", tr.id, beats=db, at_beat=max(0.0, cur_b)), ctx=ctx)
+
+        @nb.on_click("btn_tr_pull_cur")
+        def _on_tr_pull_cur(ctx: Any) -> None:
+            tr = self._active_track()
+            if tr is not None and tr.is_editable:
+                db = _resolve_tr_shift_beats(tr)
+                cur_b = float(getattr(self, "_tr_cursor_beat", None) if getattr(self, "_tr_cursor_beat", None) is not None else self.playhead_beat)
+                at_b = max(0.0, cur_b)
+                res = self.run_command(format_command("track.shift_time", tr.id, beats=-db, at_beat=at_b), ctx=ctx)
+                if res.ok and at_b >= db - 1e-4:
+                    # Keep cursor tracking pulled region smoothly when pulling in Mode B
+                    tr_after = self._active_track()
+                    if tr_after is not None:
+                        moved_to = max(0.0, at_b - db)
+                        has_item_at_cur = any(abs(float(Decimal(str(c.get("start_beat", 0)))) - moved_to) < 1e-3 for c in (tr_after.payload.get("clips") or ()))
+                        if has_item_at_cur:
+                            self._set_track_cursor_beat(moved_to)
 
         @nb.on_click("btn_tr_lane_down")
         def _on_tr_lane_down(ctx: Any) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 
+from core.arrange import shift_track_payload_beats
 from core.tempo_map import MAX_TEMPO_BPM, MIN_TEMPO_BPM, clamp_bpm
 from core.track_harmony import is_chord_lane, reorder_track_lanes_preserving_chords
 from .shared import *  # noqa: F401,F403
@@ -1127,17 +1128,31 @@ class CmdTrackMixerMixin(CmdMixerFxMixin):
             canon = format_command("track.render", tid, mixer=mid)
             return f"Rendered arrangement {res['node']['id']}", res, not bool(res.get("cache_hit")), canon
 
-        if v in ("track.insert_bars", "track.shift_bars"):
-            if len(args) < 2:
-                raise ValueError("Usage: track.insert_bars <track_id> <delta_bars> [at_bar=1]")
+        if v in ("track.insert_bars", "track.shift_bars", "track.shift_time"):
+            if len(args) < 1:
+                raise ValueError("Usage: track.shift_time <track_id> beats=<float> [at_beat=0] | track.insert_bars <track_id> <delta_bars> [at_bar=1]")
             tid = self._resolve_node_ref(args[0])
-            delta_b = int(round(float(args[1])))
-            at_bar = int(kw.get("at_bar", "1"))
             tr = g.get(tid)
             if tr.kind != "track":
                 raise TypeError(f"Expected `track` node, got `{tr.kind}` ({tid})")
             if not tr.is_editable:
                 raise ValueError(f"Track `{tid}` is derived/immutable — thaw it first")
+            if "beats" in kw or v == "track.shift_time":
+                delta_beats = float(kw.get("beats", args[1] if len(args) >= 2 else "4"))
+                at_beat = float(kw.get("at_beat", "0"))
+                new_tp = shift_track_payload_beats(tr.payload_copy(), at_beat=at_beat, delta_beats=delta_beats)
+                res = c.update_node(tid, {"payload": new_tp})
+                verb_txt = f"Inserted +{delta_beats:g}b" if delta_beats > 0 else f"Pulled {delta_beats:g}b"
+                return (
+                    f"{verb_txt} @ beat {at_beat:g} (len {new_tp['length_bars']}B)",
+                    res,
+                    True,
+                    format_command("track.shift_time", tid, beats=delta_beats, at_beat=at_beat),
+                )
+            if len(args) < 2:
+                raise ValueError("Usage: track.insert_bars <track_id> <delta_bars> [at_bar=1]")
+            delta_b = int(round(float(args[1])))
+            at_bar = int(kw.get("at_bar", "1"))
             new_tp = shift_track_payload_bars(tr.payload_copy(), at_bar=at_bar, delta_bars=delta_b)
             res = c.update_node(tid, {"payload": new_tp})
             verb_txt = f"Inserted +{delta_b} bars" if delta_b > 0 else f"Shifted {delta_b} bars"
