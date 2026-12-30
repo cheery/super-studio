@@ -812,7 +812,7 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
         proc_mode = self._phrase_procedural_editor_mode(phrase)
         if phrase is not None:
             saved_vm = str(phrase.payload.get("view_mode") or "piano").strip().lower()
-            if saved_vm not in ("piano", "steps", "score"):
+            if saved_vm not in ("piano", "steps", "score", "draw"):
                 saved_vm = "piano"
             prev_pid = getattr(self, "_pr_synced_view_pid", None)
             prev_saved = getattr(self, "_pr_synced_view_saved", None)
@@ -876,26 +876,26 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             voice, notes, has_drum_map=bool(self._active_drum_map()),
         )
 
-        # View Mode Toggle: [♫ Chd / ◎ Rhy / ƒ Board |] Piano | Steps | Sheet (`SPEC-022`/`032`/`098`/`101`) + Meter
+        # View Mode Toggle: [♫ Chd / ◎ Rhy / ƒ Board |] Piano | Steps | Sheet | ∿ Draw (`SPEC-022`/`032`/`098`/`101`/`102`) + Meter
         if proc_mode == "chords":
-            view_tabs = [("chords", "♫ Chd"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
-            tabs_w = 216.0
+            view_tabs = [("chords", "♫ Chd"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet"), ("draw", "∿ Draw")]
+            tabs_w = 258.0 if pw >= 540.0 else 234.0
         elif proc_mode == "euclid":
-            view_tabs = [("euclid", "◎ Rhy"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
-            tabs_w = 216.0
+            view_tabs = [("euclid", "◎ Rhy"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet"), ("draw", "∿ Draw")]
+            tabs_w = 258.0 if pw >= 540.0 else 234.0
         elif proc_mode == "board":
-            view_tabs = [("board", "ƒ Board"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
-            tabs_w = 222.0
+            view_tabs = [("board", "ƒ Board"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet"), ("draw", "∿ Draw")]
+            tabs_w = 264.0 if pw >= 540.0 else 238.0
         else:
-            view_tabs = [("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
-            tabs_w = 156.0
+            view_tabs = [("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet"), ("draw", "∿ Draw")]
+            tabs_w = 216.0 if pw >= 540.0 else 204.0
         nb.segmented_tabs(
             "phrase_view_tabs",
             view_tabs,
             value=self.phrase_view_mode,
             rect=(px + 6.0, py + 3.0, tabs_w, 22.0),
         )
-        meter_x = px + tabs_w + 10.0
+        meter_x = px + tabs_w + 8.0
         pr_ts = self._phrase_time_sig(phrase)
         if bool(getattr(self, "_pr_meter_custom_mode", False)):
             nb.text_input(
@@ -989,6 +989,18 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
                 font_size=10.5, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
             )
             self._render_phrase_score_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars, lyrics_text)
+        elif self.phrase_view_mode == "draw":
+            sc.text(
+                hdr_after_meter_x + 2.0, py + 7,
+                self._trunc(
+                    f"{len(notes)}n · {length_bars:g}b · ∿ FREEHAND{derived_mark}",
+                    max(60.0, (px + pw - 10.0) - hdr_after_meter_x),
+                    10.2,
+                    bold=True,
+                ),
+                font_size=10.2, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0x38BDF8),
+            )
+            self._render_gesture_draw_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars)
         else:
             # Phrase Mask Selector ("Fraasimaski" — `SPEC-037` + `SPEC-088` `♫ Context`):
             mask_opts = self._phrase_mask_dropdown_options(phrase)

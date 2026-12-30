@@ -20,6 +20,7 @@ class GessoEditorHandlersMixin:
 
         self._wire_phrase_lab_handlers(nb)
         self._wire_proc_fx_handlers(nb)
+        self._gd_wire_handlers(nb)
 
         @nb.on_click("btn_toggle_outliner")
         def _on_toggle_outliner(ctx: Any) -> None:
@@ -397,7 +398,7 @@ class GessoEditorHandlersMixin:
                 if phr is not None:
                     self._lab_board_id = phr.id
                     self._direct_proc_synced_sig = (phr.id, phr.content_hash)
-            elif mode in ("piano", "steps", "score"):
+            elif mode in ("piano", "steps", "score", "draw"):
                 self.phrase_view_mode = mode
                 self._context_menu = None
                 if phr is not None and phr.is_editable:

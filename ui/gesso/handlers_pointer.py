@@ -47,6 +47,8 @@ class GessoPointerHandlersMixin:
                 return
             if self._handle_list_vscroll_pointer("move", "", ev, ctx):
                 return
+            if self._handle_gd_pointer_move(ev):
+                return
             if self._sc_hscroll_drag and ev.get("dragging"):
                 loc = ev.get("local")
                 if isinstance(loc, list) and len(loc) >= 1:
@@ -453,6 +455,7 @@ class GessoPointerHandlersMixin:
                 or getattr(self, "_lab_drag", None)
                 or getattr(self, "_lab_vscroll_drag", False)
                 or getattr(self, "_lab_hscroll_drag", False) or getattr(self, "_take_ed_drag", None)
+                or getattr(self, "_gd_stroke", None)
                 or bool(getattr(self, "_list_vscroll_drag", ""))
             )
             was_fx_drag = bool(self._mixer_drag and self._mixer_drag.get("kind") == "fx_bar")
@@ -494,6 +497,7 @@ class GessoPointerHandlersMixin:
             self._step_vscroll_drag = False
             self._lab_drag = None; self._lab_vscroll_drag = False; self._lab_hscroll_drag = False
             self._handle_take_wave_pointer_up(_ctx)
+            self._handle_gd_pointer_up(_ctx)
             self._handle_list_vscroll_pointer("up", "", _ev)
             if was_fx_drag and self._fx_pending_edits:
                 self._fx_dirty_at = 0.0
@@ -512,6 +516,8 @@ class GessoPointerHandlersMixin:
             dx = float(ev.get("dx", 0.0))
             dy = float(ev.get("dy", 0.0))
             if rid == "take_wave_canvas" and self._handle_take_wave_wheel(dx, dy, ev, ctx):
+                return
+            if rid == "gesture_draw_canvas" and self._handle_gd_wheel(dx, dy, ev):
                 return
             if self._handle_list_vscroll_wheel(rid, dy, ctx):
                 return

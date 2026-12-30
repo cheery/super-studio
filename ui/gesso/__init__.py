@@ -4,6 +4,7 @@ from .cartridge_browser import GessoCartridgeBrowserMixin
 from .chrome import GessoChromeMixin
 from .counterpoint import GessoCounterpointMixin
 from .editors_extra import GessoExtraEditorsMixin
+from .gesture_draw import GessoGestureDrawMixin
 from .handlers_editors import GessoEditorHandlersMixin
 from .handlers_input import GessoInputHandlersMixin
 from .handlers_mix import GessoMixHandlersMixin
@@ -29,6 +30,7 @@ __all__ = [
     "GessoCounterpointMixin",
     "GessoEditorHandlersMixin",
     "GessoExtraEditorsMixin",
+    "GessoGestureDrawMixin",
     "GessoInputHandlersMixin",
     "GessoHarmonyLabMixin",
     "GessoLabMixin",

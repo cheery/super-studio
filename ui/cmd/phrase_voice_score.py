@@ -307,13 +307,15 @@ class CmdPhraseVoiceScoreMixin(CmdVoiceScoreMixin):
 
         if v == "phrase.set_view_mode":
             if len(args) < 2:
-                raise ValueError("Usage: phrase.set_view_mode <phrase_id> <piano|steps|score>")
+                raise ValueError("Usage: phrase.set_view_mode <phrase_id> <piano|steps|score|draw>")
             pid = self._resolve_node_ref(args[0])
             vm = str(args[1]).strip().lower()
             if vm == "sheet":
                 vm = "score"
-            if vm not in ("piano", "steps", "score"):
-                raise ValueError(f"`view_mode` must be piano|steps|score, got {args[1]!r}")
+            elif vm in ("gesture", "upic"):
+                vm = "draw"
+            if vm not in ("piano", "steps", "score", "draw"):
+                raise ValueError(f"`view_mode` must be piano|steps|score|draw, got {args[1]!r}")
             phrase = g.get(pid)
             if phrase.kind != "phrase":
                 raise TypeError(f"Expected `phrase` node, got `{phrase.kind}` ({pid})")

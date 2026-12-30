@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-128: `evaluate_automation_samples()` Snaps Back to `default_value` in Gaps Between Sequential Automation Blocks Instead of Holding the Preceding Block's End Value
+- **Status:** fixed (2026-12-30)
+- **Symptom:** Placing a Fade-In automation block (`b68..72: 0.0 -> 1.0`) followed by a Fade-Out block (`b88..92: 1.0 -> 0.0`) on `tuba.6:knob.wet` (`gestate_robot_voice_v1` with base `wet=0.0` in *Pikseli ja tuuba*) caused the entire 16-beat section between them (`b72..88`, Bars 29–35) to snap instantly back to `0.0` (completely dry), making multi-block FX/level/knob automation appear broken.
+- **Root cause:** `engine/mixer_dsp.py::evaluate_automation_samples()` only latched `last_end_val` past the *single latest* `last_end_beat` (`BUG-034`), leaving any un-covered gap `[seg_i.end_beat, seg_j.start_beat)` between two sequential blocks at `default_value`. Replaced with a two-pass evaluator: Pass 1 latches every block's terminal value across `beats >= end_beat` in ascending `(end_beat, orig_idx)` order (covering both inter-block gaps and final tail), and Pass 2 paints each block's active `[s_beat, end_beat)` curve in original order so outer-track overlap precedence over nested inner tracks stays 100% preserved.
+- **Verification:** Added `test_bug128_automation_holds_value_across_gaps_between_blocks` in `tests/test_track_against_mixer.py` (verifying fade-in -> 16-beat hold -> fade-out + outer-over-inner overlap preservation); ran `pytest -q tests/test_track_against_mixer.py tests/test_wrk062_wasm_knob_automation.py tests/test_wrk063_track_tempo_map.py tests/test_wrk097_mixer_send_automation.py tests/test_wrk064_phrase_automations.py` (`22 passed in 12.42s`) and verified live & offline `tuba.6:knob.wet` hold across Bars 29–36 in `~/super-studio-projects/pikseli_ja_tuuba`.
+
 ### BUG-127: `parse_chord_symbol()` Produces Diminished-5th `(0, 4, 6)` Major Triads for Borrowed Uppercase Roman Numerals on Diminished Scale Degrees (`II`/`bII` in Minor, `bVII` in Major, `V` in Phrygian, `bVI` in Dorian)
 - **Status:** fixed (2026-12-30)
 - **Symptom:** Parsing `II` in `D minor` (observed directly in `~/super-studio-projects/default` `phrase_0024` Bar 4) produced `['E3', 'Ab3', 'Bb3']` (`0, 4, 6`, a major-flat-5 tritone triad!) instead of `E major` (`['E3', 'Ab3', 'B3']`); similarly `bII` in `D minor` produced `['Eb3', 'G3', 'A3']` instead of Neapolitan `Eb major` (`['Eb3', 'G3', 'Bb3']`), `bVII` in `D major` produced `['C3', 'E3', 'F#3']`, and `V` in `D phrygian` produced `['A3', 'C#4', 'Eb4']`.

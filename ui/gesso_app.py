@@ -27,6 +27,7 @@ from .gesso import (
     GessoChromeMixin,
     GessoEditorHandlersMixin,
     GessoExtraEditorsMixin,
+    GessoGestureDrawMixin,
     GessoInputHandlersMixin,
     GessoLabMixin,
     GessoMidiMicMixin,
@@ -63,6 +64,7 @@ class GessoStudioApp(
     GessoTrackMixerMixin,
     GessoTrackComposeMixin,
     GessoPhraseScoreMixin,
+    GessoGestureDrawMixin,
     GessoProcFxEditorMixin,
     GessoScoreRollMixin,
     GessoLabMixin,
@@ -132,7 +134,7 @@ class GessoStudioApp(
         self._pr_grid_sel: tuple[float, float] | None = None
         self._last_drum_framed_voice_id: str | None = None
         self._pr_grid_drag: dict[str, Any] | None = None
-        self.phrase_view_mode: str = "piano"  # "piano" | "steps" | "score"
+        self.phrase_view_mode: str = "piano"  # "piano" | "steps" | "score" | "draw"
         self.phrase_score_clef: str = "auto"
         self.score_note_dur: float = 1.0
         self.score_note_dotted: bool = False
@@ -178,6 +180,7 @@ class GessoStudioApp(
         self._init_zen_state()
         self._init_score_roll_state()
         self._init_track_compose_state()
+        self._init_gesture_draw_state()
         self.show_compose: bool = False
         self.show_voice_designer: bool = False
         self._vd_mode: str = "synth"
@@ -754,7 +757,7 @@ class GessoStudioApp(
                     self._pr_synced_view_pid = n.id
                 elif self.phrase_view_mode in ("chords", "euclid", "board"):
                     saved_vm = str(n.payload.get("view_mode") or "piano").strip().lower()
-                    self.phrase_view_mode = saved_vm if saved_vm in ("piano", "steps", "score") else "piano"
+                    self.phrase_view_mode = saved_vm if saved_vm in ("piano", "steps", "score", "draw") else "piano"
             if n.id != prev_phrase:
                 self.selected_note_index = None
                 self.pr_left_beat = -self._phrase_lead_beats(n)

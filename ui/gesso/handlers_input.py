@@ -60,6 +60,8 @@ class GessoInputHandlersMixin(GessoPointerHandlersMixin):
                 return
             if rid == "take_wave_canvas" and self._handle_take_wave_pointer_down(btn, sx, sy, ctx):
                 return
+            if rid == "gesture_draw_canvas" and self._handle_gd_pointer_down(rid, btn, sx, sy, ctx):
+                return
             if rid.startswith("chd_key:") and btn == "left" and self._handle_harmony_key_hit(rid, ctx):
                 return
 

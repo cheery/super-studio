@@ -456,3 +456,51 @@ def test_bug034_automation_fade_out_holds_terminal_value_through_tail() -> None:
     assert float(np.min(vals[int(2.0 * sr) :])) == pytest.approx(-28.0, abs=1e-6)
 
 
+def test_bug128_automation_holds_value_across_gaps_between_blocks() -> None:
+    """BUG-128: Fade-in block followed by a gap and fade-out block must hold the fade-in end value across the gap (and preserve outer-track overlap precedence)."""
+    from engine.mixer_dsp import evaluate_automation_samples
+
+    sr = 48000
+    bpm = 120.0  # 2 beats/sec -> 16 beats = 8.0s
+    segs = [
+        (2.0, 2.0, [{"beat": 0.0, "value": 0.0, "interp": "linear"}, {"beat": 2.0, "value": 1.0, "interp": "linear"}]),
+        (10.0, 2.0, [{"beat": 0.0, "value": 1.0, "interp": "linear"}, {"beat": 2.0, "value": 0.0, "interp": "linear"}]),
+    ]
+    vals = evaluate_automation_samples(
+        segs,
+        num_samples=int(8.0 * sr),
+        sample_rate=sr,
+        bpm=bpm,
+        lead_in_sec=0.0,
+        default_value=0.0,
+    )
+    def _at_beat(b: float) -> float:
+        return float(vals[int(round(b * 0.5 * sr))])
+
+    assert _at_beat(1.0) == pytest.approx(0.0, abs=1e-5)   # Before block 1: default
+    assert _at_beat(3.0) == pytest.approx(0.5, abs=1e-3)   # Mid fade-in
+    assert _at_beat(4.5) == pytest.approx(1.0, abs=1e-5)   # Gap start: MUST HOLD 1.0!
+    assert _at_beat(7.0) == pytest.approx(1.0, abs=1e-5)   # Gap middle: MUST HOLD 1.0!
+    assert _at_beat(9.5) == pytest.approx(1.0, abs=1e-5)   # Gap end: MUST HOLD 1.0!
+    assert _at_beat(11.0) == pytest.approx(0.5, abs=1e-3)  # Mid fade-out
+    assert _at_beat(14.0) == pytest.approx(0.0, abs=1e-5)  # Tail after block 2: holds 0.0
+
+    # Outer-track overlap precedence still wins over inner-track curve without clobbering inner tail!
+    overlap_segs = [
+        (0.0, 10.0, [{"beat": 0.0, "value": 0.0, "interp": "linear"}, {"beat": 10.0, "value": 1.0, "interp": "linear"}]),
+        (2.0, 4.0, [{"beat": 0.0, "value": 0.9, "interp": "linear"}, {"beat": 4.0, "value": 0.9, "interp": "linear"}]),
+    ]
+    ov = evaluate_automation_samples(
+        overlap_segs,
+        num_samples=int(6.0 * sr),
+        sample_rate=sr,
+        bpm=bpm,
+        lead_in_sec=0.0,
+        default_value=0.0,
+    )
+    assert float(ov[int(round(4.0 * 0.5 * sr))]) == pytest.approx(0.9, abs=1e-3)   # Inside outer override
+    assert float(ov[int(round(8.0 * 0.5 * sr))]) == pytest.approx(0.8, abs=1e-3)   # Inner resumes cleanly after outer
+    assert float(ov[int(round(11.0 * 0.5 * sr))]) == pytest.approx(1.0, abs=1e-3)  # Final hold from latest end_beat
+
+
+

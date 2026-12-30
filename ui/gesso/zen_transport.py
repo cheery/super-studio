@@ -677,6 +677,19 @@ class GessoZenTransportMixin:
                             max(40.0, ph - PR_HEADER_H - PR_HSCROLL_H - 18.0),
                             fill=self.gesso.Color.from_hex(0x22D3EE),
                         )
+                elif self.phrase_view_mode == "draw":
+                    gx, gy, gw, gh = self._gd_canvas_rect
+                    b0, b1 = self._gd_view_beats
+                    if b1 > b0 + 1e-6 and gw > 16.0:
+                        hx = gx + ((beat - b0) / (b1 - b0)) * gw
+                        if gx <= hx <= gx + gw:
+                            ov.rounded_rect(
+                                hx - 1.5,
+                                gy + 2.0,
+                                3.0,
+                                max(20.0, gh - 4.0),
+                                fill=self.gesso.Color.from_hex(0x22D3EE),
+                            )
                 else:
                     px, py, pw, ph = self._pr_rect
                     grid_x = px + KEY_RAIL_W

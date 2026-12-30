@@ -769,19 +769,27 @@ def evaluate_automation_samples(
     else:
         beats = times * (float(bpm) / 60.0)
 
-    last_end_beat: float | None = None
-    last_end_val: float | None = None
-    for s_beat, d_beat, points in segments:
+    parsed_segs: list[tuple[int, float, float, list[tuple[float, float, str]]]] = []
+    for idx, (s_beat, d_beat, points) in enumerate(segments):
         if not points or d_beat <= 0:
             continue
         pts = sorted(
             ((float(p["beat"]), float(p["value"]), str(p.get("interp", "linear")).lower()) for p in points),
             key=lambda x: x[0],
         )
-        end_beat = s_beat + d_beat
-        if last_end_beat is None or end_beat >= last_end_beat:
-            last_end_beat = end_beat
-            last_end_val = pts[-1][1]
+        parsed_segs.append((idx, float(s_beat), float(s_beat) + float(d_beat), pts))
+
+    # Pass 1 (BUG-128 + BUG-034): Latch every block's terminal value across subsequent gaps
+    # (and past the final block) in ascending `end_beat` order so fade-in -> hold -> fade-out
+    # pairs never snap back to `default_value` between blocks!
+    for _idx, _sb, end_beat, pts in sorted(parsed_segs, key=lambda item: (item[2], item[0])):
+        tail_mask = beats >= end_beat
+        if np.any(tail_mask):
+            out[tail_mask] = pts[-1][1]
+
+    # Pass 2: Evaluate each block's active `[s_beat, end_beat)` curve in original order
+    # so later / outer-track segments preserve exact overlap precedence over nested tracks.
+    for _idx, s_beat, end_beat, pts in parsed_segs:
         mask = (beats >= s_beat) & (beats < end_beat)
         if not np.any(mask):
             continue
@@ -802,10 +810,6 @@ def evaluate_automation_samples(
         if np.any(after):
             seg_vals[after] = pts[-1][1]
         out[mask] = seg_vals
-    if last_end_beat is not None and last_end_val is not None:
-        tail_mask = beats >= last_end_beat
-        if np.any(tail_mask):
-            out[tail_mask] = last_end_val
     return out
 
 

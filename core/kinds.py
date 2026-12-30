@@ -375,8 +375,10 @@ def _normalize_phrase(payload: Any) -> dict[str, Any]:
         vm_s = str(raw_vm).strip().lower()
         if vm_s == "sheet":
             vm_s = "score"
-        if vm_s not in ("piano", "steps", "score"):
-            raise PayloadValidationError(f"`phrase.view_mode` must be piano|steps|score, got {raw_vm!r}")
+        elif vm_s in ("gesture", "upic"):
+            vm_s = "draw"
+        if vm_s not in ("piano", "steps", "score", "draw"):
+            raise PayloadValidationError(f"`phrase.view_mode` must be piano|steps|score|draw, got {raw_vm!r}")
         if vm_s != "piano":
             out["view_mode"] = vm_s
     return out

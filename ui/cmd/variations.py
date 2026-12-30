@@ -1541,4 +1541,173 @@ class CmdVariationsMixin:
                 format_command("track.swap_clip", tid, cid, new_sid),
             )
 
+        if v == "phrase.gesture_draw":
+            if not args or "pts" not in kw:
+                raise ValueError(
+                    "Usage: phrase.gesture_draw <phrase_id> brush=<arc|cloud|ribbon|wave|erase> pts=<b:p[:t],...> "
+                    "[snap=free|key|mask] [vel=84] [density=0.5] [spread=5] [harmony=fifth] [param=knob.cutoff] [seed=1]"
+                )
+            from core.gesture_canvas import (
+                VALID_GESTURE_BRUSHES,
+                VALID_RIBBON_HARMONIES,
+                VALID_SNAP_MODES,
+                erase_notes_by_stroke,
+                parse_stroke_points,
+                simplify_wave_stroke,
+                synthesize_arc_stroke,
+                synthesize_cloud_stroke,
+                synthesize_ribbon_stroke,
+            )
+            from core.harmony import scale_pitch_classes
+
+            pid = self._resolve_node_ref(args[0])
+            pnode = g.get(pid)
+            if pnode.kind != "phrase":
+                raise TypeError(f"Expected `phrase` node, got `{pnode.kind}` ({pid})")
+            if not pnode.is_editable:
+                raise ValueError(f"Phrase `{pid}` is derived/immutable — click ☀ Thaw to draw on a copy")
+
+            brush = str(kw.get("brush") or "arc").strip().lower()
+            if brush not in VALID_GESTURE_BRUSHES:
+                raise ValueError(f"Unknown gesture brush `{brush}` (expected {'|'.join(VALID_GESTURE_BRUSHES)})")
+            snap_mode = str(kw.get("snap") or "free").strip().lower()
+            if snap_mode not in VALID_SNAP_MODES:
+                raise ValueError(f"Unknown snap mode `{snap_mode}` (expected {'|'.join(VALID_SNAP_MODES)})")
+            pts = parse_stroke_points(kw["pts"])
+
+            p = pnode.payload_copy()
+            bpb = beats_per_bar(str(p.get("time_sig") or "4/4"))
+            min_b = -float(Decimal(str(p.get("lead_in_beats", 0) or 0)))
+            max_b = max(1.0, float(Decimal(str(p.get("length_bars", 4)))) * bpb)
+            vel = max(1, min(127, int(round(float(kw.get("vel", "84"))))))
+            density = max(0.05, min(1.0, float(kw.get("density", "0.5"))))
+            spread = max(0.5, min(24.0, float(kw.get("spread", "5.0"))))
+            harmony_m = str(kw.get("harmony") or "fifth").strip().lower()
+            if harmony_m not in VALID_RIBBON_HARMONIES:
+                harmony_m = "fifth"
+            seed_i = int(kw.get("seed", "1"))
+
+            # Resolve optional pitch-class snap set (`key` or `mask`)
+            snap_pcs: tuple[int, ...] | None = None
+            if snap_mode in ("key", "mask"):
+                key_s = ""
+                if snap_mode == "mask":
+                    mask_id = str(kw.get("mask_phrase") or "").strip()
+                    if mask_id and mask_id in g and g.get(mask_id).kind == "phrase":
+                        m_notes = list(g.get(mask_id).payload.get("notes") or ())
+                        if m_notes:
+                            snap_pcs = tuple(sorted({int(nt.get("pitch", 60)) % 12 for nt in m_notes}))
+                if snap_pcs is None:
+                    kn = g.get_tag_node("project.key")
+                    key_s = kn.as_text() if kn is not None else "C major"
+                    try:
+                        snap_pcs = tuple(sorted(scale_pitch_classes(key_s)))
+                    except Exception:
+                        snap_pcs = None
+
+            if brush == "wave":
+                param = str(kw.get("param") or "knob.cutoff").strip().lower()
+                if not param:
+                    raise ValueError("`brush=wave` requires `param=knob.<id>`")
+                y_lo = float(kw.get("y_min", "36.0"))
+                y_hi = float(kw.get("y_max", "84.0"))
+                curve_pts = simplify_wave_stroke(pts, y_min=y_lo, y_max=y_hi, min_beat=min_b, max_beat=max_b)
+                if len(curve_pts) < 2:
+                    raise ValueError("Wave stroke produced fewer than 2 curve points")
+                b_start = min(pt.beat for pt in pts)
+                b_start = max(min_b, min(max_b - 0.1, b_start))
+                dur_b = max(0.25, float(curve_pts[-1]["beat"]))
+                lbl = param[5:] if param.startswith("knob.") else param
+                undo_before = len(g._undo_stack)
+                autos = [dict(a) for a in (p.get("automations") or ())]
+                existing_idx = next((i for i, a in enumerate(autos) if str(a.get("param") or "").lower() == param), None)
+                if existing_idx is not None and str(autos[existing_idx].get("curve_node_id") or "") in g:
+                    cid_wave = str(autos[existing_idx]["curve_node_id"])
+                    cp = g.get(cid_wave).payload_copy()
+                    cp["target_param"] = param
+                    cp["points"] = curve_pts
+                    g.update_node(cid_wave, payload=cp)
+                    autos[existing_idx]["start_beat"] = Decimal(f"{b_start:.4f}".rstrip("0").rstrip(".") or "0")
+                    autos[existing_idx]["duration_beats"] = Decimal(f"{dur_b:.4f}".rstrip("0").rstrip(".") or "1")
+                else:
+                    c_node = g.create_node(
+                        "curve",
+                        {"target_param": param, "unit": "", "points": curve_pts},
+                        name=f"Phrase: {lbl}",
+                        label=f"{pnode.name or pid} · {lbl}",
+                    )
+                    cid_wave = c_node.id
+                    autos.append({
+                        "auto_id": f"pauto_{cid_wave}",
+                        "curve_node_id": cid_wave,
+                        "param": param,
+                        "start_beat": Decimal(f"{b_start:.4f}".rstrip("0").rstrip(".") or "0"),
+                        "duration_beats": Decimal(f"{dur_b:.4f}".rstrip("0").rstrip(".") or "1"),
+                        "label": lbl,
+                    })
+                p["automations"] = autos
+                g.update_node(pid, payload=p)
+                _collapse_undo(g, undo_before)
+                c._save()
+                canon = format_command("phrase.gesture_draw", pid, brush="wave", pts=kw["pts"], param=param)
+                return (
+                    f"∿ Sculpted {param} wave ({len(curve_pts)} pts)",
+                    {"node": g.get(pid).to_dict(), "curve_id": cid_wave, "param": param, "point_count": len(curve_pts)},
+                    True,
+                    canon,
+                )
+
+            existing_notes = list(p.get("notes") or ())
+            if brush == "erase":
+                br = float(kw.get("beat_r", "0.42"))
+                pr = float(kw.get("pitch_r", "2.0"))
+                kept, removed = erase_notes_by_stroke(existing_notes, pts, beat_radius=br, pitch_radius=pr)
+                if removed == 0:
+                    return (
+                        "Gesture erase touched 0 notes",
+                        {"node": pnode.to_dict(), "removed": 0},
+                        False,
+                        format_command("phrase.gesture_draw", pid, brush="erase", pts=kw["pts"]),
+                    )
+                p["notes"] = kept
+                res = c.update_node(pid, {"payload": p})
+                canon = format_command("phrase.gesture_draw", pid, brush="erase", pts=kw["pts"])
+                return f"× Gesture erased {removed} note(s)", {**res, "removed": removed}, True, canon
+
+            if brush == "arc":
+                added = synthesize_arc_stroke(pts, snap_pcs=snap_pcs, vel_base=vel, density=density, min_beat=min_b, max_beat=max_b)
+            elif brush == "cloud":
+                added = synthesize_cloud_stroke(
+                    pts, snap_pcs=snap_pcs, vel_base=vel, spread_st=spread, density=density, seed=seed_i, min_beat=min_b, max_beat=max_b,
+                )
+            else:
+                added = synthesize_ribbon_stroke(
+                    pts, snap_pcs=snap_pcs, vel_base=vel, harmony_mode=harmony_m, min_beat=min_b, max_beat=max_b,
+                )
+
+            if not added:
+                return (
+                    f"Gesture {brush} produced 0 notes",
+                    {"node": pnode.to_dict(), "added": 0},
+                    False,
+                    format_command("phrase.gesture_draw", pid, brush=brush, pts=kw["pts"]),
+                )
+            merged_notes = existing_notes + added
+            merged_notes.sort(key=lambda nt: (float(Decimal(str(nt.get("start_beat", 0)))), int(nt.get("pitch", 60))))
+            p["notes"] = merged_notes
+            res = c.update_node(pid, {"payload": p})
+            canon = format_command(
+                "phrase.gesture_draw",
+                pid,
+                brush=brush,
+                pts=kw["pts"],
+                snap=snap_mode if snap_mode != "free" else None,
+                vel=vel if vel != 84 else None,
+                density=density if abs(density - 0.5) > 1e-4 else None,
+                spread=spread if brush == "cloud" else None,
+                harmony=harmony_m if brush == "ribbon" else None,
+                seed=seed_i if brush == "cloud" else None,
+            )
+            return f"∿ Gesture {brush} added {len(added)} note(s)", {**res, "added": len(added), "brush": brush}, True, canon
+
         return None
