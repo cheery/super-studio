@@ -344,3 +344,103 @@ def test_wrk117_gesso_draw_tab_interaction_wheel_and_screenshots(tmp_path: Path)
                 ["gd_brush_tabs", "gd_snap_sel", "gd_density_sel", "btn_gd_vel_dec", "btn_gd_vel_inc"],
             )
             Path("/tmp/wrk117_draw_1024.png").write_bytes(ui_n.render_png())
+
+
+def test_bug129_time_varying_strict_and_loose_mask_in_draw_canvas(tmp_path: Path) -> None:
+    """BUG-129: `∿ Draw` `Mask` (Strict) and `Mask+` (Loose Color) snap beat-by-beat to changing chords & show `pr_mask_sel` + visual bands."""
+    with GessoStudioApp(tmp_path / "proj_bug129", clean_starter=True, enable_audio=False) as studio:
+        assert studio.run_command('node.set #project.key "C major"').ok
+        r_chd = studio.run_command('phrase.chords "I | V | vi | IV" bars=4 name="Chords IV"')
+        assert r_chd.ok
+        chd_id = str(r_chd.data["node"]["id"])
+
+        r_p = studio.run_command('phrase.create "Masked Melody" bars=4')
+        assert r_p.ok
+        pid = str(r_p.data["node"]["id"])
+        assert studio.run_command(f"view.focus {pid} open_editor=true").ok
+
+        # Switch to `∿ Draw` and pick Mask via `pr_mask_sel` -> auto-activates `snap="mask"`!
+        gesso = studio.gesso
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            studio.notebook.handle_event({"type": "widget_event", "kind": "segmented_tabs", "id": "phrase_view_tabs", "value": "draw"})
+            wmap = _render_widgets(studio, ui)
+            assert "pr_mask_sel" in wmap
+            _assert_no_overlap(wmap, ["phrase_view_tabs", "phrase_meter_sel", "pr_mask_sel"])
+
+            studio.notebook.handle_event({"type": "widget_event", "kind": "dropdown", "id": "pr_mask_sel", "value": chd_id})
+            assert studio._gd_snap == "mask"
+            _render_widgets(studio, ui)
+
+            # Strict Mask (`snap=mask`): sweeping cloud across all 4 bars locks STRICTLY to each bar's chord tones!
+            r_strict = studio.run_command(
+                f"phrase.gesture_draw {pid} brush=cloud snap=mask spread=9 density=0.7 seed=7 pts=0.5:64:0,15.2:68:1"
+            )
+            assert r_strict.ok and int(r_strict.data["added"]) >= 12
+            expected_strict = {
+                0: {0, 4, 7},   # Bar 1: C major (I)
+                1: {7, 11, 2},  # Bar 2: G major (V)
+                2: {9, 0, 4},   # Bar 3: A minor (vi)
+                3: {5, 9, 0},   # Bar 4: F major (IV)
+            }
+            for nt in studio.controller.graph.get(pid).payload["notes"]:
+                sb = float(Decimal(str(nt["start_beat"])))
+                bar_i = min(3, max(0, int(sb // 4.0)))
+                assert (int(nt["pitch"]) % 12) in expected_strict[bar_i], f"Strict mask leaked {nt} in bar {bar_i + 1}"
+
+            # Render 1280x720 PNG of Strict Mask with glowing emerald bar-by-bar chord bands!
+            _render_widgets(studio, ui)
+            Path("/tmp/bug129_draw_strict_mask_1280.png").write_bytes(ui.render_png())
+
+            # Switch to Loose Color Mask (`Mask+` / `mask_loose`) -> adds tasteful 9th/13th colors, NEVER avoid-note F over C or C over G!
+            assert studio.run_command("undo").ok
+            studio.notebook.handle_event({"type": "widget_event", "kind": "dropdown", "id": "gd_snap_sel", "value": "mask_loose"})
+            assert studio._gd_snap == "mask_loose"
+            r_loose = studio.run_command(
+                f"phrase.gesture_draw {pid} brush=arc snap=mask_loose density=0.8 pts=0.2:60:0,3.8:72:0.3,4.2:67:0.4,7.8:79:0.7"
+            )
+            assert r_loose.ok and int(r_loose.data["added"]) >= 6
+            bar1_pcs = {int(nt["pitch"]) % 12 for nt in studio.controller.graph.get(pid).payload["notes"] if float(Decimal(str(nt["start_beat"]))) < 4.0}
+            bar2_pcs = {int(nt["pitch"]) % 12 for nt in studio.controller.graph.get(pid).payload["notes"] if 4.0 <= float(Decimal(str(nt["start_beat"]))) < 8.0}
+            assert 5 not in bar1_pcs, f"Avoid-note F leaked into C major Mask+: {bar1_pcs}"
+            assert 0 not in bar2_pcs, f"Avoid-note C leaked into G major Mask+: {bar2_pcs}"
+            assert bool(bar1_pcs - {0, 4, 7}), f"Expected color tones (D/A) in C major Mask+: {bar1_pcs}"
+
+            _render_widgets(studio, ui)
+            Path("/tmp/bug129_draw_loose_mask_1280.png").write_bytes(ui.render_png())
+
+        # Narrow 1024x720 check: zero overlap with `pr_mask_sel` in header!
+        with gesso.HeadlessSession(studio.notebook, 1024, 720, software=True) as ui_n:
+            wmap_n = _render_widgets(studio, ui_n)
+            _assert_no_overlap(wmap_n, ["phrase_view_tabs", "phrase_meter_sel", "pr_mask_sel"])
+            _assert_no_overlap(wmap_n, ["gd_brush_tabs", "gd_snap_sel", "gd_density_sel", "btn_gd_vel_dec", "btn_gd_vel_inc"])
+            Path("/tmp/bug129_draw_mask_1024.png").write_bytes(ui_n.render_png())
+
+
+def test_bug130_vertical_and_steep_bottom_to_top_strokes() -> None:
+    """BUG-130: Pure vertical and steep bottom-to-top strokes paint full pitch coverage across Arc, Cloud, and Ribbon."""
+    # 1. Pure vertical bottom-to-top Arc (beat=4.0, pitch 38 -> 82)
+    pts_v = [StrokePoint(beat=4.0, pitch_f=38.0 + i * 4.0, t_sec=i * 0.04) for i in range(12)]
+    arc_v = synthesize_arc_stroke(pts_v, density=0.6)
+    pitches_v = [int(n["pitch"]) for n in arc_v]
+    assert len(set(pitches_v)) >= 12, f"Vertical bottom-to-top arc collapsed: {pitches_v}"
+    assert min(pitches_v) <= 40 and max(pitches_v) >= 80
+    # Verify smooth coverage (no giant >6 semitone vertical dead gaps!)
+    sorted_pv = sorted(set(pitches_v))
+    assert max(sorted_pv[i + 1] - sorted_pv[i] for i in range(len(sorted_pv) - 1)) <= 6
+
+    # 2. Steep diagonal bottom-to-top Arc (beat 4.0 -> 4.35, pitch 38 -> 82)
+    pts_s = [StrokePoint(beat=4.0 + i * 0.03, pitch_f=38.0 + i * 4.0, t_sec=i * 0.04) for i in range(12)]
+    arc_s = synthesize_arc_stroke(pts_s, density=0.5)
+    pitches_s = sorted({int(n["pitch"]) for n in arc_s})
+    assert len(pitches_s) >= 10 and pitches_s[0] <= 40 and pitches_s[-1] >= 80
+
+    # 3. Vertical bottom-to-top Cloud spawns a lush vertical shower (not 3 sparse dots!)
+    cl_v = synthesize_cloud_stroke(pts_v, density=0.55, spread_st=3.0, seed=11)
+    assert len(cl_v) >= 15
+    assert min(int(n["pitch"]) for n in cl_v) <= 45 and max(int(n["pitch"]) for n in cl_v) >= 75
+
+    # 4. Vertical bottom-to-top Ribbon creates a sustained multi-voice vertical chord stack!
+    rb_v = synthesize_ribbon_stroke(pts_v, harmony_mode="fifth")
+    assert len({int(n["pitch"]) for n in rb_v}) >= 3
+    assert min(int(n["pitch"]) for n in rb_v) <= 42 and max(int(n["pitch"]) for n in rb_v) >= 78
+

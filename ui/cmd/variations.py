@@ -1552,6 +1552,7 @@ class CmdVariationsMixin:
                 VALID_RIBBON_HARMONIES,
                 VALID_SNAP_MODES,
                 erase_notes_by_stroke,
+                mask_pcs_at_beat,
                 parse_stroke_points,
                 simplify_wave_stroke,
                 synthesize_arc_stroke,
@@ -1570,7 +1571,8 @@ class CmdVariationsMixin:
             brush = str(kw.get("brush") or "arc").strip().lower()
             if brush not in VALID_GESTURE_BRUSHES:
                 raise ValueError(f"Unknown gesture brush `{brush}` (expected {'|'.join(VALID_GESTURE_BRUSHES)})")
-            snap_mode = str(kw.get("snap") or "free").strip().lower()
+            snap_raw = str(kw.get("snap") or "free").strip().lower()
+            snap_mode = {"strict": "mask", "loose": "mask_loose", "color": "mask_loose", "mask+": "mask_loose"}.get(snap_raw, snap_raw)
             if snap_mode not in VALID_SNAP_MODES:
                 raise ValueError(f"Unknown snap mode `{snap_mode}` (expected {'|'.join(VALID_SNAP_MODES)})")
             pts = parse_stroke_points(kw["pts"])
@@ -1587,23 +1589,36 @@ class CmdVariationsMixin:
                 harmony_m = "fifth"
             seed_i = int(kw.get("seed", "1"))
 
-            # Resolve optional pitch-class snap set (`key` or `mask`)
+            # Resolve optional pitch-class snap set (`key` or time-varying beat-by-beat `mask`/`mask_loose`, `BUG-129`)
             snap_pcs: tuple[int, ...] | None = None
-            if snap_mode in ("key", "mask"):
-                key_s = ""
-                if snap_mode == "mask":
-                    mask_id = str(kw.get("mask_phrase") or "").strip()
-                    if mask_id and mask_id in g and g.get(mask_id).kind == "phrase":
-                        m_notes = list(g.get(mask_id).payload.get("notes") or ())
-                        if m_notes:
-                            snap_pcs = tuple(sorted({int(nt.get("pitch", 60)) % 12 for nt in m_notes}))
-                if snap_pcs is None:
-                    kn = g.get_tag_node("project.key")
-                    key_s = kn.as_text() if kn is not None else "C major"
-                    try:
-                        snap_pcs = tuple(sorted(scale_pitch_classes(key_s)))
-                    except Exception:
-                        snap_pcs = None
+            snap_pcs_fn: Any = None
+            if snap_mode in ("key", "mask", "mask_loose"):
+                kn = g.get_tag_node("project.key")
+                key_s = kn.as_text() if kn is not None else "C major"
+                try:
+                    snap_pcs = tuple(sorted(scale_pitch_classes(key_s)))
+                except Exception:
+                    snap_pcs = None
+                if snap_mode in ("mask", "mask_loose"):
+                    mask_id = str(kw.get("mask_phrase") or pnode.metadata.get("mask_phrase_id") or "").strip()
+                    mask_pl: Mapping[str, Any] | None = None
+                    if mask_id == "__track_context__":
+                        from core.track_harmony import build_track_context_mask_for_phrase
+
+                        ctx_pl = build_track_context_mask_for_phrase(g, pnode, default_key=key_s)
+                        if ctx_pl is not None and ctx_pl.get("notes"):
+                            mask_pl = ctx_pl
+                    elif mask_id and mask_id != pid and mask_id in g and g.get(mask_id).kind == "phrase":
+                        mask_pl = g.get(mask_id).payload
+                    if mask_pl is not None:
+                        _mpl = mask_pl
+                        _fb_pcs = snap_pcs
+                        _is_loose = snap_mode == "mask_loose"
+                        snap_pcs_fn = (
+                            lambda b_val, _m=_mpl, _fb=_fb_pcs, _ls=_is_loose: mask_pcs_at_beat(
+                                b_val, _m, fallback_pcs=_fb, loose=_ls
+                            )
+                        )
 
             if brush == "wave":
                 param = str(kw.get("param") or "knob.cutoff").strip().lower()
@@ -1675,14 +1690,24 @@ class CmdVariationsMixin:
                 return f"× Gesture erased {removed} note(s)", {**res, "removed": removed}, True, canon
 
             if brush == "arc":
-                added = synthesize_arc_stroke(pts, snap_pcs=snap_pcs, vel_base=vel, density=density, min_beat=min_b, max_beat=max_b)
+                added = synthesize_arc_stroke(
+                    pts, snap_pcs=snap_pcs, snap_pcs_fn=snap_pcs_fn, vel_base=vel, density=density, min_beat=min_b, max_beat=max_b
+                )
             elif brush == "cloud":
                 added = synthesize_cloud_stroke(
-                    pts, snap_pcs=snap_pcs, vel_base=vel, spread_st=spread, density=density, seed=seed_i, min_beat=min_b, max_beat=max_b,
+                    pts,
+                    snap_pcs=snap_pcs,
+                    snap_pcs_fn=snap_pcs_fn,
+                    vel_base=vel,
+                    spread_st=spread,
+                    density=density,
+                    seed=seed_i,
+                    min_beat=min_b,
+                    max_beat=max_b,
                 )
             else:
                 added = synthesize_ribbon_stroke(
-                    pts, snap_pcs=snap_pcs, vel_base=vel, harmony_mode=harmony_m, min_beat=min_b, max_beat=max_b,
+                    pts, snap_pcs=snap_pcs, snap_pcs_fn=snap_pcs_fn, vel_base=vel, harmony_mode=harmony_m, min_beat=min_b, max_beat=max_b,
                 )
 
             if not added:

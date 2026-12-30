@@ -990,16 +990,25 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             )
             self._render_phrase_score_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars, lyrics_text)
         elif self.phrase_view_mode == "draw":
-            sc.text(
-                hdr_after_meter_x + 2.0, py + 7,
-                self._trunc(
-                    f"{len(notes)}n · {length_bars:g}b · ∿ FREEHAND{derived_mark}",
-                    max(60.0, (px + pw - 10.0) - hdr_after_meter_x),
-                    10.2,
-                    bold=True,
-                ),
-                font_size=10.2, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0x38BDF8),
-            )
+            # Expose Phrase Mask selector (`pr_mask_sel`) directly in `∿ Draw` header too (`BUG-129`)!
+            mask_opts_d = self._phrase_mask_dropdown_options(phrase)
+            cur_mask_val_d = active_mask_pr.id if active_mask_pr is not None else "off"
+            mask_x_d = hdr_after_meter_x
+            mask_w_d = min(132.0, max(78.0, (px + pw - 10.0) - mask_x_d - 96.0)) if pw >= 520.0 else 86.0
+            nb.dropdown("pr_mask_sel", "", mask_opts_d, value=cur_mask_val_d, rect=(mask_x_d, py + 3.0, mask_w_d, 22.0))
+            hdr_draw_x = mask_x_d + mask_w_d + 6.0
+            rem_draw_w = (px + pw - 10.0) - hdr_draw_x
+            if rem_draw_w >= 48.0:
+                sc.text(
+                    hdr_draw_x, py + 7,
+                    self._trunc(
+                        f"{len(notes)}n · {length_bars:g}b · ∿ FREEHAND{derived_mark}",
+                        rem_draw_w,
+                        10.0,
+                        bold=True,
+                    ),
+                    font_size=10.0, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else (0x34D399 if active_mask_pr is not None else 0x38BDF8)),
+                )
             self._render_gesture_draw_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars)
         else:
             # Phrase Mask Selector ("Fraasimaski" — `SPEC-037` + `SPEC-088` `♫ Context`):

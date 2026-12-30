@@ -444,6 +444,11 @@ class GessoMixHandlersMixin:
                 self.run_command(format_command("phrase.set_mask", p.id, raw or "off"), ctx=ctx, toast=False)
             else:
                 self.run_command(format_command("view.mask", raw or "off"), ctx=ctx, toast=False)
+            if getattr(self, "phrase_view_mode", "") == "draw":
+                if raw and raw != "off":
+                    self._gd_snap = "mask"
+                elif getattr(self, "_gd_snap", "") == "mask":
+                    self._gd_snap = "key"
 
         @nb.on_click("btn_pr_mask_enforce")
         def _on_pr_mask_enforce(ctx: Any) -> None:

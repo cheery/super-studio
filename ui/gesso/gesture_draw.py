@@ -13,9 +13,11 @@ import math
 import time
 from typing import Any
 
+from core.arrange import compute_phrase_mask_spans
 from core.gesture_canvas import (
     StrokePoint,
     format_stroke_points,
+    mask_pcs_at_beat,
     snap_pitch,
 )
 from core.harmony import scale_pitch_classes
@@ -105,7 +107,7 @@ class GessoGestureDrawMixin:
         @nb.on_change("gd_snap_sel")
         def _on_gd_snap(ctx: Any) -> None:
             s = str(ctx.value("gd_snap_sel")).strip().lower()
-            if s in ("free", "key", "mask"):
+            if s in ("free", "key", "mask", "mask_loose"):
                 self._gd_snap = s
 
         @nb.on_change("gd_density_sel")
@@ -169,7 +171,7 @@ class GessoGestureDrawMixin:
             "points": [StrokePoint(beat=beat, pitch_f=pitch_f, t_sec=0.0)],
             "screen_pts": [(sx, sy)],
         }
-        self._gd_audition_preview(pitch_f, eff_brush)
+        self._gd_audition_preview(beat, pitch_f, eff_brush)
         return True
 
     def _handle_gd_pointer_move(self, ev: dict[str, Any]) -> bool:
@@ -187,7 +189,7 @@ class GessoGestureDrawMixin:
         t_rel = max(0.0, time.monotonic() - float(st["t0"]))
         st["points"].append(StrokePoint(beat=beat, pitch_f=pitch_f, t_sec=t_rel))
         st["screen_pts"].append((sx, sy))
-        self._gd_audition_preview(pitch_f, str(st["brush"]))
+        self._gd_audition_preview(beat, pitch_f, str(st["brush"]))
         return True
 
     def _handle_gd_pointer_up(self, ctx: Any) -> bool:
@@ -218,10 +220,15 @@ class GessoGestureDrawMixin:
                 self._gd_seed = (self._gd_seed % 999) + 1
             elif brush == "ribbon":
                 kw["harmony"] = self._gd_harmony
-            if self._gd_snap == "mask":
-                m_pr = self._active_mask_phrase(self._active_phrase())
-                if m_pr is not None:
-                    kw["mask_phrase"] = m_pr.id
+            if self._gd_snap in ("mask", "mask_loose"):
+                phr_now = self._active_phrase()
+                raw_mid = str(phr_now.metadata.get("mask_phrase_id") or "").strip() if phr_now is not None else ""
+                if raw_mid and raw_mid != "off":
+                    kw["mask_phrase"] = raw_mid
+                else:
+                    m_pr = self._active_mask_phrase(phr_now)
+                    if m_pr is not None:
+                        kw["mask_phrase"] = m_pr.id
 
         cmd = format_command("phrase.gesture_draw", pid, **kw)
         self.run_command(cmd, ctx=ctx, toast=False)
@@ -249,18 +256,28 @@ class GessoGestureDrawMixin:
         self._gd_pitch_hi = lo + span
         return True
 
-    def _gd_audition_preview(self, pitch_f: float, brush: str) -> None:
+    def _gd_audition_preview(self, beat: float, pitch_f: float, brush: str) -> None:
         if brush in ("wave", "erase") or self.audio is None:
             return
         now = time.monotonic()
         if now - self._gd_last_aud_ts < 0.09:
             return
-        snap_pcs = None
-        if self._gd_snap in ("key", "mask"):
+        snap_pcs: Sequence[int] | None = None
+        if self._gd_snap in ("key", "mask", "mask_loose"):
             try:
-                snap_pcs = tuple(sorted(scale_pitch_classes(self._get_key())))
+                key_pcs = tuple(sorted(scale_pitch_classes(self._get_key())))
             except Exception:
-                snap_pcs = None
+                key_pcs = None
+            if self._gd_snap in ("mask", "mask_loose"):
+                m_pr = self._active_mask_phrase(self._active_phrase())
+                snap_pcs = mask_pcs_at_beat(
+                    beat,
+                    m_pr.payload if m_pr is not None else None,
+                    fallback_pcs=key_pcs,
+                    loose=(self._gd_snap == "mask_loose"),
+                )
+            else:
+                snap_pcs = key_pcs
         midi_p = snap_pitch(pitch_f, snap_pcs)
         if midi_p != self._gd_last_aud_pitch:
             self._gd_last_aud_pitch = midi_p
@@ -318,8 +335,8 @@ class GessoGestureDrawMixin:
             nb.dropdown("gd_wave_param_sel", "", wave_opts, value=self._gd_wave_param, rect=(bx, sy + 4.0, 118.0, 22.0))
             bx += 124.0
         elif self._gd_brush != "erase":
-            snap_w = 60.0 if pw >= 620.0 else 54.0
-            snap_opts = [("free", "Free"), ("key", "Key"), ("mask", "Mask")]
+            snap_w = 68.0 if pw >= 620.0 else 58.0
+            snap_opts = [("free", "Free"), ("key", "Key"), ("mask", "Mask"), ("mask_loose", "Mask+")]
             nb.dropdown("gd_snap_sel", "", snap_opts, value=self._gd_snap, rect=(bx, sy + 4.0, snap_w, 22.0))
             bx += snap_w + 5.0
             if self._gd_brush == "arc":
@@ -361,15 +378,55 @@ class GessoGestureDrawMixin:
         # Deep cosmic backdrop (no boxy 16th-note grid!)
         sc.rounded_rect(gx, gy, gw, gh, corner_radius=6.0, fill=C.from_hex(0x060B16), border_width=1.0, border_color=C.from_hex(0x1E293B))
 
-        # Subtle key-scale ambient bands when Snap == Key or Mask
-        if self._gd_snap in ("key", "mask"):
-            try:
-                pcs = set(scale_pitch_classes(self._get_key()))
-            except Exception:
-                pcs = set()
-            lo_i = int(math.floor(self._gd_pitch_lo))
-            hi_i = int(math.ceil(self._gd_pitch_hi))
-            st_h = gh / max(1.0, self._gd_pitch_hi - self._gd_pitch_lo)
+        # Subtle key-scale or time-varying emerald/amber Phrase Mask chord-tone bands (`BUG-129`)!
+        active_mask_pr = self._active_mask_phrase(phrase)
+        lo_i = int(math.floor(self._gd_pitch_lo))
+        hi_i = int(math.ceil(self._gd_pitch_hi))
+        st_h = gh / max(1.0, self._gd_pitch_hi - self._gd_pitch_lo)
+        try:
+            key_pcs_tuple = tuple(sorted(scale_pitch_classes(self._get_key())))
+        except Exception:
+            key_pcs_tuple = ()
+        if active_mask_pr is not None and self._gd_snap in ("mask", "mask_loose"):
+            is_loose_m = self._gd_snap == "mask_loose"
+            m_spans, m_total_b = compute_phrase_mask_spans(active_mask_pr.payload)
+            if m_spans and m_total_b > 0.0:
+                k0 = int(math.floor(min_b / m_total_b))
+                k1 = int(math.floor((total_b - 1e-6) / m_total_b))
+                for k_tile in range(k0, min(k0 + 64, k1 + 1)):
+                    off_b = k_tile * m_total_b
+                    for sp_m in m_spans:
+                        sb_m = max(min_b, off_b + float(sp_m["start_beat"]))
+                        eb_m = min(total_b, off_b + float(sp_m["end_beat"]))
+                        if eb_m <= sb_m + 1e-4:
+                            continue
+                        x0_m, _ = self._gd_bp_to_screen(sb_m, self._gd_pitch_hi)
+                        x1_m, _ = self._gd_bp_to_screen(eb_m, self._gd_pitch_hi)
+                        x0_m = max(gx + 1.0, min(gx + gw - 1.0, x0_m))
+                        x1_m = max(x0_m + 1.0, min(gx + gw - 1.0, x1_m))
+                        chord_pcs = set(int(pc) % 12 for pc in sp_m["pcs"])
+                        color_pcs: set[int] = set()
+                        if is_loose_m and key_pcs_tuple:
+                            for pc in key_pcs_tuple:
+                                if pc not in chord_pcs and ((pc - 1) % 12) not in chord_pcs:
+                                    color_pcs.add(pc)
+                        for midi_p in range(lo_i, hi_i + 1):
+                            pc_m = midi_p % 12
+                            if pc_m in chord_pcs or pc_m in color_pcs:
+                                _, cy_m = self._gd_bp_to_screen(min_b, float(midi_p))
+                                ry = max(gy + 1.0, cy_m - st_h * 0.44)
+                                rh = min(gy + gh - ry - 1.0, max(1.5, st_h * 0.88))
+                                if rh > 0.5:
+                                    fill_m = C(16, 185, 129, 32) if pc_m in chord_pcs else C(245, 158, 11, 20)
+                                    sc.rect(x0_m, ry, max(1.0, x1_m - x0_m - 1.0), rh, fill=fill_m)
+            mode_tag = "Mask+ (Chords + Color)" if is_loose_m else "Mask (Strict Chords)"
+            sc.text(
+                gx + 8.0, gy + 6.0,
+                self._trunc(f"{mode_tag}: {_display_name(active_mask_pr)}", gw - 16.0, 9.2, mono=True, bold=True),
+                font_size=9.2, mono=True, bold=True, color=C.from_hex(0x34D399 if not is_loose_m else 0xFBBF24),
+            )
+        elif self._gd_snap in ("key", "mask", "mask_loose"):
+            pcs = set(key_pcs_tuple)
             for midi_p in range(lo_i, hi_i + 1):
                 if (midi_p % 12) in pcs:
                     _, cy_m = self._gd_bp_to_screen(min_b, float(midi_p))
@@ -377,6 +434,12 @@ class GessoGestureDrawMixin:
                     rh = min(gy + gh - ry - 1.0, max(1.5, st_h * 0.90))
                     if rh > 0.5:
                         sc.rect(gx + 1.0, ry, gw - 2.0, rh, fill=C(56, 189, 248, 12))
+            if self._gd_snap in ("mask", "mask_loose"):
+                sc.text(
+                    gx + 8.0, gy + 6.0,
+                    "Mask: None selected (using Key — pick a Mask in the header above)",
+                    font_size=9.0, mono=True, color=C.from_hex(0xFBBF24),
+                )
 
         # Subtle horizontal octave guides (C2..C6)
         for oct_midi in (36, 48, 60, 72, 84, 96):

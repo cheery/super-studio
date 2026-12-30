@@ -14,10 +14,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 import math
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
+
+from core.arrange import compute_phrase_mask_spans
 
 VALID_GESTURE_BRUSHES: tuple[str, ...] = ("arc", "cloud", "ribbon", "wave", "erase")
-VALID_SNAP_MODES: tuple[str, ...] = ("free", "key", "mask")
+VALID_SNAP_MODES: tuple[str, ...] = ("free", "key", "mask", "mask_loose")
 VALID_RIBBON_HARMONIES: tuple[str, ...] = ("unison", "fifth", "triad", "cluster")
 
 _HARMONY_OFFSETS: dict[str, tuple[int, ...]] = {
@@ -156,24 +158,139 @@ def _sample_polyline_by_beat(points: Sequence[StrokePoint], step_beat: float) ->
     return samples
 
 
+def mask_pcs_at_beat(
+    beat: float,
+    mask_payload: Mapping[str, Any] | None,
+    *,
+    fallback_pcs: Sequence[int] | None = None,
+    loose: bool = False,
+) -> tuple[int, ...] | None:
+    """Return sorted sounding pitch classes (`0..11`) of `mask_payload` at `beat` (modulo tiled, `BUG-129`).
+
+    - `loose=False` (**Strict Mask**): exact sounding chord/mask pitch classes at `beat`.
+    - `loose=True` (**Loose Color Mask**): exact chord tones PLUS tasteful in-key color tones
+      (9th, 11th, 13th, modal colors) while filtering out minor-9th/semitone avoid-notes above chord tones.
+    """
+    fb = tuple(sorted({int(pc) % 12 for pc in fallback_pcs})) if fallback_pcs else None
+    if not mask_payload:
+        return fb
+    spans, total_b = compute_phrase_mask_spans(mask_payload)
+    if not spans or total_b <= 0.0:
+        return fb
+    b_mod = float(beat) % float(total_b)
+    if b_mod < 0.0:
+        b_mod += float(total_b)
+    chord_pcs: tuple[int, ...] | None = None
+    for sp in spans:
+        if float(sp["start_beat"]) - 1e-4 <= b_mod < float(sp["end_beat"]) + 1e-4:
+            pcs = tuple(sorted(int(pc) % 12 for pc in sp["pcs"]))
+            if pcs:
+                chord_pcs = pcs
+                break
+    if chord_pcs is None:
+        # In a brief rest gap between mask chords, hold the most recently started mask chord
+        prev_sp = None
+        for sp in spans:
+            if float(sp["start_beat"]) <= b_mod + 1e-4:
+                prev_sp = sp
+        if prev_sp is None:
+            prev_sp = spans[-1]
+        pcs_prev = tuple(sorted(int(pc) % 12 for pc in prev_sp["pcs"]))
+        chord_pcs = pcs_prev or fb
+    if not chord_pcs:
+        return fb
+    if not loose:
+        return chord_pcs
+    # Loose Color Mask: keep all chord tones + in-key color extensions avoiding b9/semitone clash above chord tones
+    c_set = set(chord_pcs)
+    if fb:
+        color_set = set(c_set)
+        for pc in fb:
+            if pc in c_set:
+                continue
+            # Avoid harsh semitone clash directly above a sounding chord tone (e.g. F over C-E-G)
+            if ((pc - 1) % 12) not in c_set:
+                color_set.add(pc)
+        return tuple(sorted(color_set))
+    # Fallback when no key provided: add major 2nd (+2) color extensions above chord tones
+    color_set = set(c_set)
+    for pc in c_set:
+        cand = (pc + 2) % 12
+        if ((cand - 1) % 12) not in c_set:
+            color_set.add(cand)
+    return tuple(sorted(color_set))
+
+
+def _sample_polyline_2d(
+    points: Sequence[StrokePoint],
+    *,
+    step_beat: float,
+    step_st: float,
+) -> list[tuple[float, float, float, float]]:
+    """Sample stroke chronologically along 2D `(beat, pitch)` arc-length (`BUG-130`).
+
+    Returns `(beat, pitch_f, t_sec, slope_st_per_beat)` samples so vertical bottom-to-top
+    sweeps, steep diagonals, and right-to-left strokes never collapse or leave dead gaps.
+    """
+    if not points:
+        return []
+    if len(points) == 1:
+        p0 = points[0]
+        return [(p0.beat, p0.pitch_f, p0.t_sec, 0.0)]
+
+    sb = max(0.04, float(step_beat))
+    ss = max(0.6, float(step_st))
+    samples: list[tuple[float, float, float, float]] = [
+        (points[0].beat, points[0].pitch_f, points[0].t_sec, 0.0)
+    ]
+    for i in range(len(points) - 1):
+        p0 = points[i]
+        p1 = points[i + 1]
+        db = p1.beat - p0.beat
+        dp = p1.pitch_f - p0.pitch_f
+        dt = p1.t_sec - p0.t_sec
+        dist = math.hypot(db / sb, dp / ss)
+        if dist < 1e-5:
+            continue
+        n_sub = max(1, int(math.ceil(dist)))
+        slope = abs(dp) / max(0.05, abs(db))
+        for k in range(1, n_sub + 1):
+            t = k / float(n_sub)
+            samples.append((
+                p0.beat + db * t,
+                p0.pitch_f + dp * t,
+                p0.t_sec + dt * t,
+                slope,
+            ))
+    return samples
+
+
 def synthesize_arc_stroke(
     points: Sequence[StrokePoint],
     *,
     snap_pcs: Sequence[int] | None = None,
+    snap_pcs_fn: Callable[[float], Sequence[int] | None] | None = None,
     vel_base: int = 84,
     density: float = 0.5,
     min_beat: float = 0.0,
     max_beat: float = 16.0,
 ) -> list[dict[str, Any]]:
-    """Convert a freehand stroke into an unquantized singing legato melody with velocity breathing."""
+    """Convert a freehand stroke into an unquantized singing legato melody or vertical sweep (`BUG-129`/`BUG-130`)."""
     pts = _clamp_stroke(points, min_beat, max_beat)
     if not pts:
         return []
     dens = max(0.05, min(1.0, float(density)))
     vb = max(12, min(120, int(vel_base)))
 
-    if len(pts) == 1 or abs(max(p.beat for p in pts) - min(p.beat for p in pts)) < 0.06:
-        p = snap_pitch(pts[0].pitch_f, snap_pcs)
+    def _pcs_at(b: float) -> Sequence[int] | None:
+        return snap_pcs_fn(b) if snap_pcs_fn is not None else snap_pcs
+
+    b_span = abs(max(p.beat for p in pts) - min(p.beat for p in pts))
+    p_span_raw = abs(max(p.pitch_f for p in pts) - min(p.pitch_f for p in pts))
+
+    # Single tap dot (neither horizontal nor vertical motion)
+    if len(pts) == 1 or (b_span < 0.06 and p_span_raw < 1.2):
+        p = snap_pitch(pts[0].pitch_f, _pcs_at(pts[0].beat))
         dur = min(max_beat - pts[0].beat, max(0.15, 0.75 - 0.35 * dens))
         return [{
             "start_beat": Decimal(_fmt_dec(pts[0].beat)),
@@ -182,50 +299,70 @@ def synthesize_arc_stroke(
             "velocity": vb,
         }]
 
-    # Step size shrinks with density; notes merge whenever consecutive samples snap to the same pitch!
-    # This naturally turns slow flat sections into long singing held notes & steep sweeps into fluid runs.
+    # 2D arc-length sampling handles horizontal lines, steep diagonals, AND vertical bottom-to-top sweeps!
     step_b = 0.34 - 0.24 * dens  # 0.33b (sparse) .. 0.10b (dense)
-    samples = _sample_polyline_by_beat(pts, step_b)
+    step_st = 3.2 - 1.9 * dens   # 2.7st (sparse) .. 1.3st (dense)
+    samples = _sample_polyline_2d(pts, step_beat=step_b, step_st=step_st)
     pitches_f = [s[1] for s in samples]
     p_lo, p_hi = min(pitches_f), max(pitches_f)
     p_span = max(1.0, p_hi - p_lo)
 
+    # Detect vertical / steep sweep (or reverse-drawn sweep) so consecutive pitch steps fan into a crisp glissando
+    is_steep_or_reverse = (b_span < max(0.25, p_span_raw * 0.045)) or any(
+        samples[i + 1][0] < samples[i][0] - 0.08 for i in range(len(samples) - 1)
+    )
+
     raw_notes: list[dict[str, Any]] = []
     cur_p: int | None = None
     cur_sb = samples[0][0]
+    cur_t0 = samples[0][2]
     cur_slope_sum = 0.0
     cur_count = 0
     cur_pf_sum = 0.0
+    last_emitted_sb: float | None = None
 
-    def _flush(end_b: float) -> None:
+    def _flush(end_b: float, end_t: float) -> None:
+        nonlocal last_emitted_sb
         if cur_p is None:
             return
-        dur = max(0.07, min(max_beat - cur_sb, end_b - cur_sb))
+        sb_eff = cur_sb
+        if last_emitted_sb is not None and abs(sb_eff - last_emitted_sb) < 0.035:
+            # Steep/vertical sweep: fan out gently like a harp/xylophone strum so every pitch rings cleanly!
+            strum_step = max(0.045, min(0.11, (0.095 - 0.045 * dens)))
+            sb_eff = min(max_beat - 0.07, last_emitted_sb + strum_step)
+        sb_eff = max(min_beat, min(max_beat - 0.07, sb_eff))
+        if is_steep_or_reverse or end_b <= sb_eff + 0.04:
+            dur = min(max_beat - sb_eff, max(0.12, 0.42 - 0.20 * dens))
+        else:
+            dur = max(0.07, min(max_beat - sb_eff, end_b - sb_eff))
         avg_slope = cur_slope_sum / max(1, cur_count)
         avg_pf = cur_pf_sum / max(1, cur_count)
-        height_norm = (avg_pf - p_lo) / p_span  # 0..1 contour peak swell
-        speed_boost = min(14.0, avg_slope * 2.2)
+        height_norm = (avg_pf - p_lo) / p_span
+        speed_boost = min(14.0, avg_slope * 1.4)
         vel = int(round(vb - 10.0 + 18.0 * height_norm + speed_boost))
         vel = max(18, min(124, vel))
         raw_notes.append({
-            "start_beat": Decimal(_fmt_dec(cur_sb)),
-            "dur_beats": Decimal(_fmt_dec(dur)),
+            "start_beat": Decimal(_fmt_dec(sb_eff)),
+            "dur_beats": Decimal(_fmt_dec(max(0.07, dur))),
             "pitch": int(cur_p),
             "velocity": vel,
         })
+        last_emitted_sb = sb_eff
 
-    for idx, (b, pf, slope) in enumerate(samples):
-        sp = snap_pitch(pf, snap_pcs)
+    for b, pf, t_s, slope in samples:
+        sp = snap_pitch(pf, _pcs_at(b))
         if cur_p is None:
             cur_p = sp
             cur_sb = b
+            cur_t0 = t_s
             cur_slope_sum = slope
             cur_pf_sum = pf
             cur_count = 1
-        elif sp != cur_p and (b - cur_sb) >= max(0.06, step_b * 0.6):
-            _flush(b)
+        elif sp != cur_p and (is_steep_or_reverse or abs(b - cur_sb) >= max(0.06, step_b * 0.55)):
+            _flush(b, t_s)
             cur_p = sp
             cur_sb = b
+            cur_t0 = t_s
             cur_slope_sum = slope
             cur_pf_sum = pf
             cur_count = 1
@@ -235,9 +372,11 @@ def synthesize_arc_stroke(
             cur_count += 1
 
     end_b = samples[-1][0]
-    if end_b <= cur_sb + 0.05:
+    end_t = samples[-1][2]
+    if not is_steep_or_reverse and end_b <= cur_sb + 0.05:
         end_b = min(max_beat, cur_sb + max(0.18, step_b * 1.4))
-    _flush(end_b)
+    _flush(end_b, end_t)
+    raw_notes.sort(key=lambda n: (float(n["start_beat"]), int(n["pitch"])))
     return raw_notes
 
 
@@ -245,6 +384,7 @@ def synthesize_cloud_stroke(
     points: Sequence[StrokePoint],
     *,
     snap_pcs: Sequence[int] | None = None,
+    snap_pcs_fn: Callable[[float], Sequence[int] | None] | None = None,
     vel_base: int = 76,
     spread_st: float = 5.0,
     density: float = 0.5,
@@ -252,7 +392,7 @@ def synthesize_cloud_stroke(
     min_beat: float = 0.0,
     max_beat: float = 16.0,
 ) -> list[dict[str, Any]]:
-    """Convert a freehand stroke into a deterministic Xenakis/Eno stochastic droplet cloud."""
+    """Convert a freehand stroke into a deterministic Xenakis/Eno stochastic droplet cloud (`BUG-129`/`BUG-130`)."""
     pts = _clamp_stroke(points, min_beat, max_beat)
     if not pts:
         return []
@@ -260,17 +400,22 @@ def synthesize_cloud_stroke(
     spr = max(0.5, min(24.0, float(spread_st)))
     vb = max(16, min(120, int(vel_base)))
 
-    ordered = sorted(pts, key=lambda p: p.beat)
-    b0, b1 = ordered[0].beat, ordered[-1].beat
-    span = max(0.25, b1 - b0)
-    # Particle count scales smoothly with stroke length & density
-    target_n = max(3, min(72, int(round(span * (1.8 + 7.5 * dens)))))
+    def _pcs_at(b: float) -> Sequence[int] | None:
+        return snap_pcs_fn(b) if snap_pcs_fn is not None else snap_pcs
 
+    # Measure 2D stroke extent so vertical bottom-to-top sweeps emit a full lush vertical droplet column!
+    arc_len = 0.0
+    for i in range(len(pts) - 1):
+        arc_len += math.hypot(pts[i + 1].beat - pts[i].beat, (pts[i + 1].pitch_f - pts[i].pitch_f) / 4.5)
+    eff_span = max(0.35, arc_len)
+    target_n = max(4, min(72, int(round(eff_span * (1.8 + 7.5 * dens)))))
+
+    b0 = min(p.beat for p in pts)
     state = (int(seed) * 2654435761 + len(pts) * 97 + int(round(b0 * 100))) & 0xFFFFFFFF
-    samples = _sample_polyline_by_beat(ordered, max(0.08, span / max(2, target_n)))
+    samples = _sample_polyline_2d(pts, step_beat=max(0.08, eff_span / max(2, target_n)), step_st=1.4)
 
     notes: list[dict[str, Any]] = []
-    for i in range(target_n):
+    for _i in range(target_n):
         state, r_pos = _lcg_next(state)
         state, r_p1 = _lcg_next(state)
         state, r_p2 = _lcg_next(state)
@@ -278,15 +423,12 @@ def synthesize_cloud_stroke(
         state, r_vel = _lcg_next(state)
         state, r_jit = _lcg_next(state)
 
-        # Anchor along polyline + unquantized micro-jitter
         s_idx = min(len(samples) - 1, int(r_pos * len(samples)))
-        base_b, base_pf, _ = samples[s_idx]
-        b = max(min_beat, min(max_beat - 0.08, base_b + (r_jit - 0.5) * min(0.45, span * 0.25)))
-        # Triangular pitch distribution centered on the drawn curve
-        tri = (r_p1 + r_p2) - 1.0  # [-1, +1] peaking at 0
+        base_b, base_pf, _, _ = samples[s_idx]
+        b = max(min_beat, min(max_beat - 0.08, base_b + (r_jit - 0.5) * min(0.45, max(0.22, eff_span * 0.20))))
+        tri = (r_p1 + r_p2) - 1.0
         pf = base_pf + tri * spr
-        pitch = snap_pitch(pf, snap_pcs)
-        # Organic varied droplet durations (short sparkles + occasional floating sustain)
+        pitch = snap_pitch(pf, _pcs_at(b))
         dur_raw = 0.12 + (r_dur ** 1.6) * (1.25 - 0.55 * dens)
         dur = max(0.08, min(max_beat - b, dur_raw))
         vel = max(18, min(122, int(round(vb + (r_vel - 0.5) * 44.0))))
@@ -305,12 +447,13 @@ def synthesize_ribbon_stroke(
     points: Sequence[StrokePoint],
     *,
     snap_pcs: Sequence[int] | None = None,
+    snap_pcs_fn: Callable[[float], Sequence[int] | None] | None = None,
     vel_base: int = 72,
     harmony_mode: str = "fifth",
     min_beat: float = 0.0,
     max_beat: float = 16.0,
 ) -> list[dict[str, Any]]:
-    """Convert a freehand stroke into sustained overlapping drone / chordal strata."""
+    """Convert a freehand stroke into sustained overlapping drone / chordal strata (`BUG-129`/`BUG-130`)."""
     pts = _clamp_stroke(points, min_beat, max_beat)
     if not pts:
         return []
@@ -319,34 +462,72 @@ def synthesize_ribbon_stroke(
         hm = "fifth"
     vb = max(16, min(118, int(vel_base)))
 
+    def _pcs_at(b: float) -> Sequence[int] | None:
+        return snap_pcs_fn(b) if snap_pcs_fn is not None else snap_pcs
+
     ordered = sorted(pts, key=lambda p: p.beat)
     b0 = ordered[0].beat
     b1 = ordered[-1].beat
+    p_lo = min(p.pitch_f for p in pts)
+    p_hi = max(p.pitch_f for p in pts)
+
+    # Vertical bottom-to-top ribbon swipe: paint a sustained chord stack spanning the drawn vertical range!
+    if (b1 - b0) < 0.35 and (p_hi - p_lo) >= 3.0:
+        dur = max(0.75, min(max_beat - b0, 2.0))
+        n_stack = max(2, min(5, int(round((p_hi - p_lo) / 6.0)) + 1))
+        active_pcs = _pcs_at(b0)
+        notes: list[dict[str, Any]] = []
+        seen_p: set[int] = set()
+        for si in range(n_stack):
+            frac = si / float(max(1, n_stack - 1))
+            pf = p_lo + frac * (p_hi - p_lo)
+            p = snap_pitch(pf, active_pcs)
+            if p in seen_p:
+                continue
+            seen_p.add(p)
+            st_b = min(max_beat - 0.15, b0 + si * 0.03)
+            st_dur = max(0.25, min(max_beat - st_b, dur - si * 0.03))
+            v = max(18, min(120, vb - si * 3))
+            notes.append({
+                "start_beat": Decimal(_fmt_dec(st_b)),
+                "dur_beats": Decimal(_fmt_dec(st_dur)),
+                "pitch": int(p),
+                "velocity": v,
+            })
+        notes.sort(key=lambda n: (float(n["start_beat"]), int(n["pitch"])))
+        return notes
+
     if b1 - b0 < 0.25:
         b1 = min(max_beat, b0 + 2.0)
 
-    # Split into 1..4 long overlapping strata only when the drawn pitch drifts significantly (>= 3.5 st)
-    # and enough tail remains so we never emit a tiny stub at the end of a drone!
+    # Split into sustained overlapping strata when pitch drifts (>= 3.5 st) OR when time-varying Mask chord changes!
+    samples_r = _sample_polyline_by_beat(ordered, 0.25)
     segments: list[tuple[float, float, float]] = []
-    seg_b0 = ordered[0].beat
-    seg_pf0 = ordered[0].pitch_f
-    for pt in ordered[1:]:
-        if abs(pt.pitch_f - seg_pf0) >= 3.5 and (pt.beat - seg_b0) >= 0.65 and (b1 - pt.beat) >= 0.75:
-            segments.append((seg_b0, min(max_beat, pt.beat + 0.35), seg_pf0))
-            seg_b0 = pt.beat
-            seg_pf0 = pt.pitch_f
+    seg_b0 = samples_r[0][0]
+    seg_pf0 = samples_r[0][1]
+    seg_pcs0 = tuple(sorted(_pcs_at(seg_b0) or ())) if snap_pcs_fn is not None else None
+    for b_s, pf_s, _ in samples_r[1:]:
+        cur_pcs = tuple(sorted(_pcs_at(b_s) or ())) if snap_pcs_fn is not None else None
+        chord_changed = (snap_pcs_fn is not None and cur_pcs != seg_pcs0 and (b_s - seg_b0) >= 0.45)
+        pitch_drifted = (abs(pf_s - seg_pf0) >= 3.5 and (b_s - seg_b0) >= 0.65 and (b1 - b_s) >= 0.75)
+        if chord_changed or pitch_drifted:
+            seg_end = min(max_beat, b_s + (0.0 if chord_changed else 0.35))
+            segments.append((seg_b0, max(seg_b0 + 0.25, seg_end), seg_pf0))
+            seg_b0 = b_s
+            seg_pf0 = pf_s
+            seg_pcs0 = cur_pcs
     segments.append((seg_b0, max(seg_b0 + 0.75, min(max_beat, b1)), seg_pf0))
 
     offsets = _HARMONY_OFFSETS[hm]
-    notes: list[dict[str, Any]] = []
+    notes = []
     for sb, eb, pf in segments:
         dur = max(0.25, min(max_beat - sb, eb - sb))
-        root_p = snap_pitch(pf, snap_pcs)
+        active_pcs = _pcs_at(sb)
+        root_p = snap_pitch(pf, active_pcs)
         for oi, off in enumerate(offsets):
-            p = snap_pitch(float(root_p + off), snap_pcs if off != 0 else None)
+            p = snap_pitch(float(root_p + off), active_pcs if (off != 0 or active_pcs is not None) else None)
             if oi > 0 and p == root_p:
-                p = snap_pitch(float(root_p + off + 1), snap_pcs)
-            # Subtle micro-roll staggered onset (0, 0.03, 0.06b) for warm organic swell!
+                p = snap_pitch(float(root_p + off + 1), active_pcs)
             st_b = min(max_beat - 0.15, sb + oi * 0.03)
             st_dur = max(0.15, min(max_beat - st_b, dur - oi * 0.03))
             v = max(18, min(120, vb - oi * 5))

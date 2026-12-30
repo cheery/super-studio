@@ -2,7 +2,7 @@
 
 > Rolling newest-first handoff log (`<= 10` entries, `< 40 KB`, enforced/monitored by `tools/gate.py`). Settled decisions (`DEC-NNN`) live in [DECISIONS.md](DECISIONS.md). Never duplicate `git log`.
 
-## 2026-12-30 — Session 058: Ship `WRK-117` (`∿ Draw` UPIC Canvas) & `WRK-118` (Dynamic WASM Polyphony Pooling), Fix `BUG-128` Inter-Block Automation Hold, Guide 19, `#project.notes`, Sketch Albums 1 & 2, & *Happosamba* / *Lasernokturno* / *Pikseli ja tuuba*
+## 2026-12-30 — Session 058: Ship `WRK-117` (`∿ Draw` UPIC Canvas) & `WRK-118` (Dynamic WASM Polyphony Pooling), Fix `BUG-128`–`BUG-130`, Guide 19, `#project.notes`, Sketch Albums 1 & 2, & *Happosamba* / *Lasernokturno* / *Pikseli ja tuuba*
 
 - **Decisions:** None new (reused canonical `phrase` schema with default `"piano"` `view_mode` omitted and `voice.default_params["polyphony"]` omitted when `"native"` for zero `v1` hash drift, `core/gesture_canvas.py` pure-stdlib `G06` boundary, 1-step-Undo fail-closed `phrase.gesture_draw` & `voice.update polyphony=...`, 2-pass inter-block terminal-value hold in `engine/mixer_dsp.py::evaluate_automation_samples()`, and parallel multi-instance WASM pooling via `_WasmSynthWorkerPool` + `C¹` soft ceiling in `engine/wasm_synth_engine.py`).
 
