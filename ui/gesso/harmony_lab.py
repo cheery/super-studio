@@ -120,6 +120,84 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             return f"{self._lab_chd_local_root} {self._lab_chd_local_mode}"
         return self._get_key()
 
+    def _harmony_direct_node(self) -> Node | None:
+        """Return the bound `phrase.chords` node when in Direct DAG Chord Editor mode (`WRK-112`), else `None`."""
+        if self.view_mode != "editor" or getattr(self, "phrase_view_mode", "piano") != "chords":
+            return None
+        phr = self._active_phrase()
+        if phr is not None and phr.is_derived and getattr(phr.origin, "command", "") == "phrase.chords":
+            return phr
+        return None
+
+    def _sync_harmony_state_from_node(self, src: Node) -> None:
+        """Populate `_lab_chd_*` editor state from any live `phrase.chords` node (shared by `ƒ Lab` & Direct Editor)."""
+        if not (src.is_derived and src.origin is not None and getattr(src.origin, "command", "") == "phrase.chords"):
+            return
+        self._ensure_harmony_ui_state()
+        g = self.controller.graph
+        pid_txt = src.origin.inputs.get("progression", ("",))[0]
+        if pid_txt and pid_txt in g:
+            self._lab_chd_prog = g.get(pid_txt).as_text()
+        raw_b_p = src.origin.params.get("bars", "auto")
+        if raw_b_p is None or (isinstance(raw_b_p, str) and raw_b_p.strip().lower() in ("", "auto", "none")):
+            self._lab_chd_bars = "auto"
+        else:
+            self._lab_chd_bars = f"{float(raw_b_p):g}"
+        self._lab_chd_oct = str(int(src.origin.params.get("octave", 3)))
+        self._lab_chd_voicing = str(src.origin.params.get("voicing", "close"))
+        self._lab_chd_gate = f"{float(src.origin.params.get('gate', 0.95)):g}"
+        src_ts = str(src.origin.params.get("time_sig") or src.payload.get("time_sig") or "").strip()
+        self._lab_chd_meter = src_ts if src_ts else "auto"
+        ko_str = str(src.origin.params.get("key_override") or "").strip()
+        if ko_str:
+            self._lab_chd_use_local_key = True
+            r_l, m_l = self._split_key_root_mode(ko_str)
+            self._lab_chd_local_root = r_l
+            self._lab_chd_local_mode = m_l
+        else:
+            self._lab_chd_use_local_key = False
+        self._lab_chd_pins.clear()
+        self._lab_chd_last_fit = None
+        self._lab_chd_mod_note = ""
+
+    def _commit_harmony_to_node(self, ctx: Any, target: Node | None = None, *, toast: bool = False) -> bool:
+        """Apply current `_lab_chd_*` state live in-place to `target` via `phrase.edit_derivation` (1-step Undo)."""
+        self._ensure_harmony_ui_state()
+        node = target or self._harmony_direct_node()
+        if node is None or not (node.is_derived and getattr(node.origin, "command", "") == "phrase.chords"):
+            return False
+        eff_key = self._harmony_effective_key()
+        prog = self._lab_chd_prog.strip() or chord_presets_for_key(eff_key)[0][1]
+        raw_b = (self._lab_chd_bars or "auto").strip().lower()
+        bars_v: float | str = "auto" if raw_b in ("", "auto", "none") else float(raw_b)
+        ts_v = self._harmony_active_time_sig()
+        ko_arg = eff_key if self._lab_chd_use_local_key else "none"
+        res = self.run_command(
+            format_command(
+                "phrase.edit_derivation",
+                node.id,
+                progression=prog,
+                bars=bars_v,
+                octave=int(self._lab_chd_oct or "3"),
+                voicing=self._lab_chd_voicing,
+                gate=float(self._lab_chd_gate or "0.95"),
+                time_sig=ts_v,
+                key_override=ko_arg,
+            ),
+            ctx=ctx,
+            toast=toast,
+        )
+        if res.ok and node.id in self.controller.graph:
+            updated = self.controller.graph.get(node.id)
+            self._direct_proc_synced_sig = (updated.id, updated.content_hash)
+            return True
+        return False
+
+    def _auto_commit_direct_chord(self, ctx: Any) -> None:
+        tgt = self._harmony_direct_node()
+        if tgt is not None:
+            self._commit_harmony_to_node(ctx, tgt, toast=False)
+
     def _harmony_melody_candidates(self) -> list[Node]:
         cands = [p for p in self._phrases() if bool(p.payload.get("notes"))]
         cands.sort(key=lambda p: (0 if p.id == self.selected_phrase_id else 1, _display_name(p).lower(), p.id))
@@ -307,11 +385,14 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
         def _on_lab_chd_prog(ctx: Any, ev: dict[str, Any]) -> None:
             self._lab_chd_prog = str(ev.get("value", ""))
             self._lab_chd_last_fit = None
+            if ev.get("submitted"):
+                self._auto_commit_direct_chord(ctx)
             self._render_studio(ctx)
 
         @nb.on_change("lab_chd_bars")
         def _on_lab_chd_bars(ctx: Any) -> None:
             self._lab_chd_bars = str(ctx.value("lab_chd_bars"))
+            self._auto_commit_direct_chord(ctx)
             self._render_studio(ctx)
 
         @nb.on_change("lab_chd_meter")
@@ -319,21 +400,25 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             self._ensure_harmony_ui_state()
             self._lab_chd_meter = str(ctx.value("lab_chd_meter") or "auto").strip() or "auto"
             self._lab_chd_bars = "auto"
+            self._auto_commit_direct_chord(ctx)
             self._render_studio(ctx)
 
         @nb.on_change("lab_chd_oct")
         def _on_lab_chd_oct(ctx: Any) -> None:
             self._lab_chd_oct = str(ctx.value("lab_chd_oct"))
             self._audition_harmony_slot(int(getattr(self, "_lab_chd_sel_slot", 0)))
+            self._auto_commit_direct_chord(ctx)
 
         @nb.on_change("lab_chd_voicing")
         def _on_lab_chd_voicing(ctx: Any) -> None:
             self._lab_chd_voicing = str(ctx.value("lab_chd_voicing"))
             self._audition_harmony_slot(int(getattr(self, "_lab_chd_sel_slot", 0)))
+            self._auto_commit_direct_chord(ctx)
 
         @nb.on_change("lab_chd_gate")
         def _on_lab_chd_gate(ctx: Any) -> None:
             self._lab_chd_gate = str(ctx.value("lab_chd_gate"))
+            self._auto_commit_direct_chord(ctx)
 
         @nb.on_change("lab_chd_section")
         def _on_lab_chd_section(ctx: Any) -> None:
@@ -378,6 +463,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 format_command(
                     "harmony.inpaint",
                     raw_new,
+                    key=self._harmony_effective_key() if self._lab_chd_use_local_key else None,
                     pins=pins_s,
                     section=self._lab_chd_section,
                     spice=float(self._lab_chd_spice or "0.40"),
@@ -387,10 +473,11 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 toast=False,
             )
             self._lab_chd_prog = str(res.data["progression"]) if (res.ok and res.data.get("progression")) else raw_new
-            new_slots = self._harmony_safe_analyze(self._lab_chd_prog, self._get_key())
+            new_slots = self._harmony_safe_analyze(self._lab_chd_prog, self._harmony_effective_key())
             self._lab_chd_sel_slot = max(0, len(new_slots) - 1)
             self._lab_chd_bars = "auto"
             self._audition_harmony_slot(self._lab_chd_sel_slot)
+            self._auto_commit_direct_chord(ctx)
             self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_del_bar")
@@ -401,10 +488,11 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 return
             bars.pop()
             self._lab_chd_prog = join_progression_bars(bars)
-            new_slots = self._harmony_safe_analyze(self._lab_chd_prog, self._get_key())
+            new_slots = self._harmony_safe_analyze(self._lab_chd_prog, self._harmony_effective_key())
             self._lab_chd_sel_slot = max(0, min(self._lab_chd_sel_slot, len(new_slots) - 1))
             self._lab_chd_pins = {i for i in self._lab_chd_pins if 0 <= i < len(new_slots)}
             self._lab_chd_bars = "auto"
+            self._auto_commit_direct_chord(ctx)
             self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_hear")
@@ -436,18 +524,20 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 self._lab_chd_sel_slot = 0
                 self._lab_chd_last_fit = None
                 self._audition_harmony_slot(0)
+                self._auto_commit_direct_chord(ctx)
                 self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_fill")
         def _on_lab_chd_fill(ctx: Any) -> None:
             self._ensure_harmony_ui_state()
             self._lab_chd_seed = (int(self._lab_chd_seed) + 23) % 997 + 1
-            prog = self._lab_chd_prog.strip() or chord_presets_for_key(self._get_key())[0][1]
+            prog = self._lab_chd_prog.strip() or chord_presets_for_key(self._harmony_effective_key())[0][1]
             pins_s = ",".join(str(i) for i in sorted(self._lab_chd_pins)) if self._lab_chd_pins else None
             res = self.run_command(
                 format_command(
                     "harmony.inpaint",
                     prog,
+                    key=self._harmony_effective_key() if self._lab_chd_use_local_key else None,
                     pins=pins_s,
                     section=self._lab_chd_section,
                     spice=float(self._lab_chd_spice or "0.40"),
@@ -460,6 +550,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 self._lab_chd_prog = str(res.data["progression"])
                 self._lab_chd_last_fit = None
                 self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+                self._auto_commit_direct_chord(ctx)
                 self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_from_mel")
@@ -481,6 +572,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 format_command(
                     "harmony.from_melody",
                     mel_id,
+                    key=self._harmony_effective_key() if self._lab_chd_use_local_key else None,
                     section=self._lab_chd_section,
                     spice=float(self._lab_chd_spice or "0.40"),
                     seed=self._lab_chd_seed,
@@ -495,6 +587,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 self._lab_chd_sel_slot = 0
                 self._lab_chd_last_fit = res.data.get("melody_fit")
                 self._audition_harmony_slot(0)
+                self._auto_commit_direct_chord(ctx)
                 self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_read")
@@ -516,6 +609,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 self._lab_chd_sel_slot = 0
                 self._lab_chd_last_fit = None
                 self._audition_harmony_slot(0)
+                self._auto_commit_direct_chord(ctx)
                 self._render_studio(ctx)
 
         def _move_sel_slot(ctx: Any, delta: int) -> None:
@@ -545,6 +639,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             self._lab_chd_prog = new_prog
             self._lab_chd_sel_slot = new_i
             self._audition_harmony_slot(new_i)
+            self._auto_commit_direct_chord(ctx)
             self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_move_left")
@@ -558,7 +653,9 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
         @nb.on_click("btn_lab_chd_mod_open")
         def _on_lab_chd_mod_open(ctx: Any) -> None:
             self._ensure_harmony_ui_state()
-            if not self._lab_chd_wide:
+            if self._harmony_direct_node() is not None:
+                self._lab_chd_mod_open = not bool(self._lab_chd_mod_open)
+            elif not self._lab_chd_wide:
                 self._lab_chd_wide = True
                 self._lab_chd_mod_open = True
             else:
@@ -574,6 +671,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 self._lab_chd_local_root = r0
                 self._lab_chd_local_mode = m0
             self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+            self._auto_commit_direct_chord(ctx)
             self._render_studio(ctx)
 
         @nb.on_change("lab_chd_lkey_root")
@@ -582,6 +680,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             self._lab_chd_local_root = str(ctx.value("lab_chd_lkey_root") or "C")
             self._lab_chd_mod_note = ""
             self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+            self._auto_commit_direct_chord(ctx)
             self._render_studio(ctx)
 
         @nb.on_change("lab_chd_lkey_mode")
@@ -590,6 +689,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             self._lab_chd_local_mode = str(ctx.value("lab_chd_lkey_mode") or "major")
             self._lab_chd_mod_note = ""
             self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+            self._auto_commit_direct_chord(ctx)
             self._render_studio(ctx)
 
         @nb.on_change("lab_chd_mod_root")
@@ -641,6 +741,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 self._lab_chd_last_fit = None
                 self._lab_chd_mod_note = str(res.data.get("bridge_explanation") or "")
                 self._audition_harmony_slot(self._lab_chd_sel_slot)
+                self._auto_commit_direct_chord(ctx)
                 self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_mod_set")
@@ -657,6 +758,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 return
             self._lab_chd_mod_note = f"Modulation set at Chord #{int(self._lab_chd_sel_slot) + 1} → {to_k}"
             self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+            self._auto_commit_direct_chord(ctx)
             ctx.toast(self._lab_chd_mod_note)
             self._render_studio(ctx)
 
@@ -672,12 +774,15 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                 return
             self._lab_chd_mod_note = ""
             self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+            self._auto_commit_direct_chord(ctx)
             self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_keys")
         def _on_lab_chd_keys(ctx: Any) -> None:
             self._ensure_harmony_ui_state()
-            if not self._lab_chd_wide:
+            if self._harmony_direct_node() is not None:
+                self._lab_chd_keys_open = not bool(self._lab_chd_keys_open)
+            elif not self._lab_chd_wide:
                 self._lab_chd_wide = True
                 self._lab_chd_keys_open = True
             else:
@@ -705,7 +810,8 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
         @nb.on_click("btn_lab_chd_keys_add")
         def _on_lab_chd_keys_add(ctx: Any) -> None:
             self._ensure_harmony_ui_state()
-            ident = identify_chord_pitches(sorted(self._lab_chd_keys_pitches), key=self._get_key())
+            eff_key = self._harmony_effective_key()
+            ident = identify_chord_pitches(sorted(self._lab_chd_keys_pitches), key=eff_key)
             if ident is None:
                 ctx.toast("Click 2+ keys on the keyboard to form a chord first")
                 return
@@ -719,17 +825,19 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             except Exception as exc:
                 ctx.toast(str(exc))
                 return
-            new_slots = self._harmony_safe_analyze(self._lab_chd_prog, self._get_key())
+            new_slots = self._harmony_safe_analyze(self._lab_chd_prog, eff_key)
             self._lab_chd_sel_slot = max(0, len(new_slots) - 1)
             self._lab_chd_bars = "auto"
             self._audition_harmony_slot(self._lab_chd_sel_slot, sync_keys=False)
+            self._auto_commit_direct_chord(ctx)
             ctx.toast(f"Added {ident.roman} ({ident.symbol}) to progression")
             self._render_studio(ctx)
 
         @nb.on_click("btn_lab_chd_keys_rep")
         def _on_lab_chd_keys_rep(ctx: Any) -> None:
             self._ensure_harmony_ui_state()
-            ident = identify_chord_pitches(sorted(self._lab_chd_keys_pitches), key=self._get_key())
+            eff_key = self._harmony_effective_key()
+            ident = identify_chord_pitches(sorted(self._lab_chd_keys_pitches), key=eff_key)
             if ident is None:
                 ctx.toast("Click 2+ keys on the keyboard to form a chord first")
                 return
@@ -744,6 +852,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                     ctx.toast(str(exc))
                     return
             self._audition_harmony_slot(int(self._lab_chd_sel_slot), sync_keys=False)
+            self._auto_commit_direct_chord(ctx)
             ctx.toast(f"Slot #{int(self._lab_chd_sel_slot) + 1} → {ident.roman} ({ident.symbol})")
             self._render_studio(ctx)
 
@@ -847,6 +956,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                         return
                     self._lab_chd_bars = "auto"
                     self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+                    self._auto_commit_direct_chord(ctx)
                     ctx.toast(f"Chord #{int(self._lab_chd_sel_slot) + 1} length → {lbl}")
                     self._render_studio(ctx)
                 return _h
@@ -876,6 +986,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
                     except Exception:
                         return
                     self._audition_harmony_slot(int(self._lab_chd_sel_slot))
+                    self._auto_commit_direct_chord(ctx)
                     ctx.toast(f"Slot {self._lab_chd_sel_slot + 1} → {chosen.token} ({chosen.sounding_name})")
                     self._render_studio(ctx)
                 return _h
@@ -885,12 +996,13 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             def _make_chd_preset(idx: int) -> Any:
                 def _h(ctx: Any) -> None:
                     self._ensure_harmony_ui_state()
-                    presets = chord_presets_for_key(self._get_key())
+                    presets = chord_presets_for_key(self._harmony_effective_key())
                     self._lab_chd_prog = presets[idx][1]
                     self._lab_chd_pins.clear()
                     self._lab_chd_sel_slot = 0
                     self._lab_chd_last_fit = None
                     self._audition_harmony_slot(0)
+                    self._auto_commit_direct_chord(ctx)
                     self._render_studio(ctx)
                 return _h
             nb.on_click(_pid_btn)(_make_chd_preset(_p_idx))
@@ -932,6 +1044,10 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
 
         @nb.on_click("btn_lab_chd_update")
         def _on_lab_chd_update(ctx: Any) -> None:
+            direct_node = self._harmony_direct_node()
+            if direct_node is not None:
+                self._commit_harmony_to_node(ctx, direct_node, toast=True)
+                return
             bd = self._active_lab_board()
             blk = self._lab_selected_block(bd)
             if blk is None:
@@ -943,23 +1059,7 @@ class GessoHarmonyLabMixin(GessoHarmonyLabDrawMixin):
             if not (src.is_derived and getattr(src.origin, "command", "") == "phrase.chords"):
                 ctx.toast("Selected block source is not a Chord phrase")
                 return
-            prog = self._lab_chd_prog.strip() or chord_presets_for_key(self._get_key())[0][1]
-            raw_b = (self._lab_chd_bars or "auto").strip().lower()
-            bars_v: float | str = "auto" if raw_b in ("", "auto", "none") else float(raw_b)
-            ts_v = self._harmony_active_time_sig()
-            self.run_command(
-                format_command(
-                    "phrase.edit_derivation",
-                    spid,
-                    progression=prog,
-                    bars=bars_v,
-                    octave=int(self._lab_chd_oct or "3"),
-                    voicing=self._lab_chd_voicing,
-                    gate=float(self._lab_chd_gate or "0.95"),
-                    time_sig=ts_v,
-                ),
-                ctx=ctx,
-            )
+            self._commit_harmony_to_node(ctx, src, toast=True)
 
     def _harmony_meter_options(self) -> list[tuple[str, str]]:
         inh = self._harmony_inherited_time_sig()

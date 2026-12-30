@@ -1348,70 +1348,123 @@ class RunnerProceduralMixin:
                         eff_inputs[k] = seq
                     else:
                         eff_inputs.pop(k, None)
-        if orig.command == "phrase.chords" and "progression" in eff_params:
-            prog_txt = str(eff_params.pop("progression") or "").strip()
-            if prog_txt:
-                cur_prog_id = eff_inputs.get("progression", ("",))[0]
-                if cur_prog_id and cur_prog_id in graph and graph.get(cur_prog_id).is_editable:
-                    ds_prog = graph.downstream(cur_prog_id, recursive=False)
-                    if set(ds_prog) <= {node_id}:
-                        graph.update_node(
-                            cur_prog_id,
-                            {"value": prog_txt, "language": "", "role": "chords"},
-                            name=f"Chords: {prog_txt[:20]}",
-                            label=f"Chords ({prog_txt[:28]})",
-                        )
+
+        pre_snap = (dict(graph._nodes), dict(graph._tags), graph._counter)
+        undo_before = len(graph._undo_stack)
+        redo_before = list(graph._redo_stack)
+        try:
+            if orig.command == "phrase.chords":
+                if params and "key_override" in params:
+                    ko_val = str(eff_params.get("key_override") or "").strip()
+                    if ko_val:
+                        eff_params["key_override"] = ko_val
+                        if "key" in eff_inputs:
+                            eff_inputs.pop("key", None)
+                            inputs_changed = True
                     else:
-                        new_p = graph.create_node("text", {"value": prog_txt, "language": "", "role": "chords"}, name=f"Chords: {prog_txt[:20]}", label=f"Chords ({prog_txt[:28]})")
-                        eff_inputs["progression"] = (new_p.id,)
-                        inputs_changed = True
+                        eff_params.pop("key_override", None)
+                        if "key" not in eff_inputs:
+                            _, rk_id = self._resolve_key_only(graph)
+                            if rk_id is not None:
+                                eff_inputs["key"] = (rk_id,)
+                                inputs_changed = True
+                if "progression" in eff_params:
+                    prog_txt = str(eff_params.pop("progression") or "").strip()
+                    if prog_txt:
+                        cur_prog_id = eff_inputs.get("progression", ("",))[0]
+                        if cur_prog_id and cur_prog_id in graph and graph.get(cur_prog_id).is_editable:
+                            ds_prog = graph.downstream(cur_prog_id, recursive=False)
+                            if set(ds_prog) <= {node_id}:
+                                graph.update_node(
+                                    cur_prog_id,
+                                    {"value": prog_txt, "language": "", "role": "chords"},
+                                    name=f"Chords: {prog_txt[:20]}",
+                                    label=f"Chords ({prog_txt[:28]})",
+                                )
+                            else:
+                                new_p = graph.create_node(
+                                    "text",
+                                    {"value": prog_txt, "language": "", "role": "chords"},
+                                    name=f"Chords: {prog_txt[:20]}",
+                                    label=f"Chords ({prog_txt[:28]})",
+                                    _record_undo=False,
+                                )
+                                eff_inputs["progression"] = (new_p.id,)
+                                inputs_changed = True
+                        else:
+                            new_p = graph.create_node(
+                                "text",
+                                {"value": prog_txt, "language": "", "role": "chords"},
+                                name=f"Chords: {prog_txt[:20]}",
+                                label=f"Chords ({prog_txt[:28]})",
+                                _record_undo=False,
+                            )
+                            eff_inputs["progression"] = (new_p.id,)
+                            inputs_changed = True
+            if orig.command == "phrase.euclidean":
+                for ek, u_lbl in (("k", "hits"), ("n", "steps"), ("rot", "rot")):
+                    if ek in eff_params:
+                        ev = int(eff_params.pop(ek))
+                        cur_eid = eff_inputs.get(ek, ("",))[0]
+                        if cur_eid and cur_eid in graph and graph.get(cur_eid).is_editable and set(graph.downstream(cur_eid, recursive=False)) <= {node_id}:
+                            graph.update_node(
+                                cur_eid,
+                                {"value": Decimal(str(ev)), "unit": u_lbl},
+                                label=f"{ek}={ev}",
+                            )
+                        else:
+                            new_en = graph.create_node(
+                                "decimal",
+                                {"value": Decimal(str(ev)), "unit": u_lbl},
+                                name="",
+                                label=f"{ek}={ev}",
+                                _record_undo=False,
+                            )
+                            eff_inputs[ek] = (new_en.id,)
+                            inputs_changed = True
+            if orig.command == "phrase.arrange" and params and "blocks" in params:
+                # Automatically keep `inputs["phrases"]` synced to all block & rhythm-FX source phrases (enforces cycle safety!)
+                uniq_pids: list[str] = []
+                for raw_b in eff_params.get("blocks") or ():
+                    pid = str(raw_b.get("phrase_id") or "").strip()
+                    if pid and pid not in uniq_pids:
+                        uniq_pids.append(pid)
+                    for fx_m in raw_b.get("fx") or ():
+                        if isinstance(fx_m, Mapping) and fx_m.get("kind") in ("rhythm", "follow_chords", "punch"):
+                            rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
+                            if rpid and rpid not in uniq_pids:
+                                uniq_pids.append(rpid)
+                if uniq_pids:
+                    eff_inputs["phrases"] = tuple(uniq_pids)
                 else:
-                    new_p = graph.create_node("text", {"value": prog_txt, "language": "", "role": "chords"}, name=f"Chords: {prog_txt[:20]}", label=f"Chords ({prog_txt[:28]})")
-                    eff_inputs["progression"] = (new_p.id,)
-                    inputs_changed = True
-        if orig.command == "phrase.euclidean":
-            for ek, u_lbl in (("k", "hits"), ("n", "steps"), ("rot", "rot")):
-                if ek in eff_params:
-                    ev = int(eff_params.pop(ek))
-                    cur_eid = eff_inputs.get(ek, ("",))[0]
-                    if cur_eid and cur_eid in graph and graph.get(cur_eid).is_editable and set(graph.downstream(cur_eid, recursive=False)) <= {node_id}:
-                        graph.update_node(cur_eid, {"value": Decimal(str(ev)), "unit": u_lbl}, label=f"{ek}={ev}")
-                    else:
-                        new_en = graph.create_node("decimal", {"value": Decimal(str(ev)), "unit": u_lbl}, name="", label=f"{ek}={ev}")
-                        eff_inputs[ek] = (new_en.id,)
-                        inputs_changed = True
-        if orig.command == "phrase.arrange" and params and "blocks" in params:
-            # Automatically keep `inputs["phrases"]` synced to all block & rhythm-FX source phrases (enforces cycle safety!)
-            uniq_pids: list[str] = []
-            for raw_b in eff_params.get("blocks") or ():
-                pid = str(raw_b.get("phrase_id") or "").strip()
-                if pid and pid not in uniq_pids:
-                    uniq_pids.append(pid)
-                for fx_m in raw_b.get("fx") or ():
-                    if isinstance(fx_m, Mapping) and fx_m.get("kind") in ("rhythm", "follow_chords", "punch"):
-                        rpid = str((fx_m.get("params") or {}).get("phrase_id") or "").strip()
-                        if rpid and rpid not in uniq_pids:
-                            uniq_pids.append(rpid)
-            if uniq_pids:
-                eff_inputs["phrases"] = tuple(uniq_pids)
-            else:
-                eff_inputs.pop("phrases", None)
-            inputs_changed = True
+                    eff_inputs.pop("phrases", None)
+                inputs_changed = True
 
-        new_payload = self._eval_procedural_phrase_payload(
-            graph, orig.command, eff_inputs, eff_params, custom_name=str(node.name or node.payload.get("name", ""))
-        )
-        new_lbl = None if orig.command == "phrase.arrange" else (str(new_payload.get("name") or "") or None)
-        updated = graph.update_derivation_in_place(
-            node_id,
-            new_payload,
-            new_params=eff_params,
-            new_inputs=eff_inputs if inputs_changed else None,
-            new_label=new_lbl,
-            record_undo=True,
-        )
-
-        cascaded = self.cascade_stale_procedural_phrases(graph, node_id)
+            new_payload = self._eval_procedural_phrase_payload(
+                graph, orig.command, eff_inputs, eff_params, custom_name=str(node.name or node.payload.get("name", ""))
+            )
+            new_lbl = None if orig.command == "phrase.arrange" else (str(new_payload.get("name") or "") or None)
+            updated = graph.update_derivation_in_place(
+                node_id,
+                new_payload,
+                new_params=eff_params,
+                new_inputs=eff_inputs if inputs_changed else None,
+                new_label=new_lbl,
+                record_undo=False,
+            )
+            cascaded = self.cascade_stale_procedural_phrases(graph, node_id)
+            del graph._undo_stack[undo_before:]
+            graph._undo_stack.append(pre_snap)
+            graph._redo_stack.clear()
+            graph._invalidate_caches()
+        except Exception:
+            graph._nodes = dict(pre_snap[0])
+            graph._tags = dict(pre_snap[1])
+            graph._counter = pre_snap[2]
+            del graph._undo_stack[undo_before:]
+            graph._redo_stack = redo_before
+            graph._invalidate_caches()
+            raise
         return graph.get(updated.id), cascaded
 
     def cascade_stale_procedural_phrases(

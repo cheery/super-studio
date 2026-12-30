@@ -376,10 +376,23 @@ class GessoEditorHandlersMixin:
         @nb.on_change("phrase_view_tabs")
         def _on_phrase_view_tabs(ctx: Any) -> None:
             mode = str(ctx.value("phrase_view_tabs")).strip().lower()
-            if mode in ("piano", "steps", "score"):
+            phr = self._active_phrase()
+            proc_mode = self._phrase_procedural_editor_mode(phr)
+            if mode == "chords" and proc_mode == "chords":
+                self.phrase_view_mode = "chords"
+                self._context_menu = None
+                if phr is not None:
+                    self._sync_harmony_state_from_node(phr)
+                    self._direct_proc_synced_sig = (phr.id, phr.content_hash)
+            elif mode == "euclid" and proc_mode == "euclid":
+                self.phrase_view_mode = "euclid"
+                self._context_menu = None
+                if phr is not None:
+                    self._sync_euclid_state_from_node(phr)
+                    self._direct_proc_synced_sig = (phr.id, phr.content_hash)
+            elif mode in ("piano", "steps", "score"):
                 self.phrase_view_mode = mode
                 self._context_menu = None
-                phr = self._active_phrase()
                 if phr is not None and phr.is_editable:
                     cur_vm = str(phr.payload.get("view_mode") or "piano").strip().lower()
                     if cur_vm != mode:
@@ -950,7 +963,9 @@ class GessoEditorHandlersMixin:
         def _on_thaw_phrase(ctx: Any) -> None:
             phrase = self._active_phrase()
             if phrase is not None and not phrase.is_editable:
-                self.run_command(format_command("node.thaw", phrase.id), ctx=ctx)
+                res = self.run_command(format_command("node.thaw", phrase.id), ctx=ctx)
+                if res.ok and self.phrase_view_mode in ("chords", "euclid"):
+                    self.phrase_view_mode = "piano"
 
         @nb.on_change("voice_sel")
         def _on_voice_sel(ctx: Any) -> None:

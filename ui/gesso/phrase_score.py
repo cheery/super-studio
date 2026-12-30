@@ -738,9 +738,9 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             nb.button("btn_pr_continue", "→Cont" if compact else "→ Cont", accent=C.from_hex(0x0D9488), rect=(cont_x, 87.0, cont_w, 28.0))
         cut_x = cont_x + cont_w + 5.0
         if phrase is not None and not phrase.is_editable:
-            thaw_w = min(52.0 if compact else 76.0, max(0.0, v_rect[0] - cut_x - 6.0))
+            thaw_w = min(58.0 if compact else 76.0, max(0.0, v_rect[0] - cut_x - 6.0))
             if thaw_w >= 36.0:
-                nb.button("btn_thaw_phrase", "Thaw" if thaw_w < 70.0 else "Thaw Copy", accent=C.from_hex(0xF59E0B), rect=(cut_x, 87.0, thaw_w, 28.0))
+                nb.button("btn_thaw_phrase", "☀ Thaw" if thaw_w >= 54.0 else "Thaw", accent=C.from_hex(0xF59E0B), rect=(cut_x, 87.0, thaw_w, 28.0))
                 cut_x += thaw_w + 5.0
         self._render_phrase_cut_button(nb, C, phrase, cut_x, 87.0, v_rect[0])
         nb.dropdown("voice_sel", "Voice", voice_opts, value=voice.id if voice else "", rect=v_rect)
@@ -808,13 +808,59 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
         ]:
             nb.button(wid, lbl, accent=C.from_hex(acc), rect=rect)
 
-        # --- Piano Roll / Step Sequencer Card ---
-        px, py, pw, ph = self._pr_geometry(vw, vh)
+        # --- Sync Phrase View Mode & Direct Procedural Editor State (`SPEC-098` / `WRK-112`) ---
+        proc_mode = self._phrase_procedural_editor_mode(phrase)
+        if phrase is not None:
+            saved_vm = str(phrase.payload.get("view_mode") or "piano").strip().lower()
+            if saved_vm not in ("piano", "steps", "score"):
+                saved_vm = "piano"
+            prev_pid = getattr(self, "_pr_synced_view_pid", None)
+            prev_saved = getattr(self, "_pr_synced_view_saved", None)
+            if phrase.id != prev_pid:
+                self._pr_synced_view_pid = phrase.id
+                self._pr_synced_view_saved = saved_vm
+                if proc_mode is not None:
+                    self.phrase_view_mode = proc_mode
+                elif prev_pid is not None or saved_vm != "piano" or self.phrase_view_mode in ("chords", "euclid"):
+                    self.phrase_view_mode = saved_vm
+            elif saved_vm != prev_saved and proc_mode is None:
+                self._pr_synced_view_saved = saved_vm
+                self.phrase_view_mode = saved_vm
+            if proc_mode is None and self.phrase_view_mode in ("chords", "euclid"):
+                self.phrase_view_mode = saved_vm
+            elif proc_mode == "chords" and self.phrase_view_mode == "euclid":
+                self.phrase_view_mode = "chords"
+            elif proc_mode == "euclid" and self.phrase_view_mode == "chords":
+                self.phrase_view_mode = "euclid"
+            if proc_mode is not None:
+                cur_sig = (phrase.id, phrase.content_hash)
+                if getattr(self, "_direct_proc_synced_sig", None) != cur_sig:
+                    if proc_mode == "chords":
+                        self._sync_harmony_state_from_node(phrase)
+                    elif proc_mode == "euclid":
+                        self._sync_euclid_state_from_node(phrase)
+                    self._direct_proc_synced_sig = cur_sig
+        elif self.phrase_view_mode in ("chords", "euclid"):
+            self.phrase_view_mode = "piano"
+
+        is_direct_proc = proc_mode is not None and self.phrase_view_mode == proc_mode
+
+        # --- Piano Roll / Step Sequencer / Direct Procedural Editor Card ---
+        pr_px, pr_py, pr_pw, pr_ph = self._pr_geometry(vw, vh)
+        if is_direct_proc:
+            px, py, pw, ph = cx, pr_py, cw, pr_ph
+        else:
+            px, py, pw, ph = pr_px, pr_py, pr_pw, pr_ph
         active_mask_pr = self._active_mask_phrase(phrase)
+        card_bdr_hex = (
+            0x10B981 if (is_direct_proc and proc_mode == "chords")
+            else (0xA855F7 if (is_direct_proc and proc_mode == "euclid")
+            else (0x10B981 if active_mask_pr is not None else 0x334155))
+        )
         sc.rounded_rect(
             px, py, pw, ph, corner_radius=8,
-            fill=C.from_hex(0x0B1220), border_width=1.4 if active_mask_pr is not None else 1.2,
-            border_color=C.from_hex(0x10B981 if active_mask_pr is not None else 0x334155),
+            fill=C.from_hex(0x0B1220), border_width=1.4 if (is_direct_proc or active_mask_pr is not None) else 1.2,
+            border_color=C.from_hex(card_bdr_hex),
         )
         sc.rounded_rect(px, py, pw, PR_HEADER_H, corner_radius=0, fill=C.from_hex(0x111827))
         length_bars = float(phrase.payload.get("length_bars", 4.0)) if phrase else 4.0
@@ -826,55 +872,98 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             voice, notes, has_drum_map=bool(self._active_drum_map()),
         )
 
-        # Sync phrase-saved `view_mode` (`piano` | `steps` | `score`) when switching phrases or via Undo/Redo
-        if phrase is not None:
-            saved_vm = str(phrase.payload.get("view_mode") or "piano").strip().lower()
-            if saved_vm not in ("piano", "steps", "score"):
-                saved_vm = "piano"
-            prev_pid = getattr(self, "_pr_synced_view_pid", None)
-            prev_saved = getattr(self, "_pr_synced_view_saved", None)
-            if phrase.id != prev_pid:
-                self._pr_synced_view_pid = phrase.id
-                self._pr_synced_view_saved = saved_vm
-                if prev_pid is not None or saved_vm != "piano":
-                    self.phrase_view_mode = saved_vm
-            elif saved_vm != prev_saved:
-                self._pr_synced_view_saved = saved_vm
-                self.phrase_view_mode = saved_vm
-
-        # View Mode Toggle: Piano Roll | Step Sequencer | Sheet Music (`SPEC-022` / `SPEC-032`) + Meter Selector (`WRK-027`)
+        # View Mode Toggle: [♫ Chd / ◎ Rhy |] Piano | Steps | Sheet (`SPEC-022` / `SPEC-032` / `SPEC-098`) + Meter Selector
+        if proc_mode == "chords":
+            view_tabs = [("chords", "♫ Chd"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
+            tabs_w = 216.0
+        elif proc_mode == "euclid":
+            view_tabs = [("euclid", "◎ Rhy"), ("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
+            tabs_w = 216.0
+        else:
+            view_tabs = [("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")]
+            tabs_w = 156.0
         nb.segmented_tabs(
             "phrase_view_tabs",
-            [("piano", "Piano"), ("steps", "Steps"), ("score", "Sheet")],
+            view_tabs,
             value=self.phrase_view_mode,
-            rect=(px + 6.0, py + 3.0, 156.0, 22.0),
+            rect=(px + 6.0, py + 3.0, tabs_w, 22.0),
         )
+        meter_x = px + tabs_w + 10.0
         pr_ts = self._phrase_time_sig(phrase)
         if bool(getattr(self, "_pr_meter_custom_mode", False)):
             nb.text_input(
                 "phrase_meter_custom_in", "",
                 value=str(getattr(self, "_pr_meter_custom_str", pr_ts) or pr_ts),
                 placeholder="11/8",
-                rect=(px + 166.0, py + 3.0, 56.0, 22.0),
+                rect=(meter_x, py + 3.0, 56.0, 22.0),
             )
         else:
             pr_m_opts = [(ts, ts) for ts in TIME_SIG_PRESETS]
             if pr_ts not in TIME_SIG_PRESETS:
                 pr_m_opts.insert(0, (pr_ts, pr_ts))
             pr_m_opts.append(("__custom__", "Custom…"))
-            nb.dropdown("phrase_meter_sel", "", pr_m_opts, value=pr_ts, rect=(px + 166.0, py + 3.0, 56.0, 22.0))
+            nb.dropdown("phrase_meter_sel", "", pr_m_opts, value=pr_ts, rect=(meter_x, py + 3.0, 56.0, 22.0))
+        hdr_after_meter_x = meter_x + 60.0
 
-        if self.phrase_view_mode == "steps":
+        if is_direct_proc and proc_mode == "chords" and phrase is not None:
+            mod_on = bool(getattr(self, "_lab_chd_mod_open", False))
+            keys_on = bool(getattr(self, "_lab_chd_keys_open", False))
+            avg_vel = int(round(sum(int(n.get("velocity", 84)) for n in notes) / max(1, len(notes)))) if notes else int(phrase.origin.params.get("velocity", 84) if phrase.origin else 84)
+            vel_x = px + pw - 252.0
+            sc.text(vel_x, py + 7.5, f"Vel {avg_vel}", font_size=9.2, mono=True, bold=True, color=C.from_hex(0xCBD5E1))
+            nb.button("btn_phr_vel_dec", "−", accent=C.from_hex(0x334155), rect=(vel_x + 48.0, py + 3.0, 22.0, 22.0))
+            nb.button("btn_phr_vel_inc", "+", accent=C.from_hex(0x334155), rect=(vel_x + 73.0, py + 3.0, 22.0, 22.0))
+            nb.button("btn_lab_chd_mod_open", "→ Mod", accent=C.from_hex(0x7C3AED if mod_on else 0x1E293B), rect=(px + pw - 148.0, py + 3.0, 68.0, 22.0))
+            nb.button("btn_lab_chd_keys", "♬ Keys", accent=C.from_hex(0x0D9488 if keys_on else 0x1E293B), rect=(px + pw - 74.0, py + 3.0, 68.0, 22.0))
+            badge_rem = max(40.0, (vel_x - 8.0) - hdr_after_meter_x)
+            ko_s = str(phrase.origin.params.get("key_override") or "").strip() if phrase.origin is not None else ""
+            key_info = f"◆ Own Key: {ko_s}" if ko_s else f"Key: {self._get_key()}"
             sc.text(
-                px + 228, py + 7,
-                self._trunc(f"{len(notes)}n · {length_bars:.0f}b{derived_mark}", max(60.0, pw - 552.0), 10.5),
+                hdr_after_meter_x + 4.0, py + 7.0,
+                self._trunc(f"ƒ LIVE CHORDS · {len(notes)}n · {length_bars:g}b · {key_info}", badge_rem, 10.0, bold=True),
+                font_size=10.0, bold=True, color=C.from_hex(0x34D399),
+            )
+            self._render_lab_harmony_wide(
+                ctx,
+                ix=px + 10.0,
+                iy=py + PR_HEADER_H + 8.0,
+                iw=pw - 20.0,
+                max_y=py + ph - 8.0,
+                sel_blk=None,
+                direct_node=phrase,
+            )
+        elif is_direct_proc and proc_mode == "euclid" and phrase is not None:
+            avg_vel = int(round(sum(int(n.get("velocity", 92)) for n in notes) / max(1, len(notes)))) if notes else int(phrase.origin.params.get("velocity", 92) if phrase.origin else 92)
+            vel_x = px + pw - 104.0
+            sc.text(vel_x, py + 7.5, f"Vel {avg_vel}", font_size=9.2, mono=True, bold=True, color=C.from_hex(0xCBD5E1))
+            nb.button("btn_phr_vel_dec", "−", accent=C.from_hex(0x334155), rect=(vel_x + 48.0, py + 3.0, 22.0, 22.0))
+            nb.button("btn_phr_vel_inc", "+", accent=C.from_hex(0x334155), rect=(vel_x + 73.0, py + 3.0, 22.0, 22.0))
+            badge_rem = max(40.0, (vel_x - 8.0) - hdr_after_meter_x)
+            sc.text(
+                hdr_after_meter_x + 4.0, py + 7.0,
+                self._trunc(f"ƒ LIVE EUCLIDEAN RHYTHM · {len(notes)}n · {length_bars:g}b", badge_rem, 10.0, bold=True),
+                font_size=10.0, bold=True, color=C.from_hex(0xC084FC),
+            )
+            self._render_euclid_editor(
+                ctx,
+                ix=px + 10.0,
+                iy=py + PR_HEADER_H + 8.0,
+                iw=pw - 20.0,
+                max_y=py + ph - 8.0,
+                sel_blk=None,
+                direct_node=phrase,
+            )
+        elif self.phrase_view_mode == "steps":
+            sc.text(
+                hdr_after_meter_x + 2.0, py + 7,
+                self._trunc(f"{len(notes)}n · {length_bars:.0f}b{derived_mark}", max(60.0, pw - (hdr_after_meter_x - px) - 324.0), 10.5),
                 font_size=10.5, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
             )
             self._render_step_sequencer_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars)
         elif self.phrase_view_mode == "score":
             sc.text(
-                px + 228, py + 7,
-                self._trunc(f"{len(notes)}n · {length_bars:.0f}b{derived_mark}", max(60.0, pw - 578.0), 10.5),
+                hdr_after_meter_x + 2.0, py + 7,
+                self._trunc(f"{len(notes)}n · {length_bars:.0f}b{derived_mark}", max(60.0, pw - (hdr_after_meter_x - px) - 350.0), 10.5),
                 font_size=10.5, bold=True, color=C.from_hex(0xFBBF24 if derived_mark else 0xE2E8F0),
             )
             self._render_phrase_score_body(ctx, px, py, pw, ph, phrase, voice, notes, length_bars, lyrics_text)
@@ -887,18 +976,19 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
                 324.0 if self._pr_grid_sel is not None
                 else (336.0 if pw >= 690.0 else (256.0 if pw >= 560.0 else 152.0))
             )
-            max_mask_w = max(72.0, right_ctrl_x - (px + 272.0 if active_mask_pr is not None else px + 232.0))
+            mask_x = hdr_after_meter_x
+            max_mask_w = max(62.0, right_ctrl_x - (mask_x + (46.0 if active_mask_pr is not None else 6.0)))
             mask_w = min(max_mask_w, 96.0 if (self._pr_grid_sel is not None and active_mask_pr is not None) else (108.0 if self._pr_grid_sel is not None else 134.0))
-            nb.dropdown("pr_mask_sel", "", mask_opts, value=cur_mask_val, rect=(px + 226.0, py + 3.0, mask_w, 22.0))
-            hdr_info_x = px + 230.0 + mask_w
+            nb.dropdown("pr_mask_sel", "", mask_opts, value=cur_mask_val, rect=(mask_x, py + 3.0, mask_w, 22.0))
+            hdr_info_x = mask_x + 4.0 + mask_w
             if active_mask_pr is not None:
                 nb.button(
                     "btn_pr_mask_enforce",
                     "Lock" if mask_enforced else "Free",
                     accent=C.from_hex(0x059669 if mask_enforced else 0x7C3AED),
-                    rect=(px + 229.0 + mask_w, py + 3.0, 36.0, 22.0),
+                    rect=(mask_x + 3.0 + mask_w, py + 3.0, 36.0, 22.0),
                 )
-                hdr_info_x = px + 269.0 + mask_w
+                hdr_info_x = mask_x + 43.0 + mask_w
             rem_hdr_w = right_ctrl_x - hdr_info_x
             if rem_hdr_w >= 48.0:
                 if self._pr_grid_sel is not None:
@@ -1066,6 +1156,9 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             )
             nb.button("btn_pr_smart_score", "✦ Smart", accent=C.from_hex(0x7C3AED), rect=(smart_x, bar_y + 2.0, smart_btn_w, 28.0))
             nb.button("btn_midi_modal", midi_lbl, accent=C.from_hex(midi_acc), rect=(midi_x, bar_y + 2.0, midi_btn_w, 28.0))
+
+        if is_direct_proc:
+            return
 
         # --- Right Dock: Finnish Lyrics & Syllable Guard ---
         rx = px + pw + 12.0

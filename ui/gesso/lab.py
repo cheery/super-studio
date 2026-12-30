@@ -1,11 +1,12 @@
 """`ƒ Lab` Focused Piano-Roll Motif Board helpers, handlers, and GPU renderer."""
 from __future__ import annotations
 
+from .euclid_editor import GessoEuclidEditorMixin
 from .harmony_lab import GessoHarmonyLabMixin
 from .shared import *  # noqa: F401,F403
 
 
-class GessoLabMixin(GessoHarmonyLabMixin):
+class GessoLabMixin(GessoHarmonyLabMixin, GessoEuclidEditorMixin):
     # --- `ƒ Lab` Focused Piano-Roll Motif Board (`SPEC-035` / `WRK-040`) ---
 
     def _lab_boards(self) -> list[Node]:
@@ -141,27 +142,9 @@ class GessoLabMixin(GessoHarmonyLabMixin):
             return
         cmd = str(src.origin.command)
         if cmd == "phrase.chords":
-            pid_txt = src.origin.inputs.get("progression", ("",))[0]
-            if pid_txt and pid_txt in g:
-                self._lab_chd_prog = g.get(pid_txt).as_text()
-            raw_b_p = src.origin.params.get("bars", "auto")
-            if raw_b_p is None or (isinstance(raw_b_p, str) and raw_b_p.strip().lower() in ("", "auto", "none")):
-                self._lab_chd_bars = "auto"
-            else:
-                self._lab_chd_bars = f"{float(raw_b_p):g}"
-            self._lab_chd_oct = str(int(src.origin.params.get("octave", 3)))
-            self._lab_chd_voicing = str(src.origin.params.get("voicing", "close"))
-            self._lab_chd_gate = f"{float(src.origin.params.get('gate', 0.95)):g}"
-            src_ts = str(src.origin.params.get("time_sig") or src.payload.get("time_sig") or "").strip()
-            self._lab_chd_meter = src_ts if src_ts else "auto"
+            self._sync_harmony_state_from_node(src)
         elif cmd == "phrase.euclidean":
-            for ek, attr in (("k", "_lab_euc_k"), ("n", "_lab_euc_n"), ("rot", "_lab_euc_rot")):
-                nid = src.origin.inputs.get(ek, ("",))[0]
-                if nid and nid in g:
-                    setattr(self, attr, str(int(g.get(nid).as_decimal())))
-            self._lab_euc_step = f"{float(src.origin.params.get('step_beats', 0.5)):g}"
-            self._lab_euc_bars = f"{float(src.origin.params.get('bars', 2)):g}"
-            self._lab_euc_pitch = str(int(src.origin.params.get("pitch", 60)))
+            self._sync_euclid_state_from_node(src)
 
     def _lab_vscroll_from_local_y(self, ctx: Any, ly: float) -> None:
         bout = self._lab_board_out
@@ -918,117 +901,9 @@ class GessoLabMixin(GessoHarmonyLabMixin):
 
             _make_fx_slot_handlers(_si)
 
-        # --- Inline Chords Editor (`SPEC-081` Functional Harmony Studio) ---
+        # --- Inline Chords & Euclidean Rhythm Editors (`SPEC-081` / `SPEC-098`) ---
         self._bind_harmony_lab_handlers()
-
-        # --- Inline Euclidean Editor Handlers (`SPEC-036`) ---
-
-        @nb.on_change("lab_euc_k")
-        def _on_lab_euc_k(ctx: Any, ev: dict[str, Any]) -> None:
-            self._lab_euc_k = str(ev.get("value", ""))
-            self._render_studio(ctx)
-
-        @nb.on_change("lab_euc_n")
-        def _on_lab_euc_n(ctx: Any, ev: dict[str, Any]) -> None:
-            self._lab_euc_n = str(ev.get("value", ""))
-            self._render_studio(ctx)
-
-        @nb.on_change("lab_euc_rot")
-        def _on_lab_euc_rot(ctx: Any, ev: dict[str, Any]) -> None:
-            self._lab_euc_rot = str(ev.get("value", ""))
-            self._render_studio(ctx)
-
-        @nb.on_change("lab_euc_step")
-        def _on_lab_euc_step(ctx: Any) -> None:
-            self._lab_euc_step = str(ctx.value("lab_euc_step"))
-
-        @nb.on_change("lab_euc_bars")
-        def _on_lab_euc_bars(ctx: Any) -> None:
-            self._lab_euc_bars = str(ctx.value("lab_euc_bars"))
-
-        @nb.on_change("lab_euc_pitch")
-        def _on_lab_euc_pitch(ctx: Any) -> None:
-            self._lab_euc_pitch = str(ctx.value("lab_euc_pitch"))
-
-        def _parse_euc_params() -> tuple[int, int, int, float, float, int]:
-            try:
-                k_v = max(1, min(32, int(self._lab_euc_k.strip() or "5")))
-            except ValueError:
-                k_v = 5
-            try:
-                n_v = max(1, min(32, int(self._lab_euc_n.strip() or "8")))
-            except ValueError:
-                n_v = 8
-            k_v = min(k_v, n_v)
-            try:
-                r_v = int(self._lab_euc_rot.strip() or "0") % max(1, n_v)
-            except ValueError:
-                r_v = 0
-            st_v = float(self._lab_euc_step or "0.5")
-            br_v = float(self._lab_euc_bars or "2")
-            pt_v = int(self._lab_euc_pitch or "60")
-            return k_v, n_v, r_v, st_v, br_v, pt_v
-
-        @nb.on_click("btn_lab_euc_create")
-        def _on_lab_euc_create(ctx: Any) -> None:
-            k_v, n_v, r_v, st_v, br_v, pt_v = _parse_euc_params()
-            res = self.run_command(
-                format_command("phrase.euclidean", k_v, n_v, rot=r_v, step=st_v, bars=br_v, pitch=pt_v),
-                ctx=ctx,
-            )
-            if res.ok and res.data.get("node"):
-                pid = str(res.data["node"]["id"])
-                bd = self._ensure_editable_lab_board(ctx)
-                if bd is not None and pid != bd.id:
-                    r2 = self.run_command(format_command("lab.add_block", bd.id, phrase=pid), ctx=ctx)
-                    if r2.ok and r2.data.get("block_id"):
-                        self._lab_selected_block_id = str(r2.data["block_id"])
-                        self._lab_right_tab = "fx"
-                        self._render_studio(ctx)
-
-        @nb.on_click("btn_lab_euc_apply")
-        def _on_lab_euc_apply(ctx: Any) -> None:
-            bd = self._ensure_editable_lab_board(ctx)
-            blk = self._lab_selected_block(bd)
-            if bd is None or blk is None:
-                ctx.toast("Select a Motif Block first")
-                return
-            k_v, n_v, r_v, st_v, br_v, pt_v = _parse_euc_params()
-            res = self.run_command(
-                format_command("phrase.euclidean", k_v, n_v, rot=r_v, step=st_v, bars=br_v, pitch=pt_v),
-                ctx=ctx,
-            )
-            if res.ok and res.data.get("node"):
-                pid = str(res.data["node"]["id"])
-                _add_fx_to_sel(ctx, "rhythm", phrase_id=pid, mode="chord")
-
-        @nb.on_click("btn_lab_euc_update")
-        def _on_lab_euc_update(ctx: Any) -> None:
-            bd = self._active_lab_board()
-            blk = self._lab_selected_block(bd)
-            if blk is None:
-                return
-            spid = str(blk.get("phrase_id") or "")
-            if spid not in self.controller.graph:
-                return
-            src = self.controller.graph.get(spid)
-            if not (src.is_derived and getattr(src.origin, "command", "") == "phrase.euclidean"):
-                ctx.toast("Selected block source is not a Euclidean phrase")
-                return
-            k_v, n_v, r_v, st_v, br_v, pt_v = _parse_euc_params()
-            self.run_command(
-                format_command(
-                    "phrase.edit_derivation",
-                    spid,
-                    k=k_v,
-                    n=n_v,
-                    rot=r_v,
-                    step_beats=st_v,
-                    bars=br_v,
-                    pitch=pt_v,
-                ),
-                ctx=ctx,
-            )
+        self._bind_euclid_editor_handlers(_add_fx_to_sel)
 
     def _render_phrase_lab(self, ctx: Any, vw: float, vh: float) -> None:
         """Render the focused `ƒ Lab` Piano-Roll Motif Board + Cut Tool + FX Rack & Editors (`SPEC-035` + `SPEC-036`)."""
@@ -1336,58 +1211,7 @@ class GessoLabMixin(GessoHarmonyLabMixin):
             return
 
         if self._lab_right_tab == "euclid":
-            # === Inline Euclidean Rhythm Editor ===
-            sc.text(ix, iy, "Euclidean Rhythm E(k, n)", font_size=10.0, bold=True, color=C.from_hex(0xC084FC))
-            tw3 = (iw - 12.0) / 3.0
-            sc.text(ix, iy + 16.0, "Hits (k)", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
-            sc.text(ix + tw3 + 6.0, iy + 16.0, "Steps (n)", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
-            sc.text(ix + (tw3 + 6.0) * 2.0, iy + 16.0, "Rot", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
-            nb.text_input("lab_euc_k", "", value=self._lab_euc_k, placeholder="5", rect=(ix, iy + 30.0, tw3, 25.0))
-            nb.text_input("lab_euc_n", "", value=self._lab_euc_n, placeholder="8", rect=(ix + tw3 + 6.0, iy + 30.0, tw3, 25.0))
-            nb.text_input("lab_euc_rot", "", value=self._lab_euc_rot, placeholder="0", rect=(ix + (tw3 + 6.0) * 2.0, iy + 30.0, tw3, 25.0))
-
-            # Live Euclidean visual step pattern strip
-            try:
-                pk = max(1, min(32, int(self._lab_euc_k.strip() or "5")))
-                pn = max(1, min(32, int(self._lab_euc_n.strip() or "8")))
-                pk = min(pk, pn)
-                pr = int(self._lab_euc_rot.strip() or "0") % pn
-                pat = bjorklund_pattern(pk, pn, rotation=pr)
-            except Exception:
-                pat = [True, False, True, True, False, True, False, True]
-            sc.rounded_rect(ix, iy + 62.0, iw, 26.0, corner_radius=5.0, fill=C.from_hex(0x090F1C), border_width=0.8, border_color=C.from_hex(0x1E293B))
-            step_w = (iw - 12.0) / max(1, len(pat))
-            dot_w = max(3.0, min(14.0, step_w - 2.0))
-            for pi, hit_b in enumerate(pat):
-                dx = ix + 6.0 + pi * step_w + (step_w - dot_w) * 0.5
-                sc.rounded_rect(
-                    dx, iy + 68.0, dot_w, 14.0, corner_radius=3.0,
-                    fill=C.from_hex(0xC084FC if hit_b else 0x1E293B),
-                )
-
-            hw = (iw - 6.0) / 2.0
-            sc.text(ix, iy + 96.0, "Step", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
-            sc.text(ix + hw + 6.0, iy + 96.0, "Bars", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
-            nb.dropdown("lab_euc_step", "", [("0.125", "1/32"), ("0.25", "1/16"), ("0.5", "1/8"), ("1", "1/4")], value=self._lab_euc_step, rect=(ix, iy + 110.0, hw, 26.0))
-            euc_bar_opts = [(str(b), f"{b} bar" if b == 1 else f"{b} bars") for b in (1, 2, 3, 4, 5, 6, 7, 8)]
-            if self._lab_euc_bars and not any(k == self._lab_euc_bars for k, _ in euc_bar_opts):
-                euc_bar_opts.append((self._lab_euc_bars, f"{self._lab_euc_bars} bars"))
-            nb.dropdown("lab_euc_bars", "", euc_bar_opts, value=self._lab_euc_bars, rect=(ix + hw + 6.0, iy + 110.0, hw, 26.0))
-
-            sc.text(ix, iy + 144.0, "Pitch", font_size=8.8, mono=True, color=C.from_hex(0x94A3B8))
-            nb.dropdown(
-                "lab_euc_pitch", "",
-                [("60", "C4 (60)"), ("48", "C3 (48)"), ("36", "Kick (36)"), ("38", "Snare (38)"), ("42", "Hat (42)")],
-                value=self._lab_euc_pitch,
-                rect=(ix, iy + 158.0, iw, 26.0),
-            )
-            nb.button("btn_lab_euc_create", "✦ Create + Drop on Board", accent=C.from_hex(0xA855F7), rect=(ix, iy + 194.0, iw, 28.0))
-            if sel_blk is not None:
-                nb.button("btn_lab_euc_apply", "⚡ Apply Rhythm to Block", accent=C.from_hex(0x0284C7), rect=(ix, iy + 228.0, iw, 28.0))
-            sel_src = g.get(str(sel_blk["phrase_id"])) if (sel_blk and str(sel_blk.get("phrase_id")) in g) else None
-            can_upd_euc = sel_src is not None and sel_src.is_derived and getattr(sel_src.origin, "command", "") == "phrase.euclidean"
-            if can_upd_euc:
-                nb.button("btn_lab_euc_update", "↻ Update Selected Euclid", accent=C.from_hex(0x10B981), rect=(ix, iy + 262.0, iw, 28.0))
+            self._render_euclid_editor(ctx, ix=ix, iy=iy, iw=iw, max_y=body_y + body_h - 6.0, sel_blk=sel_blk)
             return
 
         # === Tab 1: `ƒ FX` Stackable Block Transform Rack ===

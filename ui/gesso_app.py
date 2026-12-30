@@ -705,6 +705,17 @@ class GessoStudioApp(
                 self.notebook.push_update()
         return diff
 
+    def _phrase_procedural_editor_mode(self, phrase: Node | None) -> str | None:
+        """Return `'chords'` or `'euclid'` for live procedural chord/rhythm phrases (`SPEC-098`), else `None`."""
+        if phrase is None or not phrase.is_derived or phrase.origin is None:
+            return None
+        cmd = str(getattr(phrase.origin, "command", "") or "")
+        if cmd == "phrase.chords":
+            return "chords"
+        if cmd == "phrase.euclidean":
+            return "euclid"
+        return None
+
     def _hook_node_selected(self, node_id: str) -> None:
         if node_id not in self.controller.graph:
             return
@@ -712,10 +723,33 @@ class GessoStudioApp(
         prev_phrase = self.selection_by_kind.get("phrase")
         self.selection_by_kind[n.kind] = n.id
         self.focal_node_id = n.id
-        if n.kind == "phrase" and n.id != prev_phrase:
-            self.selected_note_index = None
-            self.pr_left_beat = -self._phrase_lead_beats(n)
-            self._sync_render_anchor()
+        if n.kind == "phrase":
+            proc_mode = self._phrase_procedural_editor_mode(n)
+            switched = (n.id != prev_phrase) or (self.view_mode != "editor")
+            if switched:
+                if proc_mode == "chords":
+                    self.phrase_view_mode = "chords"
+                    if self.view_mode == "editor":
+                        self._sync_harmony_state_from_node(n)
+                        self._direct_proc_synced_sig = (n.id, n.content_hash)
+                    else:
+                        self._direct_proc_synced_sig = None
+                    self._pr_synced_view_pid = n.id
+                elif proc_mode == "euclid":
+                    self.phrase_view_mode = "euclid"
+                    if self.view_mode == "editor":
+                        self._sync_euclid_state_from_node(n)
+                        self._direct_proc_synced_sig = (n.id, n.content_hash)
+                    else:
+                        self._direct_proc_synced_sig = None
+                    self._pr_synced_view_pid = n.id
+                elif self.phrase_view_mode in ("chords", "euclid"):
+                    saved_vm = str(n.payload.get("view_mode") or "piano").strip().lower()
+                    self.phrase_view_mode = saved_vm if saved_vm in ("piano", "steps", "score") else "piano"
+            if n.id != prev_phrase:
+                self.selected_note_index = None
+                self.pr_left_beat = -self._phrase_lead_beats(n)
+                self._sync_render_anchor()
         elif n.kind == "voice":
             self._sync_render_anchor()
         self._sync_live_audio_if_needed()
@@ -879,6 +913,17 @@ class GessoStudioApp(
             self._lab_board_id = bd.id
             self.selected_phrase_id = bd.id
             self.focal_node_id = bd.id
+        is_native_bd = bd is not None and bd.is_derived and getattr(bd.origin, "command", "") == "phrase.arrange"
+        blk = self._lab_selected_block(bd) if is_native_bd else None
+        spid = str(blk.get("phrase_id") or "") if blk else ""
+        src = self.controller.graph.get(spid) if (spid and spid in self.controller.graph) else None
+        if src is not None and src.is_derived and getattr(src.origin, "command", "") == "phrase.chords":
+            self._sync_harmony_state_from_node(src)
+        else:
+            self._ensure_harmony_ui_state()
+            self._lab_chd_use_local_key = False
+            if is_native_bd:
+                self._sync_lab_editors_from_selected_block()
         self._sync_shell_policy()
 
     def _focus_node(self, node_id: str, open_editor: bool = True) -> None:
@@ -886,11 +931,11 @@ class GessoStudioApp(
         self._context_menu = None
         if node_id not in self.controller.graph:
             return
-        self._hook_node_selected(node_id)
         if open_editor:
             self.view_mode = "editor"
         else:
             self.view_mode = "canvas"
+        self._hook_node_selected(node_id)
         self._sync_shell_policy()
 
     def _focus_kind(self, kind: str, open_editor: bool = True) -> str | None:

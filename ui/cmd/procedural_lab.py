@@ -636,6 +636,9 @@ class CmdProceduralLabMixin:
                 elif k == "time_sig":
                     s_ts = str(val).strip()
                     params_d[k] = None if (not s_ts or s_ts.lower() == "none" or canonical_time_sig(s_ts) == "4/4") else canonical_time_sig(s_ts)
+                elif k in ("key_override", "local_key"):
+                    s_ko = str(val).strip()
+                    params_d["key_override"] = None if (not s_ko or s_ko.lower() == "none") else s_ko
                 else:
                     params_d[k] = val
             res = c.command_update_procedural_phrase({
