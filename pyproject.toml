@@ -13,7 +13,9 @@ dependencies = [
 
 [project.optional-dependencies]
 audio = ["soundfile", "scipy"]
-dev = ["pytest>=8.0"]
+ai = ["torch>=2.2", "soundfile", "scipy"]
+album = ["Pillow>=10.0"]
+dev = ["pytest>=8.0", "soundfile", "scipy", "Pillow>=10.0"]
 
 [tool.setuptools.packages.find]
 include = ["core*", "engine*", "ui*"]

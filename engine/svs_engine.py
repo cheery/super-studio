@@ -213,13 +213,13 @@ def resolve_svs_checkpoint(
 
     raise FileNotFoundError(
         f"Finnish SVS checkpoint {cleaned!r} not found. Checked: {', '.join(candidates_checked[:6])}. "
-        f"Download trained weights with: "
-        f"`modal volume get daw-instrument-vol runs/finnish_svs_v1/best/model.pt ./models/finnish_svs_v1.pt`"
+        f"Download pretrained models with: "
+        f"`hf download henrituhola/super-studio-models --local-dir ~/super-studio-models`"
     )
 
 
 _DEFAULT_SVS_PYTHON_CANDIDATES = (
-    Path("/home/henri/miniforge3/envs/acestep/bin/python3"),
+    Path.home() / "miniforge3" / "envs" / "acestep" / "bin" / "python3",
     Path.home() / "daw" / ".venvs" / "inpainter" / "bin" / "python",
 )
 

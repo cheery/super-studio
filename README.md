@@ -1,32 +1,60 @@
 # Super Studio
 
-**Provenance-First DAW & Super-Instrument 2.0** — kevyt, paikallisesti toimiva sävellysympäristö suomenkieliselle laulusynteesille (`SVS v3`), polyfonisille akustisille studiosoittimille & neurorummuille (`Stem Synth v2`), vapaalle rubato-nuotinnukselle (`MIDI-to-Score v1`), elävälle syntetisaattoriohjaukselle (`Gesture Controller v1`), 25 fysikaaliselle WASM-soittimelle ja läpinäkyvälle DAG-miksaukselle.
+**Provenance-First DAW & Super-Instrument 2.0** — kevyt, paikallisesti toimiva sävellysympäristö suomenkieliselle laulusynteesille (`SVS v3`), polyfonisille akustisille studiosoittimille & neurorummuille (`Stem Synth v2`), vapaalle rubato-nuotinnukselle (`MIDI-to-Score v1`), elävälle syntetisaattoriohjaukselle (`Gesture Controller v1`), 39 fysikaaliselle WASM-soittimelle, 14 stereo-WASM-efektille ja läpinäkyvälle DAG-miksaukselle.
 
 > Kaikki mallit ajavat paikallisesti alle **`2.5 GB` VRAM:ssa** (esim. Intel Arc XPU / kuluttaja-GPU / CPU) ilman raskaita 4B-malleja ja ovat ladattavissa Hugging Facesta:
 > **[`henrituhola/super-studio-models`](https://huggingface.co/henrituhola/super-studio-models)** (`cc-by-nc-sa-4.0`)
 
 ---
 
+## Asennus puhtaalle Linux-koneelle (5 min)
+
+### 1. Järjestelmätyökalut
+- **Pakolliset:** `git`, `python3` (`>= 3.10`), **Node.js** (`node` ajaa kaikki 53 WASM-kasettia), `ffmpeg` (MP3/FLAC/video-export & äänituonti), `clang` tai `gcc` (kääntää nolla-GIL C-audiomoottorin automaattisesti) sekä PipeWire/ALSA (`alsa-utils` mikille).
+- **Natiivia Vulkan-työpöytästudiota (`--gesso`) varten:** Rust/Cargo + Vulkan-ajurit (ilman Gessoa selainversio `--port 8787` toimii suoraan pelkällä Pythonilla).
+
+```bash
+# Ubuntu / Debian -esimerkki
+sudo apt install -y git python3 python3-venv nodejs ffmpeg clang alsa-utils
+
+# 1. Kloonaa Super Studio + sisarrepot rinnakkain (kotihakemistoon tai samaan kansioon)
+git clone https://github.com/cheery/super-studio.git ~/super-studio
+git clone https://github.com/cheery/gestate.git ~/gestate
+git clone https://github.com/cheery/gesso.git ~/gesso
+
+# 2. Asenna Python-riippuvuudet
+cd ~/super-studio
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[audio]"       # Kevyt CPU-paketti: kaikki 39 WASM-soitinta + 14 WASM-efektiä + MIDI + Mic!
+# pip install -e ".[ai]"        # Valinnainen (PyTorch): lisäksi SVS v3 -laulu, Stem Synth v2 & MIDI-to-Score
+
+# 3. Asenna natiivi Gesso-ikkunakirjasto (natiivi --gesso -työpöytästudio)
+pip install -e ~/gesso/python   # (rakenna Gesso Rust-binaari ~/gesso-repon ohjeella)
+
+# 4. Lataa mallit & kaikki 53 WASM-kasettia Hugging Facesta (~1.5 GB)
+pip install -U huggingface_hub
+hf download henrituhola/super-studio-models --local-dir ~/super-studio-models
+```
+
+> **Huomio GPU:sta:** Kaikki **39 WASM-soitinta, 14 WASM-efektiä**, Piano Roll, Step Sequencer, Track, Mixer, Live Mic ja MIDI toimivat **100 % CPU:lla ilman PyTorchia tai näytönohjainta**. Jos käytät erillistä PyTorch-ympäristöä (CUDA / Intel Arc XPU), voit osoittaa sen muuttujalla `SUPER_STUDIO_SVS_PYTHON=/polku/pythoniin`.
+
 ## Pika-aloitus
 
 ```bash
-# 1. Lataa Super-Instrument 2.0 -mallit paikalliseksi (~1.5 GB, sis. v1/v2/v3 + MIDI-to-Score)
-hf download henrituhola/super-studio-models --local-dir ~/super-studio-models
-
-# 2. Käynnistä Super Studion natiivi Vulkan GPU -työpöytästudio (Gesso + nolla-GIL C-audio)
+# 1. Käynnistä Super Studion natiivi Vulkan GPU -työpöytästudio (Gesso + nolla-GIL C-audio)
 python3 -m ui --project ~/super-studio-projects/oma-biisi --gesso
-#    (Tai vanha 4-linssinen selainsovellus: python3 -m ui --project /tmp/oma-biisi --port 8787)
+#    (Tai selainsovellus ilman Gessoa: python3 -m ui --project ~/super-studio-projects/oma-biisi --port 8787)
 
-# 3. Aja komentopohjainen .ss-eräskripti CommandBusilla (1-askeleen Undo)
+# 2. Aja komentopohjainen .ss-eräskripti CommandBusilla (1-askeleen Undo)
 python3 -m ui.cli --project ~/super-studio-projects/oma-biisi --file biisi.ss
 
-# 4. Generoi 6-kanavaiset 100 Hz ilmaisukäyrät (esim. Gestatelle / CV / MPE)
+# 3. Generoi 6-kanavaiset 100 Hz ilmaisukäyrät (esim. Gestatelle / CV / MPE)
 python3 -m engine.gesture_engine --midi melodia.mid --style bowed_strings --out-prefix /tmp/ctrl
 
-# 5. Tarkista projektien eheys tai paketoi itsenäinen portable-projekti (.zip / assets + wasm)
+# 4. Tarkista projektien eheys tai paketoi itsenäinen portable-projekti (.zip / assets + wasm)
 python3 tools/bundle_project.py --check ~/super-studio-projects/oma-biisi
 
-# 6. Rakenteelliset portit ja offline-yksikkötestit
+# 5. Rakenteelliset portit ja offline-yksikkötestit
 python3 tools/gate.py && pytest -q tests
 ```
 
@@ -35,13 +63,13 @@ python3 tools/gate.py && pytest -q tests
 - **`stem_synth_v2.pt` (58.9M):** Polyfoninen 88 koskettimen MIDI-to-Stem-syntetisaattori **13 kuivalle studiosoittimelle** (`piano`, `electric_piano`, `acoustic_guitar`, `electric_guitar`, `bass`, `violin`, `cello`, `strings`, `woodwind`, `brass`, `organ`, `synth_pad` + oikeilla rumpaleilla koulutetut **akustiset neurorummut `drums`**), **natiivi MPE-liuku/vibrato (`slide`/`vibrato`/`fall` -nuottikuoret)** ja **`✦ Band Context`** (lukitsee soittimen dynamiikan ja atakin Trackin muihin raitoihin; `stem_synth_v1.pt` edelleen tuettu).
 - **`midi_to_score_v1.pt` (6.11M, puhdas CPU ~14 ms):** Reaaliaikainen/eräpohjainen **`✦ Smart Rubato`** MIDI-nuotintaja — poimii vapaasta rubato-soitosta tempon, triolit (`1/3`, `2/3`) ja oikean/vasemman käden äänet ilman klikkiä tai GPU-kuormaa.
 - **`gesture_controller_v1.pt` (5.75M):** Yleiskäyttöinen MIDI → 6-kanavainen 100 Hz suoritusohjain (`pitch_dev_cents`, `amplitude`, `brightness`, `noisiness`, `onset_impulse`, `voicing`) syntetisaattoreille ja SVS v3:lle.
-- **Kannettavat Gestate WASM -kasetit (`models/wasm/` & `models/wasm_fx/`):** 25 fysikaalisen mallinnuksen `.wasm`-syntetisaattoria (mm. katedraalikuoro, erhu, theremin, Rhodes FM, Stereo Pad, viulu, tuuba, bottleneck, marimba/glockenspiel, pronssi- & monoliittikello, rummut, triangeli, Acid 303, Moog Sub, stepper-moottori, miekka & vesipisara) ja 12 stereo-WASM-efektikasettia (mm. Shimmer Reverb, Spring Tank, Tape Chorus, Leslie Rotary, Resonator Sat, Tape Loop, Tape Memory 5s, Chalk Bow, Vintage Robot, 8-Bit Crush, Posterize) ilman GPU-vaatimusta.
+- **Kannettavat Gestate WASM -kasetit (`models/wasm/` & `models/wasm_fx/`, mukana `~/super-studio-models`-paketissa):** **39** fysikaalisen mallinnuksen `.wasm`-syntetisaattoria (mm. kirkkourut, katedraalikuoro, okariina, huuliharppu, erhu, theremin, Rhodes FM, Stereo Pad, viulu, spiccato-jouset, tuuba, bottleneck, marimba/glockenspiel, Living Drums, chiptune & chip-rummut, pronssi- & monoliittikello, triangeli, Acid 303, Moog Sub, djent-kitara, sotatorvet, stepper-moottori, miekka, vesipisara & whoosh) ja **14** stereo-WASM-efektikasettia (mm. Shimmer Reverb, Spring Tank, Tape Chorus, Leslie Rotary, Resonator Sat, Tape Loop, Tape Memory 5s, Chalk Bow, Vintage Robot, 8-Bit Crush, Posterize, Waterdrop FX, Brass Wah & Micro-Fret) ilman GPU-vaatimusta.
 
 ### Keskeiset sävellys- ja tuotantotyökalut (Gesso Desktop Studio)
 - **Suomenkieliset lyriikat → 100 % legato -melodia (`✦ Mel` & `♪ Intonoi`):** Kirjoita suomenkieliset sanat ja generoi yhdellä klikkauksella 1:1 tavuihin istuva, sointuihin lukittuva legato-melodia (`Arch`, `Anthem`, `Speech`, `Fall`, `Syncop`) koko fraasiin tai valitulle iskualueelle — tai lukitse rytmi ja intonoi valitut nuotit uudelleen (`lyrics.to_melody` / `lyrics.reintonate`).
 - **Yhtenäinen `Track`-näkymä (`Timeline | Roll | Sheet`):** Sovita, miksaa ja kirjoita moniäänistä partituuria suoraan yhdelle Trackille elävillä Draft-klipeillä, haamunuoteilla, tahdikohtaisilla sävellajinvaihdoksilla, tahtilajeilla, tempokartalla ja aaltomuotoleikkauksella (`trim` / `split` / crossfades).
 - **Elektron-tyylinen Step Sequencer:** Askelkohtaiset WASM-nuppi-`P-Lock`it, deterministinen iskun todennäköisyys (**`Prob %`**) ja polymetriset rivipituudet (`5/16`, `7/16`…) sekä WASM- että neurorummuille.
-- **Mikrotonaalisuus (`.scl` & *Just Intonation*):** 11 sisäänrakennettua viritystä (`Just 5-Limit`, `Pythagorean`, `19/24/31-EDO`, `Bohlen-Pierce`, `Slendro/Pelog`…) ja drag-and-drop Scala `.scl` -tiedostot kaikille 25 WASM-syntikalle ja live-MIDI-soitolle.
+- **Mikrotonaalisuus (`.scl` & *Just Intonation*):** 11 sisäänrakennettua viritystä (`Just 5-Limit`, `Pythagorean`, `19/24/31-EDO`, `Bohlen-Pierce`, `Slendro/Pelog`…) ja drag-and-drop Scala `.scl` -tiedostot kaikille 39 WASM-syntikalle ja live-MIDI-soitolle.
 - **Sampler & Transientti-Slicer (`sampler_v1`) + Audio-to-MIDI (`♪ → Phrase`):** Pilko mikkiäänitys tai mikä tahansa Take iskujen mukaan soitettavaksi sampleriksi, tai poimi hyräilystä / laulusta puhdas kvantisoitu MIDI-fraasi (`< 1 s` CPU FFT-YIN).
 - **Nuottikuoret ("Note Shells") & Fraasiautomaatiot:** Pinottavat `Slide`, `Vibrato`, `Grace`, `Fall`, `Tremolo`, `Volume`, `Swell`, `Accent`, `Staccato` ja `Sustain` -kuoret (myös MIDI `✦ Vel→Vol` -tallennus) sekä fraasin mukana liikkuvat `knob.*`- ja `vocal.*`-automaatiokäyrät (haamunuoteilla ja lyriikoilla käyräeditorissa).
 

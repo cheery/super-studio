@@ -33,7 +33,16 @@ import wave
 
 
 def _find_gesso_watch_binary() -> Path:
-    for candidate in (Path("/home/henri/gesso/python"), Path.home() / "gesso" / "python"):
+    candidates: list[Path] = []
+    env_gesso = os.environ.get("SUPER_STUDIO_GESSO_DIR", "").strip()
+    if env_gesso:
+        p = Path(env_gesso).expanduser()
+        candidates.extend([p / "python", p])
+    candidates.extend([
+        Path(__file__).resolve().parents[2] / "gesso" / "python",
+        Path.home() / "gesso" / "python",
+    ])
+    for candidate in candidates:
         if candidate.is_dir() and str(candidate) not in sys.path:
             sys.path.insert(0, str(candidate))
             break

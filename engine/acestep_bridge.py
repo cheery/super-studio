@@ -36,7 +36,7 @@ _DEFAULT_INSTRUMENT_ADAPTER = "stage2_xl_super"
 _TAG_PREFIX_RE = re.compile(r"^\s*\[[^\]]+\]")
 
 _DEFAULT_PYTHON_CANDIDATES = (
-    Path("/home/henri/miniforge3/envs/acestep/bin/python3"),
+    Path.home() / "miniforge3" / "envs" / "acestep" / "bin" / "python3",
     Path.home() / "daw" / ".venvs" / "inpainter" / "bin" / "python",
 )
 
