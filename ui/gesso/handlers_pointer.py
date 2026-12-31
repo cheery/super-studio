@@ -844,6 +844,54 @@ class GessoPointerHandlersMixin:
                         self.audio.seek(0)
                     return
 
+            if key in ("ArrowLeft", "ArrowRight", "Left", "Right") and not ctrl and not bool(mods.get("alt")):
+                if not (
+                    self._context_menu
+                    or self.show_compose
+                    or self.show_voice_designer
+                    or self.show_projects_modal
+                    or self.show_inst_modal
+                    or self.show_export_modal
+                    or self.show_midi_modal
+                    or self.show_song_info
+                    or self.show_song_form
+                    or self.show_help
+                    or self.show_cartridge_browser
+                ):
+                    focal = self._focal_node()
+                    if focal is not None and focal.kind in ("track", "mix_board", "mix_channel", "fx_chain"):
+                        tr = focal if focal.kind == "track" else self._active_track()
+                        cur_b = float(getattr(self, "_tr_cursor_beat", None) or 0.0)
+                        direction = 1.0 if key in ("ArrowRight", "Right") else -1.0
+                        if shift and tr is not None:
+                            tr_p = tr.payload or {}
+                            base_ts = str(tr_p.get("time_sig") or "4/4")
+                            mcs = list(tr_p.get("meter_changes") or ())
+                            from core.kinds import bar_to_start_beat, beat_to_bar_and_offset
+
+                            bar_no, off_b = beat_to_bar_and_offset(cur_b, base_ts, mcs)
+                            if direction < 0 and off_b > 1e-3:
+                                tgt_bar = bar_no
+                            else:
+                                tgt_bar = max(1, bar_no + int(direction))
+                            new_b = float(bar_to_start_beat(tgt_bar, base_ts, mcs))
+                        else:
+                            new_b = cur_b + direction
+                        max_b = float(self._tr_total_beats(tr)) if tr is not None else max(32.0, cur_b + 4.0)
+                        new_b = max(0.0, min(max_b, new_b))
+                        self._set_track_cursor_beat(new_b)
+                        if tr is not None:
+                            vis_b = self._tr_visible_beats(tr)
+                            if vis_b > 1.0:
+                                if new_b < self.tr_left_beat:
+                                    self._set_tr_left_beat(max(0.0, new_b - vis_b * 0.15), tr)
+                                elif new_b > self.tr_left_beat + vis_b * 0.92:
+                                    self._set_tr_left_beat(new_b - vis_b * 0.85, tr)
+                        if self.is_playing and self.play_mode == "track" and self.audio is not None:
+                            self.audio.seek(self._track_beat_to_frame(new_b))
+                        self._render_studio(ctx)
+                        return
+
             if key == "Space":
                 focal = self._focal_node()
                 if focal is not None and focal.kind in ("track", "mix_board", "mix_channel", "fx_chain"):

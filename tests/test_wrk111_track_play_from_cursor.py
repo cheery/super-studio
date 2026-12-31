@@ -95,3 +95,57 @@ def test_wrk111_track_play_starts_from_cursor_respects_loop_and_home(tmp_path: P
             assert 0.0 <= m6["position_sec"] <= 0.20, f"Expected Home seek to 0.0s, got {m6}"
             studio.stop_playback()
         assert sr > 0
+
+
+def test_wrk130_arrow_keys_nudge_track_cursor_beat_and_bar(tmp_path: Path) -> None:
+    """WRK-130: Left/Right arrow keys nudge the orange Track cursor by ±1 beat (Shift = ±1 bar) with viewport follow."""
+    from ui.gesso_app import GessoStudioApp
+
+    with GessoStudioApp(tmp_path / "wrk130_arrow_cursor", enable_audio=True, start_audio_device=False) as studio:
+        gesso = studio.gesso
+        tr = studio._active_track()
+        assert tr is not None
+        tr_p = tr.payload_copy()
+        tr_p["length_bars"] = 16
+        tr_p["time_sig"] = "4/4"
+        tr_p["meter_changes"] = [{"bar": 3, "time_sig": "3/4"}]
+        studio.controller.update_node(tr.id, {"payload": tr_p})
+        assert studio.run_command(f"view.focus {tr.id} open_editor=true").ok
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            studio._render_studio(studio.notebook.ctx)
+            ui.apply(studio.notebook.build_update_messages())
+
+            # From unset (0.0), ArrowLeft clamps at 0.0 and ArrowRight steps +1.0 beat
+            ui.key("ArrowLeft")
+            assert studio._tr_cursor_beat == 0.0
+            ui.key("ArrowRight")
+            assert studio._tr_cursor_beat == 1.0
+            ui.key("ArrowRight")
+            assert studio._tr_cursor_beat == 2.0
+            ui.key("ArrowLeft")
+            assert studio._tr_cursor_beat == 1.0
+
+            # Shift+ArrowRight jumps cleanly by +1 bar honoring meter_changes (B1:0 -> B2:4 -> B3:8 -> B4:11!)
+            studio._set_track_cursor_beat(0.0)
+            ui.key("ArrowRight", shift=True)
+            assert studio._tr_cursor_beat == 4.0
+            ui.key("ArrowRight", shift=True)
+            assert studio._tr_cursor_beat == 8.0
+            ui.key("ArrowRight", shift=True)
+            assert studio._tr_cursor_beat == 11.0  # Bar 3 is 3/4!
+            ui.key("ArrowLeft", shift=True)
+            assert studio._tr_cursor_beat == 8.0
+
+            # Works even while Mic modal is open (updates Start readout live!)
+            studio.show_mic_modal = True
+            ui.key("ArrowRight")
+            assert studio._tr_cursor_beat == 9.0
+            studio.show_mic_modal = False
+
+            # Does NOT fire while Song Info text modal is open
+            studio.show_song_info = True
+            ui.key("ArrowRight")
+            assert studio._tr_cursor_beat == 9.0
+            studio.show_song_info = False
+
