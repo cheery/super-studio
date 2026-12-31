@@ -176,6 +176,7 @@ class GessoStudioApp(
         self.show_help: bool = False
         self.show_song_info: bool = False
         self._song_title_draft: str = ""
+        self._song_album_draft: str = ""
         self._song_notes_draft: str = ""
         self._init_projects_modal_state()
         self._init_cartridge_browser_state()

@@ -9,6 +9,18 @@
 
 ## Fixed
 
+### BUG-142: `gestate_harmonica_v1` Emits Continuous Broadband `airChiffNoise` Hiss and Flat Draw-Bend Sustain Because `perc 0.038 g` / `perc 0.034 g` Pass Seconds Instead of Decay Rate (`26–29 s` Decay!)
+- **Status:** fixed (2026-12-31)
+- **Symptom:** Discovered during global cartridge `perc` audit after `BUG-141`: `models/wasm/gestate_harmonica_v1/source.ges` lines 152–153 pass `perc 0.038 g` (draw-bend scoop) and `perc 0.034 g` (onset breath puff) instead of decay rates `26.0` / `29.0` (`1/tau`), leaving `airChiffNoise` white-noise breath puff active across entire sustained notes and holding pitch `-24 * breath` cents flat.
+- **Root cause:** Same `gestate/synth.ges::perc rate g` seconds-vs-rate confusion as `BUG-141`: `perc` takes exponential decay rate (`1/tau` in `s⁻¹`), not duration in seconds. Updated `perc 0.038 g` → `perc 26.0 g` (`~38 ms` draw-bend bloom) and `perc 0.034 g` → `perc 29.0 g` (`~34 ms` onset breath puff) in `models/wasm/gestate_harmonica_v1/source.ges`, recompiled `synth.wasm` (`v1.0.1`, sha `3cba972ab4e9`), and repacked `models/wasm/gestate_harmonica_v1.sswasm.zip`.
+- **Verification:** Added `test_bug142_harmonica_perc_decay_and_global_perc_rate_guard` in `tests/test_wrk128_pipe_organ.py` (`4 passed`) verifying `D4` sustain pitch error `-0.23 cents` (within `±3c`), sustain HF ratio `1.00×` (`200..2800 ms`), and a permanent guardrail asserting zero `models/wasm*/*/source.ges` files pass `perc < 0.2`.
+
+### BUG-141: `gestate_pipe_organ_v1` Emits Continuous Broadband White-Noise Hiss (and Flat Sustain Pitch) Because `perc 0.032 g` Passes Seconds Instead of Decay Rate (`31.25 s` Decay!)
+- **Status:** fixed (2026-12-31)
+- **Symptom:** Sustained notes on `gestate_pipe_organ_v1` (heard immediately on headphones in *Viiden sävelen katedraali*) exhibit continuous white-noise hiss throughout the entire note duration (`2000..2800 ms` `chiff_diff_rms = 0.0686` vs `dry_rms = 0.0394`, `6×` HF noise floor during sustain) and stay permanently detuned by `-6.5 * chiff` cents.
+- **Root cause:** `gestate/synth.ges::perc rate g` takes exponential decay **rate** (`1/tau` in `s⁻¹`), not duration in seconds. Passing `perc 0.032 g` in `models/wasm/gestate_pipe_organ_v1/source.ges` created a `31.25 s` decay envelope on both `pipeChiff` (`labiumNoise` white-noise breath) and `pipePitch` (onset pitch bloom), causing broadband white noise and `-6.5 * chiff` cents flat detuning to persist across the entire sustained note. Fixed `perc 0.032 g` → `perc 42.0 g` (`~24 ms` crisp baroque attack chiff) and softened `labiumNoise` mix `0.48 -> 0.14`, recompiled `synth.wasm` (`v1.0.1`, sha `92e751e746bf`), repacked `models/wasm/gestate_pipe_organ_v1.sswasm.zip`, and re-rendered all 23 clips of `~/super-studio-projects/viiden_savelen_katedraali` + `albums/tilaukset_ja_kokeilut/` WAV/MP3.
+- **Verification:** Added `test_bug141_pipe_organ_chiff_decays_cleanly_zero_sustain_white_noise` in `tests/test_wrk128_pipe_organ.py` (`3 passed in 30.11s`), measured `D4` sustain HF ratio drop from `6×` to `1.00×` (`100..2800 ms`) while retaining `1.09×` `0..40 ms` chiff onset, and ear-checked the full `2:36` re-rendered `viiden_savelen_katedraali.wav` (crystal-clear zero-hiss cathedral pipe organ across principal, mixture, and tutti registrations).
+
 ### BUG-140: Phrase Editor Play from Leftmost Visible Bar (`WRK-126`) Jumps Back to Bar 1 After First Stop Due to Inverted `seek()`/`advancing = True` Ordering (`h->held` Clobber) and Pre-Callback Auto-Scroll Yank
 - **Status:** fixed (2026-12-31)
 - **Symptom:** Scrolling a long phrase to a later bar (e.g. Bar 6+) and pressing `Space` / `▶ B#` worked once on cold start, then on subsequent plays jumped playback and/or the Piano Roll viewport back to Bar 1 (`0.0`).

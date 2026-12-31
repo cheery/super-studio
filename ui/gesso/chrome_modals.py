@@ -177,6 +177,10 @@ class GessoChromeModalsMixin:
         n = self._resolve_optional_tag("project.title")
         return n.as_text().strip() if (n is not None and n.kind == "text") else ""
 
+    def _get_song_album(self) -> str:
+        n = self._resolve_optional_tag("project.album")
+        return n.as_text().strip() if (n is not None and n.kind == "text") else ""
+
     def _get_song_notes(self) -> str:
         n = self._resolve_optional_tag("project.notes")
         return n.as_text() if (n is not None and n.kind == "text") else ""
@@ -191,17 +195,25 @@ class GessoChromeModalsMixin:
 
     def _load_song_info_drafts(self) -> None:
         self._song_title_draft = self._get_song_title()
+        self._song_album_draft = self._get_song_album()
         self._song_notes_draft = self._get_song_notes()
 
     def _flush_song_info_drafts(self, *, ctx: Any = None, toast: bool = False) -> None:
         cur_t = self._get_song_title()
+        cur_a = self._get_song_album()
         cur_n = self._get_song_notes()
         new_t = self._song_title_draft.strip()
+        new_a = self._song_album_draft.strip()
         new_n = self._song_notes_draft
+        toasted = False
         if new_t != cur_t:
             self.run_command(format_command("project.set_title", new_t), ctx=ctx, toast=toast)
+            toasted = True
+        if new_a != cur_a:
+            self.run_command(format_command("project.set_album", new_a), ctx=ctx, toast=(toast and not toasted))
+            toasted = True
         if new_n != cur_n:
-            self.run_command(format_command("project.set_notes", new_n), ctx=ctx, toast=(toast and new_t == cur_t))
+            self.run_command(format_command("project.set_notes", new_n), ctx=ctx, toast=(toast and not toasted))
 
     def _render_song_info_modal(self, ctx: Any, vw: float, vh: float) -> None:
         nb = self.notebook
@@ -209,9 +221,9 @@ class GessoChromeModalsMixin:
         ov = self.gesso.ScreenCanvas()
         C = self.gesso.Color
         mw = min(560.0, vw - 48.0)
-        mh = min(432.0, vh - 88.0)
+        mh = min(492.0, vh - 76.0)
         mx = max(24.0, (vw - mw) * 0.5)
-        my = max(54.0, (vh - mh) * 0.42)
+        my = max(46.0, (vh - mh) * 0.42)
 
         sc.hit_region("song_info_backdrop", 0.0, 0.0, vw, vh, capture_drag=False, layer=10)
         ov.rounded_rect(0.0, 0.0, vw, vh, fill=C(4, 8, 18, 155))
@@ -221,7 +233,7 @@ class GessoChromeModalsMixin:
         )
         ov.text(
             mx + 14.0, my + 10.0,
-            "¶  Song Title & Memories",
+            "¶  Song Title, Album & Memories",
             font_size=13.0, bold=True, color=C.from_hex(0x38BDF8),
         )
         nb.button(
@@ -243,19 +255,29 @@ class GessoChromeModalsMixin:
             layer=10,
         )
 
-        ov.text(mx + 16.0, my + 104.0, "Memories, Story & Liner Notes (#project.notes)", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
-        notes_h = max(112.0, mh - 224.0)
+        ov.text(mx + 16.0, my + 102.0, "Published Album (#project.album)", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        nb.text_input(
+            "song_album_in",
+            "",
+            value=self._song_album_draft,
+            placeholder="Album name(s) if published, or leave blank...",
+            rect=(mx + 16.0, my + 120.0, mw - 32.0, 30.0),
+            layer=10,
+        )
+
+        ov.text(mx + 16.0, my + 158.0, "Memories, Story & Liner Notes (#project.notes)", font_size=10.0, mono=True, color=C.from_hex(0x94A3B8))
+        notes_h = max(96.0, mh - 278.0)
         nb.text_area(
             "song_notes_in",
             "",
             value=self._song_notes_draft,
             placeholder="Write memories, stories, recording notes, or thoughts about this song...",
-            rect=(mx + 16.0, my + 122.0, mw - 32.0, notes_h),
+            rect=(mx + 16.0, my + 176.0, mw - 32.0, notes_h),
             layer=10,
         )
 
         is_seed = self._is_seed_project()
-        seed_y = my + 122.0 + notes_h + 10.0
+        seed_y = my + 176.0 + notes_h + 10.0
         nb.button(
             "btn_song_info_seed",
             "[✓]  Seed / Source project  (not an album song — excluded from catalog)"
@@ -267,13 +289,14 @@ class GessoChromeModalsMixin:
         )
 
         t_node = self._resolve_optional_tag("project.title")
+        a_node = self._resolve_optional_tag("project.album")
         n_node = self._resolve_optional_tag("project.notes")
         prov_s = (
-            f"DAG: title={t_node.id if t_node else 'new'} · notes={n_node.id if n_node else 'new'}"
+            f"DAG: title={t_node.id if t_node else 'new'} · album={a_node.id if a_node else '—'} · notes={n_node.id if n_node else 'new'}"
             + (" · ✦ SEED" if is_seed else "")
         )
         fy = my + mh - 42.0
-        ov.text(mx + 16.0, fy + 8.0, prov_s, font_size=9.2, mono=True, color=C.from_hex(0x64748B))
+        ov.text(mx + 16.0, fy + 8.0, self._trunc(prov_s, mw - 248.0, 9.2, mono=True), font_size=9.2, mono=True, color=C.from_hex(0x64748B))
         nb.button(
             "btn_song_notes_open_dag",
             "¶ Open in DAG",

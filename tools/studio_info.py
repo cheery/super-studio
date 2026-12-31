@@ -62,17 +62,20 @@ def format_project_report(project_dir: Path, *, track_id: str | None = None) -> 
     g = ProvenanceGraph.load_json(gpath)
 
     title_n = g.get_tag_node("project.title")
+    album_n = g.get_tag_node("project.album")
     notes_n = g.get_tag_node("project.notes")
     bpm_n = g.get_tag_node("project.bpm")
     key_n = g.get_tag_node("project.key")
     title = title_n.as_text() if title_n is not None else gpath.parent.name
+    album = album_n.as_text().strip() if album_n is not None else ""
     notes = notes_n.as_text().strip() if notes_n is not None else ""
     bpm = float(bpm_n.as_decimal()) if bpm_n is not None else 120.0
     key_s = key_n.as_text() if key_n is not None else "C major"
 
+    album_part = f" | Album: {album}" if album else ""
     lines: list[str] = [
         f"=== PROJECT: {title} ({gpath.parent}) ===",
-        f"BPM: {bpm:g} | Key: {key_s} | Nodes: {len(g.nodes())} | Stale: {sum(1 for n in g.nodes() if g.is_stale(n.id))}",
+        f"BPM: {bpm:g} | Key: {key_s}{album_part} | Nodes: {len(g.nodes())} | Stale: {sum(1 for n in g.nodes() if g.is_stale(n.id))}",
     ]
     if notes:
         first_note = next((ln.strip() for ln in notes.splitlines() if ln.strip()), "")

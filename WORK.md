@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Empty — ready for next item.)*
+*(Empty — ready for next task)*
 
 ## Next (Ordered Roadmap)
 
@@ -16,6 +16,11 @@
 ## Done
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-107`, `WRK-058`, `WRK-007-full`, `WRK-012`, `WRK-013`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-129: [Local] Canonical `#project.album` Project Metadata Field, Song Info & Projects UI Display, and Album Tagging Pass
+- **Because:** Musicians managing 120+ song projects across 16 albums could not see inside a project (`Song Info`, `Projects` drawer, or `studio_info.py`) which album a song had been published on, nor search projects by album name in Gesso.
+- **Spec:** *(Canonical `#project.*` text-tag extension mirroring `#project.title` / `#project.notes` / `#project.seed` with zero `v1` hash drift)*
+- **Postcondition:** Added 1-step-Undo `project.set_album` (`ui/commands.py`, `role="project_album"`, `language="fi"`), `#project.album` scanning in `engine/project_io.py`, `Published Album (#project.album)` input (`song_album_in`) + DAG footer readout in Song Info modal (`ui/gesso/{chrome_modals,handlers_editors}.py`, `ui/gesso_app.py`), album search + `◈ <Album>` metadata badge in Projects modal (`ui/gesso/projects_modal.py`), `| Album:` header readout in `tools/studio_info.py`, and `#project.album` reading + idempotent `--sync-album-tags` (`--dry-run` / non-destructive merge) + multi-track duration sum fix in `tools/album_status.py`; ran the tagging pass across all 16 albums (`116` projects stamped cleanly, verified `0` updates on idempotent re-run), visually inspected `/tmp/wrk129_{song_info,projects}_{1280,1024}.png` (zero overlap/clipping/tofu), verified by `tests/test_wrk129_project_album_metadata.py` + `tests/test_gesso_studio_headless.py` (`9 passed`), and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
 
 ### WRK-128: [Local] True Stereo Baroque & Gothic Cathedral Pipe Organ Cartridge (`gestate_pipe_organ_v1`)
 - **Because:** Super Studio's 38 WASM synth cartridges include flutes, ocarina, choir, tuba, and harmonica, but no dedicated acoustic pipe organ for pure non-electronic Bach counterpoint or dark Gothic cathedral organ works.

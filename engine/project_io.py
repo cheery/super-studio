@@ -211,6 +211,7 @@ def _inspect_project_dir(pdir: Path, *, current_resolved: Path | None, recent_ra
     if not gpath.is_file():
         return None
     title = ""
+    album = ""
     bpm = "120"
     key = ""
     is_seed = False
@@ -232,6 +233,7 @@ def _inspect_project_dir(pdir: Path, *, current_resolved: Path | None, recent_ra
             return str(pl.get("value") or "").strip()
 
         title = _tag_val("project.title")
+        album = _tag_val("project.album")
         bpm = _tag_val("project.bpm") or bpm
         key = _tag_val("project.key")
         is_seed = _tag_val("project.seed").lower() in ("1", "true", "yes", "seed")
@@ -252,6 +254,7 @@ def _inspect_project_dir(pdir: Path, *, current_resolved: Path | None, recent_ra
         "path": str(resolved),
         "dir_name": resolved.name,
         "title": title,
+        "album": album,
         "display_name": title or resolved.name,
         "bpm": bpm,
         "key": key,

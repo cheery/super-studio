@@ -236,6 +236,12 @@ class GessoEditorHandlersMixin:
             if ev.get("submitted"):
                 self._flush_song_info_drafts(ctx=ctx, toast=True)
 
+        @nb.on_change("song_album_in")
+        def _on_song_album_in(ctx: Any, ev: dict[str, Any]) -> None:
+            self._song_album_draft = str(ev.get("value", ""))
+            if ev.get("submitted"):
+                self._flush_song_info_drafts(ctx=ctx, toast=True)
+
         @nb.on_change("song_notes_in")
         def _on_song_notes_in(ctx: Any, ev: dict[str, Any]) -> None:
             self._song_notes_draft = str(ev.get("value", ""))

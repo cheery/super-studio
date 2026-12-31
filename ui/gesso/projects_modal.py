@@ -191,6 +191,7 @@ class GessoProjectsModalMixin:
                 q in str(p.get("display_name", "")).lower()
                 or q in str(p.get("dir_name", "")).lower()
                 or q in str(p.get("key", "")).lower()
+                or q in str(p.get("album", "")).lower()
             ):
                 continue
             out.append({**p, "is_favorite": is_fav})
@@ -261,7 +262,7 @@ class GessoProjectsModalMixin:
             "proj_search_in",
             "",
             value=self._proj_search,
-            placeholder="Filter projects by title, folder, or key...",
+            placeholder="Filter by title, album, folder, or key...",
             rect=(mx + 14.0, my + 74.0, max(120.0, srch_w), 26.0),
             layer=10,
         )
@@ -340,7 +341,10 @@ class GessoProjectsModalMixin:
                 name_s = str(it.get("display_name") or it.get("dir_name") or "")
                 folder_s = str(it.get("dir_name") or "")
                 title_part = f"{name_s}  ({folder_s})" if name_s != folder_s else folder_s
+                album_s = str(it.get("album") or "").strip()
                 meta_part = f"{it.get('bpm', '120')} BPM · {it.get('key') or '—'} · {it.get('clip_count', 0)} clips"
+                if album_s:
+                    meta_part = f"{meta_part} · ◈ {album_s}"
                 is_fav = bool(it.get("is_favorite"))
                 is_seed = bool(it.get("is_seed"))
                 txt_max_w = mw - (286.0 if is_seed else 230.0)

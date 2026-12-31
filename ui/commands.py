@@ -766,6 +766,19 @@ class CommandBus(CmdTrackRecipesMixin, CmdTuningMixin, CmdStepElektronMixin, Cmd
             disp = val.strip() or "(untitled)"
             return f"Song title -> {disp}", res, bool(res.get("changed")), format_command("project.set_title", val.strip())
 
+        if v == "project.set_album":
+            val = str(kw["value"]) if "value" in kw else (" ".join(args) if args else "")
+            res = c.command_set_project_text(
+                "project.album",
+                val.strip(),
+                role="project_album",
+                default_name="Published Album",
+                language="fi",
+            )
+            self._call_hook("on_graph_changed")
+            disp = val.strip() or "(none)"
+            return f"Published album -> {disp}", res, bool(res.get("changed")), format_command("project.set_album", val.strip())
+
         if v == "project.set_notes":
             val = str(kw["value"]) if "value" in kw else (" ".join(args) if args else "")
             res = c.command_set_project_text(

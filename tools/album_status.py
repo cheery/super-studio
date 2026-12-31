@@ -115,7 +115,35 @@ class ProjectStatus:
     modified_date: str
     category: str  # "uncollected" | "in_album" | "album_container" | "sketch_empty"
     albums: tuple[str, ...]
+    album_tag: str = ""
     notes: str = ""
+
+
+def _split_album_tag(raw: str) -> list[str]:
+    """Split a `#project.album` string into ordered unique non-empty album titles."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,;\n]+", str(raw or "")):
+        item = part.strip()
+        if not item:
+            continue
+        k = item.casefold()
+        if k not in seen:
+            seen.add(k)
+            out.append(item)
+    return out
+
+
+def _merge_album_names(existing: str, additions: list[str], *, overwrite: bool = False) -> str:
+    """Merge manifest album titles into an existing `#project.album` value without losing manual entries."""
+    base = [] if overwrite else _split_album_tag(existing)
+    seen = {x.casefold() for x in base}
+    for name in additions:
+        item = str(name or "").strip()
+        if item and item.casefold() not in seen:
+            seen.add(item.casefold())
+            base.append(item)
+    return ", ".join(base)
 
 
 def _extract_project_from_source_wav(raw_path: str) -> str:
@@ -159,6 +187,7 @@ def scan_albums(albums_dir: Path, *, include_sketches: bool = False) -> list[Alb
         title = str(manifest.get("album") or manifest.get("title") or d.name).strip()
         status = str(manifest.get("status") or (meta_fallback or {}).get("status") or "").strip()
         dur_sec = float(manifest.get("duration_sec") or (meta_fallback or {}).get("duration_sec") or 0.0)
+        need_sum_dur = dur_sec <= 0.0
         keys: set[str] = set()
         tracks = manifest.get("tracks") or []
         for t in tracks:
@@ -172,7 +201,7 @@ def scan_albums(albums_dir: Path, *, include_sketches: bool = False) -> list[Alb
                 nk = _norm_slug(str(t.get(field) or ""))
                 if nk:
                     keys.add(nk)
-            if dur_sec <= 0.0 and t.get("duration_sec"):
+            if need_sum_dur and t.get("duration_sec"):
                 try:
                     dur_sec += float(t["duration_sec"])
                 except Exception:
@@ -241,6 +270,11 @@ def _inspect_project(proj_dir: Path, album_key_map: dict[str, list[str]]) -> Pro
     if isinstance(notes_n, dict):
         np_n = notes_n.get("payload") or {}
         notes_s = str(np_n.get("text") or np_n.get("value") or "").strip()
+    album_tag_s = ""
+    album_n = _tag_node("project.album")
+    if isinstance(album_n, dict):
+        ap_n = album_n.get("payload") or {}
+        album_tag_s = str(ap_n.get("text") or ap_n.get("value") or "").strip()
 
     # Track stats (prefer `track_song`, else track with most clips)
     tracks = [n for n in node_map.values() if isinstance(n, dict) and n.get("kind") == "track"]
@@ -290,16 +324,22 @@ def _inspect_project(proj_dir: Path, album_key_map: dict[str, list[str]]) -> Pro
             bars = max(bars, int(math.ceil(max_beat / bpb)))
             est_sec = (max_beat * 60.0) / bpm
 
-    # Match against albums via folder slug OR normalized project title
+    # Match against albums via folder slug, normalized project title, or explicit `#project.album` tag
     cand_keys = {_norm_slug(proj_dir.name)}
     tk = _norm_slug(title_s)
     if tk:
         cand_keys.add(tk)
     matched_albums: list[str] = []
-    for ck in cand_keys:
+    seen_alb: set[str] = set()
+    for ck in sorted(cand_keys):
         for alb_name in album_key_map.get(ck, ()):
-            if alb_name not in matched_albums:
+            if alb_name.casefold() not in seen_alb:
+                seen_alb.add(alb_name.casefold())
                 matched_albums.append(alb_name)
+    for tag_alb in _split_album_tag(album_tag_s):
+        if tag_alb.casefold() not in seen_alb:
+            seen_alb.add(tag_alb.casefold())
+            matched_albums.append(tag_alb)
 
     seed_n = _tag_node("project.seed")
     seed_val = ""
@@ -335,8 +375,116 @@ def _inspect_project(proj_dir: Path, album_key_map: dict[str, list[str]]) -> Pro
         modified_date=mtime,
         category=category,
         albums=tuple(matched_albums),
+        album_tag=album_tag_s,
         notes=notes_s,
     )
+
+
+def _write_project_album_tag(studio_file: Path, album_value: str) -> bool:
+    """Persist `#project.album` into `studio.json` via canonical `ProvenanceGraph` nodes."""
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from core import ProvenanceGraph
+
+    g = ProvenanceGraph.load_json(studio_file)
+    try:
+        node = g.resolve_tag("project.album")
+    except KeyError:
+        node = None
+    val = str(album_value).strip()
+    if node is not None and node.kind == "text" and node.is_editable:
+        if node.as_text().strip() == val:
+            return False
+        p = node.payload_copy()
+        p["value"] = val
+        if not p.get("role"):
+            p["role"] = "project_album"
+        g.update_node(node.id, p)
+    else:
+        created = g.create_node(
+            "text",
+            {"value": val, "language": "fi", "role": "project_album"},
+            name="Published Album",
+            label="Published Album",
+        )
+        g.bind_tag("project.album", created.id)
+    g.save_json(studio_file)
+    return True
+
+
+def sync_album_tags(
+    projects_dir: Path,
+    albums_dir: Path,
+    *,
+    include_sketches: bool = False,
+    dry_run: bool = False,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Stamp canonical `#project.album` metadata on every project matched in `albums/` manifests."""
+    albums = scan_albums(albums_dir, include_sketches=include_sketches)
+    album_key_map: dict[str, list[str]] = {}
+    for alb in albums:
+        for k in alb.track_keys:
+            album_key_map.setdefault(k, [])
+            if alb.title not in album_key_map[k]:
+                album_key_map[k].append(alb.title)
+
+    updated: list[dict[str, str]] = []
+    unchanged: list[str] = []
+    unmatched: list[str] = []
+
+    if projects_dir.is_dir():
+        for d in sorted(projects_dir.iterdir()):
+            if not d.is_dir() or d.name.startswith("."):
+                continue
+            sf = d / "studio.json"
+            if not sf.is_file():
+                continue
+            st = _inspect_project(d, album_key_map)
+            if st is None:
+                continue
+            # Only stamp albums backed by album manifests (preserving any extra manual tag entries).
+            cand_keys = {_norm_slug(d.name)}
+            tk = _norm_slug(st.title)
+            if tk:
+                cand_keys.add(tk)
+            manifest_albums: list[str] = []
+            seen_m: set[str] = set()
+            for ck in sorted(cand_keys):
+                for alb_name in album_key_map.get(ck, ()):
+                    if alb_name.casefold() not in seen_m:
+                        seen_m.add(alb_name.casefold())
+                        manifest_albums.append(alb_name)
+            if not manifest_albums:
+                unmatched.append(d.name)
+                continue
+            new_val = _merge_album_names(st.album_tag, manifest_albums, overwrite=overwrite)
+            if new_val == st.album_tag.strip():
+                unchanged.append(d.name)
+                continue
+            if not dry_run:
+                _write_project_album_tag(sf, new_val)
+            updated.append({
+                "dir_name": d.name,
+                "title": st.title,
+                "old_album": st.album_tag,
+                "new_album": new_val,
+            })
+
+    return {
+        "projects_dir": str(projects_dir),
+        "albums_dir": str(albums_dir),
+        "dry_run": bool(dry_run),
+        "updated_count": len(updated),
+        "unchanged_count": len(unchanged),
+        "unmatched_count": len(unmatched),
+        "updated": updated,
+        "unchanged": unchanged,
+        "unmatched": unmatched,
+    }
 
 
 def build_inventory(
@@ -468,7 +616,8 @@ def format_report(inv: dict[str, Any], *, show_all: bool = False) -> str:
             lines.append("\nJO ALBUMISSA:")
             for p in inv["in_album"]:
                 m_str = _fmt_meter(p.get("time_sig", "4/4"), p.get("meters") or ())
-                lines.append(f"  ✓ {p['dir_name']:<26} [{m_str:<7}] -> {', '.join(p['albums'])}")
+                tag_mark = "◈" if str(p.get("album_tag") or "").strip() else "○"
+                lines.append(f"  {tag_mark} {p['dir_name']:<26} [{m_str:<7}] -> {', '.join(p['albums'])}")
 
     return "\n".join(lines)
 
@@ -480,12 +629,39 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--albums-dir", type=Path, default=repo_root / "albums")
     ap.add_argument("--all", action="store_true", help="Also list songs already in albums, empty sketches & *_album containers")
     ap.add_argument("--include-sketches", action="store_true", help="Include *_sketsialbumi folders when scanning albums")
+    ap.add_argument("--sync-album-tags", action="store_true", help="Stamp canonical #project.album tags onto all matched projects")
+    ap.add_argument("--dry-run", action="store_true", help="Preview --sync-album-tags changes without writing studio.json")
+    ap.add_argument("--overwrite-album-tags", action="store_true", help="Replace existing #project.album instead of merging")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary")
     args = ap.parse_args(argv)
 
+    proj_root = args.projects_dir.expanduser().resolve()
+    alb_root = args.albums_dir.expanduser().resolve()
+
+    if args.sync_album_tags:
+        res = sync_album_tags(
+            proj_root,
+            alb_root,
+            include_sketches=args.include_sketches,
+            dry_run=args.dry_run,
+            overwrite=args.overwrite_album_tags,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            mode = "DRY-RUN " if res["dry_run"] else ""
+            print(
+                f"=== {mode}SYNC #project.album: {res['updated_count']} päivitetty | "
+                f"{res['unchanged_count']} ennallaan | {res['unmatched_count']} ilman albumia ==="
+            )
+            for item in res["updated"]:
+                old_s = f" (oli: {item['old_album']})" if item["old_album"] else ""
+                print(f"  ◈ {item['dir_name']:<28} -> {item['new_album']}{old_s}")
+        return 0
+
     inv = build_inventory(
-        args.projects_dir.expanduser().resolve(),
-        args.albums_dir.expanduser().resolve(),
+        proj_root,
+        alb_root,
         include_sketches=args.include_sketches,
     )
     if args.json:

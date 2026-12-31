@@ -127,3 +127,82 @@ def test_wrk128_windchest_stereo_stops_chiff_and_zero_idle_rms():
     ):
         aud = _render(chord, preset_id=pid)
         assert float(np.max(np.abs(aud))) > 0.10
+
+
+def test_bug141_pipe_organ_chiff_decays_cleanly_zero_sustain_white_noise():
+    """BUG-141: `perc 42.0 g` (~24 ms) must confine labium breath chiff to onset, with zero white-noise hiss on sustain."""
+    note = [{"start_beat": 0.0, "dur_beats": 4.0, "pitch": 62, "velocity": 100}]
+    base = {"sub_16": 0.0, "mixture": 0.0, "reed": 0.0, "cathedral": 0.0}
+    a0 = _render(note, extra_knobs={**base, "chiff": 0.0}, bpm=80.0, length_bars=2)[:, 0]
+    a1 = _render(note, extra_knobs={**base, "chiff": 1.0}, bpm=80.0, length_bars=2)[:, 0]
+    sr = 48000
+
+    def _hf_rms(x: np.ndarray) -> float:
+        sp = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+        fr = np.fft.rfftfreq(len(x), 1.0 / sr)
+        return float(np.sqrt(np.mean(sp[fr > 2000.0]) / (len(x) + 1e-9)))
+
+    # Onset (0..40 ms): audible baroque chiff transient
+    on0 = _hf_rms(a0[: int(0.04 * sr)])
+    on1 = _hf_rms(a1[: int(0.04 * sr)])
+    assert on1 > on0 * 1.03, f"Expected subtle onset chiff transient (on0={on0:.6f}, on1={on1:.6f})"
+
+    # Sustain (250..2000 ms): strictly clean — zero broadband white-noise hiss!
+    su0 = _hf_rms(a0[int(0.25 * sr) : int(2.0 * sr)])
+    su1 = _hf_rms(a1[int(0.25 * sr) : int(2.0 * sr)])
+    assert su1 <= su0 * 1.03, f"BUG-141 regression: sustain white-noise hiss detected (su0={su0:.6f}, su1={su1:.6f})"
+
+
+def test_bug142_harmonica_perc_decay_and_global_perc_rate_guard():
+    """BUG-142: `gestate_harmonica_v1` holds concert pitch & decays onset puff; no cartridge passes seconds (< 0.2) to `perc`."""
+    import re
+
+    # 1. Global regression guard: `gestate/synth.ges::perc rate g` takes decay rate `1/tau` in s^-1.
+    #    Passing values < 0.2 (e.g. 0.032 s) produces > 5 s runaway sustain envelopes (`BUG-141`/`BUG-142`).
+    bad_perc: list[str] = []
+    for src_path in sorted((REPO_ROOT / "models").glob("wasm*/*/source.ges")):
+        for ln, line in enumerate(src_path.read_text(encoding="utf-8").splitlines(), 1):
+            for m in re.finditer(r"\bperc\s+([0-9]*\.?[0-9]+)", line):
+                if float(m.group(1)) < 0.2:
+                    bad_perc.append(f"{src_path.relative_to(REPO_ROOT)}:{ln}: {line.strip()}")
+    assert not bad_perc, f"Suspiciously small perc rate (< 0.2 s^-1, seconds-vs-rate bug?): {bad_perc}"
+
+    # 2. Harmonica v1.0.1 concert pitch & clean sustain HF ratio with high `breath=0.90`
+    cart = load_cartridge(REPO_ROOT / "models" / "wasm" / "gestate_harmonica_v1")
+    eng = WasmSynthEngine()
+    notes = [{"start_beat": 0.0, "dur_beats": 6.0, "pitch": 62, "velocity": 100}]
+    sr = 48000
+
+    def _ren_harp(br: float) -> np.ndarray:
+        req = RenderRequest(
+            phrase_notes=notes,
+            length_bars=2,
+            bpm=120.0,
+            key="D minor",
+            voice_name="Harmonica",
+            voice_role="lead",
+            caption="BUG-142 test",
+            model_ref=cart.id,
+            sample_rate=sr,
+            params={"cartridge_id": cart.id, "breath": br, "vibrato": 0.0, "tremolo": 0.0, "grit": 0.0, "space": 0.0, "cup": 0.6},
+        )
+        return eng.render(req).audio.mean(axis=1)
+
+    m_hi = _ren_harp(0.90)
+    m_lo = _ren_harp(0.00)
+    seg = m_hi[int(0.5 * sr) : int(2.5 * sr)]
+    sp = np.abs(np.fft.rfft(seg * np.hanning(len(seg)), n=len(seg) * 4))
+    fr = np.fft.rfftfreq(len(seg) * 4, 1.0 / sr)
+    mask = (fr >= 240.0) & (fr <= 350.0)
+    f_peak = float(fr[mask][np.argmax(sp[mask])])
+    cents = 1200.0 * np.log2(f_peak / 293.6647679)
+    assert abs(cents) < 3.0, f"BUG-142 regression: harmonica sustain detuned by {cents:+.2f} cents"
+
+    # Sustain HF energy (200..2800 ms, > 3.5 kHz) must not blow up with `breath=0.90`
+    sh = np.abs(np.fft.rfft(m_hi[int(0.2 * sr) : int(2.8 * sr)]))
+    sl = np.abs(np.fft.rfft(m_lo[int(0.2 * sr) : int(2.8 * sr)]))
+    f_su = np.fft.rfftfreq(int(2.6 * sr), 1.0 / sr)
+    m_hf = f_su >= 3500.0
+    assert float(np.sqrt(np.mean(sh[m_hf] ** 2))) <= float(np.sqrt(np.mean(sl[m_hf] ** 2))) * 1.05
+
+
