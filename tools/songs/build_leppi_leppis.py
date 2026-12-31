@@ -42,7 +42,7 @@ from ui.server import StudioApp
 PROJ_DIR = Path.home() / "super-studio-projects" / "leppi_leppis"
 BPM = 92.0
 KEY = "C major"
-ALBUM_TITLE = "Eppi Kettu ja ystävät"
+ALBUM_TITLE = "Eppi Kettu seikkailee"
 SINGER_REF = REPO_ROOT / "models" / "voices" / "fi_bass_folk.flac"
 
 # ── Exact Lyrics & 1:1 Aligned 3/4 Waltz Melody (Strictly G2=43 .. G3=55, 1 Octave!) ──
