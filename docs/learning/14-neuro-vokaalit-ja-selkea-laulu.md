@@ -69,8 +69,9 @@ Neuro-malli noudattaa suomen foneemikestoja tarkasti, mutta säveltäjän kirjoi
    - Jos laitat sanan `"kulkee"` niin että `"kul"` on puolinuotti ja `"kee"` on kahdeksasosa, laulu kuulostaa luonnottomalta. Käännä se toisin päin (`kul` 1/8 → `kee` 1/4 tai 1/2)!
 3. **Geminaatat (`kk`, `pp`, `tt`, `ll`, `ss`):**
    - Kaksoiskonsonantti vaatii n. `145–165 ms` sulkuaikaa. Anna geminaattasanoille (`"pikkuhiljaa"`, `"hiljaisuus"`, `"syttyy"`) vähintään **`280–350 ms/tavu`** jotta kaksoiskonsonantti erottuu terävästi.
-4. **Hengitystauot (`0.5–1.0` iskua):**
-   - Vaikka `word_boundary_clarity` lisää pieniä `65–105 ms` sanaraja-alukkeita, aito **`0.5` iskun tauko** (pilkun tai säkeenlopun kohdalla) parantaa sekä sävelpuhtautta (`oct 0.962 → 0.983`) että inhimillistä fraseerausta.
+4. **Hengitystauot (`0.5` iskua neuro-laululle, `1.0–2.0` iskua ihmislaulajalle!):**
+   - Vaikka `word_boundary_clarity` lisää pieniä `65–105 ms` sanaraja-alukkeita, aito **`0.5` iskun tauko** (pilkun tai säkeenlopun kohdalla) parantaa neuro-laulun sävelpuhtautta (`oct 0.962 → 0.983`).
+   - **Jos biisiä laulaa myös oikea ihminen** (esim. *Guide-Vocal Shadowing* -äänityksessä), `0.5` iskua (`~0.3 s`) on kuitenkin liian lyhyt mukavaan sisäänhengitykseen, kun taas yli `3` iskun tyhjä tauko tuntuu helposti oudolta. Tähtää säkeiden väliin **`1.0 – 2.0` iskun (`0.65 – 1.3 s`)** hengitystaskuun (lyhentämällä rivin viimeistä pitkää nuottia `0.5` iskua) ja täytä pidemmät tauot kevyellä soitinvastauksella!
 5. **Tahtilajit (`3/4`, `6/8`, `4/4`):**
    - `6/8`-tahtilajissa (`120 BPM`) 1/8-nuotti on `250 ms` (turvallinen!), mutta `160 BPM`:ssä jo `188 ms` (kiireinen). Jos tempo on nopea, kirjoita `6/8`-melodia pääosin pisteellisille neljäsosille ja harvoille kahdeksasosille (`3 + 3` -keinu).
 

@@ -46,8 +46,10 @@ Usein lastenlaulut nuotinnetaan liian korkealle aikuiselle miehelle tai liian ma
    - Esimerkki *Eppi Kettu* -laulusta:
      - Rivi 1 (*"Ep-pi ket-tu met-sä-ta-ri-noi-den maa"*) → avautuu ylös `F#3–G3–F#3–E3` (jännitys jää ilmaan).
      - Rivi 2 (*"seik-kai-lus-sa sun sy-dä-me-si va-lon saa"*) → laskeutuu lämpimästi `D3`:een (koti!).
-3. **Säkeiden väliin leikkipaikka ja hengitystauko (`1–2` iskua):**
-   - Lapsi tarvitsee pienen hengityshetken rivien väliin. Täytä tuo tauko **satuhahmo-soittimella** — esim. okariinan 3-nuottinen iloinen kurkkaus tai kellopelin kipinä. Lapsi alkaa nopeasti odottaa tätä "vastausääntä"!
+3. **Säkeiden väliin riittävä hengitystauko ja leikkipaikka (`1.0–2.0` iskua):**
+   - **Hengityksen kaupankäynti (oikean laulajan testi!):** `0.5` iskun tauko (`~0.3 s`) riittää neuro-laulajalle, mutta **oikealle ihmislaulajalle ja lapselle se on liian tiukka** — uuteen riviin joutuu haukkaamaan kiireellä. Yli `3–4` iskun tyhjä tauko taas alkaa tuntua oudolta tai katkonaiselta.
+   - **Kultainen *sweet spot*:** **`1.0 – 2.0` iskua (`~0.65 – 1.3 s`)** säkeiden välissä. Helpoin temppu on lopettaa edellisen rivin viimeinen pitkä vokaali `0.5` iskua aikaisemmin (esim. `1.5` iskun sijaan `1.0` isku), jolloin seuraavan tahdin 1. iskulle jää luonteva `1.0` iskun hengitys ilman että biisi hidastuu.
+   - Täytä `1.5–2.0` iskun hengitystasku **satuhahmo-soittimella** — esim. okariinan 3-nuottinen iloinen kurkkaus tai kellopelin kipinä. Silloin tauko ei koskaan tunnu tyhjältä, ja lapsi alkaa odottaa tuota "vastausääntä"!
 4. **Kertosäkeen "hymykliimaksi":**
    - Kun kertosäe alkaa (*"Hei Ep-pi kat-so tai-vaan-ran-taa!"*), nosta melodian painopiste 2–3 säveltä ylemmäs (`F#3–G3–A3`), ja avaa taustaan kellopeli tai jousilämpö. Näin kertosäe tuntuu auringonpaisteelta ilman että äänenvoimakkuutta tarvitsee huudattaa.
 5. **Suomen prosodia kuntoon (katso myös [opas 14](14-neuro-vokaalit-ja-selkea-laulu.md)):**
