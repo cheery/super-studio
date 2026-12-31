@@ -490,8 +490,8 @@ class GessoScoreRollMixin:
                     self._warm_score_sig = None
                 if self.audio is not None:
                     self.audio.set_transport_gates(mix_enabled=True, notes_enabled=(not ok))
-                    self.audio.seek(0)
                     self.audio.advancing = True
+                    self.audio.seek(0)
                     self.audio.playing = True
                 self._play_loading = False
                 self.is_playing = True
@@ -516,8 +516,8 @@ class GessoScoreRollMixin:
         ssig = self._active_score_live_sig()
         if ssig is not None and self._warm_score_sig == ssig and sf == 0 and self.audio is not None:
             self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
-            self.audio.seek(0)
             self.audio.advancing = True
+            self.audio.seek(0)
             self.audio.playing = True
             self._live_score_sig = ssig
             self.is_playing = True

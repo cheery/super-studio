@@ -365,8 +365,8 @@ class GessoAudioMixin(GessoAudioTrackMixin):
         pub_len = self._publish_preview_audio(pcm, fallback_key="wasm_audition", trim_db=-6.0, start_frame=0)
         self.audio.set_transport_gates(mix_enabled=True, notes_enabled=False)
         self.audio.set_loop(0, max(1, pub_len))
-        self.audio.seek(0)
         self.audio.advancing = True
+        self.audio.seek(0)
         self.audio.playing = True
         self.play_mode = "realization"
         self.is_playing = True
@@ -1189,6 +1189,60 @@ class GessoAudioMixin(GessoAudioTrackMixin):
 
     def _set_pr_left_beat(self, val: float) -> None:
         self.pr_left_beat = max(self._pr_min_beat(), min(self._pr_max_left_beat(), float(val)))
+
+    def _phrase_view_start_active(self) -> bool:
+        """True when Phrase Editor's horizontally scrolled timeline should anchor playback (`WRK-126`)."""
+        if self.view_mode != "editor":
+            return False
+        focal = self._focal_node()
+        if focal is None or focal.kind != "phrase":
+            return False
+        return self.phrase_view_mode in ("piano", "steps")
+
+    def _phrase_visible_start_beat(self, phrase: Node | None = None) -> float:
+        """Return the beat of the leftmost bar completely visible in Phrase Editor (`WRK-126`)."""
+        p = phrase if phrase is not None else self._active_phrase()
+        if p is None:
+            return 0.0
+        bpb = max(0.25, float(self._phrase_bpb(p)))
+        core_beats = max(bpb, float(p.payload.get("length_bars", 4.0)) * bpb)
+        total_beats = max(core_beats, self._pr_total_beats())
+        if self.phrase_view_mode == "steps":
+            sb = max(0, int(getattr(self, "step_bar_idx", 0))) * bpb
+            return round(sb, 4) if 1e-4 < sb < total_beats - 1e-4 else 0.0
+        left_b = float(self.pr_left_beat)
+        if left_b <= 1e-4:
+            return 0.0
+        vis_beats = self._pr_visible_beats()
+        right_b = left_b + vis_beats
+        bar_idx = int(math.ceil((left_b - 1e-4) / bpb))
+        cand_b = bar_idx * bpb
+        if cand_b < total_beats - 1e-4 and cand_b + bpb <= right_b + 1e-4:
+            return round(cand_b, 4)
+        if cand_b < total_beats - 1e-4:
+            return round(cand_b, 4)
+        fb = max(0.0, int(math.floor(left_b / bpb)) * bpb)
+        return round(fb, 4) if fb < total_beats - 1e-4 else 0.0
+
+    def _phrase_visible_start_frame(self, phrase: Node | None = None) -> int:
+        """Convert `_phrase_visible_start_beat()` into a safe audio frame in the melody buffer (`WRK-126`)."""
+        if self.audio is None:
+            return 0
+        p = phrase if phrase is not None else self._active_phrase()
+        if p is None:
+            return 0
+        vis_b = self._phrase_visible_start_beat(p)
+        if vis_b <= 1e-4:
+            return 0
+        bpm = max(30.0, float(self._get_bpm()))
+        bpb = max(0.25, float(self._phrase_bpb(p)))
+        lead_b = self._phrase_lead_beats(p)
+        tail_b = self._phrase_tail_beats(p)
+        length_bars = float(p.payload.get("length_bars", 4.0))
+        span_beats = lead_b + length_bars * bpb + tail_b
+        max_frames = max(1, int(round(span_beats * (60.0 / bpm) * self.audio.sample_rate)))
+        frame = int(round((lead_b + vis_b) * (60.0 / bpm) * self.audio.sample_rate))
+        return max(0, min(max_frames - 1, frame))
 
     def _hscroll_from_local_x(self, lx: float) -> None:
         _px, _py, pw, _ph = self._pr_rect

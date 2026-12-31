@@ -609,6 +609,9 @@ class LiveAudioEngine:
         self._current_slot = _SlotAllocation(self.lib, self.sample_rate)
         self._retired_slots: list[tuple[_SlotAllocation, int]] = []
         self._channel_index: dict[str, int] = {}
+        self._pending_seek_frame: int | None = None
+        self._pending_seek_base_pos: int = 0
+        self._pending_seek_deadline: float = 0.0
         self._audition_pcm_keepalive: deque[np.ndarray] = deque(maxlen=256)
         self.lib.gestate_host_install(
             self._host, self._render_addr, self._mix_addr, self._current_slot.ptr
@@ -1062,10 +1065,27 @@ class LiveAudioEngine:
     def advancing(self, on: bool) -> None:
         if not self._closed:
             self.lib.gestate_host_advancing(self._host, 1 if on else 0)
+            if on and self._pending_seek_frame is not None:
+                # Re-apply any pending seek so C `h->held` never clobbers it (`BUG-140`).
+                self.lib.gestate_host_seek(self._host, self._pending_seek_frame)
 
     @property
     def position(self) -> int:
-        return 0 if self._closed else int(self.lib.gestate_host_position(self._host))
+        if self._closed:
+            return 0
+        c_pos = int(self.lib.gestate_host_position(self._host))
+        pend = self._pending_seek_frame
+        if pend is not None:
+            now = time.monotonic()
+            if (
+                abs(c_pos - pend) <= 8192
+                or (c_pos != self._pending_seek_base_pos and c_pos >= pend)
+                or now >= self._pending_seek_deadline
+            ):
+                self._pending_seek_frame = None
+                return c_pos
+            return pend
+        return c_pos
 
     @property
     def position_sec(self) -> float:
@@ -1085,7 +1105,15 @@ class LiveAudioEngine:
 
     def seek(self, frame: int) -> None:
         if not self._closed:
-            self.lib.gestate_host_seek(self._host, max(0, int(frame)))
+            target = max(0, int(frame))
+            cur_c = int(self.lib.gestate_host_position(self._host))
+            self.lib.gestate_host_seek(self._host, target)
+            if target != cur_c:
+                self._pending_seek_frame = target
+                self._pending_seek_base_pos = cur_c
+                self._pending_seek_deadline = time.monotonic() + 0.25
+            else:
+                self._pending_seek_frame = None
 
     def seek_sec(self, sec: float) -> None:
         self.seek(int(round(max(0.0, float(sec)) * self.sample_rate)))

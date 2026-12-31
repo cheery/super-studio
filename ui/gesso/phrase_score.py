@@ -84,6 +84,7 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
         self._draw_pr_tail_ruler(
             sc, C, phrase, grid_x=grid_x, ruler_y=ruler_y, px=px, pw=pw,
         )
+        vis_start_b = self._phrase_visible_start_beat(phrase)
         bar_idx = max(0, int(math.floor(self.pr_left_beat / max(0.25, bpb))))
         while True:
             b_start = bar_idx * bpb
@@ -93,15 +94,17 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             if bx_bar > px + pw:
                 break
             kc_k = pr_kc_by_bar.get(bar_idx + 1)
+            is_play_start = vis_start_b > 1e-4 and abs(b_start - vis_start_b) < 1e-3
             if bx_bar >= grid_x - 2.0:
-                sc.rounded_rect(bx_bar, ruler_y, 1.5, PR_RULER_H, fill=C.from_hex(0xC084FC if kc_k else 0x475569))
+                bar_col = 0x22C55E if is_play_start else (0xC084FC if kc_k else 0x475569)
+                sc.rounded_rect(bx_bar, ruler_y, 2.0 if is_play_start else 1.5, PR_RULER_H, fill=C.from_hex(bar_col))
                 if kc_k:
                     short_k = kc_k.replace(" major", " maj").replace(" minor", " min")
-                    b_lbl = f"B{bar_idx + 1} · {short_k}"
+                    b_lbl = f"{'▶' if is_play_start else ''}B{bar_idx + 1} · {short_k}"
                     pill_w = min(max(44.0, len(b_lbl) * 5.5 + 8.0), max(36.0, bpb * self.pr_px_per_beat - 4.0))
                     sc.rounded_rect(
                         bx_bar + 2.0, ruler_y + 2.0, pill_w, PR_RULER_H - 4.0, corner_radius=3.0,
-                        fill=C(168, 85, 247, 78), border_width=0.9, border_color=C.from_hex(0xC084FC),
+                        fill=C(168, 85, 247, 78), border_width=0.9, border_color=C.from_hex(0x22C55E if is_play_start else 0xC084FC),
                     )
                     sc.text(
                         bx_bar + 5.0, ruler_y + 3.5,
@@ -109,8 +112,11 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
                         font_size=8.5, mono=True, bold=True, color=C.from_hex(0xF3E8FF),
                     )
                 else:
-                    b_lbl = f"B1 {ts}" if bar_idx == 0 else f"B{bar_idx + 1}"
-                    sc.text(bx_bar + 3.0, ruler_y + 4.0, b_lbl, font_size=8.5, mono=True, color=C.from_hex(0x94A3B8))
+                    b_lbl = f"B1 {ts}" if bar_idx == 0 else (f"▶B{bar_idx + 1}" if is_play_start else f"B{bar_idx + 1}")
+                    sc.text(
+                        bx_bar + 3.0, ruler_y + 4.0, b_lbl, font_size=8.5, mono=True, bold=is_play_start,
+                        color=C.from_hex(0x4ADE80 if is_play_start else 0x94A3B8),
+                    )
             b_i = 1.0
             while b_i < bpb - 1e-4:
                 bx_b = grid_x + (b_start + b_i - self.pr_left_beat) * self.pr_px_per_beat

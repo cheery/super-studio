@@ -1385,6 +1385,14 @@ class GessoEditorHandlersMixin:
                 val = round(float(ctx.value("voice_wasm_expr")), 2)
                 self._stage_wasm_slider_change(v.id, "expression", val, ctx=ctx)
 
+        @nb.on_click("btn_wasm_rand_knobs")
+        def _on_wasm_rand_knobs(ctx: Any) -> None:
+            v = self._active_voice()
+            if v is not None and v.is_editable:
+                self._wasm_pending_kwargs.pop(v.id, None)
+                self.run_command(format_command("voice.update", v.id, randomize_knobs=True), ctx=ctx)
+                self._schedule_wasm_live_recompute(v.id)
+
         @nb.on_click("btn_wasm_reset_knobs")
         def _on_wasm_reset_knobs(ctx: Any) -> None:
             v = self._active_voice()

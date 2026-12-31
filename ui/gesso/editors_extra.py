@@ -474,10 +474,15 @@ class GessoExtraEditorsMixin:
             fill=C.from_hex(0x0F172A), border_width=1.2, border_color=C.from_hex(0x334155),
         )
         if eng == "wasm_synth" and active_cart is not None:
-            btn_reset_r = (rx + rw - 58.0, ly + 8.0, 46.0, 24.0)
-            btn_live_r = (btn_reset_r[0] - 60.0, ly + 8.0, 56.0, 24.0)
-            btn_aud_r = (btn_live_r[0] - 78.0, ly + 8.0, 74.0, 24.0)
-            title_max_w = max(48.0, btn_aud_r[0] - (rx + 14.0) - 6.0)
+            btn_reset_r = (rx + rw - 54.0, ly + 8.0, 44.0, 24.0)
+            if active_cart.knobs:
+                btn_rand_r = (btn_reset_r[0] - 58.0, ly + 8.0, 54.0, 24.0)
+                btn_live_r = (btn_rand_r[0] - 58.0, ly + 8.0, 54.0, 24.0)
+            else:
+                btn_rand_r = None
+                btn_live_r = (btn_reset_r[0] - 58.0, ly + 8.0, 54.0, 24.0)
+            btn_aud_r = (btn_live_r[0] - 74.0, ly + 8.0, 70.0, 24.0)
+            title_max_w = max(44.0, btn_aud_r[0] - (rx + 14.0) - 6.0)
             sc.text(
                 rx + 14, ly + 12,
                 self._trunc(f"Knobs · {active_cart.id}", title_max_w, 12.0, bold=True),
@@ -490,6 +495,8 @@ class GessoExtraEditorsMixin:
                 accent=C.from_hex(0x10B981 if self.wasm_live_auto_recompute else 0x475569),
                 rect=btn_live_r,
             )
+            if btn_rand_r is not None:
+                nb.button("btn_wasm_rand_knobs", "✦ Rand", accent=C.from_hex(0x7C3AED), rect=btn_rand_r)
             nb.button("btn_wasm_reset_knobs", "Reset", accent=C.from_hex(0x475569), rect=btn_reset_r)
             sc.text(
                 rx + 14, ly + 32,

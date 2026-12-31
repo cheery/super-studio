@@ -1,6 +1,8 @@
 """CommandBus handlers for voice.*, take.set_voice, wasm.import, and score.* (`WRK-107`)."""
 from __future__ import annotations
 
+import random
+
 from .shared import *  # noqa: F401,F403
 
 
@@ -392,6 +394,25 @@ class CmdVoiceScoreMixin:
                 knobs_d.update(p_obj.knobs)
                 dp["knobs"] = knobs_d
             knob_updates: dict[str, float] = {}
+            if kw.get("randomize_knobs", "").strip().lower() in ("1", "true", "yes"):
+                cart_id = str(vp.get("model_ref") or dp.get("cartridge_id") or "").strip()
+                cart_obj = resolve_cartridge(cart_id)
+                if not cart_obj.knobs:
+                    raise ValueError(f"Cartridge `{cart_obj.id}` declares no user knobs to randomize")
+                seed_raw = str(kw.get("seed", "")).strip()
+                rng = random.Random(int(seed_raw)) if seed_raw else random.Random()
+                knobs_d = dict(dp.get("knobs") or {})
+                for kdef in cart_obj.knobs:
+                    lo = float(kdef.min_val)
+                    hi = float(kdef.max_val)
+                    step = float(getattr(kdef, "step", 0.01) or 0.01)
+                    raw = rng.uniform(lo, hi)
+                    if step > 0.0:
+                        raw = lo + round((raw - lo) / step) * step
+                    val = max(lo, min(hi, round(raw, 4)))
+                    knobs_d[kdef.id] = val
+                    knob_updates[kdef.id] = val
+                dp["knobs"] = knobs_d
             for k_key, k_val in kw.items():
                 if k_key.startswith("knob."):
                     kid = k_key[len("knob.") :].strip()

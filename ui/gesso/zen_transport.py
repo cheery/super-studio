@@ -886,19 +886,20 @@ class GessoZenTransportMixin:
             return sf if (sf > 0 and loop_f0 <= sf < loop_f1) else loop_f0
         return sf if (0 < sf < loop_f1) else 0
 
-    def _start_melody_playback_worker(self, req_seq: int) -> None:
-        """Prepare WASM/Sampler/Preview-FX Phrase playback off the UI thread so Play shows `⏳ Loading` and never freezes (`BUG-082`)."""
+    def _start_melody_playback_worker(self, req_seq: int, target_sf: int = 0) -> None:
+        """Prepare WASM/Sampler/Preview-FX Phrase playback off the UI thread so Play shows `⏳ Loading` and never freezes (`BUG-082`, `WRK-126`)."""
         try:
             if req_seq != self._play_req_seq:
                 return
-            self._sync_audio_for_melody()
+            sf = max(0, int(target_sf))
+            self._sync_audio_for_melody(start_frame_override=sf if sf > 0 else None)
             with self.controller._lock:
                 if req_seq != self._play_req_seq:
                     return
                 if self.audio is not None:
                     self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
-                    self.audio.seek(0)
                     self.audio.advancing = True
+                    self.audio.seek(sf)
                     self.audio.playing = True
                 self._play_loading = False
                 self.is_playing = True
@@ -916,13 +917,14 @@ class GessoZenTransportMixin:
                     self.notebook.push_toast(f"Playback failed: {exc}")
                     self.notebook.push_update()
 
-    def _begin_melody_playback(self, req_seq: int, sf: int) -> bool:
-        """Fast-path `< 1 ms` warm Phrase replay, async desktop worker (`BUG-082`), or sync headless/count-in fallback."""
+    def _begin_melody_playback(self, req_seq: int, sf: int, *, is_count_in: bool = False) -> bool:
+        """Fast-path `< 1 ms` warm Phrase replay, async desktop worker (`BUG-082`), or sync headless/count-in fallback (`WRK-126`)."""
         self._warm_track_sig = None
         self._warm_score_sig = None
-        if sf != 0 or self.audio is None:
+        if is_count_in or self.audio is None:
             self._warm_melody_sig = None
             return False
+        target_sf = max(0, int(sf))
         msig = self._active_melody_live_sig()
         if msig is not None and getattr(self, "_warm_melody_sig", None) == msig:
             pv = self._preview_mixer_channel()
@@ -934,8 +936,8 @@ class GessoZenTransportMixin:
                 if bd is not None:
                     self.audio.set_master_gain_db(float(self._channel_gain_db(bd)))
             self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
-            self.audio.seek(0)
             self.audio.advancing = True
+            self.audio.seek(target_sf)
             self.audio.playing = True
             self._live_melody_sig = msig
             self.is_playing = True
@@ -953,7 +955,7 @@ class GessoZenTransportMixin:
             self._sync_shell_policy()
             threading.Thread(
                 target=self._start_melody_playback_worker,
-                args=(req_seq,),
+                args=(req_seq, target_sf),
                 name="super-studio-melody-play-prep",
                 daemon=True,
             ).start()

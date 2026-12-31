@@ -591,9 +591,16 @@ class GessoAppLifecycleMixin:
         self._render_topbar_key_controls(ctx, C)
 
         play_rect = (676.0, 11.0, 86.0, 28.0)
+        play_idle_lbl = "▶ Play"
+        if not self._play_loading and not self.is_playing and self._phrase_view_start_active():
+            vis_p = self._active_phrase()
+            vis_b = self._phrase_visible_start_beat(vis_p)
+            if vis_b > 1e-4:
+                vis_bar = int(round(vis_b / max(0.25, self._phrase_bpb(vis_p)))) + 1
+                play_idle_lbl = f"▶ B{vis_bar}"
         nb.button(
             "btn_play",
-            "⏳ Loading" if self._play_loading else ("■ Stop" if self.is_playing else "▶ Play"),
+            "⏳ Loading" if self._play_loading else ("■ Stop" if self.is_playing else play_idle_lbl),
             accent=C.from_hex(0xF59E0B if self._play_loading else (0xEF4444 if self.is_playing else 0x22C55E)),
             rect=play_rect,
         )

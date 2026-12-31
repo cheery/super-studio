@@ -837,6 +837,12 @@ class GessoPointerHandlersMixin:
                     if self.is_playing and self.play_mode == "track" and self.audio is not None:
                         self.audio.seek(0)
                     return
+                if focal is not None and focal.kind == "phrase":
+                    self._set_pr_left_beat(self._pr_min_beat())
+                    self.step_bar_idx = 0
+                    if self.is_playing and self.play_mode == "melody" and self.audio is not None:
+                        self.audio.seek(0)
+                    return
 
             if key == "Space":
                 focal = self._focal_node()

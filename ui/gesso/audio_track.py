@@ -564,7 +564,11 @@ class GessoAudioTrackMixin:
             self.pr_draft_inject_enabled = True
             p_ctx, _ci, _cn = self._current_phrase_track_context()
             if p_ctx is not None and sf == 0:
-                start_b = max(0.0, float(p_ctx.occurrence.start_beat) - float(self._sc_draft_preroll_bars) * p_ctx.track_bpb)
+                vis_b = self._phrase_visible_start_beat() if self._phrase_view_start_active() else 0.0
+                if vis_b > 1e-4:
+                    start_b = max(0.0, float(p_ctx.occurrence.start_beat) + vis_b)
+                else:
+                    start_b = max(0.0, float(p_ctx.occurrence.start_beat) - float(self._sc_draft_preroll_bars) * p_ctx.track_bpb)
                 sf = max(0, int(round(start_b * (60.0 / max(30.0, float(self._get_bpm()))) * self.audio.sample_rate))) if self.audio else 0
             mode = "track"
         elif mode == "score_ctx":
@@ -653,7 +657,9 @@ class GessoAudioTrackMixin:
                 else:
                     self._sync_audio_for_melody()
             else:
-                if self._begin_melody_playback(req_seq, sf):
+                use_phrase_view_start = (sf == 0 and self._phrase_view_start_active())
+                melody_sf = self._phrase_visible_start_frame() if use_phrase_view_start else sf
+                if self._begin_melody_playback(req_seq, melody_sf, is_count_in=(sf > 0)):
                     return
                 if sf > 0:
                     # Starting on a MIDI Record count-in: freeze advancing briefly while the C slot
@@ -675,7 +681,8 @@ class GessoAudioTrackMixin:
                     self._sync_shell_policy()
                     self.notebook.ctx.patch_overlay("live_transport", self._build_transport_overlay())
                     return
-                self._sync_audio_for_melody()
+                sf = melody_sf
+                self._sync_audio_for_melody(start_frame_override=sf if sf > 0 else None)
             target_f = self._apply_track_start_loop(sf) if (mode == "track" and self._live_track_sig is not None) else sf
             self.audio.set_transport_gates(mix_enabled=True, notes_enabled=(mode == "melody"))
             self.audio.advancing = True
@@ -698,8 +705,8 @@ class GessoAudioTrackMixin:
             self.audio.publish_scene(channels=[{"key": "voice_ref", "audio": pcm}], start_frame=0)
             self.audio.set_transport_gates(mix_enabled=True, notes_enabled=True)
             self.audio.set_loop(0, len(pcm))
-            self.audio.seek(0)
             self.audio.advancing = True
+            self.audio.seek(0)
             self.audio.playing = True
         self.play_mode = "realization"
         self.is_playing = True
