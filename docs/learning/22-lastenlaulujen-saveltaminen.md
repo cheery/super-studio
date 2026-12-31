@@ -115,6 +115,10 @@ Outro (4–6 t)      → Ritardando + pehmeä kellopeli / okariina vilkuttaa hyv
 - **Expression:** `humanize`, `humanize = 0.30`, `vibrato_depth_cents = 8.0`, `portamento_sec = 0.025`
 - **Sampling:** `steps = 24`, `guidance_scale = 2.2`, `vocal_effort = 0.62`, `vocal_breathiness = 0.14`
 - **Tarkistus:** Aja jokainen laulufraasi `Finnish Lyrics & Guard` -tarkistuksen läpi (`1 tavu = 1 nuotti`, `0 OVERFLOW`, `>= 250 ms/tavu`).
+- **Oman laulun äänittäminen referenssilaulajan mukana (*Guide-Vocal Shadowing*):** Kun `finnish_svs_v3`-laulaja on viritetty lähelle omaa äänialaasi (esim. `fi_bass_folk.flac`, `A2–A3`), se toimii loistavana **kuuloke-referenssilaulajana**:
+  1. Jätä neuro-lauluraita päälle kuulokkeisiin, luo viereen oma laulukaista (*Eppi laulu (Henri)*) ja siirrä oranssi Track-kursori haluttuun kohtaan (`←`/`→` = `±1 beat`, `Shift+←`/`→` = `±1 tahti`).
+  2. Avaa `◉ Mic`, varmista `▶ Backing` ja laula säe kerrallaan referenssilaulajan vierellä — oikea vire ja rytmi löytyvät välittömästi ilman arpomista!
+  3. Kun kaikki säkeet ovat purkissa, mykistä (`M`) neuro-referenssikaista: tuloksena on 100 % aito, elävä oma lauluraita (*todistettu käytännössä Eppi Ketussa!*).
 - **Miksaus lapsen korville:** Pidä kuiva laulu selkeästi edessä (keskellä, HPF `85 Hz`, lempeä tilakaiku Send-väylästä), kavenna säestyksen keskialuetta laulun alta (`250–600 Hz` ja `2–4 kHz`), ja tähtää masterissa miellyttävään **`-14.0 LUFS`** -tasoon — lämmin, hengittävä ja hellävarainen sekä kaiuttimista että kuulokkeista.
 
 ---
