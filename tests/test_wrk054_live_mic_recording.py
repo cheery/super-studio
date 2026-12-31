@@ -174,3 +174,81 @@ def test_spec050_pos01_pos03_neg01_studio_mic_record_commit_undo_and_modal(tmp_p
             studio.run_command("mic.rec_stop")
     finally:
         studio.close()
+
+
+def test_bug143_mic_take_records_and_lands_at_track_cursor_or_viewport(tmp_path: Path) -> None:
+    """BUG-143: Mic recording honors `_tr_cursor_beat` (and visible `tr_left_beat` fallback) instead of throwing back to Beat 0."""
+    import pytest
+    from engine.mic_capture import LiveMicRecorder, MockAudioInputBackend
+    from ui.gesso_app import GessoStudioApp
+
+    gesso = _import_gesso()
+    sr = 48000
+    studio = GessoStudioApp(tmp_path / "bug143_mic_cursor", enable_audio=True, start_audio_device=False)
+    try:
+        studio.mic.close()
+        mock = MockAudioInputBackend(sample_rate=sr)
+        studio.mic = LiveMicRecorder(backend=mock, sample_rate=sr)
+        assert studio.audio is not None
+        # Simulate desktop backend where stopped `position_sec == 0.0`
+        studio.audio._backend = "alsa"
+        studio.audio.seek(0)
+        studio.is_playing = False
+
+        tr = studio._active_track()
+        assert tr is not None and tr.is_editable
+        tr_p = tr.payload_copy()
+        tr_p["length_bars"] = 54
+        tr_p["lanes"] = [{"lane_id": "lane_vocal", "label": "Eppi Laulu", "default_channel": "vocal"}]
+        studio.controller.update_node(tr.id, {"payload": tr_p})
+        assert studio.run_command(f"view.focus {tr.id} open_editor=true").ok
+
+        # 1. Place Track cursor at Bar 21 (`80.0` beats) while stopped -> Mic modal shows `Start: B21 (80b)`
+        studio._tr_cursor_beat = 80.0
+        studio.tr_left_beat = 72.0
+        studio._tr_selected_lane_id = "lane_vocal"
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 720, software=True) as ui:
+            studio.notebook.handle_event({"type": "widget_event", "id": "btn_mic_modal", "kind": "button"})
+            msgs = studio.notebook.build_update_messages()
+            ui.apply(msgs)
+            assert "Start: B21 (80b)" in str(msgs)
+            Path("/tmp/bug143_mic_modal_1280.png").write_bytes(ui.render_png())
+
+        # Start recording WITHOUT explicit `beat=` -> must start at 80.0 (NOT 0.0!) and seek backing audio to beat 80.0!
+        r_start = studio.run_command(f"mic.rec_start {tr.id} lane=lane_vocal latency_ms=0 backing=true")
+        assert r_start.ok
+        assert float(r_start.data["start_beat"]) == pytest.approx(80.0)
+        expected_sec = 80.0 * 60.0 / float(studio._get_bpm())
+        assert abs(float(studio.audio.position_sec) - expected_sec) < 0.05
+
+        t = np.arange(sr // 2, dtype=np.float32) / float(sr)
+        mock.push_pcm((0.25 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with studio.mic._lock:
+                if sum(c.shape[0] for c in studio.mic._chunks) >= sr // 2:
+                    break
+            time.sleep(0.01)
+
+        r_stop = studio.run_command("mic.rec_stop")
+        assert r_stop.ok and r_stop.data["placed"] is True
+        assert float(r_stop.data["start_beat"]) == pytest.approx(80.0)
+
+        tr_after = studio.controller.graph.get(tr.id)
+        clip = tr_after.payload["clips"][-1]
+        assert float(clip["start_beat"]) == pytest.approx(80.0)
+        assert clip["lane_id"] == "lane_vocal"
+        assert clip.get("channel") == "vocal"
+        # Cursor stays anchored at 80.0 (does not throw user back to Beat 0!)
+        assert float(studio._tr_cursor_beat) == pytest.approx(80.0)
+
+        # 2. If `_tr_cursor_beat` is None but user scrolled to Bar 46 (`tr_left_beat = 180.0`), starts at 180.0!
+        studio._tr_cursor_beat = None
+        studio.tr_left_beat = 180.0
+        r_start2 = studio.run_command(f"mic.rec_start {tr.id} lane=lane_vocal latency_ms=0 backing=false")
+        assert r_start2.ok
+        assert float(r_start2.data["start_beat"]) == pytest.approx(180.0)
+        studio.run_command("mic.rec_stop")
+    finally:
+        studio.close()

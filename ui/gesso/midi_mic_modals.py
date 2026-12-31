@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from core.instrument_ranges import pitch_label
+from core.kinds import beat_to_bar_and_offset
 from core.midi_cc import (
     MidiCCBinding,
     format_midi_source,
@@ -634,7 +635,7 @@ class GessoMidiMicModalsMixin:
         # Row 2: Target Track Lane + Latency Offset
         tr = self._active_track()
         lanes = list(tr.payload.get("lanes") or []) if tr is not None else []
-        lane_opts = [(str(ln["lane_id"]), self._trunc(str(ln.get("name") or ln["lane_id"]), 130.0, 10.0)) for ln in lanes] or [("", "(New Mic Lane)")]
+        lane_opts = [(str(ln["lane_id"]), self._trunc(str(ln.get("label") or ln.get("name") or ln["lane_id"]), 130.0, 10.0)) for ln in lanes] or [("", "(New Mic Lane)")]
         cur_lid = self._mic_target_lane_id or self._tr_selected_lane_id or lane_opts[0][0]
         if not any(k == cur_lid for k, _ in lane_opts):
             cur_lid = lane_opts[0][0]
@@ -694,10 +695,28 @@ class GessoMidiMicModalsMixin:
             layer=10,
         )
         tr_lbl = f"Track: {_display_name(tr)}" if tr is not None else "Saves to DAG (realization)"
+        rec_b = (
+            float((self._mic_rec_meta or {}).get("start_beat", 0.0))
+            if snap.recording and self._mic_rec_meta is not None
+            else self._resolve_mic_start_beat()
+        )
+        tr_p_for_b = tr.payload if tr is not None else {}
+        rec_bar, _rec_off = beat_to_bar_and_offset(
+            rec_b,
+            str(tr_p_for_b.get("time_sig") or "4/4"),
+            list(tr_p_for_b.get("meter_changes") or ()),
+        )
+        start_lbl = f"{'Rec' if snap.recording else 'Start'}: B{rec_bar} ({rec_b:g}b)"
         ov.text(
-            mx + 266.0, my + 188.0,
-            self._trunc(tr_lbl, 250.0, 10.0, mono=True),
-            font_size=10.0, mono=True, color=C.from_hex(0xFBBF24 if (tr and not tr.is_editable) else 0xCBD5E1),
+            mx + 266.0, my + 178.0,
+            self._trunc(tr_lbl, 250.0, 9.8, mono=True),
+            font_size=9.8, mono=True, color=C.from_hex(0xFBBF24 if (tr and not tr.is_editable) else 0xCBD5E1),
+        )
+        ov.text(
+            mx + 266.0, my + 195.0,
+            self._trunc(start_lbl, 250.0, 9.8, mono=True),
+            font_size=9.8, mono=True, bold=True,
+            color=C.from_hex(0xFCA5A5 if snap.recording else 0x38BDF8),
         )
         if snap.last_error:
             foot_txt = f"⚠ Capture error: {snap.last_error}"

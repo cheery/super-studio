@@ -13,6 +13,7 @@ from core.midi_cc import (
     splice_phrase_automation,
     splice_track_automation,
 )
+from core.kinds import bar_to_start_beat, beat_to_bar_and_offset
 from engine.mic_capture import AudioInputDevice, LiveMicRecorder
 from engine.midi_input import (
     LiveMidiController,
@@ -1136,6 +1137,50 @@ class GessoMidiMicMixin(GessoMidiMicModalsMixin):
         tr = self._active_track()
         return tr.id if tr is not None else ""
 
+    def _resolve_mic_start_beat(self, explicit_beat: float | None = None) -> float:
+        """Resolve where Mic recording starts & lands (`BUG-143`):
+        explicit beat > live playback playhead > Track loop/cursor > leftmost visible bar > 0.0.
+        """
+        if explicit_beat is not None:
+            return round(max(0.0, float(explicit_beat)), 4)
+        if self.is_playing and self.audio is not None and self.audio.backend != "headless":
+            pos_s = max(0.0, float(self.audio.position_sec))
+            tm = getattr(self, "_live_track_tempo_map", None)
+            if self.play_mode == "track" and tm is not None and not getattr(tm, "is_constant", True):
+                return round(max(0.0, float(tm.sec_to_beat(pos_s))), 4)
+            return round(max(0.0, pos_s * max(30.0, float(self._get_bpm())) / 60.0), 4)
+        cur_b = getattr(self, "_tr_cursor_beat", None)
+        if self._tr_loop_enabled and self._tr_loop_range is not None:
+            lb0, lb1 = float(self._tr_loop_range[0]), float(self._tr_loop_range[1])
+            if cur_b is not None and lb0 <= float(cur_b) < lb1:
+                return round(max(0.0, float(cur_b)), 4)
+            return round(max(0.0, lb0), 4)
+        if cur_b is not None:
+            return round(max(0.0, float(cur_b)), 4)
+        left_b = float(getattr(self, "tr_left_beat", 0.0) or 0.0)
+        if left_b > 1e-4:
+            tr = self._active_track()
+            tr_p = tr.payload if tr is not None else {}
+            base_ts = str(tr_p.get("time_sig") or "4/4")
+            mcs = list(tr_p.get("meter_changes") or ())
+            bar_no, off_b = beat_to_bar_and_offset(left_b, base_ts, mcs)
+            snap_bar = bar_no + 1 if off_b > 1e-3 else bar_no
+            return round(max(0.0, float(bar_to_start_beat(snap_bar, base_ts, mcs))), 4)
+        return 0.0
+
+    def _track_beat_to_frame(self, beat: float) -> int:
+        """Convert a Track beat to sample frame honoring `TempoMap` when available."""
+        b = max(0.0, float(beat))
+        if b <= 1e-4 or self.audio is None:
+            return 0
+        sr = self.audio.sample_rate
+        tm = getattr(self, "_live_track_tempo_map", None)
+        if tm is not None and not getattr(tm, "is_constant", True):
+            sec = float(tm.beat_to_sec(b))
+        else:
+            sec = b * (60.0 / max(30.0, float(self._get_bpm())))
+        return max(0, int(round(sec * sr)))
+
     def _hook_mic_rec_start(
         self,
         track_id: str,
@@ -1149,25 +1194,29 @@ class GessoMidiMicMixin(GessoMidiMicModalsMixin):
         self._mic_device_id = device_id or "default"
         self._mic_latency_ms = max(0.0, min(500.0, float(latency_ms)))
         self._mic_play_backing = bool(backing)
-        start_b = float(beat) if beat is not None else 0.0
-        if beat is None:
-            if self._tr_loop_enabled and self._tr_loop_range is not None:
-                start_b = float(self._tr_loop_range[0])
-            elif self.audio is not None and self.audio.backend != "headless":
-                start_b = max(0.0, float(self.audio.position_sec) * max(30.0, self._get_bpm()) / 60.0)
+        start_b = self._resolve_mic_start_beat(beat)
+        started_backing = False
+        if backing and not self.is_playing and self.audio is not None and self.audio.backend != "headless":
+            try:
+                # Warm track synchronously before arming mic capture so backing playback & mic start locked (`BUG-143`)
+                tsig = self._active_track_live_sig()
+                start_f = self._track_beat_to_frame(start_b)
+                if tsig is not None and self._warm_track_sig != tsig:
+                    self._sync_audio_for_track(start_frame_override=start_f if start_f > 0 else None)
+                    start_f = self._track_beat_to_frame(start_b)
+                self._start_playback(mode="track", start_frame=start_f)
+                started_backing = True
+            except Exception:
+                pass
         self._mic_rec_meta = {
             "track_id": track_id,
             "lane_id": lane_id or self._mic_target_lane_id or self._tr_selected_lane_id or "",
             "start_beat": round(max(0.0, start_b), 4),
             "take_name": take_name,
             "backing": bool(backing),
+            "started_backing": started_backing,
         }
         self.mic.start_recording(device_id=self._mic_device_id, latency_ms=self._mic_latency_ms)
-        if backing and not self.is_playing and self.audio is not None and self.audio.backend != "headless":
-            try:
-                self._start_playback(mode="track")
-            except Exception:
-                pass
         return {
             "recording": True,
             "device_id": self._mic_device_id,
@@ -1180,7 +1229,7 @@ class GessoMidiMicMixin(GessoMidiMicModalsMixin):
         meta = self._mic_rec_meta or {}
         self._mic_rec_meta = None
         commit = self.mic.stop_recording_and_commit(self.controller.blob_store)
-        if meta.get("backing") and self.is_playing and self.play_mode == "track":
+        if (meta.get("started_backing") or meta.get("backing")) and self.is_playing and self.play_mode == "track":
             try:
                 self.stop_playback()
             except Exception:
@@ -1226,24 +1275,31 @@ class GessoMidiMicMixin(GessoMidiMicModalsMixin):
             tr_p = tr.payload_copy()
             lanes = list(tr_p.get("lanes") or [])
             want_lid = str(meta.get("lane_id") or "")
-            if not any(str(ln.get("lane_id")) == want_lid for ln in lanes):
-                want_lid = str(lanes[0]["lane_id"]) if lanes else "lane_mic"
-                if not lanes:
-                    lanes.append({"lane_id": want_lid, "name": "Mic / Vocal", "channel": "vocal", "mute": False, "solo": False})
+            target_lane = next((ln for ln in lanes if str(ln.get("lane_id")) == want_lid), None)
+            if target_lane is None:
+                if lanes:
+                    target_lane = lanes[0]
+                    want_lid = str(target_lane["lane_id"])
+                else:
+                    want_lid = "lane_mic"
+                    target_lane = {"lane_id": want_lid, "label": "Mic / Vocal", "default_channel": "vocal"}
+                    lanes.append(target_lane)
                     tr_p["lanes"] = lanes
             clips = list(tr_p.get("clips") or [])
             clip_id = f"clip_mic_{len(clips) + 1}_{commit.audio_sha256[:6]}"
-            clips.append(
-                {
-                    "clip_id": clip_id,
-                    "lane_id": want_lid,
-                    "source_node_id": rid,
-                    "start_beat": Decimal(f"{start_b:.4f}".rstrip("0").rstrip(".") or "0"),
-                    "gain_db": Decimal("0"),
-                    "mute": False,
-                    "label": disp,
-                }
-            )
+            clip_entry: dict[str, Any] = {
+                "clip_id": clip_id,
+                "lane_id": want_lid,
+                "source_node_id": rid,
+                "start_beat": Decimal(f"{start_b:.4f}".rstrip("0").rstrip(".") or "0"),
+                "gain_db": Decimal("0"),
+                "mute": False,
+                "label": disp,
+            }
+            def_ch = str(target_lane.get("default_channel") or target_lane.get("channel") or "").strip()
+            if def_ch:
+                clip_entry["channel"] = def_ch
+            clips.append(clip_entry)
             tr_p["clips"] = clips
             bpb = max(1.0, beats_per_bar(str(tr_p.get("time_sig") or "4/4")))
             dur_beats = commit.duration_sec * max(30.0, self._get_bpm()) / 60.0
@@ -1254,6 +1310,8 @@ class GessoMidiMicMixin(GessoMidiMicModalsMixin):
             self.controller.update_node(tid, {"payload": tr_p})
             placed = True
             placed_lane = want_lid
+            # Keep Track cursor anchored at `start_b` so Space immediately auditions the new take in place (`BUG-143`)
+            self._tr_cursor_beat = round(max(0.0, start_b), 4)
             self._sync_live_audio_if_needed()
 
         return {
