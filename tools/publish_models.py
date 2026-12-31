@@ -18,6 +18,7 @@ import hashlib
 import json
 import shutil
 import sys
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -208,6 +209,35 @@ def build_model_card(registry: dict[str, Any]) -> str:
         )
     table = "\n".join(rows)
     n_voices = len(registry.get("voices", []))
+    synths = registry.get("wasm_synths", [])
+    fxs = registry.get("wasm_fx", [])
+    synth_rows = "\n".join(
+        f"| `{c['id']}` | {c['name']} | `{c['family']}` | {c['channels']}ch | {len(c['presets'])} presets | {c['wasm_kb']:.1f} KB |"
+        for c in synths
+    )
+    fx_rows = "\n".join(
+        f"| `{c['id']}` | {c['name']} | `{c['family']}` | {c['channels']}ch | {len(c['knobs'])} knobs | {c['wasm_kb']:.1f} KB |"
+        for c in fxs
+    )
+    wasm_section = ""
+    if synths or fxs:
+        wasm_section = f"""
+## Gestate WASM Synth Cartridges (`wasm/`, {len(synths)} instruments)
+
+Zero-dependency portable WebAssembly physical-modeling, subtractive, chiptune, acoustic, and experimental synthesizers (`source.ges` + compiled `synth.wasm` + `cartridge.json` + shareable `.sswasm.zip` bundles):
+
+| Cartridge ID | Name | Family | Channels | Presets | WASM Size |
+|---|---|---|---|---|---|
+{synth_rows}
+
+## Gestate WASM Audio FX Cartridges (`wasm_fx/`, {len(fxs)} effects)
+
+Portable WebAssembly studio & creative audio effects (`source.ges` + compiled `fx.wasm` + `cartridge.json` + shareable `.sswasm.zip` bundles):
+
+| Cartridge ID | Name | Family | Channels | Knobs | WASM Size |
+|---|---|---|---|---|---|
+{fx_rows}
+"""
     return f"""---
 license: {LICENSE_ID}
 language:
@@ -224,6 +254,9 @@ tags:
   - svs
   - midi-to-audio
   - synthesizer
+  - wasm
+  - physical-modeling
+  - audio-effects
   - expressive-control
   - finnish
   - super-studio
@@ -231,29 +264,36 @@ tags:
 
 # Super Studio Models (`super-studio-models`)
 
-Standalone lightweight **Super-Instrument 2.0** Flow-Matching & Transformer neural models for **Super Studio** (and external synthesizers like **Gestate**):
+Standalone lightweight **Super-Instrument 2.0** Flow-Matching & Transformer neural models plus all **{len(synths)} Gestate WASM Synth Cartridges** and **{len(fxs)} Gestate WASM Audio FX Cartridges** for **Super Studio** (and external synthesizers like **Gestate**):
 - **Finnish SVS v3 (`finnish_svs_v3.pt` + `finnish_svs_flow_expr_v2.pt`)** — 78.9M dry studio Finnish singing with continuous whisper → intimate → belt timbre control & zero-shot voice cloning.
 - **Stem Synth v2 (`stem_synth_v2.pt`)** — 58.9M polyphonic MIDI-to-Stem synthesizer across 12 pitched instruments + expressive neural acoustic drums, native MPE pitch-bend/vibrato, and band-context conditioning.
 - **Streaming MIDI-to-Score Transcriber (`midi_to_score_v1.pt`)** — 6.11M pure-CPU (`7.5 ms`) rubato/triplet/RH-LH score transcriber.
 - **Neural Expressive Gesture Controller (`gesture_controller_v1.pt`)** — 5.75M MIDI → 6-channel 100 Hz continuous control signal generator (`pitch_dev_cents, amplitude, brightness, noisiness, onset_impulse, voicing`).
+- **Gestate WASM Synth & FX Library (`wasm/` + `wasm_fx/`, {len(synths)} synths + {len(fxs)} FX)** — pure CPU WebAssembly instruments (Baroque & Gothic Cathedral Pipe Organ, Living Stereo Drums, Concert Violin, Erhu, Ocarina, Harmonica, Rhodes, Moog Sub, Acid 303, C64/NES Chip, Cathedral Choir, War Brass, Marimba, Tuba, etc.) and 14 creative FX cartridges (`Shimmer Hall`, `Tape Memory 5s`, `Leslie Rotary`, `Beat Repeat`, `Waterdrop FX`, `Chalk Bow`, `Robot Voice`, `Jet Flanger`, `Spring Tank`, `8-Bit Crush`, `Posterize`, etc.).
 - **Curated Studio Voice References (`voices/`, {n_voices} clips)** — public dataset reference clips for zero-shot singer selection.
 
 > Note: ACE-Step 1.5 PEFT LoRA adapters live separately in [`henrituhola/super-studio-loras`](https://huggingface.co/henrituhola/super-studio-loras).
 
-## Included Models
+## Included Neural Models
 
 | Checkpoint | Role | Params | Size | Measured Highlights |
 |---|---|---|---|---|
 {table}
-
+{wasm_section}
 All mel-domain models target the frozen pretrained **`nvidia/bigvgan_v2_44khz_128band_512x`** vocoder (44.1 kHz, 128 Slaney mel bands, MIT license) and run comfortably together in `< 2.5 GB` VRAM locally (e.g., Intel Arc XPU / consumer GPU / CPU).
 
 ## Quick Install & Usage
 
-Download directly into `~/super-studio-models` (automatically discovered by `super-studio`):
+Download directly into `~/super-studio-models` (automatically discovered by `super-studio` — including all `.pt` models, `voices/`, `wasm/` synths, and `wasm_fx/` effects):
 
 ```bash
 hf download {DEFAULT_HF_REPO} --local-dir ~/super-studio-models
+```
+
+Or download only the lightweight `< 3 MB` Gestate WASM Synth & FX cartridge library:
+
+```bash
+hf download {DEFAULT_HF_REPO} --include "wasm/*" --include "wasm_fx/*" --local-dir ~/super-studio-models
 ```
 
 Or generate 6-channel 100 Hz expressive synth gestures directly from any MIDI file:
@@ -275,6 +315,55 @@ Released under **CC-BY-NC-SA 4.0** (`{LICENSE_ID}`) to honor the non-commercial 
 """
 
 
+def _pack_wasm_dir(src_sub: Path, dst_sub: Path, *, kind: str) -> list[dict[str, Any]]:
+    """Copy clean Gestate WASM cartridges (`cartridge.json`, `*.wasm`, `source.ges`) + build `.sswasm.zip` bundles."""
+    if not src_sub.is_dir():
+        return []
+    if dst_sub.exists():
+        shutil.rmtree(dst_sub)
+    dst_sub.mkdir(parents=True, exist_ok=True)
+    entries: list[dict[str, Any]] = []
+    for cdir in sorted(p for p in src_sub.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        cj = cdir / "cartridge.json"
+        if not cj.is_file():
+            continue
+        meta = json.loads(cj.read_text(encoding="utf-8"))
+        cid = str(meta.get("id") or cdir.name).strip()
+        wasm_meta = meta.get("wasm") or {}
+        wasm_fn = str(wasm_meta.get("file") or ("fx.wasm" if kind == "fx" else "synth.wasm"))
+        wasm_src = cdir / wasm_fn
+        if not wasm_src.is_file():
+            continue
+        out_cdir = dst_sub / cid
+        out_cdir.mkdir(parents=True, exist_ok=True)
+        keep_files = ["cartridge.json", wasm_fn]
+        if (cdir / "source.ges").is_file():
+            keep_files.append("source.ges")
+        for fn in keep_files:
+            shutil.copy2(cdir / fn, out_cdir / fn)
+        zpath = dst_sub / f"{cid}.sswasm.zip"
+        with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fn in keep_files:
+                zf.write(out_cdir / fn, arcname=fn)
+        entries.append(
+            {
+                "id": cid,
+                "name": str(meta.get("name") or cid),
+                "family": str(meta.get("family") or ("fx" if kind == "fx" else "synth")),
+                "channels": int(wasm_meta.get("channels", 1)),
+                "wasm_file": f"{dst_sub.name}/{cid}/{wasm_fn}",
+                "zip_file": f"{dst_sub.name}/{cid}.sswasm.zip",
+                "wasm_kb": round(wasm_src.stat().st_size / 1024.0, 1),
+                "wasm_sha256": sha256_file(wasm_src),
+                "knobs": [str(k.get("id", "")) for k in (meta.get("knobs") or []) if isinstance(k, dict)],
+                "presets": [str(p.get("id", "")) for p in (meta.get("presets") or []) if isinstance(p, dict)],
+                "license": str(meta.get("license") or LICENSE_ID),
+            }
+        )
+    print(f"[pack] {dst_sub.name}/ ({len(entries)} cartridges + .sswasm.zip bundles)", flush=True)
+    return entries
+
+
 def build_pack(src_dir: Path, out_dir: Path, *, include_legacy: bool = True) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     registry: dict[str, Any] = {
@@ -283,6 +372,8 @@ def build_pack(src_dir: Path, out_dir: Path, *, include_legacy: bool = True) -> 
         "built_at": datetime.now(timezone.utc).isoformat(),
         "models": {},
         "voices": [],
+        "wasm_synths": [],
+        "wasm_fx": [],
     }
 
     for name, spec in MODEL_CATALOG.items():
@@ -339,6 +430,10 @@ def build_pack(src_dir: Path, out_dir: Path, *, include_legacy: bool = True) -> 
             json.dumps(kept_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
         print(f"[pack] voices/ ({len(kept_manifest)} curated dataset references; personal clips excluded)", flush=True)
+
+    # Package all Gestate WASM Synth (`wasm/`) and Audio FX (`wasm_fx/`) cartridges
+    registry["wasm_synths"] = _pack_wasm_dir(src_dir / "wasm", out_dir / "wasm", kind="synth")
+    registry["wasm_fx"] = _pack_wasm_dir(src_dir / "wasm_fx", out_dir / "wasm_fx", kind="fx")
 
     (out_dir / "registry.json").write_text(json.dumps(registry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     (out_dir / "README.md").write_text(build_model_card(registry), encoding="utf-8")

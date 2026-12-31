@@ -46,6 +46,7 @@ WASM_FX_ABI_GESTATE_V1 = "gestate-fx-block-v1"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WASM_FX_DIRS: tuple[Path, ...] = (
     REPO_ROOT / "models" / "wasm_fx",
+    Path.home() / "super-studio-models" / "wasm_fx",
     Path.home() / ".super-studio" / "wasm_fx",
 )
 WORKER_SCRIPT = Path(__file__).resolve().parent / "wasm_worker.mjs"
