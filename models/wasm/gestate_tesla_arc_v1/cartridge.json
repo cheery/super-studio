@@ -1,0 +1,237 @@
+{
+  "format": "super-studio-wasm-cartridge/v1",
+  "id": "gestate_tesla_arc_v1",
+  "name": "Gestate High-Voltage Tesla Arc & Lightning (6-Voice Stereo)",
+  "author": "henrituhola",
+  "license": "cc-by-nc-sa-4.0",
+  "version": "1.2.0",
+  "default_gesture_style": "keyboard_synth",
+  "default_tail_sec": 3.2,
+  "wasm": {
+    "file": "synth.wasm",
+    "sha256": "68a42f46bd60c874076088e3bb675dc5cfbf44d7edc5f36ba90d205bb865cad9",
+    "abi": "gestate-render-block-v1",
+    "sample_rate": 48000,
+    "channels": 2,
+    "state_bytes": 2642040,
+    "slot_count": 29,
+    "slot_types": [
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float",
+      "Float",
+      "Float",
+      "Float",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Int",
+      "Float"
+    ],
+    "imports": [
+      "exp",
+      "sin"
+    ]
+  },
+  "gesture_bindings": [],
+  "knobs": [
+    {
+      "slot": 4,
+      "id": "voltage",
+      "label": "Voltage",
+      "default": 0.68,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 6,
+      "id": "crackle",
+      "label": "Crackle",
+      "default": 0.62,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 7,
+      "id": "thunder",
+      "label": "Thunder",
+      "default": 0.38,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 5,
+      "id": "arc_hum",
+      "label": "Arc Hum",
+      "default": 0.34,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    },
+    {
+      "slot": 28,
+      "id": "space",
+      "label": "Space",
+      "default": 0.36,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "curve": "linear",
+      "type": "Float"
+    }
+  ],
+  "polyphony": {
+    "mode": "voice_bank",
+    "banks": {
+      "arc": [
+        [
+          0,
+          1,
+          2,
+          3
+        ],
+        [
+          8,
+          9,
+          10,
+          11
+        ],
+        [
+          12,
+          13,
+          14,
+          15
+        ],
+        [
+          16,
+          17,
+          18,
+          19
+        ],
+        [
+          20,
+          21,
+          22,
+          23
+        ],
+        [
+          24,
+          25,
+          26,
+          27
+        ]
+      ]
+    }
+  },
+  "family": "experimental",
+  "tags": [
+    "tesla",
+    "lightning",
+    "thunder",
+    "electricity",
+    "zap",
+    "arc",
+    "spark",
+    "sci-fi",
+    "fx"
+  ],
+  "description": "Zero-resonance physical-modeling stereo 100 Hz AC short-circuit arc, singing Tesla coil, dry 1-sample static sparks, supersonic lightning whip-crack, and rolling stereo thunder.",
+  "tip": "Keep Voltage at 0 and raise Arc Hum + Crackle for raw non-tonal 100 Hz AC short-circuit zaps & lightning cracks; raise Voltage for a musical Singing Tesla Coil melody; play low keys (C1\u2013C2) with high Thunder & Space for storms!",
+  "presets": [
+    {
+      "id": "singing_tesla_coil",
+      "name": "Singing Tesla Coil",
+      "knobs": {
+        "voltage": 0.9,
+        "crackle": 0.45,
+        "thunder": 0.06,
+        "arc_hum": 0.22,
+        "space": 0.24
+      }
+    },
+    {
+      "id": "short_circuit_zap",
+      "name": "Short-Circuit Zap",
+      "knobs": {
+        "voltage": 0.0,
+        "crackle": 0.96,
+        "thunder": 0.14,
+        "arc_hum": 1.0,
+        "space": 0.14
+      }
+    },
+    {
+      "id": "close_lightning",
+      "name": "Close Lightning Bolt",
+      "knobs": {
+        "voltage": 0.0,
+        "crackle": 0.98,
+        "thunder": 0.98,
+        "arc_hum": 0.3,
+        "space": 0.64
+      }
+    },
+    {
+      "id": "rolling_thunderstorm",
+      "name": "Rolling Thunderstorm",
+      "knobs": {
+        "voltage": 0.0,
+        "crackle": 0.28,
+        "thunder": 1.0,
+        "arc_hum": 0.05,
+        "space": 0.86
+      }
+    },
+    {
+      "id": "jacob_ladder_arc",
+      "name": "Jacob's Ladder Arc",
+      "knobs": {
+        "voltage": 0.18,
+        "crackle": 0.78,
+        "thunder": 0.16,
+        "arc_hum": 1.0,
+        "space": 0.3
+      }
+    },
+    {
+      "id": "substation_overload",
+      "name": "Substation Overload",
+      "knobs": {
+        "voltage": 0.56,
+        "crackle": 0.9,
+        "thunder": 0.68,
+        "arc_hum": 0.96,
+        "space": 0.46
+      }
+    }
+  ]
+}

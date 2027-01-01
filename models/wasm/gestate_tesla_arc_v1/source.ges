@@ -1,0 +1,286 @@
+# @id: gestate_tesla_arc_v1
+# @name: Gestate High-Voltage Tesla Arc & Lightning (6-Voice Stereo)
+# @style: keyboard_synth
+# @tail_sec: 3.2
+# Zero-resonance physical-modeling high-voltage electric arc, short-circuit zap, singing Tesla coil & lightning:
+#   - Strictly non-resonant 1-pole shaping (`highpassOnePole` / `lowpassOnePole` ONLY — ZERO ringing SVF pings!)
+#   - True 100 Hz AC plasma-gated white noise (`0.5 + 0.5 * pulse 0.24 100.0` * broadband white noise):
+#     models real European 50 Hz AC zero-crossing re-ignition (100 plasma conduction bursts/sec!)
+#   - Raw 1-sample bipolar Dirac impulse static (`|white| > 0.945`) for razor-dry high-voltage corona crackle
+#   - Broadband non-resonant supersonic lightning N-wave whip-crack + canvas-tear shock + rolling stereo thunder
+#   - Musical Singing Tesla Coil (`voltage`) gating narrow plasma bursts at the played MIDI pitch
+
+Key := Key Int Int
+
+voices arc 6 teslaVoice : Sig Stereo
+
+# ── User Knobs (distinct defaults prevent CSE merging) ───────────────────
+voltageChan : Chan Float
+voltageChan = chan
+voltage : Sig Float
+voltage = 0.68 ::: mkSig (wait voltageChan)
+
+crackleChan : Chan Float
+crackleChan = chan
+crackle : Sig Float
+crackle = 0.62 ::: mkSig (wait crackleChan)
+
+thunderChan : Chan Float
+thunderChan = chan
+thunder : Sig Float
+thunder = 0.38 ::: mkSig (wait thunderChan)
+
+arcHumChan : Chan Float
+arcHumChan = chan
+arcHum : Sig Float
+arcHum = 0.34 ::: mkSig (wait arcHumChan)
+
+spaceChan : Chan Float
+spaceChan = chan
+space : Sig Float
+space = 0.36 ::: mkSig (wait spaceChan)
+
+# ── Pure Helpers & Pitch/Velocity Mapping ────────────────────────────────
+unit : Float -> Float
+unit x = clamp 0.0 1.0 x
+
+hzOf : Key -> Float
+hzOf q = case q of
+    Key k v -> clamp 32.7 2800.0 (keyHz k)
+
+velOf : Key -> Float
+velOf q = case q of
+    Key k v -> clamp 0.12 1.0 (toFloat v / 127.0)
+
+thunderKeyWeight : Key -> Float
+thunderKeyWeight q = case q of
+    Key k v -> clamp 0.35 1.35 (1.28 - (toFloat k - 36.0) / 48.0)
+
+panOfKey : Key -> Float
+panOfKey q = case q of
+    Key k v -> clamp (negate 0.38) 0.38 (sin (toFloat k * 2.35) * 0.34)
+
+# 1-sample bipolar Dirac spark needle: 95% of samples = 0.0, top 5% fire razor-dry electric snaps!
+diracNeedle : Float -> Float
+diracNeedle x = x * clamp 0.0 1.0 ((abs x - 0.942) * 24.0)
+
+# Harder sparse spark pop (top ~1.8% of samples -> jagged loud high-voltage spit clicks!)
+hardSpark : Float -> Float
+hardSpark x = x * clamp 0.0 1.0 ((abs x - 0.978) * 60.0)
+
+# Erratic arc-gap dropout/stutter (makes short-circuits tear unevenly instead of droning smoothly)
+arcDropout : Float -> Float
+arcDropout x = clamp 0.0 1.0 ((abs x * 22.0 - 0.38) * 2.4)
+
+# Smooth C1 soft-clipper for aggressive, dry electrical bite without digital wrap
+plasmaSat : Float -> Float
+plasmaSat x = (x * 1.95) / (1.0 + abs (x * 1.95))
+
+masterSat : Float -> Float
+masterSat x = clamp (negate 0.96) 0.96 ((x * 1.60) / (1.0 + abs (x * 1.60)))
+
+vk : Sig Float
+vk = !unit voltage
+
+ck : Sig Float
+ck = !unit crackle
+
+tk : Sig Float
+tk = !unit thunder
+
+hk : Sig Float
+hk = !unit arcHum
+
+sk : Sig Float
+sk = !unit space
+
+# ── Decorrelated Stereo Noise Sources ────────────────────────────────────
+nL : Sig Float
+nL = white 43
+
+nR : Sig Float
+nR = white 137
+
+nSpkL : Sig Float
+nSpkL = white 271
+
+nSpkR : Sig Float
+nSpkR = white 389
+
+nThL : Sig Float
+nThL = white 509
+
+nThR : Sig Float
+nThR = white 643
+
+# Raw 1-sample dry static electricity (ZERO resonant filters!)
+drySparksL : Sig Float
+drySparksL = highpassOnePole 1400.0 (0.85 * map diracNeedle nSpkL + 1.45 * map hardSpark nL)
+
+drySparksR : Sig Float
+drySparksR = highpassOnePole 1400.0 (0.85 * map diracNeedle nSpkR + 1.45 * map hardSpark nR)
+
+# Irregular arc continuity chop (~18..30 Hz turbulent air-gap flutter)
+chopL : Sig Float
+chopL = 0.22 + 0.78 * map arcDropout (lowpassOnePole 26.0 nThL)
+
+chopR : Sig Float
+chopR = 0.22 + 0.78 * map arcDropout (lowpassOnePole 29.0 nThR)
+
+# Slow turbulent cloud-bounce modulation for rolling thunder
+cloudModL : Sig Float
+cloudModL = 0.36 + 0.64 * (0.5 + 0.5 * sine 2.0) * (0.48 + 0.52 * map (x => clamp (negate 1.0) 1.0 (x * 14.0)) (lowpassOnePole 7.5 nSpkL))
+
+cloudModR : Sig Float
+cloudModR = 0.36 + 0.64 * (0.5 + 0.5 * sine 2.6) * (0.48 + 0.52 * map (x => clamp (negate 1.0) 1.0 (x * 14.0)) (lowpassOnePole 8.3 nSpkR))
+
+# ── Envelopes (all `perc` rates strictly >= 0.44 s^-1 -> zero runaway hiss!) ─
+arcEnvSpec : Adsr
+arcEnvSpec = Adsr 0.0012 0.030 0.90 0.048
+
+arcEnv : Sig Gate -> Sig Float
+arcEnv g = adsr arcEnvSpec g
+
+# ── 1. Musical Singing Tesla Coil Plasma Arc (`voltage`) ─────────────────
+# Plasma arc switched at MIDI pitch `f`: narrow pulse gating broadband ionization noise + raw harmonic edge!
+singGate : Sig Float -> Sig Float
+singGate f = 0.5 + 0.5 * pulse 0.14 f
+
+plasmaCoreL : Sig Float -> Sig Float
+plasmaCoreL f =
+    highpassOnePole 160.0
+        ( lowpassOnePole (map (v => 3600.0 + 11500.0 * v) vk)
+            ( 0.58 * pulse 0.07 f
+            + 0.26 * saw f
+            + 0.38 * singGate f * nL
+            + 0.18 * pulse 0.10 (map (hz => clamp 65.0 10500.0 (hz * 2.0)) f)
+            )
+        )
+
+plasmaCoreR : Sig Float -> Sig Float
+plasmaCoreR f =
+    highpassOnePole 160.0
+        ( lowpassOnePole (map (v => 3600.0 + 11500.0 * v) vk)
+            ( 0.58 * pulse 0.07 f
+            + 0.26 * saw f
+            + 0.38 * singGate f * nR
+            + 0.18 * pulse 0.10 (map (hz => clamp 65.0 10500.0 (hz * 2.0)) f)
+            )
+        )
+
+# ── 2. Real 100 Hz AC Short-Circuit / Welding / Taser Plasma Arc (`arc_hum`) ─
+# Real 50 Hz AC mains arcs conduct white-noise plasma 100x/sec (at every half-cycle peak) and extinguish
+# at zero crossings -> pure, raw, NON-RESONANT "BZZZZZZT!" with authentic 50/100 Hz electric grit!
+acGate100L : Sig Float
+acGate100L = 0.5 + 0.5 * pulse 0.26 (100.0 + 2.4 * map (x => clamp (negate 1.0) 1.0 (x * 10.0)) (lowpassOnePole 20.0 nSpkL))
+
+acGate100R : Sig Float
+acGate100R = 0.5 + 0.5 * pulse 0.26 (100.0 + 2.8 * map (x => clamp (negate 1.0) 1.0 (x * 10.0)) (lowpassOnePole 23.0 nSpkR))
+
+acRawL : Sig Float
+acRawL =
+    ( 0.95 * acGate100L * highpassOnePole 260.0 (lowpassOnePole 11500.0 nL)
+    + 0.42 * highpassOnePole 95.0 (pulse 0.04 100.0)
+    + 0.28 * highpassOnePole 45.0 (pulse 0.05 50.0)
+    + 0.18 * sine 50.0
+    + 0.48 * acGate100L * drySparksL
+    ) * chopL
+
+acRawR : Sig Float
+acRawR =
+    ( 0.95 * acGate100R * highpassOnePole 260.0 (lowpassOnePole 11500.0 nR)
+    + 0.42 * highpassOnePole 95.0 (pulse 0.04 100.0)
+    + 0.28 * highpassOnePole 45.0 (pulse 0.05 50.0)
+    + 0.18 * sine 50.0
+    + 0.48 * acGate100R * drySparksR
+    ) * chopR
+
+acArcL : Sig Gate -> Sig Float
+acArcL g = hk * (arcEnv g + 0.45 * perc 14.0 g) * acRawL
+
+acArcR : Sig Gate -> Sig Float
+acArcR g = hk * (arcEnv g + 0.45 * perc 14.0 g) * acRawR
+
+# ── 3. Non-Resonant Supersonic Lightning Crack & Dry Canvas Rip (`crackle`) ──
+# Instant flat-spectrum air shock (<3 ms) + raw broadband tearing burst (ZERO SVF resonance, ZERO echoes!)
+crackSnapL : Sig Gate -> Sig Float
+crackSnapL g =
+    ck
+    * ( 1.45 * highpassOnePole 700.0 nL * perc 340.0 g
+      + 0.95 * highpassOnePole 320.0 (lowpassOnePole 7200.0 nL) * perc 22.0 g * (0.45 + 0.55 * chopL)
+      + 0.85 * drySparksL * (arcEnv g + 0.85 * perc 8.5 g) * (0.35 + 0.65 * chopL)
+      )
+
+crackSnapR : Sig Gate -> Sig Float
+crackSnapR g =
+    ck
+    * ( 1.45 * highpassOnePole 700.0 nR * perc 320.0 g
+      + 0.95 * highpassOnePole 320.0 (lowpassOnePole 7200.0 nR) * perc 21.0 g * (0.45 + 0.55 * chopR)
+      + 0.85 * drySparksR * (arcEnv g + 0.85 * perc 8.5 g) * (0.35 + 0.65 * chopR)
+      )
+
+# ── 4. Two-Stage Lightning Shockwave Boom & Rolling Stereo Thunder ───────
+thunderRawL : Sig Gate -> Sig Float
+thunderRawL g =
+    0.66 * (0.76 * sine (32.0 + 52.0 * perc 12.0 g) + 0.60 * lowpassOnePole 190.0 nThL) * perc 3.5 g
+    + 0.94 * lowpassOnePole 145.0 (highpassOnePole 24.0 nThL) * cloudModL * perc 0.58 g
+    + 0.78 * lowpassOnePole 80.0 (highpassOnePole 22.0 nThL) * perc 0.45 g
+
+thunderRawR : Sig Gate -> Sig Float
+thunderRawR g =
+    0.66 * (0.76 * sine (31.5 + 50.0 * perc 11.5 g) + 0.60 * lowpassOnePole 185.0 nThR) * perc 3.3 g
+    + 0.94 * lowpassOnePole 140.0 (highpassOnePole 24.0 nThR) * cloudModR * perc 0.55 g
+    + 0.78 * lowpassOnePole 78.0 (highpassOnePole 22.0 nThR) * perc 0.44 g
+
+thunderL : Sig Gate -> Sig Float -> Sig Float
+thunderL g tw = tk * tw * (0.62 * thunderRawL g + 0.56 * echo 0.141 0.34 (thunderRawL g) + 0.38 * echo 0.317 0.38 (thunderRawL g))
+
+thunderR : Sig Gate -> Sig Float -> Sig Float
+thunderR g tw = tk * tw * (0.62 * thunderRawR g + 0.56 * echo 0.179 0.36 (thunderRawR g) + 0.38 * echo 0.383 0.40 (thunderRawR g))
+
+# ── Complete Stereo Voice ────────────────────────────────────────────────
+buildTeslaVoice : Sig Gate -> Sig Float -> Sig Float -> Sig Float -> Sig Float -> Sig Stereo
+buildTeslaVoice g f v tw p =
+    zip Stereo
+        (map plasmaSat ((0.62 * vk * plasmaCoreL f * arcEnv g * (1.0 - 0.55 * p) + 0.95 * acArcL g + 0.88 * crackSnapL g + 0.96 * thunderL g tw) * v * 0.58))
+        (map plasmaSat ((0.62 * vk * plasmaCoreR f * arcEnv g * (1.0 + 0.55 * p) + 0.95 * acArcR g + 0.88 * crackSnapR g + 0.96 * thunderR g tw) * v * 0.58))
+
+teslaVoice : Sig Gate -> Sig Key -> Sig Stereo
+teslaVoice g s = buildTeslaVoice g (!hzOf s) (!velOf s) (!thunderKeyWeight s) (!panOfKey s)
+
+# ── Shared Stereo Sky & High-Voltage Room Bus (100% Passive -> Zero Idle RMS) ──
+skyWet : Sig Float
+skyWet = 0.56 * sk
+
+skyBusL : Sig Float -> Sig Float
+skyBusL x =
+    dcBlock
+        ( highpassOnePole 24.0
+            ( (1.0 - 0.25 * skyWet) * x
+            + skyWet * (0.55 * echo 0.097 0.34 (lowpassOnePole 2600.0 x) + 0.45 * echo 0.223 0.42 (lowpassOnePole 1300.0 x))
+            )
+        )
+
+skyBusR : Sig Float -> Sig Float
+skyBusR x =
+    dcBlock
+        ( highpassOnePole 24.0
+            ( (1.0 - 0.25 * skyWet) * x
+            + skyWet * (0.55 * echo 0.127 0.36 (lowpassOnePole 2400.0 x) + 0.45 * echo 0.277 0.44 (lowpassOnePole 1200.0 x))
+            )
+        )
+
+arcL : Sig Float
+arcL = map (st => case st of Stereo l r -> l) arc
+
+arcR : Sig Float
+arcR = map (st => case st of Stereo l r -> r) arc
+
+masterL : Sig Float
+masterL = brickwall 0.94 (map masterSat (skyBusL arcL))
+
+masterR : Sig Float
+masterR = brickwall 0.94 (map masterSat (skyBusR arcR))
+
+sound : Sig Stereo
+sound = zip Stereo masterL masterR
