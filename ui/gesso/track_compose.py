@@ -704,8 +704,9 @@ class GessoTrackComposeMixin(GessoTrackChordsMixin, GessoTrackRecipesMixin):
             return
 
         if btn == "left":
-            snapped = round(local_b / max(0.125, self.snap_beats)) * max(0.125, self.snap_beats)
-            dur = max(self.snap_beats, 0.5)
+            step = max(0.0625, float(self.snap_beats))
+            snapped = round(local_b / step) * step
+            dur = round(step, 4)
             ok_lock, dur = self._check_track_roll_harmony_lock(ctx, ev_hit.start_beat + snapped, pitch, dur)
             if not ok_lock:
                 return

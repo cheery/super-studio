@@ -1320,7 +1320,7 @@ class GessoAudioMixin(GessoAudioTrackMixin):
             min_b = -self._phrase_lead_beats(p)
             tb = max(bpb, float(p.payload.get("length_bars", 4.0)) * bpb) + self._phrase_tail_beats(p)
             return round(max(0.0625, cell_at_beat(rg, beat, total_beats=tb, beats_per_bar=bpb, min_beat=min_b).dur), 4)
-        return max(self.snap_beats, 0.5)
+        return round(max(0.0625, float(self.snap_beats)), 4)
 
     def _slide_handle_coords(
         self, nt: Mapping[str, Any], row_h: float, grid_h: float

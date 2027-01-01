@@ -9,6 +9,12 @@
 
 ## Fixed
 
+### BUG-144: Phrase Editor Piano Roll (`_cell_dur`) & Track Compose Roll Clamp `1/16` (`0.25b`) Snap Duration Up to `1/8` (`0.5b`) When Drawing Notes
+- **Status:** fixed (2027-01-01)
+- **Symptom:** Selecting `1/16` (`0.25` beats) in Phrase Editor's `Snap` dropdown (`snap_sel`) and clicking to draw a note on the Piano Roll (or painting cells / drawing on Track Compose Roll) still created a `0.5`-beat (`1/8`) note instead of a `0.25`-beat (`1/16`) note.
+- **Root cause:** `GessoAudioMixin._cell_dur()` in `ui/gesso/audio.py` (used by Piano Roll empty-grid click `note.add`, Paint Brush cell spans, and min resize) and `_handle_track_roll_pointer_down()` in `ui/gesso/track_compose.py` both clamped uniform snap durations via `max(self.snap_beats, 0.5)`, silently rounding `1/16` (`0.25`) up to `1/8` (`0.5`). Updated both sites to `round(max(0.0625, float(self.snap_beats)), 4)` so `1/16` (`0.25`), `1/8` (`0.5`), `1/4` (`1.0`), and `1/2` (`2.0`) draw their exact selected note duration directly.
+- **Verification:** Added `test_bug144_phrase_snap_16th_draws_16th_note` in `tests/test_wrk060_phrase_front_back_tails.py` verifying `snap_sel = "0.25"` draws a `0.25`-beat (`1/16`) note on `piano_roll` click and Paint Brush bounds (`0.25`), while `"0.5"` draws `0.5` and `"1.0"` draws `1.0`; ran `pytest -q tests/test_wrk060_phrase_front_back_tails.py tests/test_gesso_studio_headless.py` (`12 passed in 3.41s`) and `tools/gate.py` `7/7 PASS` + `--self-test`.
+
 ### BUG-143: Live Mic Recording (`mic.rec_start` / `mic.rec_stop`) Ignores Track Cursor (`_tr_cursor_beat`), Placing Recorded Vocal Takes at Beat `0.0` (Bar 1) Instead of the Sung Position
 - **Status:** fixed (2026-12-31)
 - **Symptom:** When placing the Track cursor at a mid-song bar (e.g. Bar 21 / `b80` or Bar 47 / `b184` in *Eppi Kettu*) and recording a Mic Take (`◉ Mic → ● Record Mic Take`), playback may start from the cursor or beat 0, yet the saved `Mic Take` clip was always placed at beat `0.0` (Bar 1) instead of where the singer actually sang, throwing the workflow back to the start of the song.

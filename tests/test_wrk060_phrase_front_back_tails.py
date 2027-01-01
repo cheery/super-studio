@@ -331,3 +331,70 @@ def test_bug074_front_and_back_tail_rhythm_grid_spans_and_snapping(tmp_path: Pat
             Path("/tmp/bug074_tails_custom_grid.png").write_bytes(ui.render_png())
     finally:
         studio.close()
+
+
+def test_bug144_phrase_snap_16th_draws_16th_note(tmp_path: Path) -> None:
+    """BUG-144: Selecting 1/16 (`0.25`) Snap in Phrase Editor draws 1/16 notes directly (not clamped to 1/8 `0.5`)."""
+    import sys
+
+    gesso_py = Path.home() / "gesso" / "python"
+    if not gesso_py.is_dir():
+        pytest.skip("gesso python bindings not installed")
+    if str(gesso_py) not in sys.path:
+        sys.path.insert(0, str(gesso_py))
+    import gesso
+    from ui.gesso_app import GessoStudioApp
+
+    studio = GessoStudioApp(tmp_path / "bug144_snap16", enable_audio=False, start_audio_device=False)
+    try:
+        # Clear notes on phrase_piano and open it in Piano Roll
+        p0 = dict(studio.controller.graph.get("phrase_piano").payload)
+        p0["notes"] = []
+        studio.controller.graph.update_node("phrase_piano", p0)
+        studio.run_command("view.focus phrase_piano open_editor=true")
+
+        with gesso.HeadlessSession(studio.notebook, 1280, 760, software=True) as ui:
+            ui.apply(studio.notebook.build_update_messages())
+
+            # Select 1/16 ("0.25") via the Phrase Editor Snap dropdown
+            studio.notebook.handle_event({"type": "widget_event", "kind": "dropdown", "id": "snap_sel", "value": "0.25"})
+            ui.apply(studio.notebook.build_update_messages())
+
+            phr = studio.controller.graph.get("phrase_piano")
+            assert abs(studio.snap_beats - 0.25) < 1e-6
+            assert abs(studio._cell_dur(0.0, phr) - 0.25) < 1e-6
+            s0, s1 = studio._phrase_paint_cell_bounds(phr, 0.25)
+            assert abs((s1 - s0) - 0.25) < 1e-6
+
+            # Click empty Piano Roll grid at beat ~0.25 -> must draw a 0.25-beat (1/16) note directly!
+            from ui.gesso.shared import KEY_RAIL_W
+            lx_q = KEY_RAIL_W + (0.25 - studio.pr_left_beat) * studio.pr_px_per_beat
+            studio.notebook.handle_event(
+                {"type": "pointer_down", "region_id": "piano_roll", "button": "left", "local": [lx_q, 60.0], "screen": [300.0, 260.0]}
+            )
+            studio.notebook.handle_event(
+                {"type": "pointer_up", "region_id": "piano_roll", "button": "left", "local": [lx_q, 60.0], "screen": [300.0, 260.0]}
+            )
+            notes = studio.controller.graph.get("phrase_piano").payload["notes"]
+            assert len(notes) == 1
+            assert abs(float(notes[0]["start_beat"]) - 0.25) < 1e-4
+            assert abs(float(notes[0]["dur_beats"]) - 0.25) < 1e-4
+
+            # Switch to 1/8 ("0.5") -> draws a 0.5-beat note; 1/4 ("1.0") -> draws a 1.0-beat note
+            studio.notebook.handle_event({"type": "widget_event", "kind": "dropdown", "id": "snap_sel", "value": "0.5"})
+            assert abs(studio._cell_dur(1.0, phr) - 0.5) < 1e-6
+            lx_8 = KEY_RAIL_W + (1.0 - studio.pr_left_beat) * studio.pr_px_per_beat
+            studio.notebook.handle_event(
+                {"type": "pointer_down", "region_id": "piano_roll", "button": "left", "local": [lx_8, 60.0], "screen": [340.0, 260.0]}
+            )
+            studio.notebook.handle_event(
+                {"type": "pointer_up", "region_id": "piano_roll", "button": "left", "local": [lx_8, 60.0], "screen": [340.0, 260.0]}
+            )
+            notes2 = studio.controller.graph.get("phrase_piano").payload["notes"]
+            assert len(notes2) == 2
+            assert abs(float(notes2[1]["dur_beats"]) - 0.5) < 1e-4
+
+            studio.notebook.handle_event({"type": "widget_event", "kind": "dropdown", "id": "snap_sel", "value": "1.0"})
+            assert abs(studio._cell_dur(2.0, phr) - 1.0) < 1e-6
+    finally:
+        studio.close()
