@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(empty)*
+*(Idle — no active card)*
 
 ## Next (Ordered Roadmap)
 
@@ -16,6 +16,11 @@
 ## Done
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-113`, `WRK-058`, `WRK-007-full`, `WRK-012`, `WRK-013`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-134: [Local] Live Tonality & Meter Compass (`core/tonality_compass.py`, `◎ Key` Phrase Button, Popover & Piano Roll Overlay) (`SPEC-110`)
+- **Because:** Composers sketching melodies in Phrase Editor can unintentionally drift into a relative key/mode (e.g. targeting `D minor` while cadencing on `F major`), lose the rhythmic gravity of an odd/compound meter (`6/8` feeling like `3/4`, or `5/4` drifting into `4/4`), or intentionally compose chromatic/atonal music without a dedicated 12-tone coverage view — and want an optional live assistant launched right beside `⇄ CP` (`GessoCounterpointMixin`).
+- **Spec:** `specs/110-tonality-and-meter-compass.md`
+- **Postcondition:** Shipped pure-stdlib `core/tonality_compass.py` (`G06` clean: `analyze_tonality_and_meter()`, weighted 12×7 key/mode gravity vs. target key, `on_key` / `relative_drift` / `key_drift` / `atonal` classification, 12-pitch-class coverage, per-bar tonal & out-of-scale diagnostics, phase-agnostic accent-envelope autocorrelation across `3/8`–`5/4` cycles, barline-crossing & beat-1/off-beat telemetry, 4-state `locked`/`syncopated`/`ambiguous`/`drifting` meter diagnosis, and `_rank_candidate_meters()` Top-3 meter fit ranking + `suggested_meter`); wired `ui/gesso/tonality_compass.py` (`GessoTonalityCompassMixin`) with compact `◎ Key` button (`btn_pr_compass_toggle`) beside `⇄ CP` in Phrase Editor Bottom Take Bar, per-phrase metadata persistence (`compass_enabled`, `compass_lens`, `compass_target_key`), `layer=10` Popover (`Overlay Off | Tonal Lens | Atonal / 12-Tone`, target key selector, 1-click `✓ Set #key`, `✓ Use <meter>`, & `⇄ Open Re-Key…`, tonality & meter diagnostics, live Beat-1/Off-beat/Ties + Top-3 meter fits, 12-tone pitch-class strip), and live Piano Roll overlay + HUD pill (coexisting cleanly with `⇄ CP`) — verified by `tests/test_wrk134_tonality_meter_compass.py` + `tests/test_wrk132_phrase_rekey.py` + `tests/test_gesso_studio_headless.py` (`19 passed in 3.65s`), visual inspection of `/tmp/wrk134_compass_{modal_1280,modal_1024,overlay_1280,meter_suggest_1280}.png` (zero overlap/clipping/tofu), and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
 
 ### WRK-133: [Local] True Stereo High-Voltage Tesla Arc & Lightning Cartridge (`gestate_tesla_arc_v1`)
 - **Because:** Henri wanted authentic high-voltage electric discharge arcs, singing Tesla coil plasma melodies, short-circuit zap snaps, and close/rolling lightning thunderclaps as a native zero-dependency stereo Gestate WASM cartridge (`models/wasm/gestate_tesla_arc_v1/`).

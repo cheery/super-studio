@@ -630,6 +630,10 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             sc, C, phrase, notes=notes, grid_x=grid_x, grid_y0=grid_y0,
             grid_w=grid_w, grid_h=grid_h, row_h=row_h, bpb=bpb,
         )
+        self._draw_pr_compass_overlay(
+            sc, C, phrase, notes=notes, grid_x=grid_x, grid_y0=grid_y0,
+            grid_w=grid_w, grid_h=grid_h, row_h=row_h, bpb=bpb,
+        )
         # Live floating HUD pill during `Alt + vertical drag` velocity sculpting (`WRK-109`)
         if self._pr_drag is not None and self._pr_drag.get("mode") == "velocity" and vel_preview:
             v_vals = list(vel_preview.values())
@@ -1188,8 +1192,9 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             smart_x = px + pw - 106.0 - midi_btn_w - smart_btn_w - 12.0
             midi_x = px + pw - 106.0 - midi_btn_w - 6.0
             cp_left_x = self._render_pr_cp_take_bar_button(nb, C, right_x=smart_x, bar_y=bar_y, min_x=px + 130.0)
+            cmp_left_x = self._render_pr_compass_take_bar_button(nb, C, right_x=cp_left_x, bar_y=bar_y, min_x=px + 130.0)
             ctx_left_x = self._render_phrase_track_ctx_take_bar_controls(
-                ctx, phrase, right_x=cp_left_x, bar_y=bar_y, min_x=px + 130.0
+                ctx, phrase, right_x=cmp_left_x, bar_y=bar_y, min_x=px + 130.0
             )
             take_bar_txt = self._trunc(
                 f"{prefix} {_display_name(rn)} ({eng_id}, {dur_s:.1f}s){state_txt} · {self.render_status}",
@@ -1211,8 +1216,9 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             midi_x = px + pw - midi_btn_w - 10.0
             smart_x = midi_x - smart_btn_w - 6.0
             cp_left_x = self._render_pr_cp_take_bar_button(nb, C, right_x=smart_x, bar_y=bar_y, min_x=px + 130.0)
+            cmp_left_x = self._render_pr_compass_take_bar_button(nb, C, right_x=cp_left_x, bar_y=bar_y, min_x=px + 130.0)
             ctx_left_x = self._render_phrase_track_ctx_take_bar_controls(
-                ctx, phrase, right_x=cp_left_x, bar_y=bar_y, min_x=px + 130.0
+                ctx, phrase, right_x=cmp_left_x, bar_y=bar_y, min_x=px + 130.0
             )
             sc.text(
                 px + 12, bar_y + 9,

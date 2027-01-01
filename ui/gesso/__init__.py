@@ -19,6 +19,7 @@ from .sampler_editor import GessoSamplerEditorMixin
 from .score_roll import GessoScoreRollMixin
 from .song_form_modal import GessoSongFormMixin
 from .take_editor import GessoTakeEditorMixin
+from .tonality_compass import GessoTonalityCompassMixin
 from .track_compose import GessoTrackComposeMixin
 from .track_mixer import GessoTrackMixerMixin
 from .track_recipes import GessoTrackRecipesMixin
@@ -46,6 +47,7 @@ __all__ = [
     "GessoScoreRollMixin",
     "GessoSongFormMixin",
     "GessoTakeEditorMixin",
+    "GessoTonalityCompassMixin",
     "GessoTrackComposeMixin",
     "GessoTrackMixerMixin",
     "GessoTrackRecipesMixin",

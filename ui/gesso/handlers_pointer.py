@@ -769,6 +769,10 @@ class GessoPointerHandlersMixin:
                     self.show_song_form = False
                 elif getattr(self, "show_rekey_modal", False):
                     self.show_rekey_modal = False
+                elif getattr(self, "show_compass_modal", False):
+                    self.show_compass_modal = False
+                elif getattr(self, "show_cp_modal", False):
+                    self.show_cp_modal = False
                 elif self.show_help:
                     self.show_help = False
                 elif self.show_transcript:
@@ -794,6 +798,8 @@ class GessoPointerHandlersMixin:
                     or self.show_song_info
                     or self.show_song_form
                     or getattr(self, "show_rekey_modal", False)
+                    or getattr(self, "show_compass_modal", False)
+                    or getattr(self, "show_cp_modal", False)
                     or self.show_help
                 ):
                     self.run_command("view.zen toggle", ctx=ctx, toast=False)
@@ -859,6 +865,8 @@ class GessoPointerHandlersMixin:
                     or self.show_song_info
                     or self.show_song_form
                     or getattr(self, "show_rekey_modal", False)
+                    or getattr(self, "show_compass_modal", False)
+                    or getattr(self, "show_cp_modal", False)
                     or self.show_help
                     or self.show_cartridge_browser
                 ):
@@ -1041,6 +1049,8 @@ class GessoPointerHandlersMixin:
                     or self.show_song_info
                     or self.show_song_form
                     or getattr(self, "show_rekey_modal", False)
+                    or getattr(self, "show_compass_modal", False)
+                    or getattr(self, "show_cp_modal", False)
                     or self.show_help
                     or self.show_cartridge_browser
                 ):

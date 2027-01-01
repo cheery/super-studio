@@ -35,6 +35,7 @@ class GessoTrackComposeMixin(GessoTrackChordsMixin, GessoTrackRecipesMixin):
         self._init_track_chords_state()
         self._init_track_recipes_state()
         self._init_counterpoint_state()
+        self._init_compass_state()
         self.track_view_mode: str = "timeline"  # "timeline" | "roll" | "sheet"
         self._tr_roll_staff_idx: int = 0
         self._tr_roll_top_pitch: int = DEFAULT_VIEW_TOP_PITCH

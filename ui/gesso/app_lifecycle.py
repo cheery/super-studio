@@ -709,6 +709,8 @@ class GessoAppLifecycleMixin:
             self._render_help_card(ctx, vw, vh)
         elif self.show_cp_modal:
             self._render_cp_modal(ctx, vw, vh)
+        elif getattr(self, "show_compass_modal", False):
+            self._render_compass_modal(ctx, vw, vh)
         else:
             ctx.patch_overlay("modal_popover", [], z_layer=10)
 

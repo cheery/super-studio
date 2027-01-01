@@ -177,6 +177,8 @@ class GessoCounterpointMixin:
         def _on_pr_cp_toggle(ctx: Any) -> None:
             self._sync_cp_from_phrase(self._active_phrase())
             self.show_cp_modal = not self.show_cp_modal
+            if self.show_cp_modal:
+                self.show_compass_modal = False
             self._render_studio(ctx)
 
         @nb.on_click("btn_tr_roll_cp")

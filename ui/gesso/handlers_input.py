@@ -46,6 +46,9 @@ class GessoInputHandlersMixin(GessoPointerHandlersMixin):
             if rid == "rekey_backdrop":
                 self.show_rekey_modal = False
                 return
+            if rid == "compass_backdrop":
+                self.show_compass_modal = False
+                return
             if rid == "projects_backdrop":
                 self.show_projects_modal = False
                 return
