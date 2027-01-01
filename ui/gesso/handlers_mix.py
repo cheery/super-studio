@@ -1380,6 +1380,10 @@ class GessoMixHandlersMixin:
                     self._context_menu = None
                     if 0 <= idx < len(items):
                         _lbl, cmd_line, _col = items[idx]
+                        if cmd_line.startswith("phrase.rekey:modal "):
+                            target_pid = cmd_line.split(" ", 1)[1].strip()
+                            self._open_rekey_modal_for_phrase(target_pid, ctx=ctx)
+                            return
                         self.run_command(cmd_line, ctx=ctx)
                 return _handler
             nb.on_click(f"ctx_item_{_i}")(_make_ctx_handler(_i))

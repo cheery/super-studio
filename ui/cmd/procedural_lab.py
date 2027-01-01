@@ -284,6 +284,58 @@ class CmdProceduralLabMixin:
             sign = "+" if semi >= 0 else ""
             return f"Transposed {pid} ({sign}{semi}st) -> {new_id}", res, True, canon
 
+        if v == "phrase.rekey":
+            if len(args) < 1:
+                raise ValueError('Usage: phrase.rekey <phrase_id> from="D minor" to="G major" [octave_shift=0] [in_place=false] [replace_id=<id>]')
+            pid = self._resolve_node_ref(args[0])
+            fk = str(kw.get("from") or kw.get("from_key") or (args[1] if len(args) > 1 else "")).strip()
+            tk = str(kw.get("to") or kw.get("to_key") or (args[2] if len(args) > 2 else "")).strip()
+            if not fk or not tk:
+                raise ValueError('Usage: phrase.rekey <phrase_id> from="D minor" to="G major" [octave_shift=0] [in_place=false]')
+            oct_s = int(kw.get("octave_shift", kw.get("oct", "0")) or 0)
+            acc_m = str(kw.get("accidental_mode", kw.get("accidentals", "preserve")) or "preserve").strip().lower()
+            in_place = _as_bool(kw.get("in_place"), False)
+            rep_raw = kw.get("replace_id")
+            rep_id = self._resolve_node_ref(rep_raw) if rep_raw else None
+            res = c.command_rekey_phrase({
+                "phrase_id": pid,
+                "from_key": fk,
+                "to_key": tk,
+                "octave_shift": oct_s,
+                "accidental_mode": acc_m,
+                "in_place": in_place,
+                "replace_id": rep_id,
+                "name": kw.get("name", ""),
+            })
+            new_id = str(res["node"]["id"])
+            if in_place:
+                self._call_hook("on_graph_changed")
+                canon = format_command(
+                    "phrase.rekey",
+                    pid,
+                    from_key=fk,
+                    to_key=tk,
+                    octave_shift=oct_s if oct_s else None,
+                    accidental_mode=acc_m if acc_m != "preserve" else None,
+                    in_place=True,
+                )
+                return f"Re-keyed {pid} ({fk} → {tk}) in place", res, True, canon
+            if rep_id:
+                self._call_hook("on_node_replaced", rep_id, new_id)
+            else:
+                self._call_hook("on_node_selected", new_id)
+            canon = format_command(
+                "phrase.rekey",
+                pid,
+                from_key=fk,
+                to_key=tk,
+                octave_shift=oct_s if oct_s else None,
+                accidental_mode=acc_m if acc_m != "preserve" else None,
+                replace_id=rep_id,
+                name=kw.get("name"),
+            )
+            return f"Re-keyed {pid} ({fk} → {tk}) -> {new_id}", res, True, canon
+
         # ---- Composable Procedural Phrase Algebra (`SPEC-020` / `WRK-016`) ----
         if v == "phrase.chords":
             prog = kw.get("progression") or (" ".join(args) if args else "")
@@ -650,7 +702,7 @@ class CmdProceduralLabMixin:
                 elif k in ("harmony", "rhythm", "phrase"):
                     inputs_d = dict(inputs_d or {})
                     inputs_d[k] = self._resolve_node_ref(str(val).strip())
-                elif k in ("semitones", "k", "n", "rot", "hits", "steps", "rotation", "pitch", "octaves", "degree", "times", "seed", "vel_jitter", "octave", "velocity", "axis_pitch", "bass_oct", "top_oct"):
+                elif k in ("semitones", "octave_shift", "k", "n", "rot", "hits", "steps", "rotation", "pitch", "octaves", "degree", "times", "seed", "vel_jitter", "octave", "velocity", "axis_pitch", "bass_oct", "top_oct"):
                     params_d[k] = None if str(val).strip().lower() in ("none", "") else int(val)
                 elif k in ("bars", "start_bar", "end_bar", "cut_beat", "factor", "rate_beats", "step_beats", "gate", "timing_beats", "velocity_scale"):
                     s_low = str(val).strip().lower()

@@ -298,6 +298,11 @@ class GessoAppLifecycleMixin:
                 0xA855F7,
             ))
             items.append((
+                "⇄ Re-Key (Scale / Mode)…",
+                f"phrase.rekey:modal {nid}",
+                0x6366F1,
+            ))
+            items.append((
                 "Arpeggiate (Up 1/16)",
                 format_command("phrase.arpeggiate", nid, pattern="up", rate=0.25),
                 0x0EA5E9,
@@ -698,6 +703,8 @@ class GessoAppLifecycleMixin:
             self._render_song_info_modal(ctx, vw, vh)
         elif self.show_song_form:
             self._render_song_form_modal(ctx, vw, vh)
+        elif getattr(self, "show_rekey_modal", False):
+            self._render_rekey_modal(ctx, vw, vh)
         elif self.show_help:
             self._render_help_card(ctx, vw, vh)
         elif self.show_cp_modal:

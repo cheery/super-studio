@@ -280,6 +280,11 @@ class ProvenanceGraph(ProvenanceGraphOpsMixin):
                 semi = int(params.get("semitones", 0))
                 sign = "+" if semi >= 0 else ""
                 return f"{s_disp} ({sign}{semi}st)"
+        elif cmd == "phrase.rekey":
+            s_disp = _first_disp("phrase")
+            if s_disp:
+                to_k = str(params.get("to_key") or "").strip()
+                return f"{s_disp} (→ {to_k})" if to_k else f"{s_disp} (Re-Key)"
         elif cmd == "decimal.transform":
             s_disp = _first_disp("value")
             if s_disp:

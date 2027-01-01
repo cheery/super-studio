@@ -35,6 +35,7 @@ from .gesso import (
     GessoPhraseScoreMixin,
     GessoProcFxEditorMixin,
     GessoProjectsModalMixin,
+    GessoRekeyModalMixin,
     GessoSamplerEditorMixin,
     GessoScoreRollMixin,
     GessoSongFormMixin,
@@ -64,6 +65,7 @@ class GessoStudioApp(
     GessoExtraEditorsMixin,
     GessoTrackMixerMixin,
     GessoSongFormMixin,
+    GessoRekeyModalMixin,
     GessoTrackComposeMixin,
     GessoPhraseScoreMixin,
     GessoGestureDrawMixin,
@@ -185,6 +187,7 @@ class GessoStudioApp(
         self._init_track_compose_state()
         self._init_gesture_draw_state()
         self._init_song_form_state()
+        self._init_rekey_modal_state()
         self.show_compose: bool = False
         self.show_voice_designer: bool = False
         self._vd_mode: str = "synth"
@@ -270,6 +273,8 @@ class GessoStudioApp(
         self._tr_derived_lane_ms: dict[str, dict[str, tuple[bool, bool]]] = {}
         self._tr_selected_clip_ids: set[str] = set()
         self._tr_selected_auto_ids: set[str] = set()
+        self._tr_last_clip_click_id: str | None = None
+        self._tr_last_clip_click_ts: float = 0.0
         self._tr_clipboard: dict[str, Any] | None = None
         self._tr_marquee: dict[str, float] | None = None
         self._tr_clip_src_id: str = ""

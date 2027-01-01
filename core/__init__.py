@@ -204,6 +204,19 @@ from .tuning import (
     resolve_effective_tuning_spec,
     tuning_from_spec,
 )
+from .rekey import (
+    REKEY_MODES,
+    REKEY_MODE_LABELS,
+    REKEY_ROOTS,
+    VALID_ACCIDENTAL_MODES,
+    canonical_root_name,
+    format_key_signature,
+    nearest_root_shift,
+    rekey_phrase_payload,
+    rekey_pitch,
+    scale_note_names,
+    split_key_signature,
+)
 
 __all__ = [
     "ChordPlayabilityResult",
@@ -219,6 +232,17 @@ __all__ = [
     "EngravedRest",
     "EngravedStaff",
     "ExternalSyncDiff",
+    "REKEY_MODES",
+    "REKEY_MODE_LABELS",
+    "REKEY_ROOTS",
+    "VALID_ACCIDENTAL_MODES",
+    "canonical_root_name",
+    "format_key_signature",
+    "nearest_root_shift",
+    "rekey_phrase_payload",
+    "rekey_pitch",
+    "scale_note_names",
+    "split_key_signature",
     "INSTRUMENT_RANGES",
     "InstrumentRangeSpec",
     "KeySignatureInfo",

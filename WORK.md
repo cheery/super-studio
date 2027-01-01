@@ -4,7 +4,7 @@
 
 ## Now (WIP Limit: 1)
 
-*(Empty — ready for next task)*
+*(empty)*
 
 ## Next (Ordered Roadmap)
 
@@ -16,6 +16,16 @@
 ## Done
 
 > Showing the most recent completed cards; earlier completed cards (`WRK-000` – `WRK-110`, `WRK-058`, `WRK-007-full`, `WRK-012`, `WRK-013`) are archived verbatim in [WORK-done-2026-12.md](docs/archive/WORK-done-2026-12.md).
+
+### WRK-132: [Local] Diatonic `phrase.rekey` Scale & Mode Remapper + Gesso Source/Target Key Picker (`SPEC-109`)
+- **Because:** Musicians wanting to convert a melody or accompaniment between keys AND modes (e.g. `D minor` → `G major`) previously only had chromatic transposition (`phrase.transpose` / `Shift+↑/↓`), which shifts `D minor` to `G minor` without remapping scale degrees into the target mode.
+- **Spec:** `specs/109-phrase-rekey-scale-mode-remap.md`
+- **Postcondition:** Shipped pure-stdlib `core/rekey.py` (`G06` clean: 12 roots × 7 diatonic modes, nearest-register tonic shift, bijective scale-degree remapping, musical accidental preservation, proper 7-letter scale spelling), `phrase.rekey` command & live DAG derivation (`engine/runner_procedural.py`, `ui/server.py`, `ui/cmd/procedural_lab.py`, supporting both 1-step-Undo `in_place=true` and live `phrase.edit_derivation` cascade), Gesso `Re-Key` button in Piano Roll header + `⇄ Re-Key (Scale / Mode)…` in Phrase context menu + Source/Target Key Picker modal (`ui/gesso/rekey_modal.py`: Root + Mode dropdowns, `✦ Detect`, `#key`, `⇅ Swap`, `Oct −1/0/+1`, live 7-note degree-map preview, `✓ Apply to Phrase` & `✦ Derive Live Copy`) + live `ƒ REKEY` strip (`ui/gesso/proc_fx_editor.py`) — verified by `tests/test_wrk132_phrase_rekey.py` + `tests/test_gesso_studio_headless.py` (`10 passed`), visual inspection of `/tmp/wrk132_rekey_{modal_1280,strip_1280,modal_1024}.png` (zero overlap/clipping/tofu), and `tools/gate.py` `7/7 PASS` + `--self-test` (`0` lamps).
+
+### WRK-131: [Local] Double-Click Track Clip Opens Source Phrase (or Take / Sub-Track) in Editor
+- **Because:** Musicians coming from any DAW naturally double-click a clip on the Track timeline expecting to open its Phrase Editor, yet `_handle_track_pointer_down()` in `ui/gesso/track_mixer.py` only handled `clicks >= 2` for nested `track` clips, ignoring draft `phrase` clips, rendered `phrase -> realization` takes (including chained `take.*` transforms), and pure audio Mic/WAV takes.
+- **Spec:** *(Track Editor interaction refinement on existing `_handle_track_pointer_down` and `view.focus` seam in `ui/gesso/track_mixer.py`)*
+- **Postcondition:** Added `_resolve_track_clip_open_target()` and `_open_track_clip_target()` in `ui/gesso/track_mixer.py` (and wired both main lanes in `ui/gesso/track_mixer.py` and the pinned chord lane in `ui/gesso/track_chords.py`, with `_tr_last_clip_click_id`/`_tr_last_clip_click_ts` initialized in `ui/gesso_app.py`): double-clicking any Track clip (`clicks >= 2` or `< 0.38 s` same-clip fallback, disabled during Shift-select, drag-move, or Scissors Cut mode, and working on both editable and read-only tracks) opens nested `track` clips in Track Editor, draft `phrase` clips in Phrase Editor (chambering clip/lane voice), rendered `realization` and chained `take.*` clips in Phrase Editor via their upstream source `phrase` (chambering the take's render voice), and pure audio/mic takes in Take Editor — verified by `tests/test_wrk131_track_clip_double_click.py`, `tests/test_wrk122_slim_clip_tail_cursor_click.py`, `tests/test_wrk111_track_play_from_cursor.py`, `tests/test_gesso_studio_headless.py`, and `tools/gate.py` `7/7 PASS` + `--self-test`.
 
 ### WRK-130: [Local] Arrow-Key Track Cursor Nudging (`Left`/`Right` ±1 Beat, `Shift+Left/Right` ±1 Bar)
 - **Because:** Positioning the orange Track cursor (`_tr_cursor_beat`) precisely to an exact beat (e.g. punch-in recording vocal takes with `◉ Mic` or splitting clips) required mouse clicking; musicians wanted `Left` / `Right` arrow keys to step the orange cursor cleanly by 1 beat (and `Shift+Left/Right` by 1 bar) with automatic viewport follow.

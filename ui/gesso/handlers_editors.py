@@ -22,6 +22,7 @@ class GessoEditorHandlersMixin:
         self._wire_proc_fx_handlers(nb)
         self._gd_wire_handlers(nb)
         self._wire_song_form_handlers(nb)
+        self._wire_rekey_handlers(nb)
 
         @nb.on_click("btn_toggle_outliner")
         def _on_toggle_outliner(ctx: Any) -> None:

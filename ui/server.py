@@ -998,6 +998,33 @@ class StudioApp(StudioCommandsMixin):
             self._save()
             return {"node": self._serialize_node(node), "state": self.get_state()}
 
+    def command_rekey_phrase(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if bool(body.get("in_place", False)):
+                node = self.runner.rekey_phrase_in_place(
+                    self.graph,
+                    str(body["phrase_id"]),
+                    from_key=str(body["from_key"]),
+                    to_key=str(body["to_key"]),
+                    octave_shift=int(body.get("octave_shift", 0) or 0),
+                    accidental_mode=str(body.get("accidental_mode") or "preserve"),
+                )
+            else:
+                node = self.runner.derive_phrase_rekey(
+                    self.graph,
+                    str(body["phrase_id"]),
+                    from_key=str(body["from_key"]),
+                    to_key=str(body["to_key"]),
+                    octave_shift=int(body.get("octave_shift", 0) or 0),
+                    accidental_mode=str(body.get("accidental_mode") or "preserve"),
+                    replace_id=str(body["replace_id"]) if body.get("replace_id") else None,
+                    delete_old=bool(body.get("delete_old", False)),
+                    name=str(body.get("name", "")),
+                    label=str(body.get("label", "")),
+                )
+            self._save()
+            return {"node": self._serialize_node(node), "state": self.get_state()}
+
     def command_procedural_phrase(self, op: str, body: Mapping[str, Any]) -> dict[str, Any]:
         """Execute any composable procedural phrase derivation (`SPEC-020` / `WRK-016`) and persist."""
         with self._lock:

@@ -10,6 +10,8 @@ from core.counterpoint import (
 )
 from core.kinds import canonical_time_sig
 from core.phrase_split import split_phrase_payload
+from core.procedural import parse_key_signature
+from core.rekey import canonical_root_name, rekey_phrase_payload
 from core.step_seq import transpose_lane_lengths
 from core.voice_separation import (
     VoiceSeparationConfig,
@@ -189,6 +191,95 @@ class RunnerProceduralMixin:
             exclude = (derived.id,) if replace_id == src.id else ()
             graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
         return graph.get(derived.id)
+
+    def _canonical_rekey_str(self, key: str) -> str:
+        root_pc, mode = parse_key_signature(key)
+        raw_root = key.strip().split()[0] if key.strip() else ""
+        return f"{canonical_root_name(root_pc, raw_root)} {mode}"
+
+    def derive_phrase_rekey(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        from_key: str,
+        to_key: str,
+        octave_shift: int = 0,
+        accidental_mode: str = "preserve",
+        replace_id: str | None = None,
+        delete_old: bool = False,
+        name: str = "",
+        label: str = "",
+    ) -> Node:
+        """Derive a live diatonically re-keyed `phrase` node (`phrase.rekey`, `SPEC-109`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        fk = self._canonical_rekey_str(from_key)
+        tk = self._canonical_rekey_str(to_key)
+        oct_s = max(-2, min(2, int(octave_shift)))
+        acc_m = str(accidental_mode or "preserve").strip().lower()
+        base_name = src.name or src.payload.get("name") or src.id
+        out_name = name or f"{base_name} (→ {tk})"
+        payload = rekey_phrase_payload(
+            src.payload,
+            fk,
+            tk,
+            octave_shift=oct_s,
+            accidental_mode=acc_m,
+            name=out_name,
+        )
+        derived = graph.derive(
+            "phrase.rekey",
+            inputs={"phrase": src.id},
+            kind="phrase",
+            payload=payload,
+            output_key="phrase",
+            params={
+                "from_key": fk,
+                "to_key": tk,
+                "octave_shift": oct_s,
+                "accidental_mode": acc_m,
+            },
+            name=out_name,
+            label=label or out_name,
+        )
+        if replace_id:
+            exclude = (derived.id,) if replace_id == src.id else ()
+            graph.replace_node(replace_id, derived.id, delete_old=delete_old, exclude_ids=exclude)
+        return graph.get(derived.id)
+
+    def rekey_phrase_in_place(
+        self,
+        graph: ProvenanceGraph,
+        phrase_id: str,
+        *,
+        from_key: str,
+        to_key: str,
+        octave_shift: int = 0,
+        accidental_mode: str = "preserve",
+    ) -> Node:
+        """Remap an editable phrase's notes in place in 1 atomic Undo step (`SPEC-109`)."""
+        src = graph.get(phrase_id)
+        if src.kind != "phrase":
+            raise TypeError(f"Expected `phrase` node, got `{src.kind}` ({phrase_id})")
+        if not src.is_editable:
+            raise TypeError(
+                f"Phrase `{phrase_id}` is derived/read-only and cannot be re-keyed in place; "
+                "use `in_place=false` to derive a live copy or thaw it first"
+            )
+        fk = self._canonical_rekey_str(from_key)
+        tk = self._canonical_rekey_str(to_key)
+        oct_s = max(-2, min(2, int(octave_shift)))
+        acc_m = str(accidental_mode or "preserve").strip().lower()
+        new_payload = rekey_phrase_payload(
+            src.payload,
+            fk,
+            tk,
+            octave_shift=oct_s,
+            accidental_mode=acc_m,
+        )
+        return graph.update_node(src.id, new_payload)
 
     # ------------------------------------------------------------------
     # Composable Procedural Phrase Algebra (`SPEC-020` / `WRK-016`)
@@ -1108,6 +1199,19 @@ class RunnerProceduralMixin:
         if command == "phrase.transpose":
             src = graph.get(inputs["phrase"][0])
             payload = self._compute_phrase_transpose_payload(src, int(params.get("semitones", 0)))
+        elif command == "phrase.rekey":
+            src = graph.get(inputs["phrase"][0])
+            fk = self._canonical_rekey_str(str(params.get("from_key") or "C major"))
+            tk = self._canonical_rekey_str(str(params.get("to_key") or "C major"))
+            base_name = src.name or src.payload.get("name") or src.id
+            payload = rekey_phrase_payload(
+                src.payload,
+                fk,
+                tk,
+                octave_shift=int(params.get("octave_shift", 0) or 0),
+                accidental_mode=str(params.get("accidental_mode") or "preserve"),
+                name=custom_name or f"{base_name} (→ {tk})",
+            )
         elif command == "phrase.chords":
             prog_node = graph.get(inputs["progression"][0])
             ko_clean = str(params.get("key_override") or "").strip()

@@ -1040,7 +1040,7 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             mask_enforced = self._active_mask_enforced(phrase)
             right_ctrl_x = px + pw - (
                 324.0 if self._pr_grid_sel is not None
-                else (336.0 if pw >= 690.0 else (256.0 if pw >= 560.0 else 152.0))
+                else (396.0 if pw >= 740.0 else (314.0 if pw >= 560.0 else 152.0))
             )
             mask_x = hdr_after_meter_x
             max_mask_w = max(62.0, right_ctrl_x - (mask_x + (46.0 if active_mask_pr is not None else 6.0)))
@@ -1118,9 +1118,13 @@ class GessoPhraseScoreMixin(GessoScoreEditorMixin, GessoStepElektronMixin):
             elif pw >= 560.0:
                 lead_b_hdr = self._phrase_lead_beats(phrase)
                 tail_b_hdr = self._phrase_tail_beats(phrase)
-                if pw >= 690.0:
+                rk_on = bool(getattr(self, "show_rekey_modal", False))
+                if pw >= 740.0:
+                    nb.button("btn_pr_rekey", "Re-Key", accent=C.from_hex(0x4F46E5 if rk_on else 0x6366F1), rect=(px + pw - 392.0, py + 3.0, 56.0, 22.0))
                     nb.button("btn_pr_oct_down", "-8va", accent=C.from_hex(0x475569), rect=(px + pw - 332.0, py + 3.0, 36.0, 22.0))
                     nb.button("btn_pr_oct_up", "+8va", accent=C.from_hex(0x475569), rect=(px + pw - 292.0, py + 3.0, 36.0, 22.0))
+                else:
+                    nb.button("btn_pr_rekey", "Re-Key", accent=C.from_hex(0x4F46E5 if rk_on else 0x6366F1), rect=(px + pw - 310.0, py + 3.0, 54.0, 22.0))
                 nb.button(
                     "btn_pr_lead_tail",
                     f"←L {lead_b_hdr:g}",

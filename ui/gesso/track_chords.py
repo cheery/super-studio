@@ -533,22 +533,31 @@ class GessoTrackChordsMixin:
                 self._mark_track_selection_changed()
                 src_id = str(cl.get("source_node_id") or "")
                 if btn == "right":
+                    self._tr_last_clip_click_id = None
                     self._tr_ctx_click_beat = round(beat * 4.0) / 4.0
                     self._tr_ctx_click_lane_id = lid
                     self.open_context_menu(src_id if src_id in self.controller.graph else tr.id, sx, sy)
-                elif btn == "left" and clicks >= 2 and src_id in self.controller.graph:
-                    self.run_command(format_command("view.focus", src_id, open_editor=True), ctx=ctx, toast=False)
-                elif btn == "left" and tr.is_editable:
-                    self._tr_drag = {
-                        "kind": "chord_clip",
-                        "clip_id": cid,
-                        "orig_beat": sb,
-                        "start_beat": beat,
-                        "last_beat": sb,
-                        "last_lane": lid,
-                    }
+                elif btn == "left":
+                    now_ts = time.monotonic()
+                    prev_cid = getattr(self, "_tr_last_clip_click_id", None)
+                    prev_ts = float(getattr(self, "_tr_last_clip_click_ts", 0.0) or 0.0)
+                    is_dbl = (clicks >= 2) or (prev_cid == cid and (now_ts - prev_ts) < 0.38)
+                    if is_dbl and not shift_held and self._open_track_clip_target(ctx, tr, cl):
+                        return
+                    self._tr_last_clip_click_id = cid
+                    self._tr_last_clip_click_ts = now_ts
+                    if tr.is_editable:
+                        self._tr_drag = {
+                            "kind": "chord_clip",
+                            "clip_id": cid,
+                            "orig_beat": sb,
+                            "start_beat": beat,
+                            "last_beat": sb,
+                            "last_lane": lid,
+                        }
                 return
 
+        self._tr_last_clip_click_id = None
         self._tr_selected_clip_ids.clear()
         self._tr_selected_auto_ids.clear()
         self._set_track_cursor_beat(beat)
@@ -565,6 +574,7 @@ class GessoTrackChordsMixin:
         delta_b = beat - float(self._tr_drag["start_beat"])
         new_beat = max(0.0, round((float(self._tr_drag["orig_beat"]) + delta_b) * 2.0) / 2.0)
         if abs(new_beat - float(self._tr_drag["last_beat"])) > 1e-6:
+            self._tr_last_clip_click_id = None
             self._tr_drag["last_beat"] = new_beat
             self.run_command(
                 format_command("track.move_clip", tr.id, clip_id=str(self._tr_drag["clip_id"]), beat=new_beat, lane=str(self._tr_drag["last_lane"])),

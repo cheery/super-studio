@@ -9,6 +9,13 @@ while watching Piano Roll notes update live in 1 atomic Undo step.
 """
 from __future__ import annotations
 
+from core.rekey import (
+    REKEY_MODES,
+    REKEY_MODE_LABELS,
+    REKEY_ROOTS,
+    format_key_signature,
+    split_key_signature,
+)
 from .shared import *  # noqa: F401,F403
 
 _PROC_FX_BADGES: dict[str, tuple[str, int]] = {
@@ -16,6 +23,7 @@ _PROC_FX_BADGES: dict[str, tuple[str, int]] = {
     "phrase.harmonize": ("ƒ HARM", 0x6366F1),
     "phrase.apply_rhythm": ("ƒ RHYTHM", 0xA855F7),
     "phrase.transpose": ("ƒ TRANSP", 0x38BDF8),
+    "phrase.rekey": ("ƒ REKEY", 0x6366F1),
     "phrase.humanize": ("ƒ HUMAN", 0x10B981),
     "phrase.counterpoint": ("ƒ CP", 0xEC4899),
     "phrase.voicing": ("ƒ VOIC", 0x14B8A6),
@@ -252,6 +260,55 @@ class GessoProcFxEditorMixin:
         ):
             nb.on_click(_bid)(_make_tr_delta(_dlt))
 
+        def _make_rk_handler(part: str) -> Any:
+            def _h(ctx: Any) -> None:
+                phr = self._active_phrase()
+                if phr is None or phr.origin is None or phr.origin.command != "phrase.rekey":
+                    return
+                p = phr.origin.params or {}
+                fk = str(p.get("from_key") or "C major")
+                tk = str(p.get("to_key") or "C major")
+                try:
+                    fr, fm = split_key_signature(fk)
+                except Exception:
+                    fr, fm = "C", "major"
+                try:
+                    tr_r, tr_m = split_key_signature(tk)
+                except Exception:
+                    tr_r, tr_m = "C", "major"
+                if part == "from_root":
+                    v = str(ctx.value("pfx_rk_from_root") or "").strip()
+                    if v in REKEY_ROOTS:
+                        self._commit_proc_fx_edit(ctx, from_key=format_key_signature(v, fm))
+                elif part == "from_mode":
+                    v = str(ctx.value("pfx_rk_from_mode") or "").strip().lower()
+                    if v in REKEY_MODES:
+                        self._commit_proc_fx_edit(ctx, from_key=format_key_signature(fr, v))
+                elif part == "to_root":
+                    v = str(ctx.value("pfx_rk_to_root") or "").strip()
+                    if v in REKEY_ROOTS:
+                        self._commit_proc_fx_edit(ctx, to_key=format_key_signature(v, tr_m))
+                elif part == "to_mode":
+                    v = str(ctx.value("pfx_rk_to_mode") or "").strip().lower()
+                    if v in REKEY_MODES:
+                        self._commit_proc_fx_edit(ctx, to_key=format_key_signature(tr_r, v))
+                elif part == "oct":
+                    v = str(ctx.value("pfx_rk_oct") or "0").strip()
+                    try:
+                        self._commit_proc_fx_edit(ctx, octave_shift=max(-1, min(1, int(v))))
+                    except ValueError:
+                        pass
+            return _h
+
+        for _wid_rk, _part_rk in (
+            ("pfx_rk_from_root", "from_root"),
+            ("pfx_rk_from_mode", "from_mode"),
+            ("pfx_rk_to_root", "to_root"),
+            ("pfx_rk_to_mode", "to_mode"),
+            ("pfx_rk_oct", "oct"),
+        ):
+            nb.on_change(_wid_rk)(_make_rk_handler(_part_rk))
+
         def _make_slice_delta(which: str, delta: float) -> Any:
             def _h(ctx: Any) -> None:
                 phr = self._active_phrase()
@@ -435,6 +492,29 @@ class GessoProcFxEditorMixin:
                 lx += 67.0
             _place_btn("btn_pfx_tr_inc", "+1", 0x334155, 36.0)
             _place_btn("btn_pfx_tr_oct_up", "+12", 0x334155, 42.0)
+        elif cmd == "phrase.rekey":
+            fk = str(params.get("from_key") or "C major")
+            tk = str(params.get("to_key") or "C major")
+            oct_v = str(max(-1, min(1, int(params.get("octave_shift", 0) or 0))))
+            try:
+                fr, fm = split_key_signature(fk)
+            except Exception:
+                fr, fm = "C", "major"
+            try:
+                tr_r, tr_m = split_key_signature(tk)
+            except Exception:
+                tr_r, tr_m = "C", "major"
+            r_opts = [(r, r) for r in REKEY_ROOTS]
+            m_opts = [(m, REKEY_MODE_LABELS[m][:5] if compact else REKEY_MODE_LABELS[m]) for m in REKEY_MODES]
+            o_opts = [("-1", "Oct −1"), ("0", "Oct 0"), ("1", "Oct +1")]
+            _place_dd("pfx_rk_from_root", r_opts, fr, 46.0)
+            _place_dd("pfx_rk_from_mode", m_opts, fm, 72.0 if compact else 88.0)
+            if lx + 16.0 <= rx:
+                sc.text(lx + 1.0, by + 10.5, "→", font_size=11.0, bold=True, color=C.from_hex(0x38BDF8))
+                lx += 16.0
+            _place_dd("pfx_rk_to_root", r_opts, tr_r, 46.0)
+            _place_dd("pfx_rk_to_mode", m_opts, tr_m, 72.0 if compact else 88.0)
+            _place_dd("pfx_rk_oct", o_opts, oct_v, 66.0)
         elif cmd == "phrase.humanize":
             t_opts, t_v = _closest_opt(_HUM_TIMING_OPTS, params.get("timing_beats", 0.02))
             v_opts, v_v = _closest_opt(_HUM_VEL_OPTS, params.get("vel_jitter", 10))

@@ -56,6 +56,90 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                 return _display_name(src)
         return raw_lbl or src_id
 
+    def _resolve_track_clip_open_target(
+        self, tr: Node, cl: Mapping[str, Any]
+    ) -> tuple[str | None, str | None]:
+        """Resolve `(target_node_id, voice_id_or_none)` when double-clicking a Track clip (`WRK-131`).
+
+        - Nested `track` clip -> opens that nested `track`.
+        - Draft `phrase` clip -> opens that `phrase` and chambers the clip/lane voice.
+        - Rendered `realization` (including chained `take.*` transforms) -> walks upstream to the
+          source `phrase` (and chambers its render `voice`), or falls back to the `realization`
+          itself (Take Editor) for pure audio / mic recordings.
+        """
+        g = self.controller.graph
+        src_id = str(cl.get("source_node_id") or cl.get("realization_id") or "").strip()
+        if not src_id or src_id not in g:
+            return None, None
+
+        def _valid_voice(cand: str) -> str | None:
+            return cand if (cand and cand in g and g.get(cand).kind == "voice") else None
+
+        lane_id = str(cl.get("lane_id") or "")
+        fallback_voice = _valid_voice(str(cl.get("voice_node_id") or "").strip())
+        if fallback_voice is None:
+            for ln in tr.payload.get("lanes") or ():
+                if str(ln.get("lane_id") or "") == lane_id:
+                    fallback_voice = _valid_voice(str(ln.get("default_voice_id") or "").strip())
+                    break
+
+        src = g.get(src_id)
+        if src.kind == "track":
+            return src.id, None
+        if src.kind == "phrase":
+            return src.id, fallback_voice
+        if src.kind == "realization":
+            cur = src
+            seen: set[str] = set()
+            for _ in range(8):
+                if cur.id in seen:
+                    break
+                seen.add(cur.id)
+                inputs = getattr(cur.origin, "inputs", None)
+                if not isinstance(inputs, Mapping):
+                    break
+
+                def _first_id(key: str) -> str:
+                    v = inputs.get(key)
+                    if isinstance(v, (tuple, list)):
+                        return str(v[0]) if v else ""
+                    return str(v or "")
+
+                pid = _first_id("phrase")
+                if pid and pid in g and g.get(pid).kind == "phrase":
+                    vid = _valid_voice(_first_id("voice")) or fallback_voice
+                    return pid, vid
+
+                nxt_id = ""
+                for key in ("take", "realization", "source"):
+                    cand = _first_id(key)
+                    if cand and cand in g and g.get(cand).kind == "realization" and cand not in seen:
+                        nxt_id = cand
+                        break
+                if not nxt_id:
+                    break
+                cur = g.get(nxt_id)
+            return src.id, None
+        return src.id, None
+
+    def _open_track_clip_target(self, ctx: Any, tr: Node, cl: Mapping[str, Any]) -> bool:
+        """Open a Track clip's resolved Phrase / Take / Sub-Track in its editor (`WRK-131`)."""
+        target_id, voice_id = self._resolve_track_clip_open_target(tr, cl)
+        if not target_id or target_id not in self.controller.graph:
+            return False
+        voice_changed = False
+        if voice_id and voice_id in self.controller.graph and self.controller.graph.get(voice_id).kind == "voice":
+            if self.selection_by_kind.get("voice") != voice_id:
+                self.selection_by_kind["voice"] = voice_id
+                voice_changed = True
+        self._tr_last_clip_click_id = None
+        self._tr_last_clip_click_ts = 0.0
+        self.run_command(format_command("view.focus", target_id, open_editor=True), ctx=ctx, toast=False)
+        if voice_changed and self.controller.graph.get(target_id).kind == "phrase":
+            self._sync_render_anchor()
+            self._sync_live_audio_if_needed()
+        return True
+
     def _tr_total_beats(self, track: Node | None = None) -> float:
         tr = track if track is not None else self._active_track()
         bars = float(tr.payload.get("length_bars", 8.0)) if tr is not None else 8.0
@@ -300,6 +384,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
 
         # Left lane header click: check M / S pills first (`WRK-041`), otherwise select & drag-reorder lane (`WRK-026`)
         if lx < TR_LANE_W:
+            self._tr_last_clip_click_id = None
             self._tr_selected_lane_id = lane_id
             lane_obj = lanes[lane_idx]
             ly_in_lane = (max(0.0, ly) + self.tr_scroll_y) - lane_idx * lane_h
@@ -355,6 +440,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                 continue
             y_off, ah0, sb, vis_end_b, _over_cl = self._auto_block_visual_rect(tr, au, lane_h)
             if sb <= beat <= vis_end_b and y_off <= ly_in_lane <= y_off + ah0:
+                self._tr_last_clip_click_id = None
                 aid = str(au.get("auto_id"))
                 self._tr_selected_lane_id = lane_id
                 if shift_held and btn == "left":
@@ -415,16 +501,27 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                     self._tr_selected_auto_ids.clear()
                 self._mark_track_selection_changed()
                 if btn == "right":
+                    self._tr_last_clip_click_id = None
                     self._tr_ctx_click_beat = round(beat * 4.0) / 4.0
                     self._tr_ctx_click_lane_id = lane_id
                     src_id = str(cl.get("source_node_id", ""))
                     self.open_context_menu(src_id if src_id in self.controller.graph else tr.id, sx, sy)
-                elif btn == "left" and tr.is_editable:
-                    src_click = str(cl.get("source_node_id") or cl.get("realization_id") or "")
-                    if clicks >= 2 and not shift_held and src_click in self.controller.graph and self.controller.graph.get(src_click).kind == "track":
-                        self.run_command(format_command("view.focus", src_click, open_editor=True), ctx=ctx, toast=False)
-                        return
-                    if self._try_track_cut_clip_at(ctx, tr, cl, beat, fine=shift_held):
+                elif btn == "left":
+                    if tr.is_editable and bool(getattr(self, "_tr_cut_mode", False)):
+                        self._tr_last_clip_click_id = None
+                        if self._try_track_cut_clip_at(ctx, tr, cl, beat, fine=shift_held):
+                            return
+                    else:
+                        now_ts = time.monotonic()
+                        prev_cid = getattr(self, "_tr_last_clip_click_id", None)
+                        prev_ts = float(getattr(self, "_tr_last_clip_click_ts", 0.0) or 0.0)
+                        is_dbl = (clicks >= 2) or (prev_cid == cid and (now_ts - prev_ts) < 0.38)
+                        if is_dbl and not shift_held:
+                            if self._open_track_clip_target(ctx, tr, cl):
+                                return
+                        self._tr_last_clip_click_id = cid
+                        self._tr_last_clip_click_ts = now_ts
+                    if not tr.is_editable:
                         return
                     total_sel = len(self._tr_selected_clip_ids) + len(self._tr_selected_auto_ids)
                     if total_sel > 1:
@@ -453,6 +550,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                 return
 
         # Left-Drag on empty Track grid draws a marquee multi-selection box & sets insert cursor (`BUG-085`)!
+        self._tr_last_clip_click_id = None
         if btn == "left":
             self._tr_selected_lane_id = lane_id
             self._set_track_cursor_beat(beat)
@@ -531,6 +629,7 @@ class GessoTrackMixerMixin(GessoAutomationToolsMixin, GessoMixerConsoleMixin, Ge
                     self._tr_drag["last_beat"] = new_beat
                     self._tr_drag["last_lane"] = new_lane
             else:
+                self._tr_last_clip_click_id = None
                 self._tr_drag["last_beat"] = new_beat
                 self._tr_drag["last_lane"] = new_lane
                 self.run_command(

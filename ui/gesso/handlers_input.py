@@ -43,6 +43,9 @@ class GessoInputHandlersMixin(GessoPointerHandlersMixin):
             if rid == "song_form_backdrop":
                 self.show_song_form = False
                 return
+            if rid == "rekey_backdrop":
+                self.show_rekey_modal = False
+                return
             if rid == "projects_backdrop":
                 self.show_projects_modal = False
                 return
