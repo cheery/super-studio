@@ -4,15 +4,22 @@
 
 ---
 
-## 1. Ydinajatus: tahtilaji on kävelytyyli, ei laskutehtävä
+## 1. Ydinajatus: harmonia kertoo tunteen suunnan — tahtilaji kertoo kehon liikkeen
 
-Ajattele tahtilajia liikkeenä kehossa:
+Ennen nuotteja on hyvä nähdä, miten **harmonia** ja **tahtilaji** jakavat itseilmaisun työn:
 
-- **`4/4`** on tasainen kävely (*vasen–oikea–vasen–oikea*): symmetrinen, vakaa, koneellinen tai rullaava.
-- **`3/4`** on pyörähdys tai hidas kumarrus (*ALAS–ylös–ylös*): yksi raskas askel ja kaksi ilmassa leijuvaa askelta.
-- **`6/8`** ei ole "hidas 3/4", vaan **kahden ison keinun aalto** (*HEI-ja-haa, HEI-ja-haa*): kuin soutuvene tai kehtolaulu, jossa jokainen pääisku jakautuu kolmeen.
-- **`5/4`** on **epäsymmetrinen hengitys** (`3+2` pitkä uloshengitys + lyhyt hyppy, tai `2+3` lyhyt askel + pitkä venytys).
-- **`7/8`** on **eteenpäin nojaava tanssi tai kiire** (`2+2+3`: kaksi lyhyttä askelta ja yksi pidempi ponnistus — kuin pieni lisäaskel ennen uutta kierrosta).
+- **Harmonian funktiot (miksi ne toimivat):** Länsimaisen harmonian jännite (*Koti `I` → Lähtö `IV` → Jännite `V7` → Koti `I`*) ei ole keksitty koulusääntö, vaan **akustiikan fysiikkaa ja korvan ennustamista**. Yhden värähtelevän kielen yläsävelsarjasta syntyvät ensin oktaavi (`2:1`), kvintti (`3:2`) ja suuri terssi (`5:4`), minkä vuoksi puhdas perussointu tuntuu levolliselta kodilta. Dominanttiseptimisointu (`V7`, esim. `G7` C-duurissa) taas sisältää tritonuksen (`B–F`), jossa molemmat äänet vetävät puolisävelaskeleen päähän kodin äänistä (`B → C`, `F → E`). Harmonia kertoo siis **tunteen suunnan ja valaistuksen**.
+- **Tahtilajien funktiot (kehon liike ja painovoima):** Tahtilaji ei ole laskutehtävä, vaan **kävelytyyli ja painovoiman muoto** — miten keho kulkee, hengittää, keinuu tai horjahtaa! Koska ihmisellä on kaksi jalkaa, parillinen, kolmijakoinen ja epäsymmetrinen tahtilaji tuntuvat fyysisesti täysin erilaisilta:
+
+| Tahtilaji | Kehollinen liike | Ilmaisufunktio & tunne | Esimerkki omasta katalogista |
+|---|---|---|---|
+| **`4/4`, `2/4`** | Tasainen kävely (*vasen–oikea*) | Vakaus, päättäväisyys, koneisto, voima, eteenpäinmeno | *Elektrolyysi*, *Kello yksitoista*, *Kruunajaisfanfaari* |
+| **`3/4`** | Pyörähdys / kumarrus (*ALAS–ylös–ylös*) | Tanssi, karuselli, haikea arvokkuus, unelias valssi | *Liitujousen valssi*, *Kotiin ilta-auringossa* |
+| **`6/8`** | Kaksi isoa keinua (*HEI-ja-haa, HEI-ja-haa*) | Keinutuoli, laiva aalloilla, tuutulaulu, virtaava tarina | *Konepajan huilu*, *Katinkulta*, *Hyvää yötä* |
+| **`5/4`** | Yksi askel "liikaa" (`3+2` tai `2+3`) | Odottaminen, ajatuksiin vaipuminen, hiipivä salaperäisyys | *Sateinen odotus* (`waiting.mid`) |
+| **`7/8`** | Yksi kahdeksasosa "puuttuu" (`3+2+2` / `2+2+3`) | Kiire, eteenpäin kaatuva energia, myrsky, kohtalokkuus | *Salaman Katedraali* |
+| **`9/8`** | Kolme askelta + pitkä hyppy (`2+2+2+3` aksak) | Leikkisyys, iloinen hyppely, satumainen juhlatanssi | *Sateenkaaritanssi* |
+| **`4/4 + 3/4`** | Vuorotteleva askel (parillinen ↔ pyörähdys) | Elävä yllätyksellisyys, luonnonilmiö, tarinallinen käänne | *Pikku sadekuuro* |
 
 Jos vaihdat projektin tahtilajiksi `5/4`, mutta soitat siinä tasaista neljäsosapulssia tasaisella voimakkuudella ja vaihdat soinnun vain tahdin alussa, korva ei saa mitään vihjettä siitä, *missä* paino ja kevennys ovat. Silloin tahtilaji tuntuu vain "venytetyltä tai nyrjähtäneeltä 4/4:ltä".
 
@@ -70,11 +77,25 @@ Jos vaihdat projektin tahtilajiksi `5/4`, mutta soitat siinä tasaista neljäsos
 - **Rummut (`2+2+3`):** Potku `1` ja `5` (ja kevyt `3`), virveli `3` ja `6` (tai `4` ja `7`). Ride/haitsu soittaa jokaisen 1/8-iskun, mutta korostaa **`1`, `3`, `5`** (`vel 108, 60, 92, 60, 100, 62, 58`).
 - **Basso & ostinato:** Kun basso tai synaplukki soittaa saman 7 kahdeksasosan kuvion (`1` pitkä 2/8 → `3` pitkä 2/8 → `5` pitkä 3/8), korva oppii kierron kahdessa tahdissa ja alkaa nyökätä mukana ilman laskemista!
 
-### Bonus: keskellä kappaletta vaihtuva tahtilaji
+### `9/8` — Aksak-hyppely ja satumainen juhlatanssi (`2+2+2+3` tai `3+3+3`)
 
-Et aina tarvitse koko biisiä erikoistahtilajissa. Yksi vaikuttavimmista tempuista on:
-- **Säkeistö `4/4` → Kertosäe `3/4` tai `6/8`** (horisontti aukeaa keinumaan), tai
-- **Säkeistö `5/4` → Kertosäe `4/4`** (jännitteinen epäsymmetria "vapautuu" isoon kertosäkeeseen — kuin syvä uloshengitys!).
+- **Kaksi täysin eri maailmaa:**
+  - **`3 + 3 + 3`** (kolmijakoinen laukka): kuin levennetty `6/8`, juhlava ja virtaava (esim. kelttiläinen *slip jig* tai klassinen pastoraali).
+  - **`2 + 2 + 2 + 3` (*aksak*)**: kolme kevyttä askelta + yksi pitkä hyppy (*ta-da, ta-da, ta-da, ta-da-daa*) — valtavan iloinen, leikkisä ja tanssillinen (*Sateenkaaritanssi*).
+- **Rummut & basso (`2+2+2+3`):** Kevyt käsirumpu tai potku ryhmien aluilla (`1`, `3`, `5`, `7`), korosta erityisesti `7`:n pitkää kolmosryhmää — juuri se saa kuuntelijan hymyilemään!
+
+### Tahtilajin vaihto on "painovoiman modulaatio"
+
+Aivan kuten duurin vaihtaminen molliin vaihtaa huoneen *valaistuksen*, **tahtilajin vaihto kesken kappaleen muuttaa painovoiman**:
+
+| Siirtymä | Mitä kuulijan kehossa tapahtuu | Milloin käyttää |
+|---|---|---|
+| **`5/4` tai `7/8` → `4/4`** | Jännitteinen epäsymmetria "vapautuu" vakaaseen maahan — syvä uloshengitys! | Kertosäkeen avautuminen tai kotiin palaaminen |
+| **`4/4` → `7/8`** | Lattia alkaa vetää askelta eteenpäin — syke nousee ja syntyy kiireen/myrskyn tunne | Kliimaksi, takaa-ajo tai jännityskäänne |
+| **`4/4` → `3/4` tai `6/8`** | Kävely muuttuu lentämiseksi tai keinumiseksi — horisontti aukeaa | Unelmaosa, B-osa tai haikea muisto |
+| **`4/4 + 3/4` vuorottelu** | Parillinen ja pyörivä liike vuorottelevat elävästi (*Pikku sadekuuro*) | Luonnonilmiöt, leikkisyys, tarinankerronta |
+
+Et siis aina tarvitse koko kappaletta erikoistahtilajissa — joskus **jo yhden osan tahtilajinvaihto** ilmaisee tunteen voimakkaammin kuin mikään uusi soitin!
 
 ---
 
